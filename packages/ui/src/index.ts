@@ -141,7 +141,7 @@ export { renderInsights, InsightsView } from "./screens/insights-view";
 export type { InsightGraphView } from "./screens/insights-view";
 export { catalogRows, resolveDefault, MODEL_ROLES, isAgentModelRole } from "./screens/models-model";
 export type { CatalogRow, TierGroup, ModelThinkingDisplay } from "./screens/models-model";
-export { renderModels, ModelsView } from "./screens/models-view";
+export { renderModels, ModelsView, renderAssignments, type ModelAssignment } from "./screens/models-view";
 export { isAbsolutePathList } from "./screens/absolute-paths";
 export { CONFIG_SCHEMA, createConfigSchema, getField, coerce, isToolSelectorList } from "./screens/config-schema";
 export type { ConfigField, ConfigGroup, ConfigFieldType } from "./screens/config-schema";

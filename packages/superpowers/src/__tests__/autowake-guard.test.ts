@@ -1,3 +1,4 @@
+import { buildSpiderBlock } from "../agentsmd-content";
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
@@ -49,12 +50,15 @@ describe("test-driven-development is spider-native", () => {
 
 describe("dispatching-parallel-agents is spider-native", () => {
   const md = read("dispatching-parallel-agents/SKILL.md");
-  it("names the async completion event and per-task thinking", () => {
+  it("uses configured roles and profiles instead of model pins", () => {
     expect(md).toMatch(/spider\.subagent_done/);
-    expect(md).toMatch(/each task[^\n]*thinking:|thinking:[^\n]*each task/i);
+    for (const text of [md, buildSpiderBlock(), read("subagent-driven-development/SKILL.md")]) {
+      expect(text).toContain('profile:"complex"');
+      expect(text).not.toMatch(/provider-qualified|github-copilot\//);
+    }
     const examples = md.split("\n").filter((line) => line.includes('agent: "worker"') && line.includes('task: "Fix'));
     expect(examples.length).toBeGreaterThan(0);
-    for (const example of examples) expect(example).toMatch(/thinking:/);
+    for (const example of examples) expect(example).not.toMatch(/model:|thinking:/);
   });
 });
 

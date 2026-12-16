@@ -1,8 +1,11 @@
 import { join } from "node:path";
-import { thinkingFromModel, stripThinkingSuffix, type ThinkingModel } from "@spider/db-core";
-import { catalog, type ModelEntry, type EnumeratedModel } from "@spider/models";
-import { MODEL_ROLES } from "@spider/ui";
-import { controlConfig, modelDefaultLayers, modelDefaultLayerForEdit, configStateRoot, type ConfigProject } from "../control.js";
+import { isThinkingLevel, resolveThinking, thinkingFromModel, stripThinkingSuffix, type ThinkingModel } from "@spider/db-core";
+import { catalog, resolveRoleDefaults, type ModelEntry, type EnumeratedModel } from "@spider/models";
+import { readOrganismConfig } from "@spider/organism";
+import { assignmentResolver } from "@spider/subagents";
+import { backgroundModel, configuredAux, BACKGROUND_THINKING } from "./background-model";
+import { MODEL_ROLES, isAgentModelRole, type ModelAssignment } from "@spider/ui";
+import { DEFAULTS, configValues, controlConfig, modelDefaultLayers, modelDefaultLayerForEdit, configStateRoot, type ConfigProject } from "../control.js";
 
 function refOf(m: { provider: string; id: string }): string {
   return `${m.provider}/${m.id}`;
@@ -116,4 +119,56 @@ export function listCatalog(registry: unknown): ModelEntry[] {
   } catch {
     return [];
   }
+}
+
+/** The picker still needs the catalog. The tool result carries only active assignments. */
+export function assignedModels(project: ConfigProject, registry: unknown, parent?: string): {
+  assignments: ModelAssignment[]; sources: Record<string, string>; errors: string[];
+} {
+  const { config, sources, errors } = configValues(project);
+  const available = listCatalog(registry);
+  const defaults = resolveRoleDefaults(available, config["models.defaults"] as Record<string, string> | undefined);
+  const origins = sources["models.defaults"] as Record<string, string> | undefined;
+  const resolve = assignmentResolver(registry, defaults, parent);
+  const assignments: ModelAssignment[] = [];
+  const agentSources: Record<string, string> = {};
+  const byRef = new Map(available.map(entry => [refOf(entry), entry]));
+  for (const role of MODEL_ROLES.filter(isAgentModelRole)) {
+    const { key, model, resolution, markers } = resolve(role === "worker_complex"
+      ? { agent: "worker", profile: "complex" } : { agent: role });
+    const source = origins?.[key] ?? (defaults[key] !== undefined ? "default" : "parent");
+    const unavailable = !model || !byRef.has(model);
+    if (defaults[role] !== undefined) agentSources[role] = source;
+    assignments.push({ role, model, source, ...markers, thinking: resolution.effective,
+      requested: resolution.requested, supported: resolution.supported, unavailable,
+      invalid: defaults[key] !== undefined && (!model || /\s/.test(model) || (unavailable && model.includes(":"))) });
+  }
+
+  const automation = (role: string, model: string, level: unknown, modelKey?: string, thinkingKey?: string) => {
+    const entry = byRef.get(model);
+    const invalid = !isThinkingLevel(level) || !/^[^/\s]+\/\S+$/.test(model);
+    const resolution = resolveThinking(entry && { reasoning: entry.thinking, thinkingLevelMap: entry.thinkingLevelMap }, isThinkingLevel(level) ? level : undefined);
+    const source = modelKey ? String(sources[modelKey] ?? "default") : "default";
+    const thinkingSource = thinkingKey ? String(sources[thinkingKey] ?? "default") : "default";
+    assignments.push({ role, model, source, thinkingSource, invalid, unavailable: !entry,
+      requested: resolution.requested, thinking: resolution.effective, supported: resolution.supported });
+  };
+  if (readOrganismConfig(config).enabled) {
+    const aux = configuredAux(config);
+    try {
+      automation("background_review", backgroundModel(aux, available), BACKGROUND_THINKING, aux.sourceKey);
+    } catch (error) {
+      errors.push(String(error));
+      assignments.push({ role: "background_review", invalid: true, source: aux.sourceKey ? String(sources[aux.sourceKey] ?? "default") : "default" });
+    }
+  }
+  for (const [role, prefix] of [["memory_review", "memory.reviewer"], ["skill_review", "skills.reviewer"]]) {
+    if (config[`${prefix}.enabled`] === false) continue;
+    const model = config[`${prefix}.model`];
+    if (typeof model !== "string") errors.push(`invalid ${prefix}.model: using the default`);
+    automation(role, typeof model === "string" ? model : String(DEFAULTS[`${prefix}.model`]), config[`${prefix}.thinking`], typeof model === "string" ? `${prefix}.model` : undefined, `${prefix}.thinking`);
+  }
+  const summary = config["compaction.summaryModel"];
+  if (typeof summary === "string") automation("compaction", summary, config["compaction.summaryThinking"], "compaction.summaryModel", "compaction.summaryThinking");
+  return { assignments, sources: agentSources, errors };
 }

@@ -7,7 +7,7 @@ import { basename, isAbsolute, posix } from "node:path";
 import { truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
-import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
+import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
   renderRecallResult,
@@ -91,7 +91,7 @@ function plainBody(text: string, expanded = false): Component {
   return textComponent({ content: [{ type: "text", text: text.replace(/^## [^\n]*\n?/, "") }] }, expanded);
 }
 
-interface RunLike { token_count?: number; cost?: number; usageCosts?: RunUsageCosts; costText?: string; compactionCount?: number; id?: string; name?: string; agent?: string; model?: string | null; thinking?: string | null; status?: string; task?: string; result?: string | null }
+interface RunLike { override?: boolean; fallback?: boolean; token_count?: number; cost?: number; usageCosts?: RunUsageCosts; costText?: string; compactionCount?: number; id?: string; name?: string; agent?: string; model?: string | null; thinking?: string | null; status?: string; task?: string; result?: string | null }
 
 /** Wrap card text on the same column as the title label. */
 function cardRow(prefix: string, text: string, width: number, expanded: boolean): string[] {
@@ -122,6 +122,8 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   const model = t.fg("muted", shortModel(r.model, t.modelName));
   let left = base + usage;
   let right = model + (r.thinking ? sep + t.fg("muted", r.thinking) : "");
+  if (r.override) right += sep + t.fg("muted", "override");
+  if (r.fallback) right += sep + t.fg("muted", "worker fallback");
   const fits = () => visibleWidth(left) + 1 + visibleWidth(right) <= width;
   if (!fits()) left = base;
   if (!fits()) right = model;
@@ -302,9 +304,7 @@ function renderControlStats(t: T, details: any, expanded: boolean): Component {
   return { render: (w: number) => renderStats(summary, th, w, expanded, true), invalidate() {} };
 }
 
-/** `control models` — render the copilot catalog (tier-grouped, availability + role defaults)
- *  as a body-only models view. The `--set` path returns only a confirmation payload; render that as
- *  a single status line. Never throws on a missing/partial payload. */
+/** Current assignments, edit confirmations, and saved results from the catalog view. */
 function renderControlModels(t: T, details: any, expanded: boolean): Component {
   const th = adaptTheme(t);
   if (details && details.catalog === undefined && (details.ok !== undefined || details.error !== undefined)) {
@@ -319,6 +319,12 @@ function renderControlModels(t: T, details: any, expanded: boolean): Component {
     const shadow = details.ok && details.shadowedBy
       ? `This worktree overrides it with ${String(details.shadowedBy.ref)} in ${String(details.shadowedBy.file)}` : "";
     return { render: (w: number) => fitResultLines([line, ...(shadow ? [detailRow(t, shadow)] : []), ...renderConfigErrors(t, details)], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
+  }
+  if (Array.isArray(details?.assignments)) {
+    return { render: (width: number) => [
+      ...renderAssignments(details.assignments, th, width, expanded),
+      ...fitResultLines(renderConfigErrors(t, details), width, expanded, CARD_TEXT_COLUMN),
+    ], invalidate() {} };
   }
   const catalog: ModelEntry[] = Array.isArray(details?.catalog) ? details.catalog : [];
   const defaults: Record<string, string> = (details?.defaults as Record<string, string>) ?? {};

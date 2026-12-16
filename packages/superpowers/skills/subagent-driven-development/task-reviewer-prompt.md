@@ -1,8 +1,7 @@
 # Task Reviewer Prompt Template
 
 Use this template when you `spider run` a task reviewer with
-`context:"fresh"` and explicit provider-qualified `model:` from
-`spider control models` reviewer role defaults. The reviewer
+`context:"fresh"` and the configured reviewer defaults. The reviewer
 reads the task's diff once and returns two verdicts: spec compliance and
 code quality.
 
@@ -16,7 +15,6 @@ spider run:
   agent: reviewer
   context: "fresh"
   name: "Review Task N (spec + quality)"
-  model: [PROVIDER-QUALIFIED REVIEWER MODEL FROM ROLE DEFAULTS]
   task: |
     You are reviewing one task's implementation: first whether it matches its
     requirements, then whether it is well-built. This is a task-scoped gate,
@@ -176,7 +174,6 @@ spider run:
 ```
 
 **Placeholders:**
-- `[MODEL]` — REQUIRED: explicit provider-qualified reviewer role default
 - `[BRIEF_FILE]` — REQUIRED: the task brief file (`bash scripts/task-brief PLAN N`
   prints the path; same file the implementer worked from)
 - `[GLOBAL_CONSTRAINTS]` — the binding requirements copied verbatim from

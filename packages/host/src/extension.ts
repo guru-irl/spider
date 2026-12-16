@@ -80,10 +80,10 @@ import { toToolResult, rethrowWithMessage, repairBlankToolResults } from "./resu
 import { registerStructuredTools, type AdapterTool } from "./structured-results";
 import { piSettingsDoctorLines } from "./pi-settings";
 import { processToolContent } from "./routing/safety";
-import { controlDoctor, controlConfig, embeddingDrainEnabled, controlMigrate, modelDefaultLayers, configValues, execEnforcement, globalConfigValue, type ConfigProject } from "./control";
+import { controlDoctor, controlConfig, embeddingDrainEnabled, controlMigrate, configValues, execEnforcement, globalConfigValue, type ConfigProject } from "./control";
 import { LOADED_BUILD, type LoadedBundle } from "./build-id";
 import { collectStats } from "./control/stats-cmd";
-import { setModelDefault, clearLocalModelDefault, listCatalog } from "./control/models-cmd";
+import { setModelDefault, clearLocalModelDefault, listCatalog, assignedModels } from "./control/models-cmd";
 import { applyConfigEdit, applyConfigUnset } from "./control/config-cmd";
 import { readInjectionSnapshot, type InjectionSnapshot } from "./injection-snapshot";
 import { registerRouting, DEFAULT_ROUTING_CONFIG, type RoutingConfig } from "./routing/index";
@@ -99,7 +99,7 @@ import {
   renderRememberResult, renderRecallResult, renderPending, MEMORY_CONSOLIDATE_RENAMED_MESSAGE,
 } from "@spider/memory";
 import { makeTodo, makeTodosCommand, viewCatalogSession } from "@spider/todo";
-import { registerSubagentActions, adoptReloadedChildren, adoptableFor, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
+import { WORKER_PROFILES, registerSubagentActions, adoptReloadedChildren, adoptableFor, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
 import {
   registerOrganism,
   readOrganismConfig,
@@ -250,6 +250,11 @@ interface PiToolAPI {
   on(name: string, fn: (...args: unknown[]) => unknown): void;
 }
 
+const workerProfile: { type: "string"; enum: typeof WORKER_PROFILES; description: string } = {
+  type: "string", enum: WORKER_PROFILES,
+  description: "Worker only. Use regular (default) or complex for harder work. Set on each item for grouped runs. Omit model and thinking unless the user requests an override.",
+};
+
 export const SPIDER_PARAMETERS = {
   type: "object",
   properties: {
@@ -289,6 +294,7 @@ export const SPIDER_PARAMETERS = {
     auto: { type: "boolean", description: "Mark a remembered item as auto-captured." },
     supersedes: { type: "array", items: { type: "string" }, description: "Remember: active memory UUIDs or unique UUID prefixes in the write scope to replace. Credit their size against the cap and archive atomically with the new entry, including when review is unavailable. Unknown, ambiguous, inactive or cross-scope targets reject without a write. Explicit supersedes is not supported for staged/auto writes." },
     // run / subagents
+    profile: workerProfile as typeof workerProfile,
     agent: { type: "string", description: "SINGLE-mode agent/role for action 'run' (e.g. 'scout','worker','reviewer')." },
     name: { type: "string", description: "SINGLE-mode display name for the spawned subagent (surfaced in the UI; defaults to a slug of the task). Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst). loop/schedule: case-sensitive trigger name (1 to 40 letters, digits, dots, underscores or hyphens; start with a letter or digit). Defaults: loop and wakeup. Replaces only that independent name; also the skill name for action='skill' (op add/view/approve/reject)." },
     task: { type: "string", description: "SINGLE-mode task text for action 'run'." },
@@ -298,6 +304,7 @@ export const SPIDER_PARAMETERS = {
       items: {
         type: "object",
         properties: {
+          profile: workerProfile as typeof workerProfile,
           agent: { type: "string" },
           name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." },
           task: { type: "string" },
@@ -315,6 +322,7 @@ export const SPIDER_PARAMETERS = {
       items: {
         type: "object",
         properties: {
+          profile: workerProfile as typeof workerProfile,
           agent: { type: "string" },
           name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." },
           task: { type: "string" },
@@ -328,6 +336,7 @@ export const SPIDER_PARAMETERS = {
     pipeline: {
       type: "array", description: "PIPELINE-mode stages (advanced push-based auto-wake).",
       items: { type: "object", properties: {
+        profile: workerProfile as typeof workerProfile,
         agent: { type: "string" }, name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." }, role: { type: "string" }, phase: { type: "string" },
         task: { type: "string", description: "Template: {task}, {previous}, {handoff}, {outputs.<as>}." },
         as: { type: "string" }, model: { type: "string", description: "Per-stage model override for this pipeline stage." }, thinking: { type: "string", enum: THINKING_LEVELS as readonly string[], description: "Per-stage reasoning/thinking level for this pipeline stage; overrides the resolved model suffix." },
@@ -694,11 +703,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
         const r = clearLocalModelDefault(configProject, String(args.key ?? ""));
         return { details: { ...r, role: args.key } };
       }
-      const { defaults, sources, global, local, errors } = modelDefaultLayers(configProject);
-      const catalog = listCatalog(ctx.modelRegistry);
-      const effective = models.resolveRoleDefaults(catalog, defaults);
-      const origins = Object.fromEntries(Object.keys(effective).map(role => [role, sources[role] ?? "default"]));
-      return { details: { catalog, defaults: effective, sources: origins, global, local, errors } };
+      return { details: assignedModels(configProject, ctx.modelRegistry, ctx.parentModel) };
     }
     case "upstream-watch": {
       if (!fullCtx) return { error: "control upstream-watch requires an action context" };
@@ -1557,7 +1562,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     name: "spider",
     label: "spider",
     description:
-      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. status view reads the latest report. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Update the status report with status set when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. Posting a decision or a status report notifies the user automatically; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
+      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; use configured roles and worker profiles, not remembered model pins. Omit model and thinking unless the user asks to override them; subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. status view reads the latest report. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Update the status report with status set when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. Posting a decision or a status report notifies the user automatically; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'models'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
       + " To move only the calling session after its turn, use control with command='move-self' and to=<machine>. Works on the Mac, not on a box or while subagents or background jobs run. A first self-move requires interactive Pi as the program Herdr started in the pane, not Pi started from a shell in that pane. Otherwise, close Pi and run spider roam relocate <session> <machine> from the Mac.",
     parameters: SPIDER_PARAMETERS,
     renderCall: (args: any, theme: any, context: any) => flushLeft(renderSpiderCall(args, theme, { ...context, iconStyle: iconStyle() })),

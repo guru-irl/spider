@@ -31,7 +31,7 @@ HEAD_SHA=$(git rev-parse HEAD)
 
 **2. Run the code reviewer:**
 
-`spider run { agent: "reviewer", context: "fresh", model: "<provider-qualified reviewer default>", task: "Review [specific range] against [requirements] using code-reviewer.md; report findings" }` — fill the template at [code-reviewer.md](code-reviewer.md) as the concrete task. Resolve `model` from `spider control models` (`models.defaults.reviewer`) and pass it explicitly. The fresh reviewer never inherits your session history.
+`spider run { agent: "reviewer", context: "fresh", task: "Review [specific range] against [requirements] using code-reviewer.md; report findings" }` — fill the template at [code-reviewer.md](code-reviewer.md) as the concrete task. Use the configured reviewer defaults unless the user requests an override. The fresh reviewer never inherits your session history.
 
 Use a pipeline only when the reviewer's task can be written up front; when the worker's run ends, spider spawns a fresh reviewer with the worker's final output as `{previous}`. Findings require a newly dispatched fix stage; `spider message` cannot resume a finished child or redirect a running one.
 
@@ -57,7 +57,7 @@ You: Let me request code review before proceeding.
 BASE_SHA=$(git log --oneline | grep "Task 1" | head -1 | awk '{print $1}')
 HEAD_SHA=$(git rev-parse HEAD)
 
-[spider run reviewer (context:"fresh", explicit role-default model) with filled code-reviewer.md]
+[spider run reviewer (context:"fresh", configured reviewer defaults) with filled code-reviewer.md]
   DESCRIPTION: Added verifyIndex() and repairIndex() with 4 issue types
   PLAN_OR_REQUIREMENTS: Task 2 from docs/superpowers/plans/deployment-plan.md
   BASE_SHA: a7981ec

@@ -95,12 +95,18 @@ function plainBody(text: string, expanded = false): Component {
 interface RunLike { token_count?: number; cost?: number; usageCosts?: RunUsageCosts; costText?: string; compactionCount?: number; id?: string; name?: string; agent?: string; model?: string | null; thinking?: string | null; status?: string; task?: string; result?: string | null }
 
 /** Wrap card text on the same column as the title label. */
-function cardRow(prefix: string, text: string, width: number, expanded: boolean): string[] {
-  return fitResultLines([prefix + text], width, expanded, CARD_TEXT_COLUMN);
+function cardRow(prefix: string, text: string, width: number, expanded: boolean, hangingIndent = CARD_TEXT_COLUMN): string[] {
+  return fitResultLines([prefix + text], width, expanded, hangingIndent);
 }
 
-function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, includeSubject: boolean): string[] {
-  const status = r.status ?? "running";
+interface ChainStep { step: number; total: number; color?: "error"; compactOutput?: boolean }
+
+function chainBadge(t: T, step: number, total: number, color: string): string {
+  return t.pill!(color, String(step).padStart(String(total).length), "solid");
+}
+
+function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, includeSubject: boolean, chain?: ChainStep): string[] {
+  const status = r.status ?? (chain ? "unknown" : "running");
   const glyph = t.fg(status === "failed" ? "error" : status === "cancelled" || status === "waiting" ? "warning" : status === "done" ? "success" : "toolTitle",
     status === "failed" ? icon(t.iconStyle, "failure")
       : status === "cancelled" ? icon(t.iconStyle, "warning")
@@ -113,8 +119,12 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
   }
   if (status === "waiting") subjects.push(t.fg("muted", "waiting"));
-  const indent = cardDetailIndent();
-  const base = subjects.length ? cardMarker(glyph) + subjects.join(sep) : cardMarker(glyph).trimEnd();
+  const color = chain?.color ?? (status === "done" ? "success" : status === "failed" || status === "error" ? "error" : status === "running" ? "toolTitle" : "dim");
+  const marker = chain ? ` ${chainBadge(t, chain.step, chain.total, color)} ` : cardMarker(glyph);
+  const subjectIndent = chain ? " ".repeat(visibleWidth(marker)) : "";
+  const indent = chain ? subjectIndent + "   " : cardDetailIndent();
+  const detailMarker = (glyph: string) => chain ? subjectIndent + glyph + " ".repeat(Math.max(0, 3 - visibleWidth(glyph))) : cardMarker(glyph);
+  const base = subjects.length ? marker + subjects.join(sep) : marker.trimEnd();
   const costText = r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts)
     : r.model?.startsWith("github-copilot/") ? "" : undefined);
   const usage = ["done", "failed", "cancelled"].includes(status) && ((r.token_count ?? 0) > 0 || (r.compactionCount ?? 0) > 0)
@@ -131,23 +141,23 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   const lines = cardRow("", header, width, expanded);
   const taskLines = nonblankLines((r.task ?? "").trim());
   if (taskLines.length) {
-    const textWidth = Math.max(1, width - CARD_TEXT_COLUMN);
+    const textWidth = Math.max(1, width - visibleWidth(indent));
     const wrapped = taskLines.flatMap(line => wrapTextWithAnsi(line, textWidth));
     const shown = expanded ? wrapped : wrapped.slice(0, 2);
     if (!expanded && wrapped.length > shown.length) {
       shown[shown.length - 1] = truncateToWidth(shown[shown.length - 1], Math.max(0, textWidth - 1), "") + "…";
     }
     for (const [i, line] of shown.entries()) {
-      lines.push((i === 0 ? cardMarker(t.fg("muted", icon(t.iconStyle, "runTask"))) : indent) + t.fg("muted", line));
+      lines.push((i === 0 ? detailMarker(t.fg("muted", icon(t.iconStyle, "runTask"))) : indent) + t.fg("muted", line));
     }
   }
   const out = (r.result ?? "").trim();
   if (out) {
     const outLines = nonblankLines(out);
-    const shown = expanded ? outLines : outLines.slice(0, 2);
+    const shown = expanded ? outLines : outLines.slice(0, chain?.compactOutput ? 1 : 2);
     for (const [i, line] of shown.entries()) {
-      const prefix = i === 0 ? cardMarker(t.fg("dim", icon(t.iconStyle, "result"))) : indent;
-      lines.push(...cardRow(prefix, t.fg("dim", line), width, expanded));
+      const prefix = i === 0 ? detailMarker(t.fg("dim", icon(t.iconStyle, "result"))) : indent;
+      lines.push(...cardRow(prefix, t.fg("dim", line), width, expanded, visibleWidth(indent)));
     }
     const remaining = outLines.length - shown.length;
     if (remaining > 0) lines.push(clip(`${indent}${t.fg("dim", `… ${remaining} more line${remaining === 1 ? "" : "s"}`)}`, width));
@@ -163,7 +173,7 @@ function thinkingNoticeLines(t: T, details: any, width: number, expanded: boolea
     .flatMap(notice => cardRow(indent, t.fg("muted", notice), width, expanded));
 }
 
-function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), includeSubject = true): Component {
+function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), includeSubject = true, chain?: Omit<ChainStep, "step"> & { step?: number }): Component {
   const runs: RunLike[] = Array.isArray(details?.runs) ? details.runs : details?.run ? [details.run] : [];
   return {
     render(width: number): string[] {
@@ -171,7 +181,8 @@ function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCost
       const lines = runs.length ? [] : [indent + t.fg("muted", "(no runs)")];
       for (const [i, run] of runs.entries()) {
         if (i > 0) lines.push("");
-        lines.push(...runBlock(t, run, width, expanded, formatRunCost, includeSubject));
+        const step = chain ? { ...chain, step: chain.step ?? i + 1 } : undefined;
+        lines.push(...runBlock(t, run, width, expanded, formatRunCost, includeSubject, step));
       }
       lines.push(...thinkingNoticeLines(t, details, width, expanded, indent));
       return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
@@ -785,8 +796,12 @@ function renderSpiderResultBody(
     case "ask":
     case "status":
       return renderDecisionResult(action, context?.args?.op, details, result?.content, expanded, t);
-    case "run":
-      return renderRun(t, details, expanded, context?.formatRunCost);
+    case "run": {
+      const args = context?.args;
+      const chain = !Array.isArray(args?.pipeline) && Array.isArray(args?.chain) && args.chain.length > 0
+        && (!Array.isArray(details?.runs) || details.runs.length <= args.chain.length) ? { total: args.chain.length } : undefined;
+      return renderRun(t, details, expanded, context?.formatRunCost, true, chain);
+    }
     case "exec":
     case "exec_file":
     case "batch": {
@@ -1130,20 +1145,36 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
   const d = message?.details ?? {};
   // C-LOW: a malformed completion event without status is not proof of `done`.
   const status = String(d.status ?? "unknown");
-  const background = status === "failed" ? "toolErrorBg" : status === "done" ? "toolSuccessBg" : "toolPendingBg";
+  const info = d.chain;
+  const knownChain = info && ["running", "complete", "stopped"].includes(info.outcome)
+    && Number.isSafeInteger(info.step) && Number.isSafeInteger(info.total)
+    && info.step > 0 && info.step <= info.total
+    && (info.outcome !== "running" || info.step < info.total)
+    && (info.outcome !== "complete" || info.step === info.total);
+  const stopped = info?.outcome === "stopped";
+  const background = status === "failed" || stopped ? "toolErrorBg" : status === "done" ? "toolSuccessBg" : "toolPendingBg";
   const expanded = options?.expanded === true;
-  const t = { ...mkTheme(theme, iconStyle), modelName };
+  const t = { ...mkTheme(theme, iconStyle, background), modelName };
   const run: RunLike = { name: d.name, agent: d.agent, model: d.model, thinking: d.thinking, status, result: d.output, token_count: d.tokenCount, cost: d.cost, costText: d.costText, compactionCount: d.compactionCount };
-  const detail = renderRun(t, { run }, expanded);
-  const barColor = status === "failed" || status === "error" || (status === "done" && d.chain?.outcome === "stopped") ? "error"
-    : status === "done" && (!d.chain || d.chain.outcome === "complete") ? "success" : "dim";
+  const detail = renderRun(t, { run }, expanded, undefined, true,
+    knownChain ? { step: info.step, total: info.total, compactOutput: true, ...(stopped ? { color: "error" as const } : {}) } : undefined);
+  const barColor = status === "failed" || status === "error" || stopped ? "error"
+    : status === "done" && (!info || info.outcome === "complete" || (knownChain && info.outcome === "running")) ? "success" : "dim";
+  const next = knownChain && info.outcome === "running" && status === "done" && info.step < info.total
+    && Array.isArray(info.notStarted) && typeof info.notStarted[0] === "string"
+    ? terminalOutput(info.notStarted[0], false).replace(/[\t\r\n]+/g, " ").trim() : "";
   const box = createHalfBox(options.outputPad ?? 1, text => t.bg(background, text), glyph => t.fg(barColor, glyph), true);
   box.addChild(flushLeft(renderSpiderCall({ action: "run" }, theme, {
     cardBackground: background, iconStyle,
+    ...(knownChain ? { titleDetails: [{ text: `step ${info.step} of ${info.total}`, agent: false }] } : {}),
   }, barColor)));
   box.addChild(flushLeft({
     render: (width: number) => {
       const lines = detail.render(width);
+      if (next) {
+        lines.push("");
+        lines.push(...cardRow(` ${chainBadge(t, info.step + 1, info.total, "dim")} `, `${t.fg("muted", "Next:")} ${t.bold(next)}`, width, expanded));
+      }
       if (d.chain?.outcome === "complete" || d.chain?.outcome === "stopped") {
         const headline = d.chain.outcome === "complete" ? "chain complete"
           : `chain stopped at step ${d.chain.step} of ${d.chain.total}: ${d.chain.cause}`;

@@ -393,8 +393,8 @@ describe("transcript card bars", () => {
     check(renderSubagentDone({ details: { status, agent: "worker" } }, {}, theme, "text").render(64), color);
   });
   it.each([
-    ["done", "running", "dim"], ["done", "complete", "success"],
-    ["done", "stopped", "error"], ["failed", "stopped", "error"], ["cancelled", "stopped", "dim"],
+    ["done", "running", "success"], ["done", "complete", "success"],
+    ["done", "stopped", "error"], ["failed", "stopped", "error"], ["cancelled", "stopped", "error"],
   ] as const)("paints chain step %s with chain %s", (status, outcome, color) => {
     const details = { status, agent: "worker", chain: { outcome, step: 1, total: 2, notStarted: ["next"] } };
     check(renderSubagentDone({ details }, {}, theme, "text").render(64), color);

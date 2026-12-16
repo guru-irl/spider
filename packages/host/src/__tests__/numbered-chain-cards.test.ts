@@ -46,6 +46,16 @@ for (const style of ["text", "nerd"] as const) {
       expect(text.join("\n")).toContain("Build the package");
     });
 
+    // Break: a missing status is presented as an active white step.
+    it("keeps an unknown launch status neutral and falls back for an empty chain", () => {
+      const runs = [{ name: "build", agent: "worker" }];
+      const unknown = launch({ chain: [{}] }, runs, style);
+      badge(unknown.find(row => stripTerminalSequences(row).includes("build"))!, "155;155;156", "1");
+      const malformed = plain(launch({ chain: [] }, runs, style)).join("\n");
+      expect(malformed).toContain(icon(style, "running").trimEnd());
+      expect(malformed).not.toMatch(/ 1  build/u);
+    });
+
     // Break: a successfully completed step looks like a running or finished chain.
     it("shows a green completed step and a muted next step, not a launch claim", () => {
       const rows = done(notice, style);
@@ -53,13 +63,20 @@ for (const style of ["text", "nerd"] as const) {
       expect(text.join("\n")).toContain("step 1 of 3");
       const completed = text.findIndex(row => row.includes("build ·"));
       const next = text.findIndex(row => row.includes("Next: check"));
-      expect(text[completed]).toMatch(/^  1  build ·/u);
-      expect(text[next]).toMatch(/^  2  Next: check/u);
+      expect(text[completed]).toMatch(/^▌  1  build ·/u);
+      expect(text[next]).toMatch(/^▌  2  Next: check/u);
       badge(rows[completed], "80;250;123", "1");
       badge(rows[next], "155;155;156", "2");
+      expect(rows.find(row => stripTerminalSequences(row).includes("step 1 of 3"))).toContain("\x1b[38;2;80;250;123m");
+      expect(rows[next]).toContain(theme.fg("muted", "Next:"));
+      const expanded = plain(done(notice, style, 90, true));
+      const first = expanded.find(row => row.includes("first line"))!;
+      const second = expanded.find(row => row.includes("second line"))!;
+      expect(visibleWidth(first.slice(0, first.indexOf("first line")))).toBe(visibleWidth(second.slice(0, second.indexOf("second line"))));
       stripe(rows, "success");
-      expect(text.join("\n")).not.toMatch(/started|chain complete|third line/iu);
-      expect(plain(done(notice, style, 90, true)).join("\n")).toContain("third line");
+      expect(text.join("\n")).toContain("… 2 more lines");
+      expect(text.join("\n")).not.toMatch(/started|chain complete|second line|third line/iu);
+      expect(expanded.join("\n")).toContain("third line");
     });
 
     // Break: terminal outcomes lose their reason, imply a next launch, or paint a stop green.
@@ -81,7 +98,7 @@ for (const style of ["text", "nerd"] as const) {
 
     // Break: absent or corrupt metadata invents a chain step or a next child.
     it("falls back to the status glyph for unknown or malformed chain metadata", () => {
-      for (const invalid of [undefined, {}, { outcome: "running", step: 0, total: 3 }, { outcome: "running", step: 4, total: 3 }, { outcome: "running", step: 1.5, total: 3 }, { outcome: "mystery", step: 1, total: 3 }]) {
+      for (const invalid of [undefined, {}, { outcome: "running", step: 0, total: 3 }, { outcome: "running", step: 4, total: 3 }, { outcome: "running", step: 1.5, total: 3 }, { outcome: "running", step: 3, total: 3 }, { outcome: "complete", step: 1, total: 3 }, { outcome: "mystery", step: 1, total: 3 }]) {
         const text = plain(done({ ...notice, chain: invalid }, style)).join("\n");
         expect(text).toContain(icon(style, "success").trimEnd());
         expect(text).not.toContain("step 1 of 3");
@@ -92,6 +109,21 @@ for (const style of ["text", "nerd"] as const) {
         expect(text).not.toContain("Next:");
       }
       expect(plain(done({ ...notice, status: undefined }, style)).join("\n")).not.toContain("Next:");
+    });
+
+    // Break: wrapped completion output jumps left when the card is expanded.
+    it("keeps wrapped output aligned at narrow width", () => {
+      const output = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+      const rows = plain(done({ ...notice, output }, style, 28, true));
+      const start = rows.findIndex(row => row.includes("alpha"));
+      const end = rows.findIndex((row, i) => i > start && row.trim() === "▌");
+      expect(start).toBeGreaterThan(0);
+      expect(end).toBeGreaterThan(start + 1);
+      const column = visibleWidth(rows[start].slice(0, rows[start].indexOf("alpha")));
+      for (const row of rows.slice(start + 1, end)) {
+        expect(visibleWidth(row.slice(0, 1 + row.slice(1).search(/\S/u)))).toBe(column);
+      }
+      expect(rows.slice(start, end).join(" ")).toContain("kappa");
     });
 
     // Break: multi-digit badges overflow, truncate their numbers, or misalign the row labels.
@@ -107,6 +139,11 @@ for (const style of ["text", "nerd"] as const) {
         expect(finished.every(row => visibleWidth(row) <= 28)).toBe(true);
         expect(plain(finished).join("\n")).toContain("step 10 of 12");
         expect(plain(finished).join("\n")).toContain("11  Next: check");
+        for (const width of [12, 16, 20]) {
+          const narrowLaunch = launch({ chain: twelve }, [{ name: "step1", agent: "worker", status: "running", task: "check details" }], style, width, expanded);
+          const narrowDone = done({ ...notice, chain: { outcome: "running", step: 10, total: 12, notStarted: ["check"] } }, style, width, expanded);
+          expect([...narrowLaunch, ...narrowDone].every(row => visibleWidth(row) <= width)).toBe(true);
+        }
       }
     });
   });

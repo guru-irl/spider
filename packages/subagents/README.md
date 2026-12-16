@@ -40,7 +40,7 @@ This package does not own:
   this package currently sets a `structuredOutput` value when it builds a
   child's args, so the running code never fills in those env vars.
 - Model catalogs, tiers, and model choice policy. `@spider/models` owns those.
-  This package only adds a provider prefix to a model id it already received.
+  This package applies the resolved defaults to each request.
 
 ## Key modules
 
@@ -65,7 +65,7 @@ This package does not own:
 | `spawn-default.ts` | `defaultSpawner` spawns a detached process group. It gives the child RPC pipes that the parent owns, or ignores stdio in print mode. |
 | `rpc-child.ts` | Implements strict LF-JSONL drainage, prompt and steer acknowledgements, dialog cancellation, settled completion, and abort. |
 | `child-intercom.ts` | Resolves the enabled, installed intercom resources through Pi's public package manager. It does not install missing packages. |
-| `model-resolve.ts` | `qualifyModelProvider` and `listPiModels` add a provider prefix to a bare model id, using pi's list of available models. |
+| `model-resolve.ts` | `assignmentResolver` resolves the worker profile, model and thinking level for dispatch and display. |
 | `intercom.ts` | `sendIntercom` and `mirrorMessage` send a message to another session through the host `pi` runtime and record it in `message_mirror`. |
 | `self-name.ts` | `deriveRunName` makes a short label for a run from its agent, role, and task. |
 | `completion-output.ts` | `latestRunOutput` returns the child's most recent assistant message for a run, for the completion report. Only `actions/run.ts` uses it, and `index.ts` does not re-export it. |
@@ -98,10 +98,10 @@ separately, and defines `registerSubagentActions`.
 | `SUBAGENT_CHILD_ENV`, `SUBAGENT_RUN_ID_ENV`, `SUBAGENT_CHILD_AGENT_ENV`, `SUBAGENT_CHILD_INDEX_ENV`, `SUBAGENT_FANOUT_CHILD_ENV`, `SUBAGENT_ORCHESTRATOR_TARGET_ENV`, `SUBAGENT_INTERCOM_SESSION_NAME_ENV`, `SPIDER_DB_PATH_ENV`, `SPIDER_SESSION_ID_ENV` | The names of the environment variables that the parent passes to the child. |
 | `getPiSpawnCommand`, `resolvePiCliScript`, `resolveWindowsPiCliScript`, `resolvePiPackageRoot`, `findPiPackageRootFromEntry` | Resolve the command that launches `pi` for a child process. |
 | `defaultSpawner` | The real `Spawner`, backed by `child_process`. |
-| `qualifyModelProvider`, `listPiModels`, `ListedModel` | Add a provider prefix to a bare model id, from pi's live list of available models. |
+| `assignmentResolver`, `WORKER_PROFILES` | Resolve one request against the registry, role defaults and parent model. The worker profiles are `regular` and `complex`. |
 | `makeChildReporter`, `attachChildReporter`, `isSubagentChild` | The child-side event hooks described under Key modules. |
 | `sendIntercom`, `mirrorMessage`, `SUBAGENT_RESULT_INTERCOM_EVENT`, `SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT` | The intercom message function and its event names. |
-| `MessageParams`, `PipelineStage`, `RunPipelineArgs` | The message argument schema and the pipeline stage types. The registered run fields are in `SPIDER_PARAMETERS` (`packages/host/src/extension.ts`). Top-level `model` and `thinking` apply to single runs. Tasks, chain and pipeline use per-item fields. |
+| `MessageParams`, `PipelineStage`, `RunPipelineArgs` | The message argument schema and the pipeline stage types. The registered run fields are in `SPIDER_PARAMETERS` (`packages/host/src/extension.ts`). Top-level `profile`, `model` and `thinking` apply to single runs. Tasks, chain and pipeline use per-item fields. |
 
 `index.ts` does not export `latestRunOutput` (`completion-output.ts`),
 `resolveMcpDirectToolNames` or `computeMcpServerHash`
@@ -304,25 +304,11 @@ schema also documents an `{outputs.<as>}` template variable and a per-stage
 
 ### Model resolution
 
-Before spawning, `actions/run.ts` calls `listPiModels(ctx.modelRegistry)` to
-get pi's current list of available models. It then passes any bare model id
-(one with no `/`) through `qualifyModelProvider`. That function matches the id
-against the list. If a match is marked available, it prefixes the id with that
-match's provider. For example, `gpt-6.1-sol` becomes
-`github-copilot/gpt-6.1-sol` if pi lists that provider as available for that
-model. An id that already contains `/` passes through unchanged. This step
-exists because a child pi process resolves a bare id to that family's default
-provider, which may not be authenticated in the child's environment. A startup
-failure is finalized as failed. Exit code zero alone never counts as proof of
-a deliverable. An explicit model wins over configured role defaults. The host
-resolves the shipped role defaults from the available catalog. Workers,
-planners, and researchers use `github-copilot/gpt-6.1-sol:high`, or
-`gpt-6-sol` when 6.1 is not in the catalog. Scouts, digest, self naming, and
-upstream watch use `github-copilot/gpt-6-luna:low`. Reviewers use
-`github-copilot/claude-opus-5.5:high`. Oracle uses Opus at medium thinking.
-Non-Copilot catalogs use the tier fallbacks. Unknown roles, or an empty
-eligible catalog, keep the parent-model fallback. `stripThinkingSuffix` and
-`thinkingFromModel` split off thinking suffixes.
+For harder work, use `agent:"worker"` with `profile:"complex"`. Only workers accept `profile`. The default is `regular`. In a task list, chain or pipeline, put the profile on each worker item, not on the group.
+
+`actions/run.ts` and the host's assignment display use `assignmentResolver`. An explicit model wins. A complex worker uses `models.defaults.worker_complex` if configured. Otherwise it follows the regular worker and reports a fallback when a regular assignment exists. `worker_complex` is a configuration key, not an agent name.
+
+For each key, a nonblank local setting wins over a global setting. The host fills missing role defaults from the available catalog. If no assignment exists, the child inherits the parent model. The resolver qualifies bare IDs using pi's registry, preferring available providers. A qualified ID passes through unchanged.
 
 Thinking accepts the shared ordered levels `off`, `minimal`, `low`, `medium`,
 `high`, `xhigh`, and `max`. Explicit per-item thinking overrides the suffix on
@@ -419,10 +405,7 @@ as a compatibility spelling. It does not send an extra conversational message.
   process writes its own `run_events` rows from inside itself (through
   `attachChildReporter`). Tailing is what brings those rows to the parent's
   live event bus, even while the parent is directly awaiting that run.
-- Model resolution here is unrelated to the tier and catalog system in
-  `@spider/models`. `qualifyModelProvider` and `listPiModels` read pi's own
-  live list of available models and only add a provider prefix to an id
-  chosen elsewhere. They do not pick a model or apply a tier.
+- `@spider/models` selects catalog defaults by tier. `@spider/subagents` applies those defaults and per-request overrides to child launches.
 - `buildPiArgs` handles the structured-output fields on `BuildPiArgsInput` and
   their two env vars. But `buildChildSpawnSpec`, which `Runner` actually
   calls, never supplies a `structuredOutput` value. No caller in this package

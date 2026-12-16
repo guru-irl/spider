@@ -1,6 +1,6 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { paths } from "@spider/db-core";
+import { paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { join, resolve } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { buildActionCtx, default as spiderExtension } from "../extension";
@@ -18,12 +18,15 @@ beforeEach(() => {
   const root = resolve(process.env.SPIDER_TEST_FIXTURE_CHECKOUT!, ".spider/scratch");
   vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
   cwd = mkdtempSync(join(root, "model-policy-"));
+  paths.globalRoot = join(cwd, "global");
+  setGlobalDbPathForTests(join(paths.globalRoot, "spider.db"));
 });
 const originalGlobalRoot = paths.globalRoot;
 const contexts: ReturnType<typeof buildActionCtx>[] = [];
 afterEach(async () => {
   await teardownAllAsync();
   for (const ctx of contexts.splice(0)) for (const db of new Set([ctx.db, ctx.repoDb, ctx.globalDb])) { if (db.raw.open) db.close(); }
+  setGlobalDbPathForTests(null);
   paths.globalRoot = originalGlobalRoot;
   vi.unstubAllEnvs();
   rmSync(cwd, { recursive: true, force: true });
@@ -44,7 +47,6 @@ const models = ["claude-sonnet-5.5", "gpt-5.4", "gpt-6-terra", "gpt-6-luna", "gp
 const registry = { getAll: () => models, getAvailable: () => models };
 
 function toolFixture() {
-  paths.globalRoot = join(cwd, "global");
   let tool: any;
   const pi: any = { registerTool: (t: any) => { if (t.name === "spider") tool = t; }, registerCommand: () => {}, registerMessageRenderer: () => {}, registerRenderer: () => {}, registerShortcut: () => {}, on: () => pi, sendMessage: () => {}, addMessage: () => {} };
   spiderExtension(withPiEvents(pi), hostUnitPorts);
@@ -121,7 +123,7 @@ describe("host model policy", () => {
     { profile: "complex", global: { worker_complex: "" }, local: { worker: "gpt-6-terra:medium" }, source: "local", id: "gpt-6-terra", level: "medium" },
     { profile: "regular", global: { worker: " " }, local: { worker: "" }, source: "default", id: "gpt-6.1-sol", level: "high" },
   ])("skips blank pins and launches the $source $profile assignment", async ({ profile, global, local, source, id, level }) => {
-    const { pi } = toolFixture();
+    const pi = { registerTool() {}, on() {} };
     controlConfig("set", cwd, "models.defaults", global, "global");
     controlConfig("set", cwd, "models.defaults", local);
     const layers = modelDefaultLayers(cwd);
@@ -143,7 +145,6 @@ describe("host model policy", () => {
   });
 
   it("distinguishes unavailable colon IDs from bad suffixes on known models", () => {
-    toolFixture();
     const base = { provider: "other", id: "route" };
     const variant = { ...base, id: "route:free" };
     controlConfig("set", cwd, "models.defaults", { worker: "other/route:free", planner: "unknown/id:v2", oracle: "other/route:bogus" });
@@ -154,13 +155,11 @@ describe("host model policy", () => {
   });
 
   it("reports the automation error message without an Error prefix", () => {
-    toolFixture();
     controlConfig("set", cwd, "auxiliary", { background_review: { provider: "one", model: "two/model" } });
     expect(assignedModels(cwd, registry).errors).toContain("Organism auxiliary provider and qualified model disagree.");
   });
 
   it("does not label parent inheritance as a regular worker fallback", () => {
-    toolFixture();
     const complex = assignedModels(cwd, undefined, "parent/model").assignments[1];
     expect(complex).toMatchObject({ source: "parent", model: "parent/model" });
     expect(complex.fallback).toBeFalsy();
@@ -248,7 +247,6 @@ describe("host model policy", () => {
   });
 
   it("keeps skill review on Luna xhigh and memory review on Luna medium", () => {
-    toolFixture();
     expect(controlConfig("get", cwd, "skills.reviewer.model")).toBe("github-copilot/gpt-6-luna");
     expect(controlConfig("get", cwd, "skills.reviewer.thinking")).toBe("xhigh");
     expect(controlConfig("get", cwd, "memory.reviewer.model")).toBe("github-copilot/gpt-6-luna");
@@ -256,7 +254,6 @@ describe("host model policy", () => {
   });
 
   it("falls back to Luna xhigh for skill review when the configured model is not a string", async () => {
-    toolFixture();
     controlConfig("set", cwd, "skills.reviewer.model", null, "global");
     const handle = { provider: "github-copilot", id: "gpt-6-luna", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } };
     let requestedThinking: unknown;

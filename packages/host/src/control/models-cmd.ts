@@ -4,7 +4,7 @@ import { catalog, resolveRoleDefaults, type ModelEntry, type EnumeratedModel } f
 import { readOrganismConfig } from "@spider/organism";
 import { assignmentResolver } from "@spider/subagents";
 import { backgroundModel, configuredAux, BACKGROUND_THINKING } from "./background-model";
-import { MODEL_ROLES, isAgentModelRole, type ModelAssignment } from "@spider/ui";
+import { MODEL_ROLES, CONFIGURABLE_MODEL_ROLES, type ModelAssignment } from "@spider/ui";
 import { DEFAULTS, configValues, controlConfig, modelDefaultLayers, modelDefaultLayerForEdit, configStateRoot, type ConfigProject } from "../control.js";
 
 function refOf(m: { provider: string; id: string }): string {
@@ -43,8 +43,9 @@ function isKnownRef(ref: string, models: ModelEntry[]): boolean {
  *  spawn time. Known-stale provider prefixes (`copilot/` -> `github-copilot/`) are
  *  normalised first, before validation. */
 export function setModelDefault(cwd: ConfigProject, role: string, ref: string, models: ModelEntry[]): { ok: boolean; error?: string; shadowedBy?: { ref: string; file: string }; errors?: string[] } {
-  if (!MODEL_ROLES.includes(role)) {
-    return { ok: false, error: `unknown role '${role}' (valid: ${MODEL_ROLES.join(", ")})` };
+  if (!CONFIGURABLE_MODEL_ROLES.includes(role)) {
+    const reason = MODEL_ROLES.includes(role) ? `model default '${role}' is not used by Spider` : `unknown role '${role}'`;
+    return { ok: false, error: `${reason} (valid: ${CONFIGURABLE_MODEL_ROLES.join(", ")})` };
   }
   const thinking = thinkingFromModel(ref);
   const base = normalizeStaleProvider(stripThinkingSuffix(ref)!, models);
@@ -133,15 +134,15 @@ export function assignedModels(project: ConfigProject, registry: unknown, parent
   const assignments: ModelAssignment[] = [];
   const agentSources: Record<string, string> = {};
   const byRef = new Map(available.map(entry => [refOf(entry), entry]));
-  for (const role of MODEL_ROLES.filter(isAgentModelRole)) {
-    const { key, model, resolution, markers } = resolve(role === "worker_complex"
+  for (const role of CONFIGURABLE_MODEL_ROLES) {
+    const { key, model, resolution, markers, invalidSuffix } = resolve(role === "worker_complex"
       ? { agent: "worker", profile: "complex" } : { agent: role });
     const source = origins?.[key] ?? (defaults[key] !== undefined ? "default" : "parent");
     const unavailable = !model || !byRef.has(model);
     if (defaults[role] !== undefined) agentSources[role] = source;
     assignments.push({ role, model, source, ...markers, thinking: resolution.effective,
       requested: resolution.requested, supported: resolution.supported, unavailable,
-      invalid: defaults[key] !== undefined && (!model || /\s/.test(model) || (unavailable && model.includes(":"))) });
+      invalid: defaults[key] !== undefined && (!model || /\s/.test(model) || (unavailable && invalidSuffix)) });
   }
 
   const automation = (role: string, model: string, level: unknown, modelKey?: string, thinkingKey?: string) => {
@@ -158,7 +159,7 @@ export function assignedModels(project: ConfigProject, registry: unknown, parent
     try {
       automation("background_review", backgroundModel(aux, available), BACKGROUND_THINKING, aux.sourceKey);
     } catch (error) {
-      errors.push(String(error));
+      errors.push(error instanceof Error ? error.message : String(error));
       assignments.push({ role: "background_review", invalid: true, source: aux.sourceKey ? String(sources[aux.sourceKey] ?? "default") : "default" });
     }
   }

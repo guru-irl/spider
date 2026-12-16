@@ -67,7 +67,7 @@ This package does not do the following, by design:
 | `stats-collect.ts` | `summarizeStats` combines raw row counts and per-model timing samples into a token-savings estimate and per-model totals. |
 | `stats-view.ts` | `renderStats` and `StatsView` show token savings, row counts, and a per-model table. |
 | `insights-view.ts` | `renderInsights` and `InsightsView` show the organism's learning graph as a stats line, a node list, and an edge list. Both lists have a length cap. |
-| `models-model.ts` | Exports `catalogRows`, `resolveDefault`, `MODEL_ROLES` and `ModelThinkingDisplay`. The module groups the model catalog by tier and marks which entries are configured role defaults. |
+| `models-model.ts` | Exports `catalogRows`, `resolveDefault`, `MODEL_ROLES`, `CONFIGURABLE_MODEL_ROLES`, `isAgentModelRole` and `ModelThinkingDisplay`. The module groups the model catalog by tier and marks which entries are configured role defaults. |
 | `models-view.ts` | `renderAssignments` aligns agent and automation assignments and expands to show provider references, sources and supported levels. `renderModels` still displays saved catalog results. |
 | `config-schema.ts` | Exports `CONFIG_SCHEMA`, `createConfigSchema`, `getField` and `coerce`. These define the declarative schema, with reviewer thinking enums that host injects, and convert strings to typed values with min, max and enum checks. |
 | `config-model.ts` | Exports `buildConfigModel` and `readPath`. The module resolves each field's current value against a config object. It checks the flat dotted key first, then falls back to walking the nested object. |
@@ -147,7 +147,7 @@ The exports below come from `packages/ui/src/index.ts`.
 | `summarizeStats`, `StatsInput`, `StatsSummary`, `ModelStatRow` | Pure stats aggregation and the token-savings estimate. |
 | `renderStats`, `StatsView` | The stats body, and a component wrapper that caches it by width. |
 | `renderInsights`, `InsightsView`, `InsightGraphView` | The learning-graph body and its wrapper. |
-| `catalogRows`, `resolveDefault`, `MODEL_ROLES`, `CatalogRow`, `TierGroup`, `ModelThinkingDisplay` | Groups the model catalog and resolves role defaults. |
+| `catalogRows`, `resolveDefault`, `MODEL_ROLES`, `CONFIGURABLE_MODEL_ROLES`, `isAgentModelRole`, `CatalogRow`, `TierGroup`, `ModelThinkingDisplay` | Groups the model catalog and resolves role defaults. |
 | `renderModels`, `ModelsView` | The model catalog body and its wrapper. |
 | `CONFIG_SCHEMA`, `createConfigSchema`, `getField`, `coerce`, `ConfigField`, `ConfigGroup`, `ConfigFieldType` | The config schema and value conversion. |
 | `buildConfigModel`, `readPath`, `ConfigFieldRow`, `ConfigGroupModel` | Resolves current config values against the schema. |

@@ -3,7 +3,7 @@ export const SPIDER_BLOCK_END = "<!-- spider:end -->";
 
 export const SPIDER_BLOCK_BODY = `# spider (managed — do not edit inside the markers)
 
-Spider rewrites this block on upgrade; put notes outside the markers.
+Upgrades replace this block. Keep notes outside it.
 
 Spider replaces \`pi-subagents\`, \`context-mode\` (\`ctx_*\`), and standalone todo tools with a shared DB.
 
@@ -49,11 +49,10 @@ Prefer \`spider\` verbs over raw built-ins:
 - \`spider run\` — dispatch subagents (single / chain / parallel / pipeline,
   always async). Use one or two words describing the job (e.g. fresh-weights),
   or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
-  Use Spider's configured role defaults, not model names from memory. For harder
-  work use \`agent:"worker"\` with \`profile:"complex"\`; regular is the default.
-  Omit \`model\` and \`thinking\` unless the user requests an override. Put profiles
-  and overrides on each task, chain step or pipeline stage. Inspect assignments
-  with \`spider control models\`.
+  Use configured roles, not model names from memory (\`spider control models\`). For harder work use
+  \`agent:"worker"\` with \`profile:"complex"\` (default: regular). Omit \`model\`
+  and \`thinking\` unless the user asks. Put profiles and overrides on each
+  task, chain step or pipeline stage.
   Answer a waiting child by run ID with \`spider message\`.
   Only completion sends \`spider.subagent_done\`.
   For multi-phase work use
@@ -85,9 +84,8 @@ or when you discover the task's premise is wrong. Escalating is not failure; sil
 
 Memory is **DB-as-truth**. Use \`spider remember\` to store structured truths
 that **link to** a file/skill — never duplicate a document or commit history.
-Every remember needs a \`justification\`: why the fact stays true and useful after this task,
-how it helps other agents, and why its scope is correct (global
-only if true in every repo, otherwise repo). A reviewer checks durability, overlap, and scope; task-only facts belong in chat.
+Give a \`justification\`: why it stays useful, who benefits and why this scope.
+A reviewer checks durability, overlap and scope. Keep task-only facts in chat.
 If review fails, the write is stored as requested and marked \`review skipped\`.
 Categories: preference, convention, tool-quirk, failure, correction, insight.
 Background/\`[auto]\` writes are **staged and fail-closed**; approve or reject via

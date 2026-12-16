@@ -1,5 +1,5 @@
-import { visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
-import { cardDetailIndent } from "@spider/ui";
+import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { cardDetailIndent, type Component } from "@spider/ui";
 import type { registerCompaction } from "./compaction/index.js";
 
 type ContextReport = ReturnType<ReturnType<typeof registerCompaction>>;

@@ -4,13 +4,14 @@ import { paths } from "@spider/db-core";
 import { join, resolve } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { buildActionCtx, default as spiderExtension } from "../extension";
-import { controlConfig } from "../control";
+import { assignedModels } from "../control/models-cmd";
+import { controlConfig, modelDefaultLayers } from "../control";
 import { skillReviewOptions } from "../skill-reviewer";
 import { renderSpiderResult } from "../render-result";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { makeRunHandler, teardownAllAsync } from "@spider/subagents";
 import { ROLE_POLICY } from "@spider/models";
-import { MODEL_ROLES } from "@spider/ui";
+import { isAgentModelRole, MODEL_ROLES } from "@spider/ui";
 
 let cwd: string;
 beforeEach(() => {
@@ -48,6 +49,22 @@ function toolFixture() {
   const pi: any = { registerTool: (t: any) => { if (t.name === "spider") tool = t; }, registerCommand: () => {}, registerMessageRenderer: () => {}, registerRenderer: () => {}, registerShortcut: () => {}, on: () => pi, sendMessage: () => {}, addMessage: () => {} };
   spiderExtension(withPiEvents(pi), hostUnitPorts);
   return { tool, pi };
+}
+
+function captureLaunches(ctx: ReturnType<typeof buildActionCtx>, profile: string) {
+  const launches: string[][] = [];
+  const handler = makeRunHandler({ spawner: spec => {
+    launches.push(spec.argv);
+    return { kill() {}, detach() {}, wait: async () => ({ exitCode: 0, result: "done" }) };
+  } });
+  async function run(thinking?: string) {
+    let finished!: () => void;
+    const done = new Promise<void>(resolve => { finished = resolve; });
+    const result = await handler({ agent: "worker", profile, task: "compare", thinking }, { ...ctx, pi: { sendMessage: finished } });
+    await done;
+    return result;
+  }
+  return { launches, run };
 }
 
 describe("host model policy", () => {
@@ -99,6 +116,69 @@ describe("host model policy", () => {
     expect(text).not.toContain("AUTOMATION");
   });
 
+  it.each([
+    { profile: "complex", global: { worker_complex: "gpt-5.4:low" }, local: { worker_complex: " " }, source: "global", id: "gpt-5.4", level: "low" },
+    { profile: "complex", global: { worker_complex: "" }, local: { worker: "gpt-6-terra:medium" }, source: "local", id: "gpt-6-terra", level: "medium" },
+    { profile: "regular", global: { worker: " " }, local: { worker: "" }, source: "default", id: "gpt-6.1-sol", level: "high" },
+  ])("skips blank pins and launches the $source $profile assignment", async ({ profile, global, local, source, id, level }) => {
+    const { pi } = toolFixture();
+    controlConfig("set", cwd, "models.defaults", global, "global");
+    controlConfig("set", cwd, "models.defaults", local);
+    const layers = modelDefaultLayers(cwd);
+    const { assignments, errors } = assignedModels(cwd, registry);
+    const row = assignments[profile === "complex" ? 1 : 0];
+    const model = `github-copilot/${id}`;
+    expect(errors.join("\n")).toContain("invalid models.defaults.worker");
+    expect(row).toMatchObject({ source, model, thinking: level });
+    expect(!!row.fallback).toBe(profile === "complex" && source === "local");
+    expect(Object.values(layers.defaults).every(ref => ref.trim())).toBe(true);
+    const ctx = buildActionCtx(pi, { action: "run" }, "blank", cwd, undefined, registry);
+    contexts.push(ctx);
+    const { launches, run } = captureLaunches(ctx, profile);
+    await run();
+    for (const [flag, value] of [["--model", model], ["--thinking", level]]) {
+      const index = launches[0].indexOf(flag);
+      expect(launches[0].slice(index, index + 2)).toEqual([flag, value]);
+    }
+  });
+
+  it("distinguishes unavailable colon IDs from bad suffixes on known models", () => {
+    toolFixture();
+    const base = { provider: "other", id: "route" };
+    const variant = { ...base, id: "route:free" };
+    controlConfig("set", cwd, "models.defaults", { worker: "other/route:free", planner: "unknown/id:v2", oracle: "other/route:bogus" });
+    const { assignments } = assignedModels(cwd, { ...registry, getAll: () => [...models, base, variant] });
+    for (const role of ["worker", "planner", "oracle"]) {
+      expect(assignments.find(row => row.role === role)).toMatchObject({ unavailable: true, invalid: role === "oracle" });
+    }
+  });
+
+  it("reports the automation error message without an Error prefix", () => {
+    toolFixture();
+    controlConfig("set", cwd, "auxiliary", { background_review: { provider: "one", model: "two/model" } });
+    expect(assignedModels(cwd, registry).errors).toContain("Organism auxiliary provider and qualified model disagree.");
+  });
+
+  it("does not label parent inheritance as a regular worker fallback", () => {
+    toolFixture();
+    const complex = assignedModels(cwd, undefined, "parent/model").assignments[1];
+    expect(complex).toMatchObject({ source: "parent", model: "parent/model" });
+    expect(complex.fallback).toBeFalsy();
+  });
+
+  it("refuses inert assignments without rewriting saved defaults", async () => {
+    const { tool } = toolFixture();
+    const saved = { digest: "legacy/model", worker: "existing/model" };
+    controlConfig("set", cwd, "models.defaults", saved, "global");
+    for (const key of ["digest", "self_name", "upstream_watch"]) {
+      const args = { action: "control", command: "models", op: "set", key, value: expected.worker };
+      const result = await tool.execute(key, args, undefined, undefined, { cwd, sessionId: "inert", modelRegistry: registry });
+      expect(result.details).toMatchObject({ ok: false, error: expect.stringContaining(key) });
+      expect(result.details.error).toMatch(/unused|not used|no .*consumer/i);
+    }
+    expect(modelDefaultLayers(cwd).global).toEqual(saved);
+  });
+
   it("matches the local complex worker launch, clamps thinking and expands only assigned refs", async () => {
     const { tool, pi } = toolFixture();
     const input = { cwd, sessionId: "profiles", modelRegistry: registry };
@@ -114,18 +194,7 @@ describe("host model policy", () => {
       expect(JSON.stringify(result)).not.toContain("gpt-5.4");
       const ctx = buildActionCtx(pi, { action: "run" }, "profiles", cwd, undefined, registry);
       contexts.push(ctx);
-      const launches: string[][] = [];
-      const handler = makeRunHandler({ spawner: spec => {
-        launches.push(spec.argv);
-        return { kill() {}, detach() {}, wait: async () => ({ exitCode: 0, result: "done" }) };
-      } });
-      async function run(thinking?: string) {
-        let finished!: () => void;
-        const done = new Promise<void>(resolve => { finished = resolve; });
-        const result = await handler({ agent: "worker", profile: "complex", task: "compare", thinking }, { ...ctx, pi: { sendMessage: finished } });
-        await done;
-        return result;
-      }
+      const { launches, run } = captureLaunches(ctx, "complex");
       expect((await run()).details.run).toMatchObject({ agent: "worker", model: row.model, thinking: row.thinking });
       expect(launches[0]).toEqual(expect.arrayContaining(["--model", row.model, "--thinking", row.thinking]));
       const override = await run("low");
@@ -206,7 +275,8 @@ describe("host model policy", () => {
     } finally { controlConfig("unset", cwd, "skills.reviewer.model", undefined, "global"); }
   });
 
-  it("offers exactly the shipped model-policy roles in the config UI", () => {
+  it("keeps profile and internal keys out of the agent list", () => {
+    expect(MODEL_ROLES.filter(isAgentModelRole)).toEqual(["worker", "reviewer", "planner", "researcher", "oracle", "scout", "watcher"]);
     expect(new Set(MODEL_ROLES)).toEqual(new Set([...Object.keys(ROLE_POLICY), "worker_complex"]));
   });
 });

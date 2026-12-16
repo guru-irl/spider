@@ -24,7 +24,7 @@ import type { RuntimeTarget, RemoteResult } from '../../../herdr/src/contracts.j
 const binary = process.env.SPIDER_HERDR_HC_BINARY || join(homedir(), '.local/bin/hc');
 const real = process.env.SPIDER_HERDR_E2E === '1' && await access(binary).then(() => true, () => false);
 if (!real) console.info('SKIP real exit-evidence proof: requires hc and SPIDER_HERDR_E2E=1; isolated cores only, no app');
-async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' | 'slow-observable' = 'conflict', callLatencyMs = 0) {
+async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' | 'slow-observable' = 'conflict', callLatencyMs = 0, controlledRelease = false) {
   const delayedReceipt = kind === 'delayed-receipt', slowObservable = kind === 'slow-observable';
   let restoreDeadline = () => {};
   // A complete receipt must not settle a tool before the monitor compares it to native exit evidence.
@@ -34,6 +34,11 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
   let source: ReturnType<typeof createHerdrDataSource> | undefined;
   let release!: () => void, seen!: () => void, collected!: () => void;
   const evidenceGate = new Promise<void>(r => { release = r; }), evidenceSeen = new Promise<void>(r => { seen = r; }), toolCollected = new Promise<void>(r => { collected = r; });
+  let allowRelease!: () => void, releaseEntered!: () => void, collectorEntered!: () => void;
+  const releaseGate = new Promise<void>(r => { allowRelease = r; });
+  const releaseStarted = new Promise<void>(r => { releaseEntered = r; });
+  const collectorStarted = new Promise<void>(r => { collectorEntered = r; });
+  let releaseAcknowledged = false;
   let executing: ReturnType<typeof runExec> | undefined;
   let receiptVisible = !delayedReceipt, intervalExpired = false, collectionIntervals = 0;
   const receiptReads: { durationMs: number; nativeFinished: boolean }[] = [];
@@ -45,6 +50,14 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
       h.localEnv.NODE_OPTIONS = h.remoteEnv.NODE_OPTIONS = `--import=${preload}`;
     }
     await h.start(); vi.stubEnv('SPIDER_GLOBAL_ROOT', h.directories.global); vi.stubEnv('HC_TERMINAL_ID', '');
+    if (controlledRelease) {
+      const fileWrite = h.hc.fileWrite.bind(h.hc);
+      h.hc.fileWrite = async (...args) => {
+        if (!args[1].endsWith('/release.json')) return fileWrite(...args);
+        releaseEntered(); await releaseGate;
+        await fileWrite(...args); releaseAcknowledged = true;
+      };
+    }
     const file = join(h.directories.global, 'herdr/config.json'); await mkdir(join(file, '..'), { recursive: true });
     const config = parseHerdrConfig({ enabled: true, app: { binary: h.appBinary, home: h.directories.app }, core: { binary: h.hcBinary, config: join(h.localEnv.XDG_CONFIG_HOME!, 'herdr-core/config.toml') },
       agentDirectory: h.directories.agent, globalRoot: h.directories.global, shellRc: join(h.root, 'shellrc'), spaces: [], machines: [{ name: 'remote.invalid', nodePath: process.execPath, runtime: { directory: join(h.directories.remote, 'runtime'), cwd: null, commands: {} } }] });
@@ -67,7 +80,7 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
         return { ...launch, program: { ...launch.program, argv: [process.execPath, '-e', 'const child=require("node:child_process").spawn(process.execPath,process.argv.slice(1),{stdio:"inherit"}); child.on("exit",()=>{process.exitCode=0});', runtimePath, join(job.remoteDirectory, 'request.json')] } };
       },
       collect: async job => {
-        if (slowObservable) await evidenceGate;
+        if (slowObservable) { collectorEntered(); await evidenceGate; }
         const readStartedAt = Date.now(), nativeFinished = 'originalFinish' in job && job.originalFinish !== null;
         const logs = await output!.outputCollector.collect(job);
         if (slowObservable && logs.complete) receiptReads.push({ durationMs: Date.now() - readStartedAt, nativeFinished });
@@ -91,6 +104,33 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
     executing = runExec({ language: 'shell', code: (slowObservable ? `while [ ! -f '${exitFile}' ]; do sleep 0.1; done; ` : 'sleep 0.2; ') + 'printf "conflict-output\\n"; exit 23', on: target.on }, { cwd: h.root, remote, owner: h.owner! });
     const store = createJobStore(journalRoot, h.owner!.sessionId);
     if (slowObservable) {
+      if (controlledRelease) {
+        const premature = executing.then(() => { throw new Error('Command settled before release observation'); });
+        await Promise.race([releaseStarted, premature]);
+        const waiting = (await store.read()).jobs[0];
+        expect(waiting.phase.kind).toBe('waiting-for-pane');
+        if (waiting.phase.kind !== 'waiting-for-pane') throw new Error('Expected the original terminal before release');
+        expect(await h.hc.get(waiting.phase.address)).toMatchObject({ state: 'live' });
+        expect(releaseAcknowledged).toBe(false);
+        // Reproduce the old setup deadline while the original terminal is still live.
+        if (callLatencyMs === 150) {
+          const before = Date.now();
+          let failed: unknown;
+          try { await expect.poll(async () => (await store.read()).jobs[0]?.phase.kind, { timeout: 5000 }).toBe('running'); }
+          catch (error) { failed = error; }
+          expect(String(failed)).toContain('waiting-for-pane');
+          console.info('Pre-release poll expired with a live terminal after', Date.now() - before, 'ms');
+          expect((await store.read()).jobs[0]?.phase.kind).toBe('waiting-for-pane');
+          expect(await h.hc.get(waiting.phase.address)).toMatchObject({ state: 'live' });
+        }
+        allowRelease();
+        await Promise.race([collectorStarted, premature]);
+        expect(releaseAcknowledged).toBe(true);
+        const running = (await store.read()).jobs[0];
+        expect(running.phase.kind).toBe('running');
+        if (running.phase.kind !== 'running') throw new Error('Command stopped before collection');
+        expect(await h.hc.get(running.phase.address)).toMatchObject({ state: 'live' });
+      }
       await expect.poll(async () => (await store.read()).jobs[0]?.phase.kind, { timeout: 5000 }).toBe('running');
       await expect.poll(() => collectionIntervals, { timeout: 5000 }).toBeGreaterThanOrEqual(2);
       expect(intervalExpired).toBe(true);
@@ -145,7 +185,7 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
     await writeFile(resolve(`.spider/scratch/fx5-exit-${mode}-evidence.json`), JSON.stringify({ localSocket: h.localSocket, remoteSocket: h.remoteSocket, result, journal, feed: decoded }, null, 2));
   } finally {
     try {
-      restoreDeadline(); receiptVisible = true; release(); await writeFile(exitFile, 'exit'); await jobs?.reconcile(); await executing?.catch(() => {}); source?.dispose(); await jobs?.shutdown('reload'); output?.dispose(); vi.unstubAllEnvs(); await h.close();
+      restoreDeadline(); receiptVisible = true; allowRelease(); release(); await writeFile(exitFile, 'exit'); await jobs?.reconcile(); await executing?.catch(() => {}); source?.dispose(); await jobs?.shutdown('reload'); output?.dispose(); vi.unstubAllEnvs(); await h.close();
       expect(await h.remainingOwnedResources()).toEqual([]);
     } finally { restoreTransport?.(); }
   }
@@ -155,7 +195,7 @@ it('a plain local command keeps its pre-fix result text byte-identical', async (
   expect(Buffer.from(result.text)).toEqual(Buffer.from('local exact\n\n[stderr]\ndiagnostic\n'));
 });
 it('fake: a healthy observable command outlives the collection bound and returns its actual exit', () => prove('fake', 'slow-observable'), 45000);
-it.each([60, 150])('fake: a healthy command returns exit 23 with %i ms extra per CLI call', latency => prove('fake', 'slow-observable', latency), 45000);
+it.each([60, 150])('fake: a healthy command returns exit 23 with %i ms extra per CLI call', latency => prove('fake', 'slow-observable', latency, true), 45000);
 it.skipIf(!real)('real hc: a healthy observable command outlives the collection bound and returns its actual exit', () => prove('hc', 'slow-observable'), 60000);
 it('fake: a native exit waits for delayed receipt collection before reporting exit 23', () => prove('fake', 'delayed-receipt'), 45000);
 it.skipIf(!real)('real hc: a native exit waits for delayed receipt collection before reporting exit 23', () => prove('hc', 'delayed-receipt'), 60000);

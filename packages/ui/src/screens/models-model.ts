@@ -7,7 +7,7 @@ const MODEL_ROLE_KIND: Record<string, "agent" | "profile" | "internal"> = {
 };
 export const MODEL_ROLES: string[] = Object.keys(MODEL_ROLE_KIND);
 
-export const CONFIGURABLE_MODEL_ROLES = MODEL_ROLES.filter(role => MODEL_ROLE_KIND[role] !== "internal");
+export const CONFIGURABLE_MODEL_ROLES: string[] = MODEL_ROLES.filter(role => MODEL_ROLE_KIND[role] !== "internal");
 
 export function isAgentModelRole(role: string): boolean {
   return MODEL_ROLE_KIND[role] === "agent";

@@ -11,7 +11,7 @@ const number = (value: unknown): number | null =>
 function shortCount(value: number | null): string {
   if (value === null) return "unknown";
   if (value < 1000) return String(value);
-  const [divisor, suffix, digits] = value < 1_000_000 ? [1000, "k", 1] as const : [1_000_000, "M", 2] as const;
+  const [divisor, suffix, digits] = value < 999_950 ? [1000, "k", 1] as const : [1_000_000, "M", 2] as const;
   return `${Number((value / divisor).toFixed(digits))}${suffix}`;
 }
 

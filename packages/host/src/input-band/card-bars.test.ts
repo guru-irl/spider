@@ -55,6 +55,14 @@ describe("solid tool title pills", () => {
   }
   const execCard = (outputPad = 1) => spiderCard({ action: "exec", code: "true" }, outputPad);
 
+  it("paints a cancelled chain launch title warning and labels the step", () => {
+    const card = spiderCard({ action: "run", chain: [{ name: "build" }, { name: "check" }] }, 1, "text");
+    update(card, { runs: [{ name: "build", agent: "worker", status: "cancelled" }] });
+    const rows = card.render(64);
+    expectTitle(rows, "warning", "◆  run");
+    expect(rows.map(stripTerminalSequences).join("\n")).toContain("build · worker · cancelled");
+  });
+
   function jobCard(details?: object, content = "Original notice for the agent.") {
     return new CustomMessageComponent({ role: "custom", customType: "spider.job_done", content, display: true, timestamp: 0, details },
       withClickExpansion((message, options) => renderJobDone(message, options, theme, "nerd")));
@@ -394,10 +402,15 @@ describe("transcript card bars", () => {
   });
   it.each([
     ["done", "running", "success"], ["done", "complete", "success"],
-    ["done", "stopped", "error"], ["failed", "stopped", "error"], ["cancelled", "stopped", "error"],
+    ["done", "stopped", "error"], ["failed", "stopped", "error"], ["cancelled", "stopped", "warning"],
   ] as const)("paints chain step %s with chain %s", (status, outcome, color) => {
     const details = { status, agent: "worker", chain: { outcome, step: 1, total: 2, notStarted: ["next"] } };
     check(renderSubagentDone({ details }, {}, theme, "text").render(64), color);
+  });
+  it("paints a cancelled chain launch warning, without changing parallel runs", () => {
+    const card = tool("spider", { action: "run", chain: [{ agent: "worker" }, { agent: "worker" }] });
+    update(card, { runs: [{ status: "cancelled" }, { status: "pending" }] });
+    check(card.render(64), "warning");
   });
   it.each([
     [["running"], "dim"], [["done"], "success"], [["failed"], "error"],

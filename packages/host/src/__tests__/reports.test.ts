@@ -99,6 +99,58 @@ it('requires acknowledged remote delivery and never falls back to a local post',
   expect(JSON.parse((await cli(['list'])).out)).toEqual([]);
 });
 
+it.each(['html', 'HTM'])('accepts UTF-8 %s at the 2 MiB boundary locally and remotely', async extension => {
+  const { root, args, session, cli } = fixture();
+  const path = `page.${extension}`;
+  const bytes = Buffer.concat([Buffer.alloc(2 * 1024 * 1024 - 3, 0x61), Buffer.from('€')]);
+  writeFileSync(join(root, path), bytes);
+  const { id } = await postReport({ ...args, path }, session);
+  expect(JSON.parse((await cli(['list'])).out)).toMatchObject([{ id, app: 'Firefox', unread: true }]);
+  expect(readFileSync(join(root, 'reports', id, `report.${extension.toLowerCase()}`)).equals(bytes)).toBe(true);
+  const deliver = vi.fn<NonNullable<ReportAdapters['deliver']>>().mockResolvedValue('published');
+  await expect(postReport({ ...args, path }, { ...session, remote: true }, { deliver })).resolves.toEqual({ id });
+  expect(deliver).toHaveBeenCalledTimes(1);
+  expect(deliver.mock.calls[0]![0].id).toBe(id);
+  expect(deliver.mock.calls[0]![0].bytes.equals(bytes)).toBe(true);
+});
+
+it.each([
+  ['html', 'oversized'], ['HTM', 'oversized'],
+  ['html', 'invalid byte'], ['HTM', 'invalid byte'],
+  ['html', 'truncated sequence'], ['HTM', 'truncated sequence'],
+])('rejects %s with %s before local or remote publication', async (extension, problem) => {
+  const { root, args, session, cli } = fixture();
+  const path = `page.${extension}`;
+  const bytes = problem === 'oversized' ? Buffer.alloc(2 * 1024 * 1024 + 1, 0x61)
+    : problem === 'invalid byte' ? Buffer.from([0xff]) : Buffer.from([0x61, 0xc3]);
+  writeFileSync(join(root, path), bytes);
+  const deliver = vi.fn<NonNullable<ReportAdapters['deliver']>>().mockResolvedValue('published');
+  for (const remote of [false, true]) {
+    await expect(postReport({ ...args, path }, { ...session, remote, toolCallId: `invalid-${remote}` }, { deliver }))
+      .rejects.toThrow(problem === 'oversized' ? /HTML.*2 MiB/i : /HTML.*UTF-8/i);
+  }
+  expect(deliver).not.toHaveBeenCalled();
+  expect(JSON.parse((await cli(['list'])).out)).toEqual([]);
+});
+
+it.each(['txt', 'md'])('keeps the 8 MiB boundary for %s files', async extension => {
+  const { root, args, session, cli } = fixture();
+  const path = `large.${extension}`;
+  writeFileSync(join(root, path), Buffer.from([0xff]));
+  truncateSync(join(root, path), 8 * 1024 * 1024);
+  const { id } = await postReport({ ...args, path }, session);
+  expect(JSON.parse((await cli(['list'])).out)).toMatchObject([{ id, app: 'Zed' }]);
+  const deliver = vi.fn<NonNullable<ReportAdapters['deliver']>>().mockResolvedValue('published');
+  await expect(postReport({ ...args, path }, { ...session, remote: true }, { deliver })).resolves.toEqual({ id });
+  expect(deliver.mock.calls[0]![0].bytes).toHaveLength(8 * 1024 * 1024);
+  expect(deliver.mock.calls[0]![0].bytes[0]).toBe(0xff);
+  truncateSync(join(root, path), 8 * 1024 * 1024 + 1);
+  for (const remote of [false, true]) {
+    await expect(postReport({ ...args, path }, { ...session, remote, toolCallId: 'over-limit' }, { deliver })).rejects.toThrow(/8 MiB/);
+  }
+  expect(deliver).toHaveBeenCalledTimes(1);
+});
+
 it('rejects invalid inputs, non-regular and oversized files and invalid open requests', async () => {
   const { args, session, source, root, cli, launch } = fixture();
   mkdirSync(join(root, 'folder.txt'));

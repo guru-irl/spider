@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -27,6 +28,7 @@ interface ReportSession {
 }
 
 const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id);
 const supported = (ext: unknown): ext is Extension => ext === '.md' || ext === '.txt' || ext === '.html' || ext === '.htm';
@@ -101,9 +103,12 @@ export async function postReport(args: SpiderArgs, session: ReportSession, adapt
     try { if (await record(root, id)) return { id }; }
     catch { throw new Error('Could not read the report catalog.'); }
   }
-  const bytes = await readRegular(file, MAX_BYTES).catch(() => {
-    throw new Error('Choose a regular, readable report file of at most 8 MiB.');
+  const html = extension === '.html' || extension === '.htm';
+  const bytes = await readRegular(file, html ? MAX_HTML_BYTES : MAX_BYTES).catch(() => {
+    throw new Error(html ? 'Choose a regular, readable HTML report file of at most 2 MiB.'
+      : 'Choose a regular, readable report file of at most 8 MiB.');
   });
+  if (html && !isUtf8(bytes)) throw new Error('HTML reports must be encoded as valid UTF-8.');
   let space: string | null = null;
   try { space = await session.space(); } catch { /* No placement: show only under All. */ }
   const data: RecordData = { id, title: args.title.trim(), agent: label(session.agent) ? session.agent.trim() : 'Pi',

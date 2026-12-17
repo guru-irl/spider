@@ -416,7 +416,7 @@ export const SPIDER_PARAMETERS = {
     requests: { type: "array", items: { type: "object", properties: { url: { type: "string" }, source: { type: "string" } }, required: ["url"] }, description: "fetch: batch of {url, source?} requests; when supplied, replaces the single url/source request." },
     ttl: { type: "number", description: "fetch: cache lifetime in milliseconds (24 h default); force bypasses this TTL." },
     source: { type: "string", description: "Source label for action 'index'/'fetch'." },
-    path: { type: "string", description: "File/dir path for action 'index'/'exec_file'. report post: regular .md/.txt/.html/.htm file up to 8 MiB, relative to the session or absolute." },
+    path: { type: "string", description: "File/dir path for action 'index'/'exec_file'. report post: regular .md/.txt file up to 8 MiB, or UTF-8 .html/.htm file up to 2 MiB, relative to the session or absolute." },
     // import
     sessions: { type: "array", items: { type: "string" }, description: "import: session transcript file paths; used when session is absent." },
     select: { type: "object", properties: { project: { type: "string" }, all: { type: "boolean" }, since: { type: "number" }, glob: { type: "string" } }, description: "import: select local pi session transcripts by project path (default cwd); all replaces project and searches all projects. since is an epoch timestamp in milliseconds: include files modified at or after it. glob is a path substring. Filters combine (AND); used when session and sessions are absent." },

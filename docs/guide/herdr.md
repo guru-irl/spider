@@ -648,7 +648,11 @@ The panel is hidden by default. Click a button on the right rail to open its pan
 
 Open **Reports** to see reports from the current Herdr space, newest first. Select **All** to include other spaces and reports without a space. A dot marks each unread report.
 
-Click anywhere on a row, or focus it and press Enter or Space, to open the report in the app named on the row. Markdown opens in Zed and HTML opens in Firefox. Opening a report marks it as read.
+An agent can use the `spider` tool with `action: "report"`, `op: "post"`, a title, and a file path. Markdown (`.md`) and text (`.txt`) files can be up to 8 MiB. HTML files (`.html` or `.htm`) must be valid UTF-8 and can be up to 2 MiB. These limits include the stated size.
+
+Click anywhere on a row, or focus it and press Enter or Space, to open the report in the app named on the row. Markdown and text open in Zed. HTML opens in Firefox through a confirmed preview. A successful open marks the report as read.
+
+HTML previews expire after 7 days. If a preview is unavailable or expired, the report stays in the list and an unread report stays unread. Confirm a fresh preview and try again.
 
 ### Notifications
 

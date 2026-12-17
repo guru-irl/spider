@@ -86,7 +86,10 @@ export default class Reports extends View {
   }
   report({ row, time }) {
     const t = theme(), pill = identityPill(row.agent, t), pending = this.opening.has(row.id);
-    const label = `${row.title}, ${row.agent}, ${time}${row.unread ? ', unread' : ''}, open in ${row.app}`;
+    const failure = this.failed.has(row.id) ? row.app === 'Firefox'
+      ? 'Preview unavailable or expired. Confirm a fresh preview and try again.'
+      : `Could not open in ${row.app}. Try again.` : '';
+    const label = `${row.title}, ${row.agent}, ${time}${row.unread ? ', unread' : ''}, open in ${row.app}${failure ? `, ${failure}` : ''}`;
     const body = h_flex().id(`report-${row.id}`).flex_none().min_w(0).items_start().gap(6).py(10).pr(6)
       .border_b(1).border_color('#3a3a3d')
       .child(div().w(5).flex_none().mt(5).when(row.unread, el => el.child(div().id(`report-unread-${row.id}`).size(4).rounded_full().bg(t.foreground))))
@@ -101,7 +104,7 @@ export default class Reports extends View {
             .child(italicName(TextView, `report-agent-${row.id}`, row.agent, pill?.text ?? t.foreground).truncate()))
           .child(div().flex_1())
           .child(div().flex_none().text_color(MUTED).child(pending ? 'Opening…' : `${row.app} ↗`)))
-        .when(this.failed.has(row.id), el => el.child(div().text_color(MUTED).child(`Could not open in ${row.app}. Try again.`))));
+        .when(Boolean(failure), el => el.child(div().text_color(MUTED).child(failure))));
     return pending ? body.accessibility_label(`Opening ${row.title}`) : control(body, label, cx => this.open(row.id, cx));
   }
   render(cx) {

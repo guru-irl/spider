@@ -112,6 +112,20 @@ it('distinguishes empty and failed reads, keeps unread on open failure and lets 
   const empty = mount([]); await empty.drain(); empty.click('reports-all'); expect(text(empty.render())).toContain('No reports yet.');
 });
 
+it('explains an unavailable HTML preview without losing the unread report and allows retry', async () => {
+  const s = mount([{ ...row, title: 'report.html', app: 'Firefox' }]); await s.drain();
+  s.state.fail = 'open'; s.click('report-r-1'); await s.drain();
+  expect(s.find('report-unread-r-1')).toBeDefined();
+  expect(text(s.render())).toContain('Preview unavailable or expired. Confirm a fresh preview and try again.');
+  expect(s.find('report-r-1').styles.accessibility_label[0]).toContain('Preview unavailable or expired');
+  expect(text(s.render())).not.toContain('private detail');
+  s.tick(); await s.drain();
+  expect(s.find('report-r-1')).toBeDefined(); expect(s.find('report-unread-r-1')).toBeDefined();
+  s.state.fail = ''; s.key('report-r-1'); await s.drain();
+  expect(s.find('report-unread-r-1')).toBeUndefined();
+  expect(text(s.render())).not.toContain('Preview unavailable or expired. Confirm a fresh preview and try again.');
+});
+
 it('keeps the read marker when an older list response arrives after opening', async () => {
   const s = mount([row]); await s.drain();
   let finish!: () => void;

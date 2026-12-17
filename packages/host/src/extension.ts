@@ -1412,10 +1412,11 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   registerAction("status", decisionHandler);
   registerAction("report", async (args, ctx) => {
     const agent = (pi as unknown as ExtensionAPI).getSessionName?.() || sessionTargetName(ctx.sessionId);
+    const remote = process.platform !== "darwin" || readRoamMachineRole(ctx.globalDb, paths.globalRoot) === "box";
     return executeReportPost(args, {
       root: paths.globalRoot, sessionId: ctx.sessionId, toolCallId: ctx.toolCallId,
       cwd: ctx.injectionCwd ?? ctx.cwd, agent,
-      remote: process.platform !== "darwin" || readRoamMachineRole(ctx.globalDb, paths.globalRoot) === "box",
+      remote, owner: remote ? herdr?.owner() : null,
       space: async () => herdr?.ownerSpace?.(ctx.sessionId) ?? null,
     }, ports.reports ?? createReportOutbox(homedir()));
   });

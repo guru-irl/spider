@@ -12,11 +12,10 @@ import spiderExtension from '../extension.js';
 import { createHostSessionFixture, hostUnitPorts } from './fixtures/pi-events.js';
 import { createReportOutbox, executeReportPost, postReport, reportCatalog } from '../reports.js';
 
-// The action test has no mounted terminal; neither application startup nor
-// project discovery is part of the report contract.
+// Supply only the mounted owner, not a terminal or a placement lookup.
 vi.mock('../herdr/mount.js', async importOriginal => ({
   ...await importOriginal<typeof import('../herdr/mount.js')>(),
-  mountHerdr: () => ({ enabled: () => false, execution: () => ({}), ownerSpace: async () => null }),
+  mountHerdr: () => ({ owner: () => ({ sessionId: 'session', generation: 'a'.repeat(32) }), enabled: () => false, execution: () => ({}), ownerSpace: async () => null }),
 }));
 vi.mock('../control.js', async importOriginal => ({
   ...await importOriginal<typeof import('../control.js')>(),
@@ -64,6 +63,36 @@ function acknowledge(dir: string, value: unknown) {
   renameSync(temp, join(dir, 'PUBLISHED.json'));
 }
 
+it('binds only a valid calling owner and preserves the first generation on retry', async () => {
+  const f = fixture(); f.provision();
+  const sessionId = 'Pi.agent_1:two-three', generation = 'b'.repeat(32);
+  const post = (caller: string, owner: { sessionId: string; generation: string }, toolCallId: string) =>
+    postReport(f.args, { ...f.session, sessionId: caller, owner, toolCallId }, f.adapter);
+  const first = await post(sessionId, { sessionId, generation }, 'first');
+  await post(sessionId, { sessionId, generation: 'c'.repeat(32) }, 'first');
+  const metadata = (id: string) => JSON.parse(readFileSync(join(f.outbox, id, 'metadata.json'), 'utf8'));
+  expect(metadata(first.id)).toMatchObject({ sessionId, generation, spaceId: null });
+  for (const [caller, owner, call] of [
+    ['other', { sessionId, generation }, 'mismatch'],
+    ['bad/id', { sessionId: 'bad/id', generation }, 'bad-id'],
+    [sessionId, { sessionId, generation: generation.toUpperCase() }, 'bad-generation'],
+  ] as const) {
+    const data = metadata((await post(caller, owner, call)).id);
+    expect(data).not.toHaveProperty('sessionId');
+    expect(data).not.toHaveProperty('generation');
+  }
+});
+
+it('keeps local placement without copying an owner into local metadata', async () => {
+  const f = fixture();
+  const owner = { sessionId: f.session.sessionId, generation: 'a'.repeat(32) };
+  const { id } = await postReport(f.args, { ...f.session, owner, remote: false, space: async () => 'local' });
+  const data = JSON.parse(readFileSync(join(f.session.root, 'reports', id, 'metadata.json'), 'utf8'));
+  expect(data).not.toHaveProperty('sessionId');
+  expect(data).not.toHaveProperty('generation');
+  expect(await reportCatalog(f.session.root, async () => {}).list()).toMatchObject([{ id, spaceId: 'local' }]);
+});
+
 it('requires a preprovisioned private outbox and never creates one or falls back locally', async () => {
   const f = fixture();
   await expect(f.post()).rejects.toThrow(/unavailable/i);
@@ -80,6 +109,10 @@ it('rejects invalid snapshots without writing inside or outside the outbox', asy
   const bytes = Buffer.from('snapshot');
   const valid = { id: 'a'.repeat(64), title: 'Notes', agent: 'Writer', spaceId: null,
     createdAt: 1, extension: '.md', sha256: createHash('sha256').update(bytes).digest('hex'), bytes } as const;
+  for (const extra of [{ spaceId: 'remote' }, { sessionId: 's' }, { generation: 'a'.repeat(32) },
+    { sessionId: 's', generation: 'a'.repeat(31) }, { sessionId: 's'.repeat(257), generation: 'a'.repeat(32) }]) {
+    expect(await f.deliver({ ...valid, ...extra } as never)).toBe('conflict');
+  }
   for (const patch of [{ id: '../escape' }, { extension: '/invalid' }, { sha256: '0'.repeat(64) }]) {
     expect(await f.deliver({ ...valid, ...patch } as never)).toBe('conflict');
   }
@@ -305,7 +338,7 @@ it('routes a roamed box action through the production default outbox', async () 
   expect(queued.text).toMatch(/^Queued report /);
   expect(queued.details.status).toBe('queued');
   const dir = join(f.outbox, queued.details.id);
-  expect(JSON.parse(readFileSync(join(dir, 'metadata.json'), 'utf8'))).toMatchObject({ agent: 'Writer', spaceId: null });
+  expect(JSON.parse(readFileSync(join(dir, 'metadata.json'), 'utf8'))).toMatchObject({ agent: 'Writer', spaceId: null, sessionId: 'session', generation: 'a'.repeat(32) });
   rmSync(f.source);
   expect(await action!(f.args, ctx as never)).toEqual(queued);
   acknowledge(dir, { id: queued.details.id, sha256: createHash('sha256').update('snapshot').digest('hex'), status: 'published' });

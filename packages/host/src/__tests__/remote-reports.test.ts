@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -157,8 +157,6 @@ it('publishes a private atomic snapshot, retries it unchanged, and waits for a m
   const rows = await reportCatalog(receiver, async () => {}).list();
   expect(rows).toEqual([expect.objectContaining({ id: first.id, title: 'Notes', spaceId: null, unread: true })]);
 
-  acknowledge(dir, { id: first.id, sha256: '0'.repeat(64), status: 'published' });
-  expect((await f.post()).status).toBe('queued');
   acknowledge(dir, { id: first.id, sha256, status: 'published' });
   expect(await f.post()).toEqual({ id: first.id, status: 'published' });
   expect(readFileSync(join(dir, 'metadata.json'), 'utf8')).toBe(metadata);
@@ -201,21 +199,65 @@ it('keeps the final id invisible until both staged files are complete', async ()
   expect(readdirSync(join(f.outbox, result.id)).sort()).toEqual(['metadata.json', 'report.md']);
 });
 
-it('does not trust malformed, nonprivate, or linked acknowledgment files', async () => {
+it.each([
+  'malformed', 'wrong id', 'wrong hash', 'wrong status', 'extra field', 'oversized',
+  'nonprivate', 'symlink', 'dangling symlink', 'hard link', 'directory', 'unreadable',
+])('reports unconfirmed delivery for an existing %s acknowledgment without changing artifacts', async kind => {
   const f = fixture(); f.provision();
   const first = await f.post();
+  expect(first.status).toBe('queued');
   const dir = join(f.outbox, first.id), ack = join(dir, 'PUBLISHED.json');
   const sha256 = createHash('sha256').update('snapshot').digest('hex');
-  writeFileSync(ack, '{', { mode: 0o600 });
-  expect((await f.post()).status).toBe('queued');
-  acknowledge(dir, { id: first.id, sha256, status: 'published' });
-  chmodSync(ack, 0o644);
-  expect((await f.post()).status).toBe('queued');
-  rmSync(ack);
-  const target = join(f.home, 'fake-ack');
-  writeFileSync(target, JSON.stringify({ id: first.id, sha256, status: 'published' }), { mode: 0o600 });
-  symlinkSync(target, ack);
-  expect((await f.post()).status).toBe('queued');
+  const valid = { id: first.id, sha256, status: 'published' };
+  const secret = 'private-ack-content';
+  const target = join(f.home, 'ack-target');
+  if (kind === 'malformed') replaceSource(ack, `{${secret}`);
+  else if (kind === 'wrong id') acknowledge(dir, { ...valid, id: 'a'.repeat(64) });
+  else if (kind === 'wrong hash') acknowledge(dir, { ...valid, sha256: '0'.repeat(64) });
+  else if (kind === 'wrong status') acknowledge(dir, { ...valid, status: secret });
+  else if (kind === 'extra field') acknowledge(dir, { ...valid, extra: secret });
+  else if (kind === 'oversized') replaceSource(ack, secret.repeat(700));
+  else if (kind === 'directory') mkdirSync(ack, { mode: 0o700 });
+  else if (kind === 'symlink' || kind === 'dangling symlink' || kind === 'hard link') {
+    if (kind !== 'dangling symlink') replaceSource(target, JSON.stringify(valid));
+    if (kind === 'hard link') linkSync(target, ack);
+    else symlinkSync(target, ack);
+  } else {
+    acknowledge(dir, valid);
+    if (kind === 'nonprivate') chmodSync(ack, 0o644);
+  }
+  const ackStat = lstatSync(ack);
+  const ackBytes = ackStat.isFile() ? readFileSync(ack) : undefined;
+  const link = ackStat.isSymbolicLink() ? readlinkSync(ack) : undefined;
+  const targetBytes = existsSync(target) ? readFileSync(target) : undefined;
+  const metadata = readFileSync(join(dir, 'metadata.json'));
+  const report = readFileSync(join(dir, 'report.md'));
+  if (kind === 'unreadable') {
+    const open = fsPromises.open.bind(fsPromises);
+    const spy = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]) === ack) throw Object.assign(new Error(`${secret} ${f.home}`), { code: 'EACCES' });
+      return open(...args);
+    });
+    f.defer(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+    syncBuiltinESMExports();
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const error = await executeReportPost(f.args, f.session, f.adapter).then(() => null, error => error);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toMatch(/unconfirmed/i);
+    expect(error.message).toMatch(/check|inspect/i);
+    expect(error.message).toContain('PUBLISHED.json');
+    expect(error.message).not.toContain(secret);
+    expect(error.message).not.toContain(f.home);
+  }
+  expect(readdirSync(f.outbox)).toEqual([first.id]);
+  expect(readdirSync(dir).sort()).toEqual(['PUBLISHED.json', 'metadata.json', 'report.md']);
+  expect(readFileSync(join(dir, 'metadata.json'))).toEqual(metadata);
+  expect(readFileSync(join(dir, 'report.md'))).toEqual(report);
+  expect(lstatSync(ack)).toMatchObject({ ino: ackStat.ino, mode: ackStat.mode, size: ackStat.size, nlink: ackStat.nlink });
+  if (ackBytes) expect(readFileSync(ack)).toEqual(ackBytes);
+  if (link) expect(readlinkSync(ack)).toBe(link);
+  if (targetBytes) expect(readFileSync(target)).toEqual(targetBytes);
 });
 
 it('reports queued until the matching receiver acknowledgment and never requests remote placement', async () => {

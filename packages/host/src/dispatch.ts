@@ -6,7 +6,7 @@ import type { DecisionAccess } from "./decisions/actions";
 
 export type SpiderAction =
   | "context" | "search" | "remember" | "recall" | "exec" | "exec_file" | "batch"
-  | "index" | "fetch" | "run" | "todo" | "skill" | "import" | "message" | "notify" | "control" | "kill" | "loop" | "schedule" | "ask" | "status";
+  | "index" | "fetch" | "run" | "todo" | "skill" | "import" | "message" | "notify" | "control" | "kill" | "loop" | "schedule" | "ask" | "status" | "report";
 
 export interface SpiderArgs { action: SpiderAction; [k: string]: unknown; }
 
@@ -64,7 +64,7 @@ export type ActionHandler = (args: SpiderArgs, ctx: ActionCtx) => Promise<unknow
 
 const VALID: ReadonlySet<string> = new Set<SpiderAction>([
   "context", "search", "remember", "recall", "exec", "exec_file", "batch",
-  "index", "fetch", "run", "todo", "skill", "import", "message", "notify", "control", "kill", "loop", "schedule", "ask", "status",
+  "index", "fetch", "run", "todo", "skill", "import", "message", "notify", "control", "kill", "loop", "schedule", "ask", "status", "report",
 ]);
 
 const handlers = new Map<string, { handler: ActionHandler; activationOwned: boolean }>();

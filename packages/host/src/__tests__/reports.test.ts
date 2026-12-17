@@ -5,7 +5,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, tr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { validateToolArguments } from '@earendil-works/pi-ai';
+import { dispatch, type ActionCtx, type ActionHandler } from '../dispatch.js';
+import { SPIDER_PARAMETERS } from '../extension.js';
 import { runHerdrCli } from '@spider/herdr/setup/cli';
+import { createProductionHerdrCliPorts } from '../herdr/ports.js';
 import { postReport, reportCatalog, type ReportAdapters } from '../reports.js';
 
 function fixture() {
@@ -110,4 +114,50 @@ it('rejects invalid inputs, non-regular and oversized files and invalid open req
   }
   expect(launch).not.toHaveBeenCalled();
   expect(JSON.parse((await cli(['list'])).out)).toEqual([]);
+});
+
+it('binds preview confirmation to the posted bytes in production CLI ports', async () => {
+  const { root, args, session } = fixture();
+  const path = 'page.html';
+  writeFileSync(join(root, path), 'report');
+  const openPreview = vi.fn<NonNullable<ReportAdapters['openPreview']>>().mockResolvedValue('opened');
+  const ports = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root }, {}, { openPreview });
+  onTestFinished(() => ports.dispose());
+  const { id } = await postReport({ ...args, path }, session);
+  expect(await ports.reports!.list()).toMatchObject([{ id, unread: true }]);
+  expect(openPreview).not.toHaveBeenCalled();
+  expect(await runHerdrCli(['reports', 'open', id], ports)).toBe(0);
+  expect(openPreview).toHaveBeenCalledWith({ id, sha256: createHash('sha256').update('report').digest('hex') });
+  expect(await ports.reports!.list()).toMatchObject([{ id, unread: false }]);
+});
+
+it('refuses a changed snapshot and keeps the report unread', async () => {
+  const { root, args, session, launch, cli } = fixture();
+  writeFileSync(join(root, 'note.txt'), 'original');
+  const { id } = await postReport({ ...args, path: 'note.txt' }, session);
+  launch.mockRejectedValueOnce(new Error('not launched'));
+  expect((await cli(['open', id])).code).not.toBe(0);
+  writeFileSync(launch.mock.calls[0]![0], 'changed');
+  expect((await cli(['open', id])).code).not.toBe(0);
+  expect(launch).toHaveBeenCalledTimes(1);
+  expect(JSON.parse((await cli(['list'])).out)).toMatchObject([{ id, app: 'Zed', unread: true }]);
+});
+
+it('accepts the report post payload in Pi and dispatches with the native call identity', async () => {
+  const { args, session, cli } = fixture();
+  const tool = { name: 'spider', description: 'Reports', parameters: SPIDER_PARAMETERS } as unknown as Parameters<typeof validateToolArguments>[0];
+  expect(validateToolArguments(tool, { type: 'toolCall', id: 'call', name: 'spider', arguments: args })).toEqual(args);
+  const context = { sessionId: session.sessionId, cwd: session.cwd, toolCallId: session.toolCallId } as ActionCtx;
+  const result = await dispatch(args, context, new Map<string, ActionHandler>([['report', (input, ctx) => postReport(input, { ...session, ...ctx })]]));
+  expect(JSON.parse((await cli(['list'])).out)).toMatchObject([result]);
+});
+
+it('distinguishes a missing source from a remote failure without echoing private details', async () => {
+  const { args, session, source } = fixture();
+  const deliver = vi.fn<NonNullable<ReportAdapters['deliver']>>().mockRejectedValue(new Error('private details'));
+  session.remote = true;
+  await expect(postReport(args, session, { deliver })).rejects.toThrow(/^Remote report delivery unavailable\./);
+  unlinkSync(source);
+  await expect(postReport(args, session, { deliver })).rejects.toThrow(/readable/);
+  expect(deliver).toHaveBeenCalledTimes(1);
 });

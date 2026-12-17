@@ -52,6 +52,7 @@ import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, RETIRED_PANE_PICKER_KEYS, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation, type ProbeTarget } from '@spider/herdr/setup/installer';
 import { planToastFiles } from '@spider/herdr/setup/toast';
+import { reportCatalog, type ReportAdapters } from '../reports.js';
 import { createMachineStatusPorts, type HerdrCliPorts } from '@spider/herdr/setup/cli';
 import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
 import type { PaneService } from '../../../herdr/src/panes/service.js';
@@ -396,7 +397,7 @@ function pendingNativeKeys(release: string, bytes: Buffer | null): KeySections {
   }));
 }
 
-export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly<NodeJS.ProcessEnv> = process.env, additionalPatches: AdditionalLookPatches = {}): HerdrCliPorts & { spacePorts(request: SetupRequest): SpaceSetupPorts; roamPresentations(): Promise<RoamPresentationPorts>; dispose(): Promise<void> } {
+export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly<NodeJS.ProcessEnv> = process.env, additionalPatches: AdditionalLookPatches = {}, reports: Pick<ReportAdapters, 'openPreview'> = {}): HerdrCliPorts & { spacePorts(request: SetupRequest): SpaceSetupPorts; roamPresentations(): Promise<RoamPresentationPorts>; dispose(): Promise<void> } {
   const globalRoot = env.SPIDER_GLOBAL_ROOT ?? paths.globalRoot;
   let panes: Promise<PaneRuntime> | undefined;
   const paneRuntime = () => panes ??= (async () => {
@@ -1264,6 +1265,10 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     return { config, configPath: resolve(path), packageRoot, journalRoot: join(config.globalRoot, 'herdr/setup') };
   };
   return {
+    reports: reportCatalog(globalRoot, async file => {
+      if (process.platform !== 'darwin') throw new Error('Open reports on the Mac.');
+      execFileSync('/usr/bin/open', ['-a', 'Zed', file], { stdio: 'ignore', timeout: 10_000 });
+    }, reports),
     machines: createMachineStatusPorts(globalRoot, { env, hcBinary: async () => (await readRequest()).config.core.binary }),
     spacePorts,
     async roamPresentations() {

@@ -15,15 +15,15 @@ const host = globalThis as typeof globalThis & { [key]?: WeakMap<ExtensionContex
 export interface CompactionDelivery {
   pi: ExtensionAPI;
   ready(): void;
-  shutdown(event: SessionShutdownEvent): void;
+  retireSession(event: SessionShutdownEvent): void;
   beginManaged(): () => void;
   blocked(): boolean;
   expireIntercom(id: string): void;
 }
 
-export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => boolean, decisionSteered?: () => void): CompactionDelivery {
+export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => boolean, decisionSteered?: () => void, intercomSent?: () => void): CompactionDelivery {
   const noop = () => {};
-  if (process.env.PI_SUBAGENT_CHILD === '1') return { pi, shutdown: noop, ready: noop, beginManaged: () => noop, blocked: () => false, expireIntercom: noop };
+  if (process.env.PI_SUBAGENT_CHILD === '1') return { pi, retireSession: noop, ready: noop, beginManaged: () => noop, blocked: () => false, expireIntercom: noop };
   let active: Activation | undefined;
   function current(state: Activation): boolean {
     return active === state && state.id === sessionIdOf(state.ctx);
@@ -55,6 +55,9 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
         pi.sendMessage(...item.args);
         state.pending.shift();
         if (decision) decisionSteered?.();
+        // An idle steer appends without an extension message_end. Only the
+        // current registration can check the physical entry after a reload.
+        if (item.args[0].customType === 'intercom_message' && current(state)) intercomSent?.();
       }
     } finally {
       if (state.phase === 'draining') state.phase = undefined;
@@ -94,7 +97,7 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     const immediate = setImmediate(() => { if (!state.phase || state.phase === 'reload') drain(state); });
     state.cancel = () => clearImmediate(immediate);
   }
-  function shutdown(event: SessionShutdownEvent): void {
+  function retireSession(event: SessionShutdownEvent): void {
     const state = active;
     active = undefined;
     state?.cancel?.();
@@ -181,5 +184,5 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     state.phase = attempt;
     return () => { if (state.phase === attempt) drain(state); };
   }
-  return { pi: wrapped, shutdown, ready, blocked, beginManaged, expireIntercom };
+  return { pi: wrapped, retireSession, ready, blocked, beginManaged, expireIntercom };
 }

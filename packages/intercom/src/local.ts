@@ -689,7 +689,11 @@ function getNamePollMs(): number {
 }
 export type IntercomBrokerPort = (connect: () => Promise<void>) => Promise<void>;
 export type BackgroundWarningReporter = (ctx: ExtensionContext, text: string) => void;
-export interface IntercomRegistration { hasPendingInboundAsks(): boolean; setAccent(accent: string | null): void }
+export interface IntercomRegistration {
+  hasPendingInboundAsks(): boolean;
+  observeDelivery(): void;
+  setAccent(accent: string | null): void;
+}
 export interface IntercomAccentOptions {
   /** The host defers delivery until Pi can start a turn again. */
   compacting?(): boolean;
@@ -2484,14 +2488,15 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       if (observer.snapshot(id)?.observed) restoredDeliveries.delete(id);
     }
   }
-  pi.on("message_end", () => {
+  function observeDelivery(): void {
     if (historyMode === "unknown" || (historyMode === "windowed" && !deliveryObserver?.needsEvidence() && !restoredDeliveries.size)) return;
     try {
       const evidence = historyMode === "windowed" ? incrementalEvidence(runtimeContext!, currentSessionId!) : undefined;
       deliveryObserver?.observeEntries(evidence);
       observeRestored(evidence ?? ownSessionEntries(runtimeContext!, currentSessionId!));
     } catch { /* Missing physical metadata never proves injection. */ }
-  });
+  }
+  pi.on("message_end", observeDelivery);
   function settleDelivery(): void {
     if (historyMode === "stock") deliveryObserver?.settle();
     else if (historyMode === "windowed" && deliveryObserver?.needsEvidence()) {
@@ -3965,6 +3970,7 @@ Usage:
   });
   // Incoming asks remain activation-local; automatic reload waits rather than persisting them.
   return {
+    observeDelivery,
     hasPendingInboundAsks: () => replyTracker.listPending().length > 0,
     setAccent: accent => client?.updatePresence({ accent }),
   };

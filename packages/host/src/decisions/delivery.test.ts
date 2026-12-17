@@ -54,7 +54,7 @@ describe("decision delivery", () => {
       },
     }, () => delivery.wake());
     const gate = installCompactionDelivery(pi, admitted, () => delivery.steered());
-    pi.on("session_shutdown", gate.shutdown);
+    pi.on("session_shutdown", gate.retireSession);
     const delivery = installDecisionDelivery(gate.pi, sessions.active, gate.blocked);
     cleanup.push(() => delivery.dispose());
     return Object.assign(() => sessions.active()!, { gate });

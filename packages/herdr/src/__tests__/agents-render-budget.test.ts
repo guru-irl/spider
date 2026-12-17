@@ -506,6 +506,81 @@ it('updates local activity through a failed request and repeated old inventory, 
   } finally { await h.view.close(); }
 });
 
+it.each([1, undefined])('replaces all three old runs on an accent-only native terminal (created_ms: %s)', async created => {
+  const h = localInventory();
+  const row = h.snapshot.rows[0], terminal = h.state.terminals[0];
+  terminal.labels = { 'spider.session-accent': 's0:#86efac' };
+  if (created !== undefined) terminal.created_ms = created;
+  row.owner.sessionFile = '/fixture/s0.jsonl';
+  const running = Array.from({ length: 3 }, (_, i) => ({ runId: `old${i}`, name: `Old ${i}`, status: 'running' }));
+  const saved = Array.from({ length: 50 }, (_, i) => ({ runId: `saved${i}`, name: `Saved ${i}`, status: 'done' }));
+  row.children = [...running, ...saved];
+  try {
+    await h.ready();
+    expect(h.text(h.render())).toEqual(expect.arrayContaining(['Old 0', 'Old 1', 'Old 2', '50 finished']));
+    const rows = saved.map(run => ({ ...h.idle.runs.rows[0], id: run.runId, name: run.name }));
+    h.state.feeds = [{ ...h.idle, runs: { rows, total: 53, truncated: true } }];
+    await h.refresh(5000);
+    expect(h.parent()).toBe('idle');
+    expect(h.children()).toHaveLength(0);
+    expect(h.text(h.render())).toContain('50 finished');
+    h.toggle();
+    expect(h.children().map((child: any) => child.runId)).toEqual(saved.map(run => run.runId));
+    expect(h.children()[0].action).toMatchObject({ kind: 'pane' });
+  } finally { await h.view.close(); }
+});
+
+it('rejects conflicting or incomplete native identities and duplicate claims on a terminal', async () => {
+  const h = localInventory();
+  const row = h.snapshot.rows[0], terminal = h.state.terminals[0];
+  row.owner.sessionFile = '/fixture/s0.jsonl';
+  terminal.labels = {};
+  const other = { ...h.idle, sessionId: 'other', owner: { ...row.owner, sessionId: 'other' }, runs: { rows: [], total: 0, truncated: false } };
+  try {
+    await h.ready();
+    h.state.feeds = [h.idle];
+    const conflicts = [
+      { terminal: { created_ms: 2 } }, { terminal: { state: 'finished' } },
+      { terminal: { labels: { 'spider.owner-generation': 'other' } } },
+      { terminal: { labels: { 'spider.session': '' } } },
+      { target: { identityLabels: { 'spider.session': 'other' } } },
+      { target: { identityLabels: { 'spider.kind': 'pane-proxy' } } },
+      { target: { createdMs: undefined } }, { target: { createdMs: 0 } }, { target: { createdMs: h.start + 1 } },
+      { owner: { sessionFile: null } }, { owner: { sessionFile: '/fixture/other.jsonl' } },
+      { owner: { terminal: { ...row.owner.terminal, sessionNamespace: 'other' } } },
+      { feeds: [h.idle, other] }, { terminals: [terminal, { ...terminal, address: 'core/t0' }] },
+    ];
+    for (const conflict of conflicts) {
+      h.state.terminals = conflict.terminals ?? [{ ...terminal, ...conflict.terminal }];
+      h.state.feeds = conflict.feeds ?? [h.idle];
+      h.state.paneSnapshot = { ...h.snapshot, rows: [{ ...row, target: { ...row.target, ...conflict.target }, owner: { ...row.owner, ...conflict.owner } }] };
+      h.view.spiderReloadAt = -Infinity;
+      await h.refresh(5000);
+      expect(h.parent(), JSON.stringify(conflict)).toBe('working');
+    }
+    h.state.terminals = [terminal];
+    h.state.paneSnapshot = { ...h.snapshot, rows: [row, { ...row, sessionId: 'other', owner: other.owner,
+      target: { ...row.target, sessionId: 'other' }, children: [] }] };
+    await h.refresh(10000);
+    expect(h.parent()).toBe('working');
+    h.state.paneSnapshot = h.snapshot;
+    await h.refresh(15000);
+    expect(h.parent()).toBe('idle');
+  } finally { await h.view.close(); }
+});
+
+it('never falls back to stale running rows when the newer feed has inconsistent history', async () => {
+  const h = localInventory();
+  try {
+    await h.ready();
+    h.state.feeds = [{ ...h.idle, runs: { ...h.idle.runs, total: 2 } }];
+    await h.refresh(feed.FEED_DISCONNECT_MS + 1);
+    expect(h.parent()).toBe('disconnected');
+    expect(h.children()).toMatchObject([{ status: 'disconnected', retained: false }]);
+    expect(h.text(h.render())).not.toContain('1 finished');
+  } finally { await h.view.close(); }
+});
+
 it('drops displaced activity but keeps active runs and capped history across a suspended model build', async () => {
   const h = localInventory(9);
   try {

@@ -14,7 +14,7 @@ import { PANE_ENTRY_MODS } from '../../../herdr/src/setup/pane-assets.js';
 import * as children from '../../../herdr/assets/agents/children.js';
 import { agentDisplayName, FEED_DISCONNECT_MS } from '../../../herdr/assets/shared/feed.js';
 import { projectPanePresentations } from '../../../herdr/assets/shared/presentations.js';
-import { cleanup } from './herdr-setup-fixture.js';
+import { cleanup, layoutModNames } from './herdr-setup-fixture.js';
 import { feedChecks, feedItems } from './herdr-setup-doctor-feed-fixture.js';
 
 const probe = vi.hoisted(() => ({ fail: false, version: '0.1.16' }));
@@ -56,7 +56,7 @@ async function fixture() {
 }
 
 function lookContext(f: Awaited<ReturnType<typeof fixture>>) {
-  const names = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome', 'picker', ...PANE_ENTRY_MODS.map(name => name.slice('spider-'.length)), 'menu', 'new-menu', 'toast'];
+  const names = [...layoutModNames, 'picker', ...PANE_ENTRY_MODS.map(name => name.slice('spider-'.length)), 'menu', 'new-menu', 'toast'];
   const modProps = [...new Set(names)].map(name => ({ directory: join(f.appHome, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(f.globalRoot, 'herdr'), cliPath: join(f.root, 'cli'), nodePath: process.execPath, appBinary: '/fixture/version', configPath: f.request.configPath, labelContract: HerdrLabelContract } }));
   return { labelContract: HerdrLabelContract, installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {}, modProps };
 }

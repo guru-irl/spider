@@ -644,9 +644,13 @@ Opening an already-finished, failed, or cancelled run from the sidebar or the sp
 
 The panel is hidden by default. Click a button on the right rail to open its panel. Click the same button again to hide it. Herdr remembers the open panel for each space. The dock opens at 368 pixels wide and resizes from 280 to 900 pixels. The [shortcuts](#shortcuts) open spider views in pi without opening the panel.
 
+The Spider panel shows notifications and sessions for the selected space, with a monthly usage bar below them. If spider detects problems, it lists them above the notifications.
+
 ### Reports
 
 Open **Reports** to see reports from the current Herdr space, newest first. Select **All** to include other spaces and reports without a space. A dot marks each unread report.
+
+Reports posted on the Mac stay in the space where the agent posted them. Reports from a roaming agent follow its current space on the Mac. If spider can't verify the agent's placement, those reports appear only under **All**.
 
 An agent can use the `spider` tool with `action: "report"`, `op: "post"`, a title, and a file path. Markdown (`.md`) and text (`.txt`) files can be up to 8 MiB. HTML files (`.html` or `.htm`) must be valid UTF-8 and can be up to 2 MiB. These limits include the stated size.
 

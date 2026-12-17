@@ -294,7 +294,7 @@ export function reportCatalog(globalRoot: string, openText: (file: string) => Pr
           const local = await lstat(join(root, id, 'origin.json')).then(() => false, error => error.code === 'ENOENT');
           if (!local) spaceId = null;
         }
-        const unread = !await directory(join(root, id, 'read'));
+        const unread = !await directory(join(root, id, 'read')).catch(() => false);
         rows.push({ id, title, agent, spaceId, createdAt, unread, app: extension === '.md' || extension === '.txt' ? 'Zed' : 'Firefox' });
       }
       if (remote.size && adapters.resolveSpaces) {

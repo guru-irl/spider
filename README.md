@@ -30,7 +30,7 @@ Group pi sessions in Herdr tabs and panes. The sidebar shows each session's suba
 
 The Spider panel shows what needs your attention and what's still on each session's todo list. When you send a command to a configured machine, its console appears under the agent that started it.
 
-Use the right rail to open Files, Changes, Sessions, or Notifications. Sessions shows todos, triggers, and usage. Notifications shows decisions and status updates for the active space when session feeds include them. Hover at the top of the work area to reveal the tabs.
+Use the right rail to open Reports, Sessions, Machines, or Notifications. In Reports, switch from **Current space** to **All** to see reports from every space. Sessions shows todos, triggers, and usage. Notifications shows decisions and status updates for the active space when session feeds include them. Hover at the top of the work area to reveal the tabs.
 
 Click a notification to focus its session's pane and open Decisions or Status. Use **Dismiss** to clear one notice or **Clear all** to clear the list.
 

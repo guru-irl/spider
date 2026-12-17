@@ -30,7 +30,7 @@ function text(el: any): string[] { return typeof el === 'string' ? [el] : el.ite
 function mount(reports: Report[], hidden = false) {
   const ui = createUiModules(), tasks: Promise<unknown>[] = [], commands: unknown[] = [], calls: unknown[] = [];
   const panel = { hidden, content: { mod: config.modId } };
-  const state = { space: 'a', fail: '', cancelled: false };
+  const state = { space: 'a', fail: '', cancelled: false, listGate: undefined as Promise<void> | undefined };
   let tick: () => void;
   const cx = { notify() {}, stop_propagation() {}, spawn(fn: (cx: unknown) => unknown) { tasks.push(Promise.resolve().then(() => fn(cx))); },
     timer: { every(_ms: number, fn: (cx: unknown) => void) { tick = () => fn(cx); return { cancel() { state.cancelled = true; } }; } } };
@@ -42,7 +42,11 @@ function mount(reports: Report[], hidden = false) {
       calls.push([node, ...argv]);
       const op = argv[2];
       if (op === state.fail) return { code: 1, stdout: 'private detail' };
-      if (op === 'list') return { code: 0, stdout: JSON.stringify(reports) };
+      if (op === 'list') {
+        const stdout = JSON.stringify(reports);
+        await state.listGate;
+        return { code: 0, stdout };
+      }
       if (op !== 'open' || !reports.some(item => item.id === argv[3])) return { code: 1, stdout: '' };
       reports = reports.map(item => item.id === argv[3] ? { ...item, unread: false } : item);
       return { code: 0, stdout: '' };
@@ -55,6 +59,7 @@ function mount(reports: Report[], hidden = false) {
   const find = (id: string) => nodes(render()).find(el => el.styles.id?.[0] === id);
   return { panel, state, calls, commands, find, render, tick: () => tick(), close: () => view.close(),
     click: (id: string) => find(id).events.on_click({}, cx), key: (id: string) => find(id).events.on_key_down({ key: 'enter' }, cx),
+    lastTask: () => tasks.at(-1),
     async drain() { while (tasks.length) await Promise.all(tasks.splice(0)); } };
 }
 
@@ -105,6 +110,19 @@ it('distinguishes empty and failed reads, keeps unread on open failure and lets 
   s.state.fail = ''; s.key('report-r-1'); await s.drain(); expect(s.find('report-unread-r-1')).toBeUndefined();
   s.state.space = 'b'; expect(text(s.render())).toContain('No reports in this space.');
   const empty = mount([]); await empty.drain(); empty.click('reports-all'); expect(text(empty.render())).toContain('No reports yet.');
+});
+
+it('keeps the read marker when an older list response arrives after opening', async () => {
+  const s = mount([row]); await s.drain();
+  let finish!: () => void;
+  s.state.listGate = new Promise<void>(resolve => { finish = resolve; });
+  s.tick(); s.click('report-r-1');
+  try { await s.lastTask(); } finally { finish(); await s.drain(); }
+  expect(s.find('report-unread-r-1')).toBeUndefined();
+});
+
+it('does not start queued reads after leaving the pane', async () => {
+  const s = mount([]); s.close(); await s.drain(); expect(s.calls).toEqual([]);
 });
 
 it('does not launch a CLI while hidden or after closing and coalesces in-flight refreshes', async () => {

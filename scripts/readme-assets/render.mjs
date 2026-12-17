@@ -533,7 +533,7 @@ const spaceList = [{ id: 'shop', name: 'shop-api', active: true, folder: cwd, ta
   ...['tooling', 'tests'].map(name => ({ id: name, name, tabs: [] }))].map((space, index) => ({ ...space, index, machine: null }));
 const [space, guideSpace] = spaceList;
 const spaceIdentities = assignSpaceIdentities(spaceList);
-const chromeIcons = ['check', 'chevron-down', 'chevron-right', 'layers', 'monitor', 'plus', 'search', 'server', 'settings', 'sidebar', 'terminal', 'x'];
+const chromeIcons = ['file-text', 'check', 'chevron-down', 'chevron-right', 'layers', 'monitor', 'plus', 'search', 'server', 'settings', 'sidebar', 'terminal', 'x'];
 const modIcons = await Promise.all([
   ...chromeIcons.map(async name => [`mods/spider-chrome/${name}.svg`, await source(`sharp/${name}.svg`)]),
   ...['spider-mark', 'spider-wordmark'].map(async name => [`mods/spider-chrome/${name}.svg`, await source(`look/brand/${name}.svg`)]),

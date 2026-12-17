@@ -98,11 +98,11 @@ const localTerminal = (value, coreId, id) => value?.coreId === coreId && value.t
   && (value.address === id || value.address === `${coreId}/${id}`);
 
 function ownerLabelsMatch(values, labels, sessionId, generation, coreId, id) {
-  return (!values[labels.kind] || values[labels.kind] === 'session')
-    && (!values[labels.session] || values[labels.session] === sessionId)
-    && (!values[labels.ownerGeneration] || values[labels.ownerGeneration] === generation)
-    && (!values[labels.ownerCore] || values[labels.ownerCore] === coreId)
-    && (!values[labels.ownerTerminal] || [id, `${coreId}/${id}`].includes(values[labels.ownerTerminal]));
+  return (values[labels.kind] === undefined || values[labels.kind] === 'session')
+    && (values[labels.session] === undefined || values[labels.session] === sessionId)
+    && (values[labels.ownerGeneration] === undefined || values[labels.ownerGeneration] === generation)
+    && (values[labels.ownerCore] === undefined || values[labels.ownerCore] === coreId)
+    && (values[labels.ownerTerminal] === undefined || [id, `${coreId}/${id}`].includes(values[labels.ownerTerminal]));
 }
 
 /** Key only the winner, not heartbeat times. Never walk run history on a model cache hit. */
@@ -114,8 +114,18 @@ export function sidebarActivitySources(index, input, coreId, now, contentTimes, 
     && previous.coreId === coreId && previous.now <= now && now < previous.expires) return previous;
   const choices = new Map();
   let expires = Infinity;
-  const feeds = new Map(), terminals = new Map();
-  for (const feed of input.feeds) if (feed?.sessionId) feeds.set(feed.sessionId, feeds.has(feed.sessionId) ? null : feed);
+  const feeds = new Map(), terminals = new Map(), claims = new Map();
+  function claim(terminal, sessionId) {
+    if (terminal?.coreId !== coreId) return;
+    const id = terminal.terminalId;
+    if (!claims.has(id)) claims.set(id, sessionId);
+    else if (claims.get(id) !== sessionId) claims.set(id, null);
+  }
+  for (const row of index.snapshot.rows) claim(row.target, row.sessionId);
+  for (const feed of input.feeds) if (feed?.sessionId) {
+    feeds.set(feed.sessionId, feeds.has(feed.sessionId) ? null : feed);
+    if (feed.lifecycle === 'live') claim(feed.owner?.terminal, feed.sessionId);
+  }
   for (const terminal of input.terminals) {
     const address = terminal?.address;
     if (typeof address !== 'string') continue;
@@ -132,19 +142,24 @@ export function sidebarActivitySources(index, input, coreId, now, contentTimes, 
     const deadline = row.updatedAt + FEED_DISCONNECT_MS + 1;
     if (deadline > now) expires = Math.min(expires, deadline);
     const feed = feeds.get(sessionId), contentAt = contentTimes?.get(sessionId), terminal = terminals.get(id);
-    const values = terminal?.labels, source = feed?.owner;
-    const verified = !index.ambiguous.has(sessionId) && feed?.lifecycle === 'live' && feed.generation === generation
+    const values = terminal?.labels ?? {}, source = feed?.owner;
+    // Native sessions may carry only an accent. The pane target comes from hc get;
+    // terminals() need not expose its creation time, but must agree if it does.
+    const verified = !index.ambiguous.has(sessionId) && claims.get(id) === sessionId
+      && row.machineKey === coreId && target.machineId === null && feed?.lifecycle === 'live' && feed.generation === generation
       && source?.sessionId === sessionId && source.generation === generation && source.sessionFile === owner.sessionFile
       && localTerminal(source.terminal, coreId, id) && source.terminal.socket && source.terminal.socket === owner.terminal.socket
       && source.terminal.sessionNamespace && source.terminal.sessionNamespace === owner.terminal.sessionNamespace
-      && terminal?.state === 'live' && values?.[labels.session] === sessionId
+      && terminal?.state === 'live' && (values[labels.session] === sessionId || owner.sessionFile)
+      && Number.isSafeInteger(target.createdMs) && target.createdMs > 0 && target.createdMs <= row.updatedAt
       && ownerLabelsMatch(values, labels, sessionId, generation, coreId, id)
       && ownerLabelsMatch(target.identityLabels, labels, sessionId, generation, coreId, id)
       && (terminal.created_ms == null || terminal.created_ms === target.createdMs)
       && Number.isSafeInteger(contentAt) && Number.isSafeInteger(feed.updatedAt) && contentAt <= feed.updatedAt
       && feed.updatedAt <= now && now - feed.updatedAt <= FEED_DISCONNECT_MS;
-    if (verified && contentAt > row.updatedAt) choices.set(sessionId, 'feed');
-    else if (now - row.updatedAt > FEED_DISCONNECT_MS && !(verified && contentAt === row.updatedAt)) choices.set(sessionId, 'disconnected');
+    const stale = now >= deadline;
+    if (verified && contentAt > row.updatedAt) choices.set(sessionId, stale ? 'feed-or-disconnect' : 'feed');
+    else if (stale && !(verified && contentAt === row.updatedAt)) choices.set(sessionId, 'disconnected');
   }
   return { key, index, contentTimes, coreId, now, expires, choices, signature: JSON.stringify([...choices]) };
 }
@@ -152,9 +167,11 @@ export function sidebarActivitySources(index, input, coreId, now, contentTimes, 
 /** Display only. The original index and navigation targets remain the authority for actions. */
 export function sidebarActivity(choices, feeds) {
   const activity = new Map();
-  for (const [id, choice] of choices) if (choice === 'disconnected') activity.set(id, { status: 'disconnected' });
+  // A missing or inconsistent feed may fall back only to a fresh pane row.
+  for (const [id, choice] of choices) if (choice !== 'feed') activity.set(id, { status: 'disconnected' });
   for (const feed of feeds) {
-    if (choices.get(feed.sessionId) !== 'feed' || !feed.status || (!feed.runs.truncated && feed.runs.total !== feed.runs.rows.length)) continue;
+    const choice = choices.get(feed.sessionId);
+    if (!choice || choice === 'disconnected' || !feed.status || (!feed.runs.truncated && feed.runs.total !== feed.runs.rows.length)) continue;
     const active = [], finished = [], seen = new Set();
     // The producer sends every active run before the bounded completed history.
     for (const run of feed.runs.rows) {

@@ -90,7 +90,13 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const host: Record<string, any> = {
     ...children, ...grouping, ...connections, ...consoleGroups, ...look, ...feed, ...navigation, ...paneServiceState, ...kit, ...base, ...moves, beginPresentationDrag,
     projectAgentChildren: (...args: Parameters<typeof children.projectAgentChildren>) => { const rows = children.projectAgentChildren(...args); projections++; projectedFinished += rows.filter(row => row.retained).length; return rows; },
-    projectNavigation: (snapshot: Parameters<typeof navigation.projectNavigation>[0]) => { navigationProjections++; if (state.throwNavigation) { state.throwNavigation = false; throw new Error('projection failed'); } return navigation.projectNavigation(snapshot); }, describeOpenFailure,
+    projectNavigation: (snapshot: Parameters<typeof navigation.projectNavigation>[0]) => {
+      navigationProjections++;
+      if (state.throwNavigation) { state.throwNavigation = false; throw new Error('projection failed'); }
+      const targets = navigation.projectNavigation(snapshot);
+      if (state.noChildAction) for (const target of targets) if (target.kind === 'subagent') target.action = null;
+      return targets;
+    }, describeOpenFailure,
     requestPaneService: async (_config: unknown, _exec: unknown, request: any) => {
       if (request.op === 'snapshot') return state.paneSnapshot ?? null;
       (state.paneRequests ??= []).push(request); return { status: 'complete' };
@@ -586,6 +592,85 @@ it('requires one local claim on the native terminal across pane rows and live fe
     h.state.paneSnapshot = h.snapshot;
     await h.refresh(20000);
     expect(h.parent()).toBe('idle');
+  } finally { await h.view.close(); }
+});
+
+it.each(['old session label', 'no session file', 'reader failure', 'newer pane content'])('keeps confirmed idle content past the heartbeat deadline: %s', async scenario => {
+  const h = localInventory();
+  const row = h.snapshot.rows[0];
+  row.status = 'idle';
+  if (scenario === 'old session label') row.target.identityLabels = { 'spider.session': 'prior' };
+  if (scenario === 'no session file') h.state.terminals[0].labels = { 'spider.session-accent': 's0:#86efac' };
+  try {
+    await h.ready();
+    const elapsed = feed.FEED_DISCONNECT_MS + 5000;
+    if (scenario === 'reader failure') h.state.throwFeed = true;
+    else if (scenario === 'newer pane content') h.state.feeds = [{ ...h.state.feeds[0], updatedAt: h.start - 1 }];
+    else h.state.feeds = [{ ...h.state.feeds[0], contentAt: h.start, updatedAt: h.start + elapsed }];
+    await h.refresh(elapsed);
+    expect(h.parent()).toBe('idle');
+    expect(h.children()).toMatchObject([{ runId: 'live0', status: 'working' }]);
+    if (scenario === 'reader failure') {
+      h.state.paneSnapshot = null;
+      await h.refresh(elapsed * 2);
+      expect(h.parent()).toBe('disconnected');
+      h.state.paneSnapshot = h.snapshot;
+      await h.refresh(elapsed * 3);
+      expect(h.parent()).toBe('idle');
+    }
+  } finally { await h.view.close(); }
+});
+
+it.each(['missing', 'closed', 'wrong generation', 'expired', 'unrelated error', 'owner read error'])('checks the local heartbeat independently of other owners: %s', async scenario => {
+  const h = localInventory();
+  try {
+    await h.ready();
+    if (scenario === 'missing' || scenario === 'owner read error') h.state.feeds = [];
+    if (scenario === 'closed') h.state.feeds = [{ ...h.idle, lifecycle: 'closed' }];
+    if (scenario === 'wrong generation') h.state.feeds = [{ ...h.idle, generation: 'other', owner: { ...h.idle.owner, generation: 'other' } }];
+    if (scenario.endsWith('error')) h.state.errors = [{ source: scenario === 'owner read error' ? 's0' : 'other', message: 'Unavailable' }];
+    await h.refresh(feed.FEED_DISCONNECT_MS + 1);
+    const status = scenario === 'owner read error' ? 'working' : 'disconnected';
+    expect(h.parent()).toBe(status);
+    expect(h.children()).toMatchObject([{ status, retained: false }]);
+    h.state.errors = [];
+    h.state.feeds = [{ ...h.idle, updatedAt: h.start + 30000 }];
+    await h.refresh(30000);
+    expect(h.parent()).toBe('idle');
+    expect(h.text(h.render())).toContain('1 finished');
+  } finally { await h.view.close(); }
+});
+
+it('releases a conflicting claim when only the current owner renews its heartbeat', async () => {
+  const h = localInventory();
+  const other = { ...h.idle, updatedAt: h.start, sessionId: 'other', owner: { ...h.idle.owner, sessionId: 'other' } };
+  try {
+    await h.ready();
+    h.state.feeds = [h.idle, other];
+    await h.refresh(feed.FEED_DISCONNECT_MS);
+    expect(h.parent()).toBe('working');
+    h.clock.mockReturnValue(h.start + feed.FEED_DISCONNECT_MS + 1);
+    h.render(); await h.flush();
+    expect(h.parent()).toBe('idle');
+    expect(h.text(h.render())).toContain('1 finished');
+  } finally { await h.view.close(); }
+});
+
+it('drops the cached right-click handler when a child becomes display-only despite identical null actions', async () => {
+  const h = localInventory();
+  h.state.noChildAction = true;
+  const rightClick = () => h.find(h.render(), 'sub-run:s0:live0').mouseEvents?.['on_mouse_down:right'];
+  try {
+    await h.ready();
+    expect(h.children()[0].action).toBeNull();
+    expect(rightClick()).toBeTypeOf('function');
+    h.state.paneSnapshot = { ...h.snapshot, rows: [{ ...h.snapshot.rows[0], children: [] }] };
+    h.state.feeds = [{ ...h.state.feeds[0], updatedAt: h.start + 5000 }];
+    await h.refresh(5000);
+    expect(rightClick()).toBeUndefined();
+    h.state.paneSnapshot = h.snapshot;
+    await h.refresh(10000);
+    expect(rightClick()).toBeTypeOf('function');
   } finally { await h.view.close(); }
 });
 
@@ -1391,13 +1476,14 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
         machineId: null, kind: 'session', sessionId, generation: 'gen', homeEpoch: null, runId: null, consoleId: null, name: `Owner ${i}`, cwd: '/fixture' };
       const runs = [{ runId: `live${i}`, name: `Active ${i}`, status: 'running' },
         ...Array.from({ length: 48 }, (_, j) => ({ runId: `run${i}-${j}`, get name() { finishedNameReads++; return `Finished ${i}-${j}`; }, status: j === 0 ? 'failed' : 'done' }))];
+      item.contentAt = 1; // Old content, current heartbeat.
       const tracked = new Proxy(runs, { get(value, key, receiver) {
         if (drawing && (key === Symbol.iterator || typeof key === 'string' && /^\d+$/.test(key))) historyReads++;
         return Reflect.get(value, key, receiver);
       } });
       const consoleTarget = { ...target, coreId: 'remote-core', terminalId: `c${i}`, address: `box-1.invalid/c${i}`,
         alias: 'box-1.invalid', kind: 'console', consoleId: `console-live-${i}`, name: `Remote console ${i}` };
-      return { sessionId, generation: 'gen', owner: item.owner, target, name: `Owner ${i}`, status: 'working', updatedAt: start,
+      return { sessionId, generation: 'gen', owner: item.owner, target, name: `Owner ${i}`, status: 'working', updatedAt: 1,
         machineKey: 'core', unavailableReason: null, children: tracked, consoles: [
           { consoleId: `console-live-${i}`, machineKey: 'box-1.invalid', name: `Remote console ${i}`, target: consoleTarget },
           { consoleId: `console-saved-${i}`, machineKey: 'box-1.invalid', name: `Saved console ${i}`, target: null },

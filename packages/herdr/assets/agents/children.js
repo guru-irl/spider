@@ -456,7 +456,7 @@ export function agentModelRowKey(rows) {
   try {
     return JSON.stringify(rows.map(row => [row.key, row.kind, row.address, row.originalAddress, row.name,
       row.description, row.status, row.outcome, row.completeness, row.finishedAt, row.retained, row.depth,
-      row.parentKey, row.machine, row.action, row.hasSummarizedChildren, row.terminal && [row.terminal.state, row.terminal.template, modelProgram(row.terminal.program)]]));
+      row.parentKey, row.machine, row.action, row.displayOnly, row.hasSummarizedChildren, row.terminal && [row.terminal.state, row.terminal.template, modelProgram(row.terminal.program)]]));
   } catch { return null; }
 }
 export function agentModelOutputKey(model) {

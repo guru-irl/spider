@@ -50,11 +50,11 @@ type Activity = { status: 'disconnected'; active?: never; finished?: never }
   | { status: string; active: SessionFeed['runs']['rows']; finished: SessionFeed['runs']['rows'] };
 interface SidebarActivityCheck {
   key: string | null; index: PaneNavigationIndex; contentTimes?: ReadonlyMap<string, number>; coreId: string;
-  now: number; expires: number; choices: ActivitySources; signature: string;
+  paneAvailable: boolean; readErrors: ReadonlySet<string> | null | undefined; now: number; expires: number; choices: ActivitySources; signature: string;
 }
 export function sidebarActivitySources(index: PaneNavigationIndex | null, input: Pick<NavigationSnapshot, 'feeds' | 'terminals' | 'contract'>,
   coreId: string | null, now: number, contentTimes: ReadonlyMap<string, number> | undefined, key: string | null,
-  previous?: SidebarActivityCheck | null): SidebarActivityCheck | null;
+  previous: SidebarActivityCheck | null | undefined, paneAvailable: boolean, readErrors: ReadonlySet<string> | null | undefined): SidebarActivityCheck | null;
 export function sidebarActivity(choices: ActivitySources, feeds: readonly SessionFeed[]): ReadonlyMap<string, Activity>;
 export function sidebarActivityChildren(targets: readonly NavigationTarget[], activity: Activity | undefined, shown: boolean):
   readonly (Pick<NavigationTarget, 'kind' | 'id' | 'sessionId' | 'terminal' | 'machine' | 'name' | 'status' | 'action' | 'retained' | 'presentationId'> & { displayOnly?: boolean })[];

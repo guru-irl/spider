@@ -225,7 +225,7 @@
           "id": "b-navigation-reload-guard",
           "file": "main.js",
           "anchor": "    if (this.spiderLoading || Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    this.spiderLoading = true;\n    this.spiderReloadAt = Date.now();\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { this.spiderLoading = false; }",
-          "replacement": "    const now = Date.now();\n    if (this.spiderLoading) {\n      if (now - (this.spiderLoadingAt ?? -Infinity) <= FEED_DISCONNECT_MS) return;\n      const stalled = this.spiderReader;\n      this.spiderReader = null;\n      void stalled?.close?.().catch(() => {});\n    } else if (Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    const loadId = this.spiderLoadId = (this.spiderLoadId ?? 0) + 1;\n    this.spiderLoading = true;\n    this.spiderLoadingAt = now;\n    this.spiderReloadAt = now;\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed || loadId !== this.spiderLoadId) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { if (loadId !== this.spiderLoadId) return; this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { if (loadId === this.spiderLoadId) this.spiderLoading = false; }"
+          "replacement": "    const now = Date.now();\n    if (this.spiderLoading) {\n      if (now - (this.spiderLoadingAt ?? -Infinity) <= FEED_DISCONNECT_MS) return;\n      const stalled = this.spiderReader;\n      this.spiderReader = null;\n      void stalled?.close?.().catch(() => {});\n    } else if (Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    const loadId = this.spiderLoadId = (this.spiderLoadId ?? 0) + 1;\n    this.spiderLoading = true;\n    this.spiderLoadingAt = now;\n    this.spiderReloadAt = now;\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed || loadId !== this.spiderLoadId) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { if (loadId !== this.spiderLoadId) return; this.spiderReadErrors = null; this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { if (loadId === this.spiderLoadId) this.spiderLoading = false; }"
         },
         {
           "id": "b-navigation-refresh",
@@ -237,13 +237,13 @@
           "id": "b-navigation-feed-error",
           "file": "main.js",
           "anchor": "this.spiderFeedError = loaded.errors[0]?.message ?? null;",
-          "replacement": "this.spiderContentTimes = this.spiderReader.contentTimes?.();\n      this.spiderExitMoves = loaded.moves ?? this.spiderExitMoves;\n      this.spiderSyncAgentExits();\n      this.spiderFeedError = loaded.errors[0]?.message ?? paneError;"
+          "replacement": "this.spiderContentTimes = this.spiderReader.contentTimes?.();\n      this.spiderReadErrors = new Set(loaded.errors.map(error => error.source));\n      this.spiderExitMoves = loaded.moves ?? this.spiderExitMoves;\n      this.spiderSyncAgentExits();\n      this.spiderFeedError = loaded.errors[0]?.message ?? paneError;"
         },
         {
           "id": "b-navigation-model-key",
           "file": "main.js",
           "anchor": "const inputKey = key === null ? null : JSON.stringify([key, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);",
-          "replacement": "const check = sidebarActivitySources(this.spiderPaneIndex, input, this.spiderConnections?.coreId, now, this.spiderContentTimes, key, this.spiderActivityCheck);\n    this.spiderActivityCheck = check;\n    const inputKey = key === null ? null : JSON.stringify([key, check?.signature, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);\n    const paneIndex = this.spiderPaneIndex, paneRevision = this.spiderPaneRevision ?? 0;"
+          "replacement": "const check = sidebarActivitySources(this.spiderPaneIndex, input, this.spiderConnections?.coreId, now, this.spiderContentTimes, key, this.spiderActivityCheck, !this.spiderPaneUnavailable, this.spiderReadErrors);\n    this.spiderActivityCheck = check;\n    const inputKey = key === null ? null : JSON.stringify([key, check?.signature, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);\n    const paneIndex = this.spiderPaneIndex, paneRevision = this.spiderPaneRevision ?? 0;"
         },
         {
           "id": "b-navigation-model-unchanged",
@@ -585,7 +585,7 @@
           "id": "b-navigation-reload-guard",
           "file": "main.js",
           "anchor": "    if (this.spiderLoading || Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    this.spiderLoading = true;\n    this.spiderReloadAt = Date.now();\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { this.spiderLoading = false; }",
-          "replacement": "    const now = Date.now();\n    if (this.spiderLoading) {\n      if (now - (this.spiderLoadingAt ?? -Infinity) <= FEED_DISCONNECT_MS) return;\n      const stalled = this.spiderReader;\n      this.spiderReader = null;\n      void stalled?.close?.().catch(() => {});\n    } else if (Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    const loadId = this.spiderLoadId = (this.spiderLoadId ?? 0) + 1;\n    this.spiderLoading = true;\n    this.spiderLoadingAt = now;\n    this.spiderReloadAt = now;\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed || loadId !== this.spiderLoadId) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { if (loadId !== this.spiderLoadId) return; this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { if (loadId === this.spiderLoadId) this.spiderLoading = false; }"
+          "replacement": "    const now = Date.now();\n    if (this.spiderLoading) {\n      if (now - (this.spiderLoadingAt ?? -Infinity) <= FEED_DISCONNECT_MS) return;\n      const stalled = this.spiderReader;\n      this.spiderReader = null;\n      void stalled?.close?.().catch(() => {});\n    } else if (Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    const loadId = this.spiderLoadId = (this.spiderLoadId ?? 0) + 1;\n    this.spiderLoading = true;\n    this.spiderLoadingAt = now;\n    this.spiderReloadAt = now;\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed || loadId !== this.spiderLoadId) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { if (loadId !== this.spiderLoadId) return; this.spiderReadErrors = null; this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { if (loadId === this.spiderLoadId) this.spiderLoading = false; }"
         },
         {
           "id": "b-navigation-refresh",
@@ -597,13 +597,13 @@
           "id": "b-navigation-feed-error",
           "file": "main.js",
           "anchor": "this.spiderFeedError = loaded.errors[0]?.message ?? null;",
-          "replacement": "this.spiderContentTimes = this.spiderReader.contentTimes?.();\n      this.spiderExitMoves = loaded.moves ?? this.spiderExitMoves;\n      this.spiderSyncAgentExits();\n      this.spiderFeedError = loaded.errors[0]?.message ?? paneError;"
+          "replacement": "this.spiderContentTimes = this.spiderReader.contentTimes?.();\n      this.spiderReadErrors = new Set(loaded.errors.map(error => error.source));\n      this.spiderExitMoves = loaded.moves ?? this.spiderExitMoves;\n      this.spiderSyncAgentExits();\n      this.spiderFeedError = loaded.errors[0]?.message ?? paneError;"
         },
         {
           "id": "b-navigation-model-key",
           "file": "main.js",
           "anchor": "const inputKey = key === null ? null : JSON.stringify([key, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);",
-          "replacement": "const check = sidebarActivitySources(this.spiderPaneIndex, input, this.spiderConnections?.coreId, now, this.spiderContentTimes, key, this.spiderActivityCheck);\n    this.spiderActivityCheck = check;\n    const inputKey = key === null ? null : JSON.stringify([key, check?.signature, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);\n    const paneIndex = this.spiderPaneIndex, paneRevision = this.spiderPaneRevision ?? 0;"
+          "replacement": "const check = sidebarActivitySources(this.spiderPaneIndex, input, this.spiderConnections?.coreId, now, this.spiderContentTimes, key, this.spiderActivityCheck, !this.spiderPaneUnavailable, this.spiderReadErrors);\n    this.spiderActivityCheck = check;\n    const inputKey = key === null ? null : JSON.stringify([key, check?.signature, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);\n    const paneIndex = this.spiderPaneIndex, paneRevision = this.spiderPaneRevision ?? 0;"
         },
         {
           "id": "b-navigation-model-unchanged",
@@ -945,7 +945,7 @@
           "id": "b-navigation-reload-guard",
           "file": "main.js",
           "anchor": "    if (this.spiderLoading || Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    this.spiderLoading = true;\n    this.spiderReloadAt = Date.now();\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { this.spiderLoading = false; }",
-          "replacement": "    const now = Date.now();\n    if (this.spiderLoading) {\n      if (now - (this.spiderLoadingAt ?? -Infinity) <= FEED_DISCONNECT_MS) return;\n      const stalled = this.spiderReader;\n      this.spiderReader = null;\n      void stalled?.close?.().catch(() => {});\n    } else if (Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    const loadId = this.spiderLoadId = (this.spiderLoadId ?? 0) + 1;\n    this.spiderLoading = true;\n    this.spiderLoadingAt = now;\n    this.spiderReloadAt = now;\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed || loadId !== this.spiderLoadId) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { if (loadId !== this.spiderLoadId) return; this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { if (loadId === this.spiderLoadId) this.spiderLoading = false; }"
+          "replacement": "    const now = Date.now();\n    if (this.spiderLoading) {\n      if (now - (this.spiderLoadingAt ?? -Infinity) <= FEED_DISCONNECT_MS) return;\n      const stalled = this.spiderReader;\n      this.spiderReader = null;\n      void stalled?.close?.().catch(() => {});\n    } else if (Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    const loadId = this.spiderLoadId = (this.spiderLoadId ?? 0) + 1;\n    this.spiderLoading = true;\n    this.spiderLoadingAt = now;\n    this.spiderReloadAt = now;\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed || loadId !== this.spiderLoadId) return;\n      /* spider-look:a-agents-model-feed-stamps */this.spiderFeeds = loaded.feeds;\n      this.spiderFeedComplete = loaded.errors.length === 0;\n      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    /* spider-look:a-agents-model-feed-failure */} catch { if (loadId !== this.spiderLoadId) return; this.spiderReadErrors = null; this.spiderFeedComplete = false; this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { if (loadId === this.spiderLoadId) this.spiderLoading = false; }"
         },
         {
           "id": "b-navigation-refresh",
@@ -957,13 +957,13 @@
           "id": "b-navigation-feed-error",
           "file": "main.js",
           "anchor": "this.spiderFeedError = loaded.errors[0]?.message ?? null;",
-          "replacement": "this.spiderContentTimes = this.spiderReader.contentTimes?.();\n      this.spiderExitMoves = loaded.moves ?? this.spiderExitMoves;\n      this.spiderSyncAgentExits();\n      this.spiderFeedError = loaded.errors[0]?.message ?? paneError;"
+          "replacement": "this.spiderContentTimes = this.spiderReader.contentTimes?.();\n      this.spiderReadErrors = new Set(loaded.errors.map(error => error.source));\n      this.spiderExitMoves = loaded.moves ?? this.spiderExitMoves;\n      this.spiderSyncAgentExits();\n      this.spiderFeedError = loaded.errors[0]?.message ?? paneError;"
         },
         {
           "id": "b-navigation-model-key",
           "file": "main.js",
           "anchor": "const inputKey = key === null ? null : JSON.stringify([key, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);",
-          "replacement": "const check = sidebarActivitySources(this.spiderPaneIndex, input, this.spiderConnections?.coreId, now, this.spiderContentTimes, key, this.spiderActivityCheck);\n    this.spiderActivityCheck = check;\n    const inputKey = key === null ? null : JSON.stringify([key, check?.signature, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);\n    const paneIndex = this.spiderPaneIndex, paneRevision = this.spiderPaneRevision ?? 0;"
+          "replacement": "const check = sidebarActivitySources(this.spiderPaneIndex, input, this.spiderConnections?.coreId, now, this.spiderContentTimes, key, this.spiderActivityCheck, !this.spiderPaneUnavailable, this.spiderReadErrors);\n    this.spiderActivityCheck = check;\n    const inputKey = key === null ? null : JSON.stringify([key, check?.signature, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);\n    const paneIndex = this.spiderPaneIndex, paneRevision = this.spiderPaneRevision ?? 0;"
         },
         {
           "id": "b-navigation-model-unchanged",
@@ -1180,7 +1180,7 @@
   },
   "checks": {
     "0.1.13": {
-      "recordsHash": "5029efc0a8780caea15d1da58f47cc1fba2dc2918d6e097d8578f8210124b8b5",
+      "recordsHash": "3925218337a2adb00ec008477d02153f6bcca0ab5a0f55abf85db3cad4f0fba5",
       "inputHashes": {
         "agents/main.js": "bcc9407e7930a572c13cd43c48d80ef1e220f350dc4c790e43d20799d4f76d27",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1203,7 +1203,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "f01f2df31d04e565002bc5c1cb4b7aff91a5f711f77365a019713a8850054307",
+        "agents/main.js": "44a4c6d97c3cdd8561c78a98194c9df9230f5a1de28b478f597ae012b32aaadf",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "d8d06247d3e9b6f749ad485f08c66b42cf43ffbe753a2f4b27f7c63a827b8932",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1231,7 +1231,7 @@
       }
     },
     "0.1.16": {
-      "recordsHash": "b0e9e6472630434b11b0758f60fbfd942f15f6e33bd19fd5c0da756f6a1a6d68",
+      "recordsHash": "5c37ab9f77ad0a4a8b6edbc99f3ec51362d96438bf4f7ebba3f9903973882004",
       "inputHashes": {
         "agents/main.js": "466a65187176292690f7f579479ad7cce09eca25c074fb20b2131c739ae6aa6c",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1254,7 +1254,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "e474d1e15787d2cbd0d89beba449b708604edf6ed91730970f3a238609c6b23b",
+        "agents/main.js": "e09d9689d87fc9b98c6ff1e1d4052807b39693913103ae0f34e068f35cd69533",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "04ef466ab13df6d98c8cbc0ad3b2bf6242b165c2ce40c06eccd9af3151ba9e87",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1282,7 +1282,7 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "9a4e7511ead503e7b8cb3b939de315689c7cb1198bfa4861590d666928a2e111",
+      "recordsHash": "4207db0b7f9fb5287ba4c7c7b60b5de13c358aab706f72f10ac9be0febf616fc",
       "inputHashes": {
         "agents/main.js": "ddfdb407c6953cd9e8b8be9b75fe52fe6004de2be07a9cc11175eb642039f22d",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1305,7 +1305,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "1c726759a679a1d3b2a54e7d192a80aa081beeacc4f07cbd2199a556376a7b5e",
+        "agents/main.js": "9e17127e8fbd824d9af06f97145dc3d9a217a0218c589b022617b9978c99ee7f",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "56c0c7f40ce1974cf7b895b205e5b68db8bcc75ad79aa5f23c93a514bc8ad6d8",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

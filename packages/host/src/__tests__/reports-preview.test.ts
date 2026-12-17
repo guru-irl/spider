@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -70,6 +70,7 @@ it('takes the actual Reports client through CLI parsing, catalog and adapters', 
   expect(launch).not.toHaveBeenCalled();
   await client.open(text.id);
   expect(launch).toHaveBeenCalledTimes(1);
+  expect(readFileSync(launch.mock.calls[0]![0], 'utf8')).toBe('text snapshot');
   await expect(client.open(html.id)).rejects.toThrow('Report request failed');
   expect(outputs.at(-1)).toMatchObject({ code: 1, stdout: '', stderr: expect.stringMatching(/preview unavailable/i) });
   expect((await client.list()).find(row => row.id === html.id)?.unread).toBe(true);
@@ -86,7 +87,11 @@ it('opens an HTML report over the local socket only after an explicit open', asy
   const { root, post, listen } = fixture();
   const { id } = await post('page.html', '<p>hello</p>', 'html');
   const requests: string[] = [];
+  let connections = 0, closed!: () => void;
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
   await listen(socket => {
+    connections++;
+    socket.on('close', closed);
     let data = '';
     socket.on('data', chunk => {
       data += chunk.toString('utf8');
@@ -99,8 +104,11 @@ it('opens an HTML report over the local socket only after an explicit open', asy
   const ports = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root });
   onTestFinished(() => ports.dispose());
   expect(await ports.reports!.list()).toMatchObject([{ id, unread: true, app: 'Firefox' }]);
+  expect(connections).toBe(0);
   expect(requests).toEqual([]);
   expect(await ports.reports!.open(id)).toBe('opened');
+  await disconnected;
+  expect(connections).toBe(1);
   expect(requests).toEqual([JSON.stringify({ id, sha256: createHash('sha256').update('<p>hello</p>').digest('hex') }) + '\n']);
   expect(await ports.reports!.list()).toMatchObject([{ id, unread: false }]);
 });
@@ -110,7 +118,7 @@ it.each([
   ['malformed', 'private response\n'],
   ['unknown status', '{"status":"private-url"}\n'],
   ['oversized response', 'x'.repeat(8192) + '\n'],
-  ['trailing response', '{"status":"opened"}\nprivate\n'],
+  ['extra response field', '{"status":"opened","address":"private"}\n'],
   ['end before newline', '{"status":"opened"}'],
 ])('keeps the report unread on %s without exposing the response', async (_label, reply) => {
   const { root, post, listen } = fixture();
@@ -150,7 +158,7 @@ it('times out a silent service and closes its socket', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const opening = ports.reports!.open(id);
   await connected;
-  await vi.advanceTimersByTimeAsync(15_000);
+  await vi.advanceTimersByTimeAsync(3_000);
   expect(await opening).toBe('preview-unavailable');
   await disconnected;
   expect(await ports.reports!.list()).toMatchObject([{ id, unread: true }]);

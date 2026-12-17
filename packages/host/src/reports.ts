@@ -13,7 +13,7 @@ type RecordData = Omit<ReportSummary, 'app' | 'unread'> & { extension: Extension
 type Snapshot = RecordData & { bytes: Buffer };
 export interface ReportAdapters {
   /** Published means the receiving host acknowledged this exact snapshot. */
-  deliver?(snapshot: Snapshot): Promise<'published' | 'queued' | 'conflict' | 'unavailable'>;
+  deliver?(snapshot: Snapshot): Promise<'published' | 'queued' | 'unconfirmed' | 'conflict' | 'unavailable'>;
   /** Load an existing private snapshot for a retry whose source was removed. */
   readQueued?(id: string): Promise<Snapshot | undefined>;
   /** Local only. Verify the binding and expiry, then launch Firefox. Never return an address. */
@@ -49,11 +49,12 @@ function contentError(extension: Extension, bytes: Buffer): string | undefined {
   if (isHtml(extension) && !isUtf8(bytes)) return 'HTML reports must be encoded as valid UTF-8.';
 }
 
-async function readRegular(file: string, limit: number, privateFile = false): Promise<Buffer> {
+async function readRegular(file: string, limit: number, privateFile = false, singleLink = false): Promise<Buffer> {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > limit || (privateFile && ((stat.mode & 0o077) || stat.uid !== process.getuid?.()))) {
+    if (!stat.isFile() || stat.size > limit || (singleLink && stat.nlink !== 1) ||
+      (privateFile && ((stat.mode & 0o077) || stat.uid !== process.getuid?.()))) {
       throw new Error('Invalid report file');
     }
     // Bound the actual read even if the source grows after stat.
@@ -161,11 +162,18 @@ export function createReportOutbox(home: string): Required<Pick<ReportAdapters, 
       if (!saved || saved.title !== data.title || saved.spaceId !== data.spaceId ||
         saved.extension !== data.extension || saved.sha256 !== data.sha256) return 'conflict';
     } catch { return 'conflict'; }
+    const ackPath = join(target, 'PUBLISHED.json');
     try {
-      const ack = JSON.parse((await readRegular(join(target, 'PUBLISHED.json'), 8192, true)).toString('utf8'));
+      const ack = JSON.parse((await readRegular(ackPath, 8192, true, true)).toString('utf8'));
       if (ack && Object.keys(ack).length === 3 && ack.id === data.id && ack.sha256 === data.sha256 && ack.status === 'published') return 'published';
-    } catch { /* Missing or invalid acknowledgement is not publication. */ }
-    return 'queued';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        // Confirm absence without following a dangling link or hiding a read error.
+        try { await lstat(ackPath); }
+        catch (missing) { if ((missing as NodeJS.ErrnoException).code === 'ENOENT') return 'queued'; }
+      }
+    }
+    return 'unconfirmed';
   };
   return { deliver, readQueued };
 }
@@ -176,6 +184,7 @@ async function deliverReport(snapshot: Snapshot, adapters: ReportAdapters): Prom
   catch { /* Adapter errors can contain private addresses. */ }
   if (result === 'published' || result === 'queued') return result;
   if (result === 'conflict') throw new Error('Remote report ID conflict. The existing snapshot was not replaced.');
+  if (result === 'unconfirmed') throw new Error(`Remote report ${snapshot.id} delivery unconfirmed. Check PUBLISHED.json and the receiver; no files were replaced.`);
   throw new Error('Remote report delivery unavailable. Check the delivery adapter and try again.');
 }
 

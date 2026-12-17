@@ -5,10 +5,10 @@ import { join } from 'node:path';
 import type { ReportAdapters } from '../reports.js';
 
 const RESPONSE_LIMIT = 1024;
-const DEADLINE_MS = 3000;
+const DEADLINE_MS = 12_000;
 
 /**
- * Send {id, sha256}\n and accept one {status}\n frame within three seconds.
+ * Send {id, sha256}\n and accept one {status}\n frame within twelve seconds.
  * The frame has at most 1024 bytes and status is opened or unavailable.
  * The service owns private socket permissions, confirmation, binding, expiry
  * and the Firefox launch; this client never exposes or opens an address.

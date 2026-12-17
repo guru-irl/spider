@@ -131,11 +131,13 @@ it('checks completion with bounded log reads even when full capture is unavailab
   const output = await ports.outputCollector.collect(job);
   expect(output).toMatchObject({ complete: true, card: { stdout: 'Saved output.\n'.repeat(4) + 'Saved output.', stderr: '' }, receipt: { finish: { exitCode: 0 } } });
   expect(output.card).not.toHaveProperty('lineCount');
-  const card = renderJobDone({ details: { exitCode: 0, reason: 'exited', complete: true, card: output.card, localDirectory: job.localDirectory } }, { expanded: true }, theme, 'text');
+  // A temporary directory suffix can look like a byte count.
+  const localDirectory = '/fixture/case-SWSc6B/logs';
+  const card = renderJobDone({ details: { exitCode: 0, reason: 'exited', complete: true, card: output.card, localDirectory } }, { expanded: true }, theme, 'text');
   const rows = card.render(100).map(stripTerminalSequences).join('\n');
   expect(rows).toContain('Output excerpt');
-  expect(rows).toContain(`logs: ${job.localDirectory}`);
-  expect(rows).not.toMatch(/\d+ lines?|\d+ earlier output lines? hidden|\d+(?:\.\d+)?(?:KB|MB|B)/u);
+  expect(rows).toContain(`logs: ${localDirectory}`);
+  expect(rows.replace(localDirectory, '')).not.toMatch(/\d+ lines?|\d+ earlier output lines? hidden|\d+(?:\.\d+)?(?:KB|MB|B)/u);
   await expect(ports.logReader(job.id).collect()).rejects.toThrow('Full capture unavailable');
   limited.mockRestore();
   expect(await ports.logReader(job.id).collect()).toMatchObject({ complete: true, stdout: text, stderr: '' });

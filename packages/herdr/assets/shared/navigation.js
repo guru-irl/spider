@@ -67,12 +67,13 @@ export function sessionDisplayName(agent, terminal, feeds, cwd) {
 
 /** Keep finished pane inventory as source records until a sidebar owner is expanded. */
 export function indexPaneNavigation(snapshot) {
-  const sources = new Map();
+  const sources = new Map(), ambiguous = new Set();
   for (const row of snapshot.rows) {
     const prior = sources.get(row.sessionId);
+    if (prior) ambiguous.add(row.sessionId);
     if (!prior || row.updatedAt > prior.updatedAt) sources.set(row.sessionId, row);
   }
-  const rows = [], hidden = new Map();
+  const rows = [], hidden = new Map(), hiddenConsoles = new Map();
   for (const row of sources.values()) {
     const seen = new Set(), children = [];
     let count = 0;
@@ -83,12 +84,101 @@ export function indexPaneNavigation(snapshot) {
       else children.push(child);
     }
     const consoles = new Map(row.consoles.map(console => [console.consoleId, console]));
-    for (const console of consoles.values()) if (!console.target) count++;
+    let saved = 0;
+    for (const console of consoles.values()) if (!console.target) saved++;
+    hiddenConsoles.set(row.sessionId, saved);
     rows.push({ ...row, children });
-    hidden.set(row.sessionId, count);
+    hidden.set(row.sessionId, count + saved);
   }
   const content = [...sources.values()].map(({ updatedAt, ...row }) => row);
-  return { snapshot: { ...snapshot, rows }, sources, hidden, key: JSON.stringify([snapshot.presentations, content, snapshot.sessionHomes]) };
+  return { snapshot: { ...snapshot, rows }, sources, hidden, hiddenConsoles, ambiguous, key: JSON.stringify([snapshot.presentations, content, snapshot.sessionHomes]) };
+}
+
+const localTerminal = (value, coreId, id) => value?.coreId === coreId && value.terminalId === id
+  && (value.address === id || value.address === `${coreId}/${id}`);
+
+function ownerLabelsMatch(values, labels, sessionId, generation, coreId, id) {
+  return (!values[labels.kind] || values[labels.kind] === 'session')
+    && (!values[labels.session] || values[labels.session] === sessionId)
+    && (!values[labels.ownerGeneration] || values[labels.ownerGeneration] === generation)
+    && (!values[labels.ownerCore] || values[labels.ownerCore] === coreId)
+    && (!values[labels.ownerTerminal] || [id, `${coreId}/${id}`].includes(values[labels.ownerTerminal]));
+}
+
+/** Key only the winner, not heartbeat times. Never walk run history on a model cache hit. */
+export function sidebarActivitySources(index, input, coreId, now, contentTimes, key, previous) {
+  if (!coreId || !index?.snapshot) return null;
+  // The model key covers terminal identity and feed expiry. The two reader
+  // snapshots can change timestamp order without changing their content keys.
+  if (key !== null && previous?.key === key && previous.index === index && previous.contentTimes === contentTimes
+    && previous.coreId === coreId && previous.now <= now && now < previous.expires) return previous;
+  const choices = new Map();
+  let expires = Infinity;
+  const feeds = new Map(), terminals = new Map();
+  for (const feed of input.feeds) if (feed?.sessionId) feeds.set(feed.sessionId, feeds.has(feed.sessionId) ? null : feed);
+  for (const terminal of input.terminals) {
+    const address = terminal?.address;
+    if (typeof address !== 'string') continue;
+    const id = address.startsWith(`${coreId}/`) ? address.slice(coreId.length + 1) : address;
+    terminals.set(id, terminals.has(id) ? null : terminal);
+  }
+  const labels = input.contract.labels;
+  for (const row of index.snapshot.rows) {
+    const { sessionId, generation, target, owner } = row, id = target?.terminalId;
+    if (row.unavailableReason || !sessionId || !generation || !id || id.includes('/') || target.alias !== null
+      || target.kind !== 'session' || target.sessionId !== sessionId || target.generation !== generation
+      || !localTerminal(target, coreId, id) || owner?.sessionId !== sessionId || owner.generation !== generation
+      || !localTerminal(owner.terminal, coreId, id) || !Number.isSafeInteger(row.updatedAt)) continue;
+    const deadline = row.updatedAt + FEED_DISCONNECT_MS + 1;
+    if (deadline > now) expires = Math.min(expires, deadline);
+    const feed = feeds.get(sessionId), contentAt = contentTimes?.get(sessionId), terminal = terminals.get(id);
+    const values = terminal?.labels, source = feed?.owner;
+    const verified = !index.ambiguous.has(sessionId) && feed?.lifecycle === 'live' && feed.generation === generation
+      && source?.sessionId === sessionId && source.generation === generation && source.sessionFile === owner.sessionFile
+      && localTerminal(source.terminal, coreId, id) && source.terminal.socket && source.terminal.socket === owner.terminal.socket
+      && source.terminal.sessionNamespace && source.terminal.sessionNamespace === owner.terminal.sessionNamespace
+      && terminal?.state === 'live' && values?.[labels.session] === sessionId
+      && ownerLabelsMatch(values, labels, sessionId, generation, coreId, id)
+      && ownerLabelsMatch(target.identityLabels, labels, sessionId, generation, coreId, id)
+      && (terminal.created_ms == null || terminal.created_ms === target.createdMs)
+      && Number.isSafeInteger(contentAt) && Number.isSafeInteger(feed.updatedAt) && contentAt <= feed.updatedAt
+      && feed.updatedAt <= now && now - feed.updatedAt <= FEED_DISCONNECT_MS;
+    if (verified && contentAt > row.updatedAt) choices.set(sessionId, 'feed');
+    else if (now - row.updatedAt > FEED_DISCONNECT_MS && !(verified && contentAt === row.updatedAt)) choices.set(sessionId, 'disconnected');
+  }
+  return { key, index, contentTimes, coreId, now, expires, choices, signature: JSON.stringify([...choices]) };
+}
+
+/** Display only. The original index and navigation targets remain the authority for actions. */
+export function sidebarActivity(choices, feeds) {
+  const activity = new Map();
+  for (const [id, choice] of choices) if (choice === 'disconnected') activity.set(id, { status: 'disconnected' });
+  for (const feed of feeds) {
+    if (choices.get(feed.sessionId) !== 'feed' || !feed.status || (!feed.runs.truncated && feed.runs.total !== feed.runs.rows.length)) continue;
+    const active = [], finished = [], seen = new Set();
+    // The producer sends every active run before the bounded completed history.
+    for (const run of feed.runs.rows) {
+      if (run.ownerSessionId !== feed.sessionId || seen.has(run.id)) break;
+      seen.add(run.id);
+      (['done', 'failed', 'cancelled'].includes(run.status) ? finished : active).push(run);
+    }
+    if (seen.size === feed.runs.rows.length) activity.set(feed.sessionId, {
+      status: feed.status.effective ?? feed.status.native ?? 'unknown', active, finished,
+    });
+  }
+  return activity;
+}
+
+export function sidebarActivityChildren(targets, activity, shown) {
+  if (!activity) return targets;
+  if (!activity.active) return targets.map(row => row.kind === 'subagent' && !row.retained ? { ...row, status: 'disconnected' } : row);
+  const known = new Map(targets.map(row => [row.id, row]));
+  const rows = (shown ? [...activity.active, ...activity.finished] : activity.active).map(run => {
+    const id = `run:${run.ownerSessionId}:${run.id}`, target = known.get(id);
+    return { ...(target ?? { id, kind: 'subagent', sessionId: run.ownerSessionId, terminal: null, machine: null, action: null, displayOnly: true }),
+      name: run.name || target?.name || 'Subagent', status: run.status, retained: ['done', 'failed', 'cancelled'].includes(run.status) };
+  });
+  return rows.concat(targets.filter(row => row.kind !== 'subagent'));
 }
 
 /** Use public snapshots and current feed capabilities to produce one row per identity. */

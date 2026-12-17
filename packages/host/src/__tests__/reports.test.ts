@@ -108,7 +108,7 @@ it.each(['html', 'HTM'])('accepts UTF-8 %s at the 2 MiB boundary locally and rem
   expect(JSON.parse((await cli(['list'])).out)).toMatchObject([{ id, app: 'Firefox', unread: true }]);
   expect(readFileSync(join(root, 'reports', id, `report.${extension.toLowerCase()}`)).equals(bytes)).toBe(true);
   const deliver = vi.fn<NonNullable<ReportAdapters['deliver']>>().mockResolvedValue('published');
-  await expect(postReport({ ...args, path }, { ...session, remote: true }, { deliver })).resolves.toEqual({ id });
+  await expect(postReport({ ...args, path }, { ...session, remote: true }, { deliver })).resolves.toEqual({ id, status: 'published' });
   expect(deliver).toHaveBeenCalledTimes(1);
   expect(deliver.mock.calls[0]![0].id).toBe(id);
   expect(deliver.mock.calls[0]![0].bytes.equals(bytes)).toBe(true);
@@ -141,7 +141,7 @@ it.each(['txt', 'md'])('keeps the 8 MiB boundary for %s files', async extension 
   const { id } = await postReport({ ...args, path }, session);
   expect(JSON.parse((await cli(['list'])).out)).toMatchObject([{ id, app: 'Zed' }]);
   const deliver = vi.fn<NonNullable<ReportAdapters['deliver']>>().mockResolvedValue('published');
-  await expect(postReport({ ...args, path }, { ...session, remote: true }, { deliver })).resolves.toEqual({ id });
+  await expect(postReport({ ...args, path }, { ...session, remote: true }, { deliver })).resolves.toEqual({ id, status: 'published' });
   expect(deliver.mock.calls[0]![0].bytes).toHaveLength(8 * 1024 * 1024);
   expect(deliver.mock.calls[0]![0].bytes[0]).toBe(0xff);
   truncateSync(join(root, path), 8 * 1024 * 1024 + 1);

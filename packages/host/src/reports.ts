@@ -10,9 +10,12 @@ import type { SpiderArgs } from './dispatch.js';
 
 type Extension = '.md' | '.txt' | '.html' | '.htm';
 type RecordData = Omit<ReportSummary, 'app' | 'unread'> & { extension: Extension; sha256: string };
+type Snapshot = RecordData & { bytes: Buffer };
 export interface ReportAdapters {
-  /** Acknowledge only after durable, idempotent publication on the receiving host. */
-  deliver?(snapshot: RecordData & { bytes: Buffer }): Promise<'published' | 'unavailable'>;
+  /** Published means the receiving host acknowledged this exact snapshot. */
+  deliver?(snapshot: Snapshot): Promise<'published' | 'queued' | 'conflict' | 'unavailable'>;
+  /** Load an existing private snapshot for a retry whose source was removed. */
+  readQueued?(id: string): Promise<Snapshot | undefined>;
   /** Local only. Verify the binding and expiry, then launch Firefox. Never return an address. */
   openPreview?(key: { id: string; sha256: string }): Promise<'opened' | 'unavailable'>;
 }
@@ -35,11 +38,24 @@ const supported = (ext: unknown): ext is Extension => ext === '.md' || ext === '
 const label = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 200 &&
   !/[\x00-\x1f\x7f-\x9f\u2028\u2029]|:\/\//.test(value);
 
-async function readRegular(file: string, limit: number): Promise<Buffer> {
+const isHtml = (extension: Extension) => extension === '.html' || extension === '.htm';
+const byteLimit = (extension: Extension) => isHtml(extension) ? MAX_HTML_BYTES : MAX_BYTES;
+const fileError = (extension: Extension) => isHtml(extension)
+  ? 'Choose a regular, readable HTML report file of at most 2 MiB.'
+  : 'Choose a regular, readable report file of at most 8 MiB.';
+
+function contentError(extension: Extension, bytes: Buffer): string | undefined {
+  if (bytes.length > byteLimit(extension)) return fileError(extension);
+  if (isHtml(extension) && !isUtf8(bytes)) return 'HTML reports must be encoded as valid UTF-8.';
+}
+
+async function readRegular(file: string, limit: number, privateFile = false): Promise<Buffer> {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > limit) throw new Error('Invalid report file');
+    if (!stat.isFile() || stat.size > limit || (privateFile && ((stat.mode & 0o077) || stat.uid !== process.getuid?.()))) {
+      throw new Error('Invalid report file');
+    }
     // Bound the actual read even if the source grows after stat.
     const bytes = Buffer.alloc(stat.size + 1);
     let n = 0;
@@ -63,9 +79,9 @@ async function directory(path: string): Promise<boolean> {
   return true;
 }
 
-async function record(root: string, id: string): Promise<RecordData | undefined> {
+async function record(root: string, id: string, privateFile = false): Promise<RecordData | undefined> {
   if (!validId(id) || !await directory(root) || !await directory(join(root, id))) return;
-  const data = JSON.parse((await readRegular(join(root, id, 'metadata.json'), 8192)).toString('utf8'));
+  const data = JSON.parse((await readRegular(join(root, id, 'metadata.json'), 8192, privateFile)).toString('utf8'));
   if (data?.id !== id || !validId(data.sha256) || !supported(data.extension) || !label(data.title) ||
     !label(data.agent) || !(data.spaceId === null || label(data.spaceId)) || !Number.isSafeInteger(data.createdAt)) {
     throw new Error('Invalid report metadata');
@@ -88,7 +104,82 @@ async function publish(root: string, data: RecordData, bytes: Buffer): Promise<v
   } finally { await rm(stage, { recursive: true, force: true }); }
 }
 
-export async function postReport(args: SpiderArgs, session: ReportSession, adapters: ReportAdapters = {}): Promise<{ id: string }> {
+// The dedicated directory must be provisioned outside Spider; its existence is
+// the opt-in. Neither the share nor the outbox is created by a report post.
+export function createReportOutbox(home: string): Required<Pick<ReportAdapters, 'deliver' | 'readQueued'>> {
+  const share = join(home, 'spider-share'), root = join(share, 'reports');
+  async function available(): Promise<boolean> {
+    const uid = process.getuid?.();
+    const ownerHome = await lstat(home).catch(() => undefined);
+    const parent = await lstat(share).catch(() => undefined);
+    const outbox = await lstat(root).catch(() => undefined);
+    return uid !== undefined && !!ownerHome?.isDirectory() && ownerHome.uid === uid && !(ownerHome.mode & 0o022) &&
+      !!parent?.isDirectory() && parent.uid === uid && !(parent.mode & 0o022) &&
+      !!outbox?.isDirectory() && outbox.uid === uid && !(outbox.mode & 0o077);
+  }
+  async function readQueued(id: string): Promise<Snapshot | undefined> {
+    if (!validId(id) || !await available()) return;
+    const data = await record(root, id, true);
+    if (!data) return;
+    const bytes = await readRegular(join(root, id, `report${data.extension}`), MAX_BYTES, true);
+    if (digest(bytes) !== data.sha256) throw new Error('Report snapshot changed');
+    return { ...data, bytes };
+  }
+  const deliver: NonNullable<ReportAdapters['deliver']> = async snapshot => {
+    const { id, title, agent, spaceId, createdAt, extension, sha256, bytes } = snapshot;
+    if (!validId(id) || !supported(extension) || !validId(sha256) || !label(title) || !label(agent) ||
+      spaceId !== null || !Number.isSafeInteger(createdAt) || !Buffer.isBuffer(bytes) || contentError(extension, bytes) ||
+      digest(bytes) !== sha256) return 'conflict';
+    if (!await available()) return 'unavailable';
+    const data: RecordData = { id, title, agent, spaceId, createdAt, extension, sha256 };
+    const target = join(root, data.id);
+    if (!await lstat(target).catch(error => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    })) {
+      const stage = await mkdtemp(join(root, '.pending-'));
+      try {
+        await writeFile(join(stage, `report${data.extension}`), bytes, { mode: 0o600 });
+        await writeFile(join(stage, 'metadata.json'), JSON.stringify(data), { mode: 0o600 });
+        // Never knowingly replace even an incomplete record. Complete competing
+        // records are nonempty, so rename cannot replace a concurrent winner.
+        if (!await lstat(target).catch(error => {
+          if (error.code === 'ENOENT') return undefined;
+          throw error;
+        })) {
+          try { await rename(stage, target); }
+          catch (error) {
+            if (!['EEXIST', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+          }
+        }
+      } finally { await rm(stage, { recursive: true, force: true }); }
+    }
+    // The session label and timestamp may change on retry. Keep the originals;
+    // compare the caller's title, content and placement before acknowledging.
+    try {
+      const saved = await readQueued(data.id);
+      if (!saved || saved.title !== data.title || saved.spaceId !== data.spaceId ||
+        saved.extension !== data.extension || saved.sha256 !== data.sha256) return 'conflict';
+    } catch { return 'conflict'; }
+    try {
+      const ack = JSON.parse((await readRegular(join(target, 'PUBLISHED.json'), 8192, true)).toString('utf8'));
+      if (ack && Object.keys(ack).length === 3 && ack.id === data.id && ack.sha256 === data.sha256 && ack.status === 'published') return 'published';
+    } catch { /* Missing or invalid acknowledgement is not publication. */ }
+    return 'queued';
+  };
+  return { deliver, readQueued };
+}
+
+async function deliverReport(snapshot: Snapshot, adapters: ReportAdapters): Promise<'queued' | 'published'> {
+  let result: Awaited<ReturnType<NonNullable<ReportAdapters['deliver']>>> = 'unavailable';
+  try { result = await adapters.deliver!(snapshot); }
+  catch { /* Adapter errors can contain private addresses. */ }
+  if (result === 'published' || result === 'queued') return result;
+  if (result === 'conflict') throw new Error('Remote report ID conflict. The existing snapshot was not replaced.');
+  throw new Error('Remote report delivery unavailable. Check the delivery adapter and try again.');
+}
+
+export async function postReport(args: SpiderArgs, session: ReportSession, adapters: ReportAdapters = {}): Promise<{ id: string; status?: 'queued' | 'published' }> {
   if (args.op !== 'post' || !label(args.title) || typeof args.path !== 'string' || args.cwd !== undefined || args.on !== undefined) {
     throw new Error('Use report post with a one-line title and a path in the current session.');
   }
@@ -103,25 +194,41 @@ export async function postReport(args: SpiderArgs, session: ReportSession, adapt
     try { if (await record(root, id)) return { id }; }
     catch { throw new Error('Could not read the report catalog.'); }
   }
-  const html = extension === '.html' || extension === '.htm';
-  const bytes = await readRegular(file, html ? MAX_HTML_BYTES : MAX_BYTES).catch(() => {
-    throw new Error(html ? 'Choose a regular, readable HTML report file of at most 2 MiB.'
-      : 'Choose a regular, readable report file of at most 8 MiB.');
-  });
-  if (html && !isUtf8(bytes)) throw new Error('HTML reports must be encoded as valid UTF-8.');
-  let space: string | null = null;
-  try { space = await session.space(); } catch { /* No placement: show only under All. */ }
-  const data: RecordData = { id, title: args.title.trim(), agent: label(session.agent) ? session.agent.trim() : 'Pi',
-    spaceId: label(space) ? space : null, createdAt: Date.now(), extension, sha256: digest(bytes) };
-  if (session.remote) {
-    try {
-      if (await adapters.deliver?.({ ...data, bytes }) === 'published') return { id };
-    } catch { /* Adapter errors can contain private addresses. */ }
-    throw new Error('Remote report delivery unavailable. Check the delivery adapter and try again.');
+  const agent = label(session.agent) ? session.agent.trim() : 'Pi';
+  let saved: Snapshot | undefined;
+  let bytes: Buffer;
+  try { bytes = await readRegular(file, byteLimit(extension)); }
+  catch (error) {
+    // An already queued snapshot outlives its source. Other read failures are
+    // not retries: they could hide an altered or unsafe source file.
+    if (session.remote && (error as NodeJS.ErrnoException).code === 'ENOENT' && adapters.readQueued) {
+      try { saved = await adapters.readQueued(id); } catch { /* Keep paths private. */ }
+    }
+    if (!saved) throw new Error(fileError(extension));
+    if (saved.title !== args.title.trim() || saved.extension !== extension || saved.spaceId !== null) {
+      throw new Error('Remote report ID conflict. The existing snapshot was not replaced.');
+    }
+    bytes = saved.bytes;
   }
+  const invalid = contentError(extension, bytes);
+  if (invalid) throw new Error(invalid);
+  if (saved) return { id, status: await deliverReport(saved, adapters) };
+  let space: string | null = null;
+  // Remote Herdr spaces are not hub spaces; a lookup could also contact a peer.
+  if (!session.remote) {
+    try { space = await session.space(); } catch { /* No placement: show only under All. */ }
+  }
+  const data: RecordData = { id, title: args.title.trim(), agent,
+    spaceId: label(space) ? space : null, createdAt: Date.now(), extension, sha256: digest(bytes) };
+  if (session.remote) return { id, status: await deliverReport({ ...data, bytes }, adapters) };
   try { await publish(root, data, bytes); }
   catch { throw new Error('Could not save the report snapshot. Check the private catalog permissions.'); }
   return { id };
+}
+
+export async function executeReportPost(args: SpiderArgs, session: ReportSession, adapters: ReportAdapters = {}) {
+  const result = await postReport(args, session, adapters);
+  return { text: `${result.status === 'queued' ? 'Queued' : 'Published'} report ${result.id}.`, details: result };
 }
 
 export function reportCatalog(globalRoot: string, openText: (file: string) => Promise<void>, adapters: ReportAdapters = {}): NonNullable<HerdrCliPorts['reports']> {

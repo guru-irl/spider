@@ -276,6 +276,8 @@ export function createFeedReader(config, ports) {
         throw error;
       }
     },
+    // Entries include sidecar heartbeats. Only the cached file dates the run content.
+    contentTimes() { return new Map([...cache].map(([source, value]) => [source, value.feed.updatedAt])); },
     stamps() { return new Map([...cache].map(([source, value]) => [source, value.stamp])); },
     close() {
       if (closing) return closing;

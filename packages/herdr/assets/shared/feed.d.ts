@@ -51,7 +51,7 @@ export function createFeedReader(config: { nodePath: string; cliPath: string; fe
   exec(command: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }>;
   fetch(url: string, options: { method: string; headers: Record<string, string>; body: string }): Promise<{ ok: boolean; json(): Promise<unknown> }>;
   timer: { every(ms: number, callback: () => void): { cancel(): void } };
-}): { read(): Promise<FeedSnapshot>; read(options: { ownerTerminals: readonly string[]; ownerPids?: Readonly<Record<string, number>> }): Promise<FeedSnapshot & { liveOwners: Set<string> }>; stamps(): ReadonlyMap<string, string>; close(): Promise<void> };
+}): { read(): Promise<FeedSnapshot>; read(options: { ownerTerminals: readonly string[]; ownerPids?: Readonly<Record<string, number>> }): Promise<FeedSnapshot & { liveOwners: Set<string> }>; contentTimes(): ReadonlyMap<string, number>; stamps(): ReadonlyMap<string, string>; close(): Promise<void> };
 export function panelIpcArgv(nodePath: string, cliPath: string, descriptor: IpcDescriptor, request: SessionIpcRequest): string[];
 export function parsePanelIpcArgv(argv: readonly string[]): { nodePath: string; cliPath: string; descriptor: IpcDescriptor; request: SessionIpcRequest } | null;
 export function parseSessionIpcRequest(line: string): SessionIpcRequest | null;

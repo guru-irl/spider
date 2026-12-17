@@ -41,9 +41,23 @@ export interface NavigationTarget {
   leftoverHomes?: { address: string; machine: string }[];
 }
 export interface PaneNavigationIndex {
-  snapshot: PaneServiceSnapshot; sources: ReadonlyMap<string, PaneAgentRow>; hidden: ReadonlyMap<string, number>; key: string;
+  snapshot: PaneServiceSnapshot; sources: ReadonlyMap<string, PaneAgentRow>; hidden: ReadonlyMap<string, number>;
+  hiddenConsoles: ReadonlyMap<string, number>; ambiguous: ReadonlySet<string>; key: string;
 }
 export function indexPaneNavigation(snapshot: PaneServiceSnapshot): PaneNavigationIndex;
+type ActivitySources = ReadonlyMap<string, 'feed' | 'disconnected'>;
+type Activity = { status: 'disconnected'; active?: never; finished?: never }
+  | { status: string; active: SessionFeed['runs']['rows']; finished: SessionFeed['runs']['rows'] };
+interface SidebarActivityCheck {
+  key: string | null; index: PaneNavigationIndex; contentTimes?: ReadonlyMap<string, number>; coreId: string;
+  now: number; expires: number; choices: ActivitySources; signature: string;
+}
+export function sidebarActivitySources(index: PaneNavigationIndex | null, input: Pick<NavigationSnapshot, 'feeds' | 'terminals' | 'contract'>,
+  coreId: string | null, now: number, contentTimes: ReadonlyMap<string, number> | undefined, key: string | null,
+  previous?: SidebarActivityCheck | null): SidebarActivityCheck | null;
+export function sidebarActivity(choices: ActivitySources, feeds: readonly SessionFeed[]): ReadonlyMap<string, Activity>;
+export function sidebarActivityChildren(targets: readonly NavigationTarget[], activity: Activity | undefined, shown: boolean):
+  readonly (Pick<NavigationTarget, 'kind' | 'id' | 'sessionId' | 'terminal' | 'machine' | 'name' | 'status' | 'action' | 'retained' | 'presentationId'> & { displayOnly?: boolean })[];
 export function projectNavigation(snapshot: NavigationSnapshot): NavigationTarget[];
 export function sessionDisplayName(agent: NativeAgent, terminal: AgentTerminal | null, feeds: readonly SessionFeed[], cwd?: string | null): string;
 

@@ -466,13 +466,13 @@ function localInventory(count = 1) {
     runs: { rows: [{ ...original.runs.rows[0], status: 'done', finishedAt: start + 4000 }], total: 1, truncated: false } };
   const refresh = async (elapsed: number) => {
     clock.mockReturnValue(start + elapsed);
-    await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
+    await h.timers.find(timer => timer.ms === 1000)!.callback(h.cx); await h.flush();
   };
   const parent = () => h.view.spiderModel.list.find((a: any) => a.address === 'core/t0').status;
   const children = () => h.view.spiderModel.rows.get('core/t0');
   const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
   const toggle = () => find(h.render(), 'finished-toggle-core/t0').events.on_click({}, h.cx);
-  return { ...h, start, snapshot, idle, refresh, parent, children, toggle };
+  return { ...h, start, clock, snapshot, idle, refresh, parent, children, toggle, find };
 }
 
 it('updates local activity through a failed request and repeated old inventory, then accepts newer pane content', async () => {
@@ -483,20 +483,23 @@ it('updates local activity through a failed request and repeated old inventory, 
     expect(h.text(h.render())).toContain('Active 0');
     h.state.paneSnapshot = null;
     h.state.feeds[0] = h.idle;
-    await h.refresh(5000);
+    await h.refresh(21000);
+    expect(h.view.spiderPaneUnavailable).toBe(true);
     expect(h.parent()).toBe('idle');
     expect(h.text(h.render())).toContain('1 finished');
     expect(h.text(h.render())).not.toContain('Active 0');
     h.toggle();
     expect(h.children()).toMatchObject([{ runId: 'live0', status: 'done', retained: true, action: { kind: 'pane' } }]);
     h.state.paneSnapshot = h.snapshot;
-    await h.refresh(10000);
+    h.state.feeds[0] = { ...h.idle, contentAt: h.idle.updatedAt, updatedAt: h.start + 26000 };
+    await h.refresh(26000);
+    expect(h.view.spiderPaneUnavailable).toBe(false);
     expect(h.children()[0].retained).toBe(true);
     h.toggle();
     expect(h.text(h.render())).toContain('1 finished');
     // Only the pane timestamp changes: the compressed content key is unchanged.
-    h.state.paneSnapshot = { ...h.snapshot, rows: [{ ...h.snapshot.rows[0], updatedAt: h.start + 14000 }] };
-    await h.refresh(15000);
+    h.state.paneSnapshot = { ...h.snapshot, rows: [{ ...h.snapshot.rows[0], updatedAt: h.start + 30000 }] };
+    await h.refresh(31000);
     expect(h.parent()).toBe('working');
     expect(h.text(h.render())).toContain('Active 0');
     expect(h.text(h.render())).not.toContain('1 finished');
@@ -519,12 +522,20 @@ it('drops displaced activity but keeps active runs and capped history across a s
     expect(text).not.toContain('Active 0');
     expect(text).toEqual(expect.arrayContaining(['50 finished', 'Still running', 'Active 1']));
     expect(h.children()).toMatchObject([{ runId: 'new', status: 'working', action: null }]);
+    const passive = h.find(h.render(), 'sub-run:s0:new');
+    expect(passive.events.on_click).toBeUndefined();
+    expect(passive.mouseEvents?.['on_mouse_down:right']).toBeUndefined();
     h.toggle();
     expect(h.children()).toHaveLength(51);
     expect(h.text(h.render())).toContain('Saved 49');
     h.toggle();
     expect(h.text(h.render())).toContain('50 finished');
     expect(h.view.spiderPaneIndex.sources.get('s0').children[0].runId).toBe('live0');
+    const { runs } = h.state.feeds[0];
+    h.state.feeds[0] = { ...h.idle, revision: 3, updatedAt: h.start + 10000, runs: { ...runs, rows: runs.rows.slice(1) } };
+    await h.refresh(10000);
+    expect(h.children()).toHaveLength(0);
+    expect(h.text(h.render())).toContain('50 finished');
   } finally { await h.view.close(); }
 });
 
@@ -534,6 +545,7 @@ it('does not let a heartbeat, conflicting owner or ambiguous feed replace local 
     await h.ready();
     const { idle, start } = h, { owner } = idle;
     const cases = [[], [{ ...idle, contentAt: start - 1 }], [{ ...idle, contentAt: start }], [idle, idle],
+      [{ ...idle, lifecycle: 'closed' }], [{ ...idle, updatedAt: start + 6000 }],
       [{ ...idle, generation: 'other', owner: { ...owner, generation: 'other' } }],
       [{ ...idle, owner: { ...owner, sessionId: 's1' } }],
       ...[{ coreId: 'remote' }, { terminalId: 't1' }, { address: 'remote/t0' }, { socket: 'other' }].map(change =>
@@ -545,12 +557,44 @@ it('does not let a heartbeat, conflicting owner or ambiguous feed replace local 
       expect(h.parent()).toBe('working');
       expect(h.text(h.render())).toContain('Active 0');
     }
+    h.state.feeds = [{ ...idle, revision: 3 }];
+    h.state.terminals[0].labels['spider.kind'] = 'subagent-viewer';
+    await h.refresh(10000);
+    expect(h.parent()).toBe('working');
+    h.state.terminals[0].labels = { 'spider.session': 's1' };
+    h.view.spiderReloadAt = -Infinity;
+    await h.refresh(10000);
+    expect(h.parent()).toBe('working');
+    h.state.terminals[0].labels['spider.session'] = 's0';
+    await h.refresh(15000);
+    expect(h.parent()).toBe('idle');
+  } finally { await h.view.close(); }
+});
+
+it('skips unchanged pane rows between refreshes but expires local activity without another reply', async () => {
+  const h = localInventory();
+  try {
+    h.state.feeds = [];
+    await h.ready(); h.render(); await h.flush();
+    const indexed = h.view.spiderPaneIndex.snapshot;
+    let reads = 0;
+    indexed.rows = new Proxy(indexed.rows, { get(rows, key, receiver) {
+      if (key === Symbol.iterator || key === '0') reads++;
+      return Reflect.get(rows, key, receiver);
+    } });
+    h.render(); await h.flush();
+    expect(reads).toBe(0);
+    expect(h.parent()).toBe('working');
+    h.clock.mockReturnValue(h.start + feed.FEED_DISCONNECT_MS + 1);
+    h.render(); await h.flush();
+    expect(h.parent()).toBe('disconnected');
   } finally { await h.view.close(); }
 });
 
 it('marks stale local activity disconnected without counting it as finished or changing remote rows', async () => {
   const h = localInventory(2);
   const remote = h.snapshot.rows[1];
+  remote.owner = { ...remote.owner, terminal: { ...remote.owner.terminal, coreId: 'remote' } };
   remote.target = { ...remote.target, coreId: 'remote', alias: 'box.invalid', address: 'box.invalid/t1' };
   remote.machineKey = 'remote';
   try {
@@ -558,6 +602,7 @@ it('marks stale local activity disconnected without counting it as finished or c
     await h.refresh(feed.FEED_DISCONNECT_MS + 1);
     expect(h.parent()).toBe('disconnected');
     expect(h.children()).toMatchObject([{ status: 'disconnected', retained: false }]);
+    expect(h.text(h.render())).toContain('Active 0');
     expect(h.text(h.render())).not.toContain('1 finished');
     expect(h.view.spiderModel.list.find((a: any) => a.navigation.sessionId === 's1').status).toBe('working');
     expect(h.text(h.render())).toContain('Active 1');
@@ -1257,7 +1302,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       } });
       const consoleTarget = { ...target, coreId: 'remote-core', terminalId: `c${i}`, address: `box-1.invalid/c${i}`,
         alias: 'box-1.invalid', kind: 'console', consoleId: `console-live-${i}`, name: `Remote console ${i}` };
-      return { sessionId, generation: 'gen', owner: item.owner, target, name: `Owner ${i}`, status: 'working', updatedAt: 1,
+      return { sessionId, generation: 'gen', owner: item.owner, target, name: `Owner ${i}`, status: 'working', updatedAt: start,
         machineKey: 'core', unavailableReason: null, children: tracked, consoles: [
           { consoleId: `console-live-${i}`, machineKey: 'box-1.invalid', name: `Remote console ${i}`, target: consoleTarget },
           { consoleId: `console-saved-${i}`, machineKey: 'box-1.invalid', name: `Saved console ${i}`, target: null },

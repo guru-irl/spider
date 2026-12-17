@@ -45,7 +45,7 @@ export interface PaneNavigationIndex {
   hiddenConsoles: ReadonlyMap<string, number>; ambiguous: ReadonlySet<string>; key: string;
 }
 export function indexPaneNavigation(snapshot: PaneServiceSnapshot): PaneNavigationIndex;
-type ActivitySources = ReadonlyMap<string, 'feed' | 'disconnected'>;
+type ActivitySources = ReadonlyMap<string, 'feed' | 'feed-or-disconnect' | 'disconnected'>;
 type Activity = { status: 'disconnected'; active?: never; finished?: never }
   | { status: string; active: SessionFeed['runs']['rows']; finished: SessionFeed['runs']['rows'] };
 interface SidebarActivityCheck {

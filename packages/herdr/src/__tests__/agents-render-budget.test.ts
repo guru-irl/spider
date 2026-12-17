@@ -515,6 +515,7 @@ it.each([1, undefined])('replaces all three old runs on an accent-only native te
   const running = Array.from({ length: 3 }, (_, i) => ({ runId: `old${i}`, name: `Old ${i}`, status: 'running' }));
   const saved = Array.from({ length: 50 }, (_, i) => ({ runId: `saved${i}`, name: `Saved ${i}`, status: 'done' }));
   row.children = [...running, ...saved];
+  h.state.feeds = [];
   try {
     await h.ready();
     expect(h.text(h.render())).toEqual(expect.arrayContaining(['Old 0', 'Old 1', 'Old 2', '50 finished']));
@@ -527,10 +528,42 @@ it.each([1, undefined])('replaces all three old runs on an accent-only native te
     h.toggle();
     expect(h.children().map((child: any) => child.runId)).toEqual(saved.map(run => run.runId));
     expect(h.children()[0].action).toMatchObject({ kind: 'pane' });
+    h.toggle();
+    await h.refresh(feed.FEED_DISCONNECT_MS + 1);
+    expect(h.parent()).toBe('idle');
+    expect(h.children()).toHaveLength(0);
   } finally { await h.view.close(); }
 });
 
-it('rejects conflicting or incomplete native identities and duplicate claims on a terminal', async () => {
+it.each([
+  { reason: 'reused address', terminal: { created_ms: 2 } },
+  { reason: 'finished terminal', terminal: { state: 'finished' } },
+  { reason: 'other generation', terminal: { labels: { 'spider.owner-generation': 'other' } } },
+  { reason: 'empty session label', terminal: { labels: { 'spider.session': '' } } },
+  { reason: 'other target session', target: { identityLabels: { 'spider.session': 'other' } } },
+  { reason: 'proxy target', target: { identityLabels: { 'spider.kind': 'pane-proxy' } } },
+  { reason: 'missing creation time', target: { createdMs: undefined } },
+  { reason: 'zero creation time', target: { createdMs: 0 } },
+  { reason: 'creation after snapshot', target: { createdMs: 1_000_001 } },
+  { reason: 'missing session file', sessionFile: null },
+  { reason: 'other session file', sessionFile: '/fixture/other.jsonl' },
+])('rejects an incomplete or conflicting native identity: $reason', async ({ terminal, target, sessionFile = '/fixture/s0.jsonl' }) => {
+  const h = localInventory();
+  const row = h.snapshot.rows[0];
+  h.state.terminals[0] = { ...h.state.terminals[0], labels: {}, ...terminal };
+  row.owner = { ...row.owner, sessionFile };
+  Object.assign(row.target, target);
+  h.idle.owner.sessionFile = sessionFile === null ? null : '/fixture/s0.jsonl';
+  try {
+    await h.ready();
+    h.state.feeds = [h.idle];
+    await h.refresh(5000);
+    expect(h.parent()).toBe('working');
+    expect(h.text(h.render())).toContain('Active 0');
+  } finally { await h.view.close(); }
+});
+
+it('requires one local claim on the native terminal across pane rows and live feeds', async () => {
   const h = localInventory();
   const row = h.snapshot.rows[0], terminal = h.state.terminals[0];
   row.owner.sessionFile = '/fixture/s0.jsonl';
@@ -538,33 +571,20 @@ it('rejects conflicting or incomplete native identities and duplicate claims on 
   const other = { ...h.idle, sessionId: 'other', owner: { ...row.owner, sessionId: 'other' }, runs: { rows: [], total: 0, truncated: false } };
   try {
     await h.ready();
+    h.state.feeds = [h.idle, other];
+    await h.refresh(5000);
+    expect(h.parent()).toBe('working');
     h.state.feeds = [h.idle];
-    const conflicts = [
-      { terminal: { created_ms: 2 } }, { terminal: { state: 'finished' } },
-      { terminal: { labels: { 'spider.owner-generation': 'other' } } },
-      { terminal: { labels: { 'spider.session': '' } } },
-      { target: { identityLabels: { 'spider.session': 'other' } } },
-      { target: { identityLabels: { 'spider.kind': 'pane-proxy' } } },
-      { target: { createdMs: undefined } }, { target: { createdMs: 0 } }, { target: { createdMs: h.start + 1 } },
-      { owner: { sessionFile: null } }, { owner: { sessionFile: '/fixture/other.jsonl' } },
-      { owner: { terminal: { ...row.owner.terminal, sessionNamespace: 'other' } } },
-      { feeds: [h.idle, other] }, { terminals: [terminal, { ...terminal, address: 'core/t0' }] },
-    ];
-    for (const conflict of conflicts) {
-      h.state.terminals = conflict.terminals ?? [{ ...terminal, ...conflict.terminal }];
-      h.state.feeds = conflict.feeds ?? [h.idle];
-      h.state.paneSnapshot = { ...h.snapshot, rows: [{ ...row, target: { ...row.target, ...conflict.target }, owner: { ...row.owner, ...conflict.owner } }] };
-      h.view.spiderReloadAt = -Infinity;
-      await h.refresh(5000);
-      expect(h.parent(), JSON.stringify(conflict)).toBe('working');
-    }
+    h.state.terminals = [terminal, { ...terminal, address: 'core/t0' }];
+    await h.refresh(10000);
+    expect(h.parent()).toBe('working');
     h.state.terminals = [terminal];
     h.state.paneSnapshot = { ...h.snapshot, rows: [row, { ...row, sessionId: 'other', owner: other.owner,
       target: { ...row.target, sessionId: 'other' }, children: [] }] };
-    await h.refresh(10000);
+    await h.refresh(15000);
     expect(h.parent()).toBe('working');
     h.state.paneSnapshot = h.snapshot;
-    await h.refresh(15000);
+    await h.refresh(20000);
     expect(h.parent()).toBe('idle');
   } finally { await h.view.close(); }
 });
@@ -623,7 +643,7 @@ it('does not let a heartbeat, conflicting owner or ambiguous feed replace local 
       [{ ...idle, lifecycle: 'closed' }], [{ ...idle, updatedAt: start + 6000 }],
       [{ ...idle, generation: 'other', owner: { ...owner, generation: 'other' } }],
       [{ ...idle, owner: { ...owner, sessionId: 's1' } }],
-      ...[{ coreId: 'remote' }, { terminalId: 't1' }, { address: 'remote/t0' }, { socket: 'other' }].map(change =>
+      ...[{ coreId: 'remote' }, { terminalId: 't1' }, { address: 'remote/t0' }, { socket: 'other' }, { sessionNamespace: 'other' }].map(change =>
         [{ ...idle, owner: { ...owner, terminal: { ...owner.terminal, ...change } } }]),
       [{ ...idle, runs: { ...idle.runs, rows: [{ ...idle.runs.rows[0], ownerSessionId: 's1' }] } }]];
     for (const feeds of cases) {

@@ -22,12 +22,13 @@ vi.mock("./broker/client.js", async () => {
   } };
 });
 import extension from "./local.js";
+import { installCompactionDelivery } from "../../host/src/compaction/delivery.js";
 const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { sessionId: "peer", scopeId: null }, machineId: "machine-origin", machineAlias: "old.invalid", homeEpoch: 1,
   activationEpoch: "old-generation", endpointEpoch: "old-generation", name: "helper", cwd: "/workspace", model: "fixture", startedAt: 1, lastActivity: 1 };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; vi.useRealTimers(); vi.unstubAllEnvs(); });
 async function fixture(restored: any[] = [], host?: (request: any) => void,
-  turn?: { trigger: string; idle: boolean; interactive: boolean; compacting?: boolean }, options?: RoamIntercomToolOptions) {
+  turn?: { trigger: string; idle: boolean; interactive: boolean; compacting?: boolean; defer?: boolean }, options?: RoamIntercomToolOptions) {
   const root = mkdtempSync(join(testTmpDir(), "origin-session-"));
   let shutdown: (() => Promise<void>) | undefined;
   cleanups.push(async () => { try { await shutdown?.(); } finally { rmSync(root, { recursive: true, force: true }); } });
@@ -43,16 +44,29 @@ async function fixture(restored: any[] = [], host?: (request: any) => void,
   if (host) events.on(INTERCOM_HOST_EVENT, host);
   const ctx = { cwd: "/workspace", hasUI: turn?.interactive ?? false, mode: turn?.interactive ? "tui" : "rpc", model: { id: "fixture" }, isIdle: () => turn?.idle ?? true,
     sessionManager: { getSessionId: () => "own", getSessionFile: () => sessionFile, getEntries: () => entries }, ui: { setStatus() {}, setWidget() {}, notify() {} }, getContextUsage: () => undefined };
-  const pi = { on: (name: string, fn: any) => handlers.set(name, fn), events: { on: (name: string, fn: any) => { events.on(name, fn); return () => events.off(name, fn); }, emit: (name: string, payload: any) => events.emit(name, payload) },
-    registerTool: (tool: any) => tools.push(tool), registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, getSessionName: () => "own", getActiveTools: () => [], sendMessage(message: any, options: any) { inbound.push({ message, options }); },
+  const pi = { on(name: string, fn: any) {
+    const earlier = handlers.get(name);
+    handlers.set(name, earlier ? (...args: any[]) => { earlier(...args); return fn(...args); } : fn);
+  }, events: { on: (name: string, fn: any) => { events.on(name, fn); return () => events.off(name, fn); }, emit: (name: string, payload: any) => events.emit(name, payload) },
+    registerTool: (tool: any) => tools.push(tool), registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, getSessionName: () => "own", getActiveTools: () => [],
+    sendMessage(message: any, options: any) {
+      inbound.push({ message, options });
+      if (turn?.defer && turn.idle && !options?.triggerTurn) entries.push({ type: "custom_message", id: "saved", ...message });
+    },
     appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data, id: `entry-${entries.length}` }) };
   state.sessions = [{ id: "own", name: "own", address: { sessionId: "own", scopeId: null }, endpointEpoch: "own-epoch",
     cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 }, remote];
-  extension(pi as any, undefined, options, undefined, { compacting: () => !!turn?.compacting });
-  shutdown = () => handlers.get("session_shutdown")({ reason: "reload" }, ctx);
+  const gate = turn?.defer ? installCompactionDelivery(pi as any, () => true, undefined, () => registration.observeDelivery()) : undefined;
+  const registration = extension(gate?.pi ?? pi as any, undefined, options, undefined, {
+    compacting: gate?.blocked ?? (() => !!turn?.compacting),
+  });
+  shutdown = () => {
+    gate?.retireSession({ type: "session_shutdown", reason: "reload" });
+    return handlers.get("session_shutdown")({ reason: "reload" }, ctx);
+  };
   handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
-  return { client, inbound, entries, events, handlers, ctx, tool, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
+  return { gate, client, inbound, entries, events, handlers, ctx, tool, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
 }
 
 it("can still send to a connected resident while the local home lookup is unavailable", async () => {
@@ -574,4 +588,27 @@ it('acknowledges an idle deferred question appended without an extension message
   await vi.advanceTimersByTimeAsync(10000);
   expect(f.entries.some(e => e.customType === 'intercom_expired')).toBe(false);
   expect(state.receipts).toContainEqual(expect.objectContaining({ messageId: 'question', status: 'injected' }));
+});
+
+it.each(['idle', 'streaming'])('confirms a deferred intercom notice only on physical append (%s)', async mode => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const turn = { trigger: 'never', idle: false, interactive: true, defer: true };
+  const f = await fixture([], undefined, turn);
+  const finish = f.gate!.beginManaged();
+  const injections = () => state.receipts.filter(receipt => receipt.status === 'injected');
+  f.client.emit('message', remote, { id: 'notice', timestamp: Date.now(), content: { text: 'update' } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.inbound).toEqual([]);
+  expect(injections()).toEqual([]);
+  turn.idle = mode === 'idle';
+  finish();
+  expect(f.inbound.map(entry => entry.options)).toEqual([{ deliverAs: 'steer' }]);
+  if (!turn.idle) {
+    expect(injections()).toEqual([]);
+    f.entries.push({ type: 'custom_message', id: 'saved', ...f.inbound[0]!.message });
+    f.handlers.get('message_end')({}, f.ctx);
+  }
+  expect(injections()).toMatchObject([{ messageId: 'notice', evidence: { kind: 'entry', entryId: 'saved' } }]);
+  f.handlers.get('message_end')({}, f.ctx);
+  expect(injections()).toHaveLength(1);
 });

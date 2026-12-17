@@ -16,6 +16,7 @@ export function registerIntercomOnce(pi: ExtensionAPI, brokerPort?: IntercomBrok
   if (existing) return existing.registration;
   let local: IntercomRegistration | undefined;
   const registration: IntercomRegistration = {
+    observeDelivery: () => local?.observeDelivery(),
     hasPendingInboundAsks: () => local?.hasPendingInboundAsks() ?? false,
     setAccent: accent => local?.setAccent(accent),
   };

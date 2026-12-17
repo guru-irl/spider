@@ -1114,11 +1114,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   prepareManagedGuidance({ skipAgentsMd: process.env.VITEST === "true" });
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission.inspect());
   const activity = trackReloadActivity(hostPi as unknown as ExtensionAPI);
-  const delivery = installCompactionDelivery(activity.pi, () => !!activationContext && ordinaryWorkAllowed(), () => decisionDelivery.steered());
+  const delivery = installCompactionDelivery(activity.pi, () => !!activationContext && ordinaryWorkAllowed(),
+    () => decisionDelivery.steered(), () => intercom?.observeDelivery());
   // Pi awaits each hook, even a synchronous one. Retire delivery and fence
   // embedding writes in the same turn, before provider setup can resume.
   activity.pi.on("session_shutdown", async event => {
-    try { delivery.shutdown(event); }
+    try { delivery.retireSession(event); }
     finally {
       try { await embeddings.stop(); }
       finally { intercomSessionNames?.dispose(); }

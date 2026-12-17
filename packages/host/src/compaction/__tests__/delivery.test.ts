@@ -125,14 +125,15 @@ function lifecycle(manager = { getSessionId: () => 'one' }, reason = 'startup') 
   const warn = vi.fn();
   let idle = true, admitted = true;
   const ctx = { hasUI: true, ui: { notify: warn }, sessionManager: manager, isIdle: () => idle } as unknown as ExtensionContext;
-  const gate = installCompactionDelivery(api, () => admitted);
-  api.on('session_shutdown', gate.shutdown);
+  const scans: string[][] = [];
+  const gate = installCompactionDelivery(api, () => admitted, undefined, () => scans.push([...sent]));
+  api.on('session_shutdown', gate.retireSession);
   function emit(type: string, reason = 'manual') {
     for (const fn of handlers.get(type) ?? []) fn({ type, reason }, ctx);
   }
   emit('session_start', reason);
   const send = (name: string) => gate.pi.sendMessage(notice(name), { triggerTurn: true });
-  return { gate, sent, modes, warn, emit, send, manager, ctx, setIdle(value: boolean) { idle = value; }, admit(value: boolean) { admitted = value; } };
+  return { gate, sent, scans, modes, warn, emit, send, manager, ctx, setIdle(value: boolean) { idle = value; }, admit(value: boolean) { admitted = value; } };
 }
 
 test('managed gate closes before Pi prepares and opens only after the callback, even on early failure', () => {
@@ -197,6 +198,7 @@ test('a reload hands accepted messages only to the admitted replacement on the s
   const f = lifecycle();
   const finish = f.gate.beginManaged();
   f.send('accepted');
+  f.gate.pi.sendMessage(notice('intercom_message'), { deliverAs: 'steer' });
   f.admit(false);
   finish();
   expect(f.sent).toEqual([]);
@@ -209,7 +211,9 @@ test('a reload hands accepted messages only to the admitted replacement on the s
   next.gate.ready();
   vi.runAllTimers();
   expect(other.sent).toEqual([]);
-  expect(next.sent).toEqual(['accepted', 'later']);
+  expect(next.sent).toEqual(['accepted', 'intercom_message', 'later']);
+  expect(next.scans).toEqual([['accepted', 'intercom_message']]);
+  expect(f.scans).toEqual([]);
   expect(f.sent).toEqual([]);
 });
 

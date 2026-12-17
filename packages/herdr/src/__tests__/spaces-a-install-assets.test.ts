@@ -126,7 +126,7 @@ test.each([
     if (group === 'machines') return `spider-machine-picker/${rest.join('/')}`;
     if (group === 'agent-machine') return `spider-agent-machine-menu/${rest.join('/')}`;
     if (group === 'shared') return `spider-picker/shared/${rest.join('/')}`;
-    if (group === 'mods') return `spider-panel/${rest.slice(1).join('/')}`;
+    if (group === 'mods') return rest[0] === 'spider' ? `spider-panel/${rest.slice(1).join('/')}` : rest.join('/');
     return `spider-${group}/${rest.join('/')}`;
   };
   expect(sourceJs.length).toBeGreaterThan(10);

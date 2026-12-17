@@ -39,7 +39,7 @@ export const scenarios: readonly ScenarioDefinition[] = [{
       expect(file, `retired font ${font}`).toBeNull();
     }
     const checks: object[] = [];
-    expect(Object.keys(installed.mods).filter(name => name.startsWith('spider-')).sort()).toEqual(['spider-agents', 'spider-chrome', 'spider-pane', 'spider-panel', 'spider-rail', 'spider-spaces', 'spider-tabs']);
+    expect(Object.keys(installed.mods).filter(name => name.startsWith('spider-')).sort()).toEqual(['spider-agents', 'spider-chrome', 'spider-pane', 'spider-panel', 'spider-rail', 'spider-reports', 'spider-spaces', 'spider-tabs']);
     const retired = await lstat(suite.ownPath(join(installed.appHome, 'mods/spider-machines'))).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
     expect(retired, 'retired machines mod must remain absent').toBeNull();
     for (const [name, directory] of Object.entries(installed.mods)) if (name.startsWith('spider-')) {

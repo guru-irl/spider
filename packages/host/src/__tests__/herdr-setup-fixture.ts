@@ -14,6 +14,7 @@ import { installFastCoreTransport } from './herdr-setup-fast-core.js';
 // Shared by the production setup tests. Each test file must still mock `ps -U`,
 // so an isolated fixture never inventories unrelated host sessions.
 export const cleanup: (() => Promise<void>)[] = [];
+export const layoutModNames = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'reports', 'chrome'] as const;
 export interface SetupFixture {
   h: HerdrHarness; root: string; ports: ReturnType<typeof createProductionHerdrCliPorts>; request: SetupRequest;
   parts: SetupParts; context: SetupContext; bootstraps: string[];
@@ -81,7 +82,7 @@ else console.log(JSON.stringify({spaces:[]}));\n`);
   execFileSync('git', ['init', '-q', h.root]);
   const ports = configFixtureCwd(createProductionHerdrCliPorts(root, { ...h.localEnv, SPIDER_GLOBAL_ROOT: h.directories.global }), h.root); cleanup.push(() => ports.dispose());
   const request = await ports.request(configPath), parts = await ports.setupParts(request);
-  const context: SetupContext = { labelContract: HerdrLabelContract, modProps: ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome'].map(name => ({ directory: join(h.directories.app, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(h.directories.global, 'herdr'), cliPath: join(root, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath, labelContract: HerdrLabelContract } })), installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {} };
+  const context: SetupContext = { labelContract: HerdrLabelContract, modProps: layoutModNames.map(name => ({ directory: join(h.directories.app, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(h.directories.global, 'herdr'), cliPath: join(root, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath, labelContract: HerdrLabelContract } })), installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {} };
   const bootstraps: string[] = [];
   const bootstrap = parts.bootstrapRuntime;
   parts.bootstrapRuntime = async (r, c, runtimes) => { await bootstrap(r, c, runtimes); for (const runtime of runtimes) { expect(await parts.hc.fileRead(runtime.machine, runtime.path)).toEqual(runtime.bytes); bootstraps.push(runtime.path); } };

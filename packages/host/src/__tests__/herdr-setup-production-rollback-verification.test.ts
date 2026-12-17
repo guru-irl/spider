@@ -57,7 +57,7 @@ choices = [
 test('production setup stages every relative import target in every installed mod', async () => {
   const f = await fastFixture(); await setupHerdr(f.request, f.parts);
   const missing: string[] = [];
-  for (const mod of ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome', 'space-icons']) {
+  for (const mod of ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'reports', 'chrome', 'space-icons']) {
     const files = await installedModFiles(join(f.h.directories.app, 'mods', `spider-${mod}`));
     for (const file of files.filter(file => file.endsWith('.js'))) {
       const source = await readFile(file, 'utf8');

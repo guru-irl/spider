@@ -209,9 +209,9 @@
     {
       "path": "single-instance.ts",
       "task": "3.6-0",
-      "reason": "Fence duplicate extension registrations during rolling adoption and expose the active registration's pending-ask query. Forward roaming options and the host's background warning reporter through the same duplicate guard; the host owns card presentation. Forward the host accent options and the active registration's accent setter. Forward the negotiated intercom options without duplicating registration. Forward the host history reader without loading it in intercom.",
+      "reason": "Fence duplicate extension registrations during rolling adoption and expose the active registration's pending-ask query. Forward roaming options and the host's background warning reporter through the same duplicate guard; the host owns card presentation. Forward the host accent options and the active registration's accent setter. Forward the negotiated intercom options without duplicating registration. Forward the host history reader without loading it in intercom. Ask the active registration to check for saved receipts after deferred delivery.",
       "upstreamHash": null,
-      "forkSha256": "d2179dcbb0f3e41daa04bca02874b460f0ff91972d9ff519b2af2f303baabe1e"
+      "forkSha256": "c118d49a9577f3388638f9ff8ad6e46c53584dd16fb0fb68188f6689e6804e67"
     },
     {
       "path": "test-support.ts",

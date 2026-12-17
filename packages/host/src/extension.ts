@@ -1115,6 +1115,15 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission.inspect());
   const activity = trackReloadActivity(hostPi as unknown as ExtensionAPI);
   const delivery = installCompactionDelivery(activity.pi, () => !!activationContext && ordinaryWorkAllowed(), () => decisionDelivery.steered());
+  // Pi awaits each hook, even a synchronous one. Retire delivery and fence
+  // embedding writes in the same turn, before provider setup can resume.
+  activity.pi.on("session_shutdown", async event => {
+    try { delivery.shutdown(event); }
+    finally {
+      try { await embeddings.stop(); }
+      finally { intercomSessionNames?.dispose(); }
+    }
+  });
   admissionPorts.onOrdinary = delivery.ready;
   const pi = protectAdmissionApi(delivery.pi, admission) as unknown as PiToolAPI;
   const compactionStatus: CompactionStatusState = {};
@@ -1255,12 +1264,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   };
   let currentSessionId = "";
   const embeddings = new HostEmbeddingRuntime(() => currentContext, resolveEmbedder, { admitted: ordinaryWorkAllowed, enabled: project => embeddingDrainEnabled(project.stateRoot) });
-  // Fence embedding writes before later shutdown hooks await other background work.
-  pi.on("session_shutdown", async () => {
-    try { await embeddings.stop(); }
-    finally { intercomSessionNames?.dispose(); }
-  });
-  // Registered after the embedding fence so its shutdown hook can't delay that fence.
   const dockItems = registerDockItems(pi as unknown as ExtensionAPI);
   const routingDbs = new Map<string, Db>();
   const routingProject = (mode: "register" | "read-only" = "read-only") =>

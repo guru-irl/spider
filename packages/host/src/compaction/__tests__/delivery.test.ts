@@ -126,6 +126,7 @@ function lifecycle(manager = { getSessionId: () => 'one' }, reason = 'startup') 
   let idle = true, admitted = true;
   const ctx = { hasUI: true, ui: { notify: warn }, sessionManager: manager, isIdle: () => idle } as unknown as ExtensionContext;
   const gate = installCompactionDelivery(api, () => admitted);
+  api.on('session_shutdown', gate.shutdown);
   function emit(type: string, reason = 'manual') {
     for (const fn of handlers.get(type) ?? []) fn({ type, reason }, ctx);
   }

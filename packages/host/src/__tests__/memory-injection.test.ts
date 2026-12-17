@@ -10,6 +10,7 @@ import spiderExtension from "../extension";
 import { controlConfig } from "../control";
 import { addMemory, approvePending, getMemory, listActive, listPending, searchMemoryFts, setStatus } from "@spider/memory";
 import { controlBind, controlUnbind } from "../control-bind";
+import * as organism from "@spider/organism";
 import * as routing from "../routing/index";
 
 const scratch = join(process.cwd(), ".spider", "scratch");
@@ -40,6 +41,32 @@ function fixture(name: string) {
     return systemPromptOptions;
   };
   return { cwd, repoPath, globalPath, inject };
+}
+
+type CompactHook = (event: unknown, ctx: unknown) => unknown;
+
+// Only intercept the organism's Pi registration. Keep its real error reporter
+// and avoid depending on the order of unrelated compaction hooks.
+function organismDoctor(onCompact: (handler: CompactHook) => void) {
+  let tool: any;
+  const commands: Record<string, any> = {};
+  const messages: any[] = [];
+  const register = organism.registerOrganism;
+  const spy = vi.spyOn(organism, "registerOrganism").mockImplementationOnce((host, pi, ...args) =>
+    register(host, {
+      on(name: string, handler: CompactHook) {
+        if (name === "session_before_compact") onCompact(handler);
+        return pi.on(name, handler);
+      },
+    }, ...args));
+  try {
+    spiderExtension(withPiEvents({
+      registerTool(t: any) { if (t.name === "spider") tool = t; }, on() {},
+      registerCommand(name: string, command: any) { commands[name] = command; },
+      sendMessage(message: any) { messages.push(message); }, registerMessageRenderer() {},
+    } as any), hostUnitPorts);
+  } finally { spy.mockRestore(); }
+  return { tool, commands, messages };
 }
 
 describe("production memory injection", () => {
@@ -443,18 +470,7 @@ describe("production memory injection", () => {
     it(`${entry} doctor reports organism NOT WIRED with no repo DB`, async () => {
       vi.stubEnv("PI_SUBAGENT_CHILD", "0");
       const f = fixture(`organism-absent-${entry}`);
-      let tool: any;
-      const commands: Record<string, any> = {};
-      const messages: any[] = [];
-      let compactRegistrations = 0;
-      spiderExtension(withPiEvents({
-        registerTool(t: any) { if (t.name === "spider") tool = t; },
-        on(name: string) {
-          if (name === "session_before_compact" && ++compactRegistrations === 4) throw new Error("organism registration failed");
-        },
-        registerCommand(name: string, command: any) { commands[name] = command; },
-        sendMessage(message: any) { messages.push(message); }, registerMessageRenderer() {},
-      } as any), hostUnitPorts);
+      const { tool, commands, messages } = organismDoctor(() => { throw new Error("organism registration failed"); });
       const context = { cwd: f.cwd, sessionManager: { getSessionId: () => "absent-organism-session" } };
       const report = entry === "tool"
         ? (await tool.execute("absent-organism", { action: "control", command: "doctor" }, undefined, undefined, context)).details as { lines: string[]; ok: boolean }
@@ -467,19 +483,11 @@ describe("production memory injection", () => {
     it(`${entry} doctor reports a setup failure and a last drain in another session with no repo DB`, async () => {
       vi.stubEnv("PI_SUBAGENT_CHILD", "0");
       const f = fixture(`setup-absent-${entry}`);
-      let tool: any;
-      const commands: Record<string, any> = {};
-      const messages: any[] = [];
-      const handlers: Array<(...args: any[]) => unknown> = [];
-      spiderExtension(withPiEvents({
-        registerTool(t: any) { if (t.name === "spider") tool = t; },
-        on(name: string, handler: (...args: any[]) => unknown) { if (name === "session_before_compact") handlers.push(handler); },
-        registerCommand(name: string, command: any) { commands[name] = command; },
-        sendMessage(message: any) { messages.push(message); }, registerMessageRenderer() {},
-      } as any), hostUnitPorts);
-      expect(handlers).toHaveLength(5);
+      const handlers: CompactHook[] = [];
+      const { tool, commands, messages } = organismDoctor(handler => handlers.push(handler));
+      expect(handlers).toHaveLength(1);
       const badContext = { cwd: f.cwd, sessionManager: { getSessionId: () => "setup-session", getBranch() { throw new Error("capture failed"); } } };
-      for (const handler of handlers) { try { await handler({}, badContext); } catch { /* hooks are independent */ } }
+      await handlers[0]!({}, badContext);
       const check = async (sessionId: string) => {
         const context = { cwd: f.cwd, sessionManager: { getSessionId: () => sessionId } };
         return entry === "tool"

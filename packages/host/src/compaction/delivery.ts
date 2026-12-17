@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext, SessionShutdownEvent } from '@earendil-works/pi-coding-agent';
 import { DECISION_MESSAGE_TYPE } from '../decisions/delivery.js';
 import { backgroundWarning } from '../warnings/index.js';
 import { sessionIdOf } from '../session-context.js';
@@ -15,6 +15,7 @@ const host = globalThis as typeof globalThis & { [key]?: WeakMap<ExtensionContex
 export interface CompactionDelivery {
   pi: ExtensionAPI;
   ready(): void;
+  shutdown(event: SessionShutdownEvent): void;
   beginManaged(): () => void;
   blocked(): boolean;
   expireIntercom(id: string): void;
@@ -22,7 +23,7 @@ export interface CompactionDelivery {
 
 export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => boolean, decisionSteered?: () => void): CompactionDelivery {
   const noop = () => {};
-  if (process.env.PI_SUBAGENT_CHILD === '1') return { pi, ready: noop, beginManaged: () => noop, blocked: () => false, expireIntercom: noop };
+  if (process.env.PI_SUBAGENT_CHILD === '1') return { pi, shutdown: noop, ready: noop, beginManaged: () => noop, blocked: () => false, expireIntercom: noop };
   let active: Activation | undefined;
   function current(state: Activation): boolean {
     return active === state && state.id === sessionIdOf(state.ctx);
@@ -93,7 +94,7 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     const immediate = setImmediate(() => { if (!state.phase || state.phase === 'reload') drain(state); });
     state.cancel = () => clearImmediate(immediate);
   }
-  pi.on('session_shutdown', event => {
+  function shutdown(event: SessionShutdownEvent): void {
     const state = active;
     active = undefined;
     state?.cancel?.();
@@ -110,7 +111,7 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
       const pending = state.pending.filter(item => item.kind !== 'custom' || item.args[0].customType !== DECISION_MESSAGE_TYPE);
       if (pending.length) (host[key] ??= new WeakMap()).set(state.ctx.sessionManager, { id: state.id, pending });
     }
-  });
+  }
   pi.on('session_before_compact', event => {
     if (event.reason !== 'manual' || !active || typeof active.phase === 'symbol') return;
     active.cancel?.();
@@ -180,5 +181,5 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     state.phase = attempt;
     return () => { if (state.phase === attempt) drain(state); };
   }
-  return { pi: wrapped, ready, blocked, beginManaged, expireIntercom };
+  return { pi: wrapped, shutdown, ready, blocked, beginManaged, expireIntercom };
 }

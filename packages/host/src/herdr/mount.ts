@@ -191,6 +191,7 @@ export async function resolveRealSshBinary(env: Readonly<NodeJS.ProcessEnv>, shi
 
 export interface HerdrMount extends Disposable {
   owner(): Owner | null;
+  ownerSpace?(sessionId: string): Promise<string | null>;
   drainRoamFeeds?(): Promise<void>;
   enabled(): boolean;
   publishSessionAccent?(sessionId: string, hex: string): Promise<void>;
@@ -898,7 +899,14 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
   };
   const remoteFile = createRemoteFileTool(() => remote && owner && client && config && activationEnv && !stopped && !disposed &&
     !options.stopRequested?.() && options.admitted?.() !== false ? { owner, hc: client, config, env: activationEnv } : undefined, guard);
-  return { remoteFile, drainRoamFeeds: async () => { await publishing; await heartbeatPending; }, owner: () => owner, enabled: () => Boolean(owner && !stopped), publishSessionAccent, queueNotification(sessionId) {
+  return { remoteFile, drainRoamFeeds: async () => { await publishing; await heartbeatPending; }, owner: () => owner,
+    async ownerSpace(sessionId) {
+      const current = owner;
+      if (!current || current.sessionId !== sessionId || !app || stopped) return null;
+      const placement = await app.ownerPlacement(current.terminal.address);
+      return owner === current && !stopped ? placement.space : null;
+    },
+    enabled: () => Boolean(owner && !stopped), publishSessionAccent, queueNotification(sessionId) {
       if (!owner || owner.sessionId !== sessionId || !source || !config || stopped || disposed || options.admitted?.() === false) return false;
       void publish().catch(report); return true;
     }, findKillJobs: id => findOwnedKillJobs(id, need(owner), journalRoot()), killJob: id => cancelJob(id, need(owner)),

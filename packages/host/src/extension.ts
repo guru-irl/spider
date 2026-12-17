@@ -6,6 +6,7 @@ import { createHostIntercomLink, readHostIntercomLabels } from "./roam/intercom-
 import { fileURLToPath } from "node:url";
 import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
+import { postReport, type ReportAdapters } from "./reports.js";
 import { registerIntercomSessionNames } from "./intercom-session-names.js";
 import { readOrganismTranscript, registerHistoryDiagnostics, sessionHistory } from "./session-history.js";
 import { withClickExpansion } from "./message-click-expansion.js";
@@ -262,7 +263,7 @@ export const SPIDER_PARAMETERS = {
       type: "string",
       enum: [
         "context", "search", "remember", "recall", "exec", "exec_file", "batch",
-        "index", "fetch", "run", "kill", "todo", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status",
+        "index", "fetch", "run", "kill", "todo", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status", "report",
       ],
       description: "The spider verb to run. The old notify verb is retired; use ask post or status set.",
     },
@@ -272,7 +273,7 @@ export const SPIDER_PARAMETERS = {
     mark: { type: "string", description: "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror)." },
     force: { type: "boolean", description: "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch. todo op=clear: remove all todos in the current session, including open items (default removes only done items; session selectors are rejected)." },
     consolidate: { type: "boolean", description: "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived." },
-    op: { type: "string", enum: ["get", "set", "unset", "add", "list", "toggle", "remove", "clear", "sessions", "view", "distill", "approve", "reject", "post", "update", "withdraw", "pr"], description: "Sub-op. control config: get/set/unset. todo: add/list/toggle/remove/clear/sessions/view. ask: post/update/withdraw/list. status: set/view/pr. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing." },
+    op: { type: "string", enum: ["get", "set", "unset", "add", "list", "toggle", "remove", "clear", "sessions", "view", "distill", "approve", "reject", "post", "update", "withdraw", "pr"], description: "Sub-op. control config: get/set/unset. todo: add/list/toggle/remove/clear/sessions/view. ask: post/update/withdraw/list. status: set/view/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing." },
     key: { type: "string", description: "control config key." },
     value: { description: "control config value (for op='set')." },
     sub: { type: "string", description: "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget)." },
@@ -351,7 +352,7 @@ export const SPIDER_PARAMETERS = {
     context: { type: "string", enum: ["fresh", "fork"], description: "Child context: fresh, or fork from this session." },
     id: { type: "string", description: "Run id/prefix (todo toggle/remove: per-session seq). For ask update/withdraw, use an open ID such as D1. For kill, use an owned remote job ID or unique prefix, a subagent run ID or name, or 'all' for active subagents. A remote job reports cancellation through spider.job_done." },
     // ask and status (native session only)
-    title: { type: "string", description: "ask: one line, up to 60 characters after trimming." },
+    title: { type: "string", description: "ask: one line, up to 60 characters after trimming. report: one line up to 200 characters, no URLs." },
     why: { type: "string", description: "ask: at least 40 characters. Explain what depends on the answer and what you found." },
     question: { type: "string", description: "ask: the nonblank question the user needs to answer." },
     options: { type: "array", description: "ask: 2 to 4 options with unique labels. Other, Type something., and Next are reserved.", items: {
@@ -415,7 +416,7 @@ export const SPIDER_PARAMETERS = {
     requests: { type: "array", items: { type: "object", properties: { url: { type: "string" }, source: { type: "string" } }, required: ["url"] }, description: "fetch: batch of {url, source?} requests; when supplied, replaces the single url/source request." },
     ttl: { type: "number", description: "fetch: cache lifetime in milliseconds (24 h default); force bypasses this TTL." },
     source: { type: "string", description: "Source label for action 'index'/'fetch'." },
-    path: { type: "string", description: "File/dir path for action 'index'/'exec_file'." },
+    path: { type: "string", description: "File/dir path for action 'index'/'exec_file'. report post: regular .md/.txt/.html/.htm file up to 8 MiB, relative to the session or absolute." },
     // import
     sessions: { type: "array", items: { type: "string" }, description: "import: session transcript file paths; used when session is absent." },
     select: { type: "object", properties: { project: { type: "string" }, all: { type: "boolean" }, since: { type: "number" }, glob: { type: "string" } }, description: "import: select local pi session transcripts by project path (default cwd); all replaces project and searches all projects. since is an epoch timestamp in milliseconds: include files modified at or after it. glob is a path substring. Filters combine (AND); used when session and sessions are absent." },
@@ -991,6 +992,9 @@ async function dispatchWithDoctorSnapshot(
       : scheduler.schedule(params as ScheduleArgs, ctx as ExtensionContext);
   }
   const sessionId = sessionIdOf(ctx);
+  if (params.action === "report" && (!sessionId || !cwdOf(ctx) || params.cwd !== undefined || params.on !== undefined)) {
+    return { error: "Publish reports from the current Pi session without cwd or on." };
+  }
   const runScope = params.action === "search" ? callerRunScope(params) : undefined;
   function readSessionSearch(callerOnly: boolean) {
     if (params.on !== undefined) throw new Error("Session search does not support remote execution");
@@ -1085,7 +1089,7 @@ async function dispatchWithDoctorSnapshot(
 
 type LinkIntercomFactory = { hasConfig(root: string): boolean; create: typeof createHostIntercomLink };
 
-export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; linkIntercom?: LinkIntercomFactory; decisions?: DecisionSessionPorts } = {}): void {
+export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; linkIntercom?: LinkIntercomFactory; decisions?: DecisionSessionPorts; reports?: Pick<ReportAdapters, "deliver"> } = {}): void {
   // Admission must be the first session_start registration, before any producer opens a writer.
   const stopIntent = createStopIntent();
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {}, stopIntent.request);
@@ -1405,6 +1409,16 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     ? executeDecisionAction(args, ctx.decisionAccess) : { error: "Decisions and status require a native Pi session." };
   registerAction("ask", decisionHandler);
   registerAction("status", decisionHandler);
+  registerAction("report", async (args, ctx) => {
+    const agent = (pi as unknown as ExtensionAPI).getSessionName?.() || sessionTargetName(ctx.sessionId);
+    const { id } = await postReport(args, {
+      root: paths.globalRoot, sessionId: ctx.sessionId, toolCallId: ctx.toolCallId,
+      cwd: ctx.injectionCwd ?? ctx.cwd, agent,
+      remote: process.platform !== "darwin" || readRoamMachineRole(ctx.globalDb, paths.globalRoot) === "box",
+      space: async () => herdr?.ownerSpace?.(ctx.sessionId) ?? null,
+    }, ports.reports);
+    return { text: `Published report ${id}.`, details: { id } };
+  });
 
   // Explicit staging is foreground review, including in children. It never
   // constructs a background organism, learner or drain.
@@ -1562,7 +1576,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     name: "spider",
     label: "spider",
     description:
-      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; use configured roles and worker profiles, not remembered model pins. Omit model and thinking unless the user asks to override them; subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. status view reads the latest report. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Update the status report with status set when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. Posting a decision or a status report notifies the user automatically; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'models'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
+      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; use configured roles and worker profiles, not remembered model pins. Omit model and thinking unless the user asks to override them; subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. report post {title,path} publishes a file to Reports without opening it. HTML needs a confirmed preview. status view reads the latest report. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Update the status report with status set when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. Posting a decision or a status report notifies the user automatically; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'models'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
       + " To move only the calling session after its turn, use control with command='move-self' and to=<machine>. Works on the Mac, not on a box or while subagents or background jobs run. A first self-move requires interactive Pi as the program Herdr started in the pane, not Pi started from a shell in that pane. Otherwise, close Pi and run spider roam relocate <session> <machine> from the Mac.",
     parameters: SPIDER_PARAMETERS,
     renderCall: (args: any, theme: any, context: any) => flushLeft(renderSpiderCall(args, theme, { ...context, iconStyle: iconStyle() })),

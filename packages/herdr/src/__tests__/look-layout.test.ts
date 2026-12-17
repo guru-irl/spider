@@ -49,6 +49,22 @@ describe('generated glass layout', () => {
     expect(nodes(buildGlassLayout(stock, config)).find(node => node.id === 'notification-rail').content.props).toEqual({});
   });
 
+  it('keeps unrelated dock blocks and targets Reports instead of removed selections', async () => {
+    const stock = await source(), body = nodes(stock).find(node => node.id === 'panel-body');
+    const custom = { id: 'notes', type: 'block', content: { mod: 'notes' } };
+    body.children.push(custom);
+    const reports = { modId: 'spider-reports', nodePath: '/node', cliPath: '/cli.mjs' };
+    const build = () => nodes(buildGlassLayout(stock, { ...names, rail: 'spider-rail', props: { reports } })).find(node => node.id === 'panel-body');
+    for (const active of ['files', 'changes', 'notes']) {
+      body.active = active;
+      const result = build();
+      expect(result.active).toBe(active === 'notes' ? active : 'reports');
+      expect(result.children).toEqual([{ id: 'reports', type: 'block', content: { mod: 'spider-reports', props: reports } }, custom, expect.objectContaining({ id: 'spider' })]);
+    }
+    body.children.push({ id: 'reports', type: 'block', content: { mod: 'other' } });
+    expect(build).toThrow(/stage from current main/);
+  });
+
   it('rejects a reserved extension ID in the source layout', async () => {
     const stock = await source();
     stock.children.push({ id: 'ext-notes-panel', type: 'block', content: { mod: 'notes-panel' } });
@@ -260,7 +276,7 @@ describe('generated glass layout', () => {
     expect(nodes(on).find(node => node.id === 'tabs').size).not.toEqual(nodes(off).find(node => node.id === 'tabs').size);
     expect(nodes(off).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 26 }, window_drag: true, content: { props: { autoHideTabs: false } } });
   });
-  it('places a fixed square rail after flexible work and keeps the existing dock stack', async () => {
+  it('places a fixed square rail after flexible work and replaces only Files and Changes', async () => {
     const input = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
     const before = structuredClone(input), rail = { feedRoot: '/fixture/feeds', modId: 'spider-rail' };
     const result = buildGlassLayout(input, { ...names, release: '0.1.18', rail: 'spider-rail', props: { rail } });
@@ -273,7 +289,7 @@ describe('generated glass layout', () => {
     expect(reinstalled).not.toHaveProperty('resizable');
     expect(children[2]).toMatchObject({ id: 'notification-rail', type: 'block', size: { px: 44 }, min: 44, max: 44, radius: 0, content: { mod: 'spider-rail', props: rail } });
     expect(nodes(result).find(node => node.id === 'panel')).toMatchObject({ hidden: true, radius: 0, size: { px: 368 }, background: '#16161833', padding: 5 });
-    expect(nodes(result).find(node => node.id === 'panel-body').children.map((child: { id: string }) => child.id)).toEqual(['files', 'changes', 'spider']);
+    expect(nodes(result).find(node => node.id === 'panel-body').children.map((child: { id: string }) => child.id)).toEqual(['reports', 'spider']);
     expect(input).toEqual(before);
   });
   it('takes out the old side and bottom insets when updating an installed layout', async () => {

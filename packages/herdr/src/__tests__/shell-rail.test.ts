@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import * as data from '../../assets/mods/spider/data.js';
 import type { DockButton } from '../../assets/mods/spider/data.js';
 
-function scene(active = 'files', hidden = true) {
-  const body = { id: 'panel-body', type: 'stack', active, children: ['files', 'changes', 'spider', 'ext-notes-panel'].map(id => ({ id })) };
+function scene(active = 'reports', hidden = true) {
+  const body = { id: 'panel-body', type: 'stack', active, children: ['reports', 'spider', 'ext-notes-panel'].map(id => ({ id })) };
   const panel = { id: 'panel', hidden, children: [body] };
   const root = { id: 'root', children: [{ id: 'work', children: [panel] }] };
   const shared = new Map<string, unknown>(), calls: unknown[] = [];
@@ -47,8 +47,8 @@ describe('Machines rail dock interactions', () => {
     s.ports.setShared('spider.dock-view/b', { view: 'notifications', filter: 'status' });
     expect(s.pressed('a')).toBe('machines');
     expect(s.pressed('b')).toBe('status');
-    s.body.active = 'files';
-    expect(s.pressed('a')).toBe('files');
+    s.body.active = 'reports';
+    expect(s.pressed('a')).toBe('reports');
     s.body.active = 'spider'; s.panel.hidden = true;
     expect(s.pressed('a')).toBeNull();
   });
@@ -70,8 +70,8 @@ describe('notification rail dock interactions', () => {
     const s = scene();
     expect(s.click('ext-notes-panel')).toEqual([select('ext-notes-panel'), show]);
     expect(s.pressed()).toBe('ext-notes-panel');
-    s.body.active = 'files';
-    expect(s.pressed()).toBe('files');
+    s.body.active = 'reports';
+    expect(s.pressed()).toBe('reports');
     s.body.active = 'ext-notes-panel';
     expect(s.click('ext-notes-panel')).toEqual([hide]);
     expect(s.pressed()).toBeNull();
@@ -114,16 +114,17 @@ describe('notification rail dock interactions', () => {
     expect(s.click('status')).toEqual([hide]);
   });
 
-  it('switches Files, Changes, Sessions and Notifications without closing the open dock first', () => {
-    const s = scene('files', false);
-    expect(s.pressed()).toBe('files');
-    expect(s.click('changes')).toEqual([select('changes')]);
-    expect(s.pressed()).toBe('changes');
+  it('switches Reports, Sessions and Notifications without closing the open dock first', () => {
+    const s = scene('reports', false);
+    expect(s.pressed()).toBe('reports');
+    expect(s.click('reports')).toEqual([hide]);
+    expect(s.click('reports')).toEqual([select('reports'), show]);
+    expect(s.pressed()).toBe('reports');
     expect(s.click('sessions')).toEqual([select('spider')]);
     expect(s.pressed()).toBe('sessions');
     expect(s.click('all')).toEqual([write('all')]);
     expect(s.pressed()).toBe('all');
-    expect(s.click('files')).toEqual([select('files')]);
+    expect(s.click('reports')).toEqual([select('reports')]);
     expect(s.click('all')).toEqual([select('spider')]);
     expect(s.click('sessions')).toEqual([['shared', 'spider.dock-view/a', { view: 'sessions' }]]);
     expect(s.pressed()).toBe('sessions');
@@ -136,10 +137,10 @@ describe('notification rail dock interactions', () => {
     expect(s.pressed('a')).toBe('status'); expect(s.pressed('b')).toBe('decisions');
     s.panel.hidden = true;
     expect(s.pressed('a')).toBe(null); expect(s.pressed('b')).toBe(null);
-    s.panel.hidden = false; s.body.active = 'changes';
-    expect(s.pressed('b')).toBe('changes');
+    s.panel.hidden = false; s.body.active = 'reports';
+    expect(s.pressed('b')).toBe('reports');
     s.body.active = 'spider';
     expect(s.pressed('b')).toBe('decisions');
-    expect(s.click('files', '')).toEqual([]);
+    expect(s.click('reports', '')).toEqual([]);
   });
 });

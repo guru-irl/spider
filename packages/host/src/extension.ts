@@ -65,6 +65,7 @@ import { removeLegacyTools } from "./legacy-removal";
 import { openApprovalSnapshot } from './herdr/memory-review';
 import { listPendingWithOrigin, memoryOriginLabels } from './pending-memory';
 import { registerHooks } from "./hooks";
+import { installCompactionDelivery } from "./compaction/delivery.js";
 import { registerCompaction, type CompactionStatusState } from "./compaction/index.js";
 import { registerCopyButtons, type CopyButtonsHost } from "./copy-buttons/index.js";
 import { registerInputBand, type InputBandHost } from "./input-band/index.js";
@@ -1113,7 +1114,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   prepareManagedGuidance({ skipAgentsMd: process.env.VITEST === "true" });
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission.inspect());
   const activity = trackReloadActivity(hostPi as unknown as ExtensionAPI);
-  const pi = protectAdmissionApi(activity.pi, admission) as unknown as PiToolAPI;
+  const delivery = installCompactionDelivery(activity.pi, () => !!activationContext && ordinaryWorkAllowed());
+  const pi = protectAdmissionApi(delivery.pi, admission) as unknown as PiToolAPI;
   const compactionStatus: CompactionStatusState = {};
   registerCompactionReader(pi as unknown as ExtensionAPI);
   if (ports.inputBand) {
@@ -1167,7 +1169,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       },
     } : undefined;
     if (!v0Configured) registerRoamIntercom(activity.pi, createHostIntercomPorts(admission));
-    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
+    intercom = registerIntercomOnce(withIntercomCards(delivery.pi, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
       if (remote === true) return undefined;
       const own = ownSession;
       // List rows marked [self] supply a disambiguated prefix rather than a full ID.
@@ -1175,6 +1177,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       return intercomSessionNames?.accent(id ?? name ?? "");
     }), ports.intercomBroker, link,
       (ctx, text) => backgroundWarning(ctx, text, "intercom"), {
+        compacting: delivery.blocked, expireDeferred: delivery.expireIntercom,
         accent: ctx => sessionAccent(ctx.sessionManager)?.hex,
         onPeerSession: session => intercomSessionNames?.observe(session),
       }, sessionHistory);
@@ -1195,7 +1198,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   });
   let scheduler: SessionScheduler | undefined;
   const autoReload = registerAutoReload(pi as unknown as ExtensionAPI, loadedBundle, cwd => controlConfig("get", cwd, "reload.auto") !== false, ordinaryWorkAllowed, reloadWouldInterrupt,
-    () => activity.busy() || !!intercom?.hasPendingInboundAsks() || !!scheduler?.blocksReload() || organism.blocksReload(), activity, preflightNativeReload);
+    () => delivery.blocked() || activity.busy() || !!intercom?.hasPendingInboundAsks() || !!scheduler?.blocksReload() || organism.blocksReload(), activity, preflightNativeReload);
   const setForHost = <T>(map: WeakMap<object, T>, value: T) => { map.set(hostPi, value); map.set(pi, value); };
   const clearForHost = <T>(map: WeakMap<object, T>, value: T) => { for (const key of [hostPi, pi]) if (map.get(key) === value) map.delete(key); };
   const staleShim = ports.piVersion === undefined ? { notice: STALE_SHIM_NOTICE } : undefined;
@@ -1210,7 +1213,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       else process.stderr.write(`${staleShim.notice}\n`);
     });
   }
-  const loopCommand = registerLoopSchedule(pi as unknown as ExtensionAPI, createTimeMath(), ordinaryWorkAllowed);
+  const loopCommand = registerLoopSchedule(pi as unknown as ExtensionAPI, createTimeMath(), ordinaryWorkAllowed, delivery.blocked);
   scheduler = loopCommand.scheduler;
   setForHost(sessionSchedulers, loopCommand.scheduler);
   let herdr: HerdrMount | undefined;
@@ -1384,7 +1387,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     statusKey = controlConfig("get", cwd, "decisions.statusKey");
   } catch { /* The commands and default shortcuts remain available. */ }
   const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, statusShortcut: statusKey, iconStyle });
-  const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active);
+  const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active, delivery.blocked);
   // Register after delivery reconciles saved answers. The invisible placeholder
   // uses Pi's raw UI, so it does not count as a visible overlay for Move or reload.
   const disposeDecisionBlocked = installDecisionBlocked(decisionApi, {
@@ -1891,8 +1894,9 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   // register the managed summary after it, for both parent and child activations.
   const readContext = registerCompaction(pi as unknown as ExtensionAPI, {
     readConfig: cwd => configValues(cwd).config, status: compactionStatus,
-    admitted: ordinaryWorkAllowed, onBusyCompaction: conversations ? conversations.catchUp : undefined,
+    beginManaged: delivery.beginManaged, admitted: ordinaryWorkAllowed, onBusyCompaction: conversations ? conversations.catchUp : undefined,
   });
+  pi.on("session_start", delivery.ready);
   // Registered LAST: shutdown awaits the worker before closing its resources.
   pi.on("session_shutdown", async (event: any) => {
     try {

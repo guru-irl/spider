@@ -31,13 +31,13 @@ type Activation = {
   run: number;
   attempt?: Attempt;
   cancelWake?: () => void;
-  manualCompactionFinishing?: boolean;
 };
 const receiptKey = (id: string, answerSeq: number) => `${id}:${answerSeq}`;
 
 export function installDecisionDelivery(
   pi: Pick<ExtensionAPI, "on" | "sendMessage">,
   active: () => DecisionSession | undefined,
+  compacting: () => boolean,
 ): { wake(): void; dispose(): void } {
   let activation: Activation | undefined;
   let disposed = false;
@@ -99,21 +99,18 @@ export function installDecisionDelivery(
     if (!current(state) || state.attempt) return;
     const ctx = state.session.ctx;
     if (!hasDecisionUi(ctx) || typeof pi.sendMessage !== "function" || typeof ctx.isIdle !== "function") return;
-    const running = ctx.signal !== undefined;
-    if (!running && !ctx.isIdle()) {
-      // Pi emits successful session_compact before awaiting the remaining hooks
-      // and exposes no later extension event. Wait for idle without sending yet.
-      if (state.manualCompactionFinishing) wake(true);
-      return;
-    }
-    state.manualCompactionFinishing = false;
+    // During manual compaction the shared queue owns the trigger. Reserve the
+    // answer's position now, but acknowledge only its physical session entry.
+    const queued = compacting();
+    const running = !queued && ctx.signal !== undefined;
+    if (!queued && !running && !ctx.isIdle()) return;
     let head: AnsweredDecision | undefined;
     try { [head] = reconcile(state); }
     catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
     if (!head) return;
     send(state, head, running ? state.run : "triggeredTurn");
   }
-  function wake(waitForCompaction = false): void {
+  function wake(): void {
     const state = activation;
     if (!state || !current(state) || state.cancelWake || state.attempt || !hasDecisionUi(state.session.ctx)) return;
     const run = () => {
@@ -121,13 +118,8 @@ export function installDecisionDelivery(
       drive(state);
     };
     // Never call a turn-starting API on the session-start or context event stack.
-    if (waitForCompaction) {
-      const timer = setTimeout(run, 50).unref();
-      state.cancelWake = () => clearTimeout(timer);
-    } else {
-      const immediate = setImmediate(run);
-      state.cancelWake = () => clearImmediate(immediate);
-    }
+    const immediate = setImmediate(run);
+    state.cancelWake = () => clearImmediate(immediate);
   }
   function stateFor(ctx: ExtensionContext): Activation | undefined {
     const state = activation;
@@ -199,13 +191,12 @@ export function installDecisionDelivery(
     // Observe only. Changing the message list here makes Pi rebuild the request.
     pi.on("context", (_event, ctx) => { boundary(ctx, false); }),
     pi.on("agent_settled", (_event, ctx) => { boundary(ctx, true); }),
-    pi.on("session_compact", (event, ctx) => {
+    pi.on("session_compact", (_event, ctx) => {
       const state = stateFor(ctx);
       if (!state) return;
       try {
         if (reconcile(state).length === 0) return;
       } catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
-      state.manualCompactionFinishing = event.reason === "manual";
       wake();
     }),
     pi.on("session_compact_failed", (_event, ctx) => { if (stateFor(ctx)) wake(); }),

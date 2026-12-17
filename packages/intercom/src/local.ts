@@ -691,6 +691,9 @@ export type IntercomBrokerPort = (connect: () => Promise<void>) => Promise<void>
 export type BackgroundWarningReporter = (ctx: ExtensionContext, text: string) => void;
 export interface IntercomRegistration { hasPendingInboundAsks(): boolean; setAccent(accent: string | null): void }
 export interface IntercomAccentOptions {
+  /** The host defers delivery until Pi can start a turn again. */
+  compacting?(): boolean;
+  expireDeferred?(id: string): void;
   accent?(ctx: ExtensionContext): string | undefined;
   onPeerSession?(session: SessionInfo): void;
 }
@@ -846,6 +849,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       incomingDeadlines.delete(message.id);
       if (historicalReceipts.has(message.id) || deliveryObserver?.snapshot(message.id)?.observed || restoredDeliveries.get(message.id)?.snapshot(message.id)?.observed) return;
       pendingInbound.delete(message.id); settledInboundAsks.add(message.id); dismissIncomingAsk(message.id);
+      accentOptions?.expireDeferred?.(message.id);
       pi.appendEntry("intercom_expired", { messageId: message.id, sessionId: currentSessionId, activationEpoch, timestamp: Date.now() });
       recordReceipt({ messageId: message.id, status: "expired", timestamp: Date.now(), detail: "Question expired before injection." });
       pi.sendMessage({ customType: "intercom_notice", content: `Question ${message.id} expired before injection.`, display: true, details: { messageId: message.id, status: "expired" } }, { triggerTurn: false });
@@ -1725,7 +1729,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       if (!activeContext) {
         return;
       }
-      if (!activeContext.isIdle()) {
+      if (!activeContext.isIdle() && !accentOptions?.compacting?.()) {
         if (!activeContext.hasUI) {
           deliveryObserver?.refuse(receivedMessage.id);
           pendingInbound.set(receivedMessage.id, { from, message: receivedMessage, ...(message.expectsReply ? { deadline: receiverReceivedAt + (message.remainingMs ?? askTimeoutMs) } : {}) });

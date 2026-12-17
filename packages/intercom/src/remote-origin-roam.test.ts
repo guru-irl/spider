@@ -27,7 +27,7 @@ const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { session
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; vi.useRealTimers(); vi.unstubAllEnvs(); });
 async function fixture(restored: any[] = [], host?: (request: any) => void,
-  turn?: { trigger: string; idle: boolean; interactive: boolean }, options?: RoamIntercomToolOptions) {
+  turn?: { trigger: string; idle: boolean; interactive: boolean; compacting?: boolean }, options?: RoamIntercomToolOptions) {
   const root = mkdtempSync(join(testTmpDir(), "origin-session-"));
   let shutdown: (() => Promise<void>) | undefined;
   cleanups.push(async () => { try { await shutdown?.(); } finally { rmSync(root, { recursive: true, force: true }); } });
@@ -48,7 +48,7 @@ async function fixture(restored: any[] = [], host?: (request: any) => void,
     appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data, id: `entry-${entries.length}` }) };
   state.sessions = [{ id: "own", name: "own", address: { sessionId: "own", scopeId: null }, endpointEpoch: "own-epoch",
     cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 }, remote];
-  extension(pi as any, undefined, options);
+  extension(pi as any, undefined, options, undefined, { compacting: () => !!turn?.compacting });
   shutdown = () => handlers.get("session_shutdown")({ reason: "reload" }, ctx);
   handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
@@ -133,6 +133,13 @@ it("promptly republishes the original session after its owner formalizes the fir
   expect(updates).toContainEqual(expect.objectContaining({ homeEpoch: 1 }));
 }, 5000);
 
+
+it.each(["always", "never"])("uses the %s idle policy for a compacting recipient, not busy steering", async trigger => {
+  const f = await fixture([], undefined, { trigger, idle: false, interactive: false, compacting: true });
+  f.client.emit("message", remote, { id: "deferred", timestamp: 1, content: { text: "update" } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.inbound.map(entry => entry.options)).toEqual([trigger === "always" ? { triggerTurn: true } : { deliverAs: "steer" }]);
+});
 
 it.each(["always", "replies", "never"])("busy_interactive_remote_ask_steers_under_every_trigger (%s)", async trigger => {
   const turn = { trigger, idle: false, interactive: true };

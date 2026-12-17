@@ -146,7 +146,31 @@ it('keeps the report unread when the preview service is absent', async () => {
   expect(await ports.reports!.list()).toMatchObject([{ id, unread: true }]);
 });
 
-it('times out a silent service and closes its socket', async () => {
+it('opens a report when the service acknowledges at 10 seconds', async () => {
+  const { root, post, listen } = fixture();
+  const { id } = await post('page.html', 'html', 'html');
+  let accepted!: () => void, closed!: () => void;
+  const connected = new Promise<void>(resolve => { accepted = resolve; });
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
+  await listen(socket => {
+    socket.on('close', closed);
+    socket.once('data', () => {
+      setTimeout(() => socket.write('{"status":"opened"}\n'), 10_000);
+      accepted();
+    });
+  });
+  const ports = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root });
+  onTestFinished(() => ports.dispose());
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const opening = ports.reports!.open(id);
+  await connected;
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(await opening).toBe('opened');
+  await disconnected;
+  expect(await ports.reports!.list()).toMatchObject([{ id, unread: false }]);
+});
+
+it('times out a silent service and closes its socket before the mod deadline', async () => {
   const { root, post, listen } = fixture();
   const { id } = await post('page.html', 'html', 'html');
   let accepted!: () => void, closed!: () => void;
@@ -156,10 +180,19 @@ it('times out a silent service and closes its socket', async () => {
   const ports = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root });
   onTestFinished(() => ports.dispose());
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  let modDeadlineReached = false;
+  const modDeadline = setTimeout(() => { modDeadlineReached = true; }, 15_000);
   const opening = ports.reports!.open(id);
+  let settled = false;
+  void opening.then(() => { settled = true; });
   await connected;
-  await vi.advanceTimersByTimeAsync(3_000);
+  await vi.advanceTimersByTimeAsync(11_999);
+  expect(settled).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(settled).toBe(true);
   expect(await opening).toBe('preview-unavailable');
   await disconnected;
+  expect(modDeadlineReached).toBe(false);
+  clearTimeout(modDeadline);
   expect(await ports.reports!.list()).toMatchObject([{ id, unread: true }]);
 });

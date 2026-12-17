@@ -255,7 +255,10 @@ export async function postReport(args: SpiderArgs, session: ReportSession, adapt
   return { id };
 }
 
-export async function executeReportPost(args: SpiderArgs, session: ReportSession, adapters: ReportAdapters = {}) {
+export async function executeReportPost(args: SpiderArgs, session: ReportSession, adapters: ReportAdapters = {}): Promise<{
+  text: string;
+  details: Awaited<ReturnType<typeof postReport>>;
+}> {
   const result = await postReport(args, session, adapters);
   return { text: `${result.status === 'queued' ? 'Queued' : 'Published'} report ${result.id}.`, details: result };
 }

@@ -53,6 +53,7 @@ import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, re
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation, type ProbeTarget } from '@spider/herdr/setup/installer';
 import { planToastFiles } from '@spider/herdr/setup/toast';
 import { reportCatalog, type ReportAdapters } from '../reports.js';
+import { localReportPreview } from './report-preview.js';
 import { createMachineStatusPorts, type HerdrCliPorts } from '@spider/herdr/setup/cli';
 import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
 import type { PaneService } from '../../../herdr/src/panes/service.js';
@@ -1268,7 +1269,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     reports: reportCatalog(globalRoot, async file => {
       if (process.platform !== 'darwin') throw new Error('Open reports on the Mac.');
       execFileSync('/usr/bin/open', ['-a', 'Zed', file], { stdio: 'ignore', timeout: 10_000 });
-    }, reports),
+    }, { openPreview: reports.openPreview ?? localReportPreview(globalRoot) }),
     machines: createMachineStatusPorts(globalRoot, { env, hcBinary: async () => (await readRequest()).config.core.binary }),
     spacePorts,
     async roamPresentations() {

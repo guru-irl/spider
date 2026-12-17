@@ -200,8 +200,8 @@ it('keeps the final id invisible until both staged files are complete', async ()
 });
 
 it.each([
-  'malformed', 'wrong id', 'wrong hash', 'wrong status', 'extra field', 'oversized',
-  'nonprivate', 'symlink', 'dangling symlink', 'hard link', 'directory', 'unreadable',
+  'malformed', 'malformed after source removal', 'wrong id', 'wrong hash', 'wrong status', 'extra field', 'oversized',
+  'nonprivate', 'symlink', 'dangling symlink', 'hard link', 'directory', 'unreadable', 'open ENOENT',
 ])('reports unconfirmed delivery for an existing %s acknowledgment without changing artifacts', async kind => {
   const f = fixture(); f.provision();
   const first = await f.post();
@@ -211,7 +211,7 @@ it.each([
   const valid = { id: first.id, sha256, status: 'published' };
   const secret = 'private-ack-content';
   const target = join(f.home, 'ack-target');
-  if (kind === 'malformed') replaceSource(ack, `{${secret}`);
+  if (kind.startsWith('malformed')) replaceSource(ack, `{${secret}`);
   else if (kind === 'wrong id') acknowledge(dir, { ...valid, id: 'a'.repeat(64) });
   else if (kind === 'wrong hash') acknowledge(dir, { ...valid, sha256: '0'.repeat(64) });
   else if (kind === 'wrong status') acknowledge(dir, { ...valid, status: secret });
@@ -226,16 +226,17 @@ it.each([
     acknowledge(dir, valid);
     if (kind === 'nonprivate') chmodSync(ack, 0o644);
   }
+  if (kind === 'malformed after source removal') rmSync(f.source);
   const ackStat = lstatSync(ack);
   const ackBytes = ackStat.isFile() ? readFileSync(ack) : undefined;
   const link = ackStat.isSymbolicLink() ? readlinkSync(ack) : undefined;
   const targetBytes = existsSync(target) ? readFileSync(target) : undefined;
   const metadata = readFileSync(join(dir, 'metadata.json'));
   const report = readFileSync(join(dir, 'report.md'));
-  if (kind === 'unreadable') {
+  if (kind === 'unreadable' || kind === 'open ENOENT') {
     const open = fsPromises.open.bind(fsPromises);
     const spy = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
-      if (String(args[0]) === ack) throw Object.assign(new Error(`${secret} ${f.home}`), { code: 'EACCES' });
+      if (String(args[0]) === ack) throw Object.assign(new Error(`${secret} ${f.home}`), { code: kind === 'unreadable' ? 'EACCES' : 'ENOENT' });
       return open(...args);
     });
     f.defer(() => { spy.mockRestore(); syncBuiltinESMExports(); });

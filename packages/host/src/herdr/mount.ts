@@ -241,6 +241,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
   let unsubscribe: (() => void) | undefined;
   let routing: Disposable | undefined, shortcuts: Disposable | undefined;
   let stopped = false, coreLost = false, disposed = false, lifecycle = 0, publishing: Promise<void> = Promise.resolve();
+  let refreshFailure: 'busy' | 'failed' | undefined;
   let feedBusySince: number | undefined, feedBusyNotified = false;
   let coreWatch: ReturnType<typeof setInterval> | undefined, coreProbe: Promise<void> | undefined;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined, heartbeatPending: Promise<void> = Promise.resolve();
@@ -290,16 +291,24 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     }
     notifyError(ctx, error);
   };
-  const feedResult = (work: Promise<void>): Promise<void> => trackAvailability({ key: 'feed' }, () => work, context ? availabilityReporter(context) : undefined).then(() => {
+  const feedRecovered = () => {
+    // A heartbeat started before a failed refresh is not evidence of recovery.
+    if (refreshFailure) return;
     feedBusySince = undefined; feedBusyNotified = false;
-  }, error => {
-    if (!(error instanceof HerdrError) || error.code !== 'lock-occupied') throw error;
-    const now = Date.now(); feedBusySince ??= now;
-    if (!feedBusyNotified && now - feedBusySince >= FEED_DISCONNECT_MS) {
+    if (context) availabilityReporter(context)('feed');
+  };
+  const checkFeedStall = () => {
+    if (feedBusySince !== undefined && !feedBusyNotified && Date.now() - feedBusySince >= FEED_DISCONNECT_MS) {
       feedBusyNotified = true;
       report(new HerdrError('feed-write-stalled', 'Session feed updates are blocked by a busy operation lock.'));
     }
-  });
+  };
+  const feedResult = (work: Promise<void>, recovered?: () => void): Promise<void> =>
+    trackAvailability({ key: 'feed' }, () => work, recovered).catch(error => {
+      if (!(error instanceof HerdrError) || error.code !== 'lock-occupied') throw error;
+      feedBusySince ??= Date.now();
+      checkFeedStall();
+    });
   // Optional embedding APIs and bookkeeping errors are handled at the pi boundary.
   const registrationPi = new Proxy(pi, { get(target, key) {
     if (key === 'on') return (name: string, handler: Function) => (pi.on as Function)(name, (event: unknown, ...args: unknown[]) => {
@@ -374,17 +383,27 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     },
   };
   // Track each write, so one that succeeds ends the outage even when a write queued behind it then fails.
-  const writeFeed = coalesceFeedWrites(() => trackAvailability({ key: 'feed' }, async () => {
+  const writeFeed = coalesceFeedWrites(async () => {
     const current = owner, currentSource = source;
-    if (!current || !currentSource || stopped || options.admitted?.() === false) return;
-    // Keep the published text and its content hash on the same owner name during a rename.
-    const feed = await currentSource.snapshot({ ...current });
-    if (owner !== current || stopped || options.admitted?.() === false) return;
-    const root = join(need(config).globalRoot, 'herdr');
+    if (!current || !currentSource) return;
     const admitted = () => owner === current && source === currentSource && !stopped && options.admitted?.() !== false;
-    const published = await publishFeedSnapshot(root, currentSource, current, feed, lastPublished, admitted);
-    if (admitted()) lastPublished = published;
-  }, context ? availabilityReporter(context) : undefined));
+    if (!admitted()) return;
+    try {
+      // Keep the published text and its content hash on the same owner name during a rename.
+      const feed = await currentSource.snapshot({ ...current });
+      if (!admitted()) return;
+      const root = join(need(config).globalRoot, 'herdr');
+      const published = await publishFeedSnapshot(root, currentSource, current, feed, lastPublished, admitted);
+      if (!admitted()) return;
+      lastPublished = published;
+    } catch (error) {
+      if (admitted()) refreshFailure = error instanceof HerdrError && error.code === 'lock-occupied' ? 'busy' : 'failed';
+      throw error;
+    }
+    // An unchanged publication also confirms that the saved rows are current.
+    refreshFailure = undefined;
+    feedRecovered();
+  });
   const publish = () => { publishing = feedResult(writeFeed()); return publishing; };
   const disposeEndpoint = async (reason: 'quit' | 'wrong-generation') => {
     try { await endpoint?.dispose(reason); } catch (error) { report(error); } finally { endpoint = null; }
@@ -816,10 +835,15 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
         return { placement, status: status.currentStatus(o) ?? { native: null, effective: null, message: null }, ipc: endpoint?.descriptor ?? null };
       },
     });
+    refreshFailure = undefined; feedBusySince = undefined; feedBusyNotified = false;
     const startingSource = source, feedRoot = join(need(config).globalRoot, 'herdr');
     heartbeatTimer = setInterval(() => {
       if (stopped || options.admitted?.() === false || owner !== current || source !== startingSource || sessionFeedWritePending(feedRoot, current)) return;
-      heartbeatPending = feedResult(publishSessionHeartbeat(feedRoot, current, Date.now()));
+      if (refreshFailure) {
+        if (refreshFailure === 'busy') checkFeedStall();
+        return;
+      }
+      heartbeatPending = feedResult(publishSessionHeartbeat(feedRoot, current, Date.now()), feedRecovered);
       void heartbeatPending.catch(report);
     }, 2000);
     heartbeatTimer.unref?.();

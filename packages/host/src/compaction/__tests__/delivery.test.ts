@@ -18,6 +18,7 @@ function fixture() {
   const handlers = new Map<string, Array<(event: any, ctx: ExtensionContext) => unknown>>();
   const runtime = pi.createExtensionRuntime();
   const api = { on(name: string, fn: any) { handlers.set(name, [...handlers.get(name) ?? [], fn]); },
+    sendUserMessage: (...args: Parameters<ExtensionAPI['sendUserMessage']>) => runtime.sendUserMessage(...args),
     sendMessage: (...args: Parameters<ExtensionAPI['sendMessage']>) => runtime.sendMessage(...args),
   } as unknown as ExtensionAPI;
   return { handlers, runtime, api };
@@ -26,7 +27,7 @@ const notice = (customType: string) => ({ customType, content: customType, displ
 
 // A real Pi run, summary request and tool. Hold both requests at their actual boundaries:
 // a misplaced trigger otherwise puts the compaction between toolUse and toolResult.
-for (const outcome of ['success', 'cancel', 'failure', 'native']) test(`defers completions through manual compaction: ${outcome}`, async () => {
+for (const outcome of ['success', 'cancel', 'failure', 'native', 'prompt']) test(`defers completions through manual compaction: ${outcome}`, async () => {
   const f = setupIsolated();
   const { handlers, runtime, api } = fixture();
   const gate = installCompactionDelivery(api, () => true);
@@ -84,6 +85,7 @@ for (const outcome of ['success', 'cancel', 'failure', 'native']) test(`defers c
   const native = outcome === 'native' ? session.compact() : undefined;
   await summary.promise;
   expect(session.isCompacting).toBe(true);
+  if (outcome === 'prompt') gate.pi.sendUserMessage('queued prompt');
   gate.pi.sendMessage(notice('spider.subagent_done'), { triggerTurn: true });
   gate.pi.sendMessage(notice('spider.job_done'), { triggerTurn: true, deliverAs: 'steer' });
   expect(session.isStreaming).toBe(false);
@@ -97,14 +99,18 @@ for (const outcome of ['success', 'cancel', 'failure', 'native']) test(`defers c
     await native;
   }
   await tool.promise;
-  expect(events).toEqual(['start', native || outcome === 'success' ? 'compact' : outcome, 'start']);
+  expect(events).toEqual(['start', native || outcome === 'success' || outcome === 'prompt' ? 'compact' : outcome, 'start']);
   expect(session.isCompacting).toBe(false);
   gate.pi.sendMessage(notice('active'), { deliverAs: 'steer' });
   finish.resolve();
   await ended.promise;
   const branch = sm.getBranch().map(e => e.type === 'custom_message' ? e.customType : e.type === 'message' ? e.message.role : e.type);
   expect(branch.filter(x => x.startsWith('spider.') || x === 'active')).toEqual(['spider.subagent_done', 'spider.job_done', 'active']);
-  expect(branch.slice(branch.indexOf('spider.subagent_done'), branch.indexOf('toolResult') + 1)).toEqual(['spider.subagent_done', 'spider.job_done', 'assistant', 'toolResult']);
+  // Pi consumes one steer at a time. With a leading prompt the first
+  // completion is itself a steer, so the second follows the tool result.
+  const first = outcome === 'prompt' ? ['user', 'spider.subagent_done'] : ['spider.subagent_done', 'spider.job_done'];
+  const result = branch.indexOf('toolResult');
+  expect(branch.slice(result - 3, result + 1)).toEqual([...first, 'assistant', 'toolResult']);
 });
 
 function lifecycle(manager = { getSessionId: () => 'one' }, reason = 'startup') {
@@ -114,16 +120,18 @@ function lifecycle(manager = { getSessionId: () => 'one' }, reason = 'startup') 
   const { handlers, api } = fixture();
   const sent: string[] = [];
   api.sendMessage = message => { sent.push(message.customType); };
-  api.sendUserMessage = prompt => { sent.push(String(prompt)); };
+  const modes: Array<string | undefined> = [];
+  api.sendUserMessage = (prompt, options) => { sent.push(String(prompt)); modes.push(options?.deliverAs); };
+  const warn = vi.fn();
   let idle = true, admitted = true;
-  const ctx = { sessionManager: manager, isIdle: () => idle } as ExtensionContext;
+  const ctx = { hasUI: true, ui: { notify: warn }, sessionManager: manager, isIdle: () => idle } as unknown as ExtensionContext;
   const gate = installCompactionDelivery(api, () => admitted);
   function emit(type: string, reason = 'manual') {
     for (const fn of handlers.get(type) ?? []) fn({ type, reason }, ctx);
   }
   emit('session_start', reason);
   const send = (name: string) => gate.pi.sendMessage(notice(name), { triggerTurn: true });
-  return { gate, sent, emit, send, manager, ctx, setIdle(value: boolean) { idle = value; }, admit(value: boolean) { admitted = value; } };
+  return { gate, sent, modes, warn, emit, send, manager, ctx, setIdle(value: boolean) { idle = value; }, admit(value: boolean) { admitted = value; } };
 }
 
 test('managed gate closes before Pi prepares and opens only after the callback, even on early failure', () => {
@@ -173,6 +181,7 @@ test('a retired callback cannot deliver into another session or release its queu
   const finish = f.gate.beginManaged();
   f.send('old');
   f.emit('session_shutdown', 'resume');
+  expect(f.warn).toHaveBeenCalledWith(expect.stringMatching(/1 .*not delivered/i), 'warning');
   id = 'second';
   f.emit('session_start', 'resume');
   const next = f.gate.beginManaged();
@@ -239,4 +248,36 @@ test('an old completion callback cannot open the next compaction', () => {
   expect(f.sent).toEqual([]);
   second();
   expect(f.sent).toEqual(['next']);
+});
+
+test('a user send released into a busy session has a delivery mode', () => {
+  const f = lifecycle();
+  const release = f.gate.beginManaged();
+  f.gate.pi.sendUserMessage('prompt');
+  f.setIdle(false);
+  release();
+  expect(f.modes).toEqual(['followUp']);
+});
+
+test('an intercepted prompt does not hold later work forever or cause a retry', () => {
+  const f = lifecycle();
+  const release = f.gate.beginManaged();
+  f.gate.pi.sendUserMessage('handled by input');
+  f.send('completion');
+  release();
+  expect(f.sent).toEqual(['handled by input']);
+  vi.runAllTimers();
+  expect(f.sent).toEqual(['handled by input', 'completion']);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test('passive notices and next-turn messages do not jump ahead of an earlier completion', () => {
+  const f = lifecycle();
+  const release = f.gate.beginManaged();
+  f.send('first');
+  f.gate.pi.sendMessage(notice('passive'), { triggerTurn: false });
+  f.gate.pi.sendMessage(notice('later'), { deliverAs: 'nextTurn' });
+  expect(f.sent).toEqual([]);
+  release();
+  expect(f.sent).toEqual(['first', 'passive', 'later']);
 });

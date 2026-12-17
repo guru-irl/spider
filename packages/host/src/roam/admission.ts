@@ -64,6 +64,7 @@ export interface AdmissionPorts {
     freezeRecovery?: { moveId: string; epoch: number } }>;
   lock(sessionId: string, file: string): Promise<() => Promise<void>>;
   activate?(sessionId: string, file: string): Promise<() => Promise<void>>;
+  onOrdinary?(): void;
   setContext?(ctx: ExtensionContext | undefined): void;
   prepare?: ParticipantAdmissionHooks["prepare"];
   ready?(sessionId: string, file: string, epoch: number, home: Home | null): Promise<void>;
@@ -156,7 +157,9 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   };
 
   function publish(kind: Admission["kind"], home: Home | null, detail?: string, setupFailure?: MoveSetupFailure): void {
+    const reopening = kind === "ordinary" && !ordinaryWorkAllowed();
     admission = { kind, home, blockers: detail ? [{ kind: "admission", id: sessionId, detail }] : [], ...(setupFailure ? { setupFailure } : {}) };
+    if (reopening) ports.onOrdinary?.();
   }
   function displayMachine(machine: MachineId): string {
     try { return ports.machineLabel?.(machine)?.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 256) || machine; }

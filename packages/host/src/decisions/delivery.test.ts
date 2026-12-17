@@ -53,7 +53,7 @@ describe("decision delivery", () => {
         return { store: openDecisionStore(db, sessionId, () => 12345), close: () => db.close() };
       },
     }, () => delivery.wake());
-    const gate = installCompactionDelivery(pi, admitted);
+    const gate = installCompactionDelivery(pi, admitted, () => delivery.steered());
     const delivery = installDecisionDelivery(gate.pi, sessions.active, gate.blocked);
     cleanup.push(() => delivery.dispose());
     return Object.assign(() => sessions.active()!, { gate });
@@ -111,7 +111,11 @@ describe("decision delivery", () => {
       for (const handler of fixture.hooks.get(type) ?? []) handler({ type, reason }, ctx);
     }
     cleanup.push(() => emit("session_shutdown", "quit"));
-    return { ctx, active, emit, sent: fixture.sent as Array<{ customType: string; details: DecisionMessageDetails }>, notices, manager: ctx.sessionManager };
+    function startPrompt() {
+      const event = { type: 'before_agent_start', messageType: 'user', prompt: 'continue' };
+      return (fixture.hooks.get('before_agent_start') ?? []).map(handler => handler(event, ctx));
+    }
+    return { ctx, active, emit, startPrompt, sent: fixture.sent as Array<{ customType: string; details: DecisionMessageDetails }>, notices, manager: ctx.sessionManager };
   }
   beforeEach(() => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "");
@@ -369,6 +373,25 @@ describe("decision delivery", () => {
     expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1", "D2"]);
     expect(active().store.pendingAnswers()).toEqual([]);
     expect(notices).toEqual([]);
+  });
+
+  it('recovers a queued answer steered into a run that aborted before consumption', async () => {
+    const f = controlled(persisted(), 'tui', false);
+    f.emit('session_start', 'startup');
+    f.active().store.post(fields);
+    const release = f.active.gate.beginManaged();
+    f.active().submit(draft('D1'));
+    await nextTick();
+    expect(f.sent).toHaveLength(0);
+    f.ctx.isIdle = () => false;
+    f.startPrompt();
+    f.emit('agent_start');
+    release();
+    expect(f.sent).toHaveLength(1);
+    f.ctx.isIdle = () => true;
+    f.emit('agent_settled');
+    expect(f.startPrompt()).toContainEqual(expect.objectContaining({ message: expect.objectContaining({ content: modelAnswer }) }));
+    expect(f.sent).toHaveLength(1);
   });
 
   it("records only Pi entries as receipts", async () => {

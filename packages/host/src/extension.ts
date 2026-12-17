@@ -1114,7 +1114,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   prepareManagedGuidance({ skipAgentsMd: process.env.VITEST === "true" });
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission.inspect());
   const activity = trackReloadActivity(hostPi as unknown as ExtensionAPI);
-  const delivery = installCompactionDelivery(activity.pi, () => !!activationContext && ordinaryWorkAllowed());
+  const delivery = installCompactionDelivery(activity.pi, () => !!activationContext && ordinaryWorkAllowed(), () => decisionDelivery.steered());
+  admissionPorts.onOrdinary = delivery.ready;
   const pi = protectAdmissionApi(delivery.pi, admission) as unknown as PiToolAPI;
   const compactionStatus: CompactionStatusState = {};
   registerCompactionReader(pi as unknown as ExtensionAPI);

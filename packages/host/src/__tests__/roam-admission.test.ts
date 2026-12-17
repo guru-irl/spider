@@ -1,3 +1,4 @@
+import { installCompactionDelivery } from "../compaction/delivery";
 import { rollbackMoveId } from "@spider/roam/move-recovery";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHostSessionFixture } from './fixtures/pi-events';
@@ -877,4 +878,30 @@ it.each(["load", "ownership", "lock", "readiness"] as const)("names the initial 
   expect(detail).toContain(`admission-${stage}-failed`); expect(detail).not.toContain(privateDetail);
   if (stage === "readiness") { expect(detail).toContain("participant-stopped"); expect(detail).toContain("roaming-upgrade.md#settle-old-work-only-after-approval"); expect(detail).not.toContain("spider roam start"); }
   expect(await f.emit("input", { text: "continue" })).toEqual({ action: "handled" });
+}, 5000);
+
+it('resumes a completion held during a freeze only after ordinary work is restored', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  vi.useFakeTimers();
+  const f = fixture();
+  const sent = vi.fn();
+  const api = f.pi as unknown as ExtensionAPI;
+  api.sendMessage = sent;
+  const delivery = installCompactionDelivery(api, () => f.gate.inspect().kind === 'ordinary');
+  f.ports.onOrdinary = delivery.ready;
+  await f.emit('session_start', { reason: 'resume' });
+  const release = delivery.beginManaged();
+  delivery.pi.sendMessage({ customType: 'done', content: 'done', display: true }, { triggerTurn: true });
+  await f.gate.freeze('move-1', 3);
+  release();
+  await vi.runOnlyPendingTimersAsync();
+  expect(sent).not.toHaveBeenCalled();
+  await f.gate.unfreeze('move-1', 3);
+  // The deferred drain must recheck ownership, not trust the earlier signal.
+  await f.gate.freeze('move-2', 3);
+  await vi.runOnlyPendingTimersAsync();
+  expect(sent).not.toHaveBeenCalled();
+  await f.gate.unfreeze('move-2', 3);
+  await vi.runOnlyPendingTimersAsync();
+  expect(sent).toHaveBeenCalledTimes(1);
 }, 5000);

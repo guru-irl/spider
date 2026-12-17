@@ -847,6 +847,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const end = deadline ?? Date.now() + (message.remainingMs ?? askTimeoutMs);
     const timer = setTimeout(() => {
       incomingDeadlines.delete(message.id);
+      // A deferred idle steer may have been appended without an extension
+      // message_end. Check physical evidence before declaring non-delivery.
+      deliveryObserver?.observeEntries();
+      restoredDeliveries.get(message.id)?.observeEntries();
       if (historicalReceipts.has(message.id) || deliveryObserver?.snapshot(message.id)?.observed || restoredDeliveries.get(message.id)?.snapshot(message.id)?.observed) return;
       pendingInbound.delete(message.id); settledInboundAsks.add(message.id); dismissIncomingAsk(message.id);
       accentOptions?.expireDeferred?.(message.id);

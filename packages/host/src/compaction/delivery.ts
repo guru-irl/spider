@@ -1,11 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { DECISION_MESSAGE_TYPE } from '../decisions/delivery.js';
+import { backgroundWarning } from '../warnings/index.js';
 import { sessionIdOf } from '../session-context.js';
 
 type Pending = { kind: 'custom'; args: Parameters<ExtensionAPI['sendMessage']> }
   | { kind: 'user'; args: Parameters<ExtensionAPI['sendUserMessage']> };
 type Queue = { id: string; pending: Pending[] };
-type Activation = Queue & { ctx: ExtensionContext; phase?: symbol | 'native' | 'settling' | 'reload' | 'draining'; cancel?: () => void };
+type Activation = Queue & { ctx: ExtensionContext; phase?: symbol | 'native' | 'settling' | 'reload' | 'draining' | 'prompt'; cancel?: () => void };
 // A reload replaces the extension API, but retains the manager. Never retain a
 // callback into the retired runtime, or transfer work by session ID alone.
 const key = Symbol.for('spider.compaction.delivery.v1');
@@ -19,7 +20,7 @@ export interface CompactionDelivery {
   expireIntercom(id: string): void;
 }
 
-export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => boolean): CompactionDelivery {
+export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => boolean, decisionSteered?: () => void): CompactionDelivery {
   const noop = () => {};
   if (process.env.PI_SUBAGENT_CHILD === '1') return { pi, ready: noop, beginManaged: () => noop, blocked: () => false, expireIntercom: noop };
   let active: Activation | undefined;
@@ -34,12 +35,28 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     try {
       while (state.pending.length && current(state) && admitted()) {
         const item = state.pending[0]!;
-        if (item.kind === 'custom') pi.sendMessage(...item.args);
-        else pi.sendUserMessage(...item.args);
+        if (item.kind === 'user') {
+          const [prompt, options] = item.args;
+          pi.sendUserMessage(prompt, { ...options, deliverAs: options?.deliverAs ?? 'followUp' });
+          state.pending.shift();
+          // Prompt preflight is async even when idle. Do not let a later
+          // synchronous custom trigger take its place at the head of the run.
+          state.phase = 'prompt';
+          // As in the scheduler, a command or input hook can consume a prompt
+          // without starting a run. Pi's void API has no failure callback.
+          const timer = setTimeout(() => {
+            if (state.phase === 'prompt' && current(state) && state.ctx.isIdle()) drain(state);
+          }, 5000).unref();
+          state.cancel = () => clearTimeout(timer);
+          return;
+        }
+        const decision = item.args[0].customType === DECISION_MESSAGE_TYPE && !state.ctx.isIdle();
+        pi.sendMessage(...item.args);
         state.pending.shift();
+        if (decision) decisionSteered?.();
       }
     } finally {
-      state.phase = undefined;
+      if (state.phase === 'draining') state.phase = undefined;
     }
   }
   // Pi awaits later session_compact handlers before releasing manual compaction.
@@ -68,19 +85,27 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
       active.phase = 'reload';
     }
   });
-  // Called by the last host startup hook, after producers and receipt observers
-  // have rebound. An immediate from the first hook could race async startup.
+  // Called after reload startup or when ordinary admission reopens. Recheck
+  // ownership inside drain, never deliver on the admission transition stack.
   function ready(): void {
     const state = active;
-    if (state?.phase !== 'reload' || state.cancel) return;
-    const immediate = setImmediate(() => { if (state.phase === 'reload') drain(state); });
+    if (!state || state.cancel || (state.phase !== 'reload' && (state.phase || !state.pending.length))) return;
+    const immediate = setImmediate(() => { if (!state.phase || state.phase === 'reload') drain(state); });
     state.cancel = () => clearImmediate(immediate);
   }
   pi.on('session_shutdown', event => {
     const state = active;
     active = undefined;
     state?.cancel?.();
-    if (event.reason === 'reload' && state?.id && state.pending.length) {
+    if (!state?.pending.length) return;
+    if (event.reason !== 'reload' || !state.id) {
+      // Admission closes before shutdown. Never start work or append into a
+      // session we no longer own. Do not include message contents in warnings.
+      const count = state.pending.length;
+      const text = `${count} queued ${count === 1 ? 'message was' : 'messages were'} not delivered before the session closed.`;
+      if (state.ctx.hasUI) backgroundWarning(state.ctx, text, 'compaction');
+      else process.stderr.write(`${text}\n`);
+    } else {
       // Decisions restore from their durable answer store and reconcile receipts.
       const pending = state.pending.filter(item => item.kind !== 'custom' || item.args[0].customType !== DECISION_MESSAGE_TYPE);
       if (pending.length) (host[key] ??= new WeakMap()).set(state.ctx.sessionManager, { id: state.id, pending });
@@ -103,6 +128,10 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     if (event.reason === 'manual' && active?.phase === 'native') drain(active);
   });
   pi.on('agent_start', () => { if (active?.phase === 'settling') drain(active); });
+  pi.on('message_end', event => {
+    if (active?.phase === 'prompt' && event.message.role === 'user') drain(active);
+  });
+  pi.on('agent_settled', () => { if (active?.phase === 'prompt') drain(active); });
   function blocked(): boolean {
     if (active?.phase === 'settling' && !active.pending.length && active.ctx.isIdle()) active.phase = undefined;
     return !!active?.phase;
@@ -125,7 +154,8 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     if (prop === 'sendMessage') return (...args: Parameters<ExtensionAPI['sendMessage']>) => {
       const options = args[1];
       const queued = options?.triggerTurn || options?.deliverAs === 'steer' || options?.deliverAs === 'followUp';
-      if (queued && options?.triggerTurn !== false && options?.deliverAs !== 'nextTurn' && defer({ kind: 'custom', args })) return;
+      const turn = queued && options?.triggerTurn !== false && options?.deliverAs !== 'nextTurn';
+      if ((turn || active?.pending.length || active?.phase === 'prompt') && defer({ kind: 'custom', args })) return;
       return target.sendMessage(...args);
     };
     if (prop === 'sendUserMessage') return (...args: Parameters<ExtensionAPI['sendUserMessage']>) => {

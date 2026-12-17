@@ -23,7 +23,7 @@ export function makeDecisionMessage(decision: AnsweredDecision): DecisionMessage
   };
 }
 
-type SendTarget = "triggeredTurn" | number;
+type SendTarget = "triggeredTurn" | "steered" | number;
 type Attempt = { kind: "sending"; decision: AnsweredDecision; target: SendTarget }
   | { kind: "nextPrompt" | "failed"; decision: AnsweredDecision };
 type Activation = {
@@ -38,7 +38,7 @@ export function installDecisionDelivery(
   pi: Pick<ExtensionAPI, "on" | "sendMessage">,
   active: () => DecisionSession | undefined,
   compacting: () => boolean,
-): { wake(): void; dispose(): void } {
+): { wake(): void; steered(): void; dispose(): void } {
   let activation: Activation | undefined;
   let disposed = false;
 
@@ -140,7 +140,7 @@ export function installDecisionDelivery(
       }
     }
     if (!state.attempt) wake();
-    else if (settled && state.attempt.kind === "sending" && state.attempt.target === state.run) {
+    else if (settled && state.attempt.kind === "sending" && (state.attempt.target === state.run || state.attempt.target === "steered")) {
       // The carrying run ended without a receipt (for example, Escape cleared
       // Pi's steer queue). Wait for the next prompt instead of restarting here.
       state.attempt = { kind: "nextPrompt", decision: state.attempt.decision };
@@ -203,6 +203,12 @@ export function installDecisionDelivery(
   ];
   return {
     wake,
+    steered() {
+      // A queued trigger released into a starting or running turn becomes a
+      // steer. Its run may not have reached before_agent_start yet.
+      const attempt = activation?.attempt;
+      if (attempt?.kind === "sending" && attempt.target === "triggeredTurn") attempt.target = "steered";
+    },
     dispose() {
       disposed = true;
       reset();

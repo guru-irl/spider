@@ -560,3 +560,18 @@ it.each(["send", "ask"] as const)("reports the full local session ID and name on
   expect(result.details.target).toEqual({ machine: null, name: "Observer", id: receiverId });
   expect(result.content).toContainEqual({ type: "text", text: `Target session ID: ${receiverId}` });
 });
+
+it('acknowledges an idle deferred question appended without an extension message_end', async () => {
+  const turn = { trigger: 'never', idle: false, interactive: true, compacting: true };
+  const f = await fixture([], undefined, turn);
+  f.client.emit('message', remote, { id: 'question', expectsReply: true, linkAsk: true, remainingMs: 10000,
+    timestamp: Date.now(), content: { text: 'update' } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.inbound.map(entry => entry.options)).toEqual([{ deliverAs: 'steer' }]);
+  turn.compacting = false;
+  turn.idle = true;
+  f.entries.push({ type: 'custom_message', id: 'saved', ...f.inbound[0]!.message });
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(f.entries.some(e => e.customType === 'intercom_expired')).toBe(false);
+  expect(state.receipts).toContainEqual(expect.objectContaining({ messageId: 'question', status: 'injected' }));
+});

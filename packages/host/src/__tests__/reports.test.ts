@@ -55,6 +55,20 @@ it('lists only session metadata and opens the original private snapshot after re
   expect(JSON.parse((await cli(['list'])).out)).toEqual([{ ...row, unread: false }]);
 });
 
+it('keeps the catalog available when one report has an invalid read marker', async () => {
+  const { args, session, cli, root } = fixture();
+  const { id } = await postReport(args, session);
+  const other = await postReport(args, { ...session, toolCallId: 'other' });
+  expect((await cli(['open', other.id])).code).toBe(0);
+  writeFileSync(join(root, 'reports', id, 'read'), 'invalid');
+  const result = await cli(['list']);
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.out)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id, unread: true }),
+    expect.objectContaining({ id: other.id, unread: false }),
+  ]));
+});
+
 it('deduplicates racing calls without conflating sessions and falls back to All', async () => {
   const { args, session, cli } = fixture();
   session.space = async () => { throw new Error('unplaced'); };

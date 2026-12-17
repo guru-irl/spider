@@ -4,6 +4,9 @@ import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'vitest';
 import patches from '../../assets/look/patches.json' with { type: 'json' };
 import { applyLookPatches, applyModPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import cross from '../../assets/look/cross-machine-patches.json' with { type: 'json' };
+import { applyCrossMachinePatches, selectCrossMachinePatches } from '../look/cross-machine.js';
+import { loadPublishedSpacesARecipe, loadSpacesAFiles } from './spaces-a-fixture.js';
 import { buildGlassLayout } from '../look/layout.js';
 import { createUiModules, createHostModule, tabBarHeight } from './strict-mod-api.mjs';
 
@@ -28,13 +31,42 @@ function scene(source: string) {
     layout: () => ({ children: [panel, body] }), settings: () => ({ zoom: 1 }), openOverlay() {},
     run: (name: string, args: any) => { calls.push([name, args]); if (name === 'layout.select') body.active = args.child; if (name === 'layout.show') panel.hidden = false; if (name === 'layout.hide') panel.hidden = true; },
   };
-  const imports = { TAB_BAR_HEIGHT: tabBarHeight(), View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }), image: (asset: string) => Object.assign(ui['gpui-kit'].image(), { asset }), h_flex: ui['gpui-base'].h_flex, ...createHostModule(ports), localStorage: { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value) } };
+  const imports = { ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, TAB_BAR_HEIGHT: tabBarHeight(), View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }), image: (asset: string) => Object.assign(ui['gpui-kit'].image(), { asset }), h_flex: ui['gpui-base'].h_flex, ...createHostModule(ports), localStorage: { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value) } };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ');
   const Tabs = new Function('api', `const { ${Object.keys(imports).join(',')} } = api; ${code}; return Tabs;`)(imports);
   const view = new Tabs(); view.init();
   const render = () => nodes(view.render());
   return { panel, body, space, panes, calls, saved, render };
 }
+
+function expectReportsRestored(source: string) {
+  const s = scene(source);
+  s.body.active = 'reports'; s.panel.hidden = false; s.render();
+  s.space.id = 'two'; s.render(); s.render();
+  expect(s.panel.hidden).toBe(true);
+  s.body.active = 'spider'; s.space.id = 'one'; s.render();
+  expect(s.body.active).toBe('reports'); expect(s.panel.hidden).toBe(false);
+}
+
+test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('Herdr %s restores Reports after both verified setup stages', async version => {
+  const stock = loadSpacesAFiles(version);
+  const inputs = {} as HerdrClones;
+  const selected = selectLookPatches(patches as LookPatchSet, version);
+  const mods = { ...selected.mods, 'new-menu': [] };
+  for (const name of Object.keys(mods) as (keyof HerdrClones)[]) {
+    inputs[name] = { name: `spider-${name}`, clonedFrom: { name, version }, files: stock[name]! };
+  }
+  const staged = await applyLookPatches(inputs, { ...selected, mods }, { requireCompleteSources: true });
+  const files = Object.fromEntries(Object.entries(staged).map(([name, clone]) => [name, { ...clone.files }]));
+  for (const { mod, file, contents } of loadPublishedSpacesARecipe(version).derivedFiles) {
+    if (files[mod]) files[mod][file] = contents;
+  }
+  const tabs = staged.tabs.files['main.js']!;
+  expect(createHash('sha256').update(tabs).digest('hex')).toBe(selected.recipe!.outputHashes['tabs/main.js']);
+  const final = applyCrossMachinePatches(files, selectCrossMachinePatches(cross, version));
+  expectReportsRestored(tabs);
+  expectReportsRestored(final.tabs['main.js']!);
+});
 
 describe('Spider tabs against shipped Herdr 0.1.12', () => {
   test('a working tab shows its name followed by the status moon', async () => {
@@ -50,12 +82,7 @@ describe('Spider tabs against shipped Herdr 0.1.12', () => {
 
   test('restores Reports on return to its space', async () => {
     const patched = await applyLookPatches(await clones(), patches as LookPatchSet);
-    const s = scene(patched.tabs.files['main.js']);
-    s.body.active = 'reports'; s.panel.hidden = false; s.render();
-    s.space.id = 'two'; s.render(); s.render();
-    expect(s.panel.hidden).toBe(true);
-    s.body.active = 'spider'; s.space.id = 'one'; s.render();
-    expect(s.body.active).toBe('reports'); expect(s.panel.hidden).toBe(false);
+    expectReportsRestored(patched.tabs.files['main.js']!);
   });
 
   test('leaves dock buttons to the rail but remains the only per-space layout restore owner', async () => {

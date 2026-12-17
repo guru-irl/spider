@@ -105,12 +105,18 @@ function ownerLabelsMatch(values, labels, sessionId, generation, coreId, id) {
     && (values[labels.ownerTerminal] === undefined || [id, `${coreId}/${id}`].includes(values[labels.ownerTerminal]));
 }
 
+function freshLiveFeed(feed, now) {
+  return feed?.lifecycle === 'live' && Number.isSafeInteger(feed.updatedAt)
+    && feed.updatedAt <= now && now - feed.updatedAt <= FEED_DISCONNECT_MS;
+}
+
 /** Key only the winner, not heartbeat times. Never walk run history on a model cache hit. */
-export function sidebarActivitySources(index, input, coreId, now, contentTimes, key, previous) {
+export function sidebarActivitySources(index, input, coreId, now, contentTimes, key, previous, paneAvailable, readErrors) {
   if (!coreId || !index?.snapshot) return null;
   // The model key covers terminal identity and feed expiry. The two reader
   // snapshots can change timestamp order without changing their content keys.
   if (key !== null && previous?.key === key && previous.index === index && previous.contentTimes === contentTimes
+    && previous.paneAvailable === paneAvailable && previous.readErrors === readErrors
     && previous.coreId === coreId && previous.now <= now && now < previous.expires) return previous;
   const choices = new Map();
   let expires = Infinity;
@@ -124,7 +130,7 @@ export function sidebarActivitySources(index, input, coreId, now, contentTimes, 
   for (const row of index.snapshot.rows) claim(row.target, row.sessionId);
   for (const feed of input.feeds) if (feed?.sessionId) {
     feeds.set(feed.sessionId, feeds.has(feed.sessionId) ? null : feed);
-    if (feed.lifecycle === 'live') claim(feed.owner?.terminal, feed.sessionId);
+    if (freshLiveFeed(feed, now)) claim(feed.owner?.terminal, feed.sessionId);
   }
   for (const terminal of input.terminals) {
     const address = terminal?.address;
@@ -143,25 +149,34 @@ export function sidebarActivitySources(index, input, coreId, now, contentTimes, 
     if (deadline > now) expires = Math.min(expires, deadline);
     const feed = feeds.get(sessionId), contentAt = contentTimes?.get(sessionId), terminal = terminals.get(id);
     const values = terminal?.labels ?? {}, source = feed?.owner;
-    // Native sessions may carry only an accent. The pane target comes from hc get;
-    // terminals() need not expose its creation time, but must agree if it does.
-    const verified = !index.ambiguous.has(sessionId) && claims.get(id) === sessionId
-      && row.machineKey === coreId && target.machineId === null && feed?.lifecycle === 'live' && feed.generation === generation
+    const sameOwner = feed?.generation === generation
       && source?.sessionId === sessionId && source.generation === generation && source.sessionFile === owner.sessionFile
       && localTerminal(source.terminal, coreId, id) && source.terminal.socket && source.terminal.socket === owner.terminal.socket
-      && source.terminal.sessionNamespace && source.terminal.sessionNamespace === owner.terminal.sessionNamespace
+      && source.terminal.sessionNamespace && source.terminal.sessionNamespace === owner.terminal.sessionNamespace;
+    const live = sameOwner && freshLiveFeed(feed, now);
+    // Native sessions may carry only an accent. The pane target comes from hc get;
+    // terminals() need not expose its creation time, but must agree if it does.
+    const verified = live && !index.ambiguous.has(sessionId) && claims.get(id) === sessionId
+      && row.machineKey === coreId && target.machineId === null
       && terminal?.state === 'live' && (values[labels.session] === sessionId || owner.sessionFile)
       && Number.isSafeInteger(target.createdMs) && target.createdMs > 0 && target.createdMs <= row.updatedAt
       && ownerLabelsMatch(values, labels, sessionId, generation, coreId, id)
       && ownerLabelsMatch(target.identityLabels, labels, sessionId, generation, coreId, id)
       && (terminal.created_ms == null || terminal.created_ms === target.createdMs)
-      && Number.isSafeInteger(contentAt) && Number.isSafeInteger(feed.updatedAt) && contentAt <= feed.updatedAt
-      && feed.updatedAt <= now && now - feed.updatedAt <= FEED_DISCONNECT_MS;
-    const stale = now >= deadline;
-    if (verified && contentAt > row.updatedAt) choices.set(sessionId, stale ? 'feed-or-disconnect' : 'feed');
-    else if (stale && !(verified && contentAt === row.updatedAt)) choices.set(sessionId, 'disconnected');
+      && Number.isSafeInteger(contentAt) && contentAt <= feed.updatedAt;
+    if (verified && contentAt > row.updatedAt) {
+      choices.set(sessionId, now >= deadline ? 'feed-or-disconnect' : 'feed');
+      continue;
+    }
+    // The pane retains content time, not its last heartbeat check. A matching
+    // heartbeat keeps it live even when labels prohibit replacing its rows.
+    if (now < deadline || live) continue;
+    // A failed read or lagging local snapshot cannot disprove a healthy pane.
+    const unread = !readErrors || readErrors.has(sessionId) || (!feed && readErrors.has('sessions'));
+    const behind = sameOwner && feed.lifecycle === 'live' && contentAt < row.updatedAt;
+    if (!paneAvailable || !(unread || behind)) choices.set(sessionId, 'disconnected');
   }
-  return { key, index, contentTimes, coreId, now, expires, choices, signature: JSON.stringify([...choices]) };
+  return { key, index, contentTimes, coreId, paneAvailable, readErrors, now, expires, choices, signature: JSON.stringify([...choices]) };
 }
 
 /** Display only. The original index and navigation targets remain the authority for actions. */

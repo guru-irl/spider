@@ -140,7 +140,8 @@ export class SessionScheduler {
   private gate?: { sentAt: number; started: boolean };
   running = false;
 
-  constructor(private readonly pi: ExtensionAPI, private readonly time: SchedulerTimeMath, private readonly admitted: () => boolean = () => true) {}
+  constructor(private readonly pi: ExtensionAPI, private readonly time: SchedulerTimeMath,
+    private readonly admitted: () => boolean = () => true, private readonly compacting: () => boolean = () => false) {}
 
   private readonly listeners = new Set<() => void>();
   private lastListing = "[]";
@@ -248,7 +249,7 @@ export class SessionScheduler {
     this.timer = setTimeout(() => { this.timer = undefined; this.reconcile(); }, immediate ? 0 : delay).unref();
   }
   private reconcile(): void {
-    if (!this.admitted()) { this.arm(); return; }
+    if (!this.admitted() || this.compacting()) { this.arm(); return; }
     const ctx = this.ctx;
     const now = Date.now();
     if (this.gate && !this.gate.started && now - this.gate.sentAt >= 5000 && !this.running && ctx?.isIdle()) this.gate = undefined;
@@ -383,8 +384,8 @@ export class SessionScheduler {
   }
 }
 
-export function registerLoopSchedule(pi: ExtensionAPI, time: SchedulerTimeMath, admitted: () => boolean = () => true): { scheduler: SessionScheduler; handler(args: string, ctx: ExtensionContext): Promise<void> } {
-  const scheduler = new SessionScheduler(pi, time, admitted);
+export function registerLoopSchedule(pi: ExtensionAPI, time: SchedulerTimeMath, admitted: () => boolean = () => true, compacting?: () => boolean): { scheduler: SessionScheduler; handler(args: string, ctx: ExtensionContext): Promise<void> } {
+  const scheduler = new SessionScheduler(pi, time, admitted, compacting);
   pi.on("session_start", (event, ctx) => { scheduler.start(event, ctx); });
   pi.on("agent_start", () => { scheduler.agentStart(); });
   pi.on("agent_settled", () => { scheduler.settled(); });

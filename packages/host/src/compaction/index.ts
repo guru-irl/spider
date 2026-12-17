@@ -292,6 +292,7 @@ export interface CompactionDeps {
   modelsPath?: string;
   status?: CompactionStatusState;
   admitted?(): boolean;
+  beginManaged?(): () => void;
   onBusyCompaction?(ctx: ExtensionContext): void;
 }
 
@@ -724,9 +725,11 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
 
     const current = showStatus(ctx, model, usage.percent, threshold);
     compacting = parentAttempt = current;
+    const release = deps.beginManaged?.();
     const finish = () => {
       if (parentAttempt === current) { compacting = undefined; parentAttempt = undefined; }
       if (deps.status?.current === current) deps.status.current = undefined;
+      release?.();
     };
     try {
       // Pi reports cancellations and failures via compaction_end. The callbacks only release our gate.

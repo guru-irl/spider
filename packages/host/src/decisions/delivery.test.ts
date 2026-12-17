@@ -9,6 +9,7 @@ import { openDbAt, paths } from "@spider/db-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHostSessionFixture } from "../__tests__/fixtures/pi-events";
 import { windowedHistory } from "../__tests__/fixtures/windowed-session.js";
+import { installCompactionDelivery } from "../compaction/delivery.js";
 import { DECISION_MESSAGE_TYPE, installDecisionDelivery, makeDecisionMessage, type DecisionMessageDetails } from "./delivery";
 import { registerDecisionSessions, type DecisionSession } from "./session";
 import { openDecisionStore } from "./store";
@@ -52,9 +53,10 @@ describe("decision delivery", () => {
         return { store: openDecisionStore(db, sessionId, () => 12345), close: () => db.close() };
       },
     }, () => delivery.wake());
-    const delivery = installDecisionDelivery(pi, sessions.active);
+    const gate = installCompactionDelivery(pi, admitted);
+    const delivery = installDecisionDelivery(gate.pi, sessions.active, gate.blocked);
     cleanup.push(() => delivery.dispose());
-    return () => sessions.active()!;
+    return Object.assign(() => sessions.active()!, { gate });
   }
   async function scripted(manager: SessionManager, capture: FauxResponseFactory, hooks: {
     beforeDelivery?(pi: ExtensionAPI): void; afterDelivery?(pi: ExtensionAPI): void;
@@ -109,7 +111,7 @@ describe("decision delivery", () => {
       for (const handler of fixture.hooks.get(type) ?? []) handler({ type, reason }, ctx);
     }
     cleanup.push(() => emit("session_shutdown", "quit"));
-    return { active, emit, sent: fixture.sent as Array<{ details: DecisionMessageDetails }>, notices, manager: ctx.sessionManager };
+    return { ctx, active, emit, sent: fixture.sent as Array<{ customType: string; details: DecisionMessageDetails }>, notices, manager: ctx.sessionManager };
   }
   beforeEach(() => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "");
@@ -282,6 +284,20 @@ describe("decision delivery", () => {
     expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1"]);
     expect(active().store.pendingAnswers()).toEqual([]);
     expect(errors).toEqual([]);
+  });
+
+  it("queues a decision before a later completion while the summary is pending", async () => {
+    const f = controlled(persisted());
+    f.emit("session_start", "startup");
+    const finish = f.active.gate.beginManaged();
+    f.ctx.isIdle = () => false;
+    f.active().store.post(fields);
+    f.active().submit(draft("D1"));
+    await nextTick();
+    f.active.gate.pi.sendMessage({ customType: "spider.job_done", content: "job", display: true }, { triggerTurn: true });
+    expect(f.sent).toEqual([]);
+    finish();
+    expect(f.sent.map(message => message.customType)).toEqual(["spider.decision", "spider.job_done"]);
   });
 
   it("does not judge a deferred send at the previous run's settle", async () => {

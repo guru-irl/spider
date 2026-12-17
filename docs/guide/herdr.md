@@ -642,9 +642,13 @@ Opening an already-finished, failed, or cancelled run from the sidebar or the sp
 
 ## Use the spider panel
 
-The panel is hidden by default. Click **Spider**, marked with the web icon next to **Files** and **Changes** at the top right, to show it. Click it again to hide it. Herdr remembers the open panel for each space. The dock opens at 368 pixels wide and resizes from 280 to 900 pixels. The [shortcuts](#shortcuts) open spider views in pi without opening the panel.
+The panel is hidden by default. Click a button on the right rail to open its panel. Click the same button again to hide it. Herdr remembers the open panel for each space. The dock opens at 368 pixels wide and resizes from 280 to 900 pixels. The [shortcuts](#shortcuts) open spider views in pi without opening the panel.
 
-The panel shows the space that is selected in the sidebar. It has three parts: the notification list, the sessions, and the month bar. When something goes wrong, a problems group appears above the notifications.
+### Reports
+
+Open **Reports** to see reports from the current Herdr space, newest first. Select **All** to include other spaces and reports without a space. A dot marks each unread report.
+
+Click anywhere on a row, or focus it and press Enter or Space, to open the report in the app named on the row. Markdown opens in Zed and HTML opens in Firefox. Opening a report marks it as read.
 
 ### Notifications
 

@@ -10,7 +10,7 @@ import { dockPressedButton, ownerReadOptions, panelConfigProblem, pressDockButto
 const RAIL_WIDTH = 44, CELL_HEIGHT = 40, ICON_SIZE = 15, COUNT_SIZE = 9;
 const EDGE = '#58585b', MUTED = '#b4b4b5', SELECTED = '#ececed', PRESSED = '#ffffff1a';
 const NAVIGATION = [
-  ['files', 'Files', 'folder_open'], ['changes', 'Changes', 'compare_arrows'], ['sessions', 'Sessions', 'terminal'], ['machines', 'Machines', 'dns'],
+  ['reports', 'Reports', 'mods/spider-chrome/file-text.svg'], ['sessions', 'Sessions', 'terminal'], ['machines', 'Machines', 'dns'],
 ];
 const FILTERS = [
   ['all', 'Notifications', 'notifications', 'item'], ['decisions', 'Decisions', 'balance', 'open decision'], ['status', 'Status updates', 'route', 'status update'],
@@ -103,7 +103,7 @@ export default class SpiderRail extends View {
         const key = event?.keystroke?.key ?? event?.key;
         if (key === 'enter' || key === 'space') { cx.stop_propagation(); press(); }
       })
-      .child(svg(external ? icon : `mods/spider-rail/icons/${icon}.svg`).size(ICON_SIZE).flex_none())
+      .child(svg(external || id === 'reports' ? icon : `mods/spider-rail/icons/${icon}.svg`).size(ICON_SIZE).flex_none())
       .when(on, el => el.child(div().id(`rail-${id}-pressed`).absolute().left(0).top(0).bottom(0).w(1).bg(t.accent)))
       .when(Boolean(badge), el => el.child(div().id(`rail-${id}-count`).absolute().top(8)
         .when(total > 99, el => el.right(1)).when(total <= 99, el => el.left((RAIL_WIDTH + ICON_SIZE) / 2 + 1))

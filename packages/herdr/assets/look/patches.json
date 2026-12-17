@@ -674,7 +674,7 @@
       {
         "id": "tab-dock-restore",
         "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
-        "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");"
+        "replacement": "    this.syncPanel(space, panel, body, [\"reports\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");"
       },
       {
         "id": "tab-button-size",
@@ -1828,7 +1828,7 @@
           {
             "id": "tab-dock-restore",
             "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
-            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
+            "replacement": "    this.syncPanel(space, panel, body, [\"reports\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
             "file": "main.js"
           },
           {
@@ -3459,7 +3459,7 @@
           {
             "id": "tab-dock-restore",
             "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
-            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
+            "replacement": "    this.syncPanel(space, panel, body, [\"reports\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
             "file": "main.js"
           },
           {
@@ -5128,7 +5128,7 @@
           {
             "id": "tab-dock-restore",
             "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
-            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
+            "replacement": "    this.syncPanel(space, panel, body, [\"reports\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
             "file": "main.js"
           },
           {

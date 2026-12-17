@@ -5,8 +5,13 @@ import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createStopIntent } from '../shutdown-intent.js';
 import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { openDbAt } from '@spider/db-core';
+import { HerdrError } from '@spider/herdr/client/parse';
+import { HerdrLabelContract } from '@spider/herdr';
+import { applyFeedHeartbeat, FEED_DISCONNECT_MS, parseFeed } from '../../../herdr/assets/shared/feed.js';
+import { projectAgentChildren } from '../../../herdr/assets/agents/children.js';
+import * as publisher from '@spider/herdr/feed/publisher';
 import * as hcModule from '@spider/herdr/client/hc';
 import * as processIdentity from '../../../subagents/src/process-identity.js';
 import { detachForReload, registerChild } from '../../../subagents/src/coordinators.js';
@@ -17,7 +22,7 @@ import * as jobHandoff from '@spider/herdr/jobs/handoff';
 import { createClientFixture } from '../../../herdr/src/__tests__/testutil.js';
 import { mountHerdr } from '../herdr/mount.js';
 
-async function fixture(options: { admitted?: () => boolean; stopRequested?: () => boolean } = {}) {
+async function fixture(options: { admitted?: () => boolean; stopRequested?: () => boolean } = {}, beforeRead?: () => void) {
   let h: Awaited<ReturnType<typeof createClientFixture>> | undefined;
   let mount: ReturnType<typeof mountHerdr> | undefined;
   onTestFinished(async () => { try { await mount?.dispose(); } finally { try { await h?.close(); } finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); } } });
@@ -62,7 +67,7 @@ async function fixture(options: { admitted?: () => boolean; stopRequested?: () =
     sessionManager: { getSessionId: () => 'owner-session', getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
   mount = mountHerdr(pi as never, { packageRoot: h.root, ...options, readConfig: async () => config as never, actionContext: () => ({}), reportError: error => errors.push(error),
     views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
-    dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
+    dataSource: { resolveRunDb: () => { beforeRead?.(); return { db: openDbAt(dbPath, 'worktree'), dbPath }; }, openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
       readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
   const emit = async (name: string, event: unknown) => { for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx); };
   await emit('session_start', { reason: 'startup' });
@@ -70,7 +75,7 @@ async function fixture(options: { admitted?: () => boolean; stopRequested?: () =
   const feedPath = join(globalRoot, 'herdr/sessions/owner-session/session.json');
   const feed = JSON.parse(await readFile(feedPath, 'utf8'));
   const presence = createProcessPresence(join(globalRoot, 'herdr'));
-  return { mount, emit, feedPath, errors, feed, presence, config, h, dbPath };
+  return { mount, pi, ctx, emit, feedPath, errors, feed, presence, config, h, dbPath };
 }
 
 it.each(['new', 'resume', 'fork'] as const)('closes the old feed once on %s after host preparation', async reason => {
@@ -99,6 +104,77 @@ async function runningChild(f: Awaited<ReturnType<typeof fixture>>, cancel: (sto
   expect((await readFeed()).runs.rows).toMatchObject([{ id, status: 'running' }]);
   return { sessionId, id, store, readFeed };
 }
+
+async function idleFixture(beforeRead?: () => void) {
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  const timers = vi.spyOn(globalThis, 'setInterval');
+  const f = await fixture({}, beforeRead);
+  f.ctx.hasUI = true;
+  // Deliver just the independent timer, not the simultaneous snapshot retry.
+  const heartbeat = timers.mock.calls.filter(call => call[1] === 2000).at(-1)![0] as () => void;
+  const refresh = () => {
+    expect(f.mount.queueNotification(f.mount.owner()!.sessionId)).toBe(true);
+    return f.mount.drainRoamFeeds!();
+  };
+  return { ...f, heartbeat, refresh };
+}
+
+it('lets a stale child disconnect after failed reads and resumes heartbeats on unchanged recovery', async () => {
+  let failing = false;
+  const f = await idleFixture(() => { if (failing) throw new Error('store unavailable'); });
+  const { id } = await runningChild(f, (store, child) => { store.cancel(child); });
+  const saved = await readFile(f.feedPath, 'utf8');
+  const beats = vi.spyOn(publisher, 'publishSessionHeartbeat');
+  const tick = async (ms: number) => {
+    vi.setSystemTime(Date.now() + ms);
+    const index = beats.mock.results.length;
+    f.heartbeat();
+    await beats.mock.results[index]?.value;
+    const feed = applyFeedHeartbeat(parseFeed(await readFile(f.feedPath, 'utf8'))!,
+      await readFile(join(dirname(f.feedPath), 'heartbeat.json'), 'utf8'));
+    return projectAgentChildren([], [feed], feed.owner.terminal.address, HerdrLabelContract).find(row => row.key === id)?.status;
+  };
+  expect(await tick(FEED_DISCONNECT_MS + 1)).toBe('working');
+  failing = true;
+  await expect(f.refresh()).rejects.toThrow('store unavailable');
+  expect(await tick(2000)).toBe('working');
+  await expect(f.refresh()).rejects.toThrow('store unavailable');
+  expect(await tick(FEED_DISCONNECT_MS + 1)).toBe('disconnected');
+  expect(await tick(2000)).toBe('disconnected');
+  failing = false;
+  await f.refresh();
+  expect(await readFile(f.feedPath, 'utf8')).toBe(saved);
+  expect(await tick(FEED_DISCONNECT_MS + 1)).toBe('working');
+});
+
+it.each(['lock-occupied', 'unavailable'])('keeps a later %s outage when an earlier heartbeat finishes', async code => {
+  const f = await idleFixture();
+  const notify = vi.spyOn(f.ctx.ui, 'notify');
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  onTestFinished(() => { release(); });
+  const heartbeat = vi.spyOn(publisher, 'publishSessionHeartbeat').mockReturnValueOnce(pending);
+  f.heartbeat();
+  expect(heartbeat).toHaveBeenCalledOnce();
+  const write = vi.spyOn(publisher, 'publishSessionFeed').mockRejectedValue(new HerdrError(code, 'Publication failed'));
+  Reflect.set(f.pi, 'getSessionName', () => 'Renamed');
+  await f.emit('session_info_changed', {});
+  expect(write).toHaveBeenCalledOnce();
+  release();
+  await f.mount.drainRoamFeeds!().catch(error => { expect(error).toMatchObject({ code: 'unavailable' }); });
+  expect(notify).toHaveBeenCalledTimes(code === 'lock-occupied' ? 0 : 1);
+  vi.setSystemTime(Date.now() + FEED_DISCONNECT_MS + 1);
+  if (code === 'lock-occupied') {
+    await f.refresh();
+    expect(f.errors).toMatchObject([{ code: 'feed-write-stalled' }]);
+  } else {
+    await expect(f.refresh()).rejects.toMatchObject({ code });
+  }
+  expect(notify).toHaveBeenCalledOnce();
+  f.heartbeat();
+  expect(heartbeat).toHaveBeenCalledOnce();
+});
 
 it.each(['new', 'resume', 'fork'] as const)('saves the cancelled child in the final feed on %s', async reason => {
   const f = await fixture();

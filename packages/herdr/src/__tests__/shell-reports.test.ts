@@ -30,12 +30,12 @@ function text(el: any): string[] { return typeof el === 'string' ? [el] : el.ite
 function mount(reports: Report[], hidden = false) {
   const ui = createUiModules(), tasks: Promise<unknown>[] = [], commands: unknown[] = [], calls: unknown[] = [];
   const panel = { hidden, content: { mod: config.modId } };
-  const state = { space: 'a', fail: '', cancelled: false, listGate: undefined as Promise<void> | undefined };
+  const state = { now, space: 'a', fail: '', cancelled: false, listGate: undefined as Promise<void> | undefined };
   let tick: () => void;
   const cx = { notify() {}, stop_propagation() {}, spawn(fn: (cx: unknown) => unknown) { tasks.push(Promise.resolve().then(() => fn(cx))); },
     timer: { every(_ms: number, fn: (cx: unknown) => void) { tick = () => fn(cx); return { cancel() { state.cancelled = true; } }; } } };
   const api = { ...ui['gpui-kit'], ...ui['gpui-base'], identityPill, italicName, panelIsShown, selectedSpace, createReportClient,
-    Date: class extends Date { static now() { return now; } }, herdr: {}, theme: () => palette, props: () => config, layout: () => panel,
+    Date: class extends Date { static now() { return state.now; } }, herdr: {}, theme: () => palette, props: () => config, layout: () => panel,
     spaces: () => ['a', 'b'].map(id => ({ id, name: id === 'a' ? 'Studio' : 'Home', active: id === state.space })),
     run: (...args: unknown[]) => commands.push(args),
     async exec(node: string, argv: string[]) {
@@ -133,6 +133,19 @@ it('keeps the read marker when an older list response arrives after opening', as
   s.tick(); s.click('report-r-1');
   try { await s.lastTask(); } finally { finish(); await s.drain(); }
   expect(s.find('report-unread-r-1')).toBeUndefined();
+});
+
+it('loads new reports on reopening a stale pane without waiting for the next tick', async () => {
+  const reports: Report[] = [];
+  const s = mount(reports); await s.drain();
+  s.panel.hidden = true;
+  reports.push(row);
+  s.state.now += 2_000;
+  s.panel.hidden = false;
+  s.render(); s.render(); await s.drain();
+  expect(text(s.render())).toContain(row.title);
+  await s.drain();
+  expect(s.calls).toHaveLength(2);
 });
 
 it('does not start queued reads after leaving the pane', async () => {

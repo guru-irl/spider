@@ -66,7 +66,7 @@ export default class Reports extends View {
       } catch {
         if (this.closed || this.revision !== revision) return;
         this.rows = []; this.read = 'failed';
-      } finally { this.loading = false; }
+      } finally { this.loading = false; this.lastRefresh = Date.now(); }
       next.notify();
     });
   }
@@ -108,7 +108,10 @@ export default class Reports extends View {
     return pending ? body.accessibility_label(`Opening ${row.title}`) : control(body, label, cx => this.open(row.id, cx));
   }
   render(cx) {
-    if (this.read === 'pending') this.refresh(cx);
+    // Hidden panes skip timer ticks. On return, refresh stale rows without
+    // launching a new list command on every redraw.
+    const now = Date.now();
+    if (this.read === 'pending' || now - this.lastRefresh >= 1000) this.refresh(cx);
     const t = theme(), space = selectedSpace(spaces());
     const rows = this.all ? this.rows : this.rows.filter(row => space && row.spaceId === space.id);
     const unread = rows.filter(row => row.unread).length;
@@ -130,7 +133,7 @@ export default class Reports extends View {
       .when(this.read === 'ready', el => el.child(div().flex_none().px(9).truncate().text_color(MUTED).child(`${scope} · ${rows.length} report${rows.length === 1 ? '' : 's'}`)))
       .child(v_flex().id('reports-list').flex_1().min_h(0).overflow_y_scrollbar().px(3).pb(10)
         .when(Boolean(tip), el => el.child(div().px(6).py(12).text_color(MUTED).child(tip)))
-        .children(dateGroups(rows, Date.now()).flatMap(({ label, entries }) => [
+        .children(dateGroups(rows, now).flatMap(({ label, entries }) => [
           h_flex().flex_none().px(6).mt(15).mb(6).text_color(MUTED)
             .child(div().flex_1().font_semibold().child(label)).child(String(entries.length)),
           ...entries.map(entry => this.report(entry)),

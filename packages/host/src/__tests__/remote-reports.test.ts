@@ -248,6 +248,7 @@ it.each([
     expect(error.message).toMatch(/unconfirmed/i);
     expect(error.message).toMatch(/check|inspect/i);
     expect(error.message).toContain('PUBLISHED.json');
+    expect(error.message).toContain(first.id);
     expect(error.message).not.toContain(secret);
     expect(error.message).not.toContain(f.home);
   }

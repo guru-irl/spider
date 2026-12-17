@@ -99,7 +99,8 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
       feedReads++;
       if (state.throwFeed) throw new Error('read failed');
       return { feeds: state.feeds, errors: state.errors, moves: state.moves };
-    }, stamps: () => new Map(state.feeds.map((item: any) => [item.sessionId, String(item.stamp ?? item.revision)])), close: async () => {} }),
+    }, contentTimes: () => new Map(state.feeds.map((item: any) => [item.sessionId, item.contentAt ?? item.updatedAt])),
+    stamps: () => new Map(state.feeds.map((item: any) => [item.sessionId, String(item.stamp ?? item.revision)])), close: async () => {} }),
     initMoveMenu() {}, renderMoveMenu() {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }), notify() {} }, props: () => config,
     agents: () => { agentReads++; return structuredClone(state.agents); }, terminals: () => structuredClone(state.terminals), panes: () => structuredClone(state.panes), spaces: () => structuredClone(state.spaces), machines: () => structuredClone(state.machines),
     focused: () => structuredClone(state.focus), theme: () => palette, shared: (key: string) => sharedState.get(key) ?? null, setShared: (key: string, value: unknown) => { sharedWrites++; sharedState.set(key, value); }, setAgentOrder() {},
@@ -423,7 +424,7 @@ it('a reloaded sidebar uses the shared timestamp and clears a published home onc
 
 it('exposes stable content stamps while heartbeats change and new content replaces a feed', async () => {
   const snapshots = [
-    { version: 1, entries: [{ source: 's', stamp: 'first', updatedAt: 100 }], changes: [{ source: 's', stamp: 'first', feed: { version: 1, sessionId: 's', revision: 1, runs: { rows: [] } } }], errors: [] },
+    { version: 1, entries: [{ source: 's', stamp: 'first', updatedAt: 100 }], changes: [{ source: 's', stamp: 'first', feed: { version: 1, sessionId: 's', revision: 1, updatedAt: 100, runs: { rows: [] } } }], errors: [] },
     { version: 1, entries: [{ source: 's', stamp: 'first', updatedAt: 200 }], changes: [], errors: [] },
     { version: 1, entries: [{ source: 's', stamp: 'second', updatedAt: 300 }], changes: [{ source: 's', stamp: 'second', feed: { version: 1, sessionId: 's', revision: 1, runs: { rows: [{ id: 'new' }] } } }], errors: [] },
   ];
@@ -438,11 +439,129 @@ it('exposes stable content stamps while heartbeats change and new content replac
     expect(reader.stamps().get('s')).toBe('first');
     const heartbeat = await reader.read();
     expect(heartbeat.feeds[0].updatedAt).toBe(200);
+    expect(reader.contentTimes().get('s')).toBe(100);
     expect(reader.stamps().get('s')).toBe('first');
     const changed = await reader.read();
     expect(changed.feeds[0].runs.rows).toHaveLength(1);
     expect(reader.stamps().get('s')).toBe('second');
   } finally { await reader.close(); }
+});
+
+function localInventory(count = 1) {
+  const start = 1_000_000, clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+  const h = fixture('0.1.18', count, 0, true);
+  const rows = h.state.feeds.map(({ owner }: any, i: number) => ({
+    sessionId: owner.sessionId, generation: owner.generation, owner, name: owner.name, status: 'working', updatedAt: start,
+    target: { ...owner.terminal, address: `core/t${i}`, createdMs: 1, identityLabels: {}, alias: null, machineId: null,
+      kind: 'session', sessionId: owner.sessionId, generation: owner.generation, homeEpoch: null,
+      runId: null, consoleId: null, name: owner.name, cwd: owner.cwd },
+    machineKey: 'core', unavailableReason: null, consoles: [],
+    children: [{ runId: `live${i}`, name: `Active ${i}`, status: 'running' }],
+  }));
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1,
+    machines: [], presentations: [], rows, targetFacts: {} };
+  h.state.paneSnapshot = snapshot;
+  const original = h.state.feeds[0];
+  const idle = { ...original, revision: 2, updatedAt: start + 5000, status: { effective: 'idle', native: 'idle', message: null },
+    runs: { rows: [{ ...original.runs.rows[0], status: 'done', finishedAt: start + 4000 }], total: 1, truncated: false } };
+  const refresh = async (elapsed: number) => {
+    clock.mockReturnValue(start + elapsed);
+    await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
+  };
+  const parent = () => h.view.spiderModel.list.find((a: any) => a.address === 'core/t0').status;
+  const children = () => h.view.spiderModel.rows.get('core/t0');
+  const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
+  const toggle = () => find(h.render(), 'finished-toggle-core/t0').events.on_click({}, h.cx);
+  return { ...h, start, snapshot, idle, refresh, parent, children, toggle };
+}
+
+it('updates local activity through a failed request and repeated old inventory, then accepts newer pane content', async () => {
+  const h = localInventory();
+  try {
+    await h.ready();
+    expect(h.parent()).toBe('working');
+    expect(h.text(h.render())).toContain('Active 0');
+    h.state.paneSnapshot = null;
+    h.state.feeds[0] = h.idle;
+    await h.refresh(5000);
+    expect(h.parent()).toBe('idle');
+    expect(h.text(h.render())).toContain('1 finished');
+    expect(h.text(h.render())).not.toContain('Active 0');
+    h.toggle();
+    expect(h.children()).toMatchObject([{ runId: 'live0', status: 'done', retained: true, action: { kind: 'pane' } }]);
+    h.state.paneSnapshot = h.snapshot;
+    await h.refresh(10000);
+    expect(h.children()[0].retained).toBe(true);
+    h.toggle();
+    expect(h.text(h.render())).toContain('1 finished');
+    // Only the pane timestamp changes: the compressed content key is unchanged.
+    h.state.paneSnapshot = { ...h.snapshot, rows: [{ ...h.snapshot.rows[0], updatedAt: h.start + 14000 }] };
+    await h.refresh(15000);
+    expect(h.parent()).toBe('working');
+    expect(h.text(h.render())).toContain('Active 0');
+    expect(h.text(h.render())).not.toContain('1 finished');
+  } finally { await h.view.close(); }
+});
+
+it('drops displaced activity but keeps active runs and capped history across a suspended model build', async () => {
+  const h = localInventory(9);
+  try {
+    await h.ready(); h.render(); await h.flush();
+    h.state.agents[1].title = 'Changed'; h.render(); await h.step();
+    expect(h.view.spiderRefreshBuilding).toBe(true);
+    const run = h.idle.runs.rows[0];
+    h.state.feeds[0] = { ...h.idle, runs: { total: 60, truncated: true, rows: [
+      { ...run, id: 'new', name: 'Still running', status: 'running', finishedAt: null },
+      ...Array.from({ length: 50 }, (_, i) => ({ ...run, id: `saved${i}`, name: `Saved ${i}` })),
+    ] } };
+    await h.refresh(5000);
+    const text = h.text(h.render());
+    expect(text).not.toContain('Active 0');
+    expect(text).toEqual(expect.arrayContaining(['50 finished', 'Still running', 'Active 1']));
+    expect(h.children()).toMatchObject([{ runId: 'new', status: 'working', action: null }]);
+    h.toggle();
+    expect(h.children()).toHaveLength(51);
+    expect(h.text(h.render())).toContain('Saved 49');
+    h.toggle();
+    expect(h.text(h.render())).toContain('50 finished');
+    expect(h.view.spiderPaneIndex.sources.get('s0').children[0].runId).toBe('live0');
+  } finally { await h.view.close(); }
+});
+
+it('does not let a heartbeat, conflicting owner or ambiguous feed replace local inventory', async () => {
+  const h = localInventory();
+  try {
+    await h.ready();
+    const { idle, start } = h, { owner } = idle;
+    const cases = [[], [{ ...idle, contentAt: start - 1 }], [{ ...idle, contentAt: start }], [idle, idle],
+      [{ ...idle, generation: 'other', owner: { ...owner, generation: 'other' } }],
+      [{ ...idle, owner: { ...owner, sessionId: 's1' } }],
+      ...[{ coreId: 'remote' }, { terminalId: 't1' }, { address: 'remote/t0' }, { socket: 'other' }].map(change =>
+        [{ ...idle, owner: { ...owner, terminal: { ...owner.terminal, ...change } } }]),
+      [{ ...idle, runs: { ...idle.runs, rows: [{ ...idle.runs.rows[0], ownerSessionId: 's1' }] } }]];
+    for (const feeds of cases) {
+      h.state.feeds = feeds; h.view.spiderReloadAt = -Infinity;
+      await h.refresh(5000);
+      expect(h.parent()).toBe('working');
+      expect(h.text(h.render())).toContain('Active 0');
+    }
+  } finally { await h.view.close(); }
+});
+
+it('marks stale local activity disconnected without counting it as finished or changing remote rows', async () => {
+  const h = localInventory(2);
+  const remote = h.snapshot.rows[1];
+  remote.target = { ...remote.target, coreId: 'remote', alias: 'box.invalid', address: 'box.invalid/t1' };
+  remote.machineKey = 'remote';
+  try {
+    await h.ready();
+    await h.refresh(feed.FEED_DISCONNECT_MS + 1);
+    expect(h.parent()).toBe('disconnected');
+    expect(h.children()).toMatchObject([{ status: 'disconnected', retained: false }]);
+    expect(h.text(h.render())).not.toContain('1 finished');
+    expect(h.view.spiderModel.list.find((a: any) => a.navigation.sessionId === 's1').status).toBe('working');
+    expect(h.text(h.render())).toContain('Active 1');
+  } finally { await h.view.close(); }
 });
 
 it('projects a large owner history without repeatedly traversing the history', () => {

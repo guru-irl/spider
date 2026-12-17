@@ -114,8 +114,8 @@ function views(ownerLabels: Record<string, string> = {}, withIpc = false) {
     feed.updatedAt = Date.now();
     if (withIpc) feed.ipc = { address: `/fixture/${feed.sessionId}.sock`, capabilityFile: `/fixture/${feed.sessionId}.cap` };
   }
-  const stack = { id: 'panel-body', active: 'files', type: 'stack', children: [
-    { id: 'files', content: { mod: 'files' } }, { id: 'changes', content: { mod: 'changes' } }, { id: 'spider', content: { mod: 'spider-panel' } },
+  const stack = { id: 'panel-body', active: 'reports', type: 'stack', children: [
+    { id: 'reports', content: { mod: 'spider-reports' } }, { id: 'spider', content: { mod: 'spider-panel' } },
   ] };
   const panel = { id: 'panel', hidden: true, children: [stack] }, layout = { id: 'root', children: [panel] };
   const storage = new Map<string, unknown>(), calls: unknown[] = [], ticks: { ms: number; tick: () => void }[] = [];
@@ -183,12 +183,12 @@ function views(ownerLabels: Record<string, string> = {}, withIpc = false) {
     setFailed(value: boolean) { fail = value; }, setFeeds(value: SessionFeed[]) { snapshot = value; } };
 }
 
-it('renders the seven square rail buttons and derives badges before the panel mounts', async () => {
+it('renders the six square rail buttons and derives badges before the panel mounts', async () => {
   const s = views(), rail = s.load('spider-rail'); await s.drain();
   expect(s.sources).toEqual([{ id: 'spider-rail', reads: 1, closes: 0 }]);
   expect(s.requests.get('spider-rail')).toEqual({ ownerTerminals: ['planner', 'worker'], ownerPids: { planner: 100, worker: 101 } });
   const buttons = elements(rail.render()).filter(node => node.styles.role?.[0] === 'button');
-  expect(buttons.map(button => button.styles.id[0])).toEqual(['rail-files', 'rail-changes', 'rail-sessions', 'rail-machines', 'rail-all', 'rail-decisions', 'rail-status']);
+  expect(buttons.map(button => button.styles.id[0])).toEqual(['rail-reports', 'rail-sessions', 'rail-machines', 'rail-all', 'rail-decisions', 'rail-status']);
   for (const button of buttons) {
     expect(button.styles).toMatchObject({ w: [44], h: [40], tab_index: [0] });
     expect(button.styles.rounded).toBeUndefined();

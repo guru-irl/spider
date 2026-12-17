@@ -48,6 +48,16 @@ describe('Spider tabs against shipped Herdr 0.1.12', () => {
     expect(nodes(tab.items[1]).find(item => item.styles.frames)).toMatchObject({ styles: { size: [12], text_color: [colors.working] } });
   });
 
+  test('restores Reports on return to its space', async () => {
+    const patched = await applyLookPatches(await clones(), patches as LookPatchSet);
+    const s = scene(patched.tabs.files['main.js']);
+    s.body.active = 'reports'; s.panel.hidden = false; s.render();
+    s.space.id = 'two'; s.render(); s.render();
+    expect(s.panel.hidden).toBe(true);
+    s.body.active = 'spider'; s.space.id = 'one'; s.render();
+    expect(s.body.active).toBe('reports'); expect(s.panel.hidden).toBe(false);
+  });
+
   test('leaves dock buttons to the rail but remains the only per-space layout restore owner', async () => {
     const patched = await applyLookPatches(await clones(), patches as LookPatchSet);
     const s = scene(patched.tabs.files['main.js']);

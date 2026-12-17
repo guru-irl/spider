@@ -15,7 +15,7 @@ const source = readFileSync(new URL('../../assets/mods/spider-rail/main.js', imp
 
 function mount(overrides?: typeof entries, readTextFile: (path: string) => string | null | Promise<string | null> = () => null) {
   const { 'gpui-kit': kit, 'gpui-base': base } = createUiModules();
-  const body = { id: 'panel-body', active: 'files', children: ['files', 'changes', 'spider', ...entries.map(({ id }: { id: string }) => id)].map((id: string) => ({ id })) };
+  const body = { id: 'panel-body', active: 'reports', children: ['reports', 'spider', ...entries.map(({ id }: { id: string }) => id)].map((id: string) => ({ id })) };
   const panel = { id: 'panel', hidden: true, children: [body] };
   const config = { modId: 'spider-rail', feedRoot: '/fixture/feed', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', configPath: '/fixture/config.json', labelContract: HerdrLabelContract, entries: overrides };
   const store = new Map<string, unknown>();
@@ -47,8 +47,20 @@ function mount(overrides?: typeof entries, readTextFile: (path: string) => strin
 it('keeps the existing rail when there are no registrations', () => {
   const { view } = mount();
   expect(view.render().items.map((item: any) => item.styles.id[0])).toEqual([
-    'rail-files', 'rail-changes', 'rail-sessions', 'rail-machines', 'rail-divider', 'rail-all', 'rail-decisions', 'rail-status',
+    'rail-reports', 'rail-sessions', 'rail-machines', 'rail-divider', 'rail-all', 'rail-decisions', 'rail-status',
   ]);
+});
+
+it('opens Reports from Sessions and hides it on a second press', async () => {
+  const { byId, panel, body, drain } = mount(); await drain();
+  byId('rail-sessions').events.on_click();
+  const reports = byId('rail-reports');
+  expect(reports.items[0].svgPath).toBe('mods/spider-chrome/file-text.svg');
+  reports.events.on_click();
+  expect(body.active).toBe('reports'); expect(panel.hidden).toBe(false);
+  expect(byId('rail-reports').styles.accessibility_label).toEqual(['Reports, open']);
+  byId('rail-reports').events.on_key_down({ key: 'space' }, { stop_propagation() {} });
+  expect(panel.hidden).toBe(true);
 });
 
 it('renders Machines after Sessions with a server icon and tooltip', () => {
@@ -82,13 +94,13 @@ it('shows Machines pressed only while its stored view is visible', () => {
 
 it('renders registered icons between Machines and the divider and follows the stack', () => {
   const { view, byId, panel, body } = mount(entries);
-  expect(view.render().items.map((item: any) => item.styles.id[0]).slice(2, 7)).toEqual([
+  expect(view.render().items.map((item: any) => item.styles.id[0]).slice(1, 6)).toEqual([
     'rail-sessions', 'rail-machines', 'rail-ext-notes-panel', 'rail-ext-reading-panel', 'rail-divider',
   ]);
   const id = 'rail-ext-notes-panel';
   const notes = byId(id);
   expect(notes.items[0].svgPath).toBe('mods/notes-panel/notes.svg');
-  expect(notes.items[0].styles.size).toEqual(byId('rail-files').items[0].styles.size);
+  expect(notes.items[0].styles.size).toEqual(byId('rail-reports').items[0].styles.size);
   expect(notes.styles.role).toEqual(['button']);
   notes.events.on_click();
   expect(panel.hidden).toBe(false); expect(body.active).toBe('ext-notes-panel');

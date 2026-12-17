@@ -55,8 +55,20 @@ test('setup owns the rail and its private imports, and rollback removes them wit
   const layoutPath = join(app, 'layouts/Spider.json'), layout = JSON.parse(await readFile(layoutPath, 'utf8'));
   expect(layout.children.at(-1)).toMatchObject({ id: 'notification-rail', size: { px: 44 }, radius: 0,
     content: { mod: 'spider-rail', props: { modId: 'spider-rail', feedRoot: join(f.request.config.globalRoot, 'herdr') } } });
-  const mod = join(app, 'mods/spider-rail');
-  const files = ['main.js', 'mod.json', 'data.js', 'shared/feed.js', 'icons/notifications.svg'];
+  const nodes = (node: any): any[] => [node, ...(node.children ?? []).flatMap(nodes)];
+  const body = nodes(layout).find(node => node.id === 'panel-body');
+  expect(body.active).toBe('reports');
+  expect(body.children).toEqual([
+    expect.objectContaining({ id: 'reports', content: { mod: 'spider-reports', props: expect.objectContaining({
+      modId: 'spider-reports', nodePath: process.execPath, cliPath: expect.stringMatching(/herdr\/cli\.mjs$/),
+    }) } }),
+    expect.objectContaining({ id: 'spider' }),
+  ]);
+  const mod = join(app, 'mods');
+  const files = [
+    ...['main.js', 'mod.json', 'data.js', 'shared/feed.js', 'icons/notifications.svg'].map(name => `spider-rail/${name}`),
+    ...['main.js', 'mod.json', 'backend.js', 'data.js', 'shared/look.js', 'shared/italic.js'].map(name => `spider-reports/${name}`),
+  ];
   const journal = await readJournal(f.request.journalRoot);
   for (const file of files) {
     const path = join(mod, file);

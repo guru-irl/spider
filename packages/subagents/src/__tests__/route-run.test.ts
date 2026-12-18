@@ -121,6 +121,22 @@ function group(shape: Shape, last: object) {
 }
 
 describe("preflights every item before launch", () => {
+  it.each(["disabled", "ineligible", "manual"])("reports a failed chain launch before yielding when routing is %s", async mode => {
+    const { ctx, handler, spawn, lookup } = dispatch();
+    const sendMessage = vi.fn<typeof ctx.pi.sendMessage>();
+    spawn.mockImplementation(() => { throw new Error("launch unavailable"); });
+    if (mode === "disabled") ctx.workerPolicy = parseWorkerPolicy(false, undefined);
+    if (mode === "ineligible") ctx.parentModel = "other/parent";
+    const step = mode === "manual" ? { ...worker, profile: "regular" } : worker;
+    const started = handler({ chain: [step] }, { ...ctx, pi: { sendMessage } });
+    const beforeYield = sendMessage.mock.calls.slice();
+    await started;
+    expect(lookup).not.toHaveBeenCalled();
+    expect(beforeYield).toHaveLength(1);
+    expect(beforeYield[0][0].details?.chain?.outcome).toBe("stopped");
+    expect(sendMessage).toHaveBeenCalledOnce();
+  });
+
   it.each(shapes)("%s holds the entire dispatch until the last decision and honors cancellation", async shape => {
     const { handler, classify, ctx, untouched, abort } = dispatch();
     const entered = deferred();

@@ -310,11 +310,11 @@ spider control command:"models" op:"set" key:"worker_complex" value:"provider/mo
 ```
 
 - `set` writes a global default for an agent role or worker profile. It rejects `digest`, `self_name` and `upstream_watch` because those settings have no effect. `clear` removes only that role's current local override. It leaves the global value and other roles alone.
-- Spider resolves a model in this order: the explicit model, the local role override, the global role default, the shipped role default from the available catalog, and finally the parent model, for unknown roles or when no eligible catalog entry exists. Pipeline stages follow the same order.
+- [Automatic worker routing](#automatic-worker-routing) chooses an assignment for eligible workers and standalone planners. For all other tasks, including manual overrides, Spider checks the explicit model, local role override, global role default and shipped role default in that order. For unknown roles or when no eligible catalog entry exists, it uses the parent model. Pipeline stages follow the same rules.
 - Shipped roles: worker, planner, and researcher use `github-copilot/gpt-6.1-sol:high` (`gpt-6-sol` when 6.1 is not in the catalog). Scout and watcher use `github-copilot/gpt-6-luna:low`. Reviewer uses `github-copilot/claude-opus-5.5:high`, and oracle uses Opus at medium thinking. Catalogs without Copilot use fallbacks by tier.
 - `control models` shows effective agent and automation assignments, not the provider catalog. Expand the card to see provider references, sources and supported levels. Compaction appears only when `compaction.summaryModel` is set.
 - `worker_complex` configures the complex profile of `worker`, not a new agent. When unset, it follows the effective regular worker, including local overrides. Spider reports blank references and skips them when resolving each layer.
-- Shipped defaults have source `default`. Automatic tier selection skips Sonnet 5.5, GPT-5 models, GPT-6 Terra, and moving aliases (ids prefixed with `~` or ending in `-latest`). You can still pin these with an explicit model or a configured role.
+- Shipped defaults have source `default`. When choosing these defaults, Spider skips Sonnet 5.5, GPT-5 models, GPT-6 Terra, and moving aliases (ids prefixed with `~` or ending in `-latest`). This filter does not apply to automatic worker routing or to explicit models and configured roles.
 - `models.defaults` merges role by role. It is not replaced as one object. Config and models results show provenance as a source map per role.
 - When a local value shadows a global set, the result reports the local value and its file.
 - [Subagents](subagents.md#models-and-thinking) covers thinking suffixes and per-item overrides.

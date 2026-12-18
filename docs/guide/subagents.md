@@ -68,7 +68,7 @@ In an eligible GitHub Copilot session, Spider routes workers automatically by de
 | Difficult | `github-copilot/gpt-6.2-sol:xhigh` | Difficult diagnosis, concurrency, or interacting invariants under an existing design. |
 | Architecture | `github-copilot/gpt-6.3-astra:medium` | Open-ended system design with conflicting constraints and no established solution. |
 
-The baseline worker role assignment is the routine assignment in the table. The baseline planner role assignment is the architecture assignment. Configuring either role to its exact baseline does not disable automatic routing. A different configured worker assignment bypasses worker routing. A different configured planner assignment bypasses the dedicated automatic planner assignment.
+You can pin `models.defaults.worker` to the routine assignment or `models.defaults.planner` to the architecture assignment in the table and still use automatic routing. These are routing baselines, not the [shipped role defaults](configuration.md#model-role-defaults). A different pin takes precedence for that role only.
 
 For each eligible worker item, the classifier receives at most the first 2,048 Unicode code points of the original static task. Spider removes `{previous}`, `{task}`, `{handoff}`, and `{outputs.<name>}` placeholders without inserting their values. The excerpt can still contain names, paths, or text that you put in the task. Do not put sensitive material there if you do not want it sent to the classifier. Spider does not add conversation history, files, skill text, tool output, prior results, or other context to the request.
 

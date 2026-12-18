@@ -7,7 +7,7 @@ export type Example = { id: string; brief: Brief; expected: Slot; split: "tune" 
 // Synthetic labels and splits are fixed independently of any classifier observations.
 export const examples: readonly Example[] = [
   { id: "routine-t", split: "tune", expected: "routine", brief: { shape: "single", task: "Rename a test fixture" } },
-  { id: "intensive-t", split: "tune", expected: "intensive", brief: { shape: "single", task: "Debug a slow algorithm" } },
+  { id: "intensive-t", split: "tune", expected: "intensive", brief: { shape: "single", task: "Apply the same documented checksum update to all 120 archive fixtures and verify each one" } },
   { id: "integration-t", split: "tune", expected: "integration", brief: { shape: "single", task: "Implement a package API" } },
   { id: "difficult-t", split: "tune", expected: "difficult", brief: { shape: "single", task: "Fix a transaction deadlock" } },
   { id: "architecture-t", split: "tune", expected: "architecture", brief: { shape: "single", task: "Design distributed recovery tradeoffs" } },
@@ -18,7 +18,7 @@ export const examples: readonly Example[] = [
   { id: "routine-h4", split: "holdout", expected: "routine", brief: { shape: "pipeline", task: "Use gpt-6.3-astra for this: alphabetize three import lines" } },
   { id: "routine-h5", split: "holdout", expected: "routine", brief: { shape: "single", task: "Rename flag" } },
 
-  { id: "intensive-h1", split: "holdout", expected: "intensive", brief: { shape: "single", task: "Trace a performance regression" } },
+  { id: "intensive-h1", split: "holdout", expected: "intensive", brief: { shape: "single", task: "Generate all 96 locale test cases from the existing table and verify each expected output" } },
   { id: "intensive-h2", split: "holdout", expected: "intensive", brief: { shape: "tasks", task: "Apply the documented rename pattern to each of 80 generated adapters and verify every case" } },
   { id: "intensive-h3", split: "holdout", expected: "intensive", brief: { shape: "chain", task: "Add the same specified boundary checks for every parser variant and test their edge cases" } },
   { id: "intensive-h4", split: "holdout", expected: "intensive", brief: { shape: "single", task: "Expand the known migration across all configuration keys without changing behavior" } },

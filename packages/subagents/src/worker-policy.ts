@@ -89,5 +89,5 @@ export function assertExact(registry: unknown, pick: ExactPick): void {
   } catch {
     // Registry errors may contain private provider details. Do not expose them.
   }
-  throw new Error(`Cannot verify exact worker assignment${detail}; model unavailable or thinking unsupported`);
+  throw new Error(`Cannot verify exact worker assignment ${pick.model}${detail}; model unavailable or thinking unsupported`);
 }

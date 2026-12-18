@@ -1,12 +1,13 @@
 import { isThinkingLevel, resolveThinking, type ThinkingLevel, type ThinkingModel } from "@spider/db-core";
 
-export const ROUTE_REFS = Object.freeze({
+const WORKER_ROUTES = {
   routine: "github-copilot/gpt-6.1-terra:xhigh",
   intensive: "github-copilot/gpt-6.1-terra:max",
   integration: "github-copilot/gpt-6.2-sol:high",
   difficult: "github-copilot/gpt-6.2-sol:xhigh",
   architecture: "github-copilot/gpt-6.3-astra:medium",
-});
+} as const;
+export const ROUTE_REFS: typeof WORKER_ROUTES = Object.freeze(WORKER_ROUTES);
 
 export type Slot = keyof typeof ROUTE_REFS;
 export type WorkerPolicy =

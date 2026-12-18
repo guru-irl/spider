@@ -314,10 +314,10 @@ test.each(['replaced', 'unknown writer replaced', 'other session', 'other genera
         generation: evidence === 'other generation' ? other.target.generation! : owner.generation,
         terminal: evidence === 'other terminal' ? { ...owner.terminal, terminalId: native.target.terminalId, address: native.target.address }
           : evidence === 'other core incarnation' ? { ...owner.terminal, socket: join(root, 'different.sock') } : owner.terminal };
-      const feed: SessionFeed = { version: 1, sessionId: feedOwner.sessionId, generation: feedOwner.generation, owner: feedOwner, revision: 2, updatedAt: 1,
+      const feed: SessionFeed = { version: 2, sessionId: feedOwner.sessionId, generation: feedOwner.generation, owner: feedOwner, revision: 2, updatedAt: 1,
         ...(evidence === 'live' ? { lifecycle: 'live' } : { lifecycle: 'closed', closeReason: evidence === 'handoff' ? 'handoff' : 'replaced' }),
         placement: null, status: { native: null, effective: null, message: null },
-        runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+        runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
         pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null },
         approvals: [], notifications: [], ipc: null, errors: [] };
       expect(parseFeed(JSON.stringify(feed))).not.toBeNull();

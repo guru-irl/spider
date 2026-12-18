@@ -44,7 +44,7 @@ function makeWorker(dir: string): { worker: OrganismWorker; worktreeDb: Db; repo
       dbPath: worktreeDb.raw.name, repoDbPath: repoDb.raw.name, stateRoot: dir, storage: "native" },
     getEmbedder: async () => null,
     makeModel: () => ({ complete: async () => { throw new Error("Provider unavailable in fixture"); } }),
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
     curator: CURATOR_DEFAULTS,
   };
   const worker = new OrganismWorker(deps); workers.push(worker);

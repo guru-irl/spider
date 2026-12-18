@@ -33,7 +33,7 @@ describe("migrate", () => {
     const db = openDb(scratchDbPath("worktree")); opened.push(db);
     migrate(db, "worktree");
     const t = tables(db);
-    for (const name of ["sessions", "content", "todos", "runs", "run_events", "events", "vector_map", "embed_queue"]) {
+    for (const name of ["sessions", "content", "ledger_work", "ledger_work_fts", "runs", "run_events", "events", "vector_map", "embed_queue"]) {
       expect(t).toContain(name);
     }
     // fts5 virtual tables register as tables too
@@ -89,13 +89,14 @@ describe("v13 ladder replay", () => {
     db.raw.pragma("user_version = 11");
     expect(() => migrate(db, "worktree")).not.toThrow();
     expect(db.prepare("SELECT child_mode,intercom_session,pid_start_time,status FROM runs").get()).toEqual({child_mode:fields.includes("child_mode") ? "rpc" : "print",intercom_session:null,pid_start_time:null,status:"running"});
-    db.raw.pragma("user_version = 11");
     expect(() => migrate(db, "worktree")).not.toThrow();
   });
   it("replays global routes safely and retains its existing locators", () => {
     const db = openDb(scratchDbPath("replay-routes")); opened.push(db);
-    migrate(db,"global"); db.prepare("INSERT INTO run_routes VALUES ('run','owner','fixture.db')").run();
-    db.raw.pragma("user_version = 11"); expect(() => migrate(db,"global")).not.toThrow();
+    historical(db, V11.global, 11);
+    db.exec("CREATE TABLE run_routes(run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, db_path TEXT NOT NULL)");
+    db.prepare("INSERT INTO run_routes VALUES ('run','owner','fixture.db')").run();
+    expect(() => migrate(db,"global")).not.toThrow();
     expect(db.prepare("SELECT * FROM run_routes").all()).toEqual([{run_id:"run",session_id:"owner",db_path:"fixture.db"}]);
   });
 });

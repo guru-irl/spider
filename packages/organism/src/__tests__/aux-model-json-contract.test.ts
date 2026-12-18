@@ -5,7 +5,6 @@ import { parseCandidates } from "../aux-model.js";
 const OK = JSON.stringify({
   memory: [{ category: "preference", content: "user prefers terse answers" }],
   skills: [],
-  todos: [],
 });
 
 describe("parseCandidates — F4 JSON contract hardening", () => {
@@ -16,9 +15,9 @@ describe("parseCandidates — F4 JSON contract hardening", () => {
   });
 
   it("still treats an EXACT trimmed case-insensitive 'Nothing to save.' as a valid empty response", () => {
-    expect(parseCandidates("Nothing to save.")).toEqual({ memory: [], todos: [], skills: [] });
-    expect(parseCandidates("  NOTHING TO SAVE.  ")).toEqual({ memory: [], todos: [], skills: [] });
-    expect(parseCandidates("nothing to save")).toEqual({ memory: [], todos: [], skills: [] }); // optional trailing period
+    expect(parseCandidates("Nothing to save.")).toEqual({ memory: [], skills: [] });
+    expect(parseCandidates("  NOTHING TO SAVE.  ")).toEqual({ memory: [], skills: [] });
+    expect(parseCandidates("nothing to save")).toEqual({ memory: [], skills: [] }); // optional trailing period
   });
 
   it("tolerates a bare ``` fence with no language tag", () => {
@@ -48,7 +47,7 @@ describe("parseCandidates — F4 JSON contract hardening", () => {
   describe("strict mode", () => {
     it("default (non-strict) call keeps prior tolerant behavior: malformed reply -> emptyResult()", () => {
       const r = parseCandidates("I'm not sure what you mean, could you clarify?");
-      expect(r).toEqual({ memory: [], todos: [], skills: [] });
+      expect(r).toEqual({ memory: [], skills: [] });
     });
 
     it("strict:true throws a short, safe error on a wholly malformed/non-JSON reply", () => {
@@ -64,13 +63,13 @@ describe("parseCandidates — F4 JSON contract hardening", () => {
     });
 
     it("strict:true still accepts a valid empty JSON response (distinguishable from malformed)", () => {
-      const r = parseCandidates(JSON.stringify({ memory: [], skills: [], todos: [] }), { strict: true });
-      expect(r).toEqual({ memory: [], todos: [], skills: [] });
+      const r = parseCandidates(JSON.stringify({ memory: [], skills: [] }), { strict: true });
+      expect(r).toEqual({ memory: [], skills: [] });
     });
 
     it("strict:true still accepts the exact 'Nothing to save.' response", () => {
       const r = parseCandidates("Nothing to save.", { strict: true });
-      expect(r).toEqual({ memory: [], todos: [], skills: [] });
+      expect(r).toEqual({ memory: [], skills: [] });
     });
 
     it("strict:true still parses prose-wrapped / unlabelled-fence JSON without throwing", () => {

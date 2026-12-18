@@ -54,8 +54,8 @@ describe("conversation tables", () => {
     const reopened = openDbAt(file, "repo");
     try {
       expect(objectNames(reopened)).toEqual(expect.arrayContaining(OBJECTS));
-      expect(reopened.raw.pragma("user_version", { simple: true })).toBe(14);
-      expect(SCHEMA_VERSION).toBe(14);
+      expect(reopened.raw.pragma("user_version", { simple: true })).toBe(15);
+      expect(SCHEMA_VERSION).toBe(15);
       expect(backups()).toEqual(before);
       expect(reopened.prepare("SELECT content FROM memory WHERE uuid = 'old'").pluck().get()).toBe("retained");
       expect(reopened.prepare("SELECT next_seq, length(generation) AS g FROM conversation_meta").get()).toEqual({ next_seq: 1, g: 32 });

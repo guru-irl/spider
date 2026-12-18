@@ -8,9 +8,9 @@ test('a completed saved viewer stops discovery but receives an immediate closed-
   vi.useFakeTimers();
   const sessionId = 'saved-owner' as SessionFeed['sessionId'], runId = '10000000-0000-4000-8000-000000000001' as RunId;
   const run: RunSummary = { id: runId, ownerSessionId: sessionId, name: null, status: 'done', childMode: 'rpc', canSteer: false, startedAt: 1, finishedAt: 2, result: 'saved result', viewer: null };
-  let value: SessionFeed = { version: 1, sessionId, generation: 'activation' as SessionFeed['generation'], revision: 1, updatedAt: Date.now(),
+  let value: SessionFeed = { version: 2, sessionId, generation: 'activation' as SessionFeed['generation'], revision: 1, updatedAt: Date.now(),
     owner: { sessionId, generation: 'activation', terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: null } as SessionFeed['owner'],
-    lifecycle: 'live', placement: null, status: { native: 'done', effective: 'done', message: null }, runs: { rows: [run], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    lifecycle: 'live', placement: null, status: { native: 'done', effective: 'done', message: null }, runs: { rows: [run], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' } };
   const abort = new AbortController(), output = new PassThrough(); let text = '', reads = 0, clients = 0, changed = () => {};

@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { inspect } from 'node:util';
 import { ProcessTerminal } from '@earendil-works/pi-tui';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import * as appModule from '@spider/herdr/client/app';
 import * as hcModule from '@spider/herdr/client/hc';
 import * as hostPorts from '../herdr/ports.js';
@@ -96,6 +96,9 @@ async function fixture(child = false) {
   const dbPath = join(hc.root, 'runs.db'), globalPath = join(hc.root, 'global.db');
   const db = openDbAt(dbPath, 'worktree'), globalDb = openDbAt(globalPath, 'global'), store = new RunStore(db);
   cleanups.push(async () => { db.close(); globalDb.close(); });
+  installLedgerSchema(db); installLedgerReviewSchema(db);
+  db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+  db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run('owner-session', Date.now());
   const hooks = new Map<string, Set<Function>>(), errors: unknown[] = [], notices: string[] = [];
   const nativeTerminal = Object.create(ProcessTerminal.prototype);
   Reflect.set(nativeTerminal, 'programStatusSupported', false); nativeTerminal.setProgramStatus({ state: 'done' });
@@ -105,7 +108,7 @@ async function fixture(child = false) {
   const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); },
     getSessionName: () => null, registerTool() {}, registerShortcut() {}, sendMessage() {} };
   const mount = mountHerdr(pi as never, { packageRoot: hc.root, actionContext: () => ({ db, globalDb, sessionId: 'owner-session', pi }), reportError: error => errors.push(error),
-    views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
+    views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
       readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
   if (!child) installFixtureWarningFooter(ctx);

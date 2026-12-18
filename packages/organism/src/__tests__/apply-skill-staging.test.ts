@@ -15,17 +15,14 @@ import { SkillStore } from "../skill-usage.js";
 let ctx: ReturnType<typeof makeOrgDb>;
 afterEach(() => ctx?.cleanup());
 
-function deps(repoDb: any, worktreeDb: any) {
+function deps(repoDb: ReturnType<typeof makeOrgDb>["repoDb"]) {
   return {
     db: repoDb,
     globalDb: repoDb,
-    scope: "repo" as const,
     sessionId: "s1",
     skills: new SkillStore(repoDb),
     skillReview: newSkillReview,
     maxSkillProposals: 20,
-    project: { projectKey: "k", realPath: "/x", dbPath: "/x/.spider/project.db" } as any,
-    worktreeDb,
   };
 }
 
@@ -36,8 +33,8 @@ describe("applyDigest — safe skill staging", () => {
     skills.upsert({ name: "release-flow" }); // active by default
 
     const summary = await applyDigest(
-      deps(ctx.repoDb, ctx.db),
-      { memory: [], todos: [], skills: [{ name: "release-flow", body: finalSkillBody("release-flow", "replacement body") }] },
+      deps(ctx.repoDb),
+      { memory: [], skills: [{ name: "release-flow", body: finalSkillBody("release-flow", "replacement body") }] },
       { max: 5, used: 0 }
     );
 
@@ -53,8 +50,8 @@ describe("applyDigest — safe skill staging", () => {
     skills.setPinned("pinned-skill", true);
 
     const summary = await applyDigest(
-      deps(ctx.repoDb, ctx.db),
-      { memory: [], todos: [], skills: [{ name: "pinned-skill", body: finalSkillBody("pinned-skill", "replacement") }] },
+      deps(ctx.repoDb),
+      { memory: [], skills: [{ name: "pinned-skill", body: finalSkillBody("pinned-skill", "replacement") }] },
       { max: 5, used: 0 }
     );
 
@@ -72,10 +69,9 @@ describe("applyDigest — safe skill staging", () => {
     ctx.repoDb.prepare("UPDATE skills SET status = 'rejected' WHERE name = 'user-skill'").run();
 
     const summary = await applyDigest(
-      deps(ctx.repoDb, ctx.db),
+      deps(ctx.repoDb),
       {
         memory: [],
-        todos: [],
         skills: [
           { name: "protected-skill", body: finalSkillBody("protected-skill", "replacement") },
           { name: "user-skill", body: finalSkillBody("user-skill", "replacement") },
@@ -93,16 +89,16 @@ describe("applyDigest — safe skill staging", () => {
   it("a byte-identical duplicate re-proposal of an already-staged candidate does not inflate skillsStaged", async () => {
     ctx = makeOrgDb();
     const summary1 = await applyDigest(
-      deps(ctx.repoDb, ctx.db),
-      { memory: [], todos: [], skills: [{ name: "answer-style", body: finalSkillBody("answer-style", "# Style") }] },
+      deps(ctx.repoDb),
+      { memory: [], skills: [{ name: "answer-style", body: finalSkillBody("answer-style", "# Style") }] },
       { max: 5, used: 0 }
     );
     expect(summary1.skillsQueued).toBe(1);
     await runSkillReviewQueue(ctx.repoDb, newSkillReview);
 
     const summary2 = await applyDigest(
-      deps(ctx.repoDb, ctx.db),
-      { memory: [], todos: [], skills: [{ name: "answer-style", body: finalSkillBody("answer-style", "# Style") }] }, // same body again
+      deps(ctx.repoDb),
+      { memory: [], skills: [{ name: "answer-style", body: finalSkillBody("answer-style", "# Style") }] }, // same body again
       { max: 5, used: 0 }
     );
     expect(summary2.skillsStaged).toBe(0);
@@ -112,14 +108,14 @@ describe("applyDigest — safe skill staging", () => {
   it("a genuinely revised staged proposal (different body) is still staged, not treated as a duplicate", async () => {
     ctx = makeOrgDb();
     await applyDigest(
-      deps(ctx.repoDb, ctx.db),
-      { memory: [], todos: [], skills: [{ name: "answer-style", body: finalSkillBody("answer-style", "# Style v1") }] },
+      deps(ctx.repoDb),
+      { memory: [], skills: [{ name: "answer-style", body: finalSkillBody("answer-style", "# Style v1") }] },
       { max: 5, used: 0 }
     );
     await runSkillReviewQueue(ctx.repoDb, newSkillReview);
     const summary2 = await applyDigest(
-      deps(ctx.repoDb, ctx.db),
-      { memory: [], todos: [], skills: [{ name: "answer-style", body: finalSkillBody("answer-style", "# Style v2") }] },
+      deps(ctx.repoDb),
+      { memory: [], skills: [{ name: "answer-style", body: finalSkillBody("answer-style", "# Style v2") }] },
       { max: 5, used: 0 }
     );
     expect(summary2.skillsQueued).toBe(1);
@@ -134,10 +130,9 @@ describe("applyDigest — safe skill staging", () => {
     skills.upsert({ name: "active-skill" });
 
     const summary = await applyDigest(
-      deps(ctx.repoDb, ctx.db),
+      deps(ctx.repoDb),
       {
         memory: [],
-        todos: [],
         skills: [
           { name: "active-skill", body: finalSkillBody("active-skill", "nope") }, // skipped
           { name: "fresh-one", body: finalSkillBody("fresh-one", "# Fresh") }, // staged

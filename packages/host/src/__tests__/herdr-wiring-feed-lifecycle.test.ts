@@ -7,6 +7,7 @@ import { createStopIntent } from '../shutdown-intent.js';
 import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
 import { dirname, join } from 'node:path';
 import { openDbAt } from '@spider/db-core';
+import { seedFeedLedger } from './herdr-wiring-fixture.js';
 import { HerdrError } from '@spider/herdr/client/parse';
 import { HerdrLabelContract } from '@spider/herdr';
 import { applyFeedHeartbeat, FEED_DISCONNECT_MS, parseFeed } from '../../../herdr/assets/shared/feed.js';
@@ -65,15 +66,17 @@ async function fixture(options: { admitted?: () => boolean; stopRequested?: () =
     getSessionName: () => null, registerTool() {}, registerShortcut() {}, sendMessage() {} };
   const ctx = { cwd: h.root, mode: 'rpc', hasUI: false, ui: { notify() {} },
     sessionManager: { getSessionId: () => 'owner-session', getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
+  const ledgerOwner = seedFeedLedger(dbPath, ctx.sessionManager.getSessionId());
   mount = mountHerdr(pi as never, { packageRoot: h.root, ...options, readConfig: async () => config as never, actionContext: () => ({}), reportError: error => errors.push(error),
-    views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
-    dataSource: { resolveRunDb: () => { beforeRead?.(); return { db: openDbAt(dbPath, 'worktree'), dbPath }; }, openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
+    views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+    dataSource: { resolveRunDb: () => { beforeRead?.(); return { db: openDbAt(dbPath, 'worktree'), dbPath, ledgerOwner }; }, openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
       readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
   const emit = async (name: string, event: unknown) => { for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx); };
   await emit('session_start', { reason: 'startup' });
   expect(mount.enabled(), JSON.stringify(errors)).toBe(true);
   const feedPath = join(globalRoot, 'herdr/sessions/owner-session/session.json');
   const feed = JSON.parse(await readFile(feedPath, 'utf8'));
+  expect(feed).toMatchObject({ version: 2, ledger: { ready: true, active: 0, rows: [] } });
   const presence = createProcessPresence(join(globalRoot, 'herdr'));
   return { mount, pi, ctx, emit, feedPath, errors, feed, presence, config, h, dbPath };
 }

@@ -3,16 +3,18 @@ import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 // @spider/superpowers (runUpstreamWatch / markReviewed), NOT fall through to the
 // "not yet implemented" default. Uses a scratch global DB + a real temp git repo
 // under .spider/scratch, and injects local sources through a host-only dependency.
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setGlobalDbPathForTests, paths } from "@spider/db-core";
 import spiderExtension, { buildActionCtx, UPSTREAM_REPOS_FOR_TESTS } from "../extension";
+import type { UpstreamWatchReport } from "@spider/superpowers";
 import { getAction, type ActionCtx, type SpiderArgs } from "../dispatch";
 
-const scratch = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch", `uw-ctl-${process.pid}`);
+const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch");
+let scratch: string;
 
 function tempRepo(): { dir: string; commit: (m: string) => string } {
   const dir = join(scratch, `repo-${Math.random().toString(36).slice(2)}`);
@@ -33,12 +35,15 @@ function tempRepo(): { dir: string; commit: (m: string) => string } {
 
 let ctx: ActionCtx;
 let tool: { parameters: { properties: Record<string, { type: string }> }; execute: (id: string, args: SpiderArgs, signal?: unknown, onUpdate?: unknown, context?: unknown) => Promise<any> };
+const previousRoot = paths.globalRoot;
 let previousCeiling: string | undefined;
 let testPi: Record<PropertyKey, unknown>;
 function localSource(dir: string): void { testPi[UPSTREAM_REPOS_FOR_TESTS] = { superpowers: dir }; }
 
-beforeAll(() => {
-  mkdirSync(scratch, { recursive: true });
+beforeEach(() => {
+  mkdirSync(root, { recursive: true });
+  scratch = mkdtempSync(join(root, "uw-ctl-"));
+  paths.globalRoot = scratch;
   previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
   process.env.GIT_CEILING_DIRECTORIES = scratch;
   setGlobalDbPathForTests(join(scratch, "global.db"));
@@ -50,9 +55,10 @@ beforeAll(() => {
   ctx = buildActionCtx(pi as never, { action: "control", cwd: proj } as SpiderArgs, "s-uw", proj);
 });
 
-afterAll(() => {
+afterEach(() => {
   ctx?.db.close(); ctx?.repoDb.close(); ctx?.globalDb.close();
   setGlobalDbPathForTests(null);
+  paths.globalRoot = previousRoot;
   if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
   else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
   try { rmSync(scratch, { recursive: true, force: true }); } catch { /* best-effort */ }
@@ -70,13 +76,13 @@ describe("control upstream-watch", () => {
     expect(control).toBeTypeOf("function");
 
     // First run auto-seeds upstream_refs (baseline: records head, zero candidates
-    // because last_reviewed is unset — a first run never floods todos).
+    // because last_reviewed is unset).
     const first = await control!(
       { action: "control", command: "upstream-watch" } as never,
       ctx,
-    ) as { error?: string; details: { todosAdded: number } };
+    ) as { error?: string; details: UpstreamWatchReport };
     expect(first.error).toBeUndefined();
-    expect(first.details.todosAdded).toBe(0);
+    expect(first.details.packages).toMatchObject([{ package: "superpowers", state: "no-baseline", candidates: [] }]);
 
     // --mark records the reviewed baseline (now the seeded row exists).
     expect(tool.parameters.properties.mark?.type).toBe("string");
@@ -88,16 +94,21 @@ describe("control upstream-watch", () => {
     expect((ctx.globalDb.prepare("SELECT last_reviewed_commit AS sha FROM upstream_refs WHERE package='superpowers'").get() as { sha: string }).sha).toBe(base);
 
     // Next run: inject the temp repo; expect the 2 commits since base surfaced.
+    const changes = () => ctx.db.prepare("SELECT total_changes() AS count").get();
+    const before = changes();
     const res = await control!(
       { action: "control", command: "upstream-watch" } as never,
       ctx,
-    ) as { error?: string; display?: string; details: { packages: Array<{ package: string; candidates: unknown[] }>; todosAdded: number } };
+    ) as { error?: string; display?: string; details: UpstreamWatchReport };
     expect(res.error).toBeUndefined();
     expect(res.details).toHaveProperty("packages");
     const sp = res.details.packages.find((p) => p.package === "superpowers")!;
     expect(sp.candidates.length).toBe(2);
-    expect(res.details.todosAdded).toBe(2);
-    expect(typeof res.display).toBe("string");
+    expect(changes()).toEqual(before);
+    expect(res.details).not.toHaveProperty("todosAdded");
+    expect(res.display).toContain("1 package checked, 2 candidates");
+    expect(res.display).toContain("feat: one");
+    expect(res.display).not.toContain("todo");
   });
 
   it("treats absent and empty marks as watch requests, not baseline updates", async () => {

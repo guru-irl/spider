@@ -243,17 +243,17 @@ test('disconnected or ambiguous layouts refuse placement and typed app errors su
   expect(await app.command('pane.focus', { terminal: 't1' })).toMatchObject({ error: { code: 'app-error', message: 'Window unavailable' } });
 });
 test('feed parser accepts closed nullable owners and rejects versions, statuses and oversized UTF-8', () => {
-  expect(parseFeed(JSON.stringify(feed))).toMatchObject({ version: 1, lifecycle: 'closed', owner: { sessionFile: null }, status: { native: null } });
-  expect(parseFeed(JSON.stringify({ ...feed, version: 2 }))).toBeNull();
+  expect(parseFeed(JSON.stringify(feed))).toMatchObject({ version: 2, ledger: { ready: true }, lifecycle: 'closed', owner: { sessionFile: null }, status: { native: null } });
+  expect(parseFeed(JSON.stringify({ ...feed, version: 3 }))).toBeNull();
   expect(parseFeed(JSON.stringify({ ...feed, status: { native: 'complete', effective: null, message: null } }))).toBeNull();
   expect(parseFeed(' '.repeat(1024 * 1024) + JSON.stringify(feed))).toBeNull();
   expect(parseFeed(JSON.stringify({ ...feed, owner: { ...feed.owner, sessionId: 'foreign' } }))).toBeNull();
 });
 const feed = {
-  version: 1, sessionId: 'session', generation: 'g1', revision: 1, updatedAt: 100,
+  version: 2, sessionId: 'session', generation: 'g1', revision: 1, updatedAt: 100,
   owner: { sessionId: 'session', generation: 'g1', terminal: { coreId: 'core', terminalId: 't1', address: 't1', socket: '/isolated.sock', sessionNamespace: 'test' }, cwd: '/work', sessionFile: null, name: null },
   placement: { spaceId: 's1', spaceName: null, spaceOrder: null, tabId: null }, lifecycle: 'closed', status: { native: null, effective: null, message: null },
-  runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], approvals: [], notifications: [], ipc: null, errors: [],
+  runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], approvals: [], notifications: [], ipc: null, errors: [],
   pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'No data' },
 };
 

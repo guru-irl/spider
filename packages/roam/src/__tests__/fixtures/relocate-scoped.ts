@@ -111,8 +111,11 @@ function putMemory(db: Db, tier: "global" | "repo", uuid: string, content: strin
 function ledger(db: Db, condition = "1", ...args: string[]): Change[] {
   const rows = db.prepare(`SELECT *, coalesce(wire_json, body_json) AS portable_json FROM roam_changes WHERE ${condition} ORDER BY seq`)
     .all(...args) as ScopedLedgerRow[];
+  const key = readScopedStoreIdentity(db).store.storeKey;
   return rows.map(row => {
-    const { seq: _local, ...change } = portableEnvelope(row);
+    const record = portableEnvelope(row, key);
+    if (record.schema !== 15) throw new Error("Unexpected historical row in current fixture");
+    const { seq: _local, ...change } = record;
     return change;
   });
 }
@@ -130,7 +133,7 @@ function stableRows(db: Db, entity: Entity, id: string): unknown[] {
 }
 export function compareMovedState(scoped: ScopedComparison["scoped"], full: ScopedComparison["full"], sessionId: string): void {
   const snapshot = (side: ComparisonSide) => ({
-    rows: (Object.keys(DESCRIPTORS) as Entity[]).map(entity => stableRows(side[DESCRIPTORS[entity].scope], entity, sessionId)),
+    rows: (Object.keys(DESCRIPTORS) as Entity[]).filter(entity => entity !== "todos").map(entity => stableRows(side[DESCRIPTORS[entity].scope], entity, sessionId)),
     history: homeHistory(side, sessionId),
     stores: transferTiers.map(tier => ({
       tombstones: side[tier].prepare("SELECT * FROM roam_versions WHERE deleted=1 ORDER BY entity,row_key").all(),
@@ -257,7 +260,7 @@ export function makeScopedComparison(options: ComparisonOptions = {}): ScopedCom
       tree.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES (?,?,'fixture','running',?)").run(run, session, physicalSource);
       seedSession(tree, session, plan.source.epoch, keys.worktree, 4096);
     }
-    putTodo("old-todo", id, 1, "old moved row");
+    putRun("old-task", id, 1, "old moved row");
     tree.raw.transaction(() => {
       const insert = tree.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,summary) VALUES (?,?,?,10,'log','baseline')");
       for (let n = 0; n < (options.oldEvents ?? 0); n++) insert.run(`old-event-${n}`, n % 2 ? "unrelated-run" : "session-run", n % 2 ? other : id);
@@ -265,8 +268,8 @@ export function makeScopedComparison(options: ComparisonOptions = {}): ScopedCom
     await sync(scoped);
     await sync(full);
   }
-  function putTodo(uuid: string, session: string, seq: number, text: string) {
-    source.worktree.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES(?,?,?,?,20)").run(uuid, session, seq, text);
+  function putRun(uuid: string, session: string, seq: number, text: string) {
+    source.worktree.prepare("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES(?,?,?,?,'fixture','done')").run(uuid, session, seq, text);
   }
   function publish({ oversize = false } = {}) {
     if (returning) for (const tgt of [scoped, full]) writeHome(tgt.global, moving);
@@ -274,9 +277,9 @@ export function makeScopedComparison(options: ComparisonOptions = {}): ScopedCom
     if (mark) return;
     const tree = source.worktree;
     tree.raw.transaction(() => {
-      putTodo("new-todo", id, 2, "moved delta");
-      putTodo("unrelated-todo", other, 1, "unrelated delta");
-      tree.exec("DELETE FROM todos WHERE uuid='old-todo'");
+      putRun("new-task", id, 2, "moved delta");
+      putRun("unrelated-task", other, 1, "unrelated delta");
+      tree.exec("DELETE FROM runs WHERE id='old-task'");
       const event = tree.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,summary) VALUES (?,?,?,20,'log',?)");
       event.run("new-event", "session-run", id, "moved event");
       event.run("unrelated-tail", "unrelated-run", other, "final unrelated event");
@@ -382,7 +385,7 @@ export function makeScopedComparison(options: ComparisonOptions = {}): ScopedCom
     for (const [index, tier] of roster.entries()) {
       const expected = intent(tier, request);
       assertScopedReadBack(scoped[tier], validateScopedFrame(prepared.frames[index], expected, request.maxBytes), {
-        hubMachine: hub, receiver: readScopedStoreIdentity(scoped[tier]), assertCurrent: () => assertPhase(tier, "read-back"),
+        hubMachine: hub, sessionHome: () => moving, receiver: readScopedStoreIdentity(scoped[tier]), assertCurrent: () => assertPhase(tier, "read-back"),
       });
     }
   }

@@ -81,7 +81,7 @@ it("fallback roots cache survives restart until explicit refresh", async () => {
   expect(walks).toBe(1);
 }, 5000);
 
-it("mapping uses existing schema 14 without adding tables", async () => {
+it("mapping uses existing schema 15 without adding tables", async () => {
   const global = createReplica("global", local); fixtures.push(global);
   const workspace = join(global.root, "schema-workspace"); mkdirSync(workspace);
   const tables = () => global.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
@@ -208,9 +208,9 @@ it("mapping merges versions tombstones and retains redirect", async () => {
     replica.prepare("UPDATE roam_meta SET machine_id = ?, store_key = ?, capture_enabled = 1 WHERE id = 1").run(remote, key);
     replica.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('remote-session',1,'active')");
     replica.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('remote-session',1,?)").run(remote);
-    replica.exec("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-one','remote-session',1,'keep',1)");
-    replica.exec("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-two','remote-session',2,'delete',1)");
-    replica.exec("DELETE FROM todos WHERE uuid = 'todo-two'");
+    replica.exec("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-one','remote-session',1,'keep','worker','done')");
+    replica.exec("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-two','remote-session',2,'delete','worker','done')");
+    replica.exec("DELETE FROM runs WHERE id = 'task-two'");
     catalogReplica(global.db, key, replica);
     const versions = replica.prepare("SELECT * FROM roam_versions ORDER BY entity,row_key").all();
     await mapWorkspace(global.db, { repoKey: "fixture-repo", workspaceId: "fixture-workspace", path: workspace });
@@ -218,8 +218,8 @@ it("mapping merges versions tombstones and retains redirect", async () => {
     const resolved = resolveSessionReplica(global.db, "remote-session");
     expect(resolved?.db.raw.readonly).toBe(true);
     expect(resolved?.db.prepare("SELECT * FROM roam_versions ORDER BY entity,row_key").all()).toEqual(versions);
-    expect(resolved?.db.prepare("SELECT text FROM todos").all()).toEqual([{ text: "keep" }]);
-    expect(replica.prepare("SELECT deleted FROM roam_versions WHERE row_key = 'todo-two'").get()).toEqual({ deleted: 1 });
+    expect(resolved?.db.prepare("SELECT task AS text FROM runs").all()).toEqual([{ text: "keep" }]);
+    expect(replica.prepare("SELECT deleted FROM roam_versions WHERE row_key = 'task-two'").get()).toEqual({ deleted: 1 });
     expect(mappingRedirect(global.db, key)).toEqual(join(workspace, ".spider", "project.db"));
     resolved?.db.close();
   } finally { replica.close(); }
@@ -233,7 +233,7 @@ function interruptedFixture() {
   source.prepare("UPDATE roam_meta SET machine_id = ?, store_key = ?, capture_enabled = 1 WHERE id = 1").run(remote, key);
   source.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('remote-session',1,'active')");
   source.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('remote-session',1,?)").run(remote);
-  source.exec("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-one','remote-session',1,'keep',1)");
+  source.exec("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-one','remote-session',1,'keep','worker','done')");
   catalogReplica(global.db, key, source);
   const workspace = join(global.root, "checkout");
   mkdirSync(workspace);
@@ -252,22 +252,24 @@ async function incomingBatch() {
   return validateBatch(artifact, { storeKey: key, senderMachine: peer.machineId, senderStream: artifact.header.senderStream, now });
 }
 
-it.each(["duplicate diagnosis", "other store key", "import in progress", "foreign machine", "trigger drift"] as const)("rejects %s before recording an intent or fencing", async problem => {
+it.each(["duplicate diagnosis", "other store key", "import in progress", "foreign machine", "trigger drift", "native Ledger"] as const)("rejects %s before recording an intent or fencing", async problem => {
   const f = interruptedFixture();
   f.global.db.exec("DROP TRIGGER fail_mapping");
   mkdirSync(join(f.workspace, ".spider"), { recursive: true });
   const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
   try {
     target.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(local);
+    if (problem === "native Ledger") target.prepare("INSERT INTO ledger_owners VALUES (?,'local',1,2)").run(f.workspace);
     if (problem === "duplicate diagnosis") target.exec("UPDATE roam_meta SET roamable=0, problem='Duplicate todo sequence for row IDs 17,29'");
     if (problem === "other store key") target.exec("UPDATE roam_meta SET store_key='worktree:other:workspace'");
     if (problem === "import in progress") target.exec("UPDATE roam_meta SET importing=1");
     if (problem === "foreign machine") target.prepare("UPDATE roam_meta SET machine_id=?").run(remote);
-    if (problem === "trigger drift") target.exec("CREATE TRIGGER foreign_guard BEFORE INSERT ON todos BEGIN SELECT 1; END");
+    if (problem === "trigger drift") target.exec("CREATE TRIGGER foreign_guard BEFORE INSERT ON runs BEGIN SELECT 1; END");
     if (process.platform !== "win32") { chmodSync(join(f.workspace, ".spider"), 0o755); chmodSync(target.raw.name, 0o644); }
     const before = target.prepare("SELECT store_key,roamable,problem,importing FROM roam_meta").get();
     const modes = [statSync(join(f.workspace, ".spider")).mode & 0o777, statSync(target.raw.name).mode & 0o777];
-    await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(/ready|roamable|duplicate|another store/i);
+    await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(problem === "native Ledger" ? /native Ledger/i : /ready|roamable|duplicate|another store/i);
+    expect(target.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(0);
     expect(target.prepare("SELECT store_key,roamable,problem,importing FROM roam_meta").get()).toEqual(before);
     expect([statSync(join(f.workspace, ".spider")).mode & 0o777, statSync(target.raw.name).mode & 0o777]).toEqual(modes);
     expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
@@ -284,7 +286,7 @@ it("resumes after the target commit but before the global publication commit", a
     const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
     try {
       expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
-      expect(target.prepare("SELECT text FROM todos").all()).toEqual([{ text: "keep" }]);
+      expect(target.prepare("SELECT task AS text FROM runs").all()).toEqual([{ text: "keep" }]);
     } finally { target.close(); }
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
@@ -294,7 +296,7 @@ it("resumes after the target commit but before the global publication commit", a
     const published = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
     try {
       expect(published.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
-      expect(published.prepare("SELECT text FROM todos").all()).toEqual([{ text: "keep" }]);
+      expect(published.prepare("SELECT task AS text FROM runs").all()).toEqual([{ text: "keep" }]);
     } finally { published.close(); }
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
   } finally { f.source.close(); }
@@ -400,30 +402,11 @@ it("does not publish an older attempt after cancellation and a same-path retry",
   } finally { f.global.db.prepare = originalPrepare; target.close(); f.source.close(); }
 }, 5000);
 
-it("can cancel a post-fence todo collision without assigning the target", async () => {
-  const f = interruptedFixture();
-  f.global.db.exec("DROP TRIGGER fail_mapping");
-  mkdirSync(join(f.workspace, ".spider"), { recursive: true });
-  const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
-  try {
-    target.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(local);
-    target.exec("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('local-conflict','remote-session',1,'local todo',1)");
-    await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(/todo collision/i);
-    expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: null });
-    expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
-    cancelMapping(f.global.db, key);
-    expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
-    const incoming = await incomingBatch();
-    expect(() => applyBatch(f.source, incoming, { hubMachine: local, effects: createReplicaEffects(() => {}), now: Date.now(), sessionHome: () => null })).not.toThrow();
-    expect(target.prepare("SELECT text FROM todos").all()).toEqual([{ text: "local todo" }]);
-  } finally { target.close(); f.source.close(); }
-}, 5000);
-
 it("cancels when opening the source failed before fencing", async () => {
   const f = interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
-    f.source.exec("UPDATE roam_meta SET store_key=NULL; PRAGMA user_version=15");
+    f.source.exec("UPDATE roam_meta SET store_key=NULL; PRAGMA user_version=16");
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(/future core schema/i);
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined();
@@ -769,7 +752,7 @@ it("mapping refuses publication if target no longer contains a replica version",
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
-    try { target.prepare("DELETE FROM roam_versions WHERE entity = 'todos' AND row_key = 'todo-one'").run(); }
+    try { target.prepare("DELETE FROM roam_versions WHERE entity = 'runs' AND row_key = 'task-one'").run(); }
     finally { target.close(); }
     f.global.db.exec("DROP TRIGGER fail_mapping");
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(/not contained/i);
@@ -787,7 +770,7 @@ it("pending mappings resume after reopening the global store", async () => {
       await resumePendingMappings(reopened);
       expect(savedLegacyPath(reopened, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
       const resolved = resolveSessionReplica(reopened, "remote-session")!;
-      try { expect(resolved.db.prepare("SELECT text FROM todos").all()).toEqual([{ text: "keep" }]); }
+      try { expect(resolved.db.prepare("SELECT task AS text FROM runs").all()).toEqual([{ text: "keep" }]); }
       finally { resolved.db.close(); }
     } finally { reopened.close(); }
   } finally { f.source.close(); }
@@ -802,7 +785,7 @@ it("concurrent retries of the same mapping converge without duplicate changes", 
     const resolved = resolveSessionReplica(f.global.db, "remote-session")!;
     try {
       expect(resolved.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual(f.source.prepare("SELECT count(*) AS n FROM roam_changes").get());
-      expect(resolved.db.prepare("SELECT text FROM todos").all()).toEqual([{ text: "keep" }]);
+      expect(resolved.db.prepare("SELECT task AS text FROM runs").all()).toEqual([{ text: "keep" }]);
     } finally { resolved.db.close(); }
   } finally { f.source.close(); }
 }, 5000);
@@ -825,7 +808,7 @@ it("interrupted mapping resumes without duplicate changes", async () => {
       expect(statSync(join(f.workspace, ".spider")).mode & 0o777).toBe(0o700);
       expect(statSync(resolved.db.raw.name).mode & 0o777).toBe(0o600);
       expect(resolved.db.prepare("SELECT change_id FROM roam_changes ORDER BY change_id").all()).toEqual(before);
-      expect(resolved.db.prepare("SELECT count(*) AS n FROM todos").get()).toEqual({ n: 1 });
+      expect(resolved.db.prepare("SELECT count(*) AS n FROM runs").get()).toEqual({ n: 1 });
     } finally { resolved.db.close(); }
   } finally { f.source.close(); }
 }, 5000);

@@ -110,7 +110,7 @@ it("hub enable changes participation after preflight but never changes the box s
       ] : [], consumers: [] } }));
     const op = JSON.parse(argv[2]);
     return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores"
-      ? { protocol: 1, schema: 14, machineId: BOX, stores: ["global"] } : { complete: true } }));
+      ? { protocol: 1, schema: 15, machineId: BOX, stores: ["global"] } : { complete: true } }));
   } } as never);
   vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue(f.transport as never);
   const doctor = vi.spyOn(remoteObservations, "remoteDoctor").mockResolvedValue({ enabled: false, diagnostics: [

@@ -1,0 +1,229 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import {
+  GLOBAL_SCHEMA,
+  installLedgerSchema,
+  openDb,
+  resolveProjectReadOnlyIn,
+  WORKTREE_SCHEMA,
+  type Db,
+  installLedgerPublicationSchema,
+  installLedgerReviewSchema,
+  installLedgerSnapshotSchema,
+} from "@spider/db-core";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { scratchDbPath } from "@spider/db-core/testutil";
+import type { SessionId } from "../../../herdr/src/contracts.js";
+import { type DraftPart, commitChange, type Receipt } from "@spider/ledger";
+import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
+import { createReportFlow, type ReportOutcome } from "../ledger/report-flow";
+import type { ReporterModel } from "../ledger/reporter";
+import { readNotifications } from "../notifications/store";
+
+const refresh = { kind: "status-request", eventId: "refresh:1" } as const;
+const overview: DraftPart = { kind: "overview", text: "Waiting for review", unresolvedReviewCount: 0 };
+const section = (work: Receipt): DraftPart => ({ kind: "section", id: work.id, sourceRevision: work.revision,
+  text: "Review remains open", referenceIds: "all" });
+const submit = (part: DraftPart) => JSON.stringify({ submit: part, notes: "" });
+
+function fixture() {
+  const root = realpathSync(mkdtempSync(join(dirname(scratchDbPath("ledger")), "report-flow-")));
+  const handles: Db[] = [];
+  const lifetime = new AbortController();
+  onTestFinished(() => {
+    lifetime.abort();
+    vi.unstubAllEnvs();
+    try { for (const db of handles.reverse()) db.close(); }
+    finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const globalDb = openDb(join(root, "catalog.db"));
+  handles.push(globalDb);
+  globalDb.exec(GLOBAL_SCHEMA);
+  addRoamSchema(globalDb, "global", machine);
+  const cwd = join(root, "selected");
+  mkdirSync(cwd);
+  const { dbPath } = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
+  const db = openDb(dbPath);
+  handles.push(db);
+  db.exec(WORKTREE_SCHEMA);
+  addRoamSchema(db, "worktree", machine);
+  installLedgerSchema(db);
+  installLedgerReviewSchema(db);
+  installLedgerSnapshotSchema(db);
+  installLedgerPublicationSchema(db);
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
+  const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
+    admission: { kind: "ordinary", home: null, blockers: [] } };
+  const current = createLedgerAuthority(() => host);
+  const grant = current()!;
+  const jobs: Promise<ReportOutcome>[] = [];
+  const model: { resolve(): ReporterModel | undefined } = { resolve: () => undefined };
+  const flow = createReportFlow(grant, {
+    historyDbPath: dbPath, signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+    skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+    resolveModel: () => model.resolve(), track: job => jobs.push(job),
+  });
+  const add = () => commitChange(db, grant.owner, { op: "add", operationId: "add", goal: "Ship", doneWhen: "Verified", next: "Review" });
+  const notices = () => readNotifications(db, "parent" as SessionId, Date.now());
+  const pending = () => db.prepare("SELECT group_id,urgent,lease_id FROM ledger_pending").get();
+  return { db, host, grant, current, flow, jobs, model, lifetime, add, notices, pending };
+}
+
+it("groups committed causes on the store request and delivers just one local occurrence", async () => {
+  const { db, flow, jobs, model, add, notices, pending } = fixture();
+  const calls: boolean[] = [];
+  const group = db.transaction(() => {
+    const work = add();
+    const id = db.prepare("SELECT group_id FROM ledger_pending").pluck().get();
+    model.resolve = () => async () => {
+      calls.push(db.raw.inTransaction);
+      return submit(calls.length === 1 ? section(work) : overview);
+    };
+    flow.request({ kind: "started", eventId: "parent:add" });
+    flow.request(refresh);
+    flow.request(refresh);
+    expect(jobs).toHaveLength(0);
+    expect(pending()).toEqual({ group_id: id, urgent: 1, lease_id: null });
+    return id;
+  })();
+  await Promise.all(jobs);
+  expect(jobs).toHaveLength(1);
+  expect(calls).toEqual([false, false]);
+  const row = db.prepare(`SELECT publication_id,group_id,version,acknowledged_at FROM ledger_publications
+    JOIN ledger_notice_intents USING(publication_id)`).get() as { publication_id: string };
+  expect(row).toMatchObject({ group_id: group, version: 1, acknowledged_at: expect.stringMatching(/Z$/) });
+  expect(notices()).toMatchObject([{ id: `status:${row.publication_id}`, message: overview.text }]);
+  expect(pending()).toBeUndefined();
+  expect(flow.request(refresh)).toBe(false);
+  expect(flow.request({ kind: "started", eventId: "parent:add" })).toBe(false);
+  expect(pending()).toBeUndefined();
+});
+
+it("does not wake dormant work on lifecycle, reads, immaterial checks or rollback", () => {
+  const { db, add, flow, jobs, pending } = fixture();
+  add();
+  const before = pending();
+  for (const kind of ["session-start", "parent-resume", "compaction", "status-view", "task-switch", "reporter-finished", "redraft"] as const) {
+    expect(flow.request({ kind, eventId: kind })).toBe(false);
+  }
+  expect(flow.request({ kind: "check", eventId: "check", material: false })).toBe(false);
+  expect(() => db.transaction(() => { flow.request(refresh); throw Error("rollback"); })()).toThrow("rollback");
+  expect(pending()).toEqual(before);
+  expect(db.prepare("SELECT * FROM ledger_report_causes").all()).toEqual([]);
+  expect(jobs).toEqual([]);
+});
+
+it("leaves facts pending without a model and accepts a later explicit refresh", async () => {
+  const { db, flow, model, jobs, pending, notices } = fixture();
+  flow.request(refresh);
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(pending()).toMatchObject({ urgent: 1, lease_id: null });
+  expect(db.prepare("SELECT * FROM ledger_publications").all()).toEqual([]);
+  expect(notices()).toEqual([]);
+  model.resolve = () => async () => submit(overview);
+  expect(flow.request(refresh)).toBe(false);
+  flow.request({ ...refresh, eventId: "refresh:2" });
+  expect(await jobs[1]).toMatchObject({ status: "published", delivery: "acknowledged" });
+  expect(notices()).toHaveLength(1);
+});
+
+it("requires complete coverage and current revisions from both the parent and the reporter", async () => {
+  const { flow, model, jobs, add, pending, notices } = fixture();
+  const work = add();
+  model.resolve = () => async () => submit(overview);
+  flow.request(refresh);
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  const parts = [section(work), overview];
+  flow.request({ ...refresh, eventId: "missing" }, { revision: work.ownerRevision, parts: [overview] });
+  expect(await jobs[1]).toEqual({ status: "pending" });
+  flow.request({ ...refresh, eventId: "stale" }, { revision: work.ownerRevision + 1, parts });
+  expect(await jobs[2]).toEqual({ status: "pending" });
+  expect(pending()).toMatchObject({ lease_id: null });
+  expect(notices()).toEqual([]);
+  flow.request({ ...refresh, eventId: "complete" }, { revision: work.ownerRevision, parts });
+  expect(await jobs[3]).toMatchObject({ status: "published", delivery: "acknowledged" });
+  expect(notices()).toHaveLength(1);
+});
+
+function holdModel() {
+  const f = fixture();
+  let begin!: (signal: AbortSignal) => void, finish!: (value: string) => void;
+  const started = new Promise<AbortSignal>(resolve => { begin = resolve; });
+  const answer = new Promise<string>(resolve => { finish = resolve; });
+  f.model.resolve = () => (_system, _prompt, signal) => { begin(signal); return answer; };
+  f.flow.request(refresh);
+  return { ...f, started, finish };
+}
+
+it("does not let a lost and restored parent grant publish a late answer", async () => {
+  const { host, current, started, finish, jobs, flow, pending, notices } = holdModel();
+  await started;
+  host.kind = "worker";
+  expect(current()).toBeUndefined();
+  host.kind = "parent";
+  expect(current()).toBeDefined();
+  finish(submit(overview));
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(() => flow.request({ ...refresh, eventId: "old" })).toThrow();
+  expect(pending()).toMatchObject({ lease_id: null });
+  expect(notices()).toEqual([]);
+});
+
+it("cancels a stalled provider and refuses its late answer", async () => {
+  const { lifetime, started, finish, jobs, pending, notices } = holdModel();
+  const signal = await started;
+  lifetime.abort();
+  expect(signal.aborted).toBe(true);
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  finish(submit(overview));
+  expect(pending()).toMatchObject({ lease_id: null });
+  expect(notices()).toEqual([]);
+});
+
+it("lets a new milestone replace a stalled run without holding a write lock", async () => {
+  const { db, started, finish, flow, jobs, add, notices } = holdModel();
+  const signal = await started;
+  expect(db.raw.inTransaction).toBe(false);
+  const work = add();
+  flow.request({ kind: "started", eventId: "parent:add" }, { revision: work.ownerRevision, parts: [section(work), overview] });
+  expect(signal.aborted).toBe(true);
+  expect(await jobs[1]).toMatchObject({ status: "published" });
+  finish(submit({ ...overview, text: "Obsolete" }));
+  await jobs[0];
+  expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
+  expect(notices()).toHaveLength(1);
+});
+
+it("keeps a committed version and reconciles its receipt without rerunning the reporter", async () => {
+  const { db, jobs, model, flow, notices } = fixture();
+  db.exec("CREATE TRIGGER refuse BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'offline'); END");
+  model.resolve = () => async () => submit(overview);
+  flow.request(refresh);
+  expect(await jobs[0]).toMatchObject({ status: "published", delivery: "pending" });
+  expect(notices()).toEqual([]);
+  db.exec("DROP TRIGGER refuse");
+  expect(await flow.reconcile()).toEqual({ pending: 0 });
+  expect(notices()).toHaveLength(1);
+  expect(jobs).toHaveLength(1);
+});
+
+it("preserves the last publication and the new work when the leased revision changes without another launch", async () => {
+  const { db, model, flow, jobs, add, pending, notices } = fixture();
+  model.resolve = () => async () => submit(overview);
+  flow.request(refresh);
+  expect(await jobs[0]).toMatchObject({ status: "published" });
+  model.resolve = () => async () => {
+    add();
+    return submit({ ...overview, text: "Stale revision" });
+  };
+  flow.request({ ...refresh, eventId: "refresh:2" });
+  expect(await jobs[1]).toEqual({ status: "pending" });
+  expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
+  expect(db.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["Ship"]);
+  expect(pending()).toMatchObject({ lease_id: null });
+  expect(notices()).toHaveLength(1);
+});

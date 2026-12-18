@@ -71,7 +71,7 @@ async function stagedImport() {
   source.db.prepare("INSERT INTO sessions(id, name, started_at) VALUES ('session-a', 'portable', 1)").run();
   source.db.prepare("INSERT INTO runs(id, session_id, agent, status) VALUES ('run-a', 'session-a', 'worker', 'running')").run();
   source.db.prepare("INSERT INTO run_events(uuid, run_id, session_id, ts, type) VALUES ('event-a', 'run-a', 'session-a', 1, 'progress')").run();
-  source.db.prepare("INSERT INTO todos(uuid, session_id, seq, text, created_at) VALUES ('todo-a', 'session-a', 1, 'portable', 1)").run();
+  source.db.prepare("INSERT INTO run_events(uuid, run_id, session_id, ts, type, summary) VALUES ('note-a','run-a','session-a',2,'note','portable')").run();
   seedSession(source.db, "session-a", 1, source.storeKey, 64 * 1024);
   const batch = await exportBatch(source.db, { after: 0, targetBytes: 64 * 1024, batchId: "batch-a" }, { encode: (_entity, body) => body });
   const sourceRoot = join(source.root, "staging");
@@ -108,7 +108,7 @@ it("reports a store inventory without exposing its local path", async () => {
   const stream = (db.prepare("SELECT stream_id FROM roam_meta").get() as { stream_id: string }).stream_id;
   const result = await handleAgentOperation(operation("inventory-1", "inventory", { storeKey }), ports);
   expect(result).toMatchObject({ code: 0, operationId: "inventory-1", value: {
-    protocol: 1, schema: 14, machineId: BOX, storeKey, stream, through: 0, captureEnabled: false,
+    protocol: 1, schema: 15, machineId: BOX, storeKey, stream, through: 0, captureEnabled: false,
   } });
   expect(JSON.stringify(result)).not.toContain(root);
 }, 5000);
@@ -181,8 +181,8 @@ it("imports an assembled batch once and returns the committed digest receipt", a
   expect(result).toMatchObject({ code: 0, value: { batchId: "batch-a", stream: batch.header.senderStream,
     through: batch.header.through, sha256: manifest.sha256 } });
   expect(typeof result.value?.applyMs).toBe("number");
-  expect(destination.db.prepare("SELECT uuid, text FROM todos").all()).toEqual([{ uuid: "todo-a", text: "portable" }]);
-  expect(destination.db.prepare("SELECT uuid FROM run_events").all()).toEqual([{ uuid: "event-a" }]);
+  expect(destination.db.prepare("SELECT uuid, summary FROM run_events WHERE type='note'").all()).toEqual([{ uuid: "note-a", summary: "portable" }]);
+  expect(destination.db.prepare("SELECT uuid FROM run_events WHERE type='progress'").all()).toEqual([{ uuid: "event-a" }]);
   expect(destination.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
     .get(HUB, batch.header.senderStream)).toEqual({ last_seq: batch.header.through });
   expect(destination.notices).toEqual([destination.storeKey]);
@@ -231,8 +231,7 @@ it("replayed receipt after crash has null apply time and identical digest fields
     through: batch.header.through, sha256: batch.sha256, applyMs: expect.any(Number) });
   expect(existsSync(installedFile)).toBe(false);
   const before = {
-    todos: destination.db.prepare("SELECT id, uuid, text FROM todos").all(),
-    events: destination.db.prepare("SELECT id, uuid FROM run_events").all(),
+    events: destination.db.prepare("SELECT id, uuid, summary FROM run_events").all(),
     changes: destination.db.prepare("SELECT seq, change_id FROM roam_changes ORDER BY seq").all(),
     cursor: destination.db.prepare("SELECT peer_machine, peer_stream, last_seq FROM roam_cursors").all(),
   };
@@ -241,8 +240,7 @@ it("replayed receipt after crash has null apply time and identical digest fields
   expect(replay).toMatchObject({ code: 0, value: { batchId: "batch-a", stream: batch.header.senderStream,
     through: batch.header.through, sha256: batch.sha256, applyMs: null } });
   expect(replay.value).toEqual({ ...firstReceipt!, applyMs: null });
-  expect(destination.db.prepare("SELECT id, uuid, text FROM todos").all()).toEqual(before.todos);
-  expect(destination.db.prepare("SELECT id, uuid FROM run_events").all()).toEqual(before.events);
+  expect(destination.db.prepare("SELECT id, uuid, summary FROM run_events").all()).toEqual(before.events);
   expect(destination.db.prepare("SELECT seq, change_id FROM roam_changes ORDER BY seq").all()).toEqual(before.changes);
   expect(destination.db.prepare("SELECT peer_machine, peer_stream, last_seq FROM roam_cursors").all()).toEqual(before.cursor);
   expect(destination.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
@@ -362,7 +360,7 @@ it("a killed agent reconciles a committed import in a fresh process", async () =
   const replay = await handleAgentOperation(request, destination.ports);
   expect(replay.value).toEqual({ ...committed.receipt, applyMs: null });
   expect(applyCalls).not.toHaveBeenCalled();
-  expect(destination.db.prepare("SELECT uuid FROM run_events").all()).toEqual([{ uuid: "event-a" }]);
+  expect(destination.db.prepare("SELECT uuid FROM run_events WHERE type='progress'").all()).toEqual([{ uuid: "event-a" }]);
   expect(destination.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: batch.header.count });
   expect(destination.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
     .get(HUB, batch.header.senderStream)).toEqual({ last_seq: batch.header.through });
@@ -421,7 +419,7 @@ it("header mismatch leaves all rows and receipts unchanged", async () => {
   expect((await handleAgentOperation(invalid, destination.ports)).code).toBe(1);
   expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
-  expect(destination.db.prepare("SELECT * FROM todos").all()).toEqual([]);
+  expect(destination.db.prepare("SELECT * FROM run_events").all()).toEqual([]);
   expect(existsSync(installedFile)).toBe(true);
 }, 5000);
 
@@ -433,7 +431,7 @@ it("concurrent imports of one operation commit one receipt", async () => {
   const durable = await handleAgentOperation(request, destination.ports);
   expect(durable.code).toBe(0);
   expect(destination.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
-  expect(destination.db.prepare("SELECT uuid FROM todos").all()).toEqual([{ uuid: "todo-a" }]);
+  expect(destination.db.prepare("SELECT uuid FROM run_events WHERE type='note'").all()).toEqual([{ uuid: "note-a" }]);
 }, 5000);
 
 it("a peer lease keeps an in-flight import pending without mutation", async () => {
@@ -492,39 +490,6 @@ it("a receipt never removes another operation's referenced artifact", async () =
   try { resumed.release(manifest.id, "other-claim"); } finally { resumed.close(); }
   expect(await handleAgentOperation(request, destination.ports)).toEqual(result);
   expect(existsSync(installedFile)).toBe(false);
-}, 5000);
-
-it("uses the replicated global home to resolve an unlogged todo collision", async () => {
-  const { destination, request } = await stagedImport();
-  const global = createReplica("global", BOX);
-  fixtures.push(global);
-  global.db.prepare("INSERT INTO session_homes(session_id, machine_id, epoch, move_id, updated_at) VALUES ('session-a', ?, 1, NULL, 1)").run(HUB);
-  const open = destination.ports.openStore;
-  destination.ports.openStore = key => key === "global"
-    ? { db: global.db, effects: createReplicaEffects(() => undefined), policy: { encode: (_entity, body) => body } } : open(key);
-  const row = destination.db.prepare("INSERT INTO todos(uuid, session_id, seq, text, created_at) VALUES ('local-todo', 'session-a', 1, 'local', 1)").run();
-  destination.db.prepare("INSERT INTO todos_fts(rowid, text) VALUES (?, 'local')").run(row.lastInsertRowid);
-  expect((await handleAgentOperation(request, destination.ports)).code).toBe(0);
-  expect(destination.db.prepare("SELECT uuid, text FROM todos").all()).toEqual([{ uuid: "todo-a", text: "portable" }]);
-}, 5000);
-
-it.each([
-  { readable: true, code: 1, reason: "Roaming todo collision between local-todo and todo-a" },
-  { readable: false, code: 3, reason: "Agent operation failed" },
-])("keeps an unlogged todo collision intact when the home is absent or unreadable (readable: $readable)", async ({ readable, code, reason }) => {
-  const { destination, request, installedFile } = await stagedImport();
-  if (readable) {
-    const global = fixture("global");
-    const open = destination.ports.openStore;
-    destination.ports.openStore = key => key === "global" ? global.ports.openStore(key) : open(key);
-  }
-  const row = destination.db.prepare("INSERT INTO todos(uuid, session_id, seq, text, created_at) VALUES ('local-todo', 'session-a', 1, 'local', 1)").run();
-  destination.db.prepare("INSERT INTO todos_fts(rowid, text) VALUES (?, 'local')").run(row.lastInsertRowid);
-  expect(await handleAgentOperation(request, destination.ports)).toMatchObject({ code, reason });
-  expect(destination.db.prepare("SELECT uuid, text FROM todos").all()).toEqual([{ uuid: "local-todo", text: "local" }]);
-  expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
-  expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
-  expect(existsSync(installedFile)).toBe(true);
 }, 5000);
 
 it("a batch near the peer quota is refused before validation", async () => {
@@ -1180,3 +1145,22 @@ it("malformed manifest errors never expose raw incoming content", async () => {
   expect(page.toString("utf8")).not.toContain(sensitive);
   expect(destination.ports.journal.read(transfer.id).filter(row => row.action === "done")).toEqual([]);
 }, 5000);
+
+it("advertises schema 15 in discovery and rejects an old empty batch before import", async () => {
+  const { ports, db, storeKey } = fixture("global");
+  expect(await handleAgentOperation(operation("discovery", "stores", {}), ports)).toMatchObject({ code: 0, value: { protocol: 1, schema: 15 } });
+  const header = { protocol: 1, schema: 15, batchId: "empty", senderMachine: HUB, senderStream: HUB, storeKey, after: 0, through: 0, count: 0 };
+  expect(() => codecApi.assertBatchHeader(header)).not.toThrow();
+  expect(() => codecApi.assertBatchHeader({ ...header, schema: 14 })).toThrow();
+  expect(db.prepare("SELECT count(*) FROM roam_cursors").pluck().get()).toBe(0);
+});
+
+it("refuses a schema 14 import before opening a store, then accepts the current batch", async () => {
+  const { destination, request, batch } = await stagedImport();
+  const old = operation("historical", "import", { ...request.args, header: { ...batch.header, schema: 14 } });
+  expect((await handleAgentOperation(old, destination.ports)).code).not.toBe(0);
+  expect(destination.opened).toEqual([]);
+  expect(destination.db.prepare("SELECT count(*) FROM roam_receipts").pluck().get()).toBe(0);
+  expect((await handleAgentOperation(request, destination.ports)).code).toBe(0);
+  expect(destination.db.prepare("SELECT count(*) FROM roam_receipts").pluck().get()).toBe(1);
+});

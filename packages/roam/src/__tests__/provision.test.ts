@@ -292,7 +292,7 @@ it("reprovision refuses a stopped enrolled pair without changing either service"
         doctor: { enabled: false, diagnostics: await doctor(), consumers: [] } }));
       const op = JSON.parse(argv[2]);
       return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores"
-        ? { protocol: 1, schema: 14, machineId: peer.machineId, stores: ["global"] } : { complete: true } }));
+        ? { protocol: 1, schema: 15, machineId: peer.machineId, stores: ["global"] } : { complete: true } }));
     } } as never);
     vi.spyOn(transport, "createProvisionTransport").mockReturnValue({ transport: { async resolve(target: Peer) { return target; } },
       async executeProvision(_target: Peer, request: { enabled: boolean }) { return { enabled: request.enabled }; } } as never);

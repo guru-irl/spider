@@ -2,7 +2,15 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { bus, openGlobal, openRepo, resolveProject, setGlobalDbPathForTests } from '@spider/db-core';
+import {
+  bus,
+  installLedgerSchema,
+  openGlobal,
+  openRepo,
+  resolveProject,
+  setGlobalDbPathForTests,
+  installLedgerReviewSchema,
+} from '@spider/db-core';
 import { createHerdrDataSource } from '../../../host/src/herdr/data-source.js';
 import { openSessionRunDb } from '../../../host/src/session-run-db.js';
 import type { Owner } from '../contracts.js';
@@ -18,6 +26,13 @@ it('takes twenty git-backed feed snapshots without repeating discovery spawns', 
   execFileSync('git', ['init', '-q', root]); setGlobalDbPathForTests(join(root, 'global.db'));
   const owner: Owner = { cwd: root, sessionId: 'snapshot-session' as Owner['sessionId'], generation: 'snapshot-generation' as Owner['generation'], sessionFile: null, name: null,
     terminal: { coreId: 'fixture' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: join(root, 'core.sock'), sessionNamespace: 'fixture' } };
+  const opened = openSessionRunDb(owner.cwd, owner.sessionId);
+  try {
+    installLedgerSchema(opened.db); installLedgerReviewSchema(opened.db);
+    opened.db.prepare('UPDATE roam_meta SET store_key=coalesce(store_key, ?)').run('worktree:fixture:main');
+    opened.db.prepare('INSERT OR IGNORE INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(owner.sessionId, 1);
+    opened.db.prepare('UPDATE sessions SET origin_machine=(SELECT machine_id FROM roam_meta) WHERE id=? AND parent_session_id IS NULL').run(owner.sessionId);
+  } finally { opened.db.close(); }
   let now = Date.now();
   const source = createHerdrDataSource({ resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId),
     openApprovalDbs: o => { const project = resolveProject(o.cwd); return { global: openGlobal(), repo: project.repoKey ? { db: openRepo(project.repoKey), repoKey: project.repoKey } : null }; },
@@ -27,6 +42,7 @@ it('takes twenty git-backed feed snapshots without repeating discovery spawns', 
   });
   try {
     const first = await source.snapshot(owner); const initial = vi.mocked(execFileSync).mock.calls.length;
+    expect(first.ledger).toMatchObject({ ready: true, active: 0, total: 0 });
     for (let i = 0; i < 20; i++) {
       now += 2000;
       const feed = await source.snapshot(owner);

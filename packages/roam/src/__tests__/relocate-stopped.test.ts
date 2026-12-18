@@ -301,7 +301,7 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
   f.withPiStores(true, (project, repo) => {
     expect(project.raw.name).toMatch(/\/roam\/stores\//);
     expect(repo.raw.name).toMatch(/\/roam\/stores\//);
-    expect(project.prepare("SELECT text FROM todos WHERE session_id=?").pluck().all(id)).toEqual(["hub todo"]);
+    expect(project.prepare("SELECT task FROM runs WHERE session_id=? AND id='hub-run'").pluck().all(id)).toEqual(["hub task"]);
     expect(repo.prepare("SELECT content FROM memory WHERE uuid='hub-memory'").pluck().get()).toBe("hub memory");
   });
   expect(readdirSync(f.arrival)).toEqual([]);

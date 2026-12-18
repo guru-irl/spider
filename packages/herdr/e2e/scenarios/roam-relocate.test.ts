@@ -15,15 +15,15 @@ import { writeScript, type ObservedEvent } from '../harness/pi.js';
 import { registerScenarios, storyId, type ScenarioDefinition } from '../harness/scenario.js';
 import type { Suite } from '../harness/suite.js';
 
-const hubTodo = 'Fixture source todo';
+const hubWork = 'Verify the source manifest';
 const hubMemory = 'Fixture source repo convention';
-const boxTodo = 'Fixture todo written on the box';
+const boxWork = 'Inspect the destination configuration';
 const boxMemory = 'Fixture repo memory written on the box';
 const boxFile = 'box-only.txt';
 const birth = text('ordinary source reply');
 const remember = (id: string, content: string): ScriptTurn => tool(id, { action: 'remember', scope: 'repo', category: 'convention', content,
   justification: 'This durable convention applies to agents working in this fixture repository only.' });
-const seed = [tool('hub-todo', { action: 'todo', op: 'add', text: hubTodo }), remember('hub-memory', hubMemory), birth];
+const seed = [tool('hub-ledger', { action: 'ledger', op: 'add', goal: hubWork, doneWhen: 'The source manifest is verified', next: 'Check the manifest' }), remember('hub-memory', hubMemory), birth];
 
 function withDb<T>(file: string, run: (db: ReturnType<typeof openDb>) => T): T {
   const db = openDb(file, { fileMustExist: true });
@@ -77,20 +77,20 @@ async function roundTrip(suite: Suite): Promise<void> {
     expect(source).toEqual(original);
     const hubGitBefore = await fixture.gitState(source.cwd);
     expect(hubGitBefore).toMatchObject({ status: 'MM tracked.txt\n?? untracked.txt', staged: 'staged', working: 'working\n', untracked: 'untracked fixture\n' });
-    expect(withDb(nativeStores.project, db => db.prepare('SELECT text FROM todos WHERE session_id=?').pluck().get(id))).toBe(hubTodo);
+    expect(withDb(nativeStores.project, db => db.prepare('SELECT goal FROM ledger_work WHERE session_id=?').pluck().get(id))).toBe(hubWork);
     expect(withDb(nativeStores.repo, db => db.prepare('SELECT status FROM memory WHERE content=?').pluck().get(hubMemory))).toBe('active');
     const nativeInodes = await Promise.all(Object.values(nativeStores).map(async file => (await lstat(file, { bigint: true })).ino));
     const before = await readFile(source.file);
     await suite.evidence('R18-before.jsonl', before);
     const exec = (callId: string, code: string): ScriptTurn => tool(callId, { action: 'exec', language: 'shell', code });
     const readContext = (prefix: string): ScriptTurn[] => [
-      tool(`${prefix}-todo`, { action: 'todo', op: 'list' }),
+      tool(`${prefix}-ledger`, { action: 'ledger', op: 'list' }),
       tool(`${prefix}-memory`, { action: 'recall', query: hubMemory, scope: 'repo' }),
     ];
     await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: {
       birth: seed,
       away: [...readContext('away'), exec('agent-clone', `git clone ${shellQuote(source.cwd)} .`), text('fixture machine reply')],
-      reopened: [...readContext('reopened'), tool('box-todo', { action: 'todo', op: 'add', text: boxTodo }),
+      reopened: [...readContext('reopened'), tool('box-ledger', { action: 'ledger', op: 'add', goal: boxWork, doneWhen: 'The destination configuration is inspected', next: 'Check the configuration' }),
         remember('box-memory', boxMemory),
         exec('box-file', `printf '%s\\n' 'box file content' > ${boxFile}`), text('continued box reply')],
       home: [text('returned session reply')],
@@ -121,7 +121,7 @@ async function roundTrip(suite: Suite): Promise<void> {
 
     const boxAt = performance.now();
     const assertContext = (events: ObservedEvent[], prefix: string) => {
-      expect(JSON.stringify(toolResult(events, `${prefix}-todo`))).toContain(hubTodo);
+      expect(JSON.stringify(toolResult(events, `${prefix}-ledger`))).toContain(hubWork);
       expect(JSON.stringify(toolResult(events, `${prefix}-memory`))).toContain(hubMemory);
     };
     const awayEvents = await fixture.turn(box, away, 'away', 'fixture machine reply');
@@ -138,7 +138,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     await assertPiProjectStore(reopened.pid, stores.project);
     const resumed = await fixture.turn(box, reopened, 'reopened', 'continued box reply');
     assertContext(resumed, 'reopened');
-    for (const callId of ['box-todo', 'box-memory', 'box-file']) toolResult(resumed, callId);
+    for (const callId of ['box-ledger', 'box-memory', 'box-file']) toolResult(resumed, callId);
     expect(await readFile(join(reopened.cwd, boxFile), 'utf8')).toBe('box file content\n');
     await expect(lstat(join(reopened.cwd, '.spider'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(lstat(join(reopened.cwd, '.git', 'spider'))).rejects.toMatchObject({ code: 'ENOENT' });
@@ -166,8 +166,8 @@ async function roundTrip(suite: Suite): Promise<void> {
     const hubGitAfter = await fixture.gitState(returned.cwd);
     expect(hubGitAfter).toEqual(hubGitBefore);
     await expect(lstat(join(returned.cwd, boxFile))).rejects.toMatchObject({ code: 'ENOENT' });
-    const returnedTodo = withDb(nativeStores.project, db => db.prepare('SELECT text FROM todos WHERE session_id=? AND text=?').pluck().get(id, boxTodo));
-    expect(returnedTodo).toBe(boxTodo);
+    const returnedWork = withDb(nativeStores.project, db => db.prepare('SELECT goal FROM ledger_work WHERE session_id=? AND goal=?').pluck().get(id, boxWork));
+    expect(returnedWork).toBe(boxWork);
     expect(withDb(nativeStores.repo, db => db.prepare('SELECT status FROM memory WHERE content=?').pluck().get(boxMemory))).toBe('active');
     const homeBytes = await readFile(returned.file);
     await suite.evidence('R18-return.jsonl', homeBytes);

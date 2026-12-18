@@ -111,7 +111,7 @@ export const scenarios: readonly ScenarioDefinition[] = [
             const f = await installPanelFixture(suite), parent = await startPanelParent(f);
             const triggerAt = new Date(Date.now() + 1800000).toISOString();
             const results = await tools(f, parent, 'panel-data', [
-                { action: 'todo', op: 'add', text: 'Review the fixture output' },
+                { action: 'ledger', op: 'add', goal: 'Review the fixture output', doneWhen: 'The fixture output is checked', next: 'Inspect the output' },
                 { action: 'schedule', name: 'fixture-future', at: triggerAt, prompt: 'Review fixture output' },
                 { action: 'run', ...child('panel-child') },
                 { action: 'remember', content: 'Fixture convention for this repository', category: 'convention', justification: 'Durable fixture convention for repository agents', auto: true },
@@ -122,12 +122,15 @@ export const scenarios: readonly ScenarioDefinition[] = [
             const second = await startPanelParent(f, 'panel-second'); await f.app.command('pane.focus',{terminal:parent.placement.terminal});
             const panel = await mountPanel(f, 'spider-panel');
             try {
-                const feed = await waitFeed(parent, 'tools reached the public panel feed', feed => feed.todos.rows.some((t: any) => t.text === 'Review the fixture output') && feed.triggers.some((t: any) => t.name === 'fixture-future') && feed.runs.rows.some((r: any) => r.name === 'panel-child') && feed.approvals.length >= 2);
+                const feed = await waitFeed(parent, 'tools reached the public panel feed', feed => feed.ledger.ready && feed.ledger.rows.some(row => row.goal === 'Review the fixture output') && feed.triggers.some((t: any) => t.name === 'fixture-future') && feed.runs.rows.some((r: any) => r.name === 'panel-child') && feed.approvals.length >= 2);
                 await panel.host.waitForUi('owned session summary rendered', ui => ui.nodes.some(n => n.id === `session-${parent.sessionId}`), 20000);
                 await panel.host.activate(`session-head-${parent.sessionId}`);
-                const ui = await panel.host.waitForUi('actual tool summaries, todo and trigger rendered', ui => text(ui).includes('Review the fixture output') && text(ui).includes('fixture-future') && ui.nodes.some(node => JSON.stringify(node.attributes?.tooltip) === JSON.stringify(['1 live subagent'])), 20000);
-                expect(feed.todos.rows.filter((t: any) => !t.done)).toHaveLength(1);
-                expect(feed.todos.total).toBe(1);
+                const ui = await panel.host.waitForUi('actual tool summaries, Ledger and trigger rendered', ui => text(ui).includes('Review the fixture output') && text(ui).includes('fixture-future') && ui.nodes.some(node => JSON.stringify(node.attributes?.tooltip) === JSON.stringify(['1 live subagent'])), 20000);
+                if (!feed.ledger.ready) throw new Error('Ledger summary is unavailable');
+                expect(feed.ledger.rows).toHaveLength(1);
+                expect(feed.ledger.rows[0]).toMatchObject({ sessionId: parent.sessionId, state: 'Next', goal: 'Review the fixture output', next: 'Inspect the output' });
+                expect(feed.ledger.active).toBe(1);
+                expect(feed.ledger.total).toBe(1);
                 expect(feed.runs.total).toBe(1);
                 expect(feed.runs.rows.filter((r: any) => r.status === 'running')).toHaveLength(1);
                 expect(feed.runs.rows[0].id).toBe(results[2].run.id);
@@ -189,31 +192,31 @@ export const scenarios: readonly ScenarioDefinition[] = [
                 await parent.pi.key('\x1b[D');
                 const draft = await parent.pi.draft();
                 const offset = (await parent.pi.rawOutput()).length;
-                const link = (await panel.host.uiSnapshot()).nodes.find(node => node.id === `view-${parent.sessionId}-todos`);
-                expect(link?.text.trim()).toBe('All todos, runs and usage');
+                const link = (await panel.host.uiSnapshot()).nodes.find(node => node.id === `view-${parent.sessionId}-ledger`);
+                expect(link?.text.trim()).toBe('Ledger, runs and usage');
                 const beforeEnabledClick = actionCommands(panel).length;
-                await panel.host.activate(`view-${parent.sessionId}-todos`);
+                await panel.host.activate(`view-${parent.sessionId}-ledger`);
                 // The link opens the in-panel session view; nothing is asked of pi.
-                await panel.host.waitForUi('single panel link opens the in-panel session view', ui => ui.nodes.some(node => node.id === 'session-view-todos') && ui.nodes.some(node => node.id === 'session-back'), 15000);
+                await panel.host.waitForUi('single panel link opens the in-panel session view', ui => ui.nodes.some(node => node.id === 'session-view-ledger') && ui.nodes.some(node => node.id === 'session-back'), 15000);
                 expect(actionCommands(panel)).toHaveLength(beforeEnabledClick);
                 expect((await parent.pi.rawOutput()).length).toBe(offset);
                 await panel.host.activate('session-back');
-                await panel.host.waitForUi('back returns to the session list', ui => ui.nodes.some(node => node.id === `view-${parent.sessionId}-todos`), 15000);
+                await panel.host.waitForUi('back returns to the session list', ui => ui.nodes.some(node => node.id === `view-${parent.sessionId}-ledger`), 15000);
                 expect(await parent.pi.draft()).toBe(draft);
                 await parent.pi.key('\x1b[27u');
                 await parent.pi.key('X');
                 expect(await waitFor('typed character proves the preserved multibyte cursor', () => parent.pi.draft(), value => value === 'draft 界X🙂', deadline(10000))).toBe('draft 界X🙂');
                 await parent.pi.close();
-                const retained = await panel.host.waitForUi('retained owner keeps its feed-backed view link', ui => ui.nodes.some(node => node.id === `view-${parent.sessionId}-todos`) && ui.nodes.some(node => JSON.stringify(node.attributes?.tooltip) === JSON.stringify(['closed: owner unavailable'])), 20000);
+                const retained = await panel.host.waitForUi('retained owner keeps its feed-backed view link', ui => ui.nodes.some(node => node.id === `view-${parent.sessionId}-ledger`) && ui.nodes.some(node => JSON.stringify(node.attributes?.tooltip) === JSON.stringify(['closed: owner unavailable'])), 20000);
                 const beforeClosedClick = actionCommands(panel).length, before = panel.actions.length;
-                await panel.host.activate(`view-${parent.sessionId}-todos`);
-                await panel.host.waitForUi('closed owner data still opens in the panel', ui => ui.nodes.some(node => node.id === 'session-view-todos'), 15000);
+                await panel.host.activate(`view-${parent.sessionId}-ledger`);
+                await panel.host.waitForUi('closed owner data still opens in the panel', ui => ui.nodes.some(node => node.id === 'session-view-ledger'), 15000);
                 expect(actionCommands(panel)).toHaveLength(beforeClosedClick);
                 expect(panel.actions).toHaveLength(before);
                 await suite.evidence('retained-owner-view.json', { retained, beforeClosedClick, beforeActions: before, beforeEnabledClick });
                 await suite.evidence('panel-actions.json', { ui: await panel.host.uiSnapshot(), actions: panel.actions, run, retired: [
                     { control: 'panel run buttons', reason: 'Run actions are in Agents, where viewer reuse is checked' },
-                    { control: 'separate agents/todos/usage/memory/triggers links', reason: 'The panel exposes one All todos, runs and usage link, and checks its view and draft preservation' },
+                    { control: 'separate agents/ledger/usage/memory/triggers links', reason: 'The panel exposes one Ledger, runs and usage link, and checks its view and draft preservation' },
                 ] });
             }
             finally {

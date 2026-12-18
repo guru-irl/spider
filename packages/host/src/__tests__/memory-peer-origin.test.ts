@@ -4,7 +4,16 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { expect, it, vi } from "vitest";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { openDb, openDbReadOnly, openRepo, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
+import {
+  installLedgerSchema,
+  installLedgerPublicationSchema,
+  openDb,
+  openDbReadOnly,
+  openRepo,
+  resolveProject,
+  setGlobalDbPathForTests,
+  installLedgerReviewSchema,
+} from "@spider/db-core";
 import { runHerdrCli } from "@spider/herdr/setup/cli";
 import { createReplica } from "@spider/db-core/testutil";
 import { applyBatch } from "@spider/db-core/roam/apply";
@@ -181,6 +190,10 @@ it("publishes the peer alias on Herdr approval previews", async ({ onTestFinishe
   const hub = hubFixture(onTestFinished);
   const runs = createReplica("worktree", HUB);
   onTestFinished(() => runs.close());
+  installLedgerSchema(runs.db);
+  installLedgerReviewSchema(runs.db);
+  installLedgerPublicationSchema(runs.db);
+  runs.db.prepare("INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta").run("fixture", 1);
   const feed = createHerdrDataSource({
     resolveRunDb: () => ({ db: openDbReadOnly(runs.db.raw.name)!, dbPath: runs.db.raw.name }),
     openApprovalDbs: () => ({ global: openDbReadOnly(hub.db.raw.name)!, repo: null }),
@@ -193,7 +206,9 @@ it("publishes the peer alias on Herdr approval previews", async ({ onTestFinishe
   const owner: Owner = { sessionId: "fixture" as Owner["sessionId"], generation: "g" as Owner["generation"],
     terminal: { coreId: "core" as never, terminalId: "terminal" as never, address: "terminal" as never, socket: "/fixture/socket", sessionNamespace: "fixture" },
     cwd: hub.root, sessionFile: null, name: "Fixture" };
-  expect((await feed.snapshot(owner)).approvals).toMatchObject([{ uuid, preview: CONTENT, origin: ALIAS }]);
+  const snapshot = await feed.snapshot(owner);
+  expect(snapshot.approvals).toMatchObject([{ uuid, preview: CONTENT, origin: ALIAS }]);
+  expect(snapshot.ledger).toMatchObject({ ready: true, active: 0, total: 0 });
 });
 
 it("reads the repository memory origin from the repository store", async ({ onTestFinished }) => {

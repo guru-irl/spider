@@ -337,18 +337,18 @@ it("keeps independent peer origin observations when their unhomed copies share a
   const first = f.remotes.get(BOX)!.worktree, second = f.remotes.get(BOX2)!.worktree;
   second.db.prepare("UPDATE roam_meta SET store_key=?").run(first.storeKey);
   second.storeKey = first.storeKey;
-  for (const [source, uuid] of [[first, "first-todo"], [second, "second-todo"]] as const) {
+  for (const [source, uuid] of [[first, "first-task"], [second, "second-task"]] as const) {
     source.db.prepare("INSERT INTO sessions(id,started_at) VALUES ('shared-session',1)").run();
-    source.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES (?,'shared-session',1,'local item',1)").run(uuid);
+    source.db.prepare("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES (?,'shared-session',1,'local item','worker','running')").run(uuid);
     seedSession(source.db, "shared-session", 1, source.storeKey, 16_384);
   }
   await f.sync.sync();
   expect(f.global.db.prepare("SELECT machine_id FROM session_homes WHERE session_id='shared-session'").get()).toEqual({ machine_id: "" });
   expect(f.stores.origins().get("shared-session")).toEqual(new Set([BOX, BOX2]));
-  expect(f.stores.openStore(first.storeKey).db.prepare("SELECT uuid FROM todos WHERE session_id='shared-session'").all()).toHaveLength(1);
+  expect(f.stores.openStore(first.storeKey).db.prepare("SELECT id AS uuid FROM runs WHERE session_id='shared-session'").all()).toHaveLength(1);
 });
 
-it("keeps a todo from the committed origin while first home is disputed", async () => {
+it("keeps a task from the committed origin while first home is disputed", async () => {
   const f = fixture([BOX, BOX2]);
   f.seed(BOX);
   f.seed(BOX2);
@@ -360,11 +360,11 @@ it("keeps a todo from the committed origin while first home is disputed", async 
   const { worktree } = f.remotes.get(BOX)!;
   const target = f.stores.openStore(worktree.storeKey).db;
   expect(target.prepare("SELECT origin_machine FROM sessions WHERE id='session-a'").get()).toEqual({ origin_machine: BOX });
-  worktree.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('new-todo','session-a',2,'new item',1)").run();
+  worktree.db.prepare("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('new-task','session-a',2,'new item','worker','running')").run();
   expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
   resolveInitialConflict(f.global.db, marker, BOX, HUB);
   expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
-  expect(target.prepare("SELECT text FROM todos WHERE uuid='new-todo'").get()).toEqual({ text: "new item" });
+  expect(target.prepare("SELECT task AS text FROM runs WHERE id='new-task'").get()).toEqual({ text: "new item" });
 });
 
 it("does not acknowledge a batch if a home lookup fails during apply", async () => {
@@ -375,19 +375,19 @@ it("does not acknowledge a batch if a home lookup fails during apply", async () 
   const key = worktree.storeKey, target = f.stores.openStore(key).db;
   const { stream, through: before } = boxStores.head(key);
   expect(f.stores.cursor(key, BOX, stream)).toBe(before);
-  const todos = target.prepare("SELECT uuid FROM todos WHERE seq > 1 ORDER BY seq");
+  const tasks = target.prepare("SELECT id AS uuid FROM runs WHERE started_at > 1 ORDER BY started_at");
   const receipts = target.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?");
   const receiptsBefore = receipts.get(BOX);
-  const addTodo = worktree.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES (?,'session-a',?,'new item',1)");
-  addTodo.run("first-new-todo", 2);
-  addTodo.run("second-new-todo", 3);
+  const addTask = worktree.db.prepare("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES (?,'session-a',?,'new item','worker','running')");
+  addTask.run("first-new-task", 2);
+  addTask.run("second-new-task", 3);
   const { through } = boxStores.head(key);
   expect(through).toBe(before + 2);
 
   let reads = 0;
   const realPrepare = f.global.db.prepare.bind(f.global.db);
   const readFault = vi.spyOn(f.global.db, "prepare").mockImplementation(sql => {
-    if (sql === "SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id=?" && ++reads === 2)
+    if (sql.endsWith(" FROM session_homes WHERE session_id=?") && ++reads === 2)
       throw new Error("Temporary fixture database read failure");
     return realPrepare(sql);
   });
@@ -397,7 +397,7 @@ it("does not acknowledge a batch if a home lookup fails during apply", async () 
   expect(reads).toBe(2);
   expect(failed).toContainEqual(expect.objectContaining({ code: 3 }));
   expect(f.stores.cursor(key, BOX, stream)).toBe(before);
-  expect(todos.all()).toEqual([]);
+  expect(tasks.all()).toEqual([]);
   expect(receipts.get(BOX)).toEqual(receiptsBefore);
   const failedExport = f.calls.slice(firstCall).find(({ operation }) => operation.kind === "export" && operation.args.storeKey === key)!;
   expect(f.calls.slice(firstCall).some(({ operation }) => operation.kind === "release-export" && operation.args.exportId === failedExport.operation.id)).toBe(false);
@@ -406,7 +406,7 @@ it("does not acknowledge a batch if a home lookup fails during apply", async () 
   expect(retried.filter(row => row.code !== 0)).toEqual([]);
   expect(retried).toContainEqual(expect.objectContaining({ code: 0, reason: "pulled", value: expect.objectContaining({ batchId: failedExport.operation.id }) }));
   expect(f.stores.cursor(key, BOX, stream)).toBe(through);
-  expect(todos.all()).toEqual([{ uuid: "first-new-todo" }, { uuid: "second-new-todo" }]);
+  expect(tasks.all()).toEqual([{ uuid: "first-new-task" }, { uuid: "second-new-task" }]);
 });
 
 it("publishes a managed home round trip and accepts work from the current home", async () => {
@@ -426,8 +426,7 @@ it("publishes a managed home round trip and accepts work from the current home",
   const initial = await homes.initialize(id, HUB);
   project.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
   seedSession(project, id, initial.epoch, worktree.storeKey, 16_384);
-  project.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('shared-todo',?,1,'draft',1)").run(id);
-  project.exec("INSERT INTO todos_fts(rowid,text) SELECT id,text FROM todos WHERE uuid='shared-todo'");
+  project.prepare("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('shared-task',?,1,'draft','worker','running')").run(id);
   await copy(f.stores, boxStores, "global");
   await copy(f.stores, boxStores, worktree.storeKey);
   expect(readManagedHome(boxGlobal.db, id)).toEqual(initial);
@@ -446,10 +445,10 @@ it("publishes a managed home round trip and accepts work from the current home",
   const away = await move(initial, BOX);
   worktree.db.prepare("UPDATE roam_sessions SET epoch=?,state='active' WHERE session_id=?").run(away.epoch, id);
   seedSession(worktree.db, id, away.epoch, worktree.storeKey, 16_384);
-  worktree.db.prepare("UPDATE todos SET done=1 WHERE uuid='shared-todo'").run();
+  worktree.db.prepare("UPDATE runs SET status='done' WHERE id='shared-task'").run();
   worktree.db.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('box-run',?,'worker','done')").run(id);
   await copy(boxStores, f.stores, worktree.storeKey);
-  expect(project.prepare("SELECT done FROM todos WHERE uuid='shared-todo'").get()).toEqual({ done: 1 });
+  expect(project.prepare("SELECT status='done' AS done FROM runs WHERE id='shared-task'").get()).toEqual({ done: 1 });
   expect(project.prepare("SELECT status,origin_machine FROM runs WHERE id='box-run'").get()).toEqual({ status: "done", origin_machine: BOX });
 
   const returned = await move(away, HUB);

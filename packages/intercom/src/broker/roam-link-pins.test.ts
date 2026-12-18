@@ -10,7 +10,7 @@ import { migrate, openDb } from "@spider/db-core";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { DEFAULT_LIMITS, disabledIntercom } from "@spider/roam/contracts";
 import { prerequisiteDiagnostics } from "@spider/roam/inventory";
-import { healthyInventory } from "@spider/roam/__tests__/bootstrap-fixture";
+import { healthyInventory } from "../../../roam/src/__tests__/bootstrap-fixture";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { publishAwayHomeFence, readAwayHomeFence } from "@spider/roam/relocate/away-home";
 import type { RelocateId, SessionId } from "@spider/roam/relocate/types";

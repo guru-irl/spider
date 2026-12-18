@@ -2,15 +2,15 @@ import { describe, expect, it } from "vitest";
 import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip } from "../roam/row-authority";
 
 const hub = "hub", box = "box", other = "other";
-const todo = { entity: "todos", op: "put", writerSession: "session" } as const;
-const removeTodo = { ...todo, op: "delete" } as const;
+const note = { entity: "run_events", op: "put", writerSession: "session" } as const;
+const removeNote = { ...note, op: "delete" } as const;
 const memory = { entity: "memory", op: "delete", writerSession: null } as const;
 
 describe("roaming row authority", () => {
   it("ignores copies not authored by the sending peer", () => {
-    expect(peerRowSkip(box, hub, "todos")).toBe("relayed");
+    expect(peerRowSkip(box, hub, "run_events")).toBe("relayed");
     expect(peerRowSkip(box, other, "runs")).toBe("relayed");
-    expect(peerRowSkip(box, box, "todos")).toBeNull();
+    expect(peerRowSkip(box, box, "run_events")).toBeNull();
   });
 
   it("reserves home changes for publication by the hub", () => {
@@ -21,30 +21,30 @@ describe("roaming row authority", () => {
     expect(hubMayPublishHome(hub, hub, hub)).toBe(true);
   });
 
-  it.each(["todos", "decisions", "status_reports", "status_pull_requests"] as const)(
+  it.each(["run_events", "decisions", "status_reports", "status_pull_requests"] as const)(
     "rejects a put or delete of %s owned by another session", entity => {
       const existing = { author: hub, sessionId: "another-session" };
-      expect(peerMayWrite(box, { ...todo, entity }, existing, { machineId: box })).toBe(false);
-      expect(peerMayWrite(box, { ...removeTodo, entity }, existing, { machineId: box })).toBe(false);
+      expect(peerMayWrite(box, { ...note, entity }, existing, { machineId: box })).toBe(false);
+      expect(peerMayWrite(box, { ...removeNote, entity }, existing, { machineId: box })).toBe(false);
     },
   );
 
   it("lets the current home update or delete existing session rows", () => {
-    const existing = { author: hub, sessionId: todo.writerSession };
-    expect(peerMayWrite(box, todo, existing, { machineId: box })).toBe(true);
-    expect(peerMayWrite(box, removeTodo, existing, { machineId: box })).toBe(true);
-    expect(peerMayWrite(box, todo, existing, { machineId: other })).toBe(false);
-    expect(peerMayWrite(box, removeTodo, existing, "unknown")).toBe(false);
+    const existing = { author: hub, sessionId: note.writerSession };
+    expect(peerMayWrite(box, note, existing, { machineId: box })).toBe(true);
+    expect(peerMayWrite(box, removeNote, existing, { machineId: box })).toBe(true);
+    expect(peerMayWrite(box, note, existing, { machineId: other })).toBe(false);
+    expect(peerMayWrite(box, removeNote, existing, "unknown")).toBe(false);
   });
 
   it("lets a peer update or delete its own rows without a home grant", () => {
-    const existing = { author: box, sessionId: todo.writerSession };
-    expect(peerMayWrite(box, todo, existing, null)).toBe(true);
-    expect(peerMayWrite(box, removeTodo, existing, null)).toBe(true);
+    const existing = { author: box, sessionId: note.writerSession };
+    expect(peerMayWrite(box, note, existing, null)).toBe(true);
+    expect(peerMayWrite(box, removeNote, existing, null)).toBe(true);
   });
 
   it.each(["decisions", "status_reports", "status_pull_requests"] as const)("requires a known home for a new %s row", entity => {
-    const put = { ...todo, entity };
+    const put = { ...note, entity };
     expect(peerMayWrite(box, put, null, null)).toBe(false);
     expect(peerMayWrite(box, put, null, "unknown")).toBe(false);
     expect(peerMayWrite(box, put, null, { machineId: other })).toBe(false);
@@ -62,10 +62,10 @@ describe("roaming row authority", () => {
   });
 
   it("allows discovery of new rows, but never a delete of an unknown row", () => {
-    expect(peerMayWrite(box, todo, null, null)).toBe(true);
-    expect(peerMayWrite(box, todo, null, { machineId: box })).toBe(true);
-    expect(peerMayWrite(box, todo, null, { machineId: other })).toBe(false);
-    expect(peerMayWrite(box, removeTodo, null, { machineId: box })).toBe(false);
+    expect(peerMayWrite(box, note, null, null)).toBe(true);
+    expect(peerMayWrite(box, note, null, { machineId: box })).toBe(true);
+    expect(peerMayWrite(box, note, null, { machineId: other })).toBe(false);
+    expect(peerMayWrite(box, removeNote, null, { machineId: box })).toBe(false);
   });
 
   it("recognizes independent first observations from different peers, not conflicts with local history", () => {

@@ -8,7 +8,7 @@ const errorText = "Storage unavailable: retry after freeing space";
 // Cover every action plus each distinct sub-dispatch, including the default paths.
 const cases = [
   ...["run", "exec", "exec_file", "batch", "index", "fetch", "message", "kill", "remember", "recall", "search", "import", "unknown"].map(action => ({ action })),
-  ...["add", "list", "toggle", "remove", "clear", "sessions", "view"].map(op => ({ action: "todo", op })),
+  ...["add", "update", "record", "block", "pause", "resume", "reopen", "deliver", "abandon", "list", "view", "history", "steps", "evidence", "field"].map(op => ({ action: "ledger", op })),
   ...["list", "distill", "view", "add", "approve", "reject"].map(op => ({ action: "skill", op })),
   ...["pending", "doctor", "stats", "models", "config", "insights", "migrate", "bind", "unbind", "unknown"].map(command => ({ action: "control", command })),
   ...["pending", "status", "forget", "approve", "reject"].map(sub => ({ action: "control", command: "memory", sub })),
@@ -34,6 +34,37 @@ describe.each(cases)("error fallback for $action $command $sub $op", args => {
       expect(out).toContain(errorText);
       expect(out).not.toContain("undefined");
     });
+  }
+});
+
+it.each([false, true])("shows structured Ledger errors instead of an empty page (expanded=%s)", expanded => {
+  const args = { action: "ledger", op: "view", id: "L9" };
+  const message = "Ledger item not found in this session. Check the ID.";
+  const out = body(args, { details: { rows: [] }, content: [{ type: "text", text: message }] }, expanded, theme, true);
+  expect(out).toContain("×");
+  expect(out).toContain(message);
+  expect(out).not.toContain("No results");
+  expect(out).not.toContain("undefined");
+});
+
+it.each([false, true])("replays saved Todo text and redacts session IDs in historical errors (expanded=%s)", expanded => {
+  const args = { action: "todo", op: "view" };
+  const saved = { details: { todos: [{ seq: 1, text: "Ignored reconstructed item", done: false }] },
+    content: [{ type: "text", text: "Saved checklist\n#1: Check the manifest" }] };
+  const replay = body(args, saved, expanded);
+  expect(replay).toContain("Saved checklist");
+  expect(replay).toContain("#1: Check the manifest");
+  expect(replay).not.toContain("Ignored reconstructed item");
+
+  const sessionId = "cbf27a41-b5fc-49ee-b789-a265b40cd235";
+  const message = `session "${sessionId}" not found`;
+  for (const [result, isError] of [
+    [{ details: {}, content: [{ type: "text", text: message }] }, true],
+    [{ details: { error: message }, content: [] }, false],
+  ] as const) {
+    const out = body(args, result, expanded, theme, isError);
+    expect(out).toContain("the selected session not found");
+    expect(out).not.toContain(sessionId);
   }
 });
 
@@ -65,8 +96,8 @@ it.each([
 
 it.each([
   [{ action: "control", command: "config" }, { key: "unset.key", source: "unset" }],
-  [{ action: "todo", op: "remove" }, { seq: 1 }],
-  [{ action: "todo", op: "clear" }, { removed: 0 }],
+  [{ action: "ledger", op: "list", state: "active" }, { rows: [] }],
+  [{ action: "ledger", op: "field", id: "L1", field: "goal" }, { rows: [{ id: "work-one", text: "Check the manifest" }] }],
   [{ action: "batch", commands: [{ code: "first" }, { code: "second" }] }, [{ outcome: "aborted" }, { outcome: "signal", signal: "SIGTERM", exitCode: null }]],
 ])("does not print missing optional fields as undefined (%j)", (args, details) => {
   expect(body(args, { details })).not.toContain("undefined");

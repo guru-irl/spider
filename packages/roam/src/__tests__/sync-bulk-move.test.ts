@@ -36,7 +36,7 @@ it("accepts one bulk artifact for the authorized move store", async () => {
     expect.objectContaining({ ok: false, refusal: expect.objectContaining({ code: "home-conflict" }) }),
   ]);
   f.withPiStores(true, (project, repo) => {
-    expect(project.prepare("SELECT text FROM todos WHERE session_id=?").pluck().all(id)).toEqual(["hub todo"]);
+    expect(project.prepare("SELECT task FROM runs WHERE session_id=? AND id='hub-run'").pluck().all(id)).toEqual(["hub task"]);
     expect(repo.prepare("SELECT uuid FROM memory ORDER BY uuid").pluck().all()).toEqual(["bulk-a", "bulk-b", "bulk-c", "hub-memory"]);
     expect(repo.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=?").pluck().get(mac)).toBe(1);
   });

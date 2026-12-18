@@ -29,9 +29,9 @@ function seedHistory(f: Fixture, childOrigin = mac) {
   expect(seed(id).complete).toBe(false); // The first pass leaves old terminal runs for the next batch.
   expect(seed(id).complete).toBe(true);
   f.project.raw.transaction(() => {
-    f.project.prepare(`INSERT INTO todos(uuid,session_id,seq,text,created_at)
-      VALUES('obsolete',?,2,'remove this',1)`).run(id);
-    f.project.exec("DELETE FROM todos WHERE uuid='obsolete'");
+    f.project.prepare(`INSERT INTO runs(id,session_id,started_at,task,agent,status)
+      VALUES('obsolete',?,2,'remove this','worker','done')`).run(id);
+    f.project.exec("DELETE FROM runs WHERE id='obsolete'");
     f.project.prepare(`INSERT INTO run_events(uuid,run_id,session_id,ts,type)
       VALUES('notice','child',?,1,'completion_delivered'),('usage','child',?,2,'spider_usage_reported')`).run(id, id);
     f.project.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?)
@@ -89,10 +89,10 @@ it("launches from the delivered startup rows without sending project events", as
     const wire = await Promise.race([held.promise, move.then(() => null)]);
     expect(wire, "the move used full sync instead of sending a startup frame").not.toBeNull();
     if (!wire) throw new Error("Missing startup frames");
-    expect(wire.map(row => row.entity).sort()).toEqual(["memory", "runs", "runs", "sessions", "todos", "todos", "todos"]);
+    expect(wire.map(row => row.entity).sort()).toEqual(["memory", "runs", "runs", "runs", "runs", "runs", "sessions"]);
     expect(new Set(wire.filter(row => row.writerSession !== null).map(row => row.writerSession))).toEqual(new Set([id]));
-    expect(wire.filter(row => row.entity === "runs").map(row => row.rowKey).sort()).toEqual(["child", "parent"]);
-    expect(wire.some(row => row.entity === "todos" && row.rowKey === "obsolete" && row.op === "delete")).toBe(true);
+    expect(wire.filter(row => row.entity === "runs").map(row => row.rowKey).sort()).toEqual(["child", "hub-run", "obsolete", "obsolete", "parent"]);
+    expect(wire.some(row => row.entity === "runs" && row.rowKey === "obsolete" && row.op === "delete")).toBe(true);
     expect(await f.runtime.homes.read(id)).toMatchObject({ state: "moving", machineId: mac, epoch: 2 });
     expect(f.launches).toEqual([]);
     f.boxStore(key, db => expect(db.prepare("SELECT id FROM sessions WHERE id=?").get(id)).toBeUndefined());
@@ -107,9 +107,9 @@ it("launches from the delivered startup rows without sending project events", as
   expect(f.calls.some(({ input }) => input.kind === "data" && input.move && input.operation.kind === "import")).toBe(false);
   f.withPiStores(true, (project, repo) => {
     expect(project.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(id)).toBe(mac);
-    expect(project.prepare("SELECT text FROM todos WHERE session_id=?").pluck().all(id)).toEqual(["hub todo"]);
+    expect(project.prepare("SELECT task FROM runs WHERE session_id=? AND id='hub-run'").pluck().all(id)).toEqual(["hub task"]);
     expect(project.prepare("SELECT parent_run_id FROM runs WHERE id='child'").pluck().get()).toBe("parent");
-    expect(project.prepare("SELECT deleted FROM roam_versions WHERE entity='todos' AND row_key='obsolete'").pluck().get()).toBe(1);
+    expect(project.prepare("SELECT deleted FROM roam_versions WHERE entity='runs' AND row_key='obsolete'").pluck().get()).toBe(1);
     expect(project.prepare("SELECT count(*) FROM run_events").pluck().get()).toBe(0);
     expect(repo.prepare("SELECT content FROM memory WHERE uuid='hub-memory'").pluck().get()).toBe("hub memory");
     expect(project.prepare("SELECT count(*) FROM roam_scoped_receipts").pluck().get()).toBe(1);
@@ -167,7 +167,7 @@ it("delivers omitted history later without duplicating scoped changes", async ()
     expect(db.prepare("SELECT count(*) FROM run_events").pluck().get()).toBe(otherEvents + 2);
     const copies = db.prepare("SELECT count(*) FROM roam_changes WHERE change_id=?").pluck();
     expect(proved.map(key => copies.get(key))).toEqual(proved.map(() => 1));
-    expect(db.prepare("SELECT count(*) FROM todos WHERE uuid='obsolete'").pluck().get()).toBe(0);
+    expect(db.prepare("SELECT count(*) FROM runs WHERE id='obsolete'").pluck().get()).toBe(0);
   });
 });
 
@@ -250,7 +250,7 @@ it("rechecks startup evidence on the first Start after a stopped arrival", async
 it.each(["bytes", "rows", "local-run-history"] as const)("falls back once for %s before sending any scoped rows", async limit => {
   const f = await legacyStartupFixture();
   seedHistory(f, limit === "local-run-history" ? destination : mac);
-  if (limit === "bytes") f.project.prepare("UPDATE todos SET text=? WHERE session_id=? AND seq=1").run("x".repeat(256 * 1024), id);
+  if (limit === "bytes") f.project.prepare("UPDATE runs SET task=? WHERE session_id=? AND id='hub-run'").run("x".repeat(256 * 1024), id);
   if (limit === "rows") {
     // Each store fits alone. Together they exceed the row limit, not the byte limit.
     f.repo.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 255)
@@ -288,16 +288,16 @@ function isFullMoveImport(input: Fixture["calls"][number]["input"]): boolean {
   return input.kind === "data" && !!input.move && input.operation.kind === "import";
 }
 
-function addWideTodos(f: Fixture, count: number, width: number) {
+function addWideRuns(f: Fixture, count: number, width: number) {
   f.project.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?)
-    INSERT INTO todos(uuid,session_id,seq,text,created_at)
-    SELECT 'wide-'||i,?,100+i,?,i FROM n`).run(count, id, "x".repeat(width));
+    INSERT INTO runs(id,session_id,started_at,task,agent,status)
+    SELECT 'wide-'||i,?,100+i,?,'worker','done' FROM n`).run(count, id, "x".repeat(width));
 }
 
 it("launches about 1100 startup rows across bounded pages without a full cut", async () => {
   const f = await contextRelocateFixture({ nativeEffects: true, startupRows: true });
   const key = seedHistory(f);
-  addWideTodos(f, 1097, 2250);
+  addWideRuns(f, 1097, 2250);
   const pages: Buffer[] = [];
   const held = deferred<void>(), release = deferred<void>();
   f.hooks(async (input, run) => {
@@ -329,7 +329,7 @@ it("launches about 1100 startup rows across bounded pages without a full cut", a
   expect(f.launches).toEqual([destination]);
   expect(f.calls.some(({ input }) => isFullMoveImport(input))).toBe(false);
   f.withPiStores(true, db => {
-    expect(db.prepare("SELECT count(*) FROM todos WHERE session_id=?").pluck().get(id)).toBe(1098);
+    expect(db.prepare("SELECT count(*) FROM runs WHERE session_id=? AND (id='hub-run' OR id LIKE 'wide-%')").pluck().get(id)).toBe(1098);
     expect(db.prepare("SELECT count(*) FROM run_events").pluck().get()).toBe(0);
   });
 });
@@ -356,7 +356,7 @@ it("falls back once above the combined paged row cap, before offering any pages"
 it.each(["dropped", "repeated", "reordered"] as const)("does not authorize launch with a %s startup page", async fault => {
   const f = await contextRelocateFixture({ startupRows: true });
   const key = seedHistory(f);
-  addWideTodos(f, 1, 300 * 1024);
+  addWideRuns(f, 1, 300 * 1024);
   let first: unknown, reordered: unknown;
   f.hooks(async (input, run) => {
     if (String(input.kind) !== "startup-rows-page") return run();
@@ -384,7 +384,7 @@ it.each(["dropped", "repeated", "reordered"] as const)("does not authorize launc
 it("stages a repeated page once and applies the complete set once", async () => {
   const f = await contextRelocateFixture({ startupRows: true });
   const key = seedHistory(f);
-  addWideTodos(f, 1, 300 * 1024);
+  addWideRuns(f, 1, 300 * 1024);
   let repeated = false;
   f.hooks(async (input, run) => {
     const reply = await run();
@@ -401,13 +401,13 @@ it("stages a repeated page once and applies the complete set once", async () => 
   expect(repeated).toBe(true);
   expect(f.launches).toEqual([destination]);
   f.withPiStores(true, db => {
-    expect(db.prepare("SELECT count(*) FROM roam_changes WHERE entity='todos' AND row_key='wide-1'").pluck().get()).toBe(1);
+    expect(db.prepare("SELECT count(*) FROM roam_changes WHERE entity='runs' AND row_key='wide-1'").pluck().get()).toBe(1);
     expect(db.prepare("SELECT count(*) FROM roam_scoped_receipts").pluck().get()).toBe(1);
   });
 });
 
 async function installStartupPrefix(f: Fixture, key: StoreKey) {
-  const through = f.project.prepare("SELECT max(seq) FROM roam_changes WHERE writer_session=? AND entity IN ('sessions','runs','todos')")
+  const through = f.project.prepare("SELECT max(seq) FROM roam_changes WHERE writer_session=? AND entity IN ('sessions','runs')")
     .pluck().get(id) as number;
   const stores = createStorePort(f.config, f.hub.db);
   try {

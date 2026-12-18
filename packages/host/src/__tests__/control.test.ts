@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDbAt, setGlobalDbPathForTests, paths, assertTestConfigPath } from "@spider/db-core";
-import { controlDoctor, controlConfig } from "../control";
+import { configValues, controlDoctor, controlConfig } from "../control";
 import { applyConfigEdit } from "../control/config-cmd";
 
 vi.mock("node:fs", async importOriginal => {
@@ -44,6 +44,34 @@ describe("control doctor", () => {
 });
 
 describe("control config", () => {
+  it("treats the retired status reminder interval as an inert unknown key", () => {
+    const globalRoot = join(scratch, "global");
+    const localRoot = join(scratch, "local");
+    mkdirSync(globalRoot, { recursive: true });
+    mkdirSync(localRoot, { recursive: true });
+    const key = "decisions.statusNudgeMinutes";
+    const empty = configValues(scratch, localRoot, globalRoot);
+    expect(empty.config[key]).toBeUndefined();
+    expect(empty.sources[key]).toBeUndefined();
+
+    const file = join(localRoot, "config.json");
+    const original = JSON.stringify({ [key]: -1 });
+    writeFileSync(file, original);
+    const legacy = configValues(scratch, localRoot, globalRoot);
+    expect(legacy.config[key]).toBe(-1);
+    expect(legacy.sources[key]).toBe("local");
+    expect(legacy.errors).toEqual([]);
+    expect(readFileSync(file, "utf8")).toBe(original);
+
+    const previous = paths.globalRoot;
+    const project = { stateRoot: localRoot } as Parameters<typeof configValues>[0];
+    paths.globalRoot = globalRoot;
+    try {
+      expect(() => controlConfig("set", project, key, 0, "global")).not.toThrow();
+      expect(JSON.parse(readFileSync(join(globalRoot, "config.json"), "utf8"))[key]).toBe(0);
+    } finally { paths.globalRoot = previous; }
+  });
+
   it("refuses a malformed global file without changing any bytes", () => {
     const dir = configFixture("bad-global");
     const previous = paths.globalRoot;

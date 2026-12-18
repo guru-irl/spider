@@ -25,7 +25,7 @@ vi.mock("node:child_process", async importOriginal => {
 });
 vi.mock("@spider/models", async importOriginal => {
   const actual = await importOriginal<typeof import("@spider/models")>();
-  return { ...actual, async complete() { fixture.calls++; return '{"memory":[],"todos":[],"skills":[]}'; } };
+  return { ...actual, async complete() { fixture.calls++; return '{"memory":[],"skills":[]}'; } };
 });
 let root: string;
 let shutdown: (() => Promise<void>) | undefined;
@@ -36,7 +36,7 @@ beforeEach(() => {
   vi.stubEnv("GIT_CEILING_DIRECTORIES", paths.globalRoot);
   setGlobalDbPathForTests(join(root, "global.db"));
   controlConfig("set", root, "embeddings.drain", false);
-  for (const name of ["runMemoryTodo", "todoMemory", "learning", "consolidation", "insights"]) controlConfig("set", root, `organism.passes.${name}`, false);
+  for (const name of ["runMemory", "completedWorkMemory", "learning", "consolidation", "insights"]) controlConfig("set", root, `organism.passes.${name}`, false);
   controlConfig("set", root, "skills.curator.enabled", false);
 });
 afterEach(async () => {
@@ -46,7 +46,10 @@ afterEach(async () => {
 it("keeps the ready embedder for shutdown reflection, then terminates it without respawning", async () => {
   const hooks = new Map<string, Array<(...args: any[]) => unknown>>();
   const pi = { registerTool() {}, registerCommand() {}, registerMessageRenderer() {}, appendEntry() {},
-    on(name: string, fn: (...args: any[]) => unknown) { hooks.set(name, [...hooks.get(name) ?? [], fn]); } };
+    on(name: string, fn: (...args: any[]) => unknown) {
+      hooks.set(name, [...hooks.get(name) ?? [], fn]);
+      return () => { hooks.set(name, (hooks.get(name) ?? []).filter(handler => handler !== fn)); };
+    } };
   const model = { provider: "github-copilot", id: "gpt-6-luna", name: "fixture", reasoning: true, input: ["text"], contextWindow: 100000, maxTokens: 4096,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, api: "openai-responses" };
   const entries = [{ type: "message", id: "user", timestamp: new Date().toISOString(), message: { role: "user", content: "fixture shutdown input", timestamp: Date.now() } }];

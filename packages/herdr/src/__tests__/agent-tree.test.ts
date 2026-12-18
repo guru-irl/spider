@@ -10,9 +10,9 @@ import type { AgentTerminal } from '../../assets/agents/children.js';
 import { createHerdrHarness } from './testutil.js';
 const contract = HerdrLabelContract;
 function feed(owner: SessionFeed['owner'] = { sessionId: 'session', generation: 'generation', terminal: { address: 'agent', terminalId: 'agent', coreId: 'core', socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', name: 'Main agent', sessionFile: null } as SessionFeed['owner']): SessionFeed {
-  return { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 2000, owner, lifecycle: 'live', placement: null,
+  return { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 2000, owner, lifecycle: 'live', placement: null,
     status: { native: 'working', effective: 'working', message: null }, runs: { rows: [{ id: 'run' as RunId, ownerSessionId: owner.sessionId, name: 'Builder', status: 'running', childMode: 'rpc', canSteer: true, viewer: null, startedAt: 1000, finishedAt: null, result: null }], total: 1, truncated: false },
-    todos: { rows: [], total: 0, truncated: false }, triggers: [], approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/cap' },
+    ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/cap' },
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' } } as SessionFeed;
 }
 function terminal(address: string, kind: string, extra: Record<string, string> = {}): AgentTerminal {

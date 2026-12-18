@@ -5,7 +5,7 @@ describe("organism types", () => {
   it("emptyResult is a zeroed DigestResult", () => {
     const r = emptyResult();
     expect(r.memory).toEqual([]);
-    expect(r.todos).toEqual([]);
+    expect(r).not.toHaveProperty("todos");
     expect(r.skills).toEqual([]);
   });
 });

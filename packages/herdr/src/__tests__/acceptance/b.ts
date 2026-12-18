@@ -74,9 +74,9 @@ export async function acceptanceB(h: HerdrHarness): Promise<void> {
     const client = createSessionIpcClient(endpoint.descriptor);
     try {
       expect(await client.ping()).toMatchObject({ ok: true, op: 'ping', status: { native: 'done', effective: 'done' } });
-      const feed: SessionFeed = { version: 1, sessionId: current.sessionId, generation: current.generation, revision: 1, updatedAt: Date.now(), owner: current, placement: null, lifecycle: 'live',
+      const feed: SessionFeed = { version: 2, sessionId: current.sessionId, generation: current.generation, revision: 1, updatedAt: Date.now(), owner: current, placement: null, lifecycle: 'live',
         status: { native: reporter.currentStatus().state, effective: Reflect.get(terminal, 'programStatus').state, message: Reflect.get(terminal, 'programStatus').message },
-        runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+        runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
         pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture has no counter' }, approvals: [], notifications: [],
         ipc: { address: endpoint.descriptor.address, capabilityFile: endpoint.descriptor.capabilityFile }, errors: [] };
       const feedRoot = join(h.directories.global, 'herdr'); await publishSessionFeed(feedRoot, feed);

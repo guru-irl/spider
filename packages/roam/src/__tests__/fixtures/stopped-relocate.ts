@@ -243,7 +243,7 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
     project.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('unrelated',1,?)").run(mac);
     project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('unrelated',1,'active')").run();
     project.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('unrelated-run','unrelated','worker','running')").run();
-    project.prepare("INSERT INTO todos(session_id,seq,text,created_at) VALUES (?,1,'hub todo',1)").run(id);
+    project.prepare("INSERT INTO runs(session_id,id,agent,status,task) VALUES (?,'hub-run','worker','cancelled','hub task')").run(id);
     repo.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('hub-memory','fixture','hub memory',1)").run();
   }
 

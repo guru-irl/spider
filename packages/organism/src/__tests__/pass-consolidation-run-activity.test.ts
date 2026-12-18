@@ -33,7 +33,7 @@ const bundle: DigestBundle = {
   runs: [],
   runEvents: [],
   events: [],
-  todos: [],
+  completedWork: [],
   transcript: [],
 };
 
@@ -85,7 +85,7 @@ describe("consolidationPass — F2-secondary: run activity must reach the prompt
     const model: DigestModel = { complete: async () => { called = true; return "{}"; } };
     const r = await consolidationPass({ ...bundle, transcript: [], runs: [] }, model);
     expect(called).toBe(false);
-    expect(r).toEqual({ memory: [], todos: [], skills: [] });
+    expect(r).toEqual({ memory: [], skills: [] });
   });
 
   it("prefers the real transcript verbatim when one is present (no behavior change on the happy path)", async () => {

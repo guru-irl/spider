@@ -12,7 +12,7 @@ it('shares the registered loop handler with the triggers view', async () => {
   const ctx = { cwd: process.cwd(), mode: 'tui', hasUI: true, isIdle: () => true, sessionManager: { getSessionId: () => 'fixture', getEntries: () => [] }, ui: { notify(text: string) { notifications.push(text); } } } as unknown as ExtensionContext;
   try {
     expect(registration.handler).toBe(commands.get('loop')!.handler);
-    const views = createHerdrViews({ agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: registration });
+    const views = createHerdrViews({ agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: registration });
     await commands.get('loop')!.handler('', ctx);
     await views.triggers(ctx);
     expect(notifications).toHaveLength(2);

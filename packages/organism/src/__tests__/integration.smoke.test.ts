@@ -16,7 +16,7 @@ import type { DigestModel } from "../types.js";
 const DAY = 86_400_000;
 
 // Only consolidation's system prompt contains "summary". Every other pass gets
-// the memory/todo/skill branch. See task-15 brief for the exact shape.
+// the memory/skill branch. See task-15 brief for the exact shape.
 const fakeModel: DigestModel = {
   complete: async (system) =>
     system.includes("selfName")
@@ -26,8 +26,6 @@ const fakeModel: DigestModel = {
             { category: "insight", content: "prefers small PRs", scope: "repo", justification: "Durable repo-specific practice useful to future agents.", evidence: "packages/organism/src/passes/learning.ts:1" },
             { category: "convention", content: "uses PKCE for auth", scope: "repo", justification: "Durable repo-specific practice useful to future agents.", evidence: "packages/organism/src/passes/learning.ts:1" },
           ],
-          todos: [{ text: "Add a regression case for the callback to catch missing state." },
-            { text: "Add a regression case for the callback to catch missing state." }],
           skills: [{ name: "auth-flow", category: "security", body: finalSkillBody("auth-flow", "Use PKCE.") }],
         }),
 };
@@ -51,7 +49,7 @@ function fixture() {
   return { root, db, repoDb, globalDb };
 }
 
-/** Seed one session's activity: run, run_event, tracked event, completed todo. */
+/** Seed one session's activity: run, run_event, tracked event. */
 function seedSession(db: Db, sessionId: string): void {
   db.prepare(`INSERT INTO sessions (id, reason, started_at) VALUES (?, 'shutdown', 1)`).run(sessionId);
   db.prepare(`INSERT INTO runs (id, session_id, agent, status) VALUES (?, ?, 'worker', 'done')`).run(
@@ -64,9 +62,7 @@ function seedSession(db: Db, sessionId: string): void {
   db.prepare(
     `INSERT INTO events (session_id, ts, phase, tool, description) VALUES (?, 3, 'after', 'exec', 'applied PKCE auth flow')`
   ).run(sessionId);
-  db.prepare(
-    `INSERT INTO todos (session_id, seq, text, done, created_at) VALUES (?, 1, 'wire up PKCE', 1, 4)`
-  ).run(sessionId);
+
 }
 
 function writeTranscript(root: string, sessionId: string): string {
@@ -90,7 +86,7 @@ function makeWorker(ctx: ReturnType<typeof fixture>, overrides?: Partial<WorkerD
     getEmbedder: async () => null,
     makeModel: () => fakeModel,
     skillReview: newSkillReview,
-    todoReview: { reviewer: async () => ({ verdict: "add", reason: "New follow-up" }) },
+    readCompletedWork: () => ["wire up PKCE"],
     org: ORGANISM_DEFAULTS,
     curator: CURATOR_DEFAULTS,
     ...overrides,
@@ -113,11 +109,6 @@ describe("Phase-6 integration smoke", () => {
     // The learning pass staged at least one skill candidate.
     expect(ctx.repoDb.prepare("SELECT count(*) n FROM skill_review_queue").get()).toEqual({ n: 1 });
 
-    expect(summary.todosAdded).toBe(1);
-    expect(ctx.db.prepare("SELECT text FROM todos WHERE session_id='s1' AND done=0").all()).toEqual([
-      { text: "Add a regression case for the callback to catch missing state." },
-    ]);
-
     // Consolidation self-named the session.
     const row = ctx.db.prepare("SELECT name FROM sessions WHERE id = 's1'").get() as { name: string };
     expect(row.name).toBe("auth-refactor");
@@ -133,8 +124,6 @@ describe("Phase-6 integration smoke", () => {
 
     expect(capped.memoryStaged + capped.skillsStaged).toBeLessThanOrEqual(2);
     expect(capped.dropped).toBeGreaterThan(0);
-    expect(capped.todoReviewDropped).toBeUndefined();
-    expect(capped.todosAdded).toBe(1);
   });
 
   it("(C) curator decays idle skills, never touching pinned/protected", async () => {

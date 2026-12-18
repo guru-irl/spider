@@ -29,7 +29,7 @@ const setup = (skillReview: object = {}) => {
 
 it("learner keeps an offline review queued with its reason and budget intact", async () => {
   const deps = setup({ reviewer: async () => { throw Error("model offline"); } });
-  const result = await applyDigest(deps, { memory: [], todos: [], skills: [{ name: "tracking-writers", body: body("tracking-writers") }] }, { max: 5, used: 0 });
+  const result = await applyDigest(deps, { memory: [], skills: [{ name: "tracking-writers", body: body("tracking-writers") }] }, { max: 5, used: 0 });
   expect(result).toMatchObject({ skillsQueued: 1, skillsStaged: 0, rejected: 0 });
   await runSkillReviewQueue(ctx.repoDb, deps.skillReview);
   expect(deps.skills.list()).toHaveLength(0);
@@ -38,7 +38,7 @@ it("learner keeps an offline review queued with its reason and budget intact", a
 
 it("learner counts each rejection verdict without reserving the name", async () => {
   const deps = setup({ reviewer: async () => '{"verdict":"not_durable","reason":"one task"}' });
-  const result = await applyDigest(deps, { memory: [], todos: [], skills: [{ name: "tracking-writers", body: body("tracking-writers") }] }, { max: 5, used: 0 });
+  const result = await applyDigest(deps, { memory: [], skills: [{ name: "tracking-writers", body: body("tracking-writers") }] }, { max: 5, used: 0 });
   expect(result.skillsQueued).toBe(1); await runSkillReviewQueue(ctx.repoDb, deps.skillReview);
   expect(ctx.repoDb.prepare("SELECT verdict FROM skill_review_results").get()).toEqual({ verdict: "not_durable" }); expect(deps.skills.get("tracking-writers")).toBeUndefined();
 });
@@ -65,7 +65,7 @@ it("agent add returns the semantic verdict and reason to the calling agent", asy
 it("applies the skill cap AFTER deterministic checks, with counted drops and no extra model calls", async () => {
   const reviewer = vi.fn(async () => '{"verdict":"new","reason":"reusable"}');
   const deps = setup({ reviewer });
-  const result = await applyDigest({ ...deps, maxSkillProposals: 1 }, { memory: [], todos: [], skills: [
+  const result = await applyDigest({ ...deps, maxSkillProposals: 1 }, { memory: [], skills: [
     { name: "bad/name", body: "x" }, { name: "first-skill", body: body("first-skill") }, { name: "second-skill", body: body("second-skill") },
   ] }, { max: 10, used: 0 });
   expect(result).toMatchObject({ skillsQueued: 1, skillsStaged: 0, rejected: 1, dropped: 1, skillCapDropped: 1 });
@@ -91,11 +91,11 @@ it("worker queues reviews, forwards the cap and persists queued counts in the dr
   try {
     const worker = new OrganismWorker({ ...deps, globalDb,
       getEmbedder: async () => null,
-      makeModel: () => ({ complete: async system => { learnerPrompt = system; return JSON.stringify({ memory: [], todos: [], skills: [
+      makeModel: () => ({ complete: async system => { learnerPrompt = system; return JSON.stringify({ memory: [], skills: [
         { name: "first-skill", body: body("first-skill") }, { name: "second-skill", body: body("second-skill") },
       ] }); } }),
       skillReview: { reviewer: async () => { throw Error("worker reviewer unavailable"); } },
-      org: { ...ORGANISM_DEFAULTS, maxSkillProposals: 1, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, maxSkillProposals: 1, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
       curator: CURATOR_DEFAULTS,
     });
     const summary = await worker.runDrain("s1", "shutdown", { transcript: [{ role: "user", content: "Reusable technique" }] });
@@ -127,7 +127,7 @@ it("counts learner task-artifact and malformed proposals at the shared gate inst
     { name: " spaced-name ", body: "\n" + body("spaced-name") },
     { name: "empty-body", body: "" },
   ];
-  const result = await learningPass({ sessionId: "s1", reason: "shutdown", runs: [], runEvents: [], events: [], todos: [], transcript: [{ role: "user", content: "Task artifact" }] }, { complete: async () => JSON.stringify({ memory: [], todos: [], skills: proposals }) });
+  const result = await learningPass({ sessionId: "s1", reason: "shutdown", runs: [], runEvents: [], events: [], completedWork: [], transcript: [{ role: "user", content: "Task artifact" }] }, { complete: async () => JSON.stringify({ memory: [], skills: proposals }) });
   const summary = await applyDigest(deps, result, { max: 10, used: 0 });
   expect(summary).toMatchObject({ skillsStaged: 0, skillsQueued: 1, rejected: 2, skillsRejected: { deterministic_failure: 2 } });
 });

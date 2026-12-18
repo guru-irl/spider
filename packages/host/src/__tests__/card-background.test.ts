@@ -189,7 +189,7 @@ describe("card background through the right edge", () => {
   it.each([30, 47, 80])("paints run, search, and organism cards at width %i", (width) => {
     const run = toolBox("run", {}, { run: { status: "done", name: "worker", task: "long ".repeat(80), result: "output ".repeat(80) } }).render(width);
     const search = toolBox("search", {}, [{ title: "title ".repeat(80), kind: "content", snippet: "snippet ".repeat(80) }]).render(width);
-    const report = { status: "partial", memoryStaged: 0, skillsStaged: 0, todosAdded: 0, errors: [{ phase: "store", message: "error ".repeat(80) }], modelCalls: 0, reason: "done", startedAt: 0, finishedAt: 1 };
+    const report = { status: "partial", memoryStaged: 0, skillsStaged: 0, errors: [{ phase: "store", message: "error ".repeat(80) }], modelCalls: 0, reason: "done", startedAt: 0, finishedAt: 1 };
     const organism = renderOrganismEntry({ data: report }, {}, theme).render(width);
     for (const rows of [run, search, organism]) {
       expect(rows.some((row) => row.includes("…"))).toBe(true);

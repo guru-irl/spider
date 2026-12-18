@@ -69,8 +69,8 @@ describe("roaming schema migration", () => {
       try {
         migrate(fresh, scope, { machineId: MACHINE, globalRoot: root });
         migrate(old, scope, { machineId: MACHINE, globalRoot: root });
-        expect(fresh.pragma("user_version")).toBe(14);
-        expect(old.pragma("user_version")).toBe(14);
+        expect(fresh.pragma("user_version")).toBe(15);
+        expect(old.pragma("user_version")).toBe(15);
         expect(layout(old)).toEqual(layout(fresh));
         const tables = (fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(row => row.name);
         for (const name of ["roam_meta", "roam_changes", "roam_versions", "roam_cursors", "roam_receipts"]) expect(tables).toContain(name);
@@ -110,7 +110,7 @@ describe("roaming schema migration", () => {
       try {
         migrate(db, scope, { machineId: MACHINE, globalRoot: root });
         const plan = (sql: string) => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>).map(row => row.detail).join(" ");
-        expect(plan("SELECT 1 FROM roam_changes WHERE entity = 'todos' AND row_key = 'key'"))
+        expect(plan("SELECT 1 FROM roam_changes WHERE entity = 'ledger_work' AND row_key = 'key'"))
           .toContain("idx_roam_changes_entity_row_key");
         if (scope === "worktree") {
           expect(plan("SELECT id FROM runs WHERE session_id = 'session' ORDER BY rowid"))
@@ -136,7 +136,7 @@ describe("roaming schema migration", () => {
       expect(second.storeKey).toBe("global");
       expect(repo.storeKey).toBe("repo:fixture-repo");
       expect(worktree.storeKey).toBe("worktree:fixture-repo:fixture-workspace");
-      expect(first.db.pragma("user_version")).toBe(14);
+      expect(first.db.pragma("user_version")).toBe(15);
       expect(first.db.prepare("SELECT machine_id, store_key, capture_enabled FROM roam_meta").get()).toEqual({ machine_id: MACHINE, store_key: "global", capture_enabled: 0 });
       expect(second.db.prepare("SELECT machine_id FROM roam_meta").get()).toEqual({ machine_id: "22222222-2222-4222-8222-222222222222" });
       expect(first.db.prepare("SELECT stream_id FROM roam_meta").get()).not.toEqual(second.db.prepare("SELECT stream_id FROM roam_meta").get());
@@ -146,70 +146,16 @@ describe("roaming schema migration", () => {
     expect(existsSync(root)).toBe(false);
   }, 5000);
 
-  it("backfill preserves integer IDs and FTS rowids", () => {
-    const root = fixtureRoot();
-    const db = oldDb(root, "worktree");
+  it("converts duplicate historical sequences into distinct open work", () => {
+    const root = fixtureRoot(), db = oldDb(root, "worktree");
     try {
-      db.exec(`
-        INSERT INTO sessions (id, started_at) VALUES ('session-a', 1);
-        INSERT INTO runs (id, session_id, agent, status) VALUES ('run-a', 'session-a', 'worker', 'done');
-        INSERT INTO todos (id, session_id, seq, text, created_at) VALUES (37, 'session-a', 1, 'visible sentinel', 1);
-        INSERT INTO todos_fts (rowid, text) VALUES (37, 'visible sentinel');
-        INSERT INTO run_events (id, run_id, session_id, ts, type) VALUES (91, 'run-a', 'session-a', 1, 'created');
-      `);
-      const beforeIds = {
-        todo: db.prepare("SELECT id FROM todos").all(),
-        event: db.prepare("SELECT id FROM run_events").all(),
-      };
-      const beforeFtsRowids = db.prepare("SELECT rowid FROM todos_fts WHERE todos_fts MATCH 'sentinel'").all();
-      migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
-      const afterIds = {
-        todo: db.prepare("SELECT id FROM todos").all(),
-        event: db.prepare("SELECT id FROM run_events").all(),
-      };
-      const afterFtsRowids = db.prepare("SELECT rowid FROM todos_fts WHERE todos_fts MATCH 'sentinel'").all();
-      expect(beforeIds).toEqual({ todo: [{ id: 37 }], event: [{ id: 91 }] });
-      expect(afterIds).toEqual(beforeIds);
-      expect(afterFtsRowids).toEqual(beforeFtsRowids);
-      expect(afterFtsRowids).toEqual([{ rowid: 37 }]);
-      expect(db.prepare("SELECT origin_machine FROM sessions WHERE id = 'session-a'").get()).toEqual({ origin_machine: MACHINE });
-      expect(db.prepare("SELECT origin_machine FROM runs WHERE id = 'run-a'").get()).toEqual({ origin_machine: MACHINE });
-      expect((db.prepare("SELECT uuid FROM todos WHERE id = 37").get() as { uuid: string }).uuid).toEqual(expect.stringMatching(/^[0-9a-f]{32}$/));
-      expect((db.prepare("SELECT uuid FROM run_events WHERE id = 91").get() as { uuid: string }).uuid).toEqual(expect.stringMatching(/^[0-9a-f]{32}$/));
+      db.exec(`INSERT INTO todos (id, session_id, seq, text, created_at) VALUES
+        (17, 'session-a', 1, 'first', 1), (29, 'session-a', 1, 'second', 1)`);
+      migrate(db, "worktree", { machineId: MACHINE, globalRoot: root, projectKey: root });
+      expect(db.prepare("SELECT goal FROM ledger_work ORDER BY goal").pluck().all()).toEqual(["first", "second"]);
+      expect(db.prepare("SELECT roamable,problem FROM roam_meta").get()).toEqual({ roamable: 1, problem: null });
     } finally { db.close(); }
-  }, 5000);
-
-  it("duplicate sequences disable only roaming", () => {
-    const root = fixtureRoot();
-    const db = oldDb(root, "worktree");
-    try {
-      db.exec(`
-        INSERT INTO todos (id, session_id, seq, text, created_at) VALUES (17, 'session-a', 1, 'first', 1);
-        INSERT INTO todos (id, session_id, seq, text, created_at) VALUES (29, 'session-a', 1, 'second', 1);
-        INSERT INTO todos (id, session_id, seq, text, created_at) VALUES (41, 'session-b', 2, 'third', 1);
-        INSERT INTO todos (id, session_id, seq, text, created_at) VALUES (43, 'session-b', 2, 'fourth', 1);
-      `);
-      expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).not.toThrow();
-      const meta = db.prepare("SELECT roamable, problem FROM roam_meta").get() as { roamable: number; problem: string };
-      expect(meta).toMatchObject({ roamable: 0 });
-      expect(meta.problem).toContain("17");
-      expect(meta.problem).toContain("29");
-      expect(meta.problem).toContain("41");
-      expect(meta.problem).toContain("43");
-      expect(meta.problem).not.toContain("session-a");
-      expect(meta.problem).not.toContain("session-b");
-      expect(meta.problem).not.toContain("first");
-      expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_todos_session_seq'").get()).toBeUndefined();
-      expect(() => db.prepare("INSERT INTO todos (session_id, seq, text, created_at) VALUES ('session-a', 2, 'still writable', 2)").run()).not.toThrow();
-      expect(db.prepare("SELECT id, seq, text FROM todos ORDER BY id").all()).toEqual([
-        { id: 17, seq: 1, text: "first" },
-        { id: 29, seq: 1, text: "second" },
-        { id: 41, seq: 2, text: "third" },
-        { id: 43, seq: 2, text: "fourth" },
-        { id: 44, seq: 2, text: "still writable" },
-      ]);
-    } finally { db.close(); }
-  }, 5000);
+  });
 
   it("opens a current store without a write while another connection holds the writer", () => {
     const root = fixtureRoot();
@@ -228,7 +174,7 @@ describe("roaming schema migration", () => {
       });
       expect(() => migrate(noRetry, "worktree", { machineId: MACHINE, globalRoot: root })).not.toThrow();
       expect(opened.prepare("SELECT total_changes() AS n").get()).toEqual({ n: 0 });
-      expect(opened.pragma("user_version")).toBe(14);
+      expect(opened.pragma("user_version")).toBe(15);
     } finally {
       opened?.close();
       writer.exec("ROLLBACK");
@@ -286,10 +232,10 @@ describe("roaming schema migration", () => {
         child.on("error", error => { clearTimeout(timeout); reject(error); });
       });
       migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
-      db.exec("INSERT INTO todos (session_id, seq, text, created_at) VALUES ('ordinary', 1, 'after migration', 1)");
+      db.exec("INSERT INTO run_events (session_id, ts, type, tool) VALUES ('ordinary', 1, 'after migration', 1)");
       child.stdin.end("x");
       expect(await closed, errors).toEqual({ code: 0, signal: null });
-      expect(db.prepare("SELECT uuid FROM todos WHERE session_id = 'ordinary'").get()).toEqual({ uuid: expect.stringMatching(/^[0-9a-f]{32}$/) });
+      expect(db.prepare("SELECT uuid FROM run_events WHERE session_id = 'ordinary'").get()).toEqual({ uuid: expect.stringMatching(/^[0-9a-f]{32}$/) });
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       db.close();
@@ -352,7 +298,7 @@ describe("roaming schema migration", () => {
       const results = await Promise.all(finished);
       expect(results.map(result => result.code), results.map(result => result.err).join("\n")).toEqual([0, 0]);
       expect(JSON.parse(results[0].out.trim().split("\n").at(-1)!)).toEqual(JSON.parse(results[1].out.trim().split("\n").at(-1)!));
-      expect(db.pragma("user_version")).toBe(14);
+      expect(db.pragma("user_version")).toBe(15);
       expect(db.prepare("SELECT count(*) AS n FROM roam_meta").get()).toEqual({ n: 1 });
       const directory = join(root, "roam", "backups");
       const backups = readdirSync(directory).filter(name => name.endsWith(".db"));
@@ -373,7 +319,7 @@ describe("roaming schema migration", () => {
       migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
       db.exec(`
         UPDATE roam_meta SET capture_enabled = 1;
-        CREATE TRIGGER roam_unexpected AFTER INSERT ON todos BEGIN SELECT 1; END;
+        CREATE TRIGGER roam_unexpected AFTER INSERT ON run_events BEGIN SELECT 1; END;
       `);
     } finally { db.close(); }
     let reopened: Db | undefined;
@@ -386,7 +332,7 @@ describe("roaming schema migration", () => {
       const { validateRoamLayout } = await import("../roam/layout");
       expect(validateRoamLayout(store, "worktree")).toEqual({ captureSafe: false, diagnostic: expect.stringMatching(/trigger/i) });
       expect(store.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'roam_unexpected'").get()).toEqual({ name: "roam_unexpected" });
-      expect(() => store.prepare("INSERT INTO todos (session_id, seq, text, created_at) VALUES ('ordinary', 1, 'usable', 1)").run()).not.toThrow();
+      expect(() => store.prepare("INSERT INTO run_events (session_id, ts, type, tool) VALUES ('ordinary', 1, 'usable', 1)").run()).not.toThrow();
     } finally { reopened?.close(); }
   }, 5000);
 
@@ -423,7 +369,7 @@ describe("roaming schema migration", () => {
       migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
       db.exec("DROP TRIGGER roam_sessions_capture_ai; DROP TRIGGER roam_sessions_capture_au; ALTER TABLE sessions DROP COLUMN name");
       expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/sessions.*name|name.*sessions/i);
-      expect(db.pragma("user_version")).toBe(14);
+      expect(db.pragma("user_version")).toBe(15);
     } finally { db.close(); }
     expect(() => openDbAt(join(root, "worktree-old.db"), "worktree")).toThrow(/sessions.*name|name.*sessions/i);
   }, 5000);
@@ -468,8 +414,8 @@ describe("roaming schema migration", () => {
     const db = oldDb(root, "worktree");
     try {
       migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
-      db.exec("DROP INDEX idx_todos_uuid; CREATE UNIQUE INDEX idx_todos_uuid ON todos(uuid COLLATE NOCASE)");
-      expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/idx_todos_uuid/);
+      db.exec("DROP INDEX idx_run_events_uuid; CREATE UNIQUE INDEX idx_run_events_uuid ON run_events(uuid COLLATE NOCASE)");
+      expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/idx_run_events_uuid/);
     } finally { db.close(); }
   }, 5000);
 
@@ -485,50 +431,6 @@ describe("roaming schema migration", () => {
       db.exec("DROP TRIGGER roam_meta_clock_bu");
       db.exec(`UPDATE roam_meta SET ${assignment}`);
       expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/invalid.*roam|roam.*invalid/i);
-    } finally { db.close(); }
-  }, 5000);
-
-  it("requires explicit repair after a diagnosed duplicate sequence", async () => {
-    const root = fixtureRoot();
-    const db = oldDb(root, "worktree");
-    try {
-      db.exec(`
-        INSERT INTO todos (id, session_id, seq, text, created_at) VALUES (17, 'session-a', 1, 'first', 1);
-        INSERT INTO todos (id, session_id, seq, text, created_at) VALUES (29, 'session-a', 1, 'second', 1);
-      `);
-      migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
-      const core = await import("../index");
-      expect(typeof core.validateRoamLayout).toBe("function");
-      expect(typeof core.repairTodoSequenceIndex).toBe("function");
-      expect(() => core.repairTodoSequenceIndex(db)).toThrow();
-      expect(db.prepare("SELECT roamable FROM roam_meta").get()).toEqual({ roamable: 0 });
-      db.exec("DELETE FROM todos WHERE id = 29");
-      core.validateRoamLayout(db, "worktree");
-      expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'idx_todos_session_seq'").get()).toBeUndefined();
-      expect(db.prepare("SELECT roamable FROM roam_meta").get()).toEqual({ roamable: 0 });
-      core.repairTodoSequenceIndex(db);
-      expect(db.prepare("SELECT roamable, problem FROM roam_meta").get()).toEqual({ roamable: 1, problem: null });
-      expect(() => db.prepare("INSERT INTO todos (session_id, seq, text, created_at) VALUES ('session-a', 1, 'duplicate', 1)").run()).toThrow(/unique/i);
-    } finally { db.close(); }
-  }, 5000);
-
-  it("a missing sequence index without a diagnosis is corruption", () => {
-    const root = fixtureRoot();
-    const db = oldDb(root, "worktree");
-    try {
-      migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
-      db.exec("DROP INDEX idx_todos_session_seq");
-      expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/idx_todos_session_seq/);
-    } finally { db.close(); }
-  }, 5000);
-
-  it("a wrong todo uniqueness index refuses open", () => {
-    const root = fixtureRoot();
-    const db = oldDb(root, "worktree");
-    try {
-      migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
-      db.exec("DROP INDEX idx_todos_session_seq; CREATE INDEX idx_todos_session_seq ON todos(seq, session_id)");
-      expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/idx_todos_session_seq/);
     } finally { db.close(); }
   }, 5000);
 
@@ -554,7 +456,7 @@ describe("roaming schema migration", () => {
     const globalRoot = join(root, "new-root");
     try {
       expect(() => migrate(db, "global", { machineId: MACHINE, globalRoot })).not.toThrow();
-      expect(db.pragma("user_version")).toBe(14);
+      expect(db.pragma("user_version")).toBe(15);
       expect(lstatSync(globalRoot).mode & 0o777).toBe(0o700);
       expect(lstatSync(join(globalRoot, "roam", "backups")).mode & 0o777).toBe(0o700);
       expect(readdirSync(join(globalRoot, "roam", "backups")).filter(name => name.endsWith(".db"))).toHaveLength(1);
@@ -581,7 +483,7 @@ describe("roaming schema migration", () => {
       vi.resetModules();
       const second = await import("../migrate");
       expect(() => second.migrate(db, "global", { machineId: MACHINE, globalRoot: root })).not.toThrow();
-      expect(db.pragma("user_version")).toBe(14);
+      expect(db.pragma("user_version")).toBe(15);
     } finally {
       vi.doUnmock("node:fs");
       vi.resetModules();
@@ -628,7 +530,7 @@ describe("roaming schema migration", () => {
     const db = oldDb(root, "global");
     try {
       expect(() => migrate(db, "global", { machineId: MACHINE, globalRoot: alias })).not.toThrow();
-      expect(db.pragma("user_version")).toBe(14);
+      expect(db.pragma("user_version")).toBe(15);
       expect(readdirSync(join(actualRoot, "roam", "backups")).filter(name => name.endsWith(".db"))).toHaveLength(1);
     } finally { db.close(); }
   }, 5000);
@@ -642,7 +544,7 @@ describe("roaming schema migration", () => {
     try {
       expect(() => migrate(db, "global", { machineId: MACHINE, globalRoot: root })).not.toThrow();
       expect(lstatSync(roam).mode & 0o777).toBe(0o700);
-      expect(db.pragma("user_version")).toBe(14);
+      expect(db.pragma("user_version")).toBe(15);
     } finally { db.close(); }
   }, 5000);
 
@@ -744,7 +646,12 @@ describe("roaming schema migration", () => {
       backupPath = core.backupBeforeMigration(db, "global", root);
       const digest = createHash("sha256").update(readFileSync(backupPath)).digest("hex");
       db.exec("INSERT INTO global_memory (uuid, category, content, created_at) VALUES ('second', 'insight', 'later', 2)");
-      expect(core.backupBeforeMigration(db, "global", root)).toBe(backupPath);
+      const newer = core.backupBeforeMigration(db, "global", root);
+      expect(newer).not.toBe(backupPath);
+      expect(core.backupBeforeMigration(db, "global", root)).toBe(newer);
+      const latest = new Database(newer, { readonly: true });
+      try { expect(latest.prepare("SELECT uuid FROM global_memory ORDER BY uuid").pluck().all()).toEqual(["first", "second"]); }
+      finally { latest.close(); }
       expect(createHash("sha256").update(readFileSync(backupPath)).digest("hex")).toBe(digest);
       const backup = new Database(backupPath, { readonly: true });
       try { expect(backup.prepare("SELECT uuid FROM global_memory ORDER BY uuid").all()).toEqual([{ uuid: "first" }]); }
@@ -760,7 +667,7 @@ describe("roaming schema migration", () => {
       expect(existsSync(replacementBackup)).toBe(true);
       expect(core.backupBeforeMigration(replacement, "global", root)).toBe(replacementBackup);
       migrate(replacement, "global", { machineId: MACHINE, globalRoot: root });
-      expect(replacement.pragma("user_version")).toBe(14);
+      expect(replacement.pragma("user_version")).toBe(15);
     } finally { replacement.close(); }
   }, 5000);
 
@@ -780,7 +687,7 @@ describe("roaming schema migration", () => {
     const restored = openDb(path);
     try {
       expect(() => migrate(restored, "global", { machineId: MACHINE, globalRoot: root })).not.toThrow();
-      expect(restored.pragma("user_version")).toBe(14);
+      expect(restored.pragma("user_version")).toBe(15);
       expect(restored.prepare("SELECT uuid, content FROM global_memory").all()).toEqual([{ uuid: "restored", content: "retained" }]);
       const backups = readdirSync(directory).filter(name => name.endsWith(".db"));
       expect(backups).toHaveLength(2);
@@ -876,7 +783,7 @@ describe("roaming schema migration", () => {
     const path = join(root, "future.db");
     const raw = new Database(path);
     raw.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('unchanged')");
-    raw.pragma("user_version = 15");
+    raw.pragma("user_version = 16");
     raw.close();
     const before = createHash("sha256").update(readFileSync(path)).digest("hex");
     expect(existsSync(`${path}-wal`)).toBe(false);
@@ -891,10 +798,10 @@ describe("roaming schema migration", () => {
     const root = fixtureRoot();
     const path = join(root, "other.db");
     const raw = new Database(path);
-    raw.pragma("user_version = 15");
+    raw.pragma("user_version = 16");
     raw.close();
     const db = openDb(path);
-    try { expect(db.pragma("user_version")).toBe(15); }
+    try { expect(db.pragma("user_version")).toBe(16); }
     finally { db.close(); }
   }, 5000);
 
@@ -906,7 +813,7 @@ describe("roaming schema migration", () => {
       writer.pragma("user_version = 13");
       writer.pragma("journal_mode = WAL");
       writer.pragma("wal_autocheckpoint = 0");
-      writer.pragma("user_version = 15");
+      writer.pragma("user_version = 16");
       expect(existsSync(`${path}-wal`)).toBe(true);
       expect(existsSync(`${path}-shm`)).toBe(true);
       const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -921,10 +828,10 @@ describe("roaming schema migration", () => {
     const db = oldDb(root, "global");
     try {
       db.exec("INSERT INTO global_memory (uuid, category, content, created_at) VALUES ('m1', 'insight', 'retained', 1)");
-      db.raw.pragma("user_version = 15");
+      db.raw.pragma("user_version = 16");
       const before = db.prepare("SELECT * FROM global_memory").all();
       expect(() => migrate(db, "global", { machineId: MACHINE, globalRoot: root })).toThrow(/future/i);
-      expect(db.pragma("user_version")).toBe(15);
+      expect(db.pragma("user_version")).toBe(16);
       expect(db.prepare("SELECT * FROM global_memory").all()).toEqual(before);
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'roam_meta'").get()).toBeUndefined();
     } finally { db.close(); }

@@ -422,7 +422,7 @@ it("the packaged roaming doctor reads actual loaded builds and leaves stores unc
   expect(startIdentity).not.toBeNull();
   const presence = createProcessPresence(join(globalRoot, "herdr"));
   const live = { pid: process.pid, startIdentity: startIdentity!, sessionFile: null, sessionName: null,
-    kind: "top-level" as const, hcAddress: null, capabilities: { roamSchema: 14 } };
+    kind: "top-level" as const, hcAddress: null, capabilities: { roamSchema: 15 } };
   await presence.record({ ...live, build: { sha: "1234567", builtAt: "2026-01-02T03:04:05.000Z", version: "1.0.0", dirty: false } });
   writeFileSync(join(bin, "sqlite3"), "#!/bin/sh\nprintf '3.37.9\\n'\n", { mode: 0o700 });
   copyBuiltRoamEntries(builtRoamEntries, join(bundleRoot, "roam"));
@@ -459,7 +459,7 @@ it("the packaged roaming doctor reads actual loaded builds and leaves stores unc
   });
   expect(compatible.status).toBe(1);
   expect(compatible.stderr).toBe("");
-  expect(compatible.stdout).toMatch(/loaded build abcdef1@2026-01-02T03:04:05\.000Z v1\.0\.0, roaming schema 14/);
+  expect(compatible.stdout).toMatch(/loaded build abcdef1@2026-01-02T03:04:05\.000Z v1\.0\.0, roaming schema 15/);
   expect(compatible.stdout).not.toMatch(/without the required release/);
   expect(snapshot(globalRoot)).toEqual(compatibleBefore);
 }, 5000);

@@ -25,11 +25,11 @@ export function noChangeSyncFixture(config: RoamConfig): {
   let unavailable = false, incomplete = false, refused = false, replaced = false, storeRefused = false;
   let hosting: JsonObject = { readiness: [], suspensions: [] };
   const header = (machine: string, stream: string, batchId: string, after: number): BatchHeader => ({
-    protocol: 1, schema: 14, batchId, senderMachine: machine, senderStream: stream,
+    protocol: 1, schema: 15, batchId, senderMachine: machine, senderStream: stream,
     storeKey: "global", after, through: after, count: 0,
   });
   const stores: StorePort = {
-    list: () => ["global"], cursor: () => 0,
+    list: () => ["global"], cursor: () => 0, head: key => ({ storeKey: key, stream: localStream, through: 0 }),
     async export(key, after, _bytes, batchId) {
       if (key !== "global" || after !== 0) throw new Error("Unexpected local export");
       return { header: header(config.machineId, localStream, batchId, after), file: "", byteLength: 0, sha256: "" };
@@ -46,7 +46,7 @@ export function noChangeSyncFixture(config: RoamConfig): {
       }));
       if (argv[1] !== "agent") throw new Error("Unexpected command");
       const op = JSON.parse(argv[2]) as Operation;
-      const identity = { protocol: 1, schema: 14, machineId: replaced ? config.machineId : peer.machineId };
+      const identity = { protocol: 1, schema: 15, machineId: replaced ? config.machineId : peer.machineId };
       let value: JsonObject;
       switch (op.kind) {
         case "stores": value = { ...identity, stores: ["global"], ungathered: incomplete

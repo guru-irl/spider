@@ -7,7 +7,7 @@ import type { ReplicaFixture } from "./roam-fixture";
 import { validateBatch, writePrivateBatch } from "@spider/db-core/roam/codec";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { applyBatch } from "@spider/db-core/roam/apply";
-import type { ApplyReceipt, BatchArtifact, BatchHeader, Change, Home, Hlc, JsonObject, ReplicaEffects, Scope, StoreKey, ValidatedBatch } from "@spider/db-core/roam/types";
+import type { ApplyReceipt, BatchArtifact, BatchHeader, Change, OrdinaryChange, Home, Hlc, JsonObject, ReplicaEffects, Scope, StoreKey, ValidatedBatch } from "@spider/db-core/roam/types";
 
 export const A = "11111111-1111-4111-8111-111111111111";
 export const B = "22222222-2222-4222-8222-222222222222";
@@ -32,35 +32,35 @@ export function clock(ms: number = 1000, count: number = 0, machine: string = A,
   return { ms, count, machine, stream };
 }
 
-export function todo(uuid: string, seq: number, text: string, at: Hlc = clock(), changeId: string = `put-${uuid}`): Change {
+export function note(uuid: string, ts: number, summary: string, at: Hlc = clock(), changeId: string = `put-${uuid}`): OrdinaryChange {
   return {
-    changeId, entity: "todos", rowKey: uuid, op: "put", clock: at,
-    writerSession: SESSION, writerEpoch: 1, schema: 14,
-    body: { uuid, session_id: SESSION, seq, text, done: 0, created_at: 1, updated_at: null },
+    changeId, entity: "run_events", rowKey: uuid, op: "put", clock: at,
+    writerSession: SESSION, writerEpoch: 1, schema: 15,
+    body: { uuid, run_id: null, session_id: SESSION, ts, type: "note", summary, tool: null, payload: null },
   };
 }
 
-export function session(at: Hlc = clock(), changeId: string = "put-session"): Change {
+export function session(at: Hlc = clock(), changeId: string = "put-session"): OrdinaryChange {
   return {
     changeId, entity: "sessions", rowKey: SESSION, op: "put", clock: at,
-    writerSession: SESSION, writerEpoch: 1, schema: 14,
+    writerSession: SESSION, writerEpoch: 1, schema: 15,
     body: { id: SESSION, parent_session_id: null, name: "portable", reason: null, started_at: 1, ended_at: null, summary: null, origin_machine: A },
   };
 }
 
-export function memory(uuid: string, content: string, at: Hlc = clock(), changeId: string = `put-${uuid}`): Change {
+export function memory(uuid: string, content: string, at: Hlc = clock(), changeId: string = `put-${uuid}`): OrdinaryChange {
   return {
     changeId, entity: "memory", rowKey: uuid, op: "put", clock: at,
-    writerSession: null, writerEpoch: null, schema: 14,
+    writerSession: null, writerEpoch: null, schema: 15,
     body: { uuid, category: "insight", content, link: null, status: "active", source: "user", confidence: null, session_id: null, created_at: 1, updated_at: null, justification: null, evidence: null, machine_id: null },
   };
 }
 
-export function home(machine: string, epoch: number, at: Hlc = clock(), move: string | null = null, changeId: string = `home-${epoch}`): Change {
+export function home(machine: string, epoch: number, at: Hlc = clock(), move: string | null = null, changeId: string = `home-${epoch}`): OrdinaryChange {
   return {
     changeId, entity: "session_homes", rowKey: SESSION, op: "put", clock: at,
-    writerSession: null, writerEpoch: null, schema: 14,
-    body: { session_id: SESSION, machine_id: machine, epoch, move_id: move, updated_at: epoch },
+    writerSession: null, writerEpoch: null, schema: 15,
+    body: { session_id: SESSION, machine_id: machine, epoch, move_id: move, updated_at: epoch, state: null, destination: null },
   };
 }
 
@@ -73,7 +73,7 @@ interface BatchOptions { sender?: string; stream?: string; after?: number; id?: 
 export function artifact(root: ReplicaFixture, changes: readonly Change[], options: BatchOptions = {}): BatchArtifact {
   const after = options.after ?? 0;
   const header: BatchHeader = {
-    protocol: 1, schema: 14, batchId: options.id ?? "batch-1", senderMachine: options.sender ?? A,
+    protocol: 1, schema: 15, batchId: options.id ?? "batch-1", senderMachine: options.sender ?? A,
     senderStream: options.stream ?? SA, storeKey: root.storeKey, after, through: after + changes.length, count: changes.length,
   };
   const records = changes.map((change, index) => ({ seq: after + index + 1, ...change }));
@@ -102,15 +102,9 @@ export function effects(): EffectHarness {
   return {
     notices, calls,
     effects: {
-      begin(db) {
+      begin() {
         return { winning(before, after, change) {
           calls.push({ before: structuredClone(before), after: structuredClone(after), change: structuredClone(change) });
-          if (change.entity !== "todos") return;
-          if (before) db.prepare("INSERT INTO todos_fts(todos_fts, rowid, text) VALUES ('delete', ?, ?)").run(before.rowid, before.body.text);
-          if (after) {
-            const row = db.prepare("SELECT text FROM todos WHERE rowid = ?").get(after.rowid) as { text: string };
-            db.prepare("INSERT INTO todos_fts(rowid, text) VALUES (?, ?)").run(after.rowid, row.text);
-          }
         } };
       },
       committed(key) { notices.push(key); },

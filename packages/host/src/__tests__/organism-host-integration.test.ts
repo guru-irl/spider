@@ -186,8 +186,8 @@ function hostTranscriptFixture() {
     db: repoDb, globalDb, worktreeDb: db,
     project: { projectKey: root, realPath: root, cwd: root, worktreeRoot: root, dbPath, repoDbPath, stateRoot: root, storage: "native" },
     getEmbedder: async () => null,
-    makeModel: () => ({ async complete(_system, messages) { delivered.push([...messages]); return '{"memory":[],"skills":[],"todos":[]}'; } }),
-    org: { ...ORGANISM_DEFAULTS, passes: { learning: true, runMemoryTodo: false, todoMemory: false,
+    makeModel: () => ({ async complete(_system, messages) { delivered.push([...messages]); return '{"memory":[],"skills":[]}'; } }),
+    org: { ...ORGANISM_DEFAULTS, passes: { learning: true, runMemory: false, completedWorkMemory: false,
       consolidation: false, reflection: false, insights: false } },
     curator: CURATOR_DEFAULTS, onDrainReport: finish,
   });
@@ -491,7 +491,7 @@ describe("the installed pi contract through the full spider extension", () => {
 
   it("reports the organism as disabled in a child without reading a parent's failed drain", async () => {
     const f = await setup({ child: true });
-    f.db.prepare("INSERT INTO run_events(session_id, ts, type, summary, payload) VALUES (?,1,'log','organism drain (shutdown): failed',?)").run("parent-session", JSON.stringify({ kind: "organism-drain", sessionId: "parent-session", reason: "shutdown", status: "failed", startedAt: 1, finishedAt: 1, modelCalls: 0, memoryStaged: 0, skillsStaged: 0, todosAdded: 0, dropped: 0, rejected: 0, inputs: { messages: 0, runs: 0, runEvents: 0, events: 0, completedTodos: 0 }, errors: [{ phase: "model", message: "parent failure" }] }));
+    f.db.prepare("INSERT INTO run_events(session_id, ts, type, summary, payload) VALUES (?,1,'log','organism drain (shutdown): failed',?)").run("parent-session", JSON.stringify({ kind: "organism-drain", sessionId: "parent-session", reason: "shutdown", status: "failed", startedAt: 1, finishedAt: 1, modelCalls: 0, memoryStaged: 0, skillsStaged: 0, dropped: 0, rejected: 0, inputs: { messages: 0, runs: 0, runEvents: 0, events: 0, completedWork: 0 }, errors: [{ phase: "model", message: "parent failure" }] }));
     const tool = f.runner.getToolDefinition("spider")!;
     const doctor = await tool.execute("doctor", { action: "control", command: "doctor" }, undefined, undefined, f.runner.createToolContext("fixture", undefined));
     const text = JSON.stringify(doctor.content);
@@ -879,7 +879,7 @@ it("a skill-only drain emits a UI receipt that counts queued, not staged, skills
   const f = await setup();
   f.complete.mockImplementation(async (_m, context) => context.systemPrompt?.startsWith("Review a skill candidate.")
     ? { ...f.answer, content: [{ type: "text", text: '{"verdict":"new","reason":"reusable"}' }] }
-    : { ...f.answer, content: [{ type: "text", text: JSON.stringify({ memory: [], todos: [], skills: [{ name: "queued-technique", body: finalSkillBody("queued-technique", "Trace writer ownership.") }] }) }] });
+    : { ...f.answer, content: [{ type: "text", text: JSON.stringify({ memory: [], skills: [{ name: "queued-technique", body: finalSkillBody("queued-technique", "Trace writer ownership.") }] }) }] });
   await f.runner.emit(compactEvent(f.session));
   await vi.waitFor(() => expect(f.db.prepare("SELECT count(*) n FROM run_events WHERE summary LIKE 'organism drain%'").get()).toEqual({ n: 1 }));
   const entry = f.session.getEntries().find(e => e.type === "custom" && e.customType === "spider.organism");

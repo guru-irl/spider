@@ -30,7 +30,7 @@ it('production mount capture records the script, pi arguments, Node flags, cwd a
     env: { ...realProcess.env, PI_SUBAGENT_CHILD: undefined, HC_TERMINAL_ID: undefined, API_TOKEN: secret } });
   const pi = { on: () => () => {}, registerTool() {}, registerCommand() {} } as unknown as ExtensionAPI;
   const mount = mountHerdr(pi, { packageRoot: cwd, actionContext: () => ({}) as never,
-    views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+    views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
   });
   try {
     const launch = registration.ports!.captureLaunch!();
@@ -71,7 +71,7 @@ it('launches an unnamed session’s viewer with the owner folder as its parent l
   }));
   const pi = { on: () => () => {}, registerTool() {}, registerCommand() {} } as unknown as ExtensionAPI;
   mount = mountHerdr(pi, { packageRoot: root, actionContext: () => ({}) as never,
-    views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+    views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }),
       openApprovalDbs: () => { throw new Error('Unexpected approvals read'); }, readUsage: async () => { throw new Error('Unexpected usage read'); },
       scheduler: { listTriggers: () => [], subscribe: () => () => {} } },

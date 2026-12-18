@@ -50,9 +50,9 @@ export async function doctor(f: SetupFixture): Promise<{ code: number; output: s
 }
 
 function liveFeed(owner: Owner, updatedAt: number): SessionFeed {
-  return { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt, owner,
+  return { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt, owner,
     placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
 }
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { makeOrgDb } from "./helpers/tmpdb.js";
 import { drainSession } from "../drain.js";
-import { runMemoryTodoPass } from "../passes/run-memory-todo.js";
+import { runMemoryPass } from "../passes/run-memory.js";
 
 let ctx: ReturnType<typeof makeOrgDb>;
 afterEach(() => ctx?.cleanup());
@@ -30,7 +30,7 @@ describe("organism activity allocation", () => {
 
     const bundle = drainSession(db, "s1", "before_compact");
     let prompt = "";
-    await runMemoryTodoPass(bundle, { complete: async (_system, messages) => {
+    await runMemoryPass(bundle, { complete: async (_system, messages) => {
       prompt = messages.map(message => message.content).join("\n");
       return "Nothing to save.";
     } });
@@ -69,13 +69,11 @@ describe("organism activity allocation", () => {
     const run = db.prepare("INSERT INTO runs(id,session_id,agent,status,started_at) VALUES (?,?,'worker','done',?)");
     const event = db.prepare("INSERT INTO run_events(run_id,session_id,ts,type,summary) VALUES (?,?,?,'message',?)");
     const tracked = db.prepare("INSERT INTO events(session_id,ts,phase,tool,description) VALUES (?,?,'after','edit',?)");
-    const todo = db.prepare("INSERT INTO todos(session_id,seq,text,done,created_at) VALUES (?,?,?,1,?)");
     db.transaction(() => {
       for (let i = 0; i < 500; i++) {
         run.run(`run-${i}`, "s1", i);
         event.run(`run-${i}`, "s1", i, `finding-${i} ` + "x".repeat(4000));
         tracked.run("s1", i, `activity-${i} ` + "x".repeat(4000));
-        todo.run("s1", i + 1, `done-${i} ` + "x".repeat(4000), i);
       }
       // Neither other sessions nor organism's own receipts may displace useful evidence.
       for (let i = 0; i < 250; i++) {
@@ -93,8 +91,6 @@ describe("organism activity allocation", () => {
       expect(bundle.runEvents.at(-1)?.summary).toMatch(/^finding-499 /);
       expect(bundle.events.length).toBeLessThanOrEqual(40);
       expect(bundle.events.at(-1)?.description).toMatch(/^activity-499 /);
-      expect(bundle.todos.length).toBeLessThanOrEqual(100);
-      expect(bundle.todos.at(-1)?.text).toMatch(/^done-499 /);
       expect(bundle.runEvents.every((item, index, items) => index === 0 || items[index - 1].id < item.id)).toBe(true);
       expect(JSON.stringify(bundle).length).toBeLessThan(800_000);
     }

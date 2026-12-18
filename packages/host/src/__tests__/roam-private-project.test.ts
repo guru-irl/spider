@@ -23,7 +23,7 @@ import { controlConfig, controlDoctor } from "../control";
 import { controlMigrate } from "../control/migrate-cmd";
 import { sessionTranscriptRoot } from "../herdr/run-transcript";
 import { getEmbeddingRuntimeErrors, HostEmbeddingRuntime } from "../embedding-runtime";
-import { buildActionCtx } from "../extension";
+import { buildActionCtx, SPIDER_PARAMETERS } from "../extension";
 import { createMemoryReviewDbs, openApprovalSnapshot } from "../herdr/memory-review";
 import { readInjectionSnapshot } from "../injection-snapshot";
 import { registerHooks } from "../hooks";
@@ -207,13 +207,14 @@ it("first prompt follows placement rather than a binding or the cwd's native rep
 });
 
 it("tool dispatch routes an explicit cwd independently of the session placement", () => {
-  const check = (args: { action: "todo"; cwd?: string }, expected: string) => {
+  const check = (args: { action: "recall"; cwd?: string }, expected: string) => {
+    expect(SPIDER_PARAMETERS.properties.action.enum).toContain(args.action);
     const context = buildActionCtx({} as never, args, sessionId, launchFolder);
     try { expect(context.repoDb.raw.name).toBe(expected); }
     finally { for (const db of [context.repoDb, context.db, context.globalDb]) db.close(); }
   };
-  check({ action: "todo", cwd: outside }, join(outside, ".spider", "repo.db"));
-  check({ action: "todo" }, project.repoDbPath);
+  check({ action: "recall", cwd: outside }, join(outside, ".spider", "repo.db"));
+  check({ action: "recall" }, project.repoDbPath);
 });
 
 it("opens a registered linked repo for memory decisions", () => {
@@ -468,7 +469,7 @@ it("uses the child's cwd for tools and memory, even with parent bookkeeping", ()
   const childRepo = openRepo(resolveProject(outside));
   try { addMemory(childRepo, "repo", { category: "insight", content: "Child's own fact" }); }
   finally { childRepo.close(); }
-  const ctx = buildActionCtx({} as never, { action: "todo" }, sessionId, outside);
+  const ctx = buildActionCtx({} as never, { action: "recall" }, sessionId, outside);
   try {
     expect.soft(ctx.db.raw.name).toBe(join(outside, ".spider", "project.db"));
     expect.soft(ctx.repoDb.raw.name).toBe(join(outside, ".spider", "repo.db"));

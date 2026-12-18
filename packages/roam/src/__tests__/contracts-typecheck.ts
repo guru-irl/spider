@@ -64,6 +64,7 @@ type _AgentPorts = Assert<Equal<AgentPorts, {
   move?(operation: Operation): Promise<Outcome<JsonObject>>;
 }>>;
 type _StorePort = Assert<Equal<StorePort, {
+  head(key: StoreKey): StoreBarrier;
   list(peer: MachineId): readonly StoreKey[]; cursor(key: StoreKey, machine: MachineId, stream: string): number;
   accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
   export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number): Promise<StoreBatchArtifact>;

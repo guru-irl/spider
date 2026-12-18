@@ -3,29 +3,25 @@ import { applyMappingBatch } from "@spider/db-core/roam/apply";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { Change, Hlc, ReplicaEffects } from "@spider/db-core/roam/types";
 import {
-  A, B, C, SA, SB, SESSION, apply, assigned, batch, clock, deleted, effects, home, memory, replica, rows, session, todo, transfer,
+  A, B, C, SA, SB, SESSION, apply, assigned, batch, clock, deleted, effects, home, memory, replica, rows, session, note, transfer,
 } from "./roam-apply-fixture";
 
 const orders = [
   [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
 ];
 
-function localTodo(root: ReturnType<typeof replica>, uuid: string, seq: number, text: string) {
-  const result = root.db.prepare("INSERT INTO todos(uuid, session_id, seq, text, done, created_at) VALUES (?, ?, ?, ?, 0, 1)")
-    .run(uuid, SESSION, seq, text);
-  root.db.prepare("INSERT INTO todos_fts(rowid, text) VALUES (?, ?)").run(result.lastInsertRowid, text);
+function localNote(root: ReturnType<typeof replica>, uuid: string, seq: number, text: string) {
+  root.db.prepare("INSERT INTO run_events(uuid,session_id,ts,summary,type) VALUES (?,?,?,?,'note')").run(uuid, SESSION, seq, text);
 }
 
-function removeLocalTodo(root: ReturnType<typeof replica>, uuid: string) {
-  const old = root.db.prepare("SELECT id, text FROM todos WHERE uuid = ?").get(uuid) as { id: number; text: string };
-  root.db.prepare("INSERT INTO todos_fts(todos_fts, rowid, text) VALUES ('delete', ?, ?)").run(old.id, old.text);
-  root.db.prepare("DELETE FROM todos WHERE uuid = ?").run(uuid);
+function removeLocalNote(root: ReturnType<typeof replica>, uuid: string) {
+  root.db.prepare("DELETE FROM run_events WHERE uuid = ?").run(uuid);
 }
 
 function runRecord(origin: string, at: Hlc): Change {
   return {
     changeId: "run", entity: "runs", rowKey: "run-1", op: "put", clock: at,
-    writerSession: SESSION, writerEpoch: 1, schema: 14,
+    writerSession: SESSION, writerEpoch: 1, schema: 15,
     body: { id: "run-1", session_id: SESSION, parent_run_id: null, agent: "worker", role: null, name: null, status: "running", phase: null, model: null, task: null, thinking: null, started_at: 1, ended_at: null, step_count: 0, token_count: 0, result: null, child_mode: "print", origin_machine: origin },
   };
 }
@@ -47,11 +43,11 @@ describe("roaming merge", () => {
       const addMemory = repo.db.prepare("INSERT INTO memory(uuid, category, content, status, source, created_at) VALUES (?, 'insight', ?, 'active', 'user', 1)");
       addMemory.run("memory-live", words[index]);
       addMemory.run("memory-gone", words[index]);
-      localTodo(tree, "todo-live", 1, words[index]);
-      localTodo(tree, "todo-gone", 2, words[index]);
+      localNote(tree, "note-live", 1, words[index]);
+      localNote(tree, "note-gone", 2, words[index]);
       if (index === 2) {
         repo.db.prepare("DELETE FROM memory WHERE uuid = 'memory-gone'").run();
-        removeLocalTodo(tree, "todo-gone");
+        removeLocalNote(tree, "note-gone");
       }
     }
     for (const group of [repos, worktrees]) {
@@ -64,18 +60,17 @@ describe("roaming merge", () => {
     }
     const portableState = (index: number) => ({
       memory: repos[index].db.prepare("SELECT uuid, content, status FROM memory ORDER BY uuid").all(),
-      todos: worktrees[index].db.prepare("SELECT uuid, seq, text FROM todos ORDER BY uuid").all(),
+      run_events: worktrees[index].db.prepare("SELECT uuid, ts AS seq, summary AS text FROM run_events ORDER BY uuid").all(),
       memoryTombstone: repos[index].db.prepare("SELECT deleted FROM roam_versions WHERE entity = 'memory' AND row_key = 'memory-gone'").get(),
-      todoTombstone: worktrees[index].db.prepare("SELECT deleted FROM roam_versions WHERE entity = 'todos' AND row_key = 'todo-gone'").get(),
+      noteTombstone: worktrees[index].db.prepare("SELECT deleted FROM roam_versions WHERE entity = 'run_events' AND row_key = 'note-gone'").get(),
     });
     const expected = {
       memory: [{ uuid: "memory-live", content: "charlie", status: "active" }],
-      todos: [{ uuid: "todo-live", seq: 1, text: "charlie" }],
-      memoryTombstone: { deleted: 1 }, todoTombstone: { deleted: 1 },
+      run_events: [{ uuid: "note-live", seq: 1, text: "charlie" }],
+      memoryTombstone: { deleted: 1 }, noteTombstone: { deleted: 1 },
     };
     expect([0, 1, 2].map(portableState)).toEqual([expected, expected, expected]);
     for (const root of worktrees) {
-      expect(root.db.prepare("SELECT rowid FROM todos_fts WHERE todos_fts MATCH 'charlie'").all()).toHaveLength(1);
       expect(root.db.prepare("SELECT state FROM roam_sessions WHERE session_id = ?").get(SESSION)).toEqual({ state: "active" });
     }
   }, 5000);
@@ -83,12 +78,12 @@ describe("roaming merge", () => {
   it("old puts cannot revive tombstones", async () => {
     const root = replica();
     const handlers = effects();
-    const old = todo("todo-1", 1, "old", clock(100));
-    const remove = deleted(old, clock(200), "delete-todo-1");
+    const old = note("note-1", 1, "old", clock(100));
+    const remove = deleted(old, clock(200), "delete-note-1");
     apply(root, await batch(root, [remove]), handlers);
     apply(root, await batch(root, [old], { after: 1, id: "older" }), handlers);
-    expect(rows(root, "todos")).toEqual([]);
-    expect(root.db.prepare("SELECT deleted FROM roam_versions WHERE entity = 'todos' AND row_key = 'todo-1'").get()).toEqual({ deleted: 1 });
+    expect(rows(root, "run_events")).toEqual([]);
+    expect(root.db.prepare("SELECT deleted FROM roam_versions WHERE entity = 'run_events' AND row_key = 'note-1'").get()).toEqual({ deleted: 1 });
     expect(rows(root, "roam_changes")).toHaveLength(2);
     expect(handlers.notices).toEqual([root.storeKey]);
   }, 5000);
@@ -121,7 +116,7 @@ describe("roaming merge", () => {
     const handlers = effects();
     apply(root, await batch(root, [{ ...session(), writerEpoch: 5 }]), handlers);
     expect(root.db.prepare("SELECT epoch, state FROM roam_sessions WHERE session_id = ?").get(SESSION)).toEqual({ epoch: 5, state: "retired" });
-    expect(() => root.db.prepare("INSERT INTO todos(session_id, seq, text, created_at) VALUES (?, 1, 'blocked', 1)").run(SESSION)).toThrow("session is frozen");
+    expect(() => root.db.prepare("INSERT INTO run_events(session_id, ts, summary, type) VALUES (?, 1, 'blocked', 1)").run(SESSION)).toThrow("session is frozen");
     const failed = replica("worktree", C);
     const observer = effects();
     const fail: ReplicaEffects = {
@@ -130,11 +125,11 @@ describe("roaming merge", () => {
         const writer = observer.effects.begin(db);
         return { winning(before, after, change) {
           writer.winning(before, after, change);
-          if (change.entity === "todos") throw new Error("derived failure");
+          if (change.entity === "run_events") throw new Error("derived failure");
         } };
       },
     };
-    const value = await batch(failed, [session(), todo("todo-1", 1, "text", clock(1001))]);
+    const value = await batch(failed, [session(), note("note-1", 1, "text", clock(1001))]);
     expect(() => apply(failed, value, { ...observer, effects: fail })).toThrow("derived failure");
     expect(failed.db.prepare("SELECT * FROM roam_sessions WHERE session_id = ?").get(SESSION) ?? null).toBeNull();
     expect(rows(failed, "sessions")).toEqual([]);
@@ -185,16 +180,15 @@ describe("roaming merge", () => {
   it("apply owns base rows and passes deleted rowid to effects", async () => {
     const root = replica();
     const handlers = effects();
-    const put = todo("todo-1", 1, "oldtext");
+    const put = note("note-1", 1, "oldtext");
     apply(root, await batch(root, [put]), handlers);
-    const before = root.db.prepare("SELECT id FROM todos WHERE uuid = 'todo-1'").get() as { id: number };
+    const before = root.db.prepare("SELECT id FROM run_events WHERE uuid = 'note-1'").get() as { id: number };
     apply(root, await batch(root, [deleted(put, clock(1001), "remove")], { after: 1, id: "remove" }), handlers);
     const last = handlers.calls.at(-1)!;
     expect(last.before?.rowid).toBe(before.id);
-    expect(last.before?.body.text).toBe("oldtext");
+    expect(last.before?.body.summary).toBe("oldtext");
     expect(last.after).toBeNull();
-    expect(root.db.prepare("SELECT rowid FROM todos_fts WHERE todos_fts MATCH 'oldtext'").all()).toEqual([]);
-    expect(rows(root, "todos")).toEqual([]);
+    expect(rows(root, "run_events")).toEqual([]);
   }, 5000);
 
   it("effects receive the allocated rowid after a put and update", async () => {
@@ -204,23 +198,23 @@ describe("roaming merge", () => {
       begin() { return { winning(before, after, change) { handlers.calls.push({ before, after, change }); } }; },
       committed: handlers.effects.committed,
     };
-    const first = todo("todo-1", 1, "first", clock(100));
+    const first = note("note-1", 1, "first", clock(100));
     apply(root, await batch(root, [first]), { ...handlers, effects: observer });
-    const inserted = root.db.prepare("SELECT id FROM todos WHERE uuid = 'todo-1'").get() as { id: number };
+    const inserted = root.db.prepare("SELECT id FROM run_events WHERE uuid = 'note-1'").get() as { id: number };
     expect(handlers.calls[0].before).toBeNull();
     expect(handlers.calls[0].after).toEqual({ rowid: inserted.id });
-    const update: Change = { ...first, changeId: "update", clock: clock(101), body: { ...first.body!, text: "updated" } };
+    const update: Change = { ...first, changeId: "update", clock: clock(101), body: { ...first.body!, summary: "updated" } };
     apply(root, await batch(root, [update], { after: 1, id: "update" }), { ...handlers, effects: observer });
     expect(handlers.calls[1].before?.rowid).toBe(inserted.id);
     expect(handlers.calls[1].after).toEqual({ rowid: inserted.id });
-    expect(root.db.prepare("SELECT text FROM todos WHERE id = ?").get(inserted.id)).toEqual({ text: "updated" });
+    expect(root.db.prepare("SELECT summary AS text FROM run_events WHERE id = ?").get(inserted.id)).toEqual({ text: "updated" });
   }, 5000);
 
   it("new imported runs have no process identity and preserve event order", async () => {
     const root = replica("worktree", A);
     const run = runRecord(B, clock(100, 0, B, SB));
     const event = (uuid: string, at: number): Change => ({
-      changeId: uuid, entity: "run_events", rowKey: uuid, op: "put", clock: clock(at, 0, B, SB), writerSession: SESSION, writerEpoch: 1, schema: 14,
+      changeId: uuid, entity: "run_events", rowKey: uuid, op: "put", clock: clock(at, 0, B, SB), writerSession: SESSION, writerEpoch: 1, schema: 15,
       body: { uuid, run_id: "run-1", session_id: SESSION, ts: at, type: "history", tool: null, summary: uuid, payload: null },
     });
     apply(root, await batch(root, [run, event("event-1", 101), event("event-2", 102)], { sender: B, stream: SB }));
@@ -266,7 +260,7 @@ describe("roaming merge", () => {
     const handlers = effects();
     const globalMemory: Change = {
       changeId: "global-memory", entity: "global_memory", rowKey: "global-1", op: "put", clock: clock(100),
-      writerSession: null, writerEpoch: null, schema: 14,
+      writerSession: null, writerEpoch: null, schema: 15,
       body: { uuid: "global-1", category: "insight", content: "global text", link: null, scope: "global", status: "active", source: "user", confidence: null, created_at: 1, updated_at: null, justification: null, evidence: null, machine_id: null },
     };
     apply(root, await batch(root, [globalMemory, home(A, 1, clock(101))]), handlers);

@@ -40,7 +40,10 @@ function fixture() {
   sessions.push(sessionId);
   const hooks: Record<string, Array<Function>> = {};
   const pi = {
-    on: (name: string, handler: Function) => { (hooks[name] ??= []).push(handler); },
+    on: (name: string, handler: Function) => {
+      (hooks[name] ??= []).push(handler);
+      return () => { hooks[name] = hooks[name].filter(fn => fn !== handler); };
+    },
     registerTool: () => {}, registerCommand: () => {},
   };
   spiderExtension(withPiEvents(pi as never), hostUnitPorts);
@@ -224,15 +227,16 @@ describe("session-owned run records with an explicit child cwd", () => {
     for (const fn of f.hooks.session_shutdown ?? []) await fn({ reason: 'quit' });
   });
 
-  it("keeps explicit-cwd todo in repoB while a run from the same session lives in repoA", async () => {
+  it("keeps explicit-cwd content in repoB while a run from the same session lives in repoA", async () => {
     const f = fixture();
-    await f.invoke({ action: "todo", op: "add", cwd: f.repoB, text: "fixture task" });
+    await f.invoke({ action: "index", cwd: f.repoB, source: "fixture", content: "fixture task" });
     const dbB = openDbAt(join(f.repoB, ".spider", "project.db"), "project"); handles.push(dbB);
     const dbA = openDbAt(join(f.repoA, ".spider", "project.db"), "project"); handles.push(dbA);
-    expect(dbB.prepare("SELECT text FROM todos WHERE session_id = ?").all(f.sessionId)).toMatchObject([{ text: "fixture task" }]);
-    expect(dbA.prepare("SELECT text FROM todos WHERE session_id = ?").all(f.sessionId)).toHaveLength(0);
+    expect(dbB.prepare("SELECT chunk FROM content WHERE source = ?").all("fixture")).toEqual([{ chunk: "fixture task" }]);
+    expect(dbA.prepare("SELECT chunk FROM content WHERE source = ?").all("fixture")).toHaveLength(0);
     await f.invoke({ action: "run", cwd: f.repoB, agent: "worker", task: "inspect" });
     expect(f.rows(f.repoA)).toHaveLength(1);
+    expect(f.rows(f.repoB)).toHaveLength(0);
   });
 
   it("a bound session's explicit skill cwd writes its organism row only in the target repo", async () => {

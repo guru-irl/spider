@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { execFileSync } from 'node:child_process';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { appendRunEvent, openDbAt } from '@spider/db-core';
+import { appendRunEvent, installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { RunStore } from '../../../subagents/src/run-store.js';
 import { buildChildSpawnSpec } from '../../../subagents/src/pi-args.js';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
@@ -109,9 +109,12 @@ it.each(['top-level', 'nested', 'rpc', 'gone', 'file', 'blocked', 'invalid-heade
   const hooks = new Map<string, Set<Function>>(), warnings: string[] = [];
   const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, sendMessage() {}, registerTool() {}, registerShortcut() {}, getSessionName: () => 'Parent Session' } as unknown as ExtensionAPI;
   const sessionId = 'viewer-context-session';
+  installLedgerSchema(db); installLedgerReviewSchema(db);
+  db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+  db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(sessionId, Date.now());
   const ctx = { cwd, mode: 'rpc', hasUI: false, isIdle: () => true, ui: { notify(message: string) { warnings.push(message); } }, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined, getBranch: () => [], getEntries: () => [] } } as unknown as ExtensionContext;
   const mount = mountHerdr(pi, { packageRoot, actionContext: () => ({ db, globalDb, sessionId, pi }) as never,
-    views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+    views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} }, readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }) },
   });
   cleanups.push(async () => { await mount.dispose(); });

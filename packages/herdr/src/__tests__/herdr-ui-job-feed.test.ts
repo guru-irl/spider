@@ -6,7 +6,7 @@ import { prepareRemoteProgram } from '../../../context/src/remote-plan.js';
 import { monitorFixture, on } from './herdr-monitor-fixture.js';
 import type { RuntimeTarget } from '../contracts.js';
 import { createJobStore } from '../jobs/store.js';
-import { openDbAt, openDb } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, openDb, installLedgerReviewSchema } from '@spider/db-core';
 import { RunStore } from '../../../subagents/src/run-store.js';
 import { createHerdrDataSource } from '../../../host/src/herdr/data-source.js';
 import { parseFeed } from '../../assets/shared/feed.js';
@@ -41,6 +41,9 @@ test('a finished child command retains its journal without a feed notice, card o
   const h = await monitorFixture();
   const dbPath = join(h.f.root, 'feed.db');
   const db = openDbAt(dbPath, 'worktree');
+  installLedgerSchema(db); installLedgerReviewSchema(db);
+  db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+  db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(h.owner.sessionId, 1);
   const approvalPath = join(h.f.root, 'approvals.db');
   openDbAt(approvalPath, 'global').close();
   const runs = new RunStore(db);
@@ -59,6 +62,7 @@ test('a finished child command retains its journal without a feed notice, card o
   });
   try {
     const feed = await source.snapshot(h.owner);
+    expect(feed.ledger).toMatchObject({ ready: true, active: 0, total: 0 });
     const notice = feed.notifications.find(n => n.kind === 'job-result');
     expect(notice).toBeUndefined();
     expect((await createJobStore(h.f.root, h.owner.sessionId, run.id as never).read()).jobs[0]).toMatchObject({ id: handle.id, runId: run.id, commandPreview: 'npm test', machine: 'remote.invalid', phase: { kind: 'finished', address: handle.address, result: { exitCode: 23, signal: null, finishedAt: 1000 } } });

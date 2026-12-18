@@ -9,7 +9,8 @@ import { getField } from "@spider/ui";
 import { UI_CONFIG_SCHEMA } from "../ui-thinking";
 import { productionReaders } from "./config-reader-analysis.js";
 import { resolve } from "node:path";
-import { controlConfig } from "../control.js";
+import { readOrganismConfig } from "@spider/organism";
+import { configValues, controlConfig } from "../control.js";
 
 const scratch = join(process.cwd(), ".spider/scratch/host-tests/config-cmd");
 mkdirSync(scratch, { recursive: true });
@@ -123,8 +124,34 @@ describe("applyConfigEdit round-trip", () => {
     } finally { paths.globalRoot = previousGlobalRoot; }
   });
   it.each([
-    ["organism.enabled", "false"], ["organism.passes.runMemoryTodo", "false"],
-    ["organism.passes.todoMemory", "false"], ["organism.passes.learning", "false"],
+    { global: { "organism.passes.runMemoryTodo": false, organism: { passes: { todoMemory: false } } },
+      local: { organism: { selfNaming: false } }, runMemory: false, completedWorkMemory: false, source: "global" },
+    { global: { "organism.passes.runMemory": true, "organism.passes.completedWorkMemory": true },
+      local: { organism: { passes: { runMemoryTodo: false } }, "organism.passes.todoMemory": false },
+      runMemory: false, completedWorkMemory: false, source: "local" },
+    { global: { "organism.passes.runMemoryTodo": false },
+      local: { "organism.passes.runMemoryTodo": false, "organism.passes.runMemory": true,
+        "organism.passes.todoMemory": true, organism: { passes: { completedWorkMemory: false } } },
+      runMemory: true, completedWorkMemory: false, source: "local" },
+  ])("preserves learning pass settings and their source without rewriting either layer (%#)", ({ global, local, runMemory, completedWorkMemory, source }) => {
+    const dir = mkdtempSync(join(scratch, "passes-"));
+    fixtures.push(dir);
+    const globalRoot = join(dir, "global");
+    const localRoot = join(dir, "local");
+    const stored = [[globalRoot, JSON.stringify(global)], [localRoot, JSON.stringify({ ...local, "ui.footer": false })]] as const;
+    for (const [root, json] of stored) {
+      mkdirSync(root);
+      writeFileSync(join(root, "config.json"), json, { flag: "wx" });
+    }
+    const { config, sources } = configValues(dir, localRoot, globalRoot);
+    expect(readOrganismConfig(config).passes).toMatchObject({ runMemory, completedWorkMemory });
+    expect(config).toMatchObject({ "ui.footer": false, "organism.passes.runMemory": runMemory, "organism.passes.completedWorkMemory": completedWorkMemory });
+    expect(sources).toMatchObject({ "organism.passes.runMemory": source, "organism.passes.completedWorkMemory": source });
+    for (const [root, json] of stored) expect(readFileSync(join(root, "config.json"), "utf8")).toBe(json);
+  });
+  it.each([
+    ["organism.enabled", "false"], ["organism.passes.runMemory", "false"],
+    ["organism.passes.completedWorkMemory", "false"], ["organism.passes.learning", "false"],
     ["organism.passes.consolidation", "false"], ["organism.passes.reflection", "false"],
     ["organism.passes.insights", "false"], ["organism.selfNaming", "false"],
     ["organism.autoWriteBudget", "4"], ["curator.staleAfterDays", "10"],

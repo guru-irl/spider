@@ -91,14 +91,17 @@ it("uses the configured style for registered tool and notice renderers", () => {
   const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text,
     bold: (text: string) => text, italic: (text: string) => text };
   expect(commands.get("spider")?.description).toContain("\u{F0BCA}");
-  expect(commands.get("todos")?.description).toContain("\u{F0BCA}");
+  expect(commands.get("ledger")?.description).toContain("\u{F0BCA}");
+  expect(commands.get("ledger")?.description).toContain("Ledger");
+  expect(commands.has("todos")).toBe(false);
   expect(tool.label).toBe("spider");
   expect(tool.renderCall({ action: "run" }, theme, {}).render(100).join("\n")).toContain("\u{F167A}  run");
   const result = { details: { run: { name: "scribe", status: "failed" } } };
   expect(tool.renderResult(result, {}, theme, { args: { action: "run" } }).render(100).join("\n")).toContain("\u{F0156}  scribe · worker");
   expect(messages.get("spider.subagent_done")!({ details: { name: "scribe", status: "cancelled" } }, {}, theme).render(100).join("\n")).toMatch(/^ \u{F002A}(?:\s|$)/mu);
-  expect(entry!({ data: { status: "failed", errors: [], memoryStaged: 0, skillsStaged: 0, todosAdded: 0 } }, {}, theme).render(100).join("\n")).toContain("\u{F0156}  failed");
+  expect(entry!({ data: { status: "failed", errors: [], memoryStaged: 0, skillsStaged: 0 } }, {}, theme).render(100).join("\n")).toContain("\u{F0156}  failed");
   writeFileSync(join(global, "config.json"), JSON.stringify({ "ui.icons": "text" }));
   expect(tool.renderCall({ action: "run" }, theme, {}).render(100).join("\n")).toContain("◆  run");
   expect(commands.get("spider")?.description).toContain("\u{F0BCA}");
+  expect(commands.get("ledger")?.description).toContain("\u{F0BCA}");
 });

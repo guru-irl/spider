@@ -64,7 +64,7 @@ describe("renderSpiderResult dispatcher", () => {
   it("search → per-row view with count, title, kind and snippet", () => {
     const rows = [
       { key: "k1", kind: "memory", id: "1", title: "fact", snippet: "hello world" },
-      { key: "k2", kind: "content", id: "2", title: "files", snippet: "learning.ts\nrun-memory-todo.ts\nmore.ts", source: "pkg/x" },
+      { key: "k2", kind: "content", id: "2", title: "files", snippet: "learning.ts\nrun-memory.ts\nmore.ts", source: "pkg/x" },
     ];
     const c = renderSpiderResult(mkResult(rows), opts, theme, mkCtx({ action: "search" }));
     assertComponent(c);
@@ -75,7 +75,7 @@ describe("renderSpiderResult dispatcher", () => {
     expect(text).toContain("hello world");
     expect(text).not.toMatch(/🕸\s*🕸/); // no double glyph
     // multi-line snippet is flattened to a single content line (no bleed)
-    const bleed = c.render(80).filter((l) => l.includes("run-memory-todo.ts") && !l.includes("learning.ts"));
+    const bleed = c.render(80).filter((l) => l.includes("run-memory.ts") && !l.includes("learning.ts"));
     expect(bleed).toHaveLength(0);
   });
 
@@ -167,24 +167,31 @@ describe("renderSpiderResult dispatcher", () => {
     expect(out).not.toContain("all checks passed");
   });
 
-  it("todo list → checklist with glyphs, ids and completion footer (no raw JSON)", () => {
-    const details = [{ seq: 1, text: "write test", done: true }, { seq: 2, text: "impl", done: false }];
-    const c = renderSpiderResult(mkResult(details), opts, theme, mkCtx({ action: "todo", op: "list" }));
+  it("ledger list → work numbers, states and next actions instead of IDs or raw JSON", () => {
+    const details = { rows: [
+      { id: "work-a", text: "Write tests", info: { displayNumber: 1, state: "ongoing", revision: 2, next: "Run the suite" } },
+      { id: "work-b", text: "Implement", info: { displayNumber: 2, state: "next", revision: 1, next: "Read the spec" } },
+    ], cursor: "private-cursor" };
+    const c = renderSpiderResult(mkResult(details, "work-a: Write tests\nwork-b: Implement\nCursor: private-cursor"),
+      opts, theme, mkCtx({ action: "ledger", op: "list" }));
     assertComponent(c);
-    const out = c.render(80).join("\n");
-    expect(out).toContain("✓");
-    expect(out).toContain("○");
-    expect(out).toMatch(/#1|#2/);
-    expect(out).toMatch(/1\/2/);
-    expect(out).not.toMatch(/\{|"seq"|"done"/); // NOT raw JSON
+    expect(c.render(80)).toEqual([
+      "    L1 · ongoing · Write tests", "    Next: Run the suite",
+      "    L2 · next · Implement", "    Next: Read the spec", "    More available · use cursor",
+    ]);
   });
 
-  it("todo add → single-item checklist for the affected todo", () => {
-    const details = { seq: 3, text: "new task", done: false };
-    const c = renderSpiderResult(mkResult(details), opts, theme, mkCtx({ action: "todo", op: "add" }));
+  it("ledger add → receipt for only the affected work", () => {
+    const details = { rows: [{ id: "work-c", text: "L3, revision 1", info: { displayNumber: 3, revision: 1, ownerRevision: 4 } }] };
+    const c = renderSpiderResult(mkResult(details, "work-c: L3, revision 1"), opts, theme, mkCtx({ action: "ledger", op: "add" }));
     assertComponent(c);
-    const out = c.render(80).join("\n");
-    expect(out).toBe(" ○  #3 new task");
+    expect(c.render(80)).toEqual([" ✓  L3, revision 1"]);
+  });
+
+  it("ledger list distinguishes an empty page from incomplete coverage", () => {
+    const list = (details: object) => renderSpiderResult(mkResult(details), opts, theme, mkCtx({ action: "ledger", op: "list" })).render(80);
+    expect(list({ rows: [] })).toEqual(["    No results."]);
+    expect(list({ rows: [], incomplete: true })).toEqual([" ▲  Incomplete results.", "    No results in available coverage."]);
   });
 
   it("control stats → token-savings + rows + model table card (no raw JSON)", () => {
@@ -310,7 +317,7 @@ describe("renderSpiderResult dispatcher", () => {
 
 const marker = { fg: (t: string, s: string) => `⟨${t}|${s}⟩`, bold: (s: string) => s, italic: (s: string) => s };
 
-describe("todo receipts", () => {
+describe("saved todo receipts", () => {
   it.each([
     ["added", "Added #1: Check the manifest", "Check the manifest", true],
     ["duplicate", "Rejected as a duplicate of #1 in another session: Check the manifest", "Check the manifest", false],
@@ -329,41 +336,34 @@ describe("todo receipts", () => {
     }
   });
 
-  const item = { seq: 935, text: "Check the manifest", session: "session-id", name: "Release" };
-  const render = (op: string, details: object, args: object = {}) =>
-    renderSpiderResult({ details }, {}, theme, mkCtx({ action: "todo", op, ...args })).render(80);
-
-  it("prints only the changed item for add and toggle", () => {
-    expect(render("add", { ...item, done: false })).toEqual([" ○  #935 Check the manifest"]);
-    expect(render("toggle", { ...item, done: true, current: true })).toEqual([" ✓  #935 Check the manifest"]);
-    expect(render("toggle", { ...item, done: false, current: true })).toEqual([" ○  #935 Check the manifest"]);
+  const archived = { seq: 935, text: "Obsolete details", done: false, session: "session-id", name: "Release" };
+  it.each([
+    ["list", { todos: [archived], done: 31 }, "#935 Check the manifest\n31/32 completed"],
+    ["list", { todos: [], done: 5 }, "(no open todos)\n5/5 completed"],
+    ["list", { todos: [], done: 0 }, "(no todos)\n0/0 completed"],
+    ["view", [{ name: "Release", current: false, todos: [archived], done: 2 }], "#935 Check the manifest\n2/3 completed · Release"],
+    ["view", [{ name: "Release", current: true, todos: [archived] }], "#935 Check the manifest\n0/1 completed"],
+    ["toggle", { ...archived, current: true }, "Reopened #935 Check the manifest"],
+    ["remove", { ...archived, current: true }, "Removed #935 Check the manifest"],
+  ] as const)("replays saved %s text without rebuilding a checklist (case %#)", (op, details, saved) => {
+    for (const expanded of [false, true]) {
+      const c = renderSpiderResult(mkResult(details, saved), { expanded }, theme, mkCtx({ action: "todo", op, session: "Release" }));
+      expect(c.render(80)).toEqual(saved.split("\n").map(line => `    ${line}`));
+    }
   });
 
-  it("omits the current session label even with an explicit selector", () => {
-    expect(render("remove", { ...item, current: true }, { session: "Release" })).toEqual(["    Removed #935 Check the manifest"]);
-    expect(render("remove", { ...item, current: false }, { session: "session-id" })).toEqual(["    Removed #935 Check the manifest from Release"]);
-  });
-
-  it("shows only the open todos of a list, and counts the completed ones it leaves out", () => {
-    expect(render("list", { todos: [{ seq: 6, text: "Run the validation", done: false }], done: 31 }))
-      .toEqual([" ○  #6 Run the validation", "    31/32 completed"]);
-    expect(render("list", { todos: [], done: 5 })).toEqual(["    (no open todos)", "    5/5 completed"]);
-    expect(render("list", { todos: [], done: 0 })).toEqual(["    (no todos)", "    0/0 completed"]);
-  });
-
-  it("counts the completed todos a single-session view leaves out", () => {
-    const group = { name: "docs", current: false, todos: [{ seq: 1, text: "Review docs", done: false }], done: 2 };
-    expect(render("view", [group], { session: "docs" })).toEqual([" ○  #1 Review docs", "    2/3 completed · docs"]);
-  });
-
-  it("names only another session in a single-session view, without a section rule", () => {
-    const group = { name: "docs", current: false, todos: [{ seq: 1, text: "Review docs", done: false }] };
-    expect(render("view", [group], { session: "docs" })).toEqual([" ○  #1 Review docs", "    0/1 completed · docs"]);
-    expect(render("view", [{ ...group, current: true }], { session: "docs" })).toEqual([" ○  #1 Review docs", "    0/1 completed"]);
+  it("keeps historical JSON as text instead of interpreting its rows as live work", () => {
+    const details = { todos: [{ seq: 1, text: "Archived", done: false }], done: 0 };
+    const result = toToolResult({ details });
+    const rows = renderSpiderResult(result, { expanded: true }, theme, mkCtx({ action: "todo", op: "list" })).render(100);
+    expect(rows.map(line => line.trim())).toEqual(result.content[0].text.split("\n").map(line => line.trim()));
+    expect(rows.join("")).toContain('"todos"');
   });
 
   it.each(["toggle", "remove"])("keeps a missing %s target an error rather than showing an empty list", op => {
-    const rows = render(op, { error: 'todo: id "935" not found in session "beb58fc6-193f-4247-bb38-c59612f6985d"' });
+    const error = 'todo: id "935" not found in session "beb58fc6-193f-4247-bb38-c59612f6985d"';
+    const rows = renderSpiderResult(mkResult({ error }, error), opts, theme, mkCtx({ action: "todo", op })).render(80);
+    expect(rows.join("\n")).toContain("the selected session");
     expect(rows.join("\n")).toContain('id "935" not found');
     expect(rows.join("\n")).not.toContain("beb58fc6");
     expect(rows.join("\n")).not.toContain("completed");
@@ -955,9 +955,11 @@ describe("renderSpiderCall shows the command while it runs", () => {
   });
 });
 
-describe("todo mutation results", () => {
+describe("saved todo mutation results", () => {
   it("todo remove identifies the removed item and resolved session rather than a live checklist", () => {
-    const c = renderSpiderResult(mkResult({ seq: 2, text: "obsolete", done: false, session: "previous-session", name: "Cleanup" }), opts, theme, mkCtx({ action: "todo", op: "remove", session: "previous" }));
+    const details = { seq: 2, text: "obsolete", done: false, session: "previous-session", name: "Cleanup" };
+    const c = renderSpiderResult(mkResult(details, "Removed #2 obsolete from Cleanup"), opts, theme,
+      mkCtx({ action: "todo", op: "remove", session: "previous" }));
     const text = c.render(100).join("\n");
     expect(text).toMatch(/removed.*#2.*obsolete/i);
     expect(text).toContain("from Cleanup");
@@ -966,14 +968,17 @@ describe("todo mutation results", () => {
   });
 
   it("todo toggle shows the completed item without exposing its session id", () => {
-    const c = renderSpiderResult(mkResult({ seq: 2, text: "leftover", done: true, session: "previous-session", name: "Cleanup" }), opts, theme, mkCtx({ action: "todo", op: "toggle", session: "previous" }));
+    const details = { seq: 2, text: "leftover", done: true, session: "previous-session", name: "Cleanup" };
+    const c = renderSpiderResult(mkResult(details, "Completed #2: leftover"), opts, theme,
+      mkCtx({ action: "todo", op: "toggle", session: "previous" }));
     const text = c.render(100).join("\n");
-    expect(text).toBe(" ✓  #2 leftover");
+    expect(text).toBe("    Completed #2: leftover");
   });
 
   it.each([{ removed: 1, kept: 2 }, { removed: 3, kept: 0 }])("todo clear displays counts %j", (details) => {
-    const c = renderSpiderResult(mkResult(details), opts, theme, mkCtx({ action: "todo", op: "clear" }));
-    expect(c.render(100).join("\n")).toContain(`Removed ${details.removed} todos; kept ${details.kept} open todos`);
+    const saved = `Removed ${details.removed} todos; kept ${details.kept} open todos`;
+    const c = renderSpiderResult(mkResult(details, saved), opts, theme, mkCtx({ action: "todo", op: "clear" }));
+    expect(c.render(100)).toEqual([`    ${saved}`]);
   });
 });
 

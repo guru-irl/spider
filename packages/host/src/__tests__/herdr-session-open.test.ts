@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { createAppClient } from '../../../herdr/src/client/app.js';
 import { createSessionIpcClient } from '../../../herdr/src/feed/ipc-client.js';
@@ -27,8 +27,13 @@ it('mounted endpoint reopens the same parked owner terminal through openSession'
     const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, registerTool() {}, getSessionName: () => undefined };
     const ctx = { cwd: h.directories.local, mode: 'rpc', hasUI: false, ui: { notify() {} }, sessionManager: { getSessionId: () => h.owner!.sessionId, getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
     const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
+    const fixtureRunDb = openDbAt(dbPath, 'worktree');
+    installLedgerSchema(fixtureRunDb); installLedgerReviewSchema(fixtureRunDb);
+    fixtureRunDb.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+    fixtureRunDb.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(h.owner!.sessionId, 1);
+    fixtureRunDb.close();
     mount = mountHerdr(pi as never, { packageRoot: h.root, readConfig: async () => config as never, actionContext: () => ({}), reportError: error => errors.push(error),
-      views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+      views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
       dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
     });
     for (const handler of hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, ctx);

@@ -3,9 +3,26 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { bindSession, openDbAt, openGlobal, paths, type Db } from "@spider/db-core";
+import {
+  bindSession,
+  GLOBAL_SCHEMA,
+  installLedgerSchema,
+  openDb,
+  openDbAt,
+  openGlobal,
+  paths,
+  resolveProjectReadOnlyIn,
+  WORKTREE_SCHEMA,
+  type Db,
+  installLedgerPublicationSchema,
+  installLedgerReviewSchema,
+  installLedgerSnapshotSchema,
+} from "@spider/db-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stripVTControlCharacters } from "node:util";
+import { GENERATED_V15_TRIGGERS } from "@spider/db-core/roam/generated-v15";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import * as admission from "../roam/admission";
 import spiderExtension from "../extension";
 import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/pi-events";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
@@ -20,8 +37,9 @@ const options = [
 const validWhy = "The cache choice changes the write path and what clients see.";
 const post = { action: "ask", op: "post", title: "Cache strategy", why: validWhy, question: "Which strategy?", options };
 const list = { action: "ask", op: "list" };
-const status = { action: "status", op: "set", headline: "Cache planning", done: [], now: ["Measure writes"], next: ["Choose a strategy"] };
-const view = { action: "status", op: "view" };
+const status = { action: "status", op: "set", headline: "Cache planning", done: [], now: ["Measure writes"], next: ["Choose a strategy"] } as const;
+const view = { action: "status", op: "view" } as const;
+const pr = { action: "status", op: "pr" } as const;
 const withdraw = { action: "ask", op: "withdraw", id: "D1", reason: "No longer needed." };
 const update = { action: "ask", op: "update", id: "D1" };
 const plain = (rows: string[]) => stripVTControlCharacters(rows.join("\n"));
@@ -41,7 +59,36 @@ describe("registered decision actions", () => {
   const shutdown: (() => Promise<void>)[] = [];
   const handles: Db[] = [];
   const projectDbPath = () => join(cwd, ".spider", "project.db");
-  function mounted(mode = "tui", answerController = true, canPost = true) {
+  function ledgerFixture(sessionId: string) {
+    const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const globalDb = openDb(join(cwd, "catalog.db"));
+    handles.push(globalDb);
+    globalDb.exec(GLOBAL_SCHEMA);
+    addRoamSchema(globalDb, "global", machine);
+    const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
+    const db = openDb(project.dbPath);
+    handles.push(db);
+    db.exec(WORKTREE_SCHEMA);
+    addRoamSchema(db, "worktree", machine);
+    db.exec("CREATE INDEX idx_run_events_run_id ON run_events(run_id,id)");
+    installLedgerSchema(db);
+    installLedgerReviewSchema(db);
+    installLedgerSnapshotSchema(db);
+    installLedgerPublicationSchema(db);
+    for (const { sql } of GENERATED_V15_TRIGGERS.worktree) db.exec(sql);
+    db.exec("PRAGMA user_version=15");
+    db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
+    const gate: admission.Admission = { kind: "ordinary", home: null, blockers: [] };
+    vi.spyOn(admission, "registerAdmission").mockImplementation((pi, ports) => {
+      pi.on("session_start", (_, ctx) => ports.setContext?.(ctx));
+      pi.on("session_shutdown", () => ports.setContext?.(undefined));
+      return {
+        inspect: () => gate, whenSettled: async () => gate, refreshInitialHome: async () => gate,
+        close: async () => {}, freeze: async () => {}, unfreeze: async () => {} };
+    });
+    return { db, ports: { open: () => ({ db, project, globalDb }), schedule() {} } };
+  }
+  function mounted(mode = "tui", answerController = true, canPost = true, setupLedger?: typeof ledgerFixture) {
     const manager = SessionManager.inMemory(cwd);
     const fixture = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager, hasUI: mode !== "print" });
     const ctx = { ...fixture.ctx, mode, model: undefined, getContextUsage: () => undefined,
@@ -49,6 +96,7 @@ describe("registered decision actions", () => {
       ui: { ...fixture.ctx.ui, custom: async () => undefined,
       theme: accentFixtureTheme(), setTheme: () => ({ success: true }), setWidget() {}, setFooter() {}, getEditorText: () => "" } };
     let tool!: Tool;
+    let call = 0;
     fixture.pi.registerTool = ((definition: Tool & { name: string }) => {
       if (definition.name === "spider") tool = definition;
     }) as typeof fixture.pi.registerTool;
@@ -56,14 +104,18 @@ describe("registered decision actions", () => {
       const db = openDbAt(projectDbPath(), "worktree");
       return { store: openDecisionStore(db, sessionId), close: () => db.close() };
     });
-    spiderExtension(fixture.pi as never, answerController ? { ...hostUnitPorts, decisions: { openStore, canPost: () => canPost } } : hostUnitPorts);
+    const ledger = setupLedger?.(manager.getSessionId());
+    spiderExtension(fixture.pi as never, { ...hostUnitPorts, ledger: ledger?.ports,
+      decisions: answerController ? { openStore, canPost: () => canPost } : undefined });
     const emit = async (type: string, reason: string) => {
-      for (const handler of fixture.hooks.get(type) ?? []) await handler({ type, reason }, ctx);
+      // The switched store runs only the admission and Ledger hooks.
+      const hooks = fixture.hooks.get(type) ?? [];
+      for (const handler of ledger ? hooks.slice(0, 2) : hooks) await handler({ type, reason }, ctx);
     };
     shutdown.push(() => emit("session_shutdown", "quit"));
     return {
-      tool, openStore, ctx, id: manager.getSessionId(), start: () => emit("session_start", "startup"),
-      run: (args: Record<string, unknown>, context: unknown = ctx) => tool.execute("decision-call", args, undefined, undefined, context),
+      tool, openStore, ctx, ledger, id: manager.getSessionId(), start: () => emit("session_start", "startup"),
+      run: (args: Record<string, unknown>, context: unknown = ctx) => tool.execute(`decision-call-${++call}`, args, undefined, undefined, context),
     };
   }
   function openProjectStore(id: string) {
@@ -80,7 +132,8 @@ describe("registered decision actions", () => {
   });
   afterEach(async () => {
     for (const stop of shutdown.splice(0).reverse()) await stop();
-    for (const db of handles.splice(0)) db.close();
+    for (const db of handles.splice(0)) if (db.raw.open) db.close();
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     rmSync(cwd, { force: true, recursive: true });
   });
@@ -89,12 +142,12 @@ describe("registered decision actions", () => {
     const h = mounted();
     const schema = h.tool.parameters.properties;
     expect(schema.action.enum).toEqual(expect.arrayContaining(["ask", "status"]));
-    expect(schema.op.enum).toEqual(expect.arrayContaining(["post", "update", "withdraw", "set", "list", "view", "pr"]));
-    for (const [field, rule] of [["title", /60/], ["why", /40/], ["options", /2 to 4/], ["headline", /one line/i], ["reason", /withdraw/i]] as const) {
+    expect(schema.op.enum).toEqual(expect.arrayContaining(["post", "update", "withdraw", "set", "list", "view", "history", "refresh", "pr"]));
+    for (const [field, rule] of [["title", /60/], ["why", /40/], ["options", /2 to 4/], ["reason", /withdraw/i]] as const) {
       expect(schema[field].description).toMatch(rule);
     }
     const validatedTool = { name: "spider", description: "Session decisions", parameters: h.tool.parameters } as Parameters<typeof validateToolArguments>[0];
-    for (const payload of [post, status, { ...update, recommended: null }]) {
+    for (const payload of [post, view, { ...update, recommended: null }]) {
       expect(validateToolArguments(validatedTool, { type: "toolCall", id: "schema", name: "spider", arguments: payload })).toEqual(payload);
     }
     const prEdit = { action: "status", op: "pr", add: ["42"], remove: ["23"] };
@@ -117,21 +170,63 @@ describe("registered decision actions", () => {
     const history = await h.run(list);
     expect(history.details).toMatchObject({ open: [], closed: [{ id: "D2", state: "withdrawn", withdrawReason: "No longer needed." }, { id: "D1" }] });
     expect(text(history)).toContain("Keep counts fresh.");
-    expect(await h.run(view)).toMatchObject({ details: null, content: [{ text: "No status report yet." }] });
-    expect((await h.run(status)).details).toMatchObject({ version: 1 });
-    const viewed = await h.run(view);
-    expect(text(viewed)).toContain("Measure writes");
-    expect(plain(h.tool.renderResult(viewed, { expanded: true }, theme, { args: view }).render(90))).toContain("Cache planning");
+    expect(text(await h.run(pr))).toContain("No pull requests.");
+    expect(await h.run(view)).toMatchObject({ isError: true, details: { rows: [] } });
   });
 
-  it("renders status set and view at the detail column and wraps expanded bullets under their text", async () => {
-    const h = mounted();
+  it("refuses every report operation at the decision boundary without touching historical rows", () => {
+    const store = openProjectStore("parent");
+    const onChange = vi.fn();
+    for (const args of [status, view, { ...view, op: "history" }, { ...view, op: "refresh" }]) {
+      expect(executeDecisionAction(args, { store, canPost: true, onChange })).toMatchObject({ field: "op", error: expect.any(String) });
+    }
+    expect(onChange).not.toHaveBeenCalled();
+    expect(store.viewStatus()).toBeNull();
+  });
+
+  it.each(["tui", "rpc", "print"])("publishes and renders Ledger status independently of decisions in %s", async mode => {
+    const h = mounted(mode, mode === "tui", true, ledgerFixture);
+    const { db } = h.ledger!;
+    const historical = { headline: "Earlier plan", done: [], now: ["Archive"], next: ["Review"] };
+    db.prepare("INSERT INTO status_reports (session_id, version, report_json, created_at) VALUES (?, 7, ?, 1)")
+      .run(h.id, JSON.stringify(historical));
     await h.start();
+    expect(await h.run(view)).toMatchObject({ details: { rows: [] }, content: [{ text: "No matching published report." }] });
+    for (const bad of [status, { ...view, extra: true }, { ...view, on: "other.invalid" }, { action: "status" }]) {
+      expect(await h.run(bad)).toMatchObject({ isError: true, details: { rows: [] } });
+    }
+    const added = await h.run({ action: "ledger", op: "add", goal: "Plan caching", doneWhen: "Chosen", next: "Measure writes" });
+    expect(added.details).toMatchObject({ rows: [expect.any(Object)] });
+    const id = db.prepare("SELECT id FROM ledger_work").pluck().get();
+    expect(id).toEqual(expect.any(String));
+    const draft = { action: "status", op: "set", ownerRevision: 1, parts: [
+      { kind: "overview", text: "Cache planning", unresolvedReviewCount: 0 },
+      { kind: "section", id, sourceRevision: 1, text: "Measure writes", referenceIds: [] },
+    ] };
+    const saved = await h.run(draft);
+    expect(saved.details).toEqual({ rows: [], requested: true });
+    expect(text(saved)).not.toMatch(/saved|published/i);
+    const card = (result: Result, args: unknown) => plain(h.tool.renderResult(result, { expanded: true }, theme, { args }).render(120));
+    expect(card(saved, draft)).toContain("Report requested.");
+    const viewed = await h.run(view);
+    expect(viewed.details).toMatchObject({ rows: [{ id: "overview", info: { version: 1, newerFacts: false } }, { id }] });
+    expect(text(viewed)).toContain("Cache planning");
+    expect(text(viewed)).toContain("Measure writes");
+    const rendered = card(viewed, view).replace(/\s+/gu, " ");
+    expect(rendered).toContain("Cache planning");
+    expect(rendered).toContain("Measure writes");
+    expect(rendered).toMatch(/v1 published .*Z, newer facts: no/);
+    expect(rendered).not.toContain(historical.headline);
+    expect(openDecisionStore(db, h.id).viewStatus()).toEqual({ version: 7, createdAt: 1, report: historical });
+    expect(h.openStore).not.toHaveBeenCalled();
+  });
+
+  it("renders historical status at the detail column and wraps expanded bullets under their text", () => {
     vi.spyOn(Date, "now").mockReturnValue(3_600_000);
     try {
       const args = { ...status, done: ["Collected a sample"], now: ["Measure cache reads across every region"], risks: ["Cold start"] };
-      const saved = await h.run(args);
-      expect(text(saved)).toMatch(/^Saved status report 1\.\nCache planning\nDone:/u);
+      const { headline, done, now, next, risks } = args;
+      const saved = { content: [], details: { version: 1, createdAt: 3_600_000, report: { headline, done, now, next, risks } }, isError: false };
       const body = (result: Result, args: Record<string, unknown>, expanded: boolean, width = 90) =>
         renderSpiderResult(result, { expanded }, accentFixtureTheme(), { args, iconStyle: "nerd" }).render(width);
       expect(plain(body(saved, args, false))).toBe("    report 1 · Cache planning\n    1 done · 1 now · 1 next");
@@ -144,7 +239,7 @@ describe("registered decision actions", () => {
       expect(expanded[1]).toContain(colors.fg("muted", "1 done · 1 now · 1 next"));
       expect(expanded[2]).toContain(colors.fg("muted", "Done"));
       vi.mocked(Date.now).mockReturnValue(3_600_000 + 720_000);
-      expect(plain(body(await h.run(view), view, false))).toBe("    report 1 · Cache planning · 12m ago\n    1 done · 1 now · 1 next");
+      expect(plain(body(saved, view, false))).toBe("    report 1 · Cache planning · 12m ago\n    1 done · 1 now · 1 next");
     } finally { vi.mocked(Date.now).mockRestore(); }
   });
 
@@ -177,7 +272,7 @@ describe("registered decision actions", () => {
     }
     vi.stubEnv("PI_SUBAGENT_CHILD", "1");
     const child = mounted("print");
-    for (const args of [post, list, status, view]) expect(text(await child.run(args))).toMatch(/report.*parent/i);
+    for (const args of [post, list, status, view, pr]) expect(text(await child.run(args))).toMatch(/report.*parent/i);
     expect(existsSync(projectDbPath())).toBe(false);
   });
 
@@ -201,12 +296,12 @@ describe("registered decision actions", () => {
     expect(openProjectStore(h.id).list()).toEqual([]);
   });
 
-  it.each(["rpc", "print"])("keeps posting refused and still saves and reads status in a production %s activation", async mode => {
+  it.each(["rpc", "print"])("keeps posting refused and PRs available without a switched store in %s", async mode => {
     const h = mounted(mode, false);
     await h.start();
     expect(text(await h.run(post))).toMatch(/nobody can answer.*final reply/i);
-    expect((await h.run(status)).details).toMatchObject({ version: 1 });
-    expect((await h.run(view)).details).toMatchObject({ version: 1, report: { headline: status.headline } });
+    expect(text(await h.run(pr))).toContain("No pull requests.");
+    for (const args of [status, view]) expect(await h.run(args)).toMatchObject({ isError: true, details: { rows: [] } });
     expect((await h.run(list)).details).toEqual({ open: [], closed: [] });
   });
 
@@ -240,8 +335,7 @@ describe("registered decision actions", () => {
     const [row] = openProjectStore(h.id).list();
     expect(row).toMatchObject({ title: post.title, options, multiSelect: false, waiting: false, revision: 3 });
     expect(row.recommended).toBeUndefined();
-    expect((await h.run({ ...status, risks: null })).details).toMatchObject({ version: 1 });
-    expect(openProjectStore(h.id).viewStatus()?.report).not.toHaveProperty("risks");
+    expect(text(await h.run({ ...pr, add: null, remove: undefined }))).toContain("No pull requests.");
   });
 
   it("refuses invalid fields before saving", async () => {
@@ -254,7 +348,7 @@ describe("registered decision actions", () => {
     const before = store.list();
     const opt = (patch: Record<string, unknown>) => [options[0], { ...options[1], ...patch }];
     const cases: Array<[Record<string, unknown>, string]> = [
-      [{ ...post, op: "bogus" }, "op"], [{ action: "status" }, "op"],
+      [{ ...post, op: "bogus" }, "op"], [{ ...pr, add: "42" }, "add"],
       [{ ...post, title: undefined }, "title"], [{ ...post, title: "😀".repeat(61) }, "title"],
       [{ ...post, title: "two\nlines" }, "title"], [{ ...post, why: "x".repeat(39) }, "why"],
       [{ ...post, question: "  " }, "question"], [{ ...post, question: "\x1b[0m?" }, "question"],
@@ -268,11 +362,10 @@ describe("registered decision actions", () => {
       [{ ...post, multiSelect: "true" }, "multiSelect"], [{ ...post, waiting: 1 }, "waiting"],
       [{ ...update, id: "D42", waiting: false }, "id"], [{ ...update, id: "D2", waiting: false }, "id"],
       [update, "update"], [{ ...update, options: [] }, "options"], [{ ...withdraw, reason: " " }, "reason"],
-      [{ ...status, done: undefined }, "done"], [{ ...status, now: [] }, "now"], [{ ...status, next: [] }, "next"],
-      [{ ...status, done: [" "] }, "done[0]"], [{ ...status, risks: ["two\nlines"] }, "risks[0]"],
-      [{ ...status, headline: "two\nlines" }, "headline"], [{ ...status, waitingOnYou: [] }, "waitingOnYou"],
-      [{ ...post, cwd }, "cwd"], [{ ...status, on: "other.invalid" }, "on"], [{ ...list, session: "other" }, "session"],
-      [{ ...list, scope: "global" }, "scope"], [{ ...view, extra: true }, "extra"],
+      [{ ...pr, add: ["not a link"] }, "add[0]"], [{ ...pr, remove: [" "] }, "remove[0]"],
+      [{ ...pr, headline: "not a report" }, "headline"],
+      [{ ...post, cwd }, "cwd"], [{ ...pr, on: "other.invalid" }, "on"], [{ ...list, session: "other" }, "session"],
+      [{ ...list, scope: "global" }, "scope"], [{ ...pr, extra: true }, "extra"],
     ];
     for (const [args, field] of cases) {
       const result = await h.run(args);
@@ -290,54 +383,56 @@ describe("registered decision actions", () => {
     expect((await h.run({ ...update, id: "D3", recommended: null })).isError).toBe(false);
     expect(store.list()[2]).toMatchObject({ title: "😀".repeat(60), revision: 2 });
     expect(store.list()[2].recommended).toBeUndefined();
-    expect((await h.run({ ...status, risks: [] })).isError).toBe(false);
+    expect((await h.run({ ...pr, add: [], remove: [] })).isError).toBe(false);
   });
 
   it("does not give database advice for an unexpected action error", async () => {
     const h = mounted("print", false);
-    expect((await h.run(status)).details).toMatchObject({ version: 1 });
+    openProjectStore(h.id).post({ title: post.title, why: validWhy, question: post.question, options, multiSelect: false, waiting: false });
     const db = openDbAt(projectDbPath(), "worktree");
-    try {
-      db.prepare("UPDATE status_reports SET report_json = ?").run(JSON.stringify({ headline: "Cache planning", done: { length: 1 } }));
-    } finally { db.close(); }
-    await expect(h.run(view)).rejects.toThrow(/items\.map is not a function/);
+    try { db.exec(`UPDATE decisions SET options_json = '{}'`); } finally { db.close(); }
+    await expect(h.run(list)).rejects.toThrow(/options\.map is not a function/);
   });
 
   it("keeps a native project resolution error distinct from a database-open failure", async () => {
     const h = mounted("print", false);
     const ctx = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, getCwd: () => join(cwd, "missing-project") } };
-    await expect(h.run(view, ctx)).rejects.toThrow(/ENOENT|no such file or directory/i);
+    await expect(h.run(pr, ctx)).rejects.toThrow(/ENOENT|no such file or directory/i);
   });
 
   it("points to /doctor when the project database cannot be opened", async () => {
     const h = mounted("print", false);
     mkdirSync(projectDbPath());
-    expect(text(await h.run(view))).toContain("Session database unavailable. Run /doctor.");
+    expect(text(await h.run(pr))).toContain("Session database unavailable. Run /doctor.");
   });
 
   it("points to /doctor for a SQLite read error on an open connection", () => {
     const db = openDbAt(projectDbPath(), "worktree");
     try {
-      db.exec("DROP TABLE status_reports");
+      db.exec("DROP TABLE status_pull_requests");
       const access = { store: openDecisionStore(db, "sqlite-error"), canPost: false, onChange: () => {} };
-      expect(executeDecisionAction({ action: "status", op: "view" }, access)).toEqual({ error: "Session database unavailable. Run /doctor." });
+      expect(executeDecisionAction(pr, access)).toEqual({ error: "Session database unavailable. Run /doctor." });
     } finally { db.close(); }
   });
 
   it("uses native scope even after a binding, and maps storage failures to /doctor", async () => {
     const h = mounted("print", false);
-    expect(text(await h.run(view, { cwd, mode: "print" }))).toMatch(/session/i);
+    expect(text(await h.run(pr, { cwd, mode: "print" }))).toMatch(/session/i);
     const bound = join(cwd, "bound");
     mkdirSync(bound);
     execFileSync("git", ["init", "-q", bound]);
     const global = openGlobal();
     try { bindSession(global, h.id, bound); } finally { global.close(); }
-    expect((await h.run(status)).details).toMatchObject({ version: 1 });
-    expect(openProjectStore(h.id).viewStatus()?.report.headline).toBe(status.headline);
+    const url = "https://github.com/example/repo/pull/42";
+    expect(text(await h.run({ ...pr, add: [url] }))).toContain("#42 title pending");
+    const store = openProjectStore(h.id);
+    expect(store.listPullRequests()).toMatchObject([{ ref: { url } }]);
+    store.post({ title: post.title, why: validWhy, question: post.question, options, multiSelect: false, waiting: false });
     expect(existsSync(join(bound, ".spider", "project.db"))).toBe(false);
     const db = openDbAt(projectDbPath(), "worktree");
-    try { db.exec("UPDATE status_reports SET report_json = 'not-json'"); } finally { db.close(); }
-    expect(text(await h.run(view))).toContain("/doctor");
+    try { db.exec("UPDATE decisions SET options_json = 'not-json'"); } finally { db.close(); }
+    expect(text(await h.run(list))).toContain("/doctor");
+    expect(text(await h.run(pr))).toContain("#42 title pending");
   });
 });
 

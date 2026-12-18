@@ -86,10 +86,10 @@ it.each([
   const first = host();
   await first.emit("session_shutdown");
   const second = host();
-  const expectedCommands = ["agents", "bind", "color", "compaction", "doctor", "exec-enforce", "herdr-setup", "insights", "learn", "loop", "memory", "search", "spider", "stats", "todos", "usage", "warnings"];
+  const expectedCommands = ["agents", "bind", "color", "compaction", "doctor", "exec-enforce", "herdr-setup", "insights", "learn", "loop", "memory", "search", "spider", "stats", "usage", "warnings"];
   const expectedShortcuts = ["alt+shift+up"];
   if (!child) {
-    expectedCommands.push("decisions", "resources", "spider-reload", "status");
+    expectedCommands.push("decisions", "ledger", "resources", "spider-reload", "status");
     expectedShortcuts.push("alt+shift+d", "alt+shift+s", "alt+o");
   }
   for (const pi of [first, second]) {
@@ -155,19 +155,22 @@ it("clears cached action closures owned by the shutting-down activation", async 
   expect(getAction("recall")).toBeUndefined();
 });
 
-it("A's shutdown preserves B's todo handler in two overlapping activations", async () => {
+it("A's shutdown preserves B's recall handler in two overlapping activations", async () => {
   const a = host(); const b = host();
   const contextActions = ["exec", "exec_file", "batch", "index", "fetch", "search", "import"];
+  const bRecall = getAction("recall");
+  expect(bRecall).toBeTypeOf("function");
   const bHandlers = contextActions.map(name => getAction(name));
   await a.emit("session_shutdown");
+  expect(getAction("recall")).toBe(bRecall);
   for (const [i, name] of contextActions.entries()) {
     expect(getAction(name), `B's ${name} handler must survive A's shutdown`).toBe(bHandlers[i]);
   }
-  const result = await b.tools.get("spider")!.execute("b-todo", { action: "todo", op: "list" }, undefined, undefined, toolCtx("b"));
+  const result = await b.tools.get("spider")!.execute("b-recall", { action: "recall" }, undefined, undefined, toolCtx("b"));
   expect(result.isError).toBe(false);
-  expect(result.details).toEqual({ todos: [], done: 0 });
+  expect(result.details).toEqual([]);
   await b.emit("session_shutdown");
-  expect(getAction("todo")).toBeUndefined();
+  expect(getAction("recall")).toBeUndefined();
 });
 
 it.each(["A", "B"])("overlapping activations dispatch their own closures when %s shuts down first", async firstShutdown => {
@@ -201,9 +204,9 @@ it.each(["A", "B"])("overlapping activations dispatch their own closures when %s
   await stopped.emit("session_shutdown");
   expect((await call(survivor, "survivor")).details).toEqual({ activation: remaining, calls: 4 });
   await slash(survivor, "survivor", `${remaining}:5`);
-  const todo = await survivor.tools.get("spider")!.execute("survivor-todo", { action: "todo", op: "list" }, undefined, undefined, toolCtx("survivor"));
-  expect(todo.isError).toBe(false);
-  expect(todo.details).toEqual({ todos: [], done: 0 });
+  const recall = await survivor.tools.get("spider")!.execute("survivor-recall", { action: "recall" }, undefined, undefined, toolCtx("survivor"));
+  expect(recall.isError).toBe(false);
+  expect(recall.details).toEqual([]);
 });
 
 it("does not borrow another activation's handler for an action absent from its own map", async () => {
@@ -237,13 +240,14 @@ it("native errors remain independent across activations and shutdown", async () 
     }
   }
   await a.emit("session_shutdown");
-  const result = await b.tools.get("spider")!.execute("reused-id", { action: "todo", op: "list" }, undefined, undefined, toolCtx("survivor"));
+  const result = await b.tools.get("spider")!.execute("reused-id", { action: "recall" }, undefined, undefined, toolCtx("survivor"));
   expect(result.isError).toBe(false);
 });
 
 it("cleanup runs in finally when a routing db.close throws", async () => {
   const pi = host();
   await pi.emit("session_start", toolCtx("throw-close"));
+  expect(getAction("recall")).toBeTypeOf("function");
   // A tracked call opens the real per-activation routing DB. Substitute only
   // its close operation, not registration, action dispatch or cleanup.
   const dbCore = await import("@spider/db-core");
@@ -255,7 +259,7 @@ it("cleanup runs in finally when a routing db.close throws", async () => {
   await pi.tools.get("edit")!.execute("throw-close-mark", {}, undefined, undefined, toolCtx("throw-close"));
   try {
     await expect(pi.emit("session_shutdown")).rejects.toThrow("fixture db close failed");
-    expect(getAction("todo")).toBeUndefined();
+    expect(getAction("recall")).toBeUndefined();
   } finally { close.mockRestore(); routingDb.close(); }
 });
 

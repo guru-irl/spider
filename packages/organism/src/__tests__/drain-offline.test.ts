@@ -11,12 +11,6 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { readLastDrainReport } from "../diagnostics.js";
 import type { DigestModel, DrainReport } from "../types.js";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return { promise, resolve };
-}
-
 let databases: { db: Db; repoDb: Db };
 let globalDb: Db;
 let root: string;
@@ -44,20 +38,33 @@ function fixture(complete: DigestModel["complete"], overrides: Partial<WorkerDep
     db: databases.repoDb, globalDb, worktreeDb: databases.db,
     project: {} as never, getEmbedder: async () => null,
     makeModel: () => ({ complete }),
-    todoReview: { reviewer: async () => addVerdict },
-    org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
     curator: CURATOR_DEFAULTS, ...overrides,
   };
   const worker = new OrganismWorker(deps); workers.push(worker); return worker;
 }
 const snapshot = (content: string) => ({ transcript: [{ role: "user" as const, content }] });
 const offline = () => Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" });
-const addVerdict = { verdict: "add", reason: "New follow-up" };
-const todoPass = { ...ORGANISM_DEFAULTS, selfNaming: false, passes: {
-  runMemoryTodo: true, todoMemory: false, learning: false, consolidation: false, reflection: false, insights: false,
+const runPass = { ...ORGANISM_DEFAULTS, selfNaming: false, passes: {
+  runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false,
 } };
-const response = '{"memory":[],"skills":[],"todos":[],"summary":"Recorded context.","selfName":"fixture"}';
+const memoryResponse = (...items: string[]) => JSON.stringify({ memory: items.map(content => ({
+  category: "convention", content, scope: "repo", evidence: "src/retry.ts:12",
+  justification: "Standing project rule for future changes to retries.",
+})), skills: [] });
+const saved = () => (databases.repoDb.prepare("SELECT content FROM memory WHERE status='staged'").all() as { content: string }[]).map(row => row.content);
+const response = '{"memory":[],"skills":[],"summary":"Recorded context.","selfName":"fixture"}';
 const receipts = () => databases.db.prepare("SELECT payload FROM run_events WHERE summary LIKE 'organism drain (%' ORDER BY id").all() as Array<{ payload: string }>;
+
+it("stages independent memory if completed work cannot be read", async () => {
+  const worker = fixture(async () => memoryResponse("Use stable keys for retry inputs."), {
+    org: { ...runPass, passes: { ...runPass.passes, runMemory: false, completedWorkMemory: true, learning: true } },
+    readCompletedWork: () => { throw new Error("No completed evidence available"); },
+  });
+  await worker.runDrain("session", "shutdown", snapshot("Discuss retry conventions."));
+  expect(saved()).toEqual(["Use stable keys for retry inputs."]);
+  expect(worker.getLastDrain()).toMatchObject({ status: "partial", errors: [{ phase: "completedWorkMemory" }] });
+});
 
 it("stops after the first transport failure, keeps one receipt, and retries distinct captured inputs", async () => {
   let online = false;
@@ -137,84 +144,39 @@ it("retains and replays a deferred input after a partial apply failure", async (
   let online = false;
   const complete = vi.fn(async () => {
     if (!online) throw offline();
-    return '{"memory":[],"skills":[],"todos":[{"text":"First saved todo."},{"text":"Second saved todo."}]}';
+    return memoryResponse("Keep stable keys for retries.", "Use a separate retry budget for each input.");
   });
-  const seen: string[] = [];
-  const worker = fixture(complete, { org: todoPass, todoReview: { reviewer: async ({ text }) => {
-    seen.push(text);
-    return addVerdict;
-  } } });
+  const worker = fixture(complete, { org: runPass });
   await worker.runDrain("session", "before_compact", snapshot("Keep until apply succeeds."));
-  const db = databases.db;
-  db.exec(`CREATE TRIGGER reject_second_todo BEFORE INSERT ON todos
-    WHEN NEW.text = 'Second saved todo.' BEGIN SELECT RAISE(ABORT, 'todo write failed'); END`);
+  const { db, repoDb } = databases;
+  repoDb.exec(`CREATE TRIGGER reject_second BEFORE INSERT ON memory
+    WHEN NEW.content LIKE 'Use a separate%' BEGIN SELECT RAISE(ABORT, 'memory write failed'); END`);
   online = true; await vi.advanceTimersByTimeAsync(300_000);
-  expect(db.prepare("SELECT text FROM todos WHERE session_id='session' ORDER BY seq").all()).toEqual([{ text: "First saved todo." }]);
+  expect(saved()).toEqual(["Keep stable keys for retries."]);
   expect(db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([{ session_id: "session" }]);
-  expect(readLastDrainReport(db, "session")).toMatchObject({ status: "partial", errors: [{ phase: "apply", message: "todo write failed" }] });
-  expect(seen).toEqual(["First saved todo.", "Second saved todo."]);
-  db.exec("DROP TRIGGER reject_second_todo");
+  expect(readLastDrainReport(db, "session")).toMatchObject({ status: "partial", errors: [{ phase: "apply", message: "memory write failed" }] });
+  repoDb.exec("DROP TRIGGER reject_second");
   await vi.advanceTimersByTimeAsync(300_000);
-  expect(seen).toEqual(["First saved todo.", "Second saved todo.", "Second saved todo."]);
-  expect(db.prepare("SELECT text FROM todos WHERE session_id='session' ORDER BY seq").all()).toEqual([
-    { text: "First saved todo." }, { text: "Second saved todo." },
-  ]);
+  expect(saved()).toContain("Use a separate retry budget for each input.");
   expect(db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([]);
-});
-
-it("lease_lost_while_review_pending", async () => {
-  const db = databases.db;
-  db.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('run','session','worker','done')").run();
-  let online = false;
-  const started = deferred<string>();
-  const reply = deferred<typeof addVerdict>();
-  const retried = deferred<DrainReport>();
-  const worker = fixture(async () => {
-    if (!online) throw offline();
-    return '{"memory":[],"skills":[],"todos":[{"text":"Check the manifest to catch missing files."}]}';
-  }, {
-    org: todoPass,
-    onDrainReport: report => { if (online) retried.resolve(report); },
-    todoReview: { reviewer: async ({ text }) => { started.resolve(text); return reply.promise; } },
-  });
-  try {
-    await worker.runDrain("session", "before_compact");
-    expect(receipts()).toHaveLength(1);
-    online = true;
-    await vi.advanceTimersByTimeAsync(300_000);
-    expect(await Promise.race([started.promise, retried.promise.then(() => "settled before review")]))
-      .toBe("Check the manifest to catch missing files.");
-    vi.setSystemTime(Date.now() + 35_001);
-    const rival = new DrainRetryStore(db);
-    expect(rival.acquire("next-owner", 35_000).acquired).toBe(true);
-    reply.resolve(addVerdict);
-    await worker.pause();
-    expect(db.prepare("SELECT text FROM todos").all()).toEqual([]);
-    expect(receipts()).toHaveLength(1);
-    expect(readLastDrainReport(db, "session")?.status).toBe("failed");
-    expect(rival.next()?.bundle.sessionId).toBe("session");
-  } finally {
-    reply.resolve(addVerdict);
-    await worker.pause();
-  }
 });
 
 it("does not repeat a successful pass when a later provider call fails", async () => {
   databases.db.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('run','session','worker','done')").run();
   let online = false;
   const complete = vi.fn(async (system: string) => {
-    if (system.includes("memory/todo digest")) return '{"memory":[],"skills":[],"todos":[{"text":"Keep the prior result."}]}';
+    if (system.includes("run activity")) return memoryResponse("Keep the prior result.");
     if (!online) throw offline();
     return response;
   });
-  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: true, todoMemory: false, learning: true, consolidation: false, reflection: false, insights: false } } });
+  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } } });
   await worker.runDrain("session", "before_compact", snapshot("Keep this captured input."));
-  expect(databases.db.prepare("SELECT text FROM todos WHERE session_id='session'").all()).toEqual([{ text: "Keep the prior result." }]);
+  expect(saved()).toEqual(["Keep the prior result."]);
   expect(complete).toHaveBeenCalledTimes(2);
   online = true;
   await vi.advanceTimersByTimeAsync(300_000);
   expect(complete).toHaveBeenCalledTimes(3);
-  expect(databases.db.prepare("SELECT text FROM todos WHERE session_id='session'").all()).toEqual([{ text: "Keep the prior result." }]);
+  expect(saved()).toEqual(["Keep the prior result."]);
 });
 
 it("coalesces identical lifecycle drains while the first provider call is in flight", async () => {
@@ -246,7 +208,7 @@ it("does not merge in-flight drains when new activity arrives", async () => {
   const reports: DrainReport[] = [];
   const worker = fixture(complete, {
     onDrainReport: report => reports.push(report),
-    org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: true, todoMemory: false, learning: false, consolidation: false, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false } },
   });
   const opts = snapshot("The same captured conversation.");
   const first = worker.runDrain("session", "before_compact", opts);
@@ -313,7 +275,7 @@ it("runs only one deferred retry across separate database connections", async ()
     if (onlineCalls === 1) return new Promise<string>(resolve => { release = () => resolve(response); });
     return response;
   });
-  const org = { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: false, reflection: false, insights: false } };
+  const org = { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } };
   const first = fixture(complete, { org });
   const second = fixture(complete, { org, worktreeDb: otherDb });
   try {
@@ -358,16 +320,16 @@ it("does not apply a retry if the wall clock passes its lease before completion"
   const complete = vi.fn(async () => {
     if (!online) throw offline();
     if (!retried) { retried = true; vi.setSystemTime(Date.now() + 35_001); }
-    return '{"memory":[],"skills":[],"todos":[{"text":"Do not apply a stale result."}]}';
+    return memoryResponse("Do not apply a stale result.");
   });
-  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: true, todoMemory: false, learning: false, consolidation: false, reflection: false, insights: false } } });
+  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false } } });
   await worker.runDrain("session", "before_compact", snapshot("Keep a fenced retry."));
   online = true;
   await vi.advanceTimersByTimeAsync(300_000);
-  expect(databases.db.prepare("SELECT text FROM todos WHERE session_id='session'").all()).toEqual([]);
+  expect(saved()).toEqual([]);
   expect(databases.db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([{ session_id: "session" }]);
   await vi.advanceTimersByTimeAsync(1);
-  expect(databases.db.prepare("SELECT text FROM todos WHERE session_id='session'").all()).toEqual([{ text: "Do not apply a stale result." }]);
+  expect(saved()).toEqual(["Do not apply a stale result."]);
   expect(databases.db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([]);
 });
 
@@ -377,20 +339,20 @@ it("renews a live retry lease before applying a result", async () => {
   const complete = vi.fn(async () => {
     if (!online) throw offline();
     vi.setSystemTime(Date.now() + 34_999);
-    return '{"memory":[],"skills":[],"todos":[{"text":"Apply once before expiry."}]}';
+    return memoryResponse("Apply once before expiry.");
   });
-  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: true, todoMemory: false, learning: false, consolidation: false, reflection: false, insights: false } } });
+  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false } } });
   await worker.runDrain("session", "before_compact", snapshot("Keep until applied."));
-  const originalPrepare = databases.db.prepare.bind(databases.db);
+  const originalPrepare = databases.repoDb.prepare.bind(databases.repoDb);
   let advanced = false;
-  const prepare = vi.spyOn(databases.db, "prepare").mockImplementation(sql => {
-    if (!advanced && sql.includes("INSERT INTO todos (")) { advanced = true; vi.setSystemTime(Date.now() + 2); }
+  const prepare = vi.spyOn(databases.repoDb, "prepare").mockImplementation(sql => {
+    if (!advanced && sql.includes("INSERT INTO memory (")) { advanced = true; vi.setSystemTime(Date.now() + 2); }
     return originalPrepare(sql);
   });
   try {
     online = true; await vi.advanceTimersByTimeAsync(300_000);
     expect(advanced).toBe(true);
-    expect(databases.db.prepare("SELECT text FROM todos WHERE session_id='session'").all()).toEqual([{ text: "Apply once before expiry." }]);
+    expect(saved()).toEqual(["Apply once before expiry."]);
     expect(databases.db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([]);
   } finally { prepare.mockRestore(); }
 });
@@ -447,7 +409,7 @@ it("finishes a reflection retry when the embedder stays unavailable and no provi
   store.failure(input, ["reflection"], "reflection", "fetch failed");
   const worker = fixture(complete, {
     getEmbedder: () => new Promise(() => {}),
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
   });
   worker.startDeferredDrains();
   await vi.advanceTimersByTimeAsync(305_000);
@@ -475,7 +437,7 @@ it("clears a no-model retry and lets other saved inputs run before trying it aga
   const worker = fixture(complete, {
     makeModel,
     onDrainReport: report => { if (report.skipReason === "no-model") outagesAfterNoModel.push(store.outage()); },
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
   });
   worker.startDeferredDrains();
   await vi.advanceTimersByTimeAsync(300_000);
@@ -496,9 +458,9 @@ it("finishes a retry when its remaining passes short-circuit on missing input", 
   const store = new DrainRetryStore(databases.db);
   const input = drainSession(databases.db, "session", "before_compact", snapshot(""));
   input.transcript = [];
-  store.failure(input, ["todoMemory", "learning", "consolidation"], "learning", "fetch failed");
+  store.failure(input, ["completedWorkMemory", "learning", "consolidation"], "learning", "fetch failed");
   const worker = fixture(complete, {
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: true, learning: true, consolidation: true, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: true, learning: true, consolidation: true, reflection: false, insights: false } },
   });
   worker.startDeferredDrains();
   await vi.advanceTimersByTimeAsync(300_000);
@@ -640,7 +602,7 @@ it("lets a fresh lifecycle drain run between saved inputs", async () => {
     return response;
   });
   const worker = fixture(complete, {
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
   });
   await worker.runDrain("session", "before_compact", snapshot("First saved input."));
   vi.setSystemTime(Date.now() + 1);
@@ -662,7 +624,7 @@ it("does not apply an in-flight snapshot evicted by another worker", async () =>
     if (!online) throw offline();
     return new Promise<string>(resolve => { release = () => resolve('{"summary":"Evicted input was applied."}'); });
   });
-  const org = { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: false, consolidation: true, reflection: false, insights: false } };
+  const org = { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: true, reflection: false, insights: false } };
   const first = fixture(complete, { org });
   await first.runDrain("session", "before_compact", snapshot("First input."));
   vi.setSystemTime(Date.now() + 1);

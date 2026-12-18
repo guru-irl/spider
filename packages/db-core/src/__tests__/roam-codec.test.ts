@@ -4,7 +4,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { execFileSync, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { openDb, type Db } from "../db";
-import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
+import { scratchDbPath } from "@spider/db-core/testutil";
+import { createReplica } from "./roam-fixture";
 import { enableMemoryCapture, seedSession } from "../roam/seed";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { validateBatch } from "@spider/db-core/roam/codec";
@@ -30,19 +31,19 @@ afterEach(() => {
 });
 
 const HEADER: BatchHeader = {
-  protocol: 1, schema: 14, batchId: "batch-1", senderMachine: MACHINE, senderStream: STREAM,
+  protocol: 1, schema: 15, batchId: "batch-1", senderMachine: MACHINE, senderStream: STREAM,
   storeKey: STORE, after: 0, through: 2, count: 2,
 };
 const RECORDS: RecordChange[] = [
   {
     seq: 1, changeId: "change-1", entity: "sessions", rowKey: "session-1", op: "put",
-    clock: { ms: 1000, count: 0, machine: MACHINE, stream: STREAM }, writerSession: "session-1", writerEpoch: 1, schema: 14,
+    clock: { ms: 1000, count: 0, machine: MACHINE, stream: STREAM }, writerSession: "session-1", writerEpoch: 1, schema: 15,
     body: { id: "session-1", parent_session_id: null, name: null, reason: null, started_at: 1, ended_at: null, summary: null, origin_machine: MACHINE },
   },
   {
-    seq: 2, changeId: "change-2", entity: "todos", rowKey: "todo-1", op: "put",
-    clock: { ms: 1000, count: 1, machine: MACHINE, stream: STREAM }, writerSession: "session-1", writerEpoch: 1, schema: 14,
-    body: { uuid: "todo-1", session_id: "session-1", seq: 1, text: "hello", done: 0, created_at: 1, updated_at: null },
+    seq: 2, changeId: "change-2", entity: "run_events", rowKey: "note-1", op: "put",
+    clock: { ms: 1000, count: 1, machine: MACHINE, stream: STREAM }, writerSession: "session-1", writerEpoch: 1, schema: 15,
+    body: { uuid: "note-1", run_id: null, session_id: "session-1", ts: 1, type: "hello", tool: null, summary: null, payload: null },
   },
 ];
 const expected = { storeKey: STORE, senderMachine: MACHINE, senderStream: STREAM, now: 1000 } as const;
@@ -68,7 +69,7 @@ function expectation(db: Db, now = Date.now()) {
 }
 
 function destinationDigest(db: Db): string {
-  const tables = ["roam_meta", "roam_changes", "roam_versions", "roam_cursors", "roam_receipts", "sessions", "todos"];
+  const tables = ["roam_meta", "roam_changes", "roam_versions", "roam_cursors", "roam_receipts", "sessions", "run_events"];
   const contents = tables.map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
   return createHash("sha256").update(JSON.stringify(contents)).digest("hex");
 }
@@ -78,8 +79,8 @@ function createSession(db: Db, storeKey: StoreKey): void {
   seedSession(db, "session-1", 1, storeKey, 4096);
 }
 
-function addTodo(db: Db, key: string, seq: number, text: string): void {
-  db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES (?, 'session-1', ?, ?, 1)").run(key, seq, text);
+function addNote(db: Db, key: string, seq: number, text: string): void {
+  db.prepare("INSERT INTO run_events (uuid, session_id, ts, type, tool) VALUES (?, 'session-1', ?, ?, NULL)").run(key, seq, text);
 }
 
 type Draft = { header: Record<string, unknown>; records: Array<Record<string, unknown>> };
@@ -106,10 +107,10 @@ const malformed: Array<[string, (wire: Draft) => void]> = [
   }],
   ["empty row key", wire => { wire.records[1].rowKey = ""; recordBody(wire.records[1]).uuid = ""; }],
   ["key different from body", wire => { wire.records[1].rowKey = "another"; }],
-  ["missing body column", wire => { delete recordBody(wire.records[1]).text; }],
+  ["missing body column", wire => { delete recordBody(wire.records[1]).type; }],
   ["local-only body column", wire => { recordBody(wire.records[1]).id = 42; }],
-  ["required body column null", wire => { recordBody(wire.records[1]).text = null; }],
-  ["unsafe body integer", wire => { recordBody(wire.records[1]).seq = Number.MAX_SAFE_INTEGER + 1; }],
+  ["required body column null", wire => { recordBody(wire.records[1]).type = null; }],
+  ["unsafe body integer", wire => { recordBody(wire.records[1]).ts = Number.MAX_SAFE_INTEGER + 1; }],
   ["mismatched writer session", wire => { wire.records[1].writerSession = "other-session"; }],
   ["unsafe writer epoch", wire => { wire.records[1].writerEpoch = Number.MAX_SAFE_INTEGER + 1; }],
   ["negative writer epoch", wire => { wire.records[1].writerEpoch = -1; }],
@@ -126,7 +127,7 @@ const malformed: Array<[string, (wire: Draft) => void]> = [
   ["non-UUID clock stream", wire => { recordClock(wire.records[1]).stream = "stream"; }],
   ["non-UUID session origin", wire => { recordBody(wire.records[0]).origin_machine = "box-1.invalid"; }],
   ["malformed Unicode clock identity", wire => { recordClock(wire.records[1]).machine = "\ud800"; }],
-  ["malformed Unicode row text", wire => { recordBody(wire.records[1]).text = "\ud800"; }],
+  ["malformed Unicode row text", wire => { recordBody(wire.records[1]).type = "\ud800"; }],
   ["extra clock field", wire => { recordClock(wire.records[1]).extra = 1; }],
   ["incorrect through", wire => { wire.header.through = 3; }],
   ["incorrect count", wire => { wire.header.count = 1; }],
@@ -140,16 +141,16 @@ describe("roaming batch export and validation", () => {
     let writer: Db | undefined;
     try {
       createSession(db, storeKey);
-      addTodo(db, "todo-1", 1, "before");
+      addNote(db, "note-1", 1, "before");
       const artifact = await exportBatch(db, { after: 0, targetBytes: 4096, batchId: "batch-1" }, identityPolicy);
       const bytesBefore = readFileSync(artifact.file);
       const snapshot = lines(artifact);
       writer = openDb(db.raw.name, { fileMustExist: true, busyTimeoutMs: 100 });
-      writer.prepare("UPDATE todos SET text = 'after' WHERE uuid = 'todo-1'").run();
+      writer.prepare("UPDATE run_events SET type = 'after' WHERE uuid = 'note-1'").run();
       expect(readFileSync(artifact.file)).toEqual(bytesBefore);
-      expect(snapshot.records.map(record => record.body?.text).filter(Boolean)).toEqual(["before"]);
+      expect(snapshot.records.map(record => record.body?.type).filter(Boolean)).toEqual(["before"]);
       const next = await exportBatch(db, { after: artifact.header.through, targetBytes: 4096, batchId: "batch-2" }, identityPolicy);
-      expect(lines(next).records.map(record => record.body?.text)).toEqual(["after"]);
+      expect(lines(next).records.map(record => record.body?.type)).toEqual(["after"]);
       expect(lstatSync(artifact.file).mode & 0o777).toBe(0o600);
       expect(lstatSync(dirname(artifact.file)).mode & 0o777).toBe(0o700);
       expect(createHash("sha256").update(bytesBefore).digest("hex")).toBe(artifact.sha256);
@@ -189,22 +190,22 @@ describe("roaming batch export and validation", () => {
     const { db, storeKey } = fixture;
     let conversions = 0;
     const policy: ExportPolicy = { encode(entity, body, origin) {
-      if (entity !== "todos") return body;
+      if (entity !== "run_events") return body;
       expect(origin).toBe(MACHINE);
       conversions++;
-      return { ...body, text: "portable value" };
+      return { ...body, type: "portable value" };
     } };
     try {
       createSession(db, storeKey);
-      addTodo(db, "todo-1", 1, "local value");
+      addNote(db, "note-1", 1, "local value");
       const first = await exportBatch(db, { after: 0, targetBytes: 4096, batchId: "batch-1" }, policy);
       const second = await exportBatch(db, { after: 0, targetBytes: 4096, batchId: "batch-1" }, policy);
       expect(conversions).toBe(1);
       expect(readFileSync(second.file)).toEqual(readFileSync(first.file));
-      expect(lines(first).records[1].body?.text).toBe("portable value");
-      expect(db.prepare("SELECT text FROM todos WHERE uuid = 'todo-1'").get()).toEqual({ text: "local value" });
+      expect(lines(first).records[1].body?.type).toBe("portable value");
+      expect(db.prepare("SELECT type FROM run_events WHERE uuid = 'note-1'").get()).toEqual({ type: "local value" });
       expect(db.prepare("SELECT wire_json FROM roam_changes WHERE entity = 'sessions'").get()).toEqual({ wire_json: null });
-      expect(db.prepare("SELECT json_extract(wire_json, '$.text') AS text FROM roam_changes WHERE entity = 'todos'").get()).toEqual({ text: "portable value" });
+      expect(db.prepare("SELECT json_extract(wire_json, '$.type') AS type FROM roam_changes WHERE entity = 'run_events'").get()).toEqual({ type: "portable value" });
     } finally { fixture.close(); }
   }, 5000);
 
@@ -285,11 +286,11 @@ describe("roaming batch export and validation", () => {
     let conversions = 0;
     try {
       const origin = name === "a foreign machine" ? OTHER : MACHINE;
-      const portable = { uuid: "todo-1", session_id: "session-1", seq: 1, text: "portable value", done: 0, created_at: 1, updated_at: null };
+      const portable = { uuid: "note-1", run_id: null, session_id: "session-1", ts: 1, type: "portable value", tool: null, summary: null, payload: null };
       fixture.db.prepare(`INSERT INTO roam_changes (seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine,
-        origin_stream, writer_session, writer_epoch, schema_version, body_json) VALUES (1, 'forwarded', 'todos', 'todo-1', 'put', 1000, 0, ?, ?, 'session-1', 1, 14, ?)`)
+        origin_stream, writer_session, writer_epoch, schema_version, body_json) VALUES (1, 'forwarded', 'run_events', 'note-1', 'put', 1000, 0, ?, ?, 'session-1', 1, 15, ?)`)
         .run(origin, STREAM, JSON.stringify(portable));
-      const policy: ExportPolicy = { encode(_entity, body) { conversions++; return { ...body, text: "converted twice" }; } };
+      const policy: ExportPolicy = { encode(_entity, body) { conversions++; return { ...body, type: "converted twice" }; } };
       const artifact = await exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "forwarded" }, policy);
       expect(lines(artifact).records[0]).toMatchObject({ changeId: "forwarded", clock: { machine: origin, stream: STREAM }, body: portable });
       expect(conversions).toBe(0);
@@ -302,19 +303,19 @@ describe("roaming batch export and validation", () => {
     let conversions = 0;
     try {
       createSession(fixture.db, fixture.storeKey);
-      addTodo(fixture.db, "todo-1", 1, "local value");
+      addNote(fixture.db, "note-1", 1, "local value");
       const full = await exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "sized" }, identityPolicy);
       const policy: ExportPolicy = { encode(entity, body) {
-        if (entity !== "todos") return body;
+        if (entity !== "run_events") return body;
         conversions++;
-        return { ...body, text: "portable value" };
+        return { ...body, type: "portable value" };
       } };
       const first = await exportBatch(fixture.db, { after: 0, targetBytes: full.byteLength - 1, batchId: "sized" }, policy);
       expect(first.header.count).toBe(1);
-      expect(fixture.db.prepare("SELECT json_extract(wire_json, '$.text') AS text FROM roam_changes WHERE entity = 'todos'").get())
-        .toEqual({ text: "portable value" });
+      expect(fixture.db.prepare("SELECT json_extract(wire_json, '$.type') AS type FROM roam_changes WHERE entity = 'run_events'").get())
+        .toEqual({ type: "portable value" });
       const next = await exportBatch(fixture.db, { after: first.header.through, targetBytes: 4096, batchId: "next" }, policy);
-      expect(lines(next).records[0].body?.text).toBe("portable value");
+      expect(lines(next).records[0].body?.type).toBe("portable value");
       expect(conversions).toBe(1);
     } finally { fixture.close(); }
   }, 5000);
@@ -322,16 +323,16 @@ describe("roaming batch export and validation", () => {
   it("forwards cached wire content rather than the captured local body", async () => {
     const fixture = createReplica("worktree", MACHINE);
     try {
-      const captured = { uuid: "todo-1", session_id: "session-1", seq: 1, text: "local value", done: 0, created_at: 1, updated_at: null };
-      const portable = { ...captured, text: "portable value" };
+      const captured = { uuid: "note-1", run_id: null, session_id: "session-1", ts: 1, type: "local value", tool: null, summary: null, payload: null };
+      const portable = { ...captured, type: "portable value" };
       fixture.db.prepare(`INSERT INTO roam_changes (seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine,
         origin_stream, writer_session, writer_epoch, schema_version, body_json, wire_json)
-        VALUES (1, 'forwarded', 'todos', 'todo-1', 'put', 1000, 0, ?, ?, 'session-1', 1, 14, ?, ?)`)
+        VALUES (1, 'forwarded', 'run_events', 'note-1', 'put', 1000, 0, ?, ?, 'session-1', 1, 15, ?, ?)`)
         .run(OTHER, STREAM, JSON.stringify(captured), JSON.stringify(portable));
       const policy: ExportPolicy = { encode() { throw new Error("must not convert cached wire content"); } };
       const artifact = await exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "forwarded" }, policy);
       expect(lines(artifact).records[0].body).toEqual(portable);
-      expect(fixture.db.prepare("SELECT json_extract(body_json, '$.text') AS text FROM roam_changes").get()).toEqual({ text: "local value" });
+      expect(fixture.db.prepare("SELECT json_extract(body_json, '$.type') AS type FROM roam_changes").get()).toEqual({ type: "local value" });
     } finally { fixture.close(); }
   }, 5000);
 
@@ -401,8 +402,8 @@ describe("roaming batch export and validation", () => {
   it("accepts only the initial unassigned home conflict marker", async () => {
     const header: BatchHeader = { ...HEADER, storeKey: "global", through: 1, count: 1 };
     const record: RecordChange = { seq: 1, changeId: "home-1", entity: "session_homes", rowKey: "session-1", op: "put",
-      clock: { ms: 1000, count: 0, machine: MACHINE, stream: STREAM }, writerSession: null, writerEpoch: null, schema: 14,
-      body: { session_id: "session-1", machine_id: "", epoch: 1, move_id: null, updated_at: 1 } };
+      clock: { ms: 1000, count: 0, machine: MACHINE, stream: STREAM }, writerSession: null, writerEpoch: null, schema: 15,
+      body: { session_id: "session-1", machine_id: "", epoch: 1, move_id: null, updated_at: 1, state: null, destination: null } };
     const global = { ...expected, storeKey: "global" as const };
     const valid = await validateBatch(writeArtifact(root(), header, [record]), global);
     expect(lines(valid).records[0].body?.machine_id).toBe("");
@@ -460,7 +461,7 @@ describe("roaming batch export and validation", () => {
     const inputs = [
       valid.replace('"seq":2', '"seq":2.0000000000000001'),
       valid.replace('"writerEpoch":1', '"writerEpoch":1.0000000000000001'),
-      valid.replace('"seq":1,"text"', '"seq":9007199254740991.1,"text"'),
+      valid.replace('"ts":1,"type"', '"ts":9007199254740991.1,"type"'),
     ];
     for (const raw of inputs) {
       await expect(validateBatch(writeArtifact(root(), HEADER, RECORDS, Buffer.from(raw)), expected)).rejects.toThrow();
@@ -476,8 +477,8 @@ describe("roaming batch export and validation", () => {
 
   it("rejects duplicate JSON keys even when the last value is valid", async () => {
     const valid = [JSON.stringify(HEADER), ...RECORDS.map(record => JSON.stringify(record))].join("\n") + "\n";
-    const duplicateHeader = valid.replace('"schema":14', '"schema":13,"schema":14');
-    const duplicateBody = valid.replace('"uuid":"todo-1"', '"uuid":"other","\\u0075uid":"todo-1"');
+    const duplicateHeader = valid.replace('"schema":15', '"schema":13,"schema":15');
+    const duplicateBody = valid.replace('"uuid":"note-1"', '"uuid":"other","\\u0075uid":"note-1"');
     for (const raw of [duplicateHeader, duplicateBody]) {
       await expect(validateBatch(writeArtifact(root(), HEADER, RECORDS, Buffer.from(raw)), expected)).rejects.toThrow();
     }
@@ -485,9 +486,9 @@ describe("roaming batch export and validation", () => {
 
   it("accepts escaped quotes and brackets inside row text", async () => {
     const records = structuredClone(RECORDS);
-    records[1].body!.text = 'quote " and slash \\ with {"uuid": "text"} and é🙂';
+    records[1].body!.type = 'quote " and slash \\ with {"uuid": "text"} and é🙂';
     const validated = await validateBatch(writeArtifact(root(), HEADER, records), expected);
-    expect(lines(validated).records[1].body?.text).toBe(records[1].body!.text);
+    expect(lines(validated).records[1].body?.type).toBe(records[1].body!.type);
   }, 5000);
 
   it("returns a private snapshot independent of the source file", async () => {
@@ -550,7 +551,7 @@ describe("roaming batch export and validation", () => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       createSession(fixture.db, fixture.storeKey);
-      addTodo(fixture.db, "todo-1", 1, "é🙂\nquoted \"text\"");
+      addNote(fixture.db, "note-1", 1, "é🙂\nquoted \"text\"");
       const request = { after: 0, targetBytes: HARD, batchId: "sized" };
       const full = await exportBatch(fixture.db, request, identityPolicy);
       const exact = await exportBatch(fixture.db, { ...request, targetBytes: full.byteLength }, identityPolicy);
@@ -568,11 +569,11 @@ describe("roaming batch export and validation", () => {
     try {
       if (scope === "worktree") {
         createSession(fixture.db, fixture.storeKey);
-        addTodo(fixture.db, "todo-1", 1, "first");
+        addNote(fixture.db, "note-1", 1, "first");
         fixture.db.prepare("INSERT INTO runs (id, session_id, agent, status) VALUES ('run-1', 'session-1', 'worker', 'running')").run();
         fixture.db.prepare("INSERT INTO run_events (uuid, run_id, session_id, ts, type, payload) VALUES ('event-1', 'run-1', 'session-1', 1, 'progress', ?)")
           .run(JSON.stringify({ value: "history" }));
-        fixture.db.prepare("DELETE FROM todos WHERE uuid = 'todo-1'").run();
+        fixture.db.prepare("DELETE FROM run_events WHERE uuid = 'note-1'").run();
       } else {
         enableMemoryCapture(fixture.db, fixture.storeKey);
         const table = scope === "global" ? "global_memory" : "memory";
@@ -584,7 +585,7 @@ describe("roaming batch export and validation", () => {
       const artifact = await exportBatch(fixture.db, { after: 0, targetBytes: HARD, batchId: "all" }, identityPolicy);
       const validated = await validateBatch(artifact, expectation(fixture.db));
       const changes = lines(validated).records.map(record => `${record.entity}:${record.op}`);
-      expect(changes).toEqual(scope === "worktree" ? ["sessions:put", "todos:put", "runs:put", "run_events:put", "todos:delete"]
+      expect(changes).toEqual(scope === "worktree" ? ["sessions:put", "run_events:put", "runs:put", "run_events:put", "run_events:delete"]
         : scope === "repo" ? ["memory:put", "memory:put", "memory:delete"]
         : ["global_memory:put", "global_memory:put", "global_memory:delete", "session_homes:put"]);
       expect(lines(validated).records.filter(record => record.op === "delete").every(record => record.body === null)).toBe(true);
@@ -595,15 +596,15 @@ describe("roaming batch export and validation", () => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       createSession(fixture.db, fixture.storeKey);
-      const add = fixture.db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES (?, 'session-1', ?, 'small', 1)");
+      const add = fixture.db.prepare("INSERT INTO run_events (uuid, session_id, ts, type, tool) VALUES (?, 'session-1', ?, 'small', NULL)");
       fixture.db.raw.transaction(() => {
-        for (let index = 1; index <= 1000; index++) add.run(`todo-${index}`, index);
+        for (let index = 1; index <= 1000; index++) add.run(`note-${index}`, index);
       })();
       const artifact = await exportBatch(fixture.db, { after: 0, targetBytes: HARD, batchId: "many" }, identityPolicy);
       const validated = await validateBatch(artifact, expectation(fixture.db));
       expect(validated.header.count).toBe(1001);
       expect(validated.header.through).toBe(1001);
-      expect(lines(validated).records.at(-1)?.rowKey).toBe("todo-1000");
+      expect(lines(validated).records.at(-1)?.rowKey).toBe("note-1000");
     } finally { fixture.close(); }
   }, 5000);
 
@@ -611,7 +612,7 @@ describe("roaming batch export and validation", () => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       createSession(fixture.db, fixture.storeKey);
-      for (let index = 1; index <= 5; index++) addTodo(fixture.db, `todo-${index}`, index, "é🙂".repeat(60));
+      for (let index = 1; index <= 5; index++) addNote(fixture.db, `note-${index}`, index, "é🙂".repeat(60));
       let after = 0;
       const observed: string[] = [];
       for (let batch = 0; batch < 10; batch++) {
@@ -624,7 +625,7 @@ describe("roaming batch export and validation", () => {
         expect(records[0].seq).toBe(after + 1);
         after = validated.header.through;
       }
-      expect(observed).toEqual(["session-1", "todo-1", "todo-2", "todo-3", "todo-4", "todo-5"]);
+      expect(observed).toEqual(["session-1", "note-1", "note-2", "note-3", "note-4", "note-5"]);
       expect(after).toBe(6);
     } finally { fixture.close(); }
   }, 5000);
@@ -633,7 +634,7 @@ describe("roaming batch export and validation", () => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       createSession(fixture.db, fixture.storeKey);
-      addTodo(fixture.db, "todo-1", 1, "first");
+      addNote(fixture.db, "note-1", 1, "first");
       fixture.db.prepare("UPDATE roam_changes SET schema_version = 13 WHERE seq = 2").run();
       const policy: ExportPolicy = { encode(entity, body) { return entity === "sessions" ? { ...body, name: "portable" } : body; } };
       await expect(exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "invalid" }, policy)).rejects.toThrow();
@@ -646,8 +647,8 @@ describe("roaming batch export and validation", () => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       createSession(fixture.db, fixture.storeKey);
-      addTodo(fixture.db, "todo-1", 1, "first");
-      addTodo(fixture.db, "todo-2", 2, "second");
+      addNote(fixture.db, "note-1", 1, "first");
+      addNote(fixture.db, "note-2", 2, "second");
       fixture.db.prepare("DELETE FROM roam_changes WHERE seq = 2").run();
       await expect(exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "gap" }, identityPolicy)).rejects.toThrow(/gap|sequence/i);
       await expect(exportBatch(fixture.db, { after: 4, targetBytes: 4096, batchId: "ahead" }, identityPolicy)).rejects.toThrow(/cursor|sequence|ahead/i);
@@ -657,17 +658,17 @@ describe("roaming batch export and validation", () => {
 
 function insertSingleton(db: Db, delta: number): { bodyBytes: number; textLength: number } {
   const meta = db.prepare("SELECT machine_id, stream_id, store_key FROM roam_meta").get() as { machine_id: string; stream_id: string; store_key: StoreKey };
-  const header: BatchHeader = { protocol: 1, schema: 14, batchId: "limit", senderMachine: meta.machine_id, senderStream: meta.stream_id,
+  const header: BatchHeader = { protocol: 1, schema: 15, batchId: "limit", senderMachine: meta.machine_id, senderStream: meta.stream_id,
     storeKey: meta.store_key, after: 0, through: 1, count: 1 };
-  const record: RecordChange = { seq: 1, changeId: "change-large", entity: "todos", rowKey: "todo-large", op: "put",
-    clock: { ms: 1000, count: 0, machine: meta.machine_id, stream: meta.stream_id }, writerSession: "session-1", writerEpoch: 1, schema: 14,
-    body: { uuid: "todo-large", session_id: "session-1", seq: 1, text: "", done: 0, created_at: 1, updated_at: null } };
+  const record: RecordChange = { seq: 1, changeId: "change-large", entity: "run_events", rowKey: "note-large", op: "put",
+    clock: { ms: 1000, count: 0, machine: meta.machine_id, stream: meta.stream_id }, writerSession: "session-1", writerEpoch: 1, schema: 15,
+    body: { uuid: "note-large", run_id: null, session_id: "session-1", ts: 1, type: "", tool: null, summary: null, payload: null } };
   const overhead = Buffer.byteLength(`${JSON.stringify(header)}\n${JSON.stringify(record)}\n`);
   const textLength = HARD - overhead + delta;
-  record.body!.text = "x".repeat(textLength);
+  record.body!.type = "x".repeat(textLength);
   const bodyJson = JSON.stringify(record.body);
   db.prepare(`INSERT INTO roam_changes (seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine,
-    origin_stream, writer_session, writer_epoch, schema_version, body_json) VALUES (1, ?, 'todos', ?, 'put', 1000, 0, ?, ?, 'session-1', 1, 14, ?)`)
+    origin_stream, writer_session, writer_epoch, schema_version, body_json) VALUES (1, ?, 'run_events', ?, 'put', 1000, 0, ?, ?, 'session-1', 1, 15, ?)`)
     .run(record.changeId, record.rowKey, meta.machine_id, meta.stream_id, bodyJson);
   return { bodyBytes: Buffer.byteLength(bodyJson), textLength };
 }
@@ -692,9 +693,9 @@ describe("roaming singleton wire limit", () => {
     const header = { ...HEADER, through: 1, count: 1 };
     const record = structuredClone(RECORDS[1]);
     record.seq = 1;
-    record.body!.text = "";
+    record.body!.type = "";
     const overhead = Buffer.byteLength(`${JSON.stringify(header)}\n${JSON.stringify(record)}\n`);
-    record.body!.text = "x".repeat(HARD - overhead + 1);
+    record.body!.type = "x".repeat(HARD - overhead + 1);
     const artifact = writeArtifact(root(), header, [record]);
     expect(artifact.byteLength).toBe(HARD + 1);
     await expect(validateBatch(artifact, expected)).rejects.toThrow(/limit|large|length|size/i);
@@ -704,10 +705,10 @@ describe("roaming singleton wire limit", () => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       createSession(fixture.db, fixture.storeKey);
-      addTodo(fixture.db, "todo-large", 1, "x".repeat(HARD - 150));
-      const before = fixture.db.prepare("SELECT length(CAST(body_json AS BLOB)) AS bytes FROM roam_changes WHERE row_key = 'todo-large'").get();
-      await expect(exportBatch(fixture.db, { after: 0, targetBytes: HARD, batchId: "prefix" }, identityPolicy)).rejects.toThrow(/todo-large/);
-      expect(fixture.db.prepare("SELECT length(CAST(body_json AS BLOB)) AS bytes FROM roam_changes WHERE row_key = 'todo-large'").get()).toEqual(before);
+      addNote(fixture.db, "note-large", 1, "x".repeat(HARD - 150));
+      const before = fixture.db.prepare("SELECT length(CAST(body_json AS BLOB)) AS bytes FROM roam_changes WHERE row_key = 'note-large'").get();
+      await expect(exportBatch(fixture.db, { after: 0, targetBytes: HARD, batchId: "prefix" }, identityPolicy)).rejects.toThrow(/note-large/);
+      expect(fixture.db.prepare("SELECT length(CAST(body_json AS BLOB)) AS bytes FROM roam_changes WHERE row_key = 'note-large'").get()).toEqual(before);
       expect(fixture.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 2 });
     } finally { fixture.close(); }
   }, 5000);
@@ -737,9 +738,9 @@ describe("roaming singleton wire limit", () => {
     try {
       const { bodyBytes, textLength } = insertSingleton(fixture.db, 1);
       expect(bodyBytes).toBeLessThan(HARD);
-      await expect(exportBatch(fixture.db, { after: 0, targetBytes: HARD, batchId: "limit" }, identityPolicy)).rejects.toThrow(/todo-large/);
-      const row = fixture.db.prepare("SELECT row_key, length(CAST(body_json AS BLOB)) AS bytes, length(json_extract(body_json, '$.text')) AS text_length, wire_json FROM roam_changes").get();
-      expect(row).toEqual({ row_key: "todo-large", bytes: bodyBytes, text_length: textLength, wire_json: null });
+      await expect(exportBatch(fixture.db, { after: 0, targetBytes: HARD, batchId: "limit" }, identityPolicy)).rejects.toThrow(/note-large/);
+      const row = fixture.db.prepare("SELECT row_key, length(CAST(body_json AS BLOB)) AS bytes, length(json_extract(body_json, '$.type')) AS text_length, wire_json FROM roam_changes").get();
+      expect(row).toEqual({ row_key: "note-large", bytes: bodyBytes, text_length: textLength, wire_json: null });
     } finally { fixture.close(); }
   }, 5000);
 });

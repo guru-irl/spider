@@ -17,9 +17,9 @@ test('a viewer whose owner closes exits after its still-running run finishes', a
   const sessionId = 'owner' as SessionFeed['sessionId'];
   const runId = store.create({ sessionId, agent: 'worker' }).id as RunId; store.start(runId);
   const run: RunSummary = { id: runId, ownerSessionId: sessionId, name: null, status: 'running', childMode: 'rpc', canSteer: true, startedAt: 1, finishedAt: null, viewer: null, result: null };
-  let feed: SessionFeed = { version: 1, sessionId, generation: 'activation' as SessionFeed['generation'], revision: 1, updatedAt: 1,
+  let feed: SessionFeed = { version: 2, sessionId, generation: 'activation' as SessionFeed['generation'], revision: 1, updatedAt: 1,
     owner: { sessionId, generation: 'activation', terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: null } as SessionFeed['owner'],
-    lifecycle: 'live', placement: null, status: { native: 'working', effective: 'working', message: null }, runs: { rows: [run], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], approvals: [], notifications: [], errors: [],
+    lifecycle: 'live', placement: null, status: { native: 'working', effective: 'working', message: null }, runs: { rows: [run], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], approvals: [], notifications: [], errors: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/cap' } };
   let changed = () => {}, emit!: (frame: RunViewFrame) => void, exited = false;

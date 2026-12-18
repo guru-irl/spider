@@ -1,3 +1,4 @@
+import { createReplica } from "./roam-v14-replica";
 import { describe, expect, it } from "vitest";
 import { join } from "node:path";
 import { openDb } from "../db";
@@ -15,7 +16,7 @@ const LEGACY = {
 };
 
 function oldStore() {
-  const store = replica("global", A);
+  const store = createReplica("global", A);
   for (const trigger of GENERATED_TRIGGERS.global.filter(t => t.name.startsWith("roam_session_homes_")))
     store.db.exec(`DROP TRIGGER ${trigger.name}`);
   store.db.exec(`DROP TABLE session_homes;
@@ -47,7 +48,7 @@ describe("v0 home layout and replication", () => {
     expect(rows(old, "session_homes")).toEqual(before);
     const columns = old.db.prepare("PRAGMA table_info(session_homes)").all() as {name:string;notnull:number}[];
     expect(columns.filter(c => ["state", "destination"].includes(c.name)).map(c => c.notnull)).toEqual([0, 0]);
-    expect(old.db.pragma("user_version")).toBe(14);
+    expect(old.db.pragma("user_version")).toBe(15);
   });
 
   it("moving home survives export apply and reopen", async () => {
@@ -77,10 +78,8 @@ describe("v0 home layout and replication", () => {
     const old = oldStore(); old.db.exec("UPDATE roam_meta SET capture_enabled=1");
     old.db.prepare("INSERT INTO session_homes VALUES (?, ?, 1, NULL, 1)").run(SESSION,A);
     migrate(old.db,"global",{machineId:A,globalRoot:old.root});
-    const exported = await exportBatch(old.db,{after:0,targetBytes:100000,batchId:"legacy-export"},{encode:(_e,b)=>b});
-    const receiver = replica("global", B);
-    apply(receiver,await validate(exported, Date.now()+1000), undefined, undefined, Date.now()+1000);
-    expect(rows(receiver,"session_homes")).toEqual(rows(target,"session_homes"));
+    await expect(exportBatch(old.db,{after:0,targetBytes:100000,batchId:"legacy-export"},{encode:(_e,b)=>b})).rejects.toThrow(/pre-upgrade sync/);
+    expect(old.db.prepare("SELECT schema_version FROM roam_changes").pluck().get()).toBe(14);
   });
 
   it("same epoch with a different state or destination conflicts", async () => {
@@ -130,10 +129,8 @@ describe("v0 home layout and replication", () => {
     drift.db.exec("DROP TRIGGER roam_session_homes_capture_ai");
     const unknown = LEGACY.roam_session_homes_capture_ai.replace("capture_enabled = 1", "capture_enabled = 1 AND 1 = 1");
     drift.db.exec(unknown); drift.db.exec("UPDATE roam_meta SET capture_enabled=1");
-    migrate(drift.db,"global",{machineId:A,globalRoot:drift.root});
+    expect(() => migrate(drift.db,"global",{machineId:A,globalRoot:drift.root})).toThrow(/trigger layout drift/);
     expect((drift.db.prepare("SELECT sql FROM sqlite_master WHERE name='roam_session_homes_capture_ai'").get() as {sql:string}).sql).toBe(unknown.trim().replace(/;$/, ""));
-    expect(drift.db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({capture_enabled:0});
-    expect(()=>drift.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at) VALUES (?, ?, 1, 1)").run(SESSION,A)).not.toThrow();
-    expect(rows(drift,"roam_changes")).toEqual([]);
+    expect(drift.db.pragma("user_version")).toBe(14);
   });
 });

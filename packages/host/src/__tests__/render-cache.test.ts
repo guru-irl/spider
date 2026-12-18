@@ -1,20 +1,24 @@
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as ui from "@spider/ui";
 import * as memory from "@spider/memory";
+import * as ledger from "../ledger/render";
 import {
   renderCommandOutput, renderEscalationMessage, renderOrganismEntry,
   renderSpiderCall, renderSpiderResult, renderSubagentDone,
 } from "../render-result";
 import { makeRunCostFormatter } from "../run-credits";
 
-const todoItems = Array.from({ length: 30 }, (_, i) => ({ seq: i + 1, text: `Task ${i + 1} with enough text to clip at a narrow width`, done: i % 3 === 0 }));
+const ledgerPage = {
+  rows: [{ id: "work-1", text: "Check the manifest before publishing the release", info: { displayNumber: 7, state: "ongoing", next: "Read the logs" } }],
+};
 const record = { uuid: "entry-1", category: "fact", content: "Keep the output stable", status: "active", link: null };
 const execDetails = { exitCode: 0, stdout: "ready\n", stderr: "", ms: 12 };
 const run = { name: "example", agent: "worker", model: "provider/model", status: "done", task: "Read the example", result: "Ready" };
 const stats = { tokenSavings: { indexedChunks: 2, estTokensSaved: 30 }, rowCounts: { memory: 1 }, models: [] };
 const graph = { nodes: [], edges: [], stats: { nodes: 0, edges: 0, linkedPct: 0 } };
 const receipt = { status: "active", uuid: "entry-1", content: "Keep the output stable", category: "fact" };
-const report = { status: "completed", memoryStaged: 1, skillsStaged: 0, skillsQueued: 0, todosAdded: 1, errors: [], modelCalls: 1, reason: "idle", startedAt: 100, finishedAt: 200 };
+const report = { status: "completed", memoryStaged: 1, skillsStaged: 0, skillsQueued: 0, errors: [], modelCalls: 1, reason: "idle", startedAt: 100, finishedAt: 200 };
 
 type ResultCase = { name: string; args: Record<string, unknown>; details: unknown; isError?: boolean; isPartial?: boolean };
 const resultCases: ResultCase[] = [
@@ -31,9 +35,8 @@ const resultCases: ResultCase[] = [
   { name: "kill", args: { action: "kill", id: "example" }, details: { requested: "example", killed: [{ runId: "example-run", name: "example", outcome: "killed", via: "handle" }] } },
   { name: "remember", args: { action: "remember" }, details: receipt },
   { name: "recall", args: { action: "recall" }, details: [record] },
-  { name: "todo", args: { action: "todo", op: "list" }, details: todoItems },
-  { name: "todo remove", args: { action: "todo", op: "remove" }, details: { seq: 1, text: "Task", session: "example" } },
-  { name: "todo clear", args: { action: "todo", op: "clear" }, details: { removed: 1, kept: 2 } },
+  { name: "ledger", args: { action: "ledger", op: "list" }, details: ledgerPage },
+  { name: "saved todo", args: { action: "todo", op: "list" }, details: [{ seq: 1, text: "Old task", done: false }] },
   { name: "search", args: { action: "search" }, details: [{ title: "Example", kind: "memory", snippet: "An example result", source: "example" }] },
   { name: "empty search", args: { action: "search" }, details: [] },
   { name: "skill list", args: { action: "skill", op: "list" }, details: [] },
@@ -105,7 +108,7 @@ describe.each([false, true])("chat result caching expanded=%s", expanded => {
 
 const messageCases = [
   { name: "subagent done", make: (theme: unknown) => renderSubagentDone({ details: { ...run, output: "Ready" } }, {}, theme) },
-  { name: "command", make: (theme: unknown) => renderCommandOutput({ details: { args: { action: "todo" }, result: { details: todoItems } } }, {}, theme) },
+  { name: "command", make: (theme: unknown) => renderCommandOutput({ details: { args: { action: "ledger", op: "list" }, result: { details: ledgerPage } } }, {}, theme) },
   { name: "escalation", make: (theme: unknown) => renderEscalationMessage({ details: { runId: "example-run", severity: "warning", summary: "Example needs attention", agent: "worker", name: "example" } }, {}, theme) },
   { name: "organism", make: (theme: unknown) => renderOrganismEntry({ data: report }, {}, theme) },
   ...["run", "exec", "exec_file", "batch", "control"].map(action => ({ name: `call ${action}`, make: (theme: unknown) => renderSpiderCall({ action, code: "echo ready", path: "example.py", commands: [{ code: "echo ready" }], command: "stats" }, theme, {}) })),
@@ -130,7 +133,7 @@ describe("chat message and call caching", () => {
     expect(component.render(45)).toBe(updated);
   });
 
-  it.each(resultCases.filter(fixture => ["todo", "models receipt", "config receipt", "run", "exec", "doctor", "memory forget"].includes(fixture.name)))("$name refreshes theme colors on invalidation", fixture => {
+  it.each(resultCases.filter(fixture => ["ledger", "models receipt", "config receipt", "run", "exec", "doctor", "memory forget"].includes(fixture.name)))("$name refreshes theme colors on invalidation", fixture => {
     const palette = countingTheme();
     const component = makeResult(fixture, palette.theme);
     expect(component.render(90).join("\n")).toContain("\x1b[31m");
@@ -139,6 +142,29 @@ describe("chat message and call caching", () => {
     const updated = component.render(90).join("\n");
     expect(updated).toContain("\x1b[32m");
     expect(updated).not.toContain("\x1b[31m");
+  });
+
+  it("clips a collapsed Ledger goal and wraps the full expanded goal on resize", () => {
+    const fixture = resultCases.find(item => item.name === "ledger")!;
+    const theme = countingTheme().theme;
+    const collapsed = makeResult(fixture, theme).render(28);
+    expect(stripTerminalSequences(collapsed.join("\n"))).toContain("L7 · ongoing · Check");
+    expect(stripTerminalSequences(collapsed[0]!)).toContain("…");
+    const expanded = makeResult(fixture, theme, true);
+    const wide = expanded.render(90);
+    const narrow = expanded.render(28);
+    expect(narrow.length).toBeGreaterThan(wide.length);
+    expect([...collapsed, ...narrow].every(line => visibleWidth(line) <= 28)).toBe(true);
+    expect(narrow.map(line => stripTerminalSequences(line).trim()).join(" "))
+      .toBe("L7 · ongoing · Check the manifest before publishing the release Next: Read the logs");
+  });
+
+  it("keeps saved todo text instead of rebuilding a checklist from details", () => {
+    const fixture = resultCases.find(item => item.name === "saved todo")!;
+    const component = makeResult(fixture, {}, true);
+    const rows = component.render(35);
+    expect(component.render(35)).toBe(rows);
+    expect(rows.map(line => stripTerminalSequences(line).trim())).toEqual(["Example output", "Second line"]);
   });
 
   it("forwards invalidation to a composed result body", () => {
@@ -176,11 +202,17 @@ describe("chat message and call caching", () => {
   });
 
   it("computes 2000 mixed historical bodies only once across 50 frames", () => {
-    const spies = (["renderTodoChecklist", "renderExecResult", "renderIndexResult", "renderMessageResult", "renderKillResult"] as const)
+    const ledgerSpy = vi.spyOn(ledger, "renderLedgerResult");
+    const spies = (["renderExecResult", "renderIndexResult", "renderMessageResult", "renderKillResult"] as const)
       .map(name => vi.spyOn(ui, name));
-    const fixtures = ["todo", "exec", "index", "message", "kill"].map(name => resultCases.find(fixture => fixture.name === name)!);
-    const components = Array.from({ length: 2000 }, (_, i) => makeResult(fixtures[i % fixtures.length], {}));
-    for (let frame = 0; frame < 50; frame++) for (const component of components) component.render(80);
-    expect(spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0)).toBe(2000);
+    const fixtures = ["ledger", "exec", "index", "message", "kill"].map(name => resultCases.find(fixture => fixture.name === name)!);
+    const palette = countingTheme();
+    const components = Array.from({ length: 2000 }, (_, i) => makeResult(fixtures[i % fixtures.length], palette.theme));
+    for (const component of components) component.render(80);
+    const calls = palette.calls();
+    for (let frame = 1; frame < 50; frame++) for (const component of components) component.render(80);
+    expect(palette.calls()).toBe(calls);
+    expect(ledgerSpy).toHaveBeenCalledTimes(400);
+    for (const spy of spies) expect(spy).toHaveBeenCalledTimes(400);
   }, 2000);
 });

@@ -41,8 +41,8 @@ try {
     const owner: Owner = { sessionId: 'shared-session' as Owner['sessionId'], generation: 'first' as Owner['generation'],
       terminal: { coreId: 'fixture' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: join(root, 'core.sock'), sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: null };
     const sessionId = owner.sessionId;
-    const feed: SessionFeed = { version: 1, sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner,
-      placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    const feed: SessionFeed = { version: 2, sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner,
+      placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
       pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [],
     };
     const start = (generation: string) => {

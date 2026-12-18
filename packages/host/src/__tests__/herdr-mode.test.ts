@@ -5,7 +5,7 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { ProcessTerminal } from '@earendil-works/pi-tui';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { runtimeInstallPath, setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { createTerminalRegistry, terminalIdentityKey } from '../../../herdr/src/sessions/registry.js';
 import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
@@ -55,9 +55,13 @@ async function fixture(mode: ExtensionContext['mode'], install = false) {
     } } } as unknown as ExtensionContext;
   const pi = { on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; }, registerTool() {}, registerCommand() {}, registerShortcut() {}, sendMessage() {} };
   const dbPath = join(f.h.root, 'runs.db'), globalPath = join(f.h.root, 'global.db');
-  openDbAt(dbPath, 'worktree').close(); openDbAt(globalPath, 'global').close();
+  const fixtureRunDb = openDbAt(dbPath, 'worktree');
+  installLedgerSchema(fixtureRunDb); installLedgerReviewSchema(fixtureRunDb);
+  fixtureRunDb.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+  for (const id of ['candidate-session']) fixtureRunDb.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(id, 1);
+  fixtureRunDb.close(); openDbAt(globalPath, 'global').close();
   const mount = mountHerdr(pi as never, { packageRoot: f.root, actionContext: () => ({}), reportError: error => errors.push(error),
-    views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
+    views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
       readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
   });

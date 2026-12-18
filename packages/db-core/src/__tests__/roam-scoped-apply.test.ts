@@ -13,7 +13,7 @@ import { readScopedCursor, readScopedStoreIdentity, scopedChangeDigest, scopedHo
 import { readScopedReceipt } from "../roam/scoped-receipts";
 import type { ScopedHome, ScopedIntent, ScopedParent } from "../roam/scoped-types";
 import type { Change, RecordChange, ReplicaEffects } from "../roam/types";
-import { A, B, C, NOW, SA, SB, SESSION, batch, clock, deleted, memory, replica, session, todo } from "./roam-apply-fixture";
+import { A, B, C, NOW, SA, SB, SESSION, batch, clock, deleted, memory, replica, session, note } from "./roam-apply-fixture";
 import type { ReplicaFixture } from "./roam-fixture";
 
 const cap = 262144;
@@ -30,7 +30,7 @@ function parent(r: RecordChange, evidence: ScopedParent["evidence"] = "prefix"):
 }
 function envelope(home: ScopedHome | (Omit<ScopedHome, "moveId"> & { moveId: null })): Change {
   return { entity: "session_homes", changeId: `epoch-${home.epoch}`, rowKey: SESSION,
-    op: "put", clock: clock(1000 + home.epoch), writerSession: null, writerEpoch: null, schema: 14,
+    op: "put", clock: clock(1000 + home.epoch), writerSession: null, writerEpoch: null, schema: 15,
     body: { session_id: SESSION, machine_id: home.machineId, state: home.state, destination: home.destination,
       epoch: home.epoch, move_id: home.moveId, updated_at: home.updatedAt } };
 }
@@ -46,7 +46,7 @@ function intentFor(root: ReplicaFixture, role: ScopedIntent["role"], phase: Scop
 function exchange(intent: ScopedIntent, records: readonly RecordChange[], parents: readonly ScopedParent[] = [],
   homePrefix: readonly RecordChange[] = [], cut = records.at(-1)?.seq ?? intent.cursor.after) {
   const prefix = { home: intent.role === "home" || intent.role === "outward-global" ? scopedHomeDigest(homePrefix) : null, parents };
-  return validateScopedFrame(encodeScopedFrame({ version: 1, schema: 14, intent, cut, count: records.length, prefix }, records, cap), intent, cap);
+  return validateScopedFrame(encodeScopedFrame({ version: 1, schema: 15, intent, cut, count: records.length, prefix }, records, cap), intent, cap);
 }
 function admit(db: Db, effects = options.effects) {
   return { ...options, receiver: readScopedStoreIdentity(db), assertCurrent() {}, effects };
@@ -60,7 +60,7 @@ function normalState(db: Db) {
 }
 function worktreeState(db: Db) {
   return { normal: normalState(db),
-    todos: db.prepare("SELECT * FROM todos ORDER BY uuid").all(),
+    run_events: db.prepare("SELECT * FROM run_events ORDER BY uuid").all(),
     runs: db.prepare("SELECT * FROM runs ORDER BY id").all(),
     events: db.prepare("SELECT * FROM run_events ORDER BY uuid").all(),
     changes: db.prepare("SELECT * FROM roam_changes ORDER BY seq").all(),
@@ -86,22 +86,22 @@ function history(db: Db, ids: readonly string[]): unknown[] {
   });
 }
 function withoutSeq({ seq: _seq, ...change }: RecordChange): Change { return change; }
-const oldTodo = todo("old", 1, "obsolete", clock(1003));
-const newTodo = todo("new", 10, "durable scoped todo", clock(1010));
-const removed = deleted(oldTodo, clock(1011), "delete-old");
+const oldNote = note("old", 1, "obsolete", clock(1003));
+const newNote = note("new", 10, "durable scoped note", clock(1010));
+const removed = deleted(oldNote, clock(1011), "delete-old");
 const baseSession = session(clock(1001));
 const baseRun: Change = { entity: "runs", rowKey: "run", changeId: "put-run", op: "put", clock: clock(1002),
-  writerSession: SESSION, writerEpoch: 1, schema: 14,
+  writerSession: SESSION, writerEpoch: 1, schema: 15,
   body: { id: "run", session_id: SESSION, parent_run_id: null, agent: "fixture", role: null, name: null, status: "running",
     phase: null, model: null, task: null, thinking: null, started_at: 1, ended_at: null, step_count: 0, token_count: 0, result: null,
     child_mode: "print", origin_machine: A } };
 const event: Change = { entity: "run_events", rowKey: "event", changeId: "put-event", op: "put", clock: clock(1012),
-  writerSession: SESSION, writerEpoch: 1, schema: 14,
+  writerSession: SESSION, writerEpoch: 1, schema: 15,
   body: { uuid: "event", session_id: SESSION, run_id: "run", ts: 1, type: "log", tool: null, summary: null, payload: null } };
 
 async function worktree(run: Change = baseRun) {
   const root = replica("worktree", B);
-  await legacy(root, [baseSession, run, oldTodo, ...[2, 3, 4, 5].map(seq => todo(`seed-${seq}`, seq, "baseline", clock(1002 + seq)))]);
+  await legacy(root, [baseSession, run, oldNote, ...[2, 3, 4, 5].map(seq => note(`seed-${seq}`, seq, "baseline", clock(1002 + seq)))]);
   return { root, intent: intentFor(root, "worktree"), sessionProof: parent(record(1, baseSession)), runProof: parent(record(2, baseRun)) };
 }
 async function globalStore(returning = false) {
@@ -122,7 +122,7 @@ it("commits rows and receipt without changing normal sync state", async () => {
   const { root, intent, sessionProof } = await worktree();
   disturbProjection(root.db, "UPDATE runs SET pid=123, host_pid=456, pid_start_time='past', intercom_session='foreign' WHERE id='run'");
   const changedRun = { ...baseRun, changeId: "run-update", clock: clock(1012), body: { ...baseRun.body, status: "done" } };
-  const delta = [record(8, newTodo), record(10, removed), record(11, changedRun)];
+  const delta = [record(8, newNote), record(10, removed), record(11, changedRun)];
   const value = exchange(intent, delta, [sessionProof]);
   const before = normalState(root.db);
   const admission = admit(root.db);
@@ -131,29 +131,27 @@ it("commits rows and receipt without changing normal sync state", async () => {
   root.db.close();
   const db = openDb(file, { fileMustExist: true });
   try {
-    expect(db.prepare("SELECT text FROM todos WHERE uuid = 'new'").pluck().get()).toBe("durable scoped todo");
-    expect(db.prepare("SELECT text FROM todos WHERE uuid = 'old'").get()).toBeUndefined();
-    expect(db.prepare("SELECT change_id, deleted FROM roam_versions WHERE entity = 'todos' AND row_key = 'old'").get())
+    expect(db.prepare("SELECT summary FROM run_events WHERE uuid = 'new'").pluck().get()).toBe("durable scoped note");
+    expect(db.prepare("SELECT summary FROM run_events WHERE uuid = 'old'").get()).toBeUndefined();
+    expect(db.prepare("SELECT change_id, deleted FROM roam_versions WHERE entity = 'run_events' AND row_key = 'old'").get())
       .toEqual({ change_id: removed.changeId, deleted: 1 });
     expect(history(db, delta.map(row => row.changeId))).toEqual(delta.map(withoutSeq));
     expect(db.prepare("SELECT pid, host_pid, pid_start_time, intercom_session, status FROM runs WHERE id = 'run'").get())
       .toEqual({ pid: null, host_pid: null, pid_start_time: null, intercom_session: null, status: "done" });
-    expect(db.prepare("SELECT t.uuid FROM todos_fts JOIN todos t ON t.id = todos_fts.rowid WHERE todos_fts MATCH 'durable'").pluck().all()).toEqual(["new"]);
-    expect(db.prepare("SELECT rowid FROM todos_fts WHERE todos_fts MATCH 'obsolete'").all()).toEqual([]);
     expect(normalState(db).cursors).toEqual(before.cursors);
     expect(normalState(db).receipts).toEqual(before.receipts);
     const expected = { intent, receiver: admission.receiver, cut: 11, sha256: value.sha256 };
     expect(receipt).toEqual(expected);
     expect(saved(db, intent.operationId)).toEqual(expected);
     expect(() => assertScopedReadBack(db, value, admission)).not.toThrow();
-    disturbProjection(db, "UPDATE todos SET text = 'different projection' WHERE uuid = 'new'");
+    disturbProjection(db, "UPDATE run_events SET summary = 'different projection' WHERE uuid = 'new'");
     expect(() => assertScopedReadBack(db, value, admission)).toThrow();
   } finally { db.close(); }
 });
 
 it("does not leave a receipt when a later row fails", async () => {
   const { root, intent, sessionProof } = await worktree();
-  const delta = [record(8, newTodo), record(11, removed)];
+  const delta = [record(8, newNote), record(11, removed)];
   const value = exchange(intent, delta, [sessionProof]);
   const before = worktreeState(root.db);
   const effects: ReplicaEffects = { ...options.effects, begin(db) {
@@ -176,7 +174,7 @@ it("does not leave a receipt when a later row fails", async () => {
     const committed = worktreeState(db);
     expect(applyScopedExchange(db, value, admission)).toEqual(applied);
     expect(() => applyScopedExchange(db, exchange(intent, delta, [sessionProof], [], 12), admission)).toThrow(/receipt/);
-    const different = exchange(intent, [record(8, { ...newTodo, body: { ...newTodo.body, text: "changed bytes" } }), delta[1]], [sessionProof]);
+    const different = exchange(intent, [record(8, { ...newNote, body: { ...newNote.body, summary: "changed bytes" } }), delta[1]], [sessionProof]);
     expect(() => applyScopedExchange(db, different, admission)).toThrow(/receipt/);
     expect(worktreeState(db)).toEqual(committed);
   } finally { db.close(); }
@@ -186,8 +184,8 @@ it("accepts same-stream cursor advance and rejects a lower cursor", async () => 
   for (const observed of ["ahead", "lower", "different stream"]) {
     const { root, intent, sessionProof } = await worktree();
     expect(intent.cursor.after).toBe(7);
-    const value = exchange(intent, [record(8, newTodo), record(11, removed)], [sessionProof]);
-    if (observed === "ahead") await legacy(root, [newTodo, todo("nine", 11, "normal", clock(1011))], 7);
+    const value = exchange(intent, [record(8, newNote), record(11, removed)], [sessionProof]);
+    if (observed === "ahead") await legacy(root, [newNote, note("nine", 11, "normal", clock(1011))], 7);
     else if (observed === "lower") root.db.prepare("UPDATE roam_cursors SET last_seq = 6 WHERE peer_machine = ? AND peer_stream = ?").run(A, SA);
     else root.db.prepare("UPDATE roam_cursors SET peer_stream = ?, last_seq = 9 WHERE peer_machine = ? AND peer_stream = ?").run(SB, A, SA);
     const before = worktreeState(root.db);
@@ -195,7 +193,7 @@ it("accepts same-stream cursor advance and rejects a lower cursor", async () => 
     if (observed === "ahead") {
       expect(applyScopedExchange(root.db, value, admission).cut).toBe(11);
       expect(normalState(root.db).cursors).toEqual([{ peer_machine: A, peer_stream: SA, last_seq: 9 }]);
-      expect(ledgerIds(root.db).filter(id => id === newTodo.changeId)).toHaveLength(1);
+      expect(ledgerIds(root.db).filter(id => id === newNote.changeId)).toHaveLength(1);
       expect(ledgerIds(root.db)).toContain(removed.changeId);
     } else {
       expect(() => applyScopedExchange(root.db, value, admission)).toThrow(/cursor/);
@@ -207,7 +205,7 @@ it("accepts same-stream cursor advance and rejects a lower cursor", async () => 
 
 it("rejects a replaced store with the same stream and cursor", async () => {
   const { root, intent, sessionProof } = await worktree();
-  const value = exchange(intent, [record(8, newTodo)], [sessionProof]);
+  const value = exchange(intent, [record(8, newNote)], [sessionProof]);
   const admission = admit(root.db);
   const before = worktreeState(root.db);
   const file = root.db.raw.name, original = `${file}.original`, replacement = `${file}.replacement`;
@@ -303,11 +301,11 @@ it("does not regress a newer home on delayed replay", async () => {
 it("rolls back a delete targeting another session", async () => {
   for (const tombstone of [false, true]) {
     const { root, intent, sessionProof } = await worktree();
-    const seed = todo("foreign-key", 1, "other session", clock(1000, 0, A, SB));
+    const seed = note("foreign-key", 1, "other session", clock(1000, 0, A, SB));
     const foreign = { ...seed, writerSession: "unrelated", body: { ...seed.body, session_id: "unrelated" } };
     await legacy(root, tombstone ? [foreign, deleted(foreign, clock(1010, 0, A, SB), "foreign-tombstone")] : [foreign], 0, SB);
     const forgedDelete = record(9, { ...removed, rowKey: foreign.rowKey });
-    const value = exchange(intent, [record(8, newTodo), forgedDelete], [sessionProof]);
+    const value = exchange(intent, [record(8, newNote), forgedDelete], [sessionProof]);
     const before = worktreeState(root.db);
     expect(() => applyScopedExchange(root.db, value, admit(root.db))).toThrow(/ownership/);
     expect(worktreeState(root.db)).toEqual(before);
@@ -323,7 +321,7 @@ it("uses a relayed return row only as existing evidence", async () => {
   const proof = parent(relayed, "delta");
   const admission = { ...admit(root.db), sessionHome: () => intent.expectedHome };
   const before = worktreeState(root.db);
-  const bad = exchange(intent, [relayed, record(2, newTodo)], [proof]);
+  const bad = exchange(intent, [relayed, record(2, newNote)], [proof]);
   expect(() => applyScopedExchange(root.db, bad, admission)).toThrow(/relayed/);
   expect(worktreeState(root.db)).toEqual(before);
   expect(saved(root.db, intent.operationId)).toBeNull();
@@ -353,15 +351,16 @@ const memoryStatus = (db: Db) => db.prepare("SELECT status FROM memory WHERE uui
 const memoryExport = (root: ReplicaFixture, after: number) => exportBatch(root.db,
   { after, targetBytes: 16_384, batchId: `memory-${after}` }, { encode: (_entity, body) => body });
 
-it.each(["exact", "older"])("receipts the %s replay without republishing it from the hub", async kind => {
+it.each(["exact", "older", "historical"])("receipts the %s replay without republishing it from the hub", async kind => {
   const root = replica("repo", A);
   await legacy(root, [replayOriginal]);
   const newer = memory("replayed", "A newer edit", clock(1001), "newer-edit");
   if (kind === "older") await legacy(root, [newer], 1);
   const before = (await memoryExport(root, 0)).header.through;
+  if (kind === "historical") root.db.exec("UPDATE roam_changes SET schema_version=14");
   const incoming = await batch(root, [replayAlias], { sender: B, stream: SB });
   expect(applyBatch(root.db, incoming, options).through).toBe(1);
-  expect(ledgerIds(root.db)).toEqual(kind === "exact" ? ["put-replayed"] : ["put-replayed", "newer-edit"]);
+  expect(ledgerIds(root.db)).toEqual(kind !== "older" ? ["put-replayed"] : ["put-replayed", "newer-edit"]);
   expect((await memoryExport(root, before)).header.count).toBe(0);
 });
 
@@ -426,7 +425,7 @@ it("rejects a staged resend from the box without advancing its cursor", async ()
 });
 
 const archive = process.env.ROAM_V14_SOURCE;
-it.runIf(Boolean(archive) || process.env.ROAM_V14_REQUIRED === "1")("opens a receipted schema 14 store with the pre-change opener", async () => {
+it.runIf(Boolean(archive) || process.env.ROAM_V14_REQUIRED === "1")("the archived schema 14 opener refuses a current receipted store", async () => {
   expect(archive, "ROAM_V14_SOURCE must be set when compatibility is required").toBeTruthy();
   accessSync(join(archive!, "packages/db-core/src/registry.ts"), constants.R_OK);
   accessSync(join(archive!, "packages/db-core/src/roam/layout.ts"), constants.R_OK);
@@ -439,10 +438,10 @@ it.runIf(Boolean(archive) || process.env.ROAM_V14_REQUIRED === "1")("opens a rec
   const fixtures = [
     { scope: "global", root: global.root, value: global.frame, known: "ordinary global" },
     { scope: "repo", root: repo, value: exchange(repoIntent, [record(1, memory("received", "scoped row"))]), known: "ordinary repo" },
-    { scope: "worktree", root: tree.root, value: exchange(tree.intent, [record(8, newTodo)], [tree.sessionProof]), known: "portable" },
+    { scope: "worktree", root: tree.root, value: exchange(tree.intent, [record(8, newNote)], [tree.sessionProof]), known: "portable" },
   ];
   const fixture = fileURLToPath(new URL("./fixtures/roam-v14-open.mjs", import.meta.url));
-  for (const { scope, root, value, known } of fixtures) {
+  for (const { scope, root, value } of fixtures) {
     const op = value.header.intent.operationId;
     const applied = applyScopedExchange(root.db, value, admit(root.db));
     expect(readScopedReceipt(root.db, op), `${scope}: real receipt needed before old open`).not.toBeNull();
@@ -450,18 +449,9 @@ it.runIf(Boolean(archive) || process.env.ROAM_V14_REQUIRED === "1")("opens a rec
     root.db.close();
     const openOld = (dbFile: string) => spawnSync(process.execPath, [fixture, archive!, dbFile, scope, root.root], { encoding: "utf8" });
     const old = openOld(file);
-    expect(old.status, old.stderr).toBe(0);
-    expect(JSON.parse(old.stdout)).toEqual({ version: 14, triggerDrift: [], row: known });
+    expect(old.status).toBe(1);
+    expect(old.stderr).toContain("Cannot open future core schema 15");
     const reopen = openDb(file, { fileMustExist: true });
     try { expect(readScopedReceipt(reopen, op)).toEqual(applied); } finally { reopen.close(); }
-    if (scope === "global") {
-      const newer = join(root.root, "v15.db");
-      copyFileSync(file, newer);
-      const copy = openDb(newer, { fileMustExist: true });
-      try { copy.pragma("user_version = 15"); } finally { copy.close(); }
-      const failed = openOld(newer);
-      expect(failed.status).toBe(1);
-      expect(failed.stderr).toContain("Cannot open future core schema 15");
-    }
   }
 });

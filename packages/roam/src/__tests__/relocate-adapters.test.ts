@@ -1169,7 +1169,7 @@ describe("relocate adapters", () => {
   it("private data handler excludes legacy move and recovery",async()=>{
     const f=adapterFixture();
     const operation={id:"data-stores",machineId:hub,expectedEpoch:null,kind:"stores",args:{}};
-    expect(await handleRelocateAgent({version:1,kind:"data",operation},f.options)).toMatchObject({ok:true,value:{version:1,outcome:{code:0,operationId:"data-stores",value:{protocol:1,schema:14}}}});
+    expect(await handleRelocateAgent({version:1,kind:"data",operation},f.options)).toMatchObject({ok:true,value:{version:1,outcome:{code:0,operationId:"data-stores",value:{protocol:1,schema:15}}}});
     for(const kind of ["move","retire","mirror-export","sync-handshake","session-freeze","session-retire"])
       expect(await handleRelocateAgent({version:1,kind:"data",operation:{...operation,kind}},f.options)).toMatchObject({ok:false,refusal:{code:"invalid-arguments"}});
   });

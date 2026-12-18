@@ -4,7 +4,7 @@ import { access, copyFile, cp, mkdir, readFile, writeFile } from 'node:fs/promis
 import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { crashFakeCore } from '../../../herdr/src/__tests__/fake-core-crash.js';
 import { runtimeInstallPath, setupHerdr, standardHerdrConfigPath } from '../../../herdr/src/setup/installer.js';
@@ -67,7 +67,11 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', install = false) {
     await writeFile(runtimeInstallPath(directory, runtime), runtime);
   }
   const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
-  openDbAt(dbPath, 'worktree').close(); openDbAt(globalPath, 'global').close();
+  const fixtureRunDb = openDbAt(dbPath, 'worktree');
+  installLedgerSchema(fixtureRunDb); installLedgerReviewSchema(fixtureRunDb);
+  fixtureRunDb.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+  for (const id of ['notice-session', 'next-notice-session']) fixtureRunDb.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(id, 1);
+  fixtureRunDb.close(); openDbAt(globalPath, 'global').close();
   const hooks = new Map<string, Function[]>(), notices: string[] = [], errors: unknown[] = [];
   let session = 'notice-session', storageError: unknown, storageFailures = 0;
   const ctx = { cwd: h.directories.local, mode: 'rpc', hasUI: true, isIdle: () => true,
@@ -82,7 +86,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', install = false) {
   controlConfig('set', h.directories.local, 'herdr.enabled', true, 'global');
   const mounted = () => {
     const mount = mountHerdr(pi as never, { packageRoot: h.root, actionContext: () => ({}), reportError: error => errors.push(error),
-      views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
+      views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
       dataSource: { resolveRunDb: () => { if (storageError) { storageFailures++; throw storageError; } return { db: openDbAt(dbPath, 'worktree'), dbPath }; },
         openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
         readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } }, { coreWatchIntervalMs, activeCoreWatchIntervalMs: 2000 });
@@ -212,7 +216,7 @@ test('a failed initial feed retries on ordinary refresh without another session 
   expect(m.enabled()).toBe(true);
   f.storageError(undefined);
   await until(async () => access(feedPath).then(() => true, () => false), 'feed did not recover after initial storage failure');
-  expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ version: 1, sessionId: f.ctx.sessionManager.getSessionId(), lifecycle: 'live' });
+  expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ version: 2, sessionId: f.ctx.sessionManager.getSessionId(), lifecycle: 'live' });
 }, 30000);
 
 test('a setup-launched session reloads without a reservation warning in pi', async () => {

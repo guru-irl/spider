@@ -1,4 +1,6 @@
 import type { IconStyle } from "@spider/ui";
+import type { SearchResultRow } from "../../../context/src/search";
+import type { ToolReply } from "@spider/ledger";
 import type { DrainReport } from "@spider/organism";
 import {
   renderCommandOutput, renderEscalationMessage, renderOrganismEntry, renderSpiderCall,
@@ -30,18 +32,39 @@ const theme = {
 const runId = "beb58fc6-193f-4247-bb38-c59612f6985d";
 const secondRunId = "5f3b8190-92e9-4ad5-8a01-d823e4bf0e09";
 const sessionId = "cbf27a41-b5fc-49ee-b789-a265b40cd235";
-const otherSessionId = "3ca9327d-9895-4ebe-a35d-ab55a5e8a406";
 const memoryId = "bfc3fe01-cf01-46ba-b629-4d6ce7201ef2";
 const noticeId = "c02d5f17-4ca0-48d3-83ea-0abfd30b06e0";
 const run = { id: runId, name: "tia-3", agent: "worker", model: "github-copilot/gpt-6.2-sol", thinking: "high", status: "failed", cost: 0, token_count: 13616326, result: "The build failed in the final packaging step.\nThe package manifest is missing.\nSee the build report for the exact path." };
-const todo = { seq: 935, text: "Check the packaging job with a fresh build directory.", done: false, session: sessionId, name: "release", current: true };
-const doneTodo = { ...todo, seq: 936, text: "Read the build logs.", done: true };
+const work = {
+  id: "work-935", text: "Check the packaging job with a fresh build directory.",
+  info: { displayNumber: 935, state: "ongoing", revision: 2, next: "Verify the manifest before the next upload." },
+};
+const cursor = "private-cursor";
+const publication = {
+  version: 2, publishedAt: "2026-01-02T03:04:05.000Z", coveredRevision: 4,
+  unresolvedReviewCount: 0, pausedCount: 0, corrects: null,
+};
+const published = { ...publication, publicationId: "publication-2", newerFacts: true };
+const section = {
+  kind: "section", id: work.id, sourceRevision: work.info.revision, text: "Build finished",
+  goal: work.text, state: work.info.state, nextAction: work.info.next, blocker: null, reason: null,
+  waitingFor: null, resumeWhen: null, outcome: null, decisionIds: [], references: [],
+};
+const statusId = JSON.stringify([published.publicationId, work.id]);
+const hitInfo = { sessionId: "release", time: publication.publishedAt, eventId: null };
+const hits = [
+  { kind: "ledger", id: work.id, key: `ledger:work:${work.id}`, title: `work · ${work.id} · release · ${hitInfo.time}`,
+    snippet: work.text, info: { ...hitInfo, source: "work", workId: work.id, reportId: null, sectionId: null, version: null, coveredRevision: null } },
+  { kind: "status", id: statusId, key: `status:status:${statusId}`, title: `status · ${statusId} · release · ${hitInfo.time}`,
+    snippet: "Check packaging before publishing the package.", info: { ...hitInfo, source: "status", workId: null,
+      reportId: published.publicationId, sectionId: work.id, version: publication.version, coveredRevision: publication.coveredRevision } },
+] satisfies SearchResultRow[];
 const memory = { uuid: memoryId, category: "convention", status: "active", content: "Check the output directory before packaging the release.", link: "docs/release.md" };
 const skill = { name: "check-packaging", tier: "project", state: "active", status: "approved", useCount: 3, candidateBody: "Use the packaging report to verify the manifest and confirm that all listed files are present." };
 const report: DrainReport = {
   kind: "organism-drain", sessionId, reason: "before_compact", status: "completed", startedAt: 0, finishedAt: 320,
-  modelCalls: 1, inputs: { messages: 8, runs: 2, runEvents: 1, events: 0, completedTodos: 1 },
-  memoryStaged: 1, skillsStaged: 0, skillsQueued: 1, todosAdded: 1, dropped: 0, rejected: 0, errors: [],
+  modelCalls: 1, inputs: { messages: 8, runs: 2, runEvents: 1, events: 0, completedWork: 1 },
+  memoryStaged: 1, skillsStaged: 0, skillsQueued: 1, dropped: 0, rejected: 0, errors: [],
 };
 const commands = [
   "sqlite3 project.db 'SELECT seq, done, text FROM todos'", "date '+%H:%M:%S'", "printf 'report\\n'", "pwd",
@@ -71,8 +94,8 @@ export function cardFixtures(): CardFixture[] {
     tool(`control ${name}`, { action: "control", ...args }, details, options);
   const notification = (name: string, verb: string, render: Render, runIds: string[] = []): CardFixture =>
     ({ name, verb, render, runIds, groups: 1, callDetails: false, notification: true });
-  const listGroup = { session: sessionId, name: "release", current: true, todos: [todo, doneTodo] };
-  const otherGroup = { session: otherSessionId, name: "docs", current: false, todos: [{ ...todo, seq: 460, session: otherSessionId, name: "docs", current: false }] };
+  const ledger = (name: string, args: { op: string; id?: string }, details: ToolReply["details"]) =>
+    tool(`ledger ${name}`, { action: "ledger", ...args }, details, { runIds: details.rows.map(row => row.id) });
   const defaultEntry = { provider: "github-copilot", id: "gpt-6.2-sol", tier: "standard", available: true, thinking: true, vision: true, ctx: 128000, speed: 2, costHint: 2 };
   const insights = {
     nodes: [{ id: memoryId, label: "Verify the manifest", kind: "memory", category: "convention" }],
@@ -120,17 +143,28 @@ export function cardFixtures(): CardFixture[] {
     tool("remember with message", { action: "remember" }, { ...memory, status: "staged", message: `Staged as ${memoryId}; see ${memoryId}` }, { runIds: [memoryId] }),
     tool("recall", { action: "recall", query: "packaging" }, [memory], { runIds: [memoryId] }),
     tool("recall paragraphs", { action: "recall", query: "packaging" }, [{ ...memory, content: `${memory.content}\n\nThen check the manifest.` }], { runIds: [memoryId] }),
-    tool("todo add", { action: "todo", op: "add" }, todo, { runIds: [sessionId] }),
-    tool("todo paragraphs", { action: "todo", op: "add" }, { ...todo, text: `${todo.text}\n\nThen read the logs.` }, { runIds: [sessionId] }),
-    tool("todo toggle", { action: "todo", op: "toggle", id: 936 }, doneTodo, { runIds: [sessionId] }),
-    tool("todo remove", { action: "todo", op: "remove", id: 935 }, todo, { runIds: [sessionId] }),
-    tool("todo remove from another session", { action: "todo", op: "remove", session: otherSessionId, id: 460 }, otherGroup.todos[0], { runIds: [otherSessionId] }),
-    tool("todo clear", { action: "todo", op: "clear" }, { removed: 2, kept: 1 }),
-    tool("todo list", { action: "todo", op: "list" }, listGroup.todos, { runIds: [sessionId] }),
-    tool("todo view one session", { action: "todo", op: "view", session: sessionId }, [listGroup], { runIds: [sessionId] }),
-    tool("todo view another session", { action: "todo", op: "view", session: otherSessionId }, [otherGroup], { runIds: [otherSessionId] }),
-    tool("todo view several sessions", { action: "todo", op: "view", session: "all" }, [listGroup, otherGroup], { runIds: [sessionId, otherSessionId], groups: 2, itemBoundary: /^ {4}docs /u }),
-    tool("todo sessions", { action: "todo", op: "sessions" }, [{ name: "release", session: sessionId, total: 2, done: 1, current: true }, { name: "docs", session: otherSessionId, total: 1, done: 0 }], { runIds: [sessionId, otherSessionId] }),
+    ledger("add", { op: "add" }, { rows: [{ id: work.id, text: "L935, revision 1. Duplicate review skipped: offline",
+      info: { revision: 1, ownerRevision: 3, displayNumber: 935 } }] }),
+    ledger("deliver", { op: "deliver", id: "L935" }, { rows: [{ id: work.id, text: "L935, revision 3",
+      info: { revision: 3, ownerRevision: 5, displayNumber: 935 } }] }),
+    ledger("list", { op: "list" }, { rows: [work, { id: "work-936", text: "Read the build logs.",
+      info: { displayNumber: 936, state: "next", revision: 1, next: "Find the first warning." } }], cursor }),
+    ledger("paragraphs", { op: "list" }, { rows: [{ ...work, info: { ...work.info, next: "Verify the manifest.\n\nThen read the logs." } }] }),
+    ledger("view", { op: "view", id: "L935" }, { rows: [{ ...work, info: { ...work.info, doneWhen: "Manifest matches",
+      checkpoint: "Build finished", reason: null, waitingFor: null, warning: null } }] }),
+    ledger("incomplete", { op: "list" }, { rows: [], incomplete: true }),
+    tool("saved todo view", { action: "todo", op: "view" }, [{ session: sessionId, name: "release", todos: [] }],
+      { text: "Release checklist\nNo open items", runIds: [sessionId] }),
+    tool("status request", { action: "status", op: "set" }, { rows: [], requested: true }),
+    tool("status view", { action: "status", op: "view" }, { rows: [
+      { id: "overview", text: JSON.stringify({ kind: "overview", text: "Packaging checked", ...publication }), info: published },
+      { id: work.id, text: JSON.stringify(section), info: published },
+    ], cursor }, { runIds: [work.id, published.publicationId] }),
+    tool("status history", { action: "status", op: "history" }, { rows: [
+      { id: published.publicationId, text: "Packaging checked", info: published },
+    ] }, { runIds: [published.publicationId] }),
+    tool("search ledger and status", { action: "search", query: "packaging", kinds: ["ledger", "status"] },
+      { rows: hits, cursor, incomplete: true }, { groups: 2, itemBoundary: /^ 2\. /u }),
     tool("search", { action: "search", query: "packaging" }, [
       { kind: "memory", title: "convention", source: "repo", snippet: memory.content },
       { kind: "content", title: "Release guide", source: "docs/release.md", snippet: "Check files before upload.\nThe release workflow verifies the manifest after building the package." },
@@ -174,8 +208,8 @@ export function cardFixtures(): CardFixture[] {
     control("migrate", { command: "migrate" }, { dryRun: true, applied: false, wouldMove: { todos: 3 }, ambiguous: [{ table: "memories", uuid: memoryId, reason: "No repository was recorded." }] }, { runIds: [memoryId], groups: 2 }),
     control("bind", { command: "bind" }, { ok: true, path: "work/release", message: "Scope: repository memory and search." }),
     control("unbind", { command: "unbind" }, { ok: true, message: "Scope: current repository." }),
-    control("upstream-watch", { command: "upstream-watch" }, { packages: [{ package: "superpowers", state: "up-to-date", head: "2a8368ee", candidates: [] }], todosAdded: 0 }),
-    control("upstream-watch candidates", { command: "upstream-watch" }, { packages: [{ package: "superpowers", state: "candidates", candidates: [{ commit: "2a8368ee", subject: "Fix packaging" }] }], todosAdded: 1 }),
+    control("upstream-watch", { command: "upstream-watch" }, { checkedAt: 1, packages: [{ package: "superpowers", state: "up-to-date", head: "2a8368ee", candidates: [] }] }),
+    control("upstream-watch candidates", { command: "upstream-watch" }, { checkedAt: 1, packages: [{ package: "superpowers", state: "candidates", head: "2a8368ee", candidates: [{ package: "superpowers", commit: "2a8368ee", subject: "Fix packaging" }] }] }),
     control("upstream-watch marked", { command: "upstream-watch" }, { marked: { package: "superpowers", ref: "main", sha: "2a8368ee" } }),
     tool("tool error", { action: "index" }, {}, { isError: true, text: "Cannot read docs/release.md. Check that the release guide exists." }),
     notification("notification: run finished", "run", (w, expanded, icons) => renderSubagentDone({ details: { ...run, runId, output: run.result, tokenCount: run.token_count } }, { expanded }, theme, icons).render(w), [runId]),

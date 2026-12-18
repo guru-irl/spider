@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDbAt } from '@spider/db-core';
+import { seedFeedLedger } from './herdr-wiring-fixture.js';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { mountHerdr } from '../herdr/mount.js';
 
@@ -49,9 +50,10 @@ process.stdout.write(execFileSync(${JSON.stringify(h.appBinary)}, process.argv.s
     const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, registerTool() {}, getSessionName: () => undefined };
     const ctx = { cwd: h.directories.local, mode: 'rpc', hasUI: false, ui: { notify() {} }, sessionManager: { getSessionId: () => h.owner!.sessionId, getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
     const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
+    const ledgerOwner = seedFeedLedger(dbPath, ctx.sessionManager.getSessionId());
     mount = mountHerdr(pi as never, { packageRoot: h.root, readConfig: async () => config as never, actionContext: () => ({}), reportError: error => errors.push(error),
-      views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
-      dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
+      views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+      dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath, ledgerOwner }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
     });
     // Advance only recurring timers while the real app read is gated. No elapsed
     // sleep stands in for a refresh or a completed publication.
@@ -62,7 +64,7 @@ process.stdout.write(execFileSync(${JSON.stringify(h.appBinary)}, process.argv.s
     vi.advanceTimersByTime(2000);
     await writeFile(gates[0], 'release');
     const feedPath = join(config.globalRoot, 'herdr/sessions', h.owner!.sessionId, 'session.json');
-    await vi.waitFor(async () => expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ version: 1, sessionId: h.owner!.sessionId, revision: 1, lifecycle: 'live' }), { timeout: 5000 });
+    await vi.waitFor(async () => expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ version: 2, ledger: { ready: true }, sessionId: h.owner!.sessionId, revision: 1, lifecycle: 'live' }), { timeout: 5000 });
     await vi.waitFor(() => expect(settled, 'later refreshes must not hold session_start open').toBe(true), { timeout: 1000 });
     await startup;
     // A slow full refresh must not stop liveness or rewrite unchanged content.

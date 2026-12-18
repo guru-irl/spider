@@ -120,7 +120,7 @@ async function scenario(opts: { returning?: boolean; absent?: boolean } = {}) {
   try {
     tree.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES(?,?,1,?)").run(id, "moved", source.placement.machineId);
     seedSession(tree, id, plan.source.epoch, treeKey, 4096);
-    tree.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES('moved-todo', ?, 1, 'moved row', 1)").run(id);
+    tree.prepare("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES('moved-task', ?, 1, 'moved row','fixture','done')").run(id);
     tree.prepare("UPDATE roam_sessions SET state='frozen', move_id=?, freeze_seq=(SELECT max(seq) FROM roam_changes) WHERE session_id=?").run(moveId, id);
   } finally { tree.close(); }
   if (!returning) {
@@ -334,15 +334,15 @@ it("reopens once on a mapping fence and refuses a different target", async () =>
       },
     }));
     const tree = withRead(s.receiver.paths.tree, db => ({ receipt: readScopedReceipt(db, s.operation(treeKey)),
-      todo: db.prepare("SELECT text FROM todos WHERE uuid='moved-todo'").pluck().get() }));
+      task: db.prepare("SELECT task FROM runs WHERE id='moved-task'").pluck().get() }));
     if (change === "same") {
       expect(verified(result)).toHaveLength(3);
       expect(attempts).toBe(2);
       expect(tree.receipt).not.toBeNull();
-      expect(tree.todo).toBe("moved row");
+      expect(tree.task).toBe("moved row");
     } else {
       expect(result.kind).toBe("uncertain");
-      expect(tree).toEqual({ receipt: null, todo: undefined });
+      expect(tree).toEqual({ receipt: null, task: undefined });
     }
     expect(withRead(replacement, db => db.prepare("SELECT id FROM sessions").all())).toEqual([]);
     expect(withRead(replacement, db => readScopedReceipt(db, s.operation(treeKey)))).toBeNull();
@@ -402,7 +402,7 @@ it("refreshes the hub catalog after a durable worktree receipt", async () => {
   const failed = await receiveScopedTransfer(request, frames, s.ports("receive", { committed() { throw new Error("fixture lost committed effect"); } }));
   expect(failed).toEqual({ kind: "uncertain", reason: "apply" });
   expect(withRead(s.receiver.paths.tree, db => readScopedReceipt(db, s.operation(treeKey)))).not.toBeNull();
-  expect(withRead(s.receiver.paths.tree, db => db.prepare("SELECT text FROM todos WHERE uuid='moved-todo'").pluck().get())).toBe("moved row");
+  expect(withRead(s.receiver.paths.tree, db => db.prepare("SELECT task FROM runs WHERE id='moved-task'").pluck().get())).toBe("moved row");
   expect(s.receiver.global.prepare("SELECT stores_json FROM roam_locations WHERE session_id = ?").get(id)).toBeUndefined();
   expect(verified(await receiveScopedTransfer(request, frames, s.ports("receive")))).toHaveLength(1);
   expect(s.receiver.global.prepare("SELECT stores_json FROM roam_locations WHERE session_id = ?").pluck().get(id)).toBe(JSON.stringify([treeKey]));

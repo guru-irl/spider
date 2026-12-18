@@ -15,7 +15,7 @@ function walk(dir: string): string[] {
   return out;
 }
 
-const EXPECTED_33 = [
+const UPSTREAM_SKILLS = [
   "bro", "how", "ketchup", "ketchup-video", "show-me-your-work", "teach", "technical-writing", "unslop", "why",
   "principle-attack-the-premise", "principle-boundary-discipline", "principle-build-the-lever",
   "principle-encode-lessons-in-structure", "principle-exhaust-the-design-space", "principle-experience-first",
@@ -27,6 +27,8 @@ const EXPECTED_33 = [
   "principle-sequence-verifiable-units", "principle-subtract-before-you-add",
   "principle-test-behavior-not-implementation", "principle-type-system-discipline",
 ];
+
+const SHIPPED_SKILLS = [...UPSTREAM_SKILLS, "status-report"];
 
 // pstack skills and agents at the vendored commit that spider does not ship.
 const UNSHIPPED_HYPHENATED = [
@@ -87,10 +89,11 @@ function frontmatter(md: string): Record<string, string> | null {
 }
 
 describe("pstack skills: shipped set", () => {
-  it("ships exactly the 33 pinned skills, each with a SKILL.md", () => {
+  it("ships the 33 pinned skills and Spider's status-report, each with a SKILL.md", () => {
+    expect(UPSTREAM_SKILLS).toHaveLength(33);
     const dirs = fs.readdirSync(skillsDir).filter((n) => fs.statSync(path.join(skillsDir, n)).isDirectory()).sort();
-    expect(dirs).toEqual([...EXPECTED_33].sort());
-    for (const name of EXPECTED_33) expect(fs.existsSync(path.join(skillsDir, name, "SKILL.md")), name).toBe(true);
+    expect(dirs).toEqual([...SHIPPED_SKILLS].sort());
+    for (const name of SHIPPED_SKILLS) expect(fs.existsSync(path.join(skillsDir, name, "SKILL.md")), name).toBe(true);
   });
 
   it("reads status and decisions before gathering chat in Ketchup", () => {
@@ -103,7 +106,7 @@ describe("pstack skills: shipped set", () => {
   });
 
   it("keeps each frontmatter name equal to its directory, with a description pi accepts", () => {
-    for (const name of EXPECTED_33) {
+    for (const name of SHIPPED_SKILLS) {
       const fm = frontmatter(fs.readFileSync(path.join(skillsDir, name, "SKILL.md"), "utf8"));
       expect(fm, name).not.toBeNull();
       expect(fm!.name, name).toBe(name);
@@ -220,7 +223,7 @@ describe("pstack skills: spider terms only", () => {
         fs.unlinkSync(file);
       }
       fs.writeFileSync(path.join(root, "safe.md"), [
-        "Dispatch with `spider run` and track with `spider todo`.",
+        "Dispatch with `spider run` and track work with `spider ledger`.",
         "Read the actual error. Correct the log. Recall the rule.",
         "Use the **show-me-your-work** skill and the `how` skill.",
         "Write it under .spider/scratch/decisions.tsv.",
@@ -255,11 +258,12 @@ describe("why: only sources spider can reach", () => {
 
 describe("pstack package: provenance", () => {
   it("UPSTREAM.md lists every shipped skill file, and removed files are absent", () => {
-    const rows = [...fs.readFileSync(path.join(pkgRoot, "UPSTREAM.md"), "utf8").matchAll(/^\| `([^`]+)` \| (kept|changed|removed) \|/gm)];
+    const rows = [...fs.readFileSync(path.join(pkgRoot, "UPSTREAM.md"), "utf8").matchAll(/^\| `([^`]+)` \| (kept|changed|removed|original) \|/gm)];
     const listed = new Map(rows.map((m) => [m[1], m[2]]));
     for (const file of walk(skillsDir)) {
       const rel = path.relative(skillsDir, file).split(path.sep).join("/");
-      expect(["kept", "changed"], rel).toContain(listed.get(rel));
+      if (rel === "status-report/SKILL.md") expect(listed.get(rel)).toBe("original");
+      else expect(["kept", "changed"], rel).toContain(listed.get(rel));
     }
     for (const [rel, status] of listed) {
       if (status === "removed") expect(fs.existsSync(path.join(skillsDir, rel)), rel).toBe(false);

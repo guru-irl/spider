@@ -83,6 +83,24 @@ describe("organism's actual pi runtime contract", () => {
     runtime.dispose();
   });
 
+  it("requests completed work only for the admitted session in its resolved project", async () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const { session, project, cwd } = setup();
+    const sessionId = session.getSessionId();
+    const read = vi.fn(() => []);
+    let admitted = true;
+    const runtime = new HostOrganismRuntime(async () => null, undefined, undefined, undefined, () => admitted, read);
+    try {
+      const { worker } = runtime.resolve({ sessionId, project, cwd });
+      await worker.runDrain(sessionId, "shutdown");
+      expect(read).toHaveBeenCalledWith(project, sessionId, 5);
+      await worker.runDrain("another-session", "shutdown");
+      admitted = false;
+      await worker.runDrain(sessionId, "shutdown");
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally { runtime.dispose(); }
+  });
+
   it("persists the real context session ID, even when process.cwd is another repo", async () => {
     const f = setup();
     registerHooks(f.pi);
@@ -127,7 +145,7 @@ describe("organism's actual pi runtime contract", () => {
             skills: [{ name: "regression-fixtures", body: finalSkillBody("regression-fixtures", "Use an isolated fixture and verify RED before GREEN.") }],
           });
       } }),
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
       curator: CURATOR_DEFAULTS,
       skillReview: newSkillReview,
     });

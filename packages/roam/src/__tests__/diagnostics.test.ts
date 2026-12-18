@@ -9,7 +9,6 @@ import { mapRepository } from "@spider/db-core/roam/repo-map";
 import { readStoreLink } from "@spider/db-core/roam/store-links";
 import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
 import { openJournal } from "../journal";
-import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
 import type { DiagnosticStore, LoadedConsumer } from "../diagnostics";
 import type { PresenceBuild, PresenceRecord } from "@spider/herdr/sessions/presence";
 import type { ProcessProbe } from "@spider/herdr/sessions/lease";
@@ -29,7 +28,7 @@ const config = (changes: Partial<RoamConfig> = {}): RoamConfig => ({ enabled: fa
   hubMachineId: HUB, peers: [peer], discoveryRoots: [], coreUnit: "core", syncMs: 120_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom(), ...changes });
 function presence(changes: Partial<PresenceRecord> = {}): PresenceRecord {
   return { version: 1, pid: 101, startIdentity: "start-101", sessionFile: null, sessionId: "session-1" as PresenceRecord["sessionId"], sessionName: null,
-    kind: "top-level", mode: "interactive", hcAddress: null, extensionArguments: [], build: target, capabilities: { roamSchema: 14 }, ...changes };
+    kind: "top-level", mode: "interactive", hcAddress: null, extensionArguments: [], build: target, capabilities: { roamSchema: 15 }, ...changes };
 }
 function ports() {
   const records = new Map<string, PresenceRecord[]>([[HUB, []], [BOX, []]]);
@@ -141,7 +140,7 @@ it("reports the actual loaded build for compatible live pi and usage consumers",
   const consumers: LoadedConsumer[] = [];
   const rows = await diagnostics.doctorLocal(config(), p, consumers);
   expect(consumers).toEqual([expect.objectContaining({ kind: "pi", pid: 101,
-    build: `${target.sha}@${target.builtAt} v${target.version}`, roamSchema: 14 }),
+    build: `${target.sha}@${target.builtAt} v${target.version}`, roamSchema: 15 }),
     expect.objectContaining({ kind: "usage", pid: 201, build: `${target.sha}@${target.builtAt}`, roamSchema: null })]);
   expect(rows.some(row => row.severity === "block")).toBe(false);
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
@@ -262,10 +261,8 @@ it("a non-roamable store is informational while roaming is disabled", async () =
   roots.push(root);
   const db = openDb(join(root, "project.db"));
   try {
-    db.exec(V13.worktree);
-    db.raw.pragma("user_version = 13");
-    db.exec("INSERT INTO todos(id,session_id,seq,text,created_at) VALUES (17,'session-a',1,'first',1), (29,'session-a',1,'second',1)");
     migrate(db, "worktree", { machineId: HUB, globalRoot: root });
+    db.exec("UPDATE roam_meta SET roamable=0,problem='replica identity requires review'");
     const p = ports();
     p.storeFixtures.push({ key: "worktree:fixture:workspace", scope: "worktree", db });
     const before = db.prepare("SELECT roamable, problem, capture_enabled FROM roam_meta").get();
@@ -273,10 +270,8 @@ it("a non-roamable store is informational while roaming is disabled", async () =
     const issue = rows.find(row => /not roamable/i.test(row.reason));
     expect(issue?.severity).toBe("warning");
     expect(issue?.reason).toMatch(/information|disabled/i);
-    expect(issue?.reason).toContain("17");
-    expect(issue?.reason).toContain("29");
+    expect(issue?.reason).toContain("replica identity requires review");
     expect(db.prepare("SELECT roamable, problem, capture_enabled FROM roam_meta").get()).toEqual(before);
-    expect(db.prepare("SELECT id, seq, text FROM todos ORDER BY id").all()).toEqual([{ id: 17, seq: 1, text: "first" }, { id: 29, seq: 1, text: "second" }]);
     const enabled = await (await doctor())(config({ enabled: true }), p);
     expect(enabled.some(row => row.severity === "block" && /not roamable/i.test(row.reason))).toBe(true);
   } finally { db.close(); }
@@ -395,7 +390,7 @@ it("status reports unknown observations and backlog instead of inventing a healt
   } finally { global.close(); worktree.close(); }
 }, 5000);
 
-it("local doctor reports a registered duplicate store when enabled without touching data", async () => {
+it("local doctor reports a registered blocked store when enabled without touching data", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-cli-duplicate")), "roam-cli-duplicate-"));
   roots.push(root);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
@@ -404,10 +399,8 @@ it("local doctor reports a registered duplicate store when enabled without touch
   const global = openDb(join(root, "spider.db")), project = openDb(join(root, "project.db"));
   try {
     migrate(global, "global", { machineId: HUB, globalRoot: root });
-    project.exec(V13.worktree);
-    project.raw.pragma("user_version = 13");
-    project.exec("INSERT INTO todos(id,session_id,seq,text,created_at) VALUES (17,'session-a',1,'first',1), (29,'session-a',1,'second',1)");
     migrate(project, "worktree", { machineId: HUB, globalRoot: root });
+    project.exec("UPDATE roam_meta SET roamable=0,problem='replica identity requires review'");
     global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
       .run("fixture-project", root, project.raw.name);
     const files = [global.raw.name, `${global.raw.name}-wal`, `${global.raw.name}-shm`, project.raw.name, `${project.raw.name}-wal`, `${project.raw.name}-shm`];
@@ -417,7 +410,7 @@ it("local doctor reports a registered duplicate store when enabled without touch
     const exit = await main(["roam", "doctor"], { out: text => out.push(text), err: text => err.push(text) });
     expect(exit).toBe(1);
     expect(out.join("")).toMatch(/store.*not roamable/i);
-    expect(out.join("")).toContain("17,29");
+    expect(out.join("")).toContain("replica identity requires review");
     expect(out.join("")).not.toContain("first");
     expect(err).toEqual([]);
     expect(hashes()).toEqual(before);

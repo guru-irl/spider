@@ -4,7 +4,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { createReplica, scratchDbPath, type ReplicaFixture } from "../testutil";
+import { createReplica as currentReplica, scratchDbPath, type ReplicaFixture } from "../testutil";
+import { createReplica } from "./roam-v14-replica";
 import { openDb } from "../db";
 import { migrate } from "../migrate";
 import { openDbAt } from "../registry";
@@ -61,25 +62,8 @@ function changes(fixture: ReplicaFixture, entity?: string): LogRow[] {
     : fixture.db.prepare("SELECT * FROM roam_changes ORDER BY seq").all()) as LogRow[];
 }
 
-function createMigratedWorktree(): ReplicaFixture {
-  const root = mkdtempSync(join(dirname(scratchDbPath("legacy-writer")), "legacy-writer-"));
-  const db = openDb(join(root, "store.db"));
-  const storeKey = "worktree:fixture-repo:fixture-workspace" as const;
-  try {
-    db.exec(V13.worktree);
-    db.raw.pragma("user_version = 13");
-    migrate(db, "worktree", { machineId: MACHINE, globalRoot: root });
-    db.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(storeKey);
-  } catch (error) {
-    db.close();
-    rmSync(root, { recursive: true, force: true });
-    throw error;
-  }
-  return {
-    root, db, storeKey, machineId: MACHINE,
-    close() { try { db.close(); } finally { rmSync(root, { recursive: true, force: true }); } },
-  };
-}
+// Baseline SQL exercises the frozen input to migration, not a live peer.
+const createMigratedWorktree = () => createReplica("worktree", MACHINE);
 
 function enable(fixture: ReplicaFixture, member = true): void {
   if (member && fixture.storeKey.startsWith("worktree:")) {
@@ -587,11 +571,11 @@ describe("roaming SQL capture", () => {
 
   it.each(SCOPES.flatMap(scope => ["missing", "modified", "unexpected"].map(mode => ({ scope, mode }))))
   ("trigger drift disables $scope capture without refusing open ($mode)", ({ scope, mode }) => {
-    const fixture = createReplica(scope, MACHINE);
+    const fixture = currentReplica(scope, MACHINE);
     let reopened: ReturnType<typeof openDbAt> | undefined;
     try {
       enable(fixture);
-      const table = scope === "global" ? "global_memory" : scope === "repo" ? "memory" : "todos";
+      const table = scope === "global" ? "global_memory" : scope === "repo" ? "memory" : "run_events";
       const trigger = `roam_${table}_capture_ai`;
       if (mode === "missing") fixture.db.exec(`DROP TRIGGER ${trigger}`);
       if (mode === "modified") fixture.db.exec(`DROP TRIGGER ${trigger}; CREATE TRIGGER ${trigger} AFTER INSERT ON ${table} BEGIN SELECT 1; END`);
@@ -605,7 +589,7 @@ describe("roaming SQL capture", () => {
       if (mode === "modified") expect((fixture.db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(trigger) as { sql: string }).sql).toContain("SELECT 1");
       if (mode === "unexpected") expect(fixture.db.prepare("SELECT name FROM sqlite_master WHERE name = 'roam_unexpected'").get()).toEqual({ name: "roam_unexpected" });
       expect(() => fixture.db.exec(scope === "worktree"
-        ? "INSERT INTO todos(session_id, seq, text, created_at) VALUES ('other', 1, 'usable', 1)"
+        ? "INSERT INTO run_events(session_id, ts, type, tool) VALUES ('other', 1, 'usable', 1)"
         : `INSERT INTO ${table}(uuid, category, content, created_at) VALUES ('ordinary', 'insight', 'usable', 1)`)).not.toThrow();
       expect(changes(fixture)).toEqual([]);
     } finally { reopened?.close(); fixture.close(); }
@@ -619,31 +603,23 @@ describe("roaming SQL capture", () => {
     try {
       db.exec(V13[scope]);
       db.raw.pragma("user_version = 13");
-      const table = scope === "global" ? "global_memory" : scope === "repo" ? "memory" : "todos";
+      const table = scope === "global" ? "global_memory" : scope === "repo" ? "memory" : "run_events";
       const expectedName = `roam_${table}_capture_ai`;
       const name = uppercase ? expectedName.toUpperCase() : expectedName;
       db.exec(`CREATE TRIGGER ${name} AFTER INSERT ON ${table} BEGIN SELECT 1; END`);
       const triggerBefore = db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(name);
-      expect(() => migrate(db, scope, { machineId: MACHINE, globalRoot: root })).not.toThrow();
-      expect(db.pragma("user_version")).toBe(14);
-      expect(() => { reopened = openDbAt(join(root, "store.db"), scope); }).not.toThrow();
-      const meta = db.prepare("SELECT capture_enabled, problem FROM roam_meta").get() as { capture_enabled: number; problem: string };
-      expect(meta.capture_enabled).toBe(0);
-      expect(meta.problem).toContain(name);
+      expect(() => migrate(db, scope, { machineId: MACHINE, globalRoot: root })).toThrow();
+      expect(db.pragma("user_version")).toBe(13);
       expect(db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(name)).toEqual(triggerBefore);
-      expect(() => db.exec(scope === "worktree"
-        ? "INSERT INTO todos(session_id, seq, text, created_at) VALUES ('other', 1, 'ordinary', 1)"
-        : `INSERT INTO ${table}(uuid, category, content, created_at) VALUES ('ordinary', 'insight', 'ordinary', 1)`)).not.toThrow();
-      expect(db.prepare("SELECT * FROM roam_changes").all()).toEqual([]);
     } finally { reopened?.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
   }, 5000);
 
   it("a raising unexpected trigger is preserved and reported", () => {
-    const fixture = createReplica("worktree", MACHINE);
+    const fixture = currentReplica("worktree", MACHINE);
     let reopened: ReturnType<typeof openDbAt> | undefined;
     try {
       enable(fixture);
-      fixture.db.exec("CREATE TRIGGER roam_unexpected BEFORE INSERT ON todos BEGIN SELECT RAISE(ABORT, 'unexpected trigger blocked write'); END");
+      fixture.db.exec("CREATE TRIGGER roam_unexpected BEFORE INSERT ON run_events BEGIN SELECT RAISE(ABORT, 'unexpected trigger blocked write'); END");
       const triggerBefore = fixture.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'roam_unexpected'").get();
       const schemaBefore = fixture.db.pragma("schema_version");
       expect(() => { reopened = openDbAt(join(fixture.root, "store.db"), "worktree"); }).not.toThrow();
@@ -652,18 +628,18 @@ describe("roaming SQL capture", () => {
       expect(meta.capture_enabled).toBe(0);
       expect(meta.problem).toContain("roam_unexpected");
       expect(fixture.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'roam_unexpected'").get()).toEqual(triggerBefore);
-      expect(() => fixture.db.exec("INSERT INTO todos(session_id, seq, text, created_at) VALUES ('other', 1, 'blocked', 1)")).toThrow("unexpected trigger blocked write");
-      expect(fixture.db.prepare("SELECT text FROM todos WHERE session_id = 'other'").get()).toBeUndefined();
+      expect(() => fixture.db.exec("INSERT INTO run_events(session_id, ts, type, tool) VALUES ('other', 1, 'blocked', 1)")).toThrow("unexpected trigger blocked write");
+      expect(fixture.db.prepare("SELECT type FROM run_events WHERE session_id = 'other'").get()).toBeUndefined();
     } finally { reopened?.close(); fixture.close(); }
   }, 5000);
 
   it.each(SCOPES.flatMap(scope => [false, true].map(raises => ({ scope, raises }))))
   ("$scope preserves and reports an unprefixed foreign trigger (raises=$raises)", ({ scope, raises }) => {
-    const fixture = createReplica(scope, MACHINE);
+    const fixture = currentReplica(scope, MACHINE);
     let reopened: ReturnType<typeof openDbAt> | undefined;
     try {
       enable(fixture);
-      const table = scope === "global" ? "global_memory" : scope === "repo" ? "memory" : "todos";
+      const table = scope === "global" ? "global_memory" : scope === "repo" ? "memory" : "run_events";
       const action = raises ? "SELECT RAISE(ABORT, 'foreign trigger refused');" : "SELECT 1;";
       fixture.db.exec(`CREATE TRIGGER foreign_guard BEFORE INSERT ON ${table} BEGIN ${action} END`);
       const triggerBefore = fixture.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'foreign_guard'").get();
@@ -675,7 +651,7 @@ describe("roaming SQL capture", () => {
       expect(meta.problem).toContain("foreign_guard");
       expect(fixture.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'foreign_guard'").get()).toEqual(triggerBefore);
       const write = () => fixture.db.exec(scope === "worktree"
-        ? "INSERT INTO todos(session_id, seq, text, created_at) VALUES ('other', 1, 'ordinary', 1)"
+        ? "INSERT INTO run_events(session_id, ts, type, tool) VALUES ('other', 1, 'ordinary', 1)"
         : `INSERT INTO ${table}(uuid, category, content, created_at) VALUES ('ordinary', 'insight', 'ordinary', 1)`);
       if (raises) expect(write).toThrow("foreign trigger refused");
       else expect(write).not.toThrow();
@@ -688,7 +664,7 @@ describe("roaming SQL capture", () => {
     { scope, behavior: "ignore", name: "foreign_meta_guard", timing: "BEFORE", body: "SELECT RAISE(IGNORE);" },
     { scope, behavior: "restore", name: "foreign_meta_guard", timing: "AFTER", body: "UPDATE roam_meta SET capture_enabled = 1 WHERE id = NEW.id;" },
   ]))("$scope refuses open when a foreign metadata trigger blocks capture shutdown ($behavior)", ({ scope, name, timing, body }) => {
-    const fixture = createReplica(scope, MACHINE);
+    const fixture = currentReplica(scope, MACHINE);
     let reopened: ReturnType<typeof openDbAt> | undefined;
     try {
       enable(fixture);
@@ -703,31 +679,11 @@ describe("roaming SQL capture", () => {
     } finally { reopened?.close(); fixture.close(); }
   }, 5000);
 
-  it.each([false, true])("replaying an old version stamp preserves triggers and diagnoses drift (missing=%s)", missing => {
-    const fixture = createReplica("worktree", MACHINE);
-    try {
-      enable(fixture);
-      fixture.db.exec("INSERT INTO todos(session_id, seq, text, created_at) VALUES ('session-a', 1, 'kept', 1)");
-      if (missing) fixture.db.exec("DROP TRIGGER roam_todos_capture_ai");
-      const triggers = fixture.db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all();
-      const rows = fixture.db.prepare("SELECT * FROM todos").all();
-      const log = changes(fixture);
-      fixture.db.raw.pragma("user_version = 13");
-      expect(() => migrate(fixture.db, "worktree", { machineId: MACHINE, globalRoot: fixture.root })).not.toThrow();
-      expect(fixture.db.pragma("user_version")).toBe(14);
-      expect(fixture.db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all()).toEqual(triggers);
-      expect(fixture.db.prepare("SELECT * FROM todos").all()).toEqual(rows);
-      expect(changes(fixture)).toEqual(log);
-      const meta = fixture.db.prepare("SELECT capture_enabled, problem FROM roam_meta").get();
-      expect(meta).toEqual(missing ? { capture_enabled: 0, problem: expect.stringMatching(/trigger.*drift/i) } : { capture_enabled: 1, problem: null });
-    } finally { fixture.close(); }
-  }, 5000);
-
   it("reopening a current store preserves triggers and data", () => {
-    const fixture = createReplica("worktree", MACHINE);
+    const fixture = currentReplica("worktree", MACHINE);
     try {
       enable(fixture);
-      fixture.db.exec("INSERT INTO todos(session_id, seq, text, created_at) VALUES ('session-a', 1, 'kept', 1)");
+      fixture.db.exec("INSERT INTO run_events(session_id, ts, type, tool) VALUES ('session-a', 1, 'kept', 1)");
       const triggers = fixture.db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all();
       const schema = fixture.db.pragma("schema_version");
       const total = fixture.db.prepare("SELECT total_changes() AS count").get();
@@ -742,11 +698,10 @@ describe("roaming SQL capture", () => {
 
   it("frozen uuid change is refused by either guard", () => {
     const cases = [
-      { table: "todos", insert: "INSERT INTO todos(uuid, session_id, seq, text, created_at) VALUES ('old', 'session-a', 1, 'kept', 1)", field: "text" },
       { table: "run_events", insert: "INSERT INTO run_events(uuid, session_id, ts, type, summary) VALUES ('old', 'session-a', 1, 'created', 'kept')", field: "summary" },
     ];
     for (const { table, insert, field } of cases) for (const fixedLast of [false, true]) {
-      const fixture = createReplica("worktree", MACHINE);
+      const fixture = currentReplica("worktree", MACHINE);
       try {
         enable(fixture);
         fixture.db.exec(insert);
@@ -773,7 +728,7 @@ describe("roaming SQL capture", () => {
   }, 5000);
 
   it("generated SQL digest is pinned to schema fourteen", () => {
-    for (const scope of SCOPES) expect(GENERATED_CAPTURE_SQL[scope]).toBe(captureSql(scope));
+    for (const scope of SCOPES) expect(GENERATED_CAPTURE_SQL[scope]).toBe(captureSql(scope, 14));
     const digest = createHash("sha256");
     for (const scope of SCOPES) digest.update(scope).update("\0").update(GENERATED_CAPTURE_SQL[scope]).update("\0");
     expect(digest.digest("hex")).toBe("299e4b9c699c141c17aed46fbdee8bf4d1649ee8d8582b0bf813178b9fb57a12");
@@ -784,7 +739,7 @@ describe("roaming SQL capture", () => {
   }, 5000);
 
   it("fails loudly when either SQLite writer is older than 3.42", () => {
-    const fixture = createReplica("global", MACHINE);
+    const fixture = currentReplica("global", MACHINE);
     try {
       const bundled = (fixture.db.prepare("SELECT sqlite_version() AS version").get() as { version: string }).version;
       const cli = spawnSync("sqlite3", ["-version"], { encoding: "utf8" });

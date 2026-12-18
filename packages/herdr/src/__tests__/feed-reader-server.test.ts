@@ -22,7 +22,7 @@ async function start() {
 beforeEach(async () => {
   const scratch = resolve('.spider/scratch'); await mkdir(scratch, { recursive: true }); root = await mkdtemp(join(scratch, 'reader-server-'));
   const owner: Owner = { sessionId: 'planner' as Owner['sessionId'], generation: 'g' as Owner['generation'], terminal: { coreId: 'fixture' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: join(root, 'core.sock'), sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: null };
-  feed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1000, owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
+  feed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1000, owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
   await mkdir(join(root, 'sessions', 'planner'), { recursive: true }); await writeFile(file(), JSON.stringify(feed), { mode: 0o600 });
 });
 afterEach(async () => {
@@ -38,6 +38,7 @@ it('returns only changed feeds, keeps the same reader process, and evicts delete
   await start();
   const first = await request('snapshot', { known: {} });
   expect(first.status).toBe(200);
+  expect(first.data).toMatchObject({ version: 1, changes: [{ feed: { version: 2, ledger: { ready: true } } }] });
   expect(first.data.changes.map((entry: any) => entry.feed.sessionId)).toEqual(['planner']);
   const known = Object.fromEntries(first.data.entries.map((entry: any) => [entry.source, entry.stamp]));
   const second = await request('snapshot', { known });
@@ -68,9 +69,18 @@ it('reports unsafe or oversized feeds while keeping valid ones', async () => {
     { source: 'linked', message: 'unsafe-feed-path' }, { source: 'oversized', message: 'feed-too-large' }, { source: 'special', message: 'unsafe-feed-path' },
   ]));
 });
+async function writeRetainedFeed() {
+  const { ledger: _ledger, ...fields } = feed;
+  const retained = { ...fields, version: 1, todos: { rows: [], total: 0, truncated: false } };
+  await writeFile(file('old.part'), JSON.stringify(retained), { mode: 0o600 });
+  await rename(file('old.part'), file());
+}
 it('accepts old feeds and only uses a bounded heartbeat for the matching generation', async () => {
+  await writeRetainedFeed();
   await start();
-  expect((await request('snapshot', { known: {} })).data.entries[0].updatedAt).toBe(1000);
+  const snapshot = (await request('snapshot', { known: {} })).data;
+  expect(snapshot.entries[0].updatedAt).toBe(1000);
+  expect(snapshot.changes[0].feed).toMatchObject({ version: 2, ledger: { ready: false } });
   for (const [heartbeat, at] of [
     [{ version: 1, sessionId: 'planner', generation: 'g', updatedAt: 9000 }, 9000],
     [{ version: 1, sessionId: 'planner', generation: 'old', updatedAt: 9000 }, 1000],
@@ -84,6 +94,7 @@ it('accepts old feeds and only uses a bounded heartbeat for the matching generat
   expect(feed.updatedAt).toBe(1000);
 });
 it.each(['public-mode', 'hard-link', 'malformed-utf8'] as const)('does not renew an old feed from a %s sidecar', async kind => {
+  await writeRetainedFeed();
   const sidecar = file('heartbeat.json');
   await writeFile(sidecar, JSON.stringify({ version: 1, sessionId: 'planner', generation: 'g', updatedAt: 9000 }), { mode: 0o600 });
   await start();

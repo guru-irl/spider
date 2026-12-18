@@ -11,12 +11,12 @@ import type { SessionFeed } from '../contracts.js';
 import { runPanelScene } from './acceptance/i.js';
 
 export const panelFeed = (id = 'planner'): SessionFeed => ({
-  version: 1, sessionId: id as never, generation: 'generation' as never, revision: 1, updatedAt: Date.now(),
+  version: 2, sessionId: id as never, generation: 'generation' as never, revision: 1, updatedAt: Date.now(),
   owner: { sessionId: id as never, generation: 'generation' as never,
     terminal: { coreId: 'core' as never, terminalId: 't1' as never, address: 't1' as never, socket: '/fixture/core.sock', sessionNamespace: 'fixture' },
     cwd: '/fixture', sessionFile: null, name: id },
   placement: null, lifecycle: 'live', status: { native: 'blocked', effective: 'blocked', message: 'Approve?' },
-  runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+  runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
   pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'No counters' },
   approvals: [], notifications: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/capability' }, errors: [],
 });

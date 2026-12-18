@@ -5,7 +5,7 @@ import { access, copyFile, cp, mkdir, readFile, writeFile, rename } from 'node:f
 import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { createServer, type Socket } from 'node:net';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { ProcessTerminal } from '@earendil-works/pi-tui';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { crashFakeCore } from '../../../herdr/src/__tests__/fake-core-crash.js';
@@ -49,7 +49,14 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', schedulerDispose: () => voi
     await writeFile(runtimeInstallPath(directory, runtime), runtime);
     const registry = createTerminalRegistry(join(h.directories.global, 'herdr'));
     const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
-    openDbAt(dbPath, 'worktree').close(); openDbAt(globalPath, 'global').close();
+    const db = openDbAt(dbPath, 'worktree');
+    try {
+      installLedgerSchema(db); installLedgerReviewSchema(db);
+      db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+      db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run('owner-session', Date.now());
+      db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run('next-session', Date.now());
+    } finally { db.close(); }
+    openDbAt(globalPath, 'global').close();
     const hooks = new Map<string, Function[]>(), notices: string[] = [], noticeLevels: string[] = [], errors: unknown[] = [];
     const warningLog = trackWarnings(['owner-session', 'next-session'], 'herdr');
     let session = 'owner-session';
@@ -69,7 +76,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', schedulerDispose: () => voi
     controlConfig('set', h.directories.local, 'herdr.enabled', true, 'global');
     const mounted = () => {
       const mount = mountHerdr(pi as never, { packageRoot: h.root, actionContext: () => ({}), reportError: error => errors.push(error),
-        views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
+        views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
         dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
           readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => schedulerDispose } } }, { coreWatchIntervalMs });
       mounts.push(mount); return mount;

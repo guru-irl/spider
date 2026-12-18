@@ -84,8 +84,8 @@ try { await runViewer({runId:arg('--run'),sessionId:arg('--session'),feedRoot:ar
   const feedRoot = join(h.directories.global, 'herdr'); const directory = join(feedRoot, 'sessions', h.owner!.sessionId); mkdirSync(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, 'session.json'); const socketPath = join(h.root, 'v.sock'); const capabilityFile = join(h.root, 'viewer-cap'); writeFileSync(capabilityFile, '0'.repeat(64), { mode: 0o600 });
   const run = { id: runId, ownerSessionId: h.owner!.sessionId, name: null, status: 'done' as const, childMode: 'rpc' as const, canSteer: false, startedAt: null, finishedAt: Date.now(), viewer: null, result: 'offline report' };
-  const feed: SessionFeed = { version: 1, sessionId: h.owner!.sessionId, generation: h.owner!.generation, revision: 1, updatedAt: Date.now(), owner: h.owner!, placement: null,
-    lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [run], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+  const feed: SessionFeed = { version: 2, sessionId: h.owner!.sessionId, generation: h.owner!.generation, revision: 1, updatedAt: Date.now(), owner: h.owner!, placement: null,
+    lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [run], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'offline fixture' }, approvals: [], notifications: [], ipc: { address: socketPath, capabilityFile }, errors: [] };
   writeFileSync(path, JSON.stringify(feed), { mode: 0o600 });
   const sockets = new Set<Socket>(); const cursors: unknown[] = [];

@@ -12,7 +12,7 @@ import { CustomEditor, type KeybindingsManager as PiKeybindingsManager, type Ext
 import { TuiMainScreen, TuiAltScreen, matchesKey, formatProgramStatus, type EditorTheme, type Terminal, type KeyId, type TUI } from '@earendil-works/pi-tui';
 import type { HerdrViews, ViewName } from '../../contracts.js';
 const { KeybindingsManager } = await import(new URL('./core/keybindings.js', import.meta.resolve('@earendil-works/pi-coding-agent')).href) as { KeybindingsManager: new () => PiKeybindingsManager };
-const names: ViewName[] = ['agents', 'todos', 'usage', 'memory', 'triggers'];
+const names: ViewName[] = ['agents', 'ledger', 'usage', 'memory', 'triggers'];
 export interface ShortcutFixture {
   pi: ExtensionAPI; views: HerdrViews; editor: CustomEditor; tui: TUI; keybindings: PiKeybindingsManager; ctx: ExtensionContext;
   registered: Map<KeyId, { handler(ctx: ExtensionContext): void | Promise<void> }>;
@@ -151,7 +151,7 @@ export async function acceptanceShortcuts(h: HerdrHarness): Promise<void> {
         expect(patch.terminal[key]).toMatch(/^send:\u001b\[\d+;6u$/);
         await fixture.press(patch.terminal[key].slice(5));
       }
-      expect(fixture.opened).toEqual(['agents', 'todos', 'usage', 'memory', 'triggers']);
+      expect(fixture.opened).toEqual(['agents', 'ledger', 'usage', 'memory', 'triggers']);
       expect(fixture.editor.getText()).toBe('draft 漢字');
       expect(fixture.editor.getCursor()).toEqual({ line: 0, col: 6 });
     } finally { await registration.dispose(); }

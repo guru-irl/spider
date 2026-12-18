@@ -5,6 +5,10 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { testScratchPath } from "./testutil.js";
+import { DEFAULT_UPSTREAM_REFS } from "../upstream-watch.js";
+import { Value } from "typebox/value";
+import { parseLedger } from "@spider/ledger";
+import { RunLedgerParams } from "../../../subagents/src/schemas";
 const skillsDir = path.resolve(process.env.SKILLS_GUARD_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../skills"));
 function walk(dir: string): string[] {
   const out: string[] = [];
@@ -50,7 +54,7 @@ describe("skills vendoring guard", () => {
 describe("pi-tools.md leads with spider verbs", () => {
   const md = readFileSync(path.join(skillsDir, "using-superpowers", "references", "pi-tools.md"), "utf8");
   it("maps actions to the spider mega-tool", () => {
-    for (const verb of ["spider search", "spider run", "spider exec", "spider remember", "spider todo"]) {
+    for (const verb of ["spider search", "spider run", "spider exec", "spider remember", "spider ledger"]) {
       expect(md.includes(verb), `mentions ${verb}`).toBe(true);
     }
   });
@@ -58,6 +62,90 @@ describe("pi-tools.md leads with spider verbs", () => {
     expect(md).not.toMatch(/If the `context-mode` package is installed/);
     expect(md).not.toMatch(/from `pi-subagents`/);
     expect(md).not.toMatch(/`pi-todo-sqlite`/);
+  });
+});
+
+describe("packaged planning guidance keeps the parent's outcome visible", () => {
+  const guides = [
+    path.join(skillsDir, "using-superpowers/SKILL.md"),
+    path.join(skillsDir, "using-superpowers/references/pi-tools.md"),
+    path.join(skillsDir, "executing-plans/SKILL.md"),
+    path.join(skillsDir, "subagent-driven-development/SKILL.md"),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../skills/setup-spider/SKILL.md"),
+  ];
+  const guide = (file: string) => readFileSync(file, "utf8");
+
+  it.each(guides)("does not direct readers to retired task operations in %s", (file) => {
+    expect(guide(file)).not.toMatch(/spider todo|\/todos\b|todo per (?:task|item)|toggle (?:the|its|a) (?:spider )?todo/i);
+  });
+
+  it("maps a checklist to one independently deliverable outcome and scoped steps", () => {
+    const md = guide(guides[0]);
+    expect(md).toMatch(/one (?:workstream|promised outcome)/i);
+    expect(md).toMatch(/steps/i);
+    expect(md).toMatch(/pi-tools\.md/);
+  });
+
+  it("gives a usable add, bounded reads, revisioned writes and worker binding", () => {
+    const md = guide(guides[1]);
+    const blocks = [...md.matchAll(/```json\n([\s\S]*?)\n```/g)].map((m) => JSON.parse(m[1]));
+    expect(blocks).toContainEqual(expect.objectContaining({ action: "ledger", op: "add", goal: expect.any(String), doneWhen: expect.any(String), next: expect.any(String), steps: expect.arrayContaining([expect.any(String)]) }));
+    const add = blocks.find((call) => call.action === "ledger" && call.op === "add");
+    expect(() => parseLedger(add, "example-call")).not.toThrow();
+    const assignment = blocks.find((call) => call.action === "run");
+    expect(assignment).toBeDefined();
+    expect(Value.Check(RunLedgerParams, assignment.ledger)).toBe(true);
+    expect(md).toMatch(/single run[^.]*request/i);
+    expect(md).toMatch(/(?:never|do not)[^.]*group/i);
+    expect(md).toMatch(/(?:chain and pipeline|pipeline and chain)[^.]*revision/i);
+    expect(md).toMatch(/run-event/);
+    expect(md).toMatch(/expectedRevision/);
+    expect(md).toMatch(/stepId/);
+    expect(md).toMatch(/(?:five|5).*20/i);
+    expect(md).toMatch(/8\s*KiB/i);
+    expect(md).toMatch(/(?:never|do not) (?:automatically )?follow cursors/i);
+    expect(md).toMatch(/verification.*reference/i);
+    expect(md).toMatch(/(?:only the|the owning) parent.*deliver/i);
+    expect(md).toMatch(/plan file\s*\/\s*`TODO\.md`/);
+  });
+
+  it.each([2, 3])("preserves plan recovery and separates task completion from delivery in %s", (index) => {
+    const md = guide(guides[index]);
+    expect(md).toMatch(/progress\.md/);
+    expect(md).toMatch(/git log/);
+    expect(md).toMatch(/workstream/i);
+    expect(md).toMatch(/steps/i);
+    expect(md).toMatch(/stable work ID.*progress\.md/i);
+    expect(md).toMatch(/on resume[^.]*read[^.]*(?:workstream|Ledger)[^.]*revision/i);
+    expect(md).toMatch(/(?:task|step) completion[^.]*deliver/i);
+    expect(md).toMatch(/pi-tools\.md/);
+  });
+
+  it("teaches the current first-run entry point", () => {
+    const md = guide(guides[4]);
+    expect(md).toMatch(/spider ledger/);
+    expect(md).toMatch(/goal/);
+    expect(md).toMatch(/doneWhen/);
+    expect(md).toMatch(/next/);
+    expect(md).toMatch(/\/ledger\b/);
+  });
+});
+
+describe("upstream watch presents findings without creating work", () => {
+  const md = readFileSync(path.join(skillsDir, "upstream-watch/SKILL.md"), "utf8");
+  it("names the default upstreams in the skill and package reference", () => {
+    const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+    const reference = readme.split("\n").find(line => line.startsWith("| `DEFAULT_UPSTREAM_REFS` |"));
+    const defaults = DEFAULT_UPSTREAM_REFS.map(ref => ref.package).sort();
+    for (const text of [md.split("## When to Use")[0], reference ?? ""]) {
+      const names = text.match(/\(([^()]+)\)/)?.[1].replaceAll("`", "").split(/,\s*/);
+      expect(names?.sort()).toEqual(defaults);
+    }
+  });
+  it("does not promise automatic todos", () => {
+    expect(md).toMatch(/candidate(?:s| commits).*findings/i);
+    expect(md).toMatch(/(?:does not|never) (?:automatically )?create (?:a |any )?(?:workstream|commitment)/i);
+    expect(md).not.toMatch(/(?:becomes a todo|cherry-pick todos|surfaced todo)/i);
   });
 });
 

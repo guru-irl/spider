@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { appendEvent, bus, openDbAt, paths } from '@spider/db-core';
+import { seedFeedLedger } from './herdr-wiring-fixture.js';
 import { createHerdrDataSource } from '../herdr/data-source.js';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
@@ -29,6 +30,7 @@ it('replays committed intentional notices into a later feed but ignores generic 
   let current = now, openCount = 2;
   cleanup.push(async () => { rmSync(root, { recursive: true, force: true }); });
   const db = openDbAt(dbPath, 'worktree');
+  seedFeedLedger(db, 'owner');
   appendEvent(db, { sessionId: 'owner', ts: now, phase: 'after', tool: 'notify', payload: { version: 1, kind: 'agent-notification', id: 'notice-1', toolCallId: 'call-1', message: 'Choose a fix', urgency: 'attention', runId: null } });
   appendEvent(db, { sessionId: 'owner', ts: now, phase: 'after', tool: 'exec', payload: { message: 'not a notice' } }); db.close();
   const source = createHerdrDataSource({
@@ -67,9 +69,9 @@ it.each([true, false])('doctor judges an unchanged owner by its generation-bound
   const endpoint = await startSessionEndpoint(owner, { currentOwner: () => owner, liveCapabilities: () => ({ native: 'working', effective: 'working' }),
     ownsRun: () => false, subscribeRun: unused, steerRun: unused, openView: unused, openRun: () => null, ownsJob: () => false, openJob: () => null }, root);
   cleanup.push(async () => { await endpoint.dispose(); });
-  const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, owner, revision: 1, updatedAt: now - 60000,
+  const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, owner, revision: 1, updatedAt: now - 60000,
     placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null },
     approvals: [], notifications: [], ipc: endpoint.descriptor, errors: [] };
   await publishSessionFeed(root, feed);

@@ -271,9 +271,9 @@ export async function launchFixturePi(suite: Suite, env: Record<string, string>,
   expect(started.sessionFile).toBe(file);
   if (!stores) return driver;
   const marker = 'linked-store-probe';
-  const todo = `Project proof for ${id}`, memory = `Repo proof for ${id}`;
+  const work = `Project proof for ${id}`, memory = `Repo proof for ${id}`;
   await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { [marker]: [
-    tool('linked-project', { action: 'todo', op: 'add', text: todo }),
+    tool('linked-project', { action: 'ledger', op: 'add', goal: work, doneWhen: 'The linked project store is verified', next: 'Inspect the linked store' }),
     tool('linked-repo', { action: 'remember', scope: 'repo', category: 'convention', content: memory,
       justification: 'Keep this example convention with the fixture repo for its future agents.' }),
     text('Linked store probe complete'),
@@ -292,7 +292,7 @@ export async function launchFixturePi(suite: Suite, env: Record<string, string>,
   } finally { catalog.close(); }
   const project = openDb(stores.project, { fileMustExist: true }), repo = openDb(stores.repo, { fileMustExist: true });
   try {
-    expect(project.prepare('SELECT text FROM todos WHERE session_id=? AND text=?').pluck().get(id, todo)).toBe(todo);
+    expect(project.prepare('SELECT goal FROM ledger_work WHERE session_id=? AND goal=?').pluck().get(id, work)).toBe(work);
     expect(repo.prepare('SELECT content FROM memory WHERE content=?').pluck().get(memory)).toBe(memory);
   } finally { project.close(); repo.close(); }
   const hub = readLocalIdentity(env.SPIDER_GLOBAL_ROOT).role === 'hub';

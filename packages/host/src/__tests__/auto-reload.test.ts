@@ -1,10 +1,21 @@
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { boxReloadFiles, publishBoxShim, publishFile } from "./fixtures/box-reload.js";
-import { paths, preflightNativeReload } from "@spider/db-core";
+import {
+  GLOBAL_SCHEMA,
+  openDb,
+  paths,
+  preflightNativeReload,
+  resolveProjectReadOnlyIn,
+  setGlobalDbPathForTests,
+  type Db,
+  type NativeReloadCheck,
+} from "@spider/db-core";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { commitChange } from "@spider/ledger";
 import * as dbCore from "@spider/db-core";
-import type { NativeReloadCheck } from "@spider/db-core";
 import { macNativeShim } from "./fixtures/mac-native-shim";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -23,6 +34,8 @@ import * as loopModule from "../loop/index.js";
 import * as admissionModule from "../roam/admission.js";
 import { HostOrganismRuntime } from "../organism-runtime.js";
 import { openSessionRunDb } from "../session-run-db.js";
+import * as sessionHistory from "../session-run-db.js";
+import type { ParentLedgerPorts } from "../ledger/parent.js";
 import { setup as setupScheduler } from "../loop/__tests__/harness.js";
 import spiderExtension from "../extension.js";
 
@@ -43,7 +56,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-function hostForCommand(options: { sendUserMessage?: (text: string) => void; onRegistration?: (name: string, handler: (...args: unknown[]) => unknown) => void; piVersion?: string } = {}) {
+function hostForCommand(options: { sendUserMessage?: (text: string) => void; onRegistration?: (name: string, handler: (...args: unknown[]) => unknown) => void; piVersion?: string; ledger?: ParentLedgerPorts } = {}) {
   const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
   const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const pi = withPiEvents({
@@ -63,9 +76,77 @@ function hostForCommand(options: { sendUserMessage?: (text: string) => void; onR
   // These host cases isolate activity/admission. Native compatibility has separate real-shim cases.
   const preflight = vi.spyOn(dbCore, "preflightNativeReload").mockReturnValue({ kind: "ok" });
   onTestFinished(() => preflight.mockRestore());
-  spiderExtension(pi as never, { ...hostUnitPorts, piVersion: options.piVersion });
-  shutdowns.push(async () => { for (const handler of [...(hooks.get("session_shutdown") ?? [])]) await handler({ reason: "quit" }); });
-  return { commands, hooks };
+  spiderExtension(pi as never, { ...hostUnitPorts, piVersion: options.piVersion, ledger: options.ledger });
+  let stopping: Promise<void> | undefined;
+  const shutdown = () => stopping ??= (async () => {
+    for (const handler of [...(hooks.get("session_shutdown") ?? [])]) await handler({ reason: "quit" });
+  })();
+  shutdowns.push(shutdown);
+  return { commands, hooks, shutdown };
+}
+
+// Like ledger-registration, use the real authority and v15 layout, but start
+// only admission and Ledger so the reload checks cannot launch producers.
+function ledgerHostForCommand(sessionId: string) {
+  const base = join(paths.scratch("worktree", process.cwd()), "reload-ledger-tests");
+  mkdirSync(base, { recursive: true });
+  const root = realpathSync(mkdtempSync(join(base, "session-")));
+  const previous = paths.globalRoot;
+  const handles: Db[] = [];
+  let host: ReturnType<typeof hostForCommand> | undefined;
+  let restoreHistory: (() => void) | undefined;
+  const pending: Array<() => void> = [];
+  onTestFinished(async () => {
+    try { await host?.shutdown(); }
+    finally {
+      restoreHistory?.();
+      pending.length = 0;
+      setGlobalDbPathForTests(null);
+      paths.globalRoot = previous;
+      for (const db of handles.reverse()) if (db.raw.open) db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
+  paths.globalRoot = join(root, "global");
+  mkdirSync(paths.globalRoot);
+  setGlobalDbPathForTests(join(paths.globalRoot, "registry.db"));
+  const cwd = join(root, "project");
+  mkdirSync(cwd);
+  const open = (file: string) => { const db = openDb(file); handles.push(db); return db; };
+  const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const globalDb = open(join(root, "catalog.db"));
+  globalDb.exec(GLOBAL_SCHEMA);
+  addRoamSchema(globalDb, "global", machine);
+  const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
+  const db = open(project.dbPath);
+  installLedgerDb(db, machine);
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
+  const owner = { project: project.projectKey, sessionId, home: "native" } as const;
+  const gate: admissionModule.Admission = { kind: "ordinary", home: null, blockers: [] };
+  const admission = vi.spyOn(admissionModule, "registerAdmission").mockImplementation((pi, ports) => {
+    pi.on("session_start", (_, ctx) => ports.setContext?.(ctx));
+    pi.on("session_shutdown", () => ports.setContext?.(undefined));
+    return { inspect: () => gate, whenSettled: async () => gate, refreshInitialHome: async () => gate,
+      close: async () => {}, freeze: async () => {}, unfreeze: async () => {} };
+  });
+  onTestFinished(() => admission.mockRestore());
+  const history = vi.spyOn(sessionHistory, "openSessionHistoryDb").mockImplementation(() => ({ db: open(project.dbPath), dbPath: project.dbPath }));
+  restoreHistory = () => history.mockRestore();
+  try {
+    host = hostForCommand({ ledger: {
+      open(sessionCwd, id) {
+        if (sessionCwd !== cwd || id !== sessionId) throw Error("Unexpected project");
+        return { db: open(project.dbPath), project, globalDb: open(globalDb.raw.name) };
+      },
+      schedule(task) { pending.push(task); },
+    } });
+  } finally { admission.mockRestore(); }
+  const current = host;
+  return { ...current, cwd, db, owner, gate, async start(ctx: unknown) {
+    const handlers = current.hooks.get("session_start")!;
+    for (const handler of [handlers[0], handlers[2]]) await handler({ reason: "startup" }, ctx);
+  } };
 }
 
 it("refuses the reload command while a response is streaming", async () => {
@@ -153,25 +234,41 @@ it("waits for in-flight organism work before reloading", async () => {
   }
 });
 
-it("waits for the real /todos overlay until the user closes it", async () => {
-  const { commands } = hostForCommand();
+it("waits for the real /ledger overlay until the user closes it", async () => {
+  const f = ledgerHostForCommand("ledger-overlay");
+  const { commands } = f;
   const reload = vi.fn(async () => {});
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
   let overlay!: { render(width: number): string[]; handleInput(key: string): void };
   const custom = vi.fn((factory: (...args: any[]) => typeof overlay) => new Promise<void>(resolve => {
-    overlay = factory({ requestRender() {}, terminal: { rows: 24 } }, { fg: (_name: string, value: string) => value }, {}, resolve);
+    overlay = factory({ requestRender() {}, terminal: { rows: 24 } },
+      { fg: (_name: string, value: string) => value, bold: (value: string) => value }, {}, resolve);
   }));
-  const context = { mode: "tui", hasUI: true, cwd: hostDirectory(), isIdle: () => true, hasPendingMessages: () => false,
-    sessionManager: { getSessionId: () => "todos-overlay", getEntries: () => [] },
+  const context = { mode: "tui", hasUI: true, cwd: f.cwd, isIdle: () => true, hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "ledger-overlay", getEntries: () => [] },
     ui: { getEditorText: () => "", notify: vi.fn(), custom }, reload };
-  const open = commands.get("todos")!.handler("", context);
-  expect(custom).toHaveBeenCalledOnce();
-  expect(overlay.render(80).join("\n")).toContain("Todos");
-  await commands.get("spider-reload")!.handler("", context);
-  expect(reload).not.toHaveBeenCalled();
-  overlay.handleInput("q");
-  await open;
-  await commands.get("spider-reload")!.handler("", context);
-  expect(reload).toHaveBeenCalledOnce();
+  await f.start(context);
+  await commands.get("ledger")!.handler("", { ...context, cwd: dirname(f.cwd) });
+  expect(custom).not.toHaveBeenCalled();
+  commitChange(f.db, f.owner, { op: "add", goal: "Ship", doneWhen: "Verified", next: "Check", operationId: "ship" });
+  const timers = vi.getTimerCount();
+  const open = commands.get("ledger")!.handler("", context);
+  try {
+    expect(custom).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(timers + 1);
+    expect(overlay!.render(80).join("\n")).toContain("Ship");
+    await commands.get("spider-reload")!.handler("", context);
+    expect(reload).not.toHaveBeenCalled();
+    overlay!.handleInput("\x1b");
+    await open;
+    expect(vi.getTimerCount()).toBe(timers);
+    await commands.get("spider-reload")!.handler("", context);
+    expect(reload).toHaveBeenCalledOnce();
+  } finally {
+    overlay?.handleInput("\x1b");
+    await open;
+  }
 });
 
 it("waits for the real /agents table until escape closes it", async () => {
@@ -202,13 +299,28 @@ it("waits for the real /agents table until escape closes it", async () => {
   } finally { terminal.close(); }
 });
 
-it("releases reload after the real /todos overlay throws", async () => {
-  const { commands } = hostForCommand();
+it("releases reload after the real /ledger overlay throws", async () => {
+  const f = ledgerHostForCommand("ledger-error");
+  const { commands } = f;
   const reload = vi.fn(async () => {});
-  const context = { mode: "tui", hasUI: true, cwd: hostDirectory(), isIdle: () => true, hasPendingMessages: () => false,
-    sessionManager: { getSessionId: () => "todos-error", getEntries: () => [] },
-    ui: { getEditorText: () => "", notify: vi.fn(), custom: async () => { throw new Error("overlay failed"); } }, reload };
-  await expect(commands.get("todos")!.handler("", context)).rejects.toThrow("overlay failed");
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  let mountedTimers: number | undefined;
+  const custom = vi.fn(async (factory: (...args: any[]) => unknown) => {
+    factory({ requestRender() {}, terminal: { rows: 24 } },
+      { fg: (_name: string, value: string) => value, bold: (value: string) => value }, {}, () => {});
+    mountedTimers = vi.getTimerCount();
+    throw new Error("overlay failed");
+  });
+  const context = { mode: "tui", hasUI: true, cwd: f.cwd, isIdle: () => true, hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "ledger-error", getEntries: () => [] },
+    ui: { getEditorText: () => "", notify: vi.fn(), custom }, reload };
+  await f.start(context);
+  const timers = vi.getTimerCount();
+  await expect(commands.get("ledger")!.handler("", context)).rejects.toThrow("overlay failed");
+  expect(custom).toHaveBeenCalledOnce();
+  expect(mountedTimers).toBe(timers + 1);
+  expect(vi.getTimerCount()).toBe(timers);
   await commands.get("spider-reload")!.handler("", context);
   expect(reload).toHaveBeenCalledOnce();
 });

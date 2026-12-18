@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { describe, expect, test } from 'vitest';
+import { HerdrLabelContract } from '../contracts.js';
 import type { SessionFeed, CoreId, TerminalId, TerminalAddress, SpaceId, RunSummary, ApprovalSummary } from '../contracts.js';
 import { runPanelScene } from './acceptance/i.js';
 import { projectNotifications, visibleNotifications, pruneDismissed, projectMemoryReview, projectSessionView, projectSpacePanel, notificationText } from '../../assets/mods/spider/data.js';
@@ -8,13 +9,13 @@ import { projectNotifications, visibleNotifications, pruneDismissed, projectMemo
 const NOW = Date.UTC(2026, 10, 15, 12, 0, 0);
 function feed(id: string, patch: Partial<SessionFeed> = {}): SessionFeed {
   return {
-    version: 1, sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'], revision: 1, updatedAt: NOW - 1000,
+    version: 2, sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'], revision: 1, updatedAt: NOW - 1000,
     owner: { sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'],
       terminal: { coreId: 'core' as CoreId, terminalId: id as TerminalId, address: id as TerminalAddress, socket: '/fixture/socket', sessionNamespace: 'fixture' },
       cwd: '/fixture', sessionFile: null, name: id },
     placement: { spaceId: 'space-3' as SpaceId, spaceName: 'three', spaceOrder: 0, tabId: null },
     lifecycle: 'live', status: { native: 'idle', effective: 'idle', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'No counters' },
     approvals: [], notifications: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/capability' }, errors: [], ...patch,
   };
@@ -122,16 +123,17 @@ describe('memory review projection', () => {
 });
 
 describe('session view projection', () => {
-  test('open todos, the done count, runs newest first, and credits', () => {
+  test('active work, the ended count, runs newest first, and credits', () => {
     const s = feed('planner', {
-      todos: { rows: [{ seq: 1, sessionId: 'planner' as never, text: 'first', done: false }, { seq: 2, sessionId: 'planner' as never, text: 'second', done: true }, { seq: 3, sessionId: 'planner' as never, text: 'third', done: false }], total: 3, truncated: false },
+      ledger: { ready: true, active: 2, paused: 0, ended: 1, due: 0, review: 0, total: 3, staleReport: false, truncated: false,
+        rows: ['first', 'third'].map(id => ({ id, sessionId: 'planner' as SessionFeed['sessionId'], state: 'Ongoing' as const, goal: id, next: 'Verify', latest: 'Started' })) },
       runs: { rows: [run('old', 'planner', { status: 'done', startedAt: NOW - 3 * 3600000, finishedAt: NOW - 2 * 3600000 }), run('new', 'planner', { status: 'running', startedAt: NOW - 120000 }), run('bad', 'planner', { status: 'failed', startedAt: NOW - 3600000, finishedAt: NOW - 1800000 })], total: 3, truncated: false },
       monthCost: { credits: 1234, label: '1,234' },
     });
     const view = projectSessionView(s, NOW);
     expect(view.name).toBe('planner');
-    expect(view.todos.map(todo => todo.text)).toEqual(['first', 'third']);
-    expect(view.done).toBe(1);
+    expect(view.ledger.ready && view.ledger.rows.map(row => row.goal)).toEqual(['first', 'third']);
+    expect(view).toMatchObject({ ledger: { active: 2, ended: 1 }, moreActive: 0 });
     expect(view.runs.map(r => [r.id, r.status, r.when])).toEqual([['new', 'running', '2m ago'], ['bad', 'failed', '1h ago'], ['old', 'done', '3h ago']]);
     expect(view.usage).toEqual([{ label: 'Credits this month', value: '1,234' }]);
   });
@@ -217,16 +219,17 @@ describe('memories view', () => {
 });
 
 describe('session view', () => {
-  test('a session row opens its todos, runs and usage in the panel; a run opens its output pane', async () => {
+  test('a session row opens its Ledger, runs and usage in the panel; a run opens its output pane', async () => {
     const output = await runPanelScene<Record<string, unknown>>(`${LIVE}a.status={native:'working',effective:'working',message:null};a.approvals=[];a.monthCost={credits:12,label:'12'};
-      a.todos={rows:[1,2,3,4,5,6,7].map(n=>({seq:n,sessionId:a.sessionId,text:'todo '+n,done:n===7})),total:7,truncated:false};
+      a.ledger={ready:true,active:6,ended:1,total:8,paused:1,due:1,review:2,staleReport:true,truncated:true,
+        rows:[1,2,3,4,5].map(n=>({id:'work-'+n,sessionId:a.sessionId,state:'Ongoing',goal:'Goal '+n,next:'Verify '+n,latest:'Started '+n,skippedReview:n===1}))};
       a.runs={rows:[{id:'r1',ownerSessionId:a.sessionId,name:'reviewer',status:'failed',childMode:'print',canSteer:false,startedAt:Date.now()-7200000,finishedAt:Date.now()-3600000,viewer:null,result:null},
         {id:'r2',ownerSessionId:a.sessionId,name:'worker',status:'running',childMode:'rpc',canSteer:true,startedAt:Date.now()-60000,finishedAt:null,viewer:null,result:null}],total:2,truncated:false};
       files[0]=JSON.stringify(a);initView(panel,cx);await tasks[0];await drain();let tree=panel.render(cx);
       byId(tree,'session-head-'+a.sessionId).events.on_click({},cx);tree=panel.render(cx);
-      byId(tree,'more-todos-'+a.sessionId).events.on_click({},cx);tree=panel.render(cx);
+      byId(tree,'view-'+a.sessionId+'-ledger').events.on_click({},cx);tree=panel.render(cx);
       const view=byId(tree,'spider-session-view');
-      const shown={header:texts(byId(view,'session-view-header')),todos:texts(byId(view,'session-view-todos')),runs:texts(byId(view,'session-view-runs')),
+      const shown={header:texts(byId(view,'session-view-header')),ledger:texts(byId(view,'session-view-ledger')),runs:texts(byId(view,'session-view-runs')),
         usage:texts(byId(view,'session-view-usage')),scroll:'overflow_y_scrollbar' in byId(tree,'spider-scroll').styles};
       byId(view,'session-run-r1').events.on_click({},cx);await drain();
       const opened={commands:[...commands],ipc:execs.filter(e=>e[1]==='ipc').map(e=>JSON.parse(e[5]).op)};
@@ -234,17 +237,36 @@ describe('session view', () => {
       console.log(JSON.stringify({shown,opened,home:Boolean(byId(panel.render(cx),'spider-sessions'))}));`, feed('planner'));
     expect(output.shown).toEqual({
       header: ['planner'], scroll: true,
-      todos: ['Todos', 'todo 1', 'todo 2', 'todo 3', 'todo 4', 'todo 5', 'todo 6', '1 done'],
+      ledger: ['Ledger', '6 active · 1 paused · 1 ended', 'Ongoing · Goal 1', 'Next: Verify 1', 'Latest: Started 1', 'Duplicate review skipped',
+        ...[2, 3, 4, 5].flatMap(n => [`Ongoing · Goal ${n}`, `Next: Verify ${n}`, `Latest: Started ${n}`]),
+        '+1 more active in /ledger', '1 due to resume', 'Report stale', 'Open Ledger in Pi'],
       runs: ['Runs', 'worker', '1m ago', 'reviewer', '2h ago'],
       usage: ['Usage', 'Credits this month', '12'],
     });
     expect(output.opened).toEqual({ commands: [{ name: 'pane.focus', args: { terminal: 'alpha.invalid/t9' } }], ipc: ['openRun'] });
     expect(output.home).toBe(true);
   });
-});
+  test('only an explicit Ledger action focuses the owner and asks Pi to open the view', async () => {
+    const output = await runPanelScene<Record<string, unknown>>(`${LIVE}
+      props.labelContract=${JSON.stringify(HerdrLabelContract)};
+      api.hc=async()=>({code:0,stdout:JSON.stringify({core:{id:'core'}}),stderr:''});
+      initView(panel,cx);await tasks[0];await drain();panel.expanded.add(a.sessionId);
+      const actions=()=>({commands:[...commands],requests:execs.filter(e=>e[1]==='ipc').map(e=>JSON.parse(e[5]))});
+      byId(panel.render(cx),'view-planner-ledger').events.on_click({},cx);await drain();
+      const before=actions();byId(panel.render(cx),'open-ledger').events.on_click({},cx);await drain();
+      console.log(JSON.stringify({before,after:actions()}));`, feed('planner'));
+    expect(output.before).toEqual({ commands: [], requests: [] });
+    expect(output.after).toEqual({ commands: [{ name: 'pane.focus', args: { terminal: 'planner' } }], requests: [{ op: 'openView', view: 'ledger', generation: 'g' }] });
+  });
 
-test('the panel never asks pi to open a view in its own terminal', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const source = await readFile(new URL('../../assets/mods/spider/main.js', import.meta.url), 'utf8');
-  expect(source).not.toMatch(/openView|openSharedMemory/);
+  test('a historical snapshot retains usage without presenting a checklist as current work', async () => {
+    const output = await runPanelScene<Record<string, unknown>>(`${LIVE}
+      delete a.ledger;a.version=1;a.todos={rows:[{seq:1,sessionId:a.sessionId,text:'Old task',done:false}],total:1,truncated:false};
+      a.monthCost={credits:12,label:'12'};files[0]=JSON.stringify(a);
+      initView(panel,cx);await tasks[0];await drain();panel.expanded.add(a.sessionId);
+      byId(panel.render(cx),'view-planner-ledger').events.on_click({},cx);await drain();
+      const tree=panel.render(cx);console.log(JSON.stringify({ledger:texts(byId(tree,'session-view-ledger')),
+        usage:texts(byId(tree,'session-view-usage')),ipc:execs.some(e=>e[1]==='ipc')}));`, feed('planner'));
+    expect(output).toEqual({ ledger: ['Ledger', 'Ledger unavailable for this snapshot'], usage: ['Usage', 'Credits this month', '12'], ipc: false });
+  });
 });

@@ -62,14 +62,15 @@ describe("expanded result path coverage", () => {
   it("escalation and organism messages wrap long text in their boxes", () => {
     const escalation = renderEscalationMessage({ details: { runId: "id", severity: "warning", name: "agent", summary: payload } }, { expanded: true }, theme);
     check(escalation.render(80), 80);
-    const report = { status: "partial", memoryStaged: 0, skillsStaged: 0, todosAdded: 0, errors: [{ phase: "store", message: payload }], modelCalls: 0, reason: "done", startedAt: 0, finishedAt: 1 };
+    const report = { status: "partial", memoryStaged: 0, skillsStaged: 0, errors: [{ phase: "store", message: payload }], modelCalls: 0, reason: "done", startedAt: 0, finishedAt: 1 };
     check(renderOrganismEntry({ data: report }, { expanded: true }, theme).render(80), 80);
   });
 });
 
 it.each([undefined, 1])("a drain with no staged skills never advertises listable skills (queued=%s)", skillsQueued => {
-  const report = { status: "completed", memoryStaged: 0, skillsStaged: 0, skillsQueued, todosAdded: 0, errors: [], modelCalls: 0, reason: "before_compact", startedAt: 0, finishedAt: 1 };
+  const report = { status: "completed", memoryStaged: 0, skillsStaged: 0, skillsQueued, errors: [], modelCalls: 0, reason: "before_compact", startedAt: 0, finishedAt: 1 };
   const text = renderOrganismEntry({ data: report }, { expanded: true }, theme).render(140).join("\n");
+  expect(text).not.toMatch(/todo|undefined/);
   expect(text).not.toContain("skills staged");
   expect(text).not.toContain("Review:");
   expect(text).not.toContain("spider skill op=list");

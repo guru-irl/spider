@@ -12,10 +12,10 @@ function summary(status: RunSummary['status'] = 'running'): RunSummary {
     startedAt: 1, finishedAt: status === 'running' ? null : 2, result: null, viewer: null };
 }
 function startViewer(feedRun = summary()) {
-  let value: SessionFeed = { version: 1, sessionId, generation: 'activation' as SessionFeed['generation'], revision: 1, updatedAt: Date.now(),
+  let value: SessionFeed = { version: 2, sessionId, generation: 'activation' as SessionFeed['generation'], revision: 1, updatedAt: Date.now(),
     owner: { sessionId, generation: 'activation', terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: null } as SessionFeed['owner'],
     lifecycle: 'live', placement: null, status: { native: 'working', effective: 'working', message: null },
-    runs: { rows: [feedRun], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [feedRun], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' } };
   const abort = new AbortController(), stdin = new PassThrough(), output = new PassThrough();

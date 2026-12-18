@@ -57,7 +57,7 @@ it("records the actual loaded build for a non-HC top-level session", async () =>
   const entries = await createProcessPresence(join(globalRoot, "herdr")).list();
   const own = entries.find(entry => entry.pid === process.pid && entry.sessionId === "local-session");
   for (const handler of hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, ctx);
-  expect(own).toMatchObject({ kind: "top-level", hcAddress: null, build: LOADED_BUILD, capabilities: { roamSchema: 14 } });
+  expect(own).toMatchObject({ kind: "top-level", hcAddress: null, build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
 }, 5000);
 
 it("a refused non-HC session advertises its build but does not reserve the file", async () => {
@@ -84,7 +84,7 @@ it("a refused non-HC session advertises its build but does not reserve the file"
   for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "resume" }, ctx);
   const presence = await createProcessPresence(join(globalRoot, "herdr")).list();
   const lease = await createSessionLeases(join(globalRoot, "herdr")).get(file);
-  expect(presence.find(entry => entry.pid === process.pid && entry.sessionId === "foreign-session")).toMatchObject({ build: LOADED_BUILD, capabilities: { roamSchema: 14 } });
+  expect(presence.find(entry => entry.pid === process.pid && entry.sessionId === "foreign-session")).toMatchObject({ build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
   expect(lease).toBeNull();
   for (const handler of hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, ctx);
 }, 5000);
@@ -101,6 +101,6 @@ it("a repeated presence record retains the currently supplied build", async () =
   const presence = createProcessPresence(makeRoot());
   const old = { pid: 124, startIdentity: "start-2", sessionFile: null, sessionName: null, kind: "top-level" as const, hcAddress: null };
   await presence.record(old);
-  await presence.record({ ...old, build: LOADED_BUILD, capabilities: { roamSchema: 14 } });
-  expect(await presence.list()).toEqual([expect.objectContaining({ build: LOADED_BUILD, capabilities: { roamSchema: 14 } })]);
+  await presence.record({ ...old, build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
+  expect(await presence.list()).toEqual([expect.objectContaining({ build: LOADED_BUILD, capabilities: { roamSchema: 15 } })]);
 }, 5000);

@@ -14,9 +14,9 @@ it('reader snapshots keep legacy run statuses and omit retired notices', async (
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const owner: Owner = { sessionId: 'owner' as never, generation: 'g' as never, terminal: { coreId: 'core' as never, terminalId: 'owner' as never, address: 'owner' as never, socket: join(root, 'socket'), sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: 'Owner' };
   const base = { createdAt: Date.now(), title: 'Owner', body: 'Choose a fix', scope: 'session' as const, sessionId: owner.sessionId, ownerAddress: owner.terminal.address };
-  const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null },
+  const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null },
     runs: { rows: [{ id: 'run' as never, ownerSessionId: owner.sessionId, name: 'Choose', status: 'waiting', childMode: 'rpc', canSteer: true, startedAt: 1, finishedAt: null, viewer: null, result: null }], total: 1, truncated: false },
-    todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [],
+    ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [],
     notifications: [{ ...base, id: 'notice-1', kind: 'intentional', urgency: 'attention', runId: null, action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } },
       { ...base, id: 'job-1', kind: 'job-result', action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } },
       { ...base, id: 'old', kind: 'escalation', action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } }], ipc: null, errors: [] };
@@ -24,6 +24,8 @@ it('reader snapshots keep legacy run statuses and omit retired notices', async (
   await writeFile(join(directory, 'session.json'), JSON.stringify(feed), { mode: 0o600 });
   const snapshot = await createSnapshots(root)({});
   expect(snapshot.errors).toEqual([]);
+  expect(snapshot.version).toBe(1);
+  expect(snapshot.changes[0].feed).toMatchObject({ version: 2, ledger: { ready: true } });
   expect(snapshot.changes[0].feed.notifications.map(notice => notice.id)).toEqual(['notice-1', 'job-1']);
   expect(snapshot.changes[0].feed.runs.rows).toEqual([expect.objectContaining({ status: 'running', waiting: true })]);
 
@@ -53,7 +55,7 @@ it('does not wait for an earlier launch during close and closes a late acknowled
 });
 it('releases the panel refresh when a reader request hangs', async () => {
   const owner: Owner = { sessionId: 'planner' as Owner['sessionId'], generation: 'g' as Owner['generation'], terminal: { coreId: 'core' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: null };
-  const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1, owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
+  const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1, owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
   const output = await runPanelScene<{ loading: boolean; message: string | null }>(`
     context.fetch=async url=>String(url).endsWith('/close')?{ok:true,json:async()=>({})}:new Promise(()=>{});
     initView(panel,cx);
@@ -71,7 +73,7 @@ it('starts one reader for repeated panel reloads and stops it when the panel clo
   const root = await mkdtemp(join(scratch, 'reader-panel-'));
   try {
     const owner: Owner = { sessionId: 'planner' as Owner['sessionId'], generation: 'g' as Owner['generation'], terminal: { coreId: 'fixture' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: join(root, 'core.sock'), sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: null };
-    const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
+    const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
     await mkdir(join(root, 'sessions', 'planner'), { recursive: true }); await writeFile(join(root, 'sessions', 'planner', 'session.json'), JSON.stringify(feed), { mode: 0o600 });
     const output = await runPanelScene<{ starts: number; sessions: string[]; left: string[] }>(`
       props.feedRoot=${JSON.stringify(root)};props.nodePath=process.execPath;props.cliPath=${JSON.stringify(resolve('dist/herdr/cli.mjs'))};

@@ -25,9 +25,9 @@ async function fixture() {
     ownsRun: () => false, subscribeRun: () => { throw new Error('Unexpected subscription'); }, steerRun: () => { throw new Error('Unexpected steer'); },
     openView() {}, openRun: () => null, ownsJob: () => false, openJob: () => null };
   const endpoint = await startSessionEndpoint(owner, ports, root);
-  const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner,
+  const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner,
     lifecycle: 'live', placement: null, status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false },
-    todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null,
+    ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null,
       periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'unavailable' }, approvals: [], notifications: [], ipc: endpoint.descriptor, errors: [] };
   const readWriter = () => readPrivateJson(join(root, 'feed-writers', `${owner.sessionId}.json`));
   return { root, owner, ports, endpoint, feed, readWriter };

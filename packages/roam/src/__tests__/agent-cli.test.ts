@@ -180,29 +180,6 @@ it("the packaged agent receives verified raw batch chunks from the hub", async (
   expect(repeated).toEqual(result);
 }, 5000);
 
-it("the packaged agent rechecks diagnosed duplicate todos before clearing roamable", async () => {
-  const f = fixture(), directory = join(f.root, "worktree"); mkdirSync(directory);
-  const file = join(directory, "project.db"), key = "worktree:fixture:workspace";
-  const worktree = openDb(file);
-  onTestFinished(() => worktree.close());
-  migrate(worktree, "worktree", { machineId: BOX, globalRoot: f.root });
-  worktree.exec("UPDATE roam_meta SET store_key='worktree:fixture:workspace'; DROP INDEX idx_todos_session_seq");
-  worktree.exec("INSERT INTO todos(id,session_id,seq,text,created_at) VALUES (1,'session',1,'one',1),(2,'session',1,'two',1)");
-  worktree.exec("UPDATE roam_meta SET roamable=0, problem='Duplicate todo sequence for row IDs 1,2'");
-  f.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?)")
-    .run("fixture", directory, file, 1, 1);
-  const operation = { id: "recheck-1", machineId: BOX, expectedEpoch: null, kind: "recheck-store", args: { storeKey: key } };
-  const refused = await f.invoke(["roam", "agent", JSON.stringify(operation)]);
-  expect(refused.status).toBe(0);
-  expect(JSON.parse(refused.stdout)).toMatchObject({ code: 1, operationId: "recheck-1" });
-  expect(worktree.prepare("SELECT roamable FROM roam_meta").get()).toEqual({ roamable: 0 });
-  worktree.exec("DELETE FROM todos WHERE id=2");
-  const accepted = await f.invoke(["roam", "agent", JSON.stringify({ ...operation, id: "recheck-2" })]);
-  expect(accepted.status, accepted.stderr).toBe(0);
-  expect(worktree.prepare("SELECT roamable,problem FROM roam_meta").get()).toEqual({ roamable: 1, problem: null });
-  expect(worktree.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_todos_session_seq'").get()).toEqual({ name: "idx_todos_session_seq" });
-}, 5000);
-
 it("the packaged agent reports a corrupt mapped store without refusing readable stores", async () => {
   const f = fixture();
   const path = join(f.root, "corrupt-checkout"); mkdirSync(join(path, ".spider"), { recursive: true });

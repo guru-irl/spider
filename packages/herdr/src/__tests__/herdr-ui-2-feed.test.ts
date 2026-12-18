@@ -110,6 +110,6 @@ it('older feeds without the new fields still decode', () => {
   const feed = { version: 1, sessionId: 's', generation: 'g', revision: 1, updatedAt: 1, owner: { ...owner('s'), sessionId: 's', generation: 'g' }, placement: null, lifecycle: 'live',
     status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'x' }, approvals: [], notifications: [], ipc: null, errors: [] };
-  expect(parseFeed(JSON.stringify(feed))).not.toBeNull();
+  expect(parseFeed(JSON.stringify(feed))).toMatchObject({ version: 2, ledger: { ready: false } });
   expect(parseFeed(JSON.stringify({ ...feed, monthCost: { credits: 'lots', label: '1k' } }))).toBeNull();
 });

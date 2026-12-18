@@ -16,9 +16,9 @@ function session(name: string, pid: number, truncated = false) {
   const presence = { version: 1, sessionId, pid, startIdentity: `start-${pid}`, sessionFile: null, sessionName: name, kind: 'top-level', mode: 'tui', extensionArguments: [], hcAddress: terminal.address };
   const status = truncated ? 'working' : 'idle';
   const active = { id: 'run-1', ownerSessionId: sessionId, name: 'Researcher', status: 'running', childMode: 'rpc', canSteer: true, startedAt: 1, finishedAt: null, viewer: null, result: null };
-  const feed = { version: 1, sessionId, generation: owner.generation, revision: 1, updatedAt: 20, owner, placement: null, lifecycle: 'live',
+  const feed = { version: 2, sessionId, generation: owner.generation, revision: 1, updatedAt: 20, owner, placement: null, lifecycle: 'live',
     status: { native: status, effective: status, message: null }, runs: { rows: truncated ? [active] : [], total: truncated ? 2 : 0, truncated },
-    todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
+    ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
   const target = { coreId: 'core-1', terminalId: terminal.terminalId, address: `core-1/${terminal.terminalId}`, createdMs: pid, identityLabels: {}, alias: null, machineId: null, kind: 'session', sessionId, generation: owner.generation, homeEpoch: 0, runId: null, consoleId: null, name, cwd: owner.cwd };
   const facts = { terminal: { address: terminal.address, parent: null, labels: {}, state: 'live', status: { state: status }, exitCode: null, reason: null, signal: null, finishedAt: null },
     currentCwd: owner.cwd, createdMs: pid, title: 'pi', app: 'pi', status, identityLabels: {} };

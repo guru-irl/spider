@@ -56,16 +56,55 @@ To protect the working tree from accidental edits by a reviewer, keep the review
 
 ## Models and thinking
 
-- Omit `model` and `thinking` to use Spider’s configuration. A model name from memory can be stale and overrides the current assignment.
-- Use `spider run agent:"worker" profile:"complex" task:"Plan the parser migration"` for harder work. Only workers accept `profile`. It defaults to `regular`. If `worker_complex` is unset, Spider uses the regular worker and marks the fallback.
-- For a single run, set `profile` or an explicit `model` or `thinking` override at the top level. For tasks, chain steps and pipeline stages, set them on each item. Use an authenticated `provider/model` for an override. The launch card marks overrides.
-- The thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
-- A suffix such as `provider/model:max` also sets the thinking level. An explicit thinking field overrides the suffix. Children receive the resolved level through `--thinking`.
-- [Configuration](configuration.md#model-role-defaults) lists the model role defaults and their precedence.
-- Expand the models card to see the levels each assigned model supports, based on pi's `reasoning` and `thinkingLevelMap`. A level mapped to an explicit `null` is unsupported, and so is an omitted `xhigh` or `max`.
-- If a level is missing, pi uses the next supported higher level, or a lower one if there is no higher one. Run details and completion notices report `thinking adjusted` or `thinking capped`.
-- A thinking request on a model without reasoning reports thinking as off. For unknown models, the effective level stays unverified.
-- When a provider's mapping differs from the pi level, diagnostics name the mapping. Aliases that the provider honors stay in the structured receipt metadata and raise no warning.
+### Automatic worker routing
+
+In an eligible GitHub Copilot session, Spider routes workers automatically by default when you omit `model`, `thinking`, and `profile`. An omitted agent selects `worker`. The active session must use a qualified Copilot model and the Copilot provider must be configured. Other sessions keep the existing role resolution and do not send a routing request.
+
+| Slot | Assignment | Work |
+| --- | --- | --- |
+| Routine | `github-copilot/gpt-6.1-terra:xhigh` | A small local change, focused test, or documentation with a clear outcome. |
+| Intensive | `github-copilot/gpt-6.1-terra:max` | Extensive predictable work using a known pattern, including many variants or edge cases. |
+| Integration | `github-copilot/gpt-6.2-sol:high` | A bounded feature or fix using known interfaces. |
+| Difficult | `github-copilot/gpt-6.2-sol:xhigh` | Difficult diagnosis, concurrency, or interacting invariants under an existing design. |
+| Architecture | `github-copilot/gpt-6.3-astra:medium` | Open-ended system design with conflicting constraints and no established solution. |
+
+The baseline worker role assignment is the routine assignment in the table. The baseline planner role assignment is the architecture assignment. Configuring either role to its exact baseline does not disable automatic routing. A different configured worker assignment bypasses worker routing. A different configured planner assignment bypasses the dedicated automatic planner assignment.
+
+For each eligible worker item, the classifier receives at most the first 2,048 Unicode code points of the original static task. Spider removes `{previous}`, `{task}`, `{handoff}`, and `{outputs.<name>}` placeholders without inserting their values. The excerpt can still contain names, paths, or text that you put in the task. Do not put sensitive material there if you do not want it sent to the classifier. Spider does not add conversation history, files, skill text, tool output, prior results, or other context to the request.
+
+Routing allows at most eight nonempty worker items per dispatch. If the classifier is unavailable, times out, returns an invalid or uncertain answer, or receives an empty task, Spider reports a routine fallback. Spider uses the exact routine assignment only if it is available with the required thinking level. A missing or unsupported selected assignment refuses the dispatch instead of choosing another model or silently changing the thinking level. Cancellation stops the dispatch rather than falling back. Spider checks all automatic selections before starting any child.
+
+The protected global `models.workerPremiumLimit` defaults to `8`. It limits nonroutine automatic worker launches per dispatch, counting each expanded parallel copy. It is not a spending budget and does not count manual selections, planner launches, or classifier calls. If the selection exceeds the allowance, Spider refuses the dispatch rather than demoting workers. Setting the limit to `0` still permits routine routing and is not an off switch.
+
+To stop new automatic dispatches, set `"models.workerRouting": false` in the [global Spider config file](configuration.md#files-and-precedence). Removing the property restores the default of `true`. These routing settings are global only. Run arguments and agent config commands cannot change them. Prepared work keeps its existing decisions.
+
+### Manual selection
+
+Set `model`, `thinking`, or `profile` to bypass automatic routing deliberately. For a single run, set the override at the top level. For tasks, chain steps, and pipeline stages, set it on each item. Use an authenticated `provider/model` for a model override. The launch card marks overrides.
+
+Only workers accept `profile`. Both `regular` and `complex` are explicit choices. If `worker_complex` is unset, Spider uses the regular worker and marks the fallback. Other agents retain their role defaults. [Configuration](configuration.md#model-role-defaults) lists the role defaults and their precedence.
+
+The thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. A suffix such as `provider/model:max` also sets the thinking level. An explicit `thinking` field overrides the suffix. Children receive the resolved level through `--thinking`.
+
+Expand the models card to see supported levels based on pi's `reasoning` and `thinkingLevelMap`. A level mapped to `null` is unsupported, as is an omitted `xhigh` or `max`. For manual and legacy selections, pi can adjust an unsupported level to another supported level. Run details and completion notices report `thinking adjusted` or `thinking capped`. A non-reasoning model uses thinking `off`, and an unknown model's effective level remains unverified. Provider mappings appear in diagnostics. Automatic selections instead require the exact assignment and level.
+
+### Delegate planning
+
+For an approved design that needs an implementation plan, use a fresh standalone `planner` with `writing-plans`:
+
+```text
+spider run agent:"planner" name:"migration plan" context:"fresh" skill:"writing-plans" cwd:"<absolute checkout>" task:"Plan the migration only. Use the approved design at <absolute path>. Write the plan to <absolute path>. Return the plan path, decisions, risks, and next checks. Work inline, without subagents."
+```
+
+Replace the paths and task with the actual design, scope, constraints, and checks. The planner returns the plan file to the controller, which reads and uses it before implementation. In an eligible automatic session, this dedicated planner uses the architecture assignment without a classifier request. Explicit overrides and a different configured planner assignment remain manual. When routing is off or the session is ineligible, the existing planner role resolution applies. A fresh child still receives project instructions and available context; it is not a sandbox.
+
+### Release checks
+
+Before merging default-on routing, a separately authorized synthetic-only evaluation must use the production adapter, request, queue, and deadlines. Validate all five exact chat assignments and typed choice support. Freeze the criteria and thresholds on tuning examples, then evaluate 25 distinct holdouts once, with five examples per slot. Check for empty inputs, metadata collisions, and identical tune and holdout representations before collecting results.
+
+Report the per-slot confusion matrix, abstentions, routine-to-nonroutine mistakes, timeouts, and elapsed times. Require at least 20 of 25 correct, at least three correct in each slot, no routine-to-nonroutine mistakes, and at most one holdout timeout. An eight-item dispatch must return all decisions within the shared four-second deadline without timeout. Require zero privacy violations and zero unauthorized launches. Stop if a class or exact assignment is missing, an input is unusable, or any gate fails. Do not switch providers or broaden the data sent to the classifier to pass a gate.
+
+Before release, verify the installed managed instructions in a fresh session. Verify that the dedicated planner writes and returns a real plan file and that the controller reads and uses that file. Mocked responses check the scoring controls; they do not establish classifier accuracy or statistical reliability. If the evaluation is unavailable or fails, hold default-on routing out of the merge rather than shipping a disabled substitute.
 
 ## Child modes and trust
 

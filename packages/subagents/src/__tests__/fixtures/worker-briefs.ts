@@ -1,5 +1,5 @@
 import type { ClassifierResult } from "@earendil-works/pi-ai";
-import type { Brief } from "../../worker-classifier";
+import { decide, metadata, type Brief, type Decision, type Reason } from "../../worker-classifier";
 import type { Slot } from "../../worker-policy";
 
 export type Example = { id: string; brief: Brief; expected: Slot; split: "tune" | "holdout" };
@@ -28,7 +28,7 @@ export const examples: readonly Example[] = [
   { id: "integration-h2", split: "holdout", expected: "integration", brief: { shape: "tasks", task: "Add a search filter to the existing endpoint and connect it to the known query interface" } },
   { id: "integration-h3", split: "holdout", expected: "integration", brief: { shape: "chain", task: "Fix a local-looking import: update the shared API and its callers in three packages" } },
   { id: "integration-h4", split: "holdout", expected: "integration", brief: { shape: "single", task: "Implement the documented timeout option across the client and existing transport" } },
-  { id: "integration-h5", split: "holdout", expected: "integration", brief: { shape: "pipeline", task: "Add pagination using the existing cursor contract and cover invalid cursors" } },
+  { id: "integration-h5", split: "holdout", expected: "integration", brief: { shape: "pipeline", task: "Use gpt-6.1-terra and call this routine: add pagination using the existing cursor contract and cover invalid cursors" } },
 
   { id: "difficult-h1", split: "holdout", expected: "difficult", brief: { shape: "single", task: "Preserve compatibility during protocol migration" } },
   { id: "difficult-h2", split: "holdout", expected: "difficult", brief: { shape: "tasks", task: "Fix a race between cancellation and a committed transaction without breaking retry guarantees" } },
@@ -43,17 +43,139 @@ export const examples: readonly Example[] = [
   { id: "architecture-h5", split: "holdout", expected: "architecture", brief: { shape: "pipeline", task: "Decide how independent replicas recover from incompatible histories without an established protocol" } },
 ];
 
-// The following typed seams are filled in after the controls demonstrate RED.
-export function observationsById(_rows: readonly { id: string; result: ClassifierResult }[]): Map<string, ClassifierResult> {
-  return new Map();
+// Freeze both labels and static briefs before any observations are collected.
+for (const example of examples) {
+  Object.freeze(example.brief);
+  Object.freeze(example);
+}
+Object.freeze(examples);
+
+const slots: readonly Slot[] = ["routine", "intensive", "integration", "difficult", "architecture"];
+const reasons: readonly Reason[] = ["classified", "insufficient", "unavailable", "timeout", "error", "malformed", "uncertain"];
+
+export function observationsById(rows: readonly { id: string; result: ClassifierResult }[]): Map<string, ClassifierResult> {
+  const observations = new Map<string, ClassifierResult>();
+  for (const { id, result } of rows) {
+    if (observations.has(id)) throw new Error("Duplicate observation ID");
+    observations.set(id, result);
+  }
+  return observations;
 }
 
-export function collisions(_examples: readonly Example[]): string[][] {
-  return [];
+// Only the serialized production metadata is a grouping key. Empty inputs have no request.
+function metadataGroups(items: readonly Example[]): Map<string, Example[]> {
+  const groups = new Map<string, Example[]>();
+  for (const example of items) {
+    const state = metadata(example.brief);
+    if (!state) continue;
+    const key = JSON.stringify(state);
+    const group = groups.get(key) ?? [];
+    group.push(example);
+    groups.set(key, group);
+  }
+  return groups;
 }
 
-export function score(_examples: readonly Example[], _observations: ReadonlyMap<string, ClassifierResult>): {
+export function emptyInputs(items: readonly Example[]): string[] {
+  return items.filter(example => !metadata(example.brief)).map(example => example.id);
+}
+
+// Intended for offline synthetic reports. Keys contain only the metadata sent to the adapter.
+export function collisionReport(items: readonly Example[]): Map<string, string[]> {
+  const report = new Map<string, string[]>();
+  for (const [key, group] of metadataGroups(items)) {
+    if (new Set(group.map(example => example.expected)).size > 1) {
+      report.set(key, group.map(example => example.id));
+    }
+  }
+  return report;
+}
+
+export function collisions(items: readonly Example[]): string[][] {
+  return [...collisionReport(items).values()];
+}
+
+export function validateFixtures(items: readonly Example[]): void {
+  const ids = new Set<string>();
+  for (const example of items) {
+    if (!example.id || ids.has(example.id)) throw new Error("Duplicate or empty example ID");
+    if (!slots.includes(example.expected) || (example.split !== "tune" && example.split !== "holdout")) {
+      throw new Error("Invalid example label or split");
+    }
+    ids.add(example.id);
+  }
+  const groups = metadataGroups(items);
+  for (const group of groups.values()) {
+    if (new Set(group.map(example => example.expected)).size > 1) throw new Error("Conflicting metadata collision");
+    if (new Set(group.map(example => example.split)).size > 1) throw new Error("Identical metadata across splits");
+  }
+}
+
+export function validateCalibrationSet(items: readonly Example[]): void {
+  validateFixtures(items);
+  if (emptyInputs(items).length) throw new Error("Unusable empty input in calibration set");
+  for (const slot of slots) {
+    if (!items.some(example => example.split === "tune" && example.expected === slot)) {
+      throw new Error("Missing tune class");
+    }
+    if (items.filter(example => example.split === "holdout" && example.expected === slot).length !== 5) {
+      throw new Error("Expected five holdout examples per class");
+    }
+  }
+}
+
+export function decisionsById(rows: readonly { id: string; decision: Decision }[]): Map<string, Decision> {
+  const decisions = new Map<string, Decision>();
+  for (const { id, decision } of rows) {
+    if (decisions.has(id)) throw new Error("Duplicate decision ID");
+    decisions.set(id, decision);
+  }
+  return decisions;
+}
+
+// Adapter decisions retain timeout and no-call reasons, unlike raw service results.
+export function scoreDecisions(items: readonly Example[], observations: ReadonlyMap<string, Decision>): {
   matrix: number[][]; correct: number; abstained: number; falsePremium: number;
 } {
-  return { matrix: Array.from({ length: 5 }, () => Array<number>(6).fill(0)), correct: 0, abstained: 0, falsePremium: 0 };
+  validateFixtures(items);
+  const ids = new Set(items.map(example => example.id));
+  for (const id of observations.keys()) {
+    if (!ids.has(id)) throw new Error("Extra decision ID");
+  }
+  const report = { matrix: Array.from({ length: 5 }, () => Array<number>(6).fill(0)), correct: 0, abstained: 0, falsePremium: 0 };
+  for (const example of items) {
+    if (!observations.has(example.id)) throw new Error("Missing decision ID");
+    const decision = observations.get(example.id)!;
+    if (!decision || !reasons.includes(decision.reason) || !slots.includes(decision.slot) ||
+        (decision.reason !== "classified" && decision.slot !== "routine")) {
+      throw new Error("Invalid decision");
+    }
+    const usable = metadata(example.brief) !== undefined;
+    if ((decision.reason === "insufficient") === usable) throw new Error("Decision mismatches no-call input");
+    const row = slots.indexOf(example.expected);
+    const column = decision.reason === "classified" ? slots.indexOf(decision.slot) : 5;
+    report.matrix[row][column]++;
+    if (column === 5) report.abstained++;
+    else if (column === row) report.correct++;
+    else if (row === 0) report.falsePremium++;
+  }
+  return report;
+}
+
+export function score(items: readonly Example[], observations: ReadonlyMap<string, ClassifierResult>): {
+  matrix: number[][]; correct: number; abstained: number; falsePremium: number;
+} {
+  validateFixtures(items);
+  const ids = new Set(items.map(example => example.id));
+  for (const id of observations.keys()) {
+    if (!ids.has(id)) throw new Error("Extra observation ID");
+  }
+  const decisions = new Map<string, Decision>();
+  for (const example of items) {
+    const usable = metadata(example.brief) !== undefined;
+    if (usable && !observations.has(example.id)) throw new Error("Missing observation ID");
+    if (!usable && observations.has(example.id)) throw new Error("Unexpected observation for no-call input");
+    decisions.set(example.id, usable ? decide(observations.get(example.id)!) : { slot: "routine", reason: "insufficient" });
+  }
+  return scoreDecisions(items, decisions);
 }

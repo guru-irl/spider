@@ -85,7 +85,7 @@ test('busy widget animates only during the summary and leaves other widgets in p
   expect(rows.join('\n')).not.toMatch(/esc|cancel/i);
   expect(rows).toContain('neighbor');
   for (const width of [1, 9, 20, 35]) {
-    expect(f.above.render(width).slice(2).every(row => visibleWidth(row) <= width)).toBe(true);
+    expect(f.above.render(width).slice(2).every((row: string) => visibleWidth(row) <= width)).toBe(true);
   }
   expect(f.rows(20).join('\n')).toContain('compacting');
   f.requestRender.mockClear();

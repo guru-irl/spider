@@ -562,6 +562,7 @@ describe("planner uses fresh writing-plans without classification", () => {
     const model = { provider: "github-copilot", id: "gpt-6.3-astra", reasoning: true };
     const lookup = vi.fn(async () => []);
     const ctx = { db, cwd: process.cwd(), sessionId: randomUUID(), childMode: "print", project: { dbPath: db.raw.name },
+      runScratchProject: { stateRoot: dirname(db.raw.name), storage: "worktree" },
       parentModel: "github-copilot/parent", workerPolicy: parseWorkerPolicy(true, 0), modelDefaults: { planner: "other/static:low" },
       pi: { getCommands: () => ["writing-plans", "other", "gone"].map(name => ({ source: "skill", name: `skill:${name}`,
         sourceInfo: { path: name === "gone" ? `${path}.missing` : path } })) },

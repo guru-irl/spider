@@ -125,6 +125,75 @@ it("renders the actual started chain rather than an empty card", async () => {
   expect(card).toMatch(/ 2  check/u);
 });
 
+it("shows an outage before truncation without hiding overrides, warnings or thinking adjustments", async () => {
+  const f = fixture();
+  const routine = { provider: "github-copilot", id: "gpt-6.1-terra", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } };
+  const manual = { provider: "other", id: "manual", reasoning: false };
+  const models = [routine, manual];
+  const modelRegistry = {
+    getProvider: () => ({}), getProviderAuthStatus: () => ({ configured: true }),
+    getAvailable: () => models,
+    find: (provider: string, id: string) => models.find(m => m.provider === provider && m.id === id),
+  };
+  const chain = [{ task: "First", model: "other/manual", thinking: "high" }, { task: "Review", agent: "reviewer" }, { task: "Finish" }];
+  const result = await f.handler({ chain }, { ...f.ctx, parentModel: "github-copilot/parent", modelRegistry,
+    workerPolicy: { kind: "on", routes: { routine: "github-copilot/gpt-6.1-terra:xhigh" }, premiumLimit: 8 } });
+  expect(result.details.warning).toMatch(/pi version unknown/i);
+  expect(result.details.thinkingDiagnostics[0]).toMatchObject({ requested: "high", effective: "off" });
+  expect(result.content.split("\n")[0]).toMatch(/routing fallback.*3.*unavailable/i);
+  for (const expanded of [false, true]) {
+    const lines = renderSpiderResult({ details: result.details, content: [{ type: "text", text: result.content }] },
+      { expanded }, {}, { args: { action: "run", chain } }).render(80);
+    expect(lines[0]).toMatch(/routing fallback.*3.*routine.*unavailable/i);
+    expect(lines.join("\n")).toMatch(/override.*[\s\S]*thinking is off/i);
+    expect(lines.join("\n")).not.toContain("worker fallback");
+  }
+});
+
+it("shows a timeout once per item, not once per copy, ahead of automatic choices", () => {
+  const details = {
+    runs: [{ agent: "worker", name: "first" }, ...Array.from({ length: 3 }, (_, i) => ({ agent: "worker", name: `copy-${i}` }))],
+    routeDiagnostics: [
+      { item: 1, slot: "integration", reason: "classified", copies: 1 },
+      { item: 2, slot: "routine", reason: "timeout", copies: 3 },
+    ],
+  };
+  for (const expanded of [false, true]) {
+    const lines = renderSpiderResult({ details }, { expanded }, {}, { args: { action: "run" } }).render(80);
+    expect(lines[0]).toMatch(/routing fallback.*2.*routine.*timeout.*3 copies/i);
+    const text = lines.join("\n");
+    expect(text.match(/timeout/g)).toHaveLength(1);
+    expect(text).toMatch(/automatic.*1.*integration/i);
+    expect(text).toContain("copy-2");
+  }
+});
+
+it("shows local routing readiness and the planning flow separately from manual defaults", () => {
+  const assignments = [{ role: "worker", model: "other/manual", source: "global" }];
+  const planner = "github-copilot/gpt-6.3-astra:medium";
+  const routing: { enabled: boolean; eligible: boolean; premiumLimit: number;
+    candidates: Array<{ slot: string; ref: string; ready: boolean }>; planner: string } = {
+    enabled: true, eligible: true, premiumLimit: 0, planner,
+    candidates: [
+      { slot: "routine", ref: "github-copilot/gpt-6.1-terra:xhigh", ready: true },
+      { slot: "intensive", ref: "github-copilot/gpt-6.1-terra:max", ready: true },
+      { slot: "integration", ref: "github-copilot/gpt-6.2-sol:high", ready: true },
+      { slot: "difficult", ref: "github-copilot/gpt-6.2-sol:xhigh", ready: true },
+      { slot: "architecture", ref: planner, ready: false },
+    ],
+  };
+  const render = (policy?: typeof routing) => renderSpiderResult({ details: { assignments, routing: policy } }, {}, {},
+    { args: { action: "control", command: "models" } }).render(80).join("\n");
+  const text = render(routing);
+  expect(text).toContain(render());
+  expect(text).toMatch(/automatic.*on.*eligible.*limit.*0/i);
+  expect(text).toMatch(/local readiness/i);
+  expect(text).toMatch(/routine.*ready[\s\S]*intensive.*ready[\s\S]*integration.*ready[\s\S]*difficult.*ready[\s\S]*architecture.*not ready/i);
+  expect(text).toMatch(/writing-plans.*github-copilot\/gpt-6.3-astra:medium/i);
+  expect(render({ ...routing, enabled: false })).not.toContain("architecture");
+  expect(render({ ...routing, eligible: false })).not.toContain("architecture");
+});
+
 // Break: the title claims pending steps have already started or counts a lower-priority mode.
 it("labels chain counts as steps, not started children", () => {
   const title = (args: object) => renderSpiderCall({ action: "run", ...args }, {}, {}).render(120).join("\n");

@@ -10,6 +10,7 @@ import {
   resolveProject,
   setGlobalDbPathForTests,
   installLedgerReviewSchema,
+  installLedgerPublicationSchema,
 } from '@spider/db-core';
 import { createHerdrDataSource } from '../../../host/src/herdr/data-source.js';
 import { openSessionRunDb } from '../../../host/src/session-run-db.js';
@@ -28,13 +29,14 @@ it('takes twenty git-backed feed snapshots without repeating discovery spawns', 
     terminal: { coreId: 'fixture' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: join(root, 'core.sock'), sessionNamespace: 'fixture' } };
   const opened = openSessionRunDb(owner.cwd, owner.sessionId);
   try {
-    installLedgerSchema(opened.db); installLedgerReviewSchema(opened.db);
+    installLedgerSchema(opened.db); installLedgerReviewSchema(opened.db); installLedgerPublicationSchema(opened.db);
     opened.db.prepare('UPDATE roam_meta SET store_key=coalesce(store_key, ?)').run('worktree:fixture:main');
     opened.db.prepare('INSERT OR IGNORE INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(owner.sessionId, 1);
     opened.db.prepare('UPDATE sessions SET origin_machine=(SELECT machine_id FROM roam_meta) WHERE id=? AND parent_session_id IS NULL').run(owner.sessionId);
   } finally { opened.db.close(); }
   let now = Date.now();
-  const source = createHerdrDataSource({ resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId),
+  const ledgerOwner = { project: 'worktree:fixture:main', sessionId: owner.sessionId, home: 'native' } as const;
+  const source = createHerdrDataSource({ resolveRunDb: o => ({ ...openSessionRunDb(o.cwd, o.sessionId), ledgerOwner }),
     openApprovalDbs: o => { const project = resolveProject(o.cwd); return { global: openGlobal(), repo: project.repoKey ? { db: openRepo(project.repoKey), repoKey: project.repoKey } : null }; },
     runEvents: bus, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),

@@ -6,7 +6,7 @@ import { prepareRemoteProgram } from '../../../context/src/remote-plan.js';
 import { monitorFixture, on } from './herdr-monitor-fixture.js';
 import type { RuntimeTarget } from '../contracts.js';
 import { createJobStore } from '../jobs/store.js';
-import { installLedgerSchema, openDbAt, openDb, installLedgerReviewSchema } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, openDb, installLedgerReviewSchema, installLedgerPublicationSchema } from '@spider/db-core';
 import { RunStore } from '../../../subagents/src/run-store.js';
 import { createHerdrDataSource } from '../../../host/src/herdr/data-source.js';
 import { parseFeed } from '../../assets/shared/feed.js';
@@ -41,7 +41,7 @@ test('a finished child command retains its journal without a feed notice, card o
   const h = await monitorFixture();
   const dbPath = join(h.f.root, 'feed.db');
   const db = openDbAt(dbPath, 'worktree');
-  installLedgerSchema(db); installLedgerReviewSchema(db);
+  installLedgerSchema(db); installLedgerReviewSchema(db); installLedgerPublicationSchema(db);
   db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
   db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(h.owner.sessionId, 1);
   const approvalPath = join(h.f.root, 'approvals.db');
@@ -52,8 +52,9 @@ test('a finished child command retains its journal without a feed notice, card o
   const jobs = h.monitor({ child: { id: run.id as never, pid: process.pid, startIdentity: 'fixture' } });
   const handle = await jobs.start(() => prepareRemoteProgram({ kind: 'code', language: 'shell', code: 'npm test' }, target), h.owner, on, {});
   h.complete(handle.address); await jobs.reconcile(); await handle.finished;
+  const ledgerOwner = { project: 'worktree:fixture:main', sessionId: h.owner.sessionId, home: 'native' } as const;
   const source = createHerdrDataSource({
-    resolveRunDb: () => ({ db: openDb(dbPath), dbPath }), openApprovalDbs: () => ({ global: openDb(approvalPath), repo: null }),
+    resolveRunDb: () => ({ db: openDb(dbPath), dbPath, ledgerOwner }), openApprovalDbs: () => ({ global: openDb(approvalPath), repo: null }),
     runEvents: { on: () => () => {} }, scheduler: { subscribe: () => () => {}, listTriggers: () => [] },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),
     readConfig: () => ({ limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 } }),

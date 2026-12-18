@@ -69,7 +69,7 @@ beforeEach(async () => {
   scheduler = new SessionScheduler(pi, { resolveTimeZone: tz => tz ?? 'UTC', parseAt: value => Date.parse(value), formatInZone: at => new Date(at).toISOString(), parseCron: () => ({}), nextCronAt: () => nextAt });
   await scheduler.loop({ name: 'morning', prompt: 'check external result', cron: '0 8 * * *', tz: 'UTC' }, ctx);
   options = {
-    resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId, project),
+    resolveRunDb: o => ({ ...openSessionRunDb(o.cwd, o.sessionId, project), ledgerOwner: o.sessionId === parent.sessionId ? parent : null }),
     openApprovalDbs: () => ({ global: openDb(globalPath), repo: { db: openDb(repoPath), repoKey: 'fixture-repository' } }),
     runEvents: bus, scheduler,
     readUsage: async () => ({ snapshots: [{ ts: now, creditsUsed: 80, resetDate: '2026-02-01', accountLogin: 'fixture', raw: {} }], budget: 100, correctedMonth: null, correctedWindow: null, updatedAt: now }),
@@ -118,7 +118,7 @@ it('bounds the authorized active page without losing totals or the latest change
   const active = commitChange(db, parent, add('Installing'));
   commitChange(db, parent, { op: 'record', operationId: 'stage', id: active.id, expectedRevision: 1, checkpoint: 'Staged' });
   const dbPath = db.raw.name;
-  options.resolveRunDb = () => ({ db: openDbReadOnly(dbPath)!, dbPath });
+  options.resolveRunDb = () => ({ db: openDbReadOnly(dbPath)!, dbPath, ledgerOwner: parent });
   const source = createHerdrDataSource(options);
   try {
     const { ledger } = await source.snapshot(owner);
@@ -168,6 +168,8 @@ it('refreshes the report indicator even when visible work does not change', asyn
 });
 
 it('distinguishes an empty Ledger from lost authority and closes with the last valid page', async () => {
+  const resolveRunDb = options.resolveRunDb;
+  options.resolveRunDb = o => ({ ...resolveRunDb(o), ledgerOwner: o.sessionId === 'empty-session' ? { ...parent, sessionId: 'empty-session' } : parent });
   const source = createHerdrDataSource(options);
   try {
     const empty = await source.snapshot({ ...owner, sessionId: 'empty-session' as Owner['sessionId'] });

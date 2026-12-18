@@ -66,6 +66,23 @@ async function legacyStartupFixture(options: Parameters<typeof contextRelocateFi
   return fixture;
 }
 
+it("launches with the source Ledger revision after the home commits to the destination", async () => {
+  const f = await contextRelocateFixture({ startupRows: true });
+  const { worktree } = ensureNativeStoreLinks(f.hub.db, resolveProjectReadOnlyIn(f.hub.db, f.cwd, id), mac);
+  f.project.prepare("INSERT INTO ledger_owners VALUES (?,?,2,2)").run(worktree, id);
+  const moved = await f.relocate();
+  expect(moved).toMatchObject({ ok: true, value: { home: { state: "running", machineId: destination, epoch: 3 } } });
+  expect(f.launches).toEqual([destination]);
+  f.withPiStores(true, db => {
+    expect(db.prepare("SELECT revision FROM ledger_owners WHERE session_id=?").pluck().get(id)).toBe(2);
+    expect(currentCursor(db, f.project)).toBeUndefined();
+    db.prepare("UPDATE ledger_owners SET revision=3 WHERE session_id=?").run(id);
+  }, true);
+  const returned = await f.relocate(mac);
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: mac, epoch: 5 } } });
+  expect(f.project.prepare("SELECT revision FROM ledger_owners WHERE session_id=?").pluck().get(id)).toBe(3);
+});
+
 it("launches from the delivered startup rows without sending project events", async () => {
   const f = await legacyStartupFixture({ nativeEffects: true });
   const key = seedHistory(f);

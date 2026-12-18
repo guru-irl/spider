@@ -27,6 +27,7 @@ import {
 import { SUMMARY_SECTION_NAMES, readCompactionConfig } from './config.js';
 import { legacyCompactionPath, legacyCompactionWarning } from './legacy.js';
 import { modelName } from '../model-name.js';
+import { showBusyCompaction } from '../input-band/status.js';
 import { backgroundWarning } from '../warnings/index.js';
 import { sessionHistory } from '../session-history.js';
 import { fileTargetLabel, hasRemoteFileTarget, isFileTool } from '../herdr/file-tools.js';
@@ -227,8 +228,10 @@ async function summarize(
   retry: Parameters<typeof generateSummaryWithUsage>[11],
   fileOps: ReturnType<typeof createFileOps>,
   fileLists?: ReturnType<typeof computeFileLists>,
+  onStart?: () => void,
 ) {
   if (signal?.aborted) throw new SummaryAbortedError("compaction aborted");
+  onStart?.();
   const summary = await generateSummaryWithUsage(
     messages, model, reserveTokens, undefined, undefined, signal,
     customInstructions, previousSummary, thinking,
@@ -263,6 +266,7 @@ async function managedSummary(
   customInstructions: string | undefined, previousSummary: string | undefined,
   retry: Parameters<typeof generateSummaryWithUsage>[11], fileOps: ReturnType<typeof createFileOps>,
   previous: CompactionEntry | undefined,
+  onStart?: () => void,
 ) {
   const separator = summaryModel.indexOf("/");
   const model = ctx.modelRegistry.find(summaryModel.slice(0, separator), summaryModel.slice(separator + 1));
@@ -274,7 +278,7 @@ async function managedSummary(
   const summary = await summarize(
     ctx, messages, model, Math.max(reserveTokens, Math.ceil(config.minSummaryOutputTokens / 0.8)), signal,
     customInstructions, previousSummary, config.summaryThinking, retry, fileOps,
-    computeMainFileLists(messages, fileOps, previous, config.fileListCap),
+    computeMainFileLists(messages, fileOps, previous, config.fileListCap), onStart,
   );
   const measurements = measureMainSummary(
     summary.summary, formatFileOperations(summary.details.readFiles, summary.details.modifiedFiles),
@@ -419,7 +423,10 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
     }
     return true;
   }
+  let closeProgress: (() => void) | undefined;
   const clearSession = () => {
+    closeProgress?.();
+    closeProgress = undefined;
     compacting = undefined;
     cycle = undefined;
     pending = undefined;
@@ -578,7 +585,8 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
         return { entries: [...event.entries, { type: 'custom_message' as const, customType: 'spider-context', content, display: false }] };
       }
       if (!isChild && event.toolResults.some(result => result.isError)) return;
-      attempt = isChild ? {} : showStatus(ctx, model, usage.percent, thresholds.compact);
+      const trigger = isChild ? undefined : showStatus(ctx, model, usage.percent, thresholds.compact);
+      attempt = trigger ?? {};
       compacting = attempt;
       const settingsManager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
       const settings = {
@@ -635,11 +643,14 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
       attemptTokens = usage.tokens ?? null;
       const config = isChild ? undefined : readCompactionConfig(values);
       const retry = settingsManager.getRetrySettings();
+      const onStart = trigger && (() => {
+        closeProgress = showBusyCompaction(ctx, trigger, values['ui.icons']);
+      });
       const summary = config?.summaryModel
         ? await managedSummary(ctx, config, config.summaryModel, messages, settings.reserveTokens, ctx.signal,
-          undefined, previousSummary, retry, fileOps, previous?.type === 'compaction' ? previous : undefined)
+          undefined, previousSummary, retry, fileOps, previous?.type === 'compaction' ? previous : undefined, onStart)
         : await summarize(ctx, messages, model, settings.reserveTokens, ctx.signal,
-          undefined, previousSummary, pi.getThinkingLevel(), retry, fileOps);
+          undefined, previousSummary, pi.getThinkingLevel(), retry, fileOps, undefined, onStart);
       if (compacting !== attempt || ctx.signal?.aborted || !admitted()) return;
       const busyDraftId = cycle && deps.onBusyCompaction ? randomUUID() : undefined;
       if (busyDraftId) pending = { id: busyDraftId, summary: summary.summary, firstKeptEntryId };
@@ -660,7 +671,11 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
       if (isChild) warn(error);
       else busyWarning(ctx, `busy compaction failed (${diagnosticKind(error)})`);
     } finally {
-      if (attempt && compacting === attempt) compacting = undefined;
+      if (attempt && compacting === attempt) {
+        closeProgress?.();
+        closeProgress = undefined;
+        compacting = undefined;
+      }
       if (attempt && deps.status?.current === attempt) deps.status.current = undefined;
     }
   });

@@ -1,6 +1,6 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
-import { ACTIVITY_FRAMES, MOON_CYCLE_MS, type IconStyle } from "@spider/ui";
+import { ACTIVITY_FRAMES, isIconStyle, MOON_CYCLE_MS, type IconStyle } from "@spider/ui";
 import type { CompactionStatusState } from "../compaction/index.js";
 import { createHalfBox } from "./box.js";
 import type { InputBandHost } from "./index.js";
@@ -86,28 +86,80 @@ function decorateCompaction(indicator: Indicator, options: Options, slot: Slot):
   const hint = `${match[2]} to cancel`;
   const original = indicator.render;
   const spinner = indicator.getRenderedIndicator.bind(indicator);
-  const box = createHalfBox(1, text => options.theme().bg("customMessageBg", text), glyph => options.theme().fg("dim", glyph));
-  const content: Component = {
-    invalidate() {},
-    render(width) {
-      const theme = options.theme();
-      const mark = spinner();
-      const title = mark + " " + theme.bold(theme.fg("customMessageText", "compacting"));
-      const space = width - visibleWidth(title) - visibleWidth(hint);
-      if (space < 2) throw new Error("status card too narrow");
-      const heading = title + " ".repeat(space) + theme.fg("dim", hint);
-      const indent = " ".repeat(visibleWidth(mark) + 1);
-      const detailWidth = width - visibleWidth(indent);
-      const description = parts.join(" · ");
-      const rows = description && detailWidth > 0 ? wrapTextWithAnsi(theme.fg("dim", description), detailWidth).map(row => indent + row) : [];
-      return [heading, ...rows].map(row => truncateToWidth(row, width));
-    },
-  };
-  box.addChild(content);
+  const box = compactionCard(options.theme, spinner, hint, parts.join(" · "), "native");
   indicator.render = width => {
     if (slot.active?.options !== options) return original.call(indicator, width);
     try { return box.render(width); } catch { return original.call(indicator, width); }
   };
+}
+
+function compactionCard(getTheme: () => Theme, spinner: () => string, hint: string, description: string, mode: "native" | "busy") {
+  const box = createHalfBox(1, text => getTheme().bg("customMessageBg", text), glyph => getTheme().fg("dim", glyph));
+  const content: Component = {
+    invalidate() {},
+    render(width) {
+      const theme = getTheme();
+      const mark = spinner();
+      const title = mark + " " + theme.bold(theme.fg("customMessageText", "compacting"));
+      const titleWidth = visibleWidth(title);
+      const space = width - titleWidth - visibleWidth(hint);
+      if (space < 2 && mode === "native") throw new Error("status card too narrow");
+      if (width < titleWidth) return [truncateToWidth(title, width)];
+      const heading = space < 2 ? title : title + " ".repeat(space) + theme.fg("dim", hint);
+      const indent = " ".repeat(visibleWidth(mark) + 1);
+      const detailWidth = width - visibleWidth(indent);
+      const detail = space < 2 ? `${hint}\n${description}` : description;
+      const rows = detail && detailWidth > 0
+        ? wrapTextWithAnsi(theme.fg("dim", detail), detailWidth).map(row => indent + row) : [];
+      return [heading, ...rows].map(row => truncateToWidth(row, width));
+    },
+  };
+  box.addChild(content);
+  return box;
+}
+
+// A turn boundary summary isn't a Pi compaction: no native loader or Escape binding.
+export function showBusyCompaction(
+  ctx: ExtensionContext, trigger: NonNullable<CompactionStatusState["current"]>, icons: unknown,
+): (() => void) | undefined {
+  const key = "spider-busy-compaction";
+  const signal = ctx.signal;
+  let disposed = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  // Pi disposes a replaced component. Its old attempt must never clear the new one.
+  function dispose() {
+    disposed = true;
+    clearInterval(timer);
+    signal?.removeEventListener("abort", close);
+  }
+  function close() {
+    if (disposed) return;
+    dispose();
+    try { ctx.ui.setWidget(key, undefined); } catch { /* UI already detached. */ }
+  }
+  try {
+    if (ctx.mode !== "tui" || !ctx.hasUI || !ctx.ui.setWidget || signal?.aborted) return;
+    const frames = ACTIVITY_FRAMES[isIconStyle(icons) ? icons : "text"].working;
+    signal?.addEventListener("abort", close, { once: true });
+    ctx.ui.setWidget(key, tui => {
+      let frame = 0;
+      const box = compactionCard(() => ctx.ui.theme, () => ctx.ui.theme.fg("accent", frames[frame]),
+        `${trigger.percent.toFixed(1)}% of context`, `Crossed ${trigger.threshold}% · Work resumes automatically`, "busy");
+      timer = setInterval(() => {
+        frame = (frame + 1) % frames.length;
+        try { box.invalidate(); tui.requestRender(); } catch { close(); }
+      }, MOON_CYCLE_MS / frames.length);
+      timer.unref();
+      return {
+        dispose,
+        invalidate: () => box.invalidate(),
+        render(width) {
+          try { return disposed ? [] : box.render(width); } catch { return []; }
+        },
+      };
+    });
+    return close;
+  } catch { close(); }
 }
 
 export function installMoonStatus(host: InputBandHost, theme: () => Theme, iconStyle: () => IconStyle, details?: () => Details): () => void {

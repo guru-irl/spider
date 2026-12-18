@@ -23,6 +23,26 @@ export ONNXRUNTIME_NODE_INSTALL=skip NPM_CONFIG_AUDIT=false NPM_CONFIG_FUND=fals
 (
   cd "$source"
   npm ci
+  # Build the fixture writers against the same checkout as the reader. Keep
+  # them outside the installed package, which has no workspace source links.
+  node --input-type=module - "$stage" <<'JS'
+import { build } from 'vite';
+import { writeFileSync, unlinkSync } from 'node:fs';
+const entry = 'node_modules/.intercom-stores.mjs';
+writeFileSync(entry, `
+  export { SCHEMA_VERSION, migrate } from '@spider/db-core';
+  export { exportBatch } from '@spider/db-core/roam/export';
+  export { mapWorkspace } from '@spider/db-core/roam/repo-map';
+  export { seedSession } from '@spider/db-core/roam/seed';
+  export { createStorePort } from '@spider/roam/stores';
+`, { flag: 'wx' });
+try {
+  await build({ configFile: false, ssr: { noExternal: true }, build: {
+    ssr: entry, target: 'node22', outDir: process.argv[2], emptyOutDir: false,
+    rollupOptions: { output: { entryFileNames: 'stores.mjs', codeSplitting: false } },
+  } });
+} finally { unlinkSync(entry); }
+JS
   # The packaged extension needs the runtime and peer dependencies, not the
   # checkout's build and test tools. The story runs the pruned package in CI.
   npm prune --omit=dev --ignore-scripts

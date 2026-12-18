@@ -454,6 +454,168 @@ function publishedRow(db: Db, version: number, position: number) {
   }
 }
 
+it("publishes current work after omitting only older progress records", async () => {
+  const f = publicationFixture();
+  const { db, input, run } = f;
+  const { id, other, latest, currentRevision } = db.transaction(() => {
+    const id = startWork(db, "capacity-work");
+    const stepId = readWork(db, owner, id).steps[0].id;
+    commitChange(db, owner, { op: "record", id, operationId: "effect", expectedRevision: 6,
+      checkpoint: "Record with an important step result", dispositions: [{ stepId, disposition: "completed", result: "Build checked" }],
+      references: [{ kind: "decision", destination: "D12", label: "Release decision" }] });
+    commitChange(db, owner, { op: "pause", id, operationId: "pause-capacity", expectedRevision: 7,
+      reason: "Capacity needed", resumeWhen: "Capacity returns" });
+    commitChange(db, owner, { op: "resume", id, operationId: "resume-capacity", expectedRevision: 8,
+      reason: "Capacity returned", next: "Continue checking" });
+    for (let i = 1; i <= 35; i++) commitChange(db, owner, { op: "record", id, operationId: `progress-${i}`,
+      expectedRevision: 9 + i - 1, checkpoint: `Checkpoint ${i}: ${i === 17 ? "A decision and milestone were noted. " : ""}${"ordinary progress ".repeat(9)}`,
+      milestone: i === 17, next: i === 35 ? "Check the final result" : "Continue checking" });
+    const latest = readWork(db, owner, id).revision;
+    db.prepare(`INSERT INTO run_events(uuid,run_id,session_id,ts,type,summary,payload)
+      VALUES ('capacity-late','capacity-work','parent',2,'status','private transcript','{"status":"done"}')`).run();
+    const assignment = readAssignment(db, owner, "capacity-work")!;
+    expect(attachResult(db, { owner, assignment }, { uuid: "capacity-late" }).late).toBe(true);
+    const currentRevision = readWork(db, owner, id).revision;
+    const other = commitChange(db, owner, { op: "add", operationId: "other-work", goal: "Other work",
+      doneWhen: "Verified", next: "Check other work" }).id;
+    return { id, other, latest, currentRevision };
+  })();
+  input.request = requestReport(db, owner, { eventId: "long-history", ready: true });
+  const storedEvents = db.prepare("SELECT id, revision, phase, decision FROM ledger_events WHERE work_id=?").all(id) as
+    { id: string; revision: number; phase: string; decision: string }[];
+  const references = db.prepare("SELECT event_id AS eventId, label FROM ledger_references WHERE work_id=?").all(id) as
+    { eventId: string; label: string }[];
+  const protectedEvents = storedEvents.filter(e => e.phase !== "record" || e.revision === 2 || e.decision === "Record with an important step result");
+  const prompts: string[] = [], systems: string[] = [];
+  let overviewSystem = "";
+  const result = await run(models(async (system, prompt) => {
+    systems.push(system);
+    prompts.push(prompt);
+    const { work } = JSON.parse(prompt);
+    return JSON.stringify({ text: `${work.goal}: ${work.checkpoint ?? "Not started"}; next: ${work.next}` });
+  }, async system => {
+    overviewSystem = system;
+    return JSON.stringify({ text: "Capacity work continues", unresolvedReviewCount: 0 });
+  }));
+  expect(prompts).toHaveLength(2);
+  expect(result.status).toBe("staged");
+  if (result.status !== "staged") return;
+  expect(prompts.every(p => Buffer.byteLength(p) <= 8192)).toBe(true);
+  const compactIndex = prompts.findIndex(p => JSON.parse(p).work.goal === "capacity-work");
+  const otherIndex = prompts.findIndex(p => JSON.parse(p).work.goal === "Other work");
+  const inputWork = JSON.parse(prompts[compactIndex]);
+  expect(inputWork.work).toMatchObject({ revision: currentRevision, checkpoint: `Checkpoint 35: ${"ordinary progress ".repeat(9)}`,
+    next: "Check the final result", recentWorker: { result: "done", late: 1 } });
+  expect(inputWork.steps).toEqual(expect.arrayContaining([expect.objectContaining({ disposition: "completed", result: "Build checked" })]));
+  expect(inputWork.references).toEqual(expect.arrayContaining(references.map(ref => expect.objectContaining(ref))));
+  for (const event of protectedEvents) expect(inputWork.events).toContainEqual(expect.objectContaining(event));
+  for (const ref of references) expect(inputWork.events).toContainEqual(expect.objectContaining({ id: ref.eventId }));
+  expect(inputWork.events).toContainEqual(expect.objectContaining({ revision: latest, phase: "record", decision: inputWork.work.checkpoint }));
+  const recordCount = storedEvents.filter(e => e.phase === "record").length;
+  const retainedRecords = inputWork.events.filter((e: { phase: string }) => e.phase === "record").length;
+  expect.soft(inputWork.omittedOlderProgressRecords).toBe(recordCount - retainedRecords);
+  expect.soft(inputWork.omittedOlderProgressRecords).toBeGreaterThan(0);
+  expect.soft(systems[compactIndex]).toContain("Use current facts");
+  expect.soft(systems[compactIndex]).toContain("do not infer the absence of earlier decisions or milestones");
+  expect.soft(overviewSystem).toContain("Use current facts");
+  expect.soft(overviewSystem).toContain("do not infer the absence of earlier decisions or milestones");
+  expect(systems[compactIndex].startsWith(systems[otherIndex])).toBe(true);
+  expect(systems[otherIndex]).not.toContain("omittedOlderProgressRecords");
+  expect(inputWork.events).not.toContainEqual(expect.objectContaining({
+    decision: `Checkpoint 17: A decision and milestone were noted. ${"ordinary progress ".repeat(9)}`,
+  }));
+  expect(JSON.parse(prompts[otherIndex]).work.next).toBe("Check other work");
+  expect(publishReport(db, owner, result).version).toBe(1);
+  const published = [publishedRow(db, 1, 1), publishedRow(db, 1, 2)];
+  expect(published.map(row => row.id).sort()).toEqual([id, other].sort());
+  const current = published.find(row => row.id === id);
+  expect(current.text).toContain(inputWork.work.checkpoint);
+  expect(current.text).toContain("Check the final result");
+  expect(current.references).toEqual(expect.arrayContaining(references.map(ref => expect.objectContaining(ref))));
+});
+
+it("sends and publishes all 63 complete 120-byte entries", async () => {
+  const { db, input, run } = publicationFixture();
+  const ids = db.transaction(() => Array.from({ length: 63 }, (_, i) => {
+    const { id } = commitChange(db, owner, { op: "add", operationId: `capacity-${i}`, goal: `Capacity ${i}`,
+      doneWhen: "Verified", next: "Check" });
+    if (i % 3 === 0) commitChange(db, owner, { op: "record", id, operationId: `started-${i}`,
+      expectedRevision: 1, checkpoint: "Started" });
+    if (i % 6 === 0) commitChange(db, owner, { op: "block", id, operationId: `blocked-${i}`,
+      expectedRevision: 2, reason: "Review needed", waitingFor: "Reviewer", next: "Wait" });
+    return id;
+  }))();
+  input.request = requestReport(db, owner, { eventId: "many-entries", ready: true });
+  const text = (goal: string) => `${goal}: `.padEnd(119, "x") + ".";
+  const expected = ids.sort().map(id => readWork(db, owner, id));
+  const sections: string[] = [], overviews: { system: string; prompt: string }[] = [];
+  const result = await run(models(async (_, prompt) => {
+    sections.push(prompt);
+    return JSON.stringify({ text: text(JSON.parse(prompt).work.goal) });
+  }, async (system, prompt) => {
+    overviews.push({ system, prompt });
+    return JSON.stringify({ text: "Review is needed", unresolvedReviewCount: 0 });
+  }));
+  expect(sections).toHaveLength(63);
+  expect(overviews).toHaveLength(1);
+  expect(result.status).toBe("staged");
+  if (result.status !== "staged") return;
+  expect([...sections, overviews[0].prompt].every(p => Buffer.byteLength(p) <= 8192)).toBe(true);
+  expect(overviews[0].system).toContain("sectionsByState");
+  const grouped: Record<string, string[]> = {};
+  for (const work of expected) (grouped[work.state] ??= []).push(text(work.goal));
+  expect(JSON.parse(overviews[0].prompt)).toEqual({ sectionsByState: grouped, unresolvedReviewCount: 0 });
+  expect(publishReport(db, owner, result).version).toBe(1);
+  const published = Array.from({ length: 63 }, (_, i) => publishedRow(db, 1, i + 1));
+  expect(new Map(published.map(row => [row.id, { state: row.state, text: row.text }]))).toEqual(
+    new Map(expected.map(work => [work.id, { state: work.state, text: text(work.goal) }])));
+  expect(previousRow(db, owner, 1, 64, 0)).toBeNull();
+});
+
+it("leaves an unshrinkable 63-entry overview pending", async () => {
+  const f = fixture(63);
+  f.input.maxTurns = 64;
+  const section = vi.fn(async () => JSON.stringify({ text: "x".repeat(160) }));
+  const editor = vi.fn(async () => finish);
+  expect(await f.run(models(section, editor))).toEqual({ status: "incomplete" });
+  expect(section).toHaveBeenCalledTimes(63);
+  expect(editor).not.toHaveBeenCalled();
+  f.released();
+});
+
+it("leaves essential current facts pending when history reduction cannot make them fit", async () => {
+  const f = fixture(0);
+  f.db.transaction(() => {
+    const { id } = commitChange(f.db, owner, { op: "add", operationId: "current-too-large", goal: "Current work",
+      doneWhen: "essential ".repeat(1100), next: "Check" });
+    for (let i = 0; i < 35; i++) commitChange(f.db, owner, { op: "record", id, operationId: `old-${i}`,
+      expectedRevision: i + 1, checkpoint: `Progress ${i}` });
+  })();
+  f.input.request = requestReport(f.db, owner, { eventId: "current-too-large", ready: true });
+  const section = vi.fn(async () => entry), editor = vi.fn(async () => finish);
+  expect(await f.run(models(section, editor))).toEqual({ status: "incomplete" });
+  expect(section).not.toHaveBeenCalled();
+  expect(editor).not.toHaveBeenCalled();
+  f.released();
+});
+
+it("leaves a history beyond the page scan limit pending", async () => {
+  const f = publicationFixture();
+  f.db.transaction(() => {
+    const { id } = commitChange(f.db, owner, { op: "add", operationId: "scan-limit", goal: "Long history",
+      doneWhen: "Verified", next: "Check" });
+    for (let i = 0; i < 1300; i++) commitChange(f.db, owner, { op: "record", id, operationId: `scan-${i}`,
+      expectedRevision: i + 1, checkpoint: `Progress ${i}` });
+  })();
+  f.input.request = requestReport(f.db, owner, { eventId: "scan-limit", ready: true });
+  const section = vi.fn(async () => entry), editor = vi.fn(async () => finish);
+  expect(await f.run(models(section, editor))).toEqual({ status: "incomplete" });
+  expect(section).not.toHaveBeenCalled();
+  expect(editor).not.toHaveBeenCalled();
+  expect(f.db.prepare("SELECT lease_id FROM ledger_pending WHERE session_id='parent'").get()).toEqual({ lease_id: null });
+  expect(previous(f.db, owner)).toBeNull();
+});
+
 it.each([30, 40])("publishes all %i bound entries in snapshot order despite out-of-order replies", async size => {
   const f = publicationFixture();
   const { db, run } = f;

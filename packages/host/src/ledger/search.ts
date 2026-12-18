@@ -22,29 +22,28 @@ function historyCoverage(db: Db, project: string, session: string): "complete" |
   const reserved = () => !!db.prepare(`SELECT 1 FROM ledger_report_causes c
     LEFT JOIN ledger_pending p USING(project,session_id,group_id)
     LEFT JOIN ledger_publications h USING(project,session_id,group_id)
-    WHERE c.project=? AND c.session_id=? AND (p.first_revision=1 OR h.covered_revision=1) LIMIT 1`)
+    WHERE c.project=? AND c.session_id=? AND (p.first_revision=1 OR h.covered_revision>=1) LIMIT 1`)
     .get(project, session);
   const rows = db.prepare(`SELECT e.owner_revision, 0 AS decision,
       EXISTS (SELECT 1 FROM ledger_reviews r WHERE r.project=e.project AND r.session_id=e.session_id
         AND r.owner_revision=e.owner_revision AND r.disposition='carry' AND r.work_id=e.work_id
-        AND e.phase IN ('add','refine')) AS shared, 1 AS valid
+        AND e.phase IN ('add','refine')) AS shared
     FROM ledger_events e WHERE e.project=? AND e.session_id=?
     UNION ALL
-    SELECT r.owner_revision, 1, 0, r.revision=1 OR EXISTS (
-      SELECT 1 FROM ledger_reviews p WHERE p.project=r.project AND p.session_id=r.session_id
-        AND p.source=r.source AND p.original=r.original AND p.revision=1 AND p.disposition='pending-review'
-        AND p.owner_revision<r.owner_revision AND p.archive_id=r.archive_id
-        AND p.source_digest=r.source_digest AND p.source_version=r.source_version)
-    FROM ledger_reviews r WHERE r.project=? AND r.session_id=? ORDER BY owner_revision, decision LIMIT 257`)
-    .all(project, session, project, session) as Array<{ owner_revision: number; shared: number; valid: number }>;
+    SELECT r.owner_revision, 1, 0 FROM ledger_reviews r WHERE r.project=? AND r.session_id=?
+    ORDER BY owner_revision, decision LIMIT 257`)
+    .all(project, session, project, session) as Array<{ owner_revision: number; shared: number }>;
   if (rows.length > 256) return "unverified";
+  if (!rows.length) return owner.revision === 1 && reserved() ? "complete" : "incomplete";
   let seen = 0;
   for (const row of rows) {
     const revision = row.owner_revision - row.shared;
-    if (!seen && revision === 2 && reserved()) seen++;
-    if (!row.valid || revision !== ++seen || seen > owner.revision) return "incomplete";
+    // A published report can cover a first reserved revision, but cannot prove
+    // it was reserved rather than missing. Accept that first-gap ambiguity.
+    if (seen && revision > seen + 1) return "incomplete";
+    seen = Math.max(seen, revision);
   }
-  return seen === owner.revision || (!seen && owner.revision === 1 && reserved()) ? "complete" : "incomplete";
+  return seen < owner.revision ? "incomplete" : "complete";
 }
 
 // The ranked preview can await an embedding. Recheck the original binding

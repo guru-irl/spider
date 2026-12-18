@@ -1,19 +1,22 @@
 // packages/host/src/__tests__/control-migrate.test.ts
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
-import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { openDbAt, openDbReadOnlyAt, paths, SCHEMA_VERSION } from "@spider/db-core";
-import type { Db } from "@spider/db-core";
+import { openDb, openDbAt, openDbReadOnlyAt, SCHEMA_VERSION, WORKTREE_SCHEMA } from "@spider/db-core";
+import { GENERATED_TRIGGERS } from "@spider/db-core/roam/generated";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { setGlobalDbPathForTests } from "@spider/db-core";
 import { controlMigrate } from "../control/migrate-cmd";
 
-const scratch = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch", `migrate-${process.pid}`);
+const scratchParent = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch");
+let scratch = "";
 
 beforeEach(() => {
-  mkdirSync(scratch, { recursive: true });
-  setGlobalDbPathForTests(join(scratch, `g-${Date.now()}.db`));
+  mkdirSync(scratchParent, { recursive: true });
+  scratch = mkdtempSync(join(scratchParent, "migrate-"));
+  setGlobalDbPathForTests(join(scratch, "global.db"));
 });
 
 afterEach(() => {
@@ -47,7 +50,8 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
   for (const wt of [wt1, wt2]) {
     const spiderDir = join(wt, ".spider");
     mkdirSync(spiderDir, { recursive: true });
-    const db = openDbAt(join(spiderDir, "project.db"));
+    const db = openDb(join(spiderDir, "project.db"));
+    db.exec(WORKTREE_SCHEMA);
     
     // Old schema had everything in one DB
     db.exec(`
@@ -107,6 +111,9 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
       );
     `);
     
+    addRoamSchema(db, "worktree", "11111111-1111-4111-8111-111111111111");
+    for (const trigger of GENERATED_TRIGGERS.worktree) db.exec(trigger.sql);
+    db.exec("PRAGMA user_version=14");
     const now = Date.now();
     const wtName = wt === wt1 ? "wt1" : "wt2";
     
@@ -153,7 +160,7 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
 describe("control migrate", () => {
   it("rebuilds the legacy FTS index from active rows only", () => {
     const { repoDir, worktrees } = setupCollapsedRepo();
-    const source = openDbAt(join(worktrees[0], ".spider", "project.db"));
+    const source = openDb(join(worktrees[0], ".spider", "project.db"));
     source.prepare("INSERT INTO memory (uuid, category, content, status, created_at) VALUES ('staged-legacy', 'insight', 'amber basil', 'staged', 1)").run();
     source.close();
     controlMigrate({ cwd: worktrees[0], apply: true });
@@ -230,6 +237,16 @@ describe("control migrate", () => {
     const backupName = wt1DbPath.replace(/\//g, "_").replace(/^_+/, "");
     const backupPath = join(result.backupDir!, backupName);
     expect(existsSync(backupPath)).toBe(true);
+    const backup = openDbReadOnlyAt(backupPath)!;
+    try {
+      expect(backup.pragma("user_version")).toBe(14);
+      expect(backup.prepare("SELECT text FROM todos").pluck().all()).toEqual(["todo in wt1"]);
+    } finally { backup.close(); }
+    const migrated = openDbReadOnlyAt(wt1DbPath)!;
+    try {
+      expect(migrated.pragma("user_version")).toBe(SCHEMA_VERSION);
+      expect(migrated.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["todo in wt1"]);
+    } finally { migrated.close(); }
   });
   
   it("second apply is no-op - no duplicate rows (mutation: remove idempotency guard → must fail)", () => {
@@ -268,7 +285,7 @@ describe("control migrate", () => {
     // Add ambiguous data - same UUID in both worktrees (genuinely unclear which is canonical)
     const ambiguousUuid = "mem-ambiguous";
     for (const wt of worktrees) {
-      const db = openDbAt(join(wt, ".spider", "project.db"));
+      const db = openDb(join(wt, ".spider", "project.db"));
       db.prepare(`INSERT INTO memory (uuid, category, content, created_at, updated_at) 
                   VALUES (?, ?, ?, ?, ?)`).run(
         ambiguousUuid, "convention", `different content in ${wt}`, Date.now(), Date.now()

@@ -85,7 +85,10 @@ function toolFixture(hub: ReturnType<typeof createReplica>, cleanup: (fn: () => 
   const ctx = { cwd: hub.root };
   const pi = withPiEvents({
     registerTool: (tool: Pick<ToolDefinition, "name" | "execute">) => tools.push(tool),
-    on: (event: string, handler: (event: { reason: "quit" }, ctx: unknown) => unknown) => { if (event === "session_shutdown") shutdown.push(handler); },
+    on: (event: string, handler: (event: { reason: "quit" }, ctx: unknown) => unknown) => {
+      if (event === "session_shutdown") shutdown.push(handler);
+      return () => { const index = shutdown.indexOf(handler); if (index >= 0) shutdown.splice(index, 1); };
+    },
   });
   cleanup(async () => { for (const close of shutdown) await close({ reason: "quit" }, ctx); });
   spiderExtension(pi as never, hostUnitPorts);
@@ -195,7 +198,8 @@ it("publishes the peer alias on Herdr approval previews", async ({ onTestFinishe
   installLedgerPublicationSchema(runs.db);
   runs.db.prepare("INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta").run("fixture", 1);
   const feed = createHerdrDataSource({
-    resolveRunDb: () => ({ db: openDbReadOnly(runs.db.raw.name)!, dbPath: runs.db.raw.name }),
+    resolveRunDb: () => ({ db: openDbReadOnly(runs.db.raw.name)!, dbPath: runs.db.raw.name,
+      ledgerOwner: { project: runs.storeKey, sessionId: "fixture", home: "native" } }),
     openApprovalDbs: () => ({ global: openDbReadOnly(hub.db.raw.name)!, repo: null }),
     runEvents: { on: () => () => {} }, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),

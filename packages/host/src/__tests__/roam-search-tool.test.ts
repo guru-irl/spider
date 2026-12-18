@@ -21,7 +21,7 @@ import { writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import { registerLinkedFolder, repoKey, storeFixture, worktreeKey } from "../../../db-core/src/__tests__/fixtures/store-links";
 import { addMemory } from "@spider/memory";
-import { commitChange } from "@spider/ledger";
+import { commitChange, requestReport } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { RunStore } from "../../../subagents/src/run-store";
 import { emitLog } from "../../../subagents/src/run-events";
@@ -231,7 +231,7 @@ it("prefers the linked relocate placement to the first catalog store for caller 
   expect(result.content[0].text).not.toMatch(/only the first worktree store was searched/i);
 }, 5000);
 
-function ledgerTools(registered = false) {
+function ledgerTools(registered = false, reserveFirst = false) {
   const fixture = createReplica("global", machine);
   const handles: Db[] = [];
   onTestFinished(() => {
@@ -258,7 +258,9 @@ function ledgerTools(registered = false) {
   }
   for (const sessionId of ["parent", "other"]) {
     db.prepare("INSERT INTO sessions(id,started_at,origin_machine) SELECT ?,1,machine_id FROM roam_meta").run(sessionId);
-    commitChange(db, { sessionId, project, home: "native" }, { op: "add", operationId: "add",
+    const owner = { sessionId, project, home: "native" } as const;
+    if (reserveFirst && sessionId === "parent") requestReport(db, owner, { eventId: "before-work", ready: false });
+    commitChange(db, owner, { op: "add", operationId: "add",
       goal: `needle ${sessionId}`, doneWhen: "Verified", next: "Check" });
   }
   const publish = (version: number, text = "needle report") => db.transaction(() => {
@@ -370,6 +372,47 @@ it("marks a registered store incomplete when its owner history has a gap", async
   expect(partial.structuredContent.hits).toHaveLength(2);
   expect(partial.structuredContent.incomplete).toBe(true);
   expect(partial.content[0].text).toContain("Incomplete results");
+  commitChange(host.db, { project: "worktree:example:main", sessionId: "parent", home: "native" },
+    { op: "add", operationId: "after-gap", goal: "needle after gap", doneWhen: "Verified", next: "Check" });
+  const internalGap = await search(args, true);
+  expect(internalGap.structuredContent.hits).toHaveLength(4);
+  expect(internalGap.structuredContent.incomplete).toBe(true);
+});
+
+it("accepts a report reservation before work but still detects later gaps", async () => {
+  const { search, host } = ledgerTools(true, true);
+  const args = { kinds: ["ledger"], session: "parent" };
+  const complete = await search(args, true);
+  expect(complete.structuredContent.hits).toHaveLength(2);
+  expect(complete.structuredContent.incomplete).toBeFalsy();
+  host.db.exec("UPDATE ledger_owners SET revision=revision+1 WHERE session_id='parent'");
+  const partial = await search(args, true);
+  expect(partial.structuredContent.hits).toHaveLength(2);
+  expect(partial.structuredContent.incomplete).toBe(true);
+});
+
+it("distinguishes a bounded history check from an observed gap", async () => {
+  const { search, host } = ledgerTools(true);
+  const owner = { project: "worktree:example:main", sessionId: "parent", home: "native" } as const;
+  const id = host.db.prepare("SELECT id FROM ledger_work WHERE session_id='parent'").pluck().get() as string;
+  let revision = 1;
+  const update = () => {
+    const receipt = commitChange(host.db, owner, { op: "update", id, expectedRevision: revision,
+      operationId: `update-${revision}`, next: `Check ${revision}`, reason: "Record progress" });
+    revision = receipt.revision;
+  };
+  host.db.transaction(() => { for (let i = 0; i < 255; i++) update(); })();
+  const args = { kinds: ["ledger"], session: "parent" };
+  const complete = await search(args, true);
+  expect(complete.structuredContent.hits.length).toBeGreaterThan(0);
+  expect(complete.structuredContent.incomplete).toBeFalsy();
+  expect(complete.structuredContent.unverified).toBeUndefined();
+  update();
+  const bounded = await search(args, true);
+  expect(bounded.structuredContent.hits.length).toBeGreaterThan(0);
+  expect(bounded.structuredContent.incomplete).toBeFalsy();
+  expect(bounded.structuredContent.unverified).toBe(true);
+  expect(bounded.content[0].text).toContain("unverified");
 });
 
 it("rejects a retired search selector before registering the requested project", async () => {

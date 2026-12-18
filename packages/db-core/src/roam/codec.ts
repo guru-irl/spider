@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from "../schema-version";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync,
@@ -7,10 +8,16 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isPullRequestKey, parsePullRequest } from "../pull-request-ref";
 import { isSessionRowEntity, SESSION_ROW_KEYS, type SessionRowEntity } from "../session-row-keys";
-import { DESCRIPTORS } from "./descriptors";
+import { DESCRIPTORS, ordinaryDescriptors } from "./descriptors";
 import { assertClockWithinSkew, assertHlc, validUnicode } from "./hlc";
+import { assertLedgerFields, isLedgerEntity } from "./ledger-codec";
 import { peerRowSkip } from "./row-authority";
-import type { BatchArtifact, BatchHeader, BatchRecord, Entity, JsonObject, RecordChange, Scope, StoreKey, ValidatedBatch } from "./types";
+import type {
+  BatchArtifact, BatchHeader, BatchRecord, Entity, JsonObject, RecordChange,
+  StoredRecord, Scope, StoreKey, ValidatedBatch,
+} from "./types";
+
+type Reader = { read(line: string): BatchRecord; finish(): void };
 
 export const HARD_BATCH_BYTES: number = 16 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -127,7 +134,7 @@ export function storeScope(key: unknown): Scope {
 }
 
 export function assertBatchHeader(value: unknown): asserts value is BatchHeader {
-  if (!object(value) || !exactKeys(value, HEADER_KEYS) || value.protocol !== 1 || value.schema !== 14 ||
+  if (!object(value) || !exactKeys(value, HEADER_KEYS) || value.protocol !== 1 || value.schema !== SCHEMA_VERSION ||
       !nonempty(value.batchId) || !isRoamUuid(value.senderMachine) || !isRoamUuid(value.senderStream) ||
       !nonnegative(value.after) || !nonnegative(value.through) || !nonnegative(value.count) ||
       value.through < value.after || value.through - value.after !== value.count) {
@@ -226,15 +233,31 @@ function assertSessionRowBody(entity: SessionRowEntity, body: Record<string, unk
 
 /** Validate an entire row projection before it can reach an apply transaction. */
 export function assertRecordChange(value: unknown, key: StoreKey): asserts value is RecordChange {
+  assertWireChange(value, key, SCHEMA_VERSION);
+}
+
+/** Only stored change rows may use the frozen descriptor set. */
+export function assertStoredRecord(value: unknown, key: StoreKey): asserts value is StoredRecord {
+  assertWireChange(value, key, object(value) && value.schema === 14 ? 14 : SCHEMA_VERSION);
+}
+
+function assertWireChange(value: unknown, key: StoreKey, schema: 14 | typeof SCHEMA_VERSION): void {
   if (!object(value) || !exactKeys(value, RECORD_KEYS) || !nonnegative(value.seq) || value.seq === 0 ||
-      !nonempty(value.changeId) || !nonempty(value.rowKey) || value.schema !== 14 ||
-      (value.op !== "put" && value.op !== "delete") || !nonempty(value.entity) ||
-      !Object.prototype.hasOwnProperty.call(DESCRIPTORS, value.entity)) {
+      !nonempty(value.changeId) || !nonempty(value.rowKey) || value.schema !== schema ||
+      (value.op !== "put" && value.op !== "delete") || !nonempty(value.entity)) {
     throw new Error("Invalid roaming record envelope");
   }
   if (!object(value.clock) || !exactKeys(value.clock, CLOCK_KEYS)) throw new Error("Invalid roaming record clock");
   assertHlc(value.clock);
   if (!isRoamUuid(value.clock.machine) || !isRoamUuid(value.clock.stream)) throw new Error("Invalid roaming origin identity");
+  if (schema === SCHEMA_VERSION && isLedgerEntity(value.entity)) {
+    if (storeScope(key) !== "worktree" || !nonempty(value.writerSession) || !positive(value.writerEpoch)) {
+      throw new Error("Invalid Ledger store or writer");
+    }
+    assertLedgerFields(value.entity, key, value.writerSession, value.rowKey, value.op, value.body, rowJson);
+    return;
+  }
+  if (!Object.hasOwn(ordinaryDescriptors(schema), value.entity)) throw new Error("Invalid roaming record envelope");
   const entity = value.entity as Entity;
   const descriptor = DESCRIPTORS[entity];
   if (descriptor.scope !== storeScope(key)) throw new Error("Roaming record belongs to another store");
@@ -255,7 +278,7 @@ export function assertRecordChange(value: unknown, key: StoreKey): asserts value
       : !/^[1-9]\d*$/.test(sessionRowIdentity) || !positive(Number(sessionRowIdentity)))) throw new Error("Invalid roaming session row tombstone key");
     return;
   }
-  if (entity === "session_homes" && object(value.body)) value.body = normalizeHomeProjection(value.body as JsonObject);
+  if (schema === 14 && entity === "session_homes" && object(value.body)) value.body = normalizeHomeProjection(value.body as JsonObject);
   if (!object(value.body) || !exactKeys(value.body, descriptor.columns) || value.body[descriptor.key] !== value.rowKey ||
       (descriptor.sessionColumn !== null && value.body[descriptor.sessionColumn] !== value.writerSession)) {
     throw new Error("Invalid roaming row projection or key");
@@ -384,17 +407,22 @@ export function validateBatchHeaderLine(line: string, advertised: BatchHeader, e
   let header: unknown;
   try { header = parseRoamJson(line); } catch { throw new Error("Invalid roaming batch header JSON"); }
   assertBatchHeader(header);
-  if (!isDeepStrictEqual(header, advertised) || header.storeKey !== expected.storeKey ||
-      header.senderMachine !== expected.senderMachine || header.senderStream !== expected.senderStream) {
+  if (!isDeepStrictEqual(header, advertised) || !matchesSender(header, expected)) {
     throw new Error("Roaming batch header or identity does not match");
   }
   return header;
 }
 
+function matchesSender(header: BatchHeader, expected: BatchExpectation): boolean {
+  return header.storeKey === expected.storeKey && header.senderMachine === expected.senderMachine &&
+    header.senderStream === expected.senderStream;
+}
+
 /** Keep one duplicate check across the entire artifact, including all bulk windows. */
-export function batchRecordValidator(header: BatchHeader, expected: BatchExpectation, keyForId = (id: string): string => id): {
-  read(line: string): BatchRecord; finish(): void;
-} {
+export function batchRecordValidator(header: BatchHeader, expected: BatchExpectation,
+  keyForId = (id: string): string => id): Reader {
+  assertBatchHeader(header);
+  if (!matchesSender(header, expected) || !nonnegative(expected.now)) throw new Error("Invalid roaming batch expectation");
   const changes = new Set<string>();
   let through = header.after;
   return {
@@ -407,7 +435,9 @@ export function batchRecordValidator(header: BatchHeader, expected: BatchExpecta
       if ("relayedChangeId" in record) {
         if (expected.peerToHub !== true) throw new Error("Unexpected relayed roaming record");
       } else {
-        const skip = expected.peerToHub && peerRowSkip(expected.senderMachine, record.clock.machine, record.entity);
+        const skip = expected.peerToHub && (isLedgerEntity(record.entity)
+          ? record.clock.machine !== expected.senderMachine
+          : peerRowSkip(expected.senderMachine, record.clock.machine, record.entity));
         if (!skip) assertClockWithinSkew(record.clock.ms, expected.now);
       }
       changes.add(id);

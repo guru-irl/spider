@@ -114,8 +114,9 @@ export interface DecisionStore {
   markSeen(id: DecisionId, revision: number): void;
   pendingAnswers(): AnsweredDecision[];
   markDelivered(id: DecisionId): void;
-  setStatus(report: StatusReport): StoredStatus;
+  /** Latest pre-Ledger report, for historical display only. */
   viewStatus(): StoredStatus | null;
+  retainedStatuses?(): StoredStatus[];
   listPullRequests(): StoredPullRequest[];
   editPullRequests(add: readonly PullRequestRef[], remove: readonly PullRequestRef[]): StoredPullRequest[];
   savePullRequestResult(row: StoredPullRequest, result: PullRequestResult, at: number): boolean;
@@ -272,19 +273,14 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
       db.prepare("UPDATE decisions SET delivered_at = ? WHERE session_id = ? AND number = ? AND state = 'answered' AND delivered_at IS NULL")
         .run(now(), sessionId, Number(id.slice(1)));
     },
-    setStatus(report) {
-      return write(() => {
-        const version = (latestStatus()?.version ?? 0) + 1;
-        const createdAt = now();
-        db.prepare("INSERT INTO status_reports (session_id, version, report_json, created_at) VALUES (?, ?, ?, ?)")
-          .run(sessionId, version, JSON.stringify(report), createdAt);
-        db.prepare("DELETE FROM status_reports WHERE session_id = ? AND version <= ?").run(sessionId, version - REPORT_LIMIT);
-        return { version, report, createdAt };
-      });
-    },
     viewStatus() {
       const row = latestStatus();
       return row ? statusFromRow(row) : null;
+    },
+    retainedStatuses() {
+      const rows = db.prepare("SELECT version, report_json, created_at FROM status_reports WHERE session_id=? ORDER BY version DESC LIMIT ?")
+        .all(sessionId, REPORT_LIMIT) as StatusRow[];
+      return rows.map(statusFromRow);
     },
     listPullRequests,
     editPullRequests(add, remove) {

@@ -18,8 +18,6 @@ import { legacyCompactionPath, legacyCompactionWarning } from "./compaction/lega
 import { DECISION_SHORTCUT_DEFAULTS, DECISION_SHORTCUT_FORMAT, decisionShortcut } from "./decisions/config.js";
 import { ACCENT_KEY, SPIDER_BLUE, storedAccent } from "./accent/palette.js";
 
-import { DEFAULT_STATUS_NUDGE_MINUTES, STATUS_NUDGE_KEY, statusNudgeMinutes } from "./decisions/config";
-
 export { controlMigrate } from "./control/migrate-cmd";
 
 const ROUTING_SAFETY_DEFAULTS = {
@@ -45,7 +43,6 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   ...USAGE_DEFAULTS,
   ...COMPACTION_DEFAULTS,
   ...ROUTING_SAFETY_DEFAULTS,
-  [STATUS_NUDGE_KEY]: DEFAULT_STATUS_NUDGE_MINUTES,
   "embeddings.drain": true,
   "conversations.enabled": true,
   "subagents.childMode": "rpc",
@@ -147,9 +144,6 @@ function configLayers(cwd: ConfigProject, localRoot = configStateRoot(cwd), glob
       if (!Object.hasOwn(layer.config, key)) continue;
       const error = compactionConfigError(key, layer.config[key]);
       if (error) errors.push(`invalid ${key} in ${file}: ${error}`);
-    }
-    if (Object.hasOwn(layer.config, STATUS_NUDGE_KEY) && statusNudgeMinutes(layer.config[STATUS_NUDGE_KEY]) === undefined) {
-      errors.push(`invalid ${STATUS_NUDGE_KEY} in ${file}: expected positive finite minutes`);
     }
     const value = layer.config["models.defaults"];
     if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
@@ -255,13 +249,30 @@ export function modelDefaultLayerForEdit(cwd: ConfigProject, scope: "local" | "g
 
 type ConfigSource = "default" | "global" | "local" | Record<string, "global" | "local">;
 
+// Resolve renamed passes within each layer so a local disable still overrides a global setting.
+function normalizeLearningPasses(layer: Record<string, unknown>): Record<string, unknown> {
+  const org = layer.organism;
+  const passes = org && typeof org === "object" && "passes" in org ? org.passes : undefined;
+  const nested: Record<string, unknown> = passes && typeof passes === "object" ? passes as Record<string, unknown> : {};
+  const result = { ...layer };
+  for (const [name, previous] of [["runMemory", "runMemoryTodo"], ["completedWorkMemory", "todoMemory"]] as const) {
+    const key = `organism.passes.${name}`;
+    const oldKey = `organism.passes.${previous}`;
+    const value = [layer[key], nested[name], layer[oldKey], nested[previous]].find(v => typeof v === "boolean");
+    delete result[oldKey];
+    if (value !== undefined) result[key] = value;
+    else delete result[key];
+  }
+  return result;
+}
+
 /** Effective config and its provenance come from the same read of both layers. */
 export function configValues(cwd: ConfigProject, localRoot?: string, globalRoot: string = paths.globalRoot): {
   config: Record<string, unknown>; sources: Record<string, ConfigSource>; errors: string[]; warnings: string[]; globalFile: string;
 } {
   const layers = configLayers(cwd, localRoot, globalRoot);
-  const g = layers.global.config;
-  const p = layers.local.config;
+  const g = normalizeLearningPasses(layers.global.config);
+  const p = normalizeLearningPasses(layers.local.config);
   const all = { ...DEFAULTS, ...g, ...p };
   const sources: Record<string, ConfigSource> = Object.fromEntries(Object.keys(all).map(key =>
     [key, Object.hasOwn(p, key) ? "local" : Object.hasOwn(g, key) ? "global" : "default"]));
@@ -271,10 +282,6 @@ export function configValues(cwd: ConfigProject, localRoot?: string, globalRoot:
     all[key] = localValid ? p[key] : globalValid ? g[key] : fallback;
     sources[key] = localValid ? "local" : globalValid ? "global" : "default";
   }
-  const localNudge = statusNudgeMinutes(p[STATUS_NUDGE_KEY]);
-  const globalNudge = statusNudgeMinutes(g[STATUS_NUDGE_KEY]);
-  all[STATUS_NUDGE_KEY] = localNudge ?? globalNudge ?? DEFAULT_STATUS_NUDGE_MINUTES;
-  sources[STATUS_NUDGE_KEY] = localNudge !== undefined ? "local" : globalNudge !== undefined ? "global" : "default";
   for (const key of GLOBAL_ONLY_CONFIG_KEYS) {
     all[key] = Object.hasOwn(g, key) ? g[key] : DEFAULTS[key];
     sources[key] = Object.hasOwn(g, key) ? "global" : "default";
@@ -362,9 +369,6 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: ConfigProject, k
   if (valueError) throw new Error(valueError);
   if (op === "set" && key === "ui.updateNotice" && !isUpdateNoticeMode(value)) {
     throw new Error("ui.updateNotice must be intro or off");
-  }
-  if (op === "set" && key === STATUS_NUDGE_KEY && statusNudgeMinutes(value) === undefined) {
-    throw new Error(`${STATUS_NUDGE_KEY} must be a positive finite number of minutes`);
   }
   // Ordinary edits stay local unless the caller explicitly chooses global.
   // Native path resolution supports a not-yet-created cwd. Check both its

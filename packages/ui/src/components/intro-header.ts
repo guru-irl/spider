@@ -18,7 +18,7 @@ export interface StartupSessionStats {
   turns: number;
   ageMs: number | undefined;
   runs: { total: number; active: number } | undefined;
-  todos: number | undefined;
+  ledger: { active: number; paused: number; ended: number; due: number; review: number; staleReport: boolean } | undefined;
 }
 
 export interface StartupResourceCounts {
@@ -40,7 +40,20 @@ export interface StartupFacts {
   resources: StartupResourceCounts;
 }
 
-const COMMANDS = [["/spider", "Tool menu"], ["/agents", "Subagent runs"], ["/todos", "Open todos"]] as const;
+type StartupCountsFacts = Omit<StartupFacts, "resources">;
+type HeaderMode = "full" | "counts";
+type HeaderFacts<Mode extends HeaderMode> = Mode extends "counts" ? StartupCountsFacts : StartupFacts;
+type HeaderOptions<Mode extends HeaderMode> = {
+  requestRender(): void;
+  intro?: IntroStyle;
+  reducedMotion?: boolean;
+} & (Mode extends "counts" ? { presentation: "counts" } : {
+  presentation?: "full";
+  openResources(): void;
+  readResources?(): StartupResourceCounts;
+});
+
+const COMMANDS = [["/spider", "Tool menu"], ["/agents", "Subagent runs"], ["/ledger", "Open Ledger"]] as const;
 const fit = (text: string, width: number) => truncateToWidth(text, width, "…", true);
 
 export function introDuration(ms: number, age = false): string {
@@ -63,7 +76,7 @@ const ARTWORK: Record<IntroStyle, IntroArt> = {
   weave: WEAVE,
 };
 
-function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: IntroArt, pose: number): string[] {
+function renderBody(width: number, theme: IntroTheme, facts: StartupCountsFacts, art: IntroArt, pose: number, countsOnly: boolean): string[] {
   const wide = width >= 108, beside = width >= 58;
   const web = art === SPIN || art === WEAVE;
   const rig = wide ? 40 : width >= 74 ? 30 : beside || (!web && width >= 27) ? 25 : 0;
@@ -75,7 +88,8 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: 
   const statsLeft = wide ? textLeft + 33 + gap : textLeft;
   const statsTop = wide ? idTop : idTop + 4;
   const commandsTop = wide ? 8 : statsTop + 7;
-  const textHeight = commandsTop + (wide ? COMMANDS.length + 1 : beside ? 1 : COMMANDS.length);
+  // Keep the side artwork's viewport; below-text artwork follows the stats.
+  const textHeight = countsOnly && !beside ? commandsTop : commandsTop + (wide ? COMMANDS.length + 1 : beside ? 1 : COMMANDS.length);
   const rigTop = beside ? 0 : textHeight;
   const height = rig && !web ? rigTop + HINGE_RIG_HEIGHT : textHeight;
   const rows = Array<string>(height).fill("");
@@ -91,20 +105,35 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: 
   put(idTop + 1, textLeft, fg("muted", [facts.cwd, facts.branch].filter(Boolean).join(" · ")), identityEnd);
   put(idTop + 2, textLeft, fg("dim", [facts.model, facts.thinking].filter(Boolean).join(" · ")), identityEnd);
 
-  if (wide) {
+  if (!countsOnly && wide) {
     put(commandsTop, textLeft, theme.bold(fg("muted", "Commands")), identityEnd);
     COMMANDS.forEach(([command, help], i) => put(commandsTop + i + 1, textLeft,
       fg("accent", command.padEnd(10)) + fg("dim", help), identityEnd));
   }
-  const { ageMs, compactions, turns, runs, todos, historyUnavailable } = facts.session;
+  const { ageMs, compactions, turns, runs, ledger, historyUnavailable } = facts.session;
   const statsWidth = Math.max(0, textEnd - statsLeft);
   put(statsTop, statsLeft, fg("borderMuted", REPLY_FRAME.top.repeat(statsWidth)));
+  const choose = (label: string, variants: string[]) => variants.find(value => label.length + 1 + visibleWidth(value) <= statsWidth) ?? "…";
+  const ledgerValue = ledger ? choose("Ledger", [
+    `${ledger.active} active · ${ledger.paused} paused · ${ledger.ended} ended`,
+    `${ledger.active} act · ${ledger.paused} pause · ${ledger.ended} end`,
+    `${ledger.active}act·${ledger.paused}pause·${ledger.ended}end`,
+  ]) : "—";
+  const attentionValue = ledger ? choose("Attention", [
+    `${ledger.due} due${ledger.staleReport ? " · report stale" : ""}`,
+    `${ledger.due} due${ledger.staleReport ? " · report!" : ""}`,
+    `${ledger.due} due${ledger.staleReport ? " · rpt!" : ""}`,
+    `${ledger.due}due${ledger.staleReport ? "·rpt!" : ""}`,
+  ]) : "—";
+  const historyValue = theme.bold(historyUnavailable ? "history unavailable" : `${compactions} / ${turns}`);
+  const runsValue = runs ? theme.bold(String(runs.total)) + fg("dim", ` · ${runs.active} active`) : "—";
+  const label = (names: string[], value: string) => names.find(name => name.length + 1 + visibleWidth(value) <= statsWidth) ?? names.at(-1)!;
   const stats = [
-    ["Compactions", historyUnavailable ? "—" : fg("accent", theme.bold(String(compactions)))],
-    ["Turns", theme.bold(historyUnavailable ? "history unavailable" : String(turns))],
+    [label(["Compactions / turns", "Compacts / turns", "History"], historyValue), historyValue],
     ["Age", theme.bold(ageMs === undefined ? "—" : introDuration(ageMs, true))],
-    ["Subagent runs", runs ? theme.bold(String(runs.total)) + fg("dim", ` · ${runs.active} active`) : "—"],
-    ["Open todos", theme.bold(knownCount(todos))],
+    [label(["Subagent runs", "Subagents"], runsValue), runsValue],
+    ["Ledger", theme.bold(ledgerValue)],
+    ["Attention", theme.bold(attentionValue)],
   ] as const;
   stats.forEach(([label, value], i) => {
     const tail = truncateToWidth(value, Math.max(1, statsWidth - 2));
@@ -112,10 +141,11 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: 
     const labelWidth = statsWidth - valueWidth - 1;
     put(statsTop + i + 1, statsLeft, fit(fg("muted", label), Math.max(0, labelWidth)) + " " + tail);
   });
-  if (!wide && beside) {
+  if (!countsOnly && !wide && beside) {
     put(commandsTop, textLeft, COMMANDS.map(([command]) => fg("accent", command)).join("  "));
-  } else if (!beside) {
-    COMMANDS.forEach(([command, help], i) => put(commandsTop + i, textLeft, fg("accent", command.padEnd(10)) + fg("dim", help)));
+  } else if (!countsOnly && !beside) {
+    COMMANDS.forEach(([command, help], i) => put(commandsTop + i, textLeft,
+      textEnd - textLeft < command.length + 3 ? fg("accent", command) : fg("accent", command.padEnd(10)) + fg("dim", help)));
   }
   if (rig) {
     const viewport = web ? { height: textHeight, lift: 2 } : undefined;
@@ -151,19 +181,21 @@ function renderResources(width: number, theme: IntroTheme, resources: StartupRes
   return [edge(BAND_GLYPHS.top), theme.style(truncateToWidth(row, inner, "", true), { bg }), edge(BAND_GLYPHS.bottom)];
 }
 
-export class StartupHeader implements Component {
+export class StartupHeader<Mode extends HeaderMode = "full"> implements Component {
   private readonly art: IntroArt;
+  private facts: StartupFacts | StartupCountsFacts;
+  private readonly options: HeaderOptions<"full"> | HeaderOptions<"counts">;
   private pose: number;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private hit?: { top: number; width: number };
-  private cache?: { width: number; resources: StartupResourceCounts; lines: string[] };
+  private cache?: { width: number; resources: StartupResourceCounts | undefined; lines: string[] };
   private disposed = false;
   private releaseUpdate?: Extract<StartupUpdateNotice, { kind: "release" }>;
   private packageUpdate?: Extract<StartupUpdateNotice, { kind: "packages" }>;
 
-  constructor(private readonly theme: IntroTheme, private facts: StartupFacts,
-    private readonly options: { requestRender(): void; openResources(): void; intro?: IntroStyle;
-      reducedMotion?: boolean; readResources?(): StartupResourceCounts }) {
+  constructor(private readonly theme: IntroTheme, facts: HeaderFacts<Mode>, options: HeaderOptions<Mode>) {
+    this.facts = facts;
+    this.options = options;
     this.art = ARTWORK[options.intro ?? DEFAULT_INTRO_STYLE];
     this.pose = options.reducedMotion ? this.art.frames.length - 1 : 0;
     if (options.reducedMotion) return;
@@ -179,8 +211,9 @@ export class StartupHeader implements Component {
     });
   }
 
-  update(facts: StartupFacts): void { this.facts = facts; this.invalidate(); this.options.requestRender(); }
+  update(facts: HeaderFacts<Mode>): void { this.facts = facts; this.invalidate(); this.options.requestRender(); }
   showUpdateNotice(notice: StartupUpdateNotice): void {
+    if (this.options.presentation === "counts") return;
     if (notice.kind === "release") this.releaseUpdate = notice;
     else this.packageUpdate = notice;
     this.invalidate();
@@ -191,16 +224,18 @@ export class StartupHeader implements Component {
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
     this.hit = undefined;
-    if (this.cache) this.facts = { ...this.facts, resources: this.cache.resources };
+    if (this.cache?.resources) this.facts = { ...this.facts, resources: this.cache.resources };
     this.disposed = true;
   }
 
   render(width: number): string[] {
-    const resources = (!this.disposed && width >= 12 ? this.options.readResources?.() : undefined) ?? this.facts.resources;
+    const countsOnly = this.options.presentation === "counts";
+    const resources = this.options.presentation === "counts" ? undefined
+      : (!this.disposed && width >= 12 ? this.options.readResources?.() : undefined) ?? (this.facts as StartupFacts).resources;
     if (this.cache?.width === width && this.cache.resources === resources) return this.cache.lines;
-    const lines = renderBody(width, this.theme, this.facts, this.art, this.pose);
+    const lines = renderBody(width, this.theme, this.facts, this.art, this.pose, countsOnly);
     this.hit = undefined;
-    if (width >= 12) {
+    if (width >= 12 && resources) {
       if (!this.disposed) this.hit = { top: lines.length, width };
       lines.push(...renderResources(width, this.theme, resources, this.facts.iconStyle));
       for (const notice of [this.releaseUpdate, this.packageUpdate]) {
@@ -213,7 +248,7 @@ export class StartupHeader implements Component {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     const hit = this.hit;
-    if (hit && event.type === "click" && event.button === "left" && event.x >= 0 && event.x < hit.width
+    if (this.options.presentation !== "counts" && hit && event.type === "click" && event.button === "left" && event.x >= 0 && event.x < hit.width
       && event.y >= hit.top && event.y < hit.top + 3) {
       this.options.openResources();
       return { handled: true };

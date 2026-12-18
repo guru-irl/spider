@@ -53,14 +53,13 @@ export const COMBINED_REVIEW_PROMPT: string =
   "yourself): reply with ONLY a single JSON object of exactly this " +
   "shape, no other prose:\n" +
   '{ "memory": [ { "category": string, "content": string, "scope": "global" | "repo", "justification": string, "evidence": string, "link"?: string } ], ' +
-  '"skills": [ { "name": string, "body": string, "related"?: string[] } ], ' +
-  '"todos": [] }\n' +
+  '"skills": [ { "name": string, "body": string, "related"?: string[] } ] }\n' +
   "`category` MUST be exactly one of: preference, convention, tool-quirk, " +
   "failure, correction, insight. This JSON is a REVIEW CANDIDATE only — it " +
   "is staged for human/automated review, never auto-approved and never " +
   "activated by you. If nothing is worth saving on either dimension, reply " +
   "with empty arrays: " +
-  '{ "memory": [], "skills": [], "todos": [] } (equivalent to "Nothing to save.").';
+  '{ "memory": [], "skills": [] } (equivalent to "Nothing to save.").';
 
 // The negative-lesson "Do NOT capture" block (background_review.py, originally
 // ~L250-273). Ported verbatim, retargeting `execute_code` → `exec`. This is the
@@ -145,6 +144,5 @@ export async function learningPass(
     memory: memory.slice(0, maxMemoryProposals),
     capDropped: Math.max(0, memory.length - maxMemoryProposals),
     skills: context ? parsed.skills : [],
-    todos: [],
   };
 }

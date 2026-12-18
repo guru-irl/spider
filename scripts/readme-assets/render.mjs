@@ -259,7 +259,8 @@ async function renderFrames(paneColumns = { herdr: [43, 26], roaming: [46, 46], 
     };
     const intro = new introUI.StartupHeader(theme, {
       iconStyle: 'nerd', version: '1.2.0', cwd, branch: 'stock-alerts',
-      session: { compactions: 0, turns: 2, ageMs: 180_000, todos: 2 },
+      session: { compactions: 0, turns: 2, ageMs: 180_000, runs: undefined,
+        ledger: { active: 2, paused: 0, ended: 0, due: 0, review: 0, staleReport: false } },
       resources: { context: 1, skills: 12, extensions: 4, prompts: 2, promptTokens: 1400 },
     }, { requestRender() {}, openResources() {}, reducedMotion: true });
     intro.showUpdateNotice({ kind: 'packages', names: ['spider'] });
@@ -270,6 +271,8 @@ async function renderFrames(paneColumns = { herdr: [43, 26], roaming: [46, 46], 
     ]);
     intro.dispose();
     assert.match(plain(transcript), /1 package update: spider · pi update --extensions/);
+    assert.match(plain(transcript), /2 active · 0 paused · 0 ended/);
+    assert.match(plain(transcript), /\/ledger\b/);
     assert.match(plain(transcript), /Use cursor paging/);
     assert.match(plain(transcript), /2 results/);
     assert.match(plain(transcript), /convention/);

@@ -178,7 +178,6 @@ The live footer shows corrected credits without basis markers, then the billing 
 | `copyButtons.enabled` | `true` | Copy buttons for finished replies in fullscreen mode. Takes effect after `/reload`. |
 | `decisions.openKey` | `"alt+shift+d"` | Open Decisions with an Alt letter shortcut. Use `off` to disable the shortcut; `/decisions` and the dock link still work. Changes apply after `/reload`. |
 | `decisions.statusKey` | `"alt+shift+s"` | Open Status with an Alt letter shortcut. Use `off` to disable the shortcut; `/status` and the dock link still work. Changes apply after `/reload`. |
-| `decisions.statusNudgeMinutes` | `20` | Active minutes between private reminders to update the status report. Set a positive number. Idle time does not count. |
 | `reload.auto` | `true` | Reload idle interactive parent sessions after a verified build, once active work and prompts are clear. Changes apply live. |
 | `usage.footer` | `true` | Global-only. Footer with corrected credits in parent TUI sessions. Changes apply live. |
 | `usage.counter.poll` | `true` | Global-only. Read-only account polling every ten minutes, in parent sessions only. Changes apply live. |
@@ -215,7 +214,7 @@ The live footer shows corrected credits without basis markers, then the billing 
 - Pi still applies its own limit on idle warming.
 - A subagent that sends nothing for 60 minutes stops holding warming. Any child event resets this clock and leaves the run status unchanged.
 
-- `organism.passes.runMemoryTodo`, `.todoMemory`, `.learning`, `.consolidation`, `.reflection`, and `.insights` all default to `true`.
+- `organism.passes.runMemory`, `.completedWorkMemory`, `.learning`, `.consolidation`, `.reflection`, and `.insights` all default to `true`.
 - [Memory and learning](memory-and-learning.md#reviewer-settings) lists the reviewer defaults and limits.
 - `auxiliary.background_review.provider` and `.model` default to empty overrides. [Background learning](memory-and-learning.md#background-learning) documents the learner default they resolve to.
 - The known editable fields are in `packages/ui/src/screens/config-schema.ts`. Consumer defaults are also in `packages/host/src/control.ts` and `packages/organism/src/config.ts`.

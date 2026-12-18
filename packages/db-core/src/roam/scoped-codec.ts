@@ -1,15 +1,18 @@
+import { SCHEMA_VERSION } from "../schema-version";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { assertRecordChange, isRoamUuid, parseRoamJson, storeScope } from "./codec";
 import { DESCRIPTORS } from "./descriptors";
 import { validUnicode } from "./hlc";
+import { isLedgerEntity } from "./ledger-codec";
 import type { RecordChange } from "./types";
 import type { ScopedFrame, ScopedHeader, ScopedIntent, ScopedParent } from "./scoped-types";
 
 declare const validatedScopedBrand: unique symbol;
 type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
-export type ValidatedScopedExchange = Readonly<{
-  header: DeepReadonly<ScopedHeader>; records: readonly Readonly<RecordChange>[]; sha256: string;
+export type ValidatedScopedExchange = Exchange<ScopedHeader, RecordChange>;
+type Exchange<H extends ScopedHeader, R extends RecordChange> = Readonly<{
+  header: DeepReadonly<H>; records: readonly Readonly<R>[]; sha256: string;
 }> & { readonly [validatedScopedBrand]: true };
 
 export class ScopedBoundsError extends Error {}
@@ -94,7 +97,7 @@ function assertParent(value: unknown, sessionId: string): asserts value is Scope
 }
 
 function assertHeader(value: unknown): asserts value is ScopedHeader {
-  if (!keys(value, "version", "schema", "intent", "cut", "count", "prefix") || value.version !== 1 || value.schema !== 14 ||
+  if (!keys(value, "version", "schema", "intent", "cut", "count", "prefix") || value.version !== 1 || value.schema !== SCHEMA_VERSION ||
     !position(value.cut) || !position(value.count) || !keys(value.prefix, "home", "parents") || !Array.isArray(value.prefix.parents)) {
     throw new Error("Invalid scoped header");
   }
@@ -120,16 +123,17 @@ function assertHeader(value: unknown): asserts value is ScopedHeader {
 }
 
 function assertScope(record: RecordChange, intent: ScopedIntent): void {
-  if (intent.startup && (record.entity === "run_events" ||
-      (record.writerEpoch !== null && record.writerEpoch >= intent.expectedHome.epoch)))
+  if (intent.startup && record.writerEpoch !== null && record.writerEpoch >= intent.expectedHome.epoch)
     throw new Error("Out-of-scope scoped startup row");
   if (record.entity === "session_homes") {
     if (record.op !== "put" || record.rowKey !== intent.sessionId || record.clock.machine !== intent.hubMachine) {
       throw new Error("Out-of-scope scoped home");
     }
   } else if (intent.role === "worktree") {
-    const sessionColumn = DESCRIPTORS[record.entity].sessionColumn!;
     if (record.writerSession !== intent.sessionId) throw new Error("Out-of-scope scoped writer");
+    // Direct owners were checked by the wire codec. Only apply can resolve indirect parents.
+    if (isLedgerEntity(record.entity)) return;
+    const sessionColumn = DESCRIPTORS[record.entity].sessionColumn!;
     // Restates the writer and record-validator invariant if either check changes.
     if ((record.body && record.body[sessionColumn] !== intent.sessionId) ||
       (record.entity === "sessions" && record.rowKey !== intent.sessionId)) throw new Error("Out-of-scope scoped row");
@@ -182,6 +186,12 @@ export function validateScopedFrame(frame: ScopedFrame, expected: ScopedIntent, 
 }
 
 export function encodeScopedFrame(header: ScopedHeader, records: readonly RecordChange[], maxBytes: number): ScopedFrame {
+  const frame = encodeFrame(header, records, maxBytes);
+  validateScopedFrame(frame, header.intent, maxBytes);
+  return frame;
+}
+
+function encodeFrame(header: ScopedHeader, records: readonly RecordChange[], maxBytes: number): ScopedFrame {
   const limit = scopedByteLimit(maxBytes, header.intent.startup?.version);
   const chunks: Buffer[] = [];
   let byteLength = 0;
@@ -192,7 +202,5 @@ export function encodeScopedFrame(header: ScopedHeader, records: readonly Record
     chunks.push(Buffer.from(line));
   }
   const bytes = Buffer.concat(chunks, byteLength);
-  const frame = { bytes, byteLength, sha256: sha256(bytes) };
-  validateScopedFrame(frame, header.intent, maxBytes);
-  return frame;
+  return { bytes, byteLength, sha256: sha256(bytes) };
 }

@@ -512,7 +512,7 @@ export function localStoreInventoryDiagnostics(root: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [], seen = new Set<string>();
   try {
     const path = join(root, "spider.db"); db = openOwned(path);
-    if (!db || Number(db.pragma("user_version")) !== 14) return diagnostics;
+    if (!db || Number(db.pragma("user_version")) !== SCHEMA_VERSION) return diagnostics;
     diagnostics.push(...stopRecordDiagnostics(db));
     const projects = db.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as DoctorProject[];
     const catalog = readDoctorCatalog(db, projects, path); db.close(); db = undefined;

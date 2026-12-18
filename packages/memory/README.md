@@ -6,7 +6,7 @@
 
 - `@spider/db-core` owns SQLite connections, schema and migrations. Repo notes use `memory` and `memory_fts`. Global notes use `global_memory`, and there is no global FTS table.
 - `@spider/host` registers `remember`, `recall` and `control memory`, and runs the `before_agent_start` hook. Its `readInjectionSnapshot` in `packages/host/src/injection-snapshot.ts` resolves the read-only session binding and reads the global and repo files separately, so a broken tier cannot hide the other tier. The host `session_start` hook records session metadata. It is not a memory hook.
-- `@spider/context` combines memory with indexed content, sessions and todos for unified search. `@spider/organism` stages background memory candidates and decides when to drain sessions. The host does not start an embed worker during extension registration.
+- `@spider/context` searches memory alongside indexed content, sessions, Ledger work, and published status. `@spider/organism` stages background memory candidates and decides when to drain sessions. The host does not start an embed worker during extension registration.
 
 ## Modules and exports
 

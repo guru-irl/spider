@@ -61,7 +61,7 @@ spider batch commands:[{language:"shell",code:"node -v"},{language:"shell",code:
 
 - Index reference material once, then search it instead of reading it again and again.
 - `fetch` downloads pages, converts them, caches them and indexes them. It takes one URL or a batch of requests.
-- Search combines full-text and vector matches across memory, indexed content, sessions and todos. Vector search works only when the native modules and the embedder are available.
+- Search combines matches across memory, indexed content, sessions, Ledger work and published status. Vector search works only when the native modules and the embedder are available. Ledger and status reads are scoped and paged.
 - When a source changes, index it again to replace its chunks.
 
 ```text
@@ -72,29 +72,57 @@ spider search query:"retry backoff" kinds:["content","memory"]
 
 ## Memory
 
-- Remember durable facts, with a justification and a link to the source. Keep task progress in todos or in the conversation.
+- Remember durable facts, with a justification and a link to the source. Keep commitments and their progress in the Ledger.
 - Use global scope only when the fact holds in every repo. Otherwise use repo scope.
 - Review staged writes with `control memory sub:"pending"`, then approve or reject each one.
 - [Memory and learning](memory-and-learning.md) covers storage caps, injection, reviewers and skill staging.
 
-## Todos
+## Ledger
 
-- Use one todo for each open checklist item, and toggle it as soon as the item is done.
-- `id` is the per-session sequence number that the list returns. It is not a run ID.
+A workstream records an outcome, its completion condition, and the next action. Add one deliberately when you take on a commitment. The owning parent changes the commitment and decides when it is delivered. A worker result, a passing test, or a merged pull request does not deliver it.
+
+The following JSON objects are separate `spider` tool calls, not shell commands. They illustrate a release with two required steps. Replace `L1`, the step IDs, and each `expectedRevision` with values returned by your own reads. Do not copy the revision numbers as a sequence.
+
+<!-- ledger-examples:start -->
+```json
+[
+  {"action":"ledger","op":"add","goal":"Ship the retry fix","doneWhen":"The fix passes a live retry check","next":"Review the change","steps":["Review the change","Verify the fix in use"]},
+  {"action":"ledger","op":"update","id":"L1","expectedRevision":1,"reason":"Review is complete","next":"Verify the fix in use"},
+  {"action":"ledger","op":"record","id":"L1","expectedRevision":2,"checkpoint":"Change merged","next":"Verify the fix in use","milestone":true,"references":[{"kind":"pull-request","destination":"https://example.com/change/42","label":"Merged change"}]},
+  {"action":"ledger","op":"deliver","id":"L1","expectedRevision":3,"outcome":"The live retry check passed","verification":{"kind":"evidence","destination":"https://example.com/check/42","label":"Live retry check"},"dispositions":[{"stepId":"<review-step-id>","disposition":"completed","result":"Change reviewed"},{"stepId":"<verify-step-id>","disposition":"completed","result":"Live retry check passed"}]},
+  {"action":"ledger","op":"list","state":"active"},
+  {"action":"ledger","op":"view","id":"L1"},
+  {"action":"ledger","op":"history","id":"L1"},
+  {"action":"ledger","op":"evidence","id":"L1"}
+]
+```
+<!-- ledger-examples:end -->
+
+Use `steps` to read step IDs and `field` to read a long field. `record` appends a checkpoint. To change the promise or its required steps, use `update` with a reason. `block` records a reason, what you are waiting for, and the next safe action. `pause` records a reason and a resume condition. Use `resume`, `reopen`, or `abandon` for those explicit transitions. Delivery requires a verification reference and a disposition for every required step.
+
+Writes after `add` require the last observed `expectedRevision`. If a write is stale, read the item again before deciding what to do. For a retry of the same intent, reuse the same `operationId` and input. Spider uses the tool call ID when no explicit operation ID is supplied. Duplicate review may return an existing item or add the commitment with a visible warning if review was unavailable.
+
+To assign a worker to an existing step, read the workstream and its steps first. Replace the stable work ID, step ID, and revision below with those returned by the reads. The assignment requires the stable work ID, not the `L1` display number.
+
+<!-- ledger-assignment:start -->
+```json
+{"action":"run","agent":"worker","task":"Verify the fix in use","ledger":{"id":"<work-id>","stepId":"<verify-step-id>","expectedRevision":3}}
+```
+<!-- ledger-assignment:end -->
+
+Spider records an assigned worker's settled result or blocker as a run-event reference. The parent reviews that fact, records any additional evidence, and remains responsible for delivery. Late results remain in history without changing the current assignment. Unassigned runs cannot create Ledger work.
+
+`/ledger` opens the authorized work view. `list` defaults to active work: Next, Ongoing, and Blocked. Use a state filter for paused or ended work. Lists, details, history, evidence, and search return bounded pages: five summaries by default, at most 20, and at most 8 KiB for the combined tool text and details. Request a continuation only when needed, with the same selectors and returned cursor. A session filter narrows an authorized read; it does not grant access. A display number is local to its owning session; stable IDs survive moves.
 
 ```text
-spider todo op:"add" text:"Write the retry regression test"
-spider todo op:"list"
-spider todo op:"toggle" id:"1"
-spider todo op:"remove" id:"2"
+spider search query:"retry fix" kinds:["ledger"]
+spider search query:"merged change" kinds:["status"]
+spider status op:"refresh"
+spider status op:"view"
+spider status op:"history"
 ```
 
-- `remove` deletes items that are no longer needed. `clear` removes only done items and reports how many it removed and how many open items it kept.
-- `clear force:true` removes every item in the current session. Clear rejects session selectors.
-- `sessions` lists the sessions that have todos. `view session:"<selector>"` shows another session's list, and `session:"all"` works too.
-- `toggle` and `remove` take an `id` (the sequence number within the session) and an optional `session`. The session can be a session ID, a unique prefix, or a unique name in this project database. Without a session, they act on the current session.
-- Changes are rejected for `session:"all"`, for selectors that match no session or more than one, and for missing or unknown IDs.
-- `/todos` opens the live overlay.
+`refresh` requests a report; the receipt does not mean one was published. `view` reads the latest published version and `history` reads earlier versions. `/status` opens the latest report without starting a reporter or sending a notice. A report can lag newer Ledger facts. The dated version and freshness indicator show that distinction. PR tracking and decisions remain separate from Ledger delivery.
 
 ## Change the accent color
 

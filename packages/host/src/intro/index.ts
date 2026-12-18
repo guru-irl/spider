@@ -11,7 +11,7 @@ import { modelName } from "../model-name.js";
 import { openSessionHistoryDb } from "../session-run-db.js";
 import { formatVisitCredits, readVisitUsage } from "./visit-usage.js";
 import { beginChange, finishChange, newVisitChanges, summarizeChanges } from "./changes.js";
-import { countVisitCompactions, readIntroStats, readSpiderStats } from "./stats.js";
+import { countVisitCompactions, readIntroLedger, readIntroStats, readSpiderStats, type IntroLedgerGrant } from "./stats.js";
 import { sessionHistory } from "../session-history.js";
 import { createResourceCountReader, observeResources, resourcesDocument } from "./resources.js";
 import { installUpdateNotices } from "./update-notices.js";
@@ -24,6 +24,9 @@ interface QuitTerminal {
 }
 interface IntroOptions {
   admitted(): boolean;
+  ledgerGrant?(): IntroLedgerGrant | undefined;
+  /** Signal committed Ledger changes and permission loss from the host's live source. */
+  subscribeLedger?(refresh: () => void): () => void;
   piVersion?: string;
   iconStyle?(cwd: string): IconStyle | undefined;
   terminal?: QuitTerminal;
@@ -53,6 +56,9 @@ interface Mount {
   theme?: IntroTheme;
   header?: StartupHeader;
   statsRead?: ReturnType<typeof setImmediate>;
+  ledgerGeneration: number;
+  ledgerDue?: ReturnType<typeof setTimeout>;
+  unsubscribeLedger?: () => void;
   branchRead?: AbortController;
   readingResources?: boolean;
   closeResources?: () => void;
@@ -63,7 +69,7 @@ const oneLine = (text: string) => stripTerminalSequences(text).replace(/[\x00-\x
 const shortCwd = (cwd: string) => cwd === homedir() || cwd.startsWith(homedir() + sep) ? "~" + cwd.slice(homedir().length) : cwd;
 
 function visibleSessionStats(session: ExtensionContext["sessionManager"], now: number): ReturnType<typeof readIntroStats> {
-  const unavailable = () => ({ historyUnavailable: true, compactions: 0, turns: 0, ageMs: undefined, runs: undefined, todos: undefined });
+  const unavailable = () => ({ historyUnavailable: true, compactions: 0, turns: 0, ageMs: undefined, runs: undefined, ledger: undefined });
   if (sessionHistory(session).kind === "unknown") return unavailable();
   try { return readIntroStats(session, now); }
   catch (error) {
@@ -90,7 +96,9 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
   function dispose(keepVisit: boolean): Mount | undefined {
     const previous = mount;
     mount = undefined;
+    previous?.unsubscribeLedger?.();
     if (previous?.statsRead) clearImmediate(previous.statsRead);
+    if (previous?.ledgerDue) clearTimeout(previous.ledgerDue);
     previous?.branchRead?.abort();
     previous?.restoreUpdateNotices?.();
     previous?.header?.dispose();
@@ -123,15 +131,35 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     if (current.statsRead) return;
     current.statsRead = setImmediate(() => {
       current.statsRead = undefined;
-      if (mount !== current || !options.admitted()) return;
+      if (mount !== current) return;
+      const generation = current.ledgerGeneration;
       const { visit, context, facts } = current;
+      if (!options.admitted() || context.sessionManager.getSessionId() !== visit.sessionId) {
+        if (mount !== current || current.ledgerGeneration !== generation) return;
+        if (current.ledgerDue) clearTimeout(current.ledgerDue);
+        current.ledgerDue = undefined;
+        update(current, { session: { ...facts.session, ledger: undefined } });
+        return;
+      }
+      let runs = facts.session.runs;
       try {
         const { db } = openSessionHistoryDb(context.cwd, visit.sessionId);
-        try {
-          const stats = readSpiderStats(visit.sessionId, false, db);
-          update(current, { session: { ...facts.session, ...stats } });
-        } finally { db.close(); }
+        try { runs = readSpiderStats(visit.sessionId, false, db).runs; }
+        finally { db.close(); }
       } catch { /* Missing or unreadable local history should not hold up the TUI. */ }
+      let snapshot: ReturnType<typeof readIntroLedger>;
+      try { snapshot = readIntroLedger(options.ledgerGrant?.(), visit.sessionId, Date.now()); }
+      catch { /* A missing or retired host grant is unavailable. */ }
+      // The resolver can synchronously signal invalidation or retire this mount.
+      if (mount !== current || current.ledgerGeneration !== generation) return;
+      if (current.ledgerDue) clearTimeout(current.ledgerDue);
+      current.ledgerDue = undefined;
+      if (snapshot?.nextDue != null) {
+        const delay = Math.min(2_147_483_647, Math.max(0, snapshot.nextDue - Date.now()));
+        current.ledgerDue = setTimeout(() => { current.ledgerDue = undefined; readDbLater(current); }, delay);
+        current.ledgerDue.unref?.();
+      }
+      update(current, { session: { ...facts.session, runs, ledger: snapshot?.counts } });
     });
     current.statsRead.unref?.();
   }
@@ -150,7 +178,7 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
       iconStyle: options.iconStyle?.(ctx.cwd), cwd: oneLine(shortCwd(ctx.cwd)), ...identity(ctx),
       session: visibleSessionStats(ctx.sessionManager, now), resources: readResources(),
     };
-    const current: Mount = { visit, context: ctx, facts };
+    const current: Mount = { visit, context: ctx, facts, ledgerGeneration: 0 };
     mount = current;
     ctx.ui.setHeader((tui, theme) => {
       current.theme = theme;
@@ -167,6 +195,18 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
       current.restoreUpdateNotices = installUpdateNotices(options.interactiveMode,
         () => mount === current && options.admitted() ? current.header : undefined, off);
     }
+    const unsubscribeLedger = options.subscribeLedger?.(() => {
+      if (mount !== current) return;
+      current.ledgerGeneration++;
+      if (current.ledgerDue) clearTimeout(current.ledgerDue);
+      current.ledgerDue = undefined;
+      if (current.facts.session.ledger !== undefined) {
+        update(current, { session: { ...current.facts.session, ledger: undefined } });
+      }
+      readDbLater(current);
+    });
+    if (mount !== current) { unsubscribeLedger?.(); return; }
+    current.unsubscribeLedger = unsubscribeLedger;
     readDbLater(current);
     const branchRead = current.branchRead = new AbortController();
     execFile("git", ["branch", "--show-current"], { cwd: ctx.cwd, timeout: 500, signal: branchRead.signal, maxBuffer: 4096 }, (err, output) => {
@@ -176,11 +216,18 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
   });
   function refresh(ctx: ExtensionContext): void {
     const current = mount;
-    if (!current || ctx.sessionManager?.getSessionId() !== current.visit.sessionId || !options.admitted()) return;
+    if (!current) return;
+    current.ledgerGeneration++;
     current.context = ctx;
+    if (ctx.sessionManager?.getSessionId() !== current.visit.sessionId || !options.admitted()) {
+      if (current.ledgerDue) clearTimeout(current.ledgerDue);
+      current.ledgerDue = undefined;
+      update(current, { session: { ...current.facts.session, ledger: undefined } });
+      return;
+    }
     const session = visibleSessionStats(ctx.sessionManager, Date.now());
-    // Keep previously observed DB counters until the deferred read completes.
-    update(current, { ...identity(ctx), session: { ...session, runs: current.facts.session.runs, todos: current.facts.session.todos } });
+    // Clear Ledger counts until a fresh grant confirms the current binding.
+    update(current, { ...identity(ctx), session: { ...session, runs: current.facts.session.runs, ledger: undefined } });
     readDbLater(current);
   }
   pi.on("turn_end", (_event, ctx) => refresh(ctx));

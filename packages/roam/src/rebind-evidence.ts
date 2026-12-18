@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Db } from "@spider/db-core";
+import { SCHEMA_VERSION, type Db } from "@spider/db-core";
 import { assertBatchHeader, storeScope } from "@spider/db-core/roam/codec";
 import { localEntries } from "@spider/db-core/roam/local-state";
 import { peerRemovalKind } from "./journal";
@@ -47,7 +47,7 @@ type HomeEvidence = RelocateHome | { sessionId: string; machineId: string; state
 
 function verifiedSnapshots(snapshots: RebindSnapshots, machineId: string) {
   const { global, journal } = snapshots;
-  if (!isMachineId(machineId) || !global?.raw.readonly || !journal?.raw.readonly || global.pragma("user_version") !== 14)
+  if (!isMachineId(machineId) || !global?.raw.readonly || !journal?.raw.readonly || global.pragma("user_version") !== SCHEMA_VERSION)
     throw new Error("Unavailable retirement snapshots");
   const identity = global.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as
     { machine_id: unknown; store_key: unknown } | undefined;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import type { ApprovalSummary, NotificationUrgency, RunId, SessionFeed, SessionId, SpaceId, TodoSummary } from '../../../src/contracts.js';
+import type { ApprovalSummary, NotificationUrgency, RunId, SessionFeed, SessionId, SpaceId } from '../../../src/contracts.js';
 export interface SpiderPanelModel {
   sessions: { id: SessionId; feed: SessionFeed }[];
   spaces: { id: SpaceId | null; name: string | null; sessionIds: SessionId[] }[];
@@ -20,10 +20,11 @@ export interface NotificationItem {
   kind: 'intentional'; key: string; tokens: string[]; parts: NotificationPart[]; action: 'Open';
   sessionId: SessionId; runId: RunId | null; urgency: NotificationUrgency; createdAt: number; expiresAt: number;
 }
-export interface SessionFact { kind: 'live' | 'todos'; count: number; label: string }
-export interface SessionFacts {
-  id: SessionId; name: string; state: string; live: number; openTodos: number; facts: SessionFact[]; cost: string | null;
-  todos: TodoSummary[]; moreTodos: number; triggers: { name: string; next: string }[];
+export interface SessionFact { kind: 'live' | 'ledger'; count: number; label: string }
+interface LedgerPreview { ledger: SessionFeed['ledger']; moreActive: number | null }
+export interface SessionFacts extends LedgerPreview {
+  id: SessionId; name: string; state: string; live: number; facts: SessionFact[]; cost: string | null;
+  triggers: { name: string; next: string }[];
 }
 export interface PanelScope {
   spaces: readonly { id: string; tabs: readonly { id: string }[] }[];
@@ -65,8 +66,8 @@ export function projectSpaceNotifications(snapshot: {
   now: number; read: NotificationFeedRead; errors: readonly { source: string }[]; seen?: ReadonlyMap<string, number>; dismissed?: ReadonlySet<string>;
 }): SpaceNotifications;
 export interface MemoryReviewRow extends ApprovalSummary { key: string; scopeLabel: string }
-export interface SessionView {
-  id: SessionId; name: string; state: 'live' | 'closed' | 'disconnected'; todos: TodoSummary[]; done: number; moreRuns: number;
+export interface SessionView extends LedgerPreview {
+  id: SessionId; name: string; state: 'live' | 'closed' | 'disconnected'; moreRuns: number;
   runs: { id: string; name: string; status: string; viewer: string | null; when: string }[];
   usage: { label: string; value: string }[];
 }
@@ -85,6 +86,7 @@ export function readDismissed(value: unknown, now: number): Map<string, number>;
 export function pruneDismissed(dismissed: ReadonlyMap<string, number> | ReadonlySet<string>, items: readonly NotificationItem[], now?: number): Map<string, number>;
 export function panelIsShown(snapshot: unknown, modId: string): boolean;
 export function projectMemoryReview(feeds: readonly SessionFeed[]): MemoryReviewRow[];
+export function ledgerOpenRequest(rendered: SessionFeed, current: SessionFeed | undefined, liveOwners: ReadonlySet<string>, now: number): { op: 'openView'; view: 'ledger' } | null;
 export function projectSessionView(feed: SessionFeed, now: number): SessionView;
 export function projectSessionFacts(feed: SessionFeed, now: number): SessionFacts;
 export function projectSpacePanel(feeds: readonly SessionFeed[], space: PanelSpace | null, now: number, extra?: PanelExtras): { space: PanelSpace | null; pace: PanelPace; notifications: NotificationItem[]; sessions: (SessionFacts & { feed: SessionFeed })[] };

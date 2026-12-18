@@ -2,12 +2,13 @@ import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, type Db 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { isTerminalRunStatus, RunStore, type RunRow } from "../run-store";
+import { AssignmentRefused, isTerminalRunStatus, RunStore, warnAssignmentRefused, type BindRunLedger, type RunRow } from "../run-store";
 import { hasOwnership, isLocalRun } from "../roam-origin";
 import { runUsageSummary, sumUsage, safelyReportUsage } from "../usage";
 import { RunEventTailer } from "../event-tailer";
 import { Runner, UNDELIVERED_RUN_QUERY, type Spawner } from "../runner";
-import type { PipelineStage } from "../schemas";
+import { Value } from "typebox/value";
+import { RunLedgerParams, type PipelineStage, type RunLedgerTarget } from "../schemas";
 import { PipelineCoordinator } from "../pipeline";
 import { getCoordinators, notifyCurrentWait, setupEscalationNotifier, trackChain, type SessionCoordinators } from "../coordinators";
 import { runChain } from "../chain";
@@ -32,7 +33,7 @@ function formatCompactionCount(compactionCount?: number): string {
 }
 
 /** Inject a completion message; retain UI notifications outside the TUI. Best-effort. */
-export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { provider?: string; model?: string; cost: number; usage?: import("../usage").UsageLike; at?: number }[]) => string; [key: string]: any }): (run: any, status: string, result?: string) => void {
+export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { provider?: string; model?: string; cost: number; usage?: import("../usage").UsageLike; at?: number }[]) => string; [key: string]: any }, ledger?: RunLedgerRuntime): (run: any, status: string, result?: string) => void {
   return (run, status, result) => {
     if (!isTerminalRunStatus(status)) return;
     const local = (row: any): boolean => {
@@ -40,6 +41,9 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
       try { return !!row && !!ctx.db && isLocalRun(ctx.db, row.id); } catch { return false; }
     };
     if (!local(run)) return;
+    // An adopted or self-finalized child can settle without a new local event.
+    // Reconciliation is independent of the notification claim and UI delivery.
+    try { ledger?.settled(ctx.sessionId, run.id); } catch { /* recover from the saved events later */ }
     // The caller's own kill result already reported this cancellation.
     const completion = result ?? run.result ?? "";
     if (status === "cancelled" && completion.startsWith("killed by spider kill from this session") && !/\d+ steer\(s\) (?:accepted but not confirmed|no reply yet, delivery unknown)\./.test(completion)) return;
@@ -60,7 +64,7 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
       for (const warning of warnings) {
         try {
           const payload = JSON.parse(warning.payload);
-          if ((payload.thinkingNotice === true || payload.reload === true || (payload.launchWarning === true && payload.printFallback === true)) && typeof payload.message === "string") {
+          if ((payload.assignmentRefused === true || payload.thinkingNotice === true || payload.reload === true || (payload.launchWarning === true && payload.printFallback === true)) && typeof payload.message === "string") {
             notes.add(payload.message);
             if (payload.chainInterrupted === true) interruption = payload.message;
           }
@@ -135,7 +139,14 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
   };
 }
 
+export interface RunLedgerRuntime {
+  forDispatch(db: Db, sessionId: string): BindRunLedger;
+  settled(sessionId: string, runId: string): void;
+}
+
 interface RunDeps {
+  ledger?: RunLedgerRuntime;
+  bindLedger?: BindRunLedger;
   supervise?: boolean;
   makeStore?: (db: any) => RunStore;
   makeRunner?: (db: any, sessionId: string, cwd: string, deps: any) => any;
@@ -148,8 +159,26 @@ interface RunDeps {
 export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) => Promise<{ content: string; details: any }> {
   return async function runHandler(args: any, ctx: any) {
     const groups = [args.tasks, args.chain, args.pipeline].filter(Array.isArray);
+    if (groups.length && args.ledger !== undefined) throw Error("Specify ledger on each assigned worker, not on the group.");
     if (groups.length && args.profile !== undefined) throw Error("Specify profile on each worker, not on the group.");
+    let assigned = false;
+    const revisions = new Map<string, number>();
+    const parallelSteps = new Set<string>();
     for (const item of groups.length ? groups.flat() : [args]) {
+      if (item.ledger !== undefined) {
+        if (!Value.Check(RunLedgerParams, item.ledger)) throw Error("Invalid ledger target. Supply only id, stepId and expectedRevision.");
+        if (groups.length > 1) throw Error("Specify one dispatch mode for ledger assignments.");
+        assigned = true;
+        if (!overrides.ledger && !overrides.bindLedger) throw Error("Ledger assignments are unavailable.");
+        const { id, stepId, expectedRevision } = item.ledger;
+        if (revisions.has(id) && revisions.get(id) !== expectedRevision) throw Error("Use one Ledger revision per workstream.");
+        revisions.set(id, expectedRevision);
+        if (Array.isArray(args.tasks)) {
+          if (item.count !== undefined && item.count !== 1) throw Error("A Ledger step requires exactly one worker.");
+          if (parallelSteps.has(stepId)) throw Error("Assign each Ledger step only once per parallel request.");
+          parallelSteps.add(stepId);
+        }
+      }
       if (item.agent === "worker_complex") throw Error('Use agent "worker" with profile "complex".');
       if (item.profile !== undefined && ((item.agent ?? "worker") !== "worker" || !WORKER_PROFILES.includes(item.profile))) {
         throw Error('Only a worker accepts profile "regular" or "complex".');
@@ -188,7 +217,11 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     if (typeof scratchProject !== "string" && scratchProject.storage === "private") {
       ensurePrivateWorktreeDirectory(scratchProject, "agent-tmp");
     }
-    const store = overrides.makeStore?.(ctx.db) ?? new RunStore(ctx.db, ctx.globalDb);
+    const binder = assigned && overrides.ledger ? overrides.ledger.forDispatch(ctx.db, ctx.sessionId) : overrides.bindLedger;
+    const deferred = assigned && (Array.isArray(args.chain) || Array.isArray(args.pipeline));
+    const bindLedger = deferred && binder?.forDeferred ? binder.forDeferred()
+      : parallelSteps.size > 0 && binder?.forParallel ? binder.forParallel() : binder;
+    const store = overrides.makeStore?.(ctx.db) ?? new RunStore(ctx.db, ctx.globalDb, bindLedger);
     const coords =
       overrides.getCoordinators?.(ctx) ??
       getCoordinators(ctx.sessionId, () => {
@@ -201,7 +234,20 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     const spawn = overrides.spawner ?? defaultSpawner;
     const scratchRoot = paths.scratch("project", scratchProject);
     const dbPath = ctx.runDbPath ?? ctx.project?.dbPath ?? "";
-    const onComplete = makeAsyncNotifier(ctx);
+    const notify = makeAsyncNotifier(ctx, assigned ? overrides.ledger : undefined);
+    // Foreground completion precedes the next bind. Hold the notice until we
+    // know whether to report a running chain or a refusal on the previous run.
+    let holdNotice = false;
+    let pendingNotice: { row: RunRow; result?: string } | undefined;
+    const flushNotice = () => {
+      const pending = pendingNotice;
+      pendingNotice = undefined;
+      if (pending) notify(pending.row, "done", pending.result);
+    };
+    const onComplete = (row: RunRow, status: string, result?: string) => {
+      if (holdNotice && status === "done") pendingNotice = { row, result };
+      else notify(row, status, result);
+    };
     const childMode = ctx.childMode ?? "rpc";
     let warning: string | undefined;
     const thinkingDiagnostics: Array<{ model?: string; requested?: string; effective?: string; notice?: string; step?: number }> = [];
@@ -216,11 +262,14 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       : new Runner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps);
 
     const resolveAssignment = assignmentResolver(ctx.modelRegistry, ctx.modelDefaults, ctx.parentModel ?? ctx.model?.id);
-    const prepare = <T extends ModelRequest>(item: T, step?: number) => {
+    const prepare = <T extends ModelRequest & { ledger?: RunLedgerTarget }>(item: T, step?: number) => {
       const { model, resolution, markers } = resolveAssignment(item);
       if (resolution.notice) thinkingDiagnostics.push({ model, ...resolution, ...(step !== undefined ? { step } : {}) });
       // Runner needs the requested level to record adjustment notices in the run log.
-      return { launch: { ...item, model, thinking: resolution.requested }, card: { ...markers, thinking: resolution.effective } };
+      // Deferred stages must keep the target that passed preflight, not a caller's mutable object.
+      const launch = { ...item, model, thinking: resolution.requested };
+      if (item.ledger) launch.ledger = { ...item.ledger };
+      return { launch, card: { ...markers, thinking: resolution.effective } };
     };
     // Ownership evidence is keyed by row identity and must survive DB shutdown.
     // Only pending steps need a predicted thinking level; started rows have their own.
@@ -251,16 +300,29 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       if (!chain.length) return { content: "chain has no steps", details: withWarning({ chain: 0, runs: [] }) };
       const releaseChain = trackChain(ctx.sessionId);
       // Dispatch waits for the first row; the chain itself keeps its existing lifetime.
-      let started = false;
+      let lastStarted: RunRow | undefined;
+      let position = 0;
       let resolveFirst!: (row: RunRow) => void;
       let rejectFirst!: (error: unknown) => void;
       const firstStarted = new Promise<RunRow>((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject; });
+      const onStarted = (row: RunRow) => {
+        flushNotice();
+        lastStarted = row;
+        position++;
+        holdNotice = !!chain[position]?.ledger;
+      };
       void runChain(runner, chain, { task: args.task ?? "", context: args.context ?? "fresh", skill }, row => {
-        started = true;
+        onStarted(row);
         resolveFirst(row);
-      }).then(() => {
-        if (!started) rejectFirst(new Error("Chain ended before the first run was created."));
-      }, error => { if (!started) rejectFirst(error); }).finally(releaseChain);
+      }, onStarted).then(() => {
+        if (!lastStarted) rejectFirst(new Error("Chain ended before the first run was created."));
+      }, error => {
+        if (!lastStarted) rejectFirst(error);
+        else if (error instanceof AssignmentRefused) {
+          try { warnAssignmentRefused(ctx.db, lastStarted, "chain", position + 1); }
+          catch { /* The prior completion still needs to be reported. */ }
+        }
+      }).finally(() => { flushNotice(); releaseChain(); });
       const first = await firstStarted;
       const stopped = first.status === "failed" || first.status === "cancelled";
       const pending = !stopped ? chain.slice(1).map((step, index) => ({
@@ -281,7 +343,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       return { content: `parallel started: ${rows.length} run(s)\n${list}`, details: withWarning({ runs: rows.map((row, i) => markStarted(row, cards[i])) }) };
     }
     const { launch, card } = prepare(args);
-    const row: any = await runSingle(runner, { agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, context: args.context ?? "fresh", async: true });
+    const row: any = await runSingle(runner, { ledger: launch.ledger, agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, context: args.context ?? "fresh", async: true });
     return { content: `run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, details: withWarning({ run: markStarted(row, card) }) };
   };
 }
@@ -334,7 +396,7 @@ export function adoptReloadedChildren(ctx: any, overrides: RunDeps = {}): AdoptR
       // Adoption never launches; a spawn here is a bug, not a silent child.
       spawn: () => { throw new Error("adopted runner cannot spawn"); },
       scratchRoot: paths.scratch("project", ctx.runScratchProject ?? (ctx.runProject?.storage === "private" ? ctx.runProject : ctx.project?.storage === "private" ? ctx.project : ctx.cwd)), dbPath: entry.dbPath,
-      onComplete: makeAsyncNotifier({ ...ctx, db: resource.db }), reportUsage: run => safelyReportUsage(resource!.db, run, row => ctx.reportUsage?.(resource!.db, row)), childMode: entry.mode,
+      onComplete: makeAsyncNotifier({ ...ctx, db: resource.db }, overrides.ledger), reportUsage: run => safelyReportUsage(resource!.db, run, row => ctx.reportUsage?.(resource!.db, row)), childMode: entry.mode,
     });
     runner.adopt(entry);
     notifyCurrentWait({ ...ctx, db: resource.db }, resource.store, entry.runId);

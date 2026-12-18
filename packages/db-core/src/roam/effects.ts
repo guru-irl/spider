@@ -39,10 +39,7 @@ export function createReplicaEffects(notify: (key: StoreKey) => void): ReplicaEf
       };
       return {
         winning(before, after, change) {
-          if (change.entity === "todos") {
-            if (before) prepare("INSERT INTO todos_fts(todos_fts,rowid,text) VALUES ('delete',?,?)").run(before.rowid, before.body.text);
-            if (after) prepare("INSERT INTO todos_fts(rowid,text) SELECT id,text FROM todos WHERE id = ?").run(after.rowid);
-          } else if (change.entity === "sessions") {
+          if (change.entity === "sessions") {
             sessions ??= lexicalRows(db, "sessions_fts");
             const ids = sessions.get(change.rowKey) ?? [];
             if (after) {

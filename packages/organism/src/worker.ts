@@ -2,7 +2,6 @@ import type { Db, ProjectInfo } from "@spider/db-core";
 import { randomUUID } from "node:crypto";
 import { listActive, waitForEmbedder, type Embedder } from "@spider/memory";
 import { emitLog } from "@spider/subagents";
-import type { TodoReviewOptions } from "@spider/todo";
 import { drainSession, type DrainOpts } from "./drain.js";
 import { applyDigest } from "./apply.js";
 import { loadSkillReviewContext, type SkillReviewOptions } from "./skill-review.js";
@@ -15,8 +14,8 @@ import {
   type CuratorConfig, type DecayResult,
 } from "./curator.js";
 import { buildLearningGraph } from "./learning-graph.js";
-import { runMemoryTodoPass } from "./passes/run-memory-todo.js";
-import { todoMemoryPass } from "./passes/todo-memory.js";
+import { runMemoryPass } from "./passes/run-memory.js";
+import { completedWorkMemoryPass } from "./passes/completed-work-memory.js";
 import { learningPass } from "./passes/learning.js";
 import { consolidationPass } from "./passes/consolidation.js";
 import { reflectionPass } from "./passes/reflection.js";
@@ -36,14 +35,14 @@ class OrganismDeadline extends Error {
 /** Each worker owns one serialized session/project pipeline. The host owns DB lifetime. */
 export interface WorkerDeps {
   db: Db; // repo: memory, skills, curator state
-  worktreeDb: Db; // sessions, runs, tracked events, todos
+  worktreeDb: Db; // sessions, runs, tracked events
   globalDb: Db;
   project: ProjectInfo;
   getEmbedder: () => Promise<Embedder | null>;
   makeModel: (signal?: AbortSignal, purpose?: "learner" | "skill-curate") => DigestModel | null;
   org: OrganismConfig;
   skillReview?: SkillReviewOptions;
-  todoReview?: TodoReviewOptions;
+  readCompletedWork?: DrainOpts["readCompletedWork"];
   curator: CuratorConfig;
   /** Total drain deadline, not a fresh budget for each pass. */
   drainTimeoutMs?: number;
@@ -52,7 +51,7 @@ export interface WorkerDeps {
 }
 
 function zeroSummary(): AppliedSummary {
-  return { memoryStaged: 0, todosAdded: 0, skillsStaged: 0, dropped: 0, rejected: 0 };
+  return { memoryStaged: 0, skillsStaged: 0, dropped: 0, rejected: 0 };
 }
 export function safeError(error: unknown): string {
   return String(error instanceof Error ? error.message : error)
@@ -215,12 +214,12 @@ export class OrganismWorker {
 
   async #doRunDrain(sessionId: string, reason: DrainReason, opts?: DrainOpts, deferred?: DeferredDrain, retryOwner?: string): Promise<AppliedSummary> {
     if (process.env.PI_SUBAGENT_CHILD === "1") throw new Error("organism is disabled in subagent sessions");
-    const { db, globalDb, org, project, worktreeDb } = this.#deps;
+    const { db, globalDb, org, worktreeDb } = this.#deps;
     const summary = zeroSummary();
     const report: DrainReport = {
       ...summary, kind: "organism-drain", sessionId, reason, status: "completed",
       startedAt: Date.now(), finishedAt: 0, modelCalls: 0,
-      inputs: { messages: 0, runs: 0, runEvents: 0, events: 0, completedTodos: 0 }, errors: [], capDroppedByPass: {},
+      inputs: { messages: 0, runs: 0, runEvents: 0, events: 0, completedWork: 0 }, errors: [], capDroppedByPass: {},
     };
     if (!org.enabled) {
       this.#lastDrain = { ...report, status: "skipped", skipReason: "disabled", finishedAt: Date.now() };
@@ -234,7 +233,7 @@ export class OrganismWorker {
     let lostDeferredInput = false;
     let bundle: DigestBundle | undefined;
     let retryStore: DrainRetryStore | undefined;
-    const providerPasses: PassName[] = ["runMemoryTodo", "todoMemory", "learning", "consolidation", "reflection"];
+    const providerPasses: PassName[] = ["runMemory", "completedWorkMemory", "learning", "consolidation", "reflection"];
     const required = (deferred?.passes ?? providerPasses).filter(name => org.passes[name]);
     const completed = new Set<PassName>();
     const fail = (phase: string, error: unknown) => {
@@ -252,11 +251,17 @@ export class OrganismWorker {
       const ownsDeferredInput = () => !retryOwner || (
         store.owns(retryOwner) && (!deferred || store.contains(deferred.bundle))
       );
-      const input = deferred?.bundle ?? drainSession(worktreeDb, sessionId, reason, opts);
+      const input = deferred?.bundle ?? drainSession(worktreeDb, sessionId, reason, {
+        ...opts,
+        readCompletedWork: org.passes.completedWorkMemory ? (id, limit) => {
+          try { return this.#deps.readCompletedWork?.(id, limit) ?? []; }
+          catch (error) { fail("completedWorkMemory", error); return []; }
+        } : undefined,
+      });
       bundle = input;
       report.inputs = {
         messages: input.transcript.length, runs: input.runs.length, runEvents: input.runEvents.length,
-        events: input.events.length, completedTodos: input.todos.filter(t => t.done).length,
+        events: input.events.length, completedWork: input.completedWork.length,
       };
       if (Object.values(report.inputs).every(n => n === 0)) {
         report.status = "skipped"; report.skipReason = "no-input";
@@ -309,8 +314,8 @@ export class OrganismWorker {
       };
       const results: DigestResult[] = [];
       let consolidated: DigestResult | undefined;
-      if (org.passes.runMemoryTodo) results.push(await runPass("runMemoryTodo", () => runMemoryTodoPass(input, model, org.maxMemoryProposals)));
-      if (org.passes.todoMemory) results.push(await runPass("todoMemory", () => todoMemoryPass(input, model, org.maxMemoryProposals)));
+      if (org.passes.runMemory) results.push(await runPass("runMemory", () => runMemoryPass(input, model, org.maxMemoryProposals)));
+      if (org.passes.completedWorkMemory) results.push(await runPass("completedWorkMemory", () => completedWorkMemoryPass(input, model, org.maxMemoryProposals)));
       if (org.passes.learning && input.transcript.length > 0 && !connectivity && required.includes("learning")) {
         let context = null;
         if (this.#deps.skillReview?.reviewer) {
@@ -363,30 +368,16 @@ export class OrganismWorker {
       }
       const merged = emptyResult();
       for (const r of results) {
-        merged.memory.push(...r.memory); merged.todos.push(...r.todos); merged.skills.push(...r.skills);
+        merged.memory.push(...r.memory); merged.skills.push(...r.skills);
       }
       merged.summary = consolidated?.summary;
       merged.selfName = consolidated?.selfName;
       const capDropped = Object.values(report.capDroppedByPass ?? {}).reduce((sum, n) => sum + n, 0);
-      const todoReview = this.#deps.todoReview;
-      const reviewTodo = todoReview?.reviewer;
       try {
         Object.assign(summary, await applyDigest(
-          { db, globalDb, worktreeDb, scope: "repo", sessionId, skills: new SkillStore(db), project,
+          { db, globalDb, sessionId, skills: new SkillStore(db),
             maxSkillProposals: org.maxSkillProposals,
             skillReview: { ...this.#deps.skillReview, signal: controller.signal },
-            todoReview: {
-              ...todoReview,
-              signal: controller.signal,
-              reviewer: reviewTodo && ((...args) => {
-                report.modelCalls++;
-                return reviewTodo(...args);
-              }),
-              assertCanWrite: () => {
-                todoReview?.assertCanWrite?.();
-                if (!ownsDeferredInput()) throw new Error("Deferred drain ownership expired");
-              },
-            },
           },
           merged, { max: org.autoWriteBudget, used: 0 },
         ));
@@ -429,14 +420,14 @@ export class OrganismWorker {
       }
       Object.assign(report, summary, { finishedAt: Date.now() });
       if (report.errors.length) {
-        report.status = successfulPasses > 0 || summary.memoryStaged + summary.skillsStaged + (summary.skillsQueued ?? 0) + summary.todosAdded + (summary.todosUpdated ?? 0) > 0
+        report.status = successfulPasses > 0 || summary.memoryStaged + summary.skillsStaged + (summary.skillsQueued ?? 0) > 0
           ? "partial" : "failed";
       }
       if (!suppressReceipt) try {
         emitLog(worktreeDb, {
           sessionId,
           summary: `organism drain (${reason}): ${report.status}${report.skipReason ? ` (${report.skipReason})` : ""}; ` +
-            `mem=${summary.memoryStaged} todos=${summary.todosAdded} skillsQueued=${summary.skillsQueued ?? 0} ` +
+            `mem=${summary.memoryStaged} skillsQueued=${summary.skillsQueued ?? 0} ` +
             `dropped=${summary.dropped}${report.deferredDropped ? ` deferredDropped=${report.deferredDropped}` : ""} rejected=${summary.rejected} errors=${report.errors.length}`,
           payload: report,
         });

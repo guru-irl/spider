@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { Db } from "@spider/db-core";
+import { SCHEMA_VERSION, type Db } from "@spider/db-core";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { FENCE_MACHINE, FENCE_STREAM, FENCE_TARGET } from "@spider/db-core/roam/apply";
 import { localEntries, readLocal } from "@spider/db-core/roam/local-state";
@@ -322,7 +322,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
       const homeFor = (sessionId: string) => global.prepare("SELECT session_id,machine_id,epoch,move_id,updated_at,state,destination FROM session_homes WHERE session_id=?").get(sessionId) as HomeRow | undefined;
       const meta = readRow<StoreIdentity>(global, "SELECT machine_id,store_key FROM roam_meta WHERE id=1");
       if (!meta || !isMachineId(meta.machine_id) || config && meta.machine_id !== config.machineId || !(meta.store_key === null || meta.store_key === "global")) throw new Error("Global store identity mismatch");
-      inspectStoreRoutes(globalFile, config && Number(global.pragma("user_version")) === 14 ? global : undefined);
+      inspectStoreRoutes(globalFile, config && Number(global.pragma("user_version")) === SCHEMA_VERSION ? global : undefined);
       if (!configured && global.prepare("SELECT 1 FROM session_homes UNION ALL SELECT 1 FROM roam_locations UNION ALL SELECT 1 FROM roam_repo_maps UNION ALL SELECT 1 FROM roam_workspace_maps LIMIT 1").get())
         unknown.push("roaming identity unavailable");
       if (revokedMachines.length) {
@@ -472,7 +472,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
           const key = typeof identity?.store_key === "string" ? identity.store_key : "unknown";
           let valid = false;
           try { storeScope(key); valid = true; } catch { /* The recorded identifier is not trustworthy. */ }
-          if (!valid || Number(replica.pragma("user_version")) !== 14 || identity?.machine_id !== meta.machine_id ||
+          if (!valid || Number(replica.pragma("user_version")) !== SCHEMA_VERSION || identity?.machine_id !== meta.machine_id ||
               name !== `${createHash("sha256").update(key).digest("hex")}.db`) unknown.push(`replica store ${safeId(key)} identity mismatch`);
         } finally { replica.close(); }
       }
@@ -529,7 +529,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
           store = openRoamPathReadOnly(project.db_path, snapshot);
           if (!store) continue;
           const identity = store.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id?: unknown; store_key?: unknown } | undefined;
-          if (!identity || identity.machine_id !== meta.machine_id || Number(store.pragma("user_version")) !== 14) continue;
+          if (!identity || identity.machine_id !== meta.machine_id || Number(store.pragma("user_version")) !== SCHEMA_VERSION) continue;
           if (typeof identity.store_key === "string" && storeScope(identity.store_key) === "worktree") {
             inspectingFrozen = true; inspectFrozen(store, identity.store_key);
           } else if (identity.store_key === null) {

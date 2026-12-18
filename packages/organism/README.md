@@ -6,9 +6,9 @@ This package runs spider's background feedback and learning loop. When a session
 
 This package owns the background work that turns a finished session into durable knowledge:
 
-- **Drain.** Read a session's runs, events, todos, and transcript out of the project DB into a `DigestBundle`. The drain only reads. It changes and removes nothing in the event log.
-- **Passes.** Run one or more digest passes over the bundle. Each pass asks an auxiliary model for candidate memory, todos, or skills. The reflection pass first groups memory by vector proximity.
-- **Apply.** Stage memory and queue skills for review, under a write budget for each drain. Add follow-up todos directly.
+- **Drain.** Read a session's runs, events, transcript, and bounded authorized completed-work summaries into a `DigestBundle`. The drain changes and removes nothing in the event log.
+- **Passes.** Run digest passes that propose memory or skills. The reflection pass first groups memory by vector proximity.
+- **Apply.** Stage memory and queue skills for review, under a write budget for each drain. The learner cannot create or change Ledger work.
 - **Consolidation and self-naming.** Save a short session summary and a short name slug for the ongoing task, and name the project when it has no name that a user set.
 - **Curator.** On shutdown, walk the skill library and move idle skills to stale and then to a recoverable archive. Optionally run a consolidation pass with the aux model.
 - **Learning graph and insights.** Build a graph of skills and active memory with the edges between them. Optionally save it as `insights` rows for later display.
@@ -21,10 +21,10 @@ The organism does **not** approve its own writes. `applyDigest` stages each memo
 | --- | --- |
 | `index.ts` | Public exports and `registerOrganism`, which attaches the worker to the pi host lifecycle hooks. |
 | `worker.ts` | `OrganismWorker`, the single in-process worker. It owns the pipeline that drains, runs the passes, applies and persists, and it owns the curator pass. It runs all entry points one at a time, so two runs never use the DB at once. |
-| `drain.ts` | `drainSession` reads a session's runs, run events, tracked events, todos, and transcript into a `DigestBundle`. It only reads. |
+| `drain.ts` | `drainSession` reads runs, run events, tracked events, transcript, and authorized completed-work summaries into a `DigestBundle`. It only reads. |
 | `apply.ts` | `applyDigest`, the fail-closed staged writer. It spends a shared `WriteBudget` on memory stages and skill queue inserts and counts drops and rejections. |
-| `passes/run-memory-todo.ts` | Pass 1. Turns subagent run activity into memory candidates and follow-up todo candidates. |
-| `passes/todo-memory.ts` | Pass 2. Turns completed todos into durable memory candidates. |
+| `passes/run-memory.ts` | Pass 1. Turns subagent run activity into memory candidates. |
+| `passes/completed-work-memory.ts` | Pass 2. Turns bounded completed-work summaries into memory candidates. |
 | `passes/learning.ts` | Pass 3. Proposes memory and skill candidates from the transcript with equal weight. It applies the "do not capture" guardrails and the class-level skill-name rule. |
 | `passes/consolidation.ts` | Pass 4. Turns the transcript and runs into a session summary and a self-name slug. Emits no candidates. |
 | `passes/reflection.ts` | Pass 5. Clusters active memory by vector proximity and combines each dense cluster into one umbrella insight. |
@@ -83,7 +83,7 @@ flowchart TD
 
 ### Drain
 
-`drainSession` reads the session's `runs`, `run_events`, `events`, and `todos` from the project DB, along with the session's stored name. When a transcript path is given and the file exists, it also reads the normalized conversation. It returns a `DigestBundle`. It does not write, and it leaves the event log intact.
+`drainSession` reads the session's `runs`, `run_events`, and `events` from the project DB, along with its stored name. When supplied, the host's authorized reader provides bounded completed-work summaries. When a transcript path exists, the drain also reads the normalized conversation. It returns a `DigestBundle` without writing or changing the event log.
 
 ### Passes
 
@@ -91,12 +91,12 @@ The worker runs the passes in order. Each pass runs only when its toggle in `Org
 
 A retry clears the outage unless it encounters another connectivity error. Passes that return without a model call still complete. If an input cannot progress, other saved inputs run first and the worker tries it again after five minutes. Fresh drains can probe the provider once the retry deadline has passed. The worker yields between saved inputs so lifecycle drains can run. The 30-second drain deadline is a local failure, not a provider outage. After eight connectivity retries fail for the same saved input, the worker drops that snapshot and records the drop as `deferredDropped` in its drain receipt.
 
-A retry checks and renews its lease before applying. Finishing checks ownership in the same transaction that removes the snapshot. An expired lease cannot be renewed. Application is at least once: after a crash or partial apply failure, a saved snapshot can be replayed and may add a duplicate todo. The snapshot stays queued when application fails.
+A retry checks and renews its lease before applying. Finishing checks ownership in the same transaction that removes the snapshot. An expired lease cannot be renewed. Application is at least once, and the snapshot stays queued when application fails. Replaying a snapshot cannot create Ledger work.
 
 The queue keeps at most two snapshots per session and 64 across the worktree. On queue access it removes snapshots that are seven days old or older, then drops the oldest snapshots above either count limit. Older saved snapshots without individual timestamps use their session row's creation time. Each drop has a durable event with its session, lifecycle reason, and cause, but no transcript. The worker does not delete source session records. Dropping a snapshot also discards its captured-only input if that input was never stored elsewhere.
 
-1. **runMemoryTodo.** Summarizes subagent runs and their run events, and asks the aux model for durable memory candidates and follow-up todo candidates. Every memory candidate goes through the capture guardrail. Emits no skills.
-2. **todoMemory.** Turns completed todos into durable memory candidates. If no todos are done, it returns early without a model call. Emits no skills or todos.
+1. **runMemory.** Summarizes subagent runs and their events for durable memory candidates. Every memory candidate goes through the capture guardrail. It emits no skills.
+2. **completedWorkMemory.** Turns completed-work summaries into durable memory candidates. If none are available, it returns early without a model call. It emits no skills.
 3. **learning.** Runs the aux model over the transcript with the combined review prompt and the "do not capture" block. It proposes memory and skill candidates. The apply step stages valid memory and queues valid skills. The guardrail filters the memory candidates. Skill strings keep their exact formatting for the counted deterministic checks. If skill guidance is missing or disabled, the pass leaves out the skill section and still learns memory.
 
 4. **consolidation.** Produces a session summary of 1 to 3 sentences and a short self-name slug for the broad ongoing task. Emits no candidates. If there is no transcript and no runs, it returns early.
@@ -107,8 +107,8 @@ The worker joins the candidate lists from all passes. The summary and self-name 
 ```mermaid
 flowchart LR
   DB[(project DB)] --> DR[drainSession]
-  DR --> P1[runMemoryTodo]
-  DR --> P2[todoMemory]
+  DR --> P1[runMemory]
+  DR --> P2[completedWorkMemory]
   DR --> P3[learning]
   DR --> P4[consolidation]
   DR --> P5[reflection]
@@ -129,9 +129,8 @@ Two different mechanisms decide what survives.
 
 - Memory goes through `stageWrite` with `source: "auto"` and `autoStage: true`. A rejected result is counted and uses no budget.
 - Skills pass deterministic validation and the proposal cap, then go into a durable repo queue. The drain never waits for deep review. The runner in the live session holds a lease on the repo DB, stages only candidates with a `new` verdict, and records the other verdicts. A session that finds the lease held retries when it expires, so it can take over if the owner stops. Malformed replies and other non-connectivity failures use a three-attempt budget. Connectivity errors and timeouts keep the candidate and do not use that budget. A timed-out candidate moves behind the other candidates and gets its own retry deadline. This includes provider timeout codes and `timed out` messages, including in nested causes. Authentication failures still take precedence. The runner tries the next candidate instead of declaring an outage on the first timeout. A second connectivity failure declares an outage. Other transport failures can declare an outage immediately. Retry delays start at five minutes and double to at most six hours. The deadlines persist across sessions. A candidate's timeout delay resets after a non-connectivity outcome for that candidate. Only human approval activates a candidate. Doctor shows the queue length and recent results. The root README covers the reviewer's thinking and timeout settings, origin ceilings, and the limits on prompt and catalog size.
-- Todos are added directly. They do not use the budget, but they are counted.
 
-`applyDigest` returns an `AppliedSummary` with the counts `memoryStaged`, `todosAdded`, `skillsQueued`, `skillsStaged` (zero in learner drains), `dropped`, and `rejected`.
+`applyDigest` returns an `AppliedSummary` with `memoryStaged`, `skillsQueued`, `skillsStaged` (zero in learner drains), `dropped`, and `rejected` counts.
 
 **Curation** is what the curator does to skills that already exist. On shutdown, `runCurate` runs `runCuratorDecay`, unless `curatorShouldRun` blocks it. The curator is blocked when it is paused or when less than `minIntervalHours` has passed since the last run, unless the run is forced. The walk measures each skill's idle age from its most recent real activity and applies two cutoffs. Past `staleAfterDays`, a skill becomes `stale`. Past `archiveAfterDays`, it becomes `archived` and its directory moves to `.spider/skills/.archive/`. Pinned and protected skills never change state. A skill that was never used is not archived until it is at least as old as the stale cutoff. Nothing is ever deleted, and archiving is recoverable. When `curator.consolidate` is on and a model is available, `consolidateSkills` runs a pass that builds umbrella skills. It archives the agent-created skills that it absorbed or pruned, and it checks the pin and protected flags again before each change. The curator only archives. It does not stage new skills.
 
@@ -161,7 +160,7 @@ You review staged memory with `spider control memory` and staged skills through 
 
 - `@spider/db-core` for the project and global DBs.
 - `@spider/memory` for staged writes, active memory, embeddings and capture guardrails.
-- `@spider/todo` to add follow-up todos.
+- An authorized host reader for bounded completed-work summaries.
 - `@spider/subagents` for run rows and the log breadcrumb.
 - `@spider/context` to read the transcript.
 - `@spider/ui` for renderers.
@@ -182,7 +181,7 @@ You review staged memory with `spider control memory` and staged skills through 
 ## See also
 
 - [`@spider/memory`](../memory/README.md) covers staged writes, active-memory injection, capture guardrails, and embeddings.
-- [`@spider/todo`](../todo/README.md) covers the durable todos that the organism reads and adds to.
+- [`@spider/ledger`](../ledger/README.md) covers parent-owned work and evidence.
 - [`@spider/subagents`](../subagents/README.md) covers the run rows and the log breadcrumb that the drain reads.
 - [`@spider/context`](../context/README.md) covers transcript reading and unified search over the summaries the organism writes.
 - [`@spider/superpowers`](../superpowers/README.md) covers the skills library and the managed `AGENTS.md` block that the learning loop feeds.

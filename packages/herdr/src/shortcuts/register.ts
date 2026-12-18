@@ -3,10 +3,10 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { Disposable, HerdrViews } from '../contracts.js';
 import { HERDR_NOTICES, herdrErrorNotice } from '../notices.js';
 import { HerdrError } from '../client/parse.js';
-const viewNotices = { agents: HERDR_NOTICES.viewAgents, todos: HERDR_NOTICES.viewTodos, usage: HERDR_NOTICES.viewUsage, memory: HERDR_NOTICES.viewMemory, triggers: HERDR_NOTICES.viewTriggers } as const;
+const viewNotices = { agents: HERDR_NOTICES.viewAgents, ledger: HERDR_NOTICES.viewLedger, usage: HERDR_NOTICES.viewUsage, memory: HERDR_NOTICES.viewMemory, triggers: HERDR_NOTICES.viewTriggers } as const;
 export const HERDR_SHORTCUTS = [
   { key: 'ctrl+shift+a', view: 'agents', bytes: '\u001b[97;6u' },
-  { key: 'ctrl+shift+o', view: 'todos', bytes: '\u001b[111;6u' },
+  { key: 'ctrl+shift+o', view: 'ledger', bytes: '\u001b[111;6u' },
   { key: 'ctrl+shift+u', view: 'usage', bytes: '\u001b[117;6u' },
   { key: 'ctrl+shift+m', view: 'memory', bytes: '\u001b[109;6u' },
   { key: 'ctrl+shift+k', view: 'triggers', bytes: '\u001b[107;6u' },

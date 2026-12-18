@@ -34,9 +34,8 @@ import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
 import { readPullRequestOrigin } from "./decisions/pull-request-fetch";
 import { isPullRequestNumber } from "./decisions/pull-requests";
 import { installDecisionDelivery } from "./decisions/delivery";
-import { DEFAULT_STATUS_NUDGE_MINUTES, statusNudgeMinutes } from "./decisions/config";
 import { installDecisionBlocked } from "./decisions/blocked";
-import { installStatusNudge } from "./decisions/status-nudge";
+import { installLedgerReminder } from "./decisions/ledger-reminder";
 import { registerDecisionAnswerBand } from "./decisions/answer-band";
 import { HERDR_NOTICES, herdrErrorNotice } from '@spider/herdr/notices';
 import { invokeCli } from '@spider/herdr/client/hc';
@@ -46,12 +45,13 @@ import { reviewerThinkingDiagnostic } from "./reviewer-thinking";
 import { skillReviewOptions, piLoadedSkills } from "./skill-reviewer";
 import { persistReviewError, scrubSecrets } from "@spider/memory";
 import { commandEnv, preflightNativeReload, THINKING_LEVELS } from "@spider/db-core";
-import { flushLeft, icon, isAbsolutePathList, isToolSelectorList } from "@spider/ui";
+import { flushLeft, isAbsolutePathList, isToolSelectorList } from "@spider/ui";
 // packages/host/src/extension.ts
 // THE single spider pi extension entry. Composes the whole surface:
 // one `spider` tool + control routing + every contract hook. Later phases
 // attach action handlers via registerAction (re-exported below).
 import type { CacheWarmingDecisionEventResult, ContextWithSystemEvent, ExtensionAPI, ExtensionContext, MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { Check } from "typebox/schema";
 import { registerLoopSchedule, type SessionScheduler, type LoopArgs, type ScheduleArgs } from "./loop/index";
 import { registerAutoReload } from "./auto-reload.js";
 import { trackReloadActivity } from "./reload-activity.js";
@@ -78,7 +78,8 @@ import { HostEmbeddingRuntime } from "./embedding-runtime";
 import { UsageAccounting } from "./usage-accounting";
 import { cwdOf, parentModelOf, sessionIdOf } from "./session-context";
 export { cwdOf, sessionIdOf } from "./session-context";
-import { callerRunScope, registerContextActions, runImport, runSessionSearch } from "@spider/context";
+import { callerRunScope, registerContextActions, runSessionSearch, type LedgerSearchPort } from "@spider/context";
+import { executeLedgerSearch, type SearchHost } from "./ledger/search";
 import { toToolResult, rethrowWithMessage, repairBlankToolResults } from "./result";
 import { registerStructuredTools, type AdapterTool } from "./structured-results";
 import { piSettingsDoctorLines } from "./pi-settings";
@@ -96,13 +97,15 @@ import * as models from "@spider/models";
 import { resolveProject, openGlobal, openGlobalReadOnly, openProject, openRepo, openRepoReadOnly, openProjectReadOnly, paths, readRoamMachineRole, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
 import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import {
-  stageWrite, reviewedWrite, recall, listPending, approvePending, rejectPending, forgetMemory,
+  reviewedWrite, recall, listPending, approvePending, rejectPending, forgetMemory,
   PeerMemoryApprovalError, type MemoryApprovalRequester,
   activeCharTotal, listActive, getReadyEmbedder, resolveEmbedder, startEmbedderSession, stopEmbedder,
   renderRememberResult, renderRecallResult, renderPending, MEMORY_CONSOLIDATE_RENAMED_MESSAGE,
 } from "@spider/memory";
-import { makeTodo, makeTodosCommand, viewCatalogSession } from "@spider/todo";
-import { WORKER_PROFILES, registerSubagentActions, adoptReloadedChildren, adoptableFor, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
+import type { LedgerGrant } from "./ledger/authority";
+import { publicationPreview, registerHumanLedger } from "./ledger/human";
+import { ledgerConstraints, ledgerOperations, ledgerProperties, statusConstraints, statusProperties } from "./ledger/schema";
+import { RunLedgerParams, WORKER_PROFILES, registerSubagentActions, adoptReloadedChildren, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
 import {
   registerOrganism,
   readOrganismConfig,
@@ -117,7 +120,7 @@ import {
   type SkillActionArgs,
   type DrainReport,
 } from "@spider/organism";
-import { runUpstreamWatch, markReviewed, prepareManagedGuidance, registerSuperpowers } from "@spider/superpowers";
+import { runUpstreamWatch, type UpstreamWatchReport, markReviewed, prepareManagedGuidance, registerSuperpowers } from "@spider/superpowers";
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import * as path from "node:path";
@@ -127,9 +130,11 @@ export { openSessionRunDb } from "./session-run-db";
 import { mountAgentsUI, registerDockItems } from "./agents/mount";
 import { registerAgentsUI, type RunViewHost } from "./agents/agents-ui";
 import { STALE_SHIM_NOTICE } from "./shim-version";
-import { renderSpiderResult, renderSpiderCall, renderJobDone, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
+import { upstreamSummary, renderSpiderResult, renderSpiderCall, renderJobDone, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
 import { memoryReviewerSettings, modelReviewer } from "./memory-reviewer";
-import { todoReviewOptions } from "./todo-reviewer";
+import { executeLedger } from "./ledger/action";
+import { completedWorkReader } from "./ledger/completed-work";
+import { createParentLedger, type ParentLedgerPorts } from "./ledger/parent";
 import { createAdmissionPorts, protectAdmissionApi, registerAdmission } from "./roam/admission.js";
 import { registerSelfMove } from "./roam/self-move.js";
 import { createStopIntent } from "./shutdown-intent.js";
@@ -139,14 +144,34 @@ import { createHostIntercomPorts, registerRoamIntercom } from "./roam/intercom.j
 export { registerGlobalAction as registerAction };
 
 /** Needs belongs to Pi's native worktree even when run history is bound elsewhere. */
-export function herdrDecisionNeeds(sessions: Pick<ReturnType<typeof registerDecisionSessions>, 'active'>): NonNullable<HostDataSourceOptions['needs']> {
+export function herdrDecisionNeeds(sessions: Pick<ReturnType<typeof registerDecisionSessions>, 'active'>,
+  current?: (ctx: ExtensionContext) => LedgerGrant | undefined): NonNullable<HostDataSourceOptions['needs']> {
   const active = (sessionId: string) => {
     const session = sessions.active();
     return session?.sessionId === sessionId ? session : undefined;
   };
+  let previous: { source: object; revision?: number } | undefined;
   return {
-    read: (sessionId: string) => active(sessionId)?.store.readNeeds(),
-    stamp: (sessionId: string) => active(sessionId)?.store.needsStamp(),
+    read(sessionId, scope) {
+      const session = active(sessionId);
+      const needs = session?.store.readNeeds();
+      if (!session || !needs) return;
+      const { status: _retained, ...decisions } = needs;
+      // The feed already read its publication in the run-store transaction.
+      if (scope === 'decisions') return decisions;
+      const status = publicationPreview(current?.(session.ctx));
+      return status ? { ...decisions, status } : decisions;
+    },
+    stamp(sessionId, scope) {
+      const session = active(sessionId);
+      if (!session) return;
+      const stamp = session.store.needsStamp();
+      if (scope === 'decisions') return stamp;
+      const revision = current?.(session.ctx)?.reader.indexRevision;
+      // Decisions can be in a different native store from the Ledger.
+      if (!previous || previous.source !== stamp.source || previous.revision !== revision) previous = { source: stamp.source, revision };
+      return { ...stamp, source: previous };
+    },
     subscribe: (listener: () => void) => sessions.active()?.subscribe(listener) ?? (() => {}),
   };
 }
@@ -239,6 +264,7 @@ interface PiToolAPI {
     label?: string;
     description: string;
     parameters: unknown;
+    prepareArguments?: (args: unknown) => SpiderArgs;
     outputSchema?: unknown;
     exposure?: "codemode";
     renderResult?: (result: unknown, options: unknown, theme: unknown, context: unknown) => unknown;
@@ -258,14 +284,197 @@ const workerProfile: { type: "string"; enum: typeof WORKER_PROFILES; description
   description: "Worker only. Use regular (default) or complex for harder work. Set on each item for grouped runs. Omit model and thinking unless the user requests an override.",
 };
 
-export const SPIDER_PARAMETERS = {
+type Parameter<T extends string, D extends string> = Readonly<{ type: T; description: D }>;
+type Choice<Values extends readonly string[], D extends string> = Parameter<"string", D> & { readonly enum: Values };
+type StringList<D extends string> = Parameter<"array", D> & { readonly items: { readonly type: "string" } };
+type RunFields = Readonly<{
+  ledger: typeof RunLedgerParams;
+  profile: typeof workerProfile;
+  agent: Readonly<{ type: "string" }>;
+  name: Parameter<"string", "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).">;
+}>;
+
+type SpiderParameters = Readonly<{
+  type: "object";
+  allOf: readonly [typeof ledgerConstraints, typeof statusConstraints];
+  properties: typeof ledgerProperties & typeof statusProperties & Readonly<{
+    action: Choice<readonly ["context", "search", "remember", "recall", "exec", "exec_file", "batch", "index", "fetch", "run", "kill", "ledger", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status", "report"], "The spider verb to run. The old notify verb is retired; use ask post or status set.">;
+    command: Parameter<"string", "Sub-command when action='control' (e.g. 'doctor','config','memory','bind','unbind','move-self').">;
+    apply: Parameter<"boolean", "control migrate: apply changes (default is a dry-run).">;
+    mark: Parameter<"string", "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror).">;
+    force: Parameter<"boolean", "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch.">;
+    consolidate: Parameter<"boolean", "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived.">;
+    op: Choice<readonly ["get", "set", "unset", ...typeof ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh"], `Sub-op. control config: get/set/unset. Ledger: ${string}. ask: post/update/withdraw/list. status: set/view/history/refresh/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.`>;
+    key: Parameter<"string", "control config key.">;
+    value: Readonly<{ description: "control config value (for op='set')." }>;
+    sub: Parameter<"string", "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget).">;
+    uuid: Parameter<"string", "memory uuid for approve/reject/forget.">;
+    on: Parameter<"string", "Destination machine name for exec, exec_file and batch. Remote execution never falls back to local execution.">;
+    scope: Choice<readonly ["global", "repo", "worktree", "project"], "control config set/unset: global writes the global config; repo or omitted writes the worktree-local config. Other config scopes are rejected. Memory scope (default repo). \"Is this true in every repo?\" → **global**; otherwise → **repo**. Worktree/project memory was removed; use repo.">;
+    cwd: Parameter<"string", "Working-directory override. For run: sets the child's working directory and which project's model defaults apply; the run is still recorded in this session's database (or its /bind target), so kill and message find it without a cwd. Other actions use the override's project database.">;
+    query: Parameter<"string", "Search matches any sanitized term. Repo recall ranks all-word matches first (AND), then fills from any-word matches (OR); FTS operators are ignored, and common words are removed unless all terms are common. Global recall matches the whole query as a substring.">;
+    category: Parameter<"string", "Memory category (remember) or filter (recall); optional skill category for action='skill' op=add.">;
+    limit: Parameter<"number", "Max results for search/recall or Ledger. Ledger and scoped search default to 5, capped at 20 per page.">;
+    kinds: Readonly<{ type: "array"; items: Readonly<{ type: "string"; enum: readonly ["memory", "content", "session", "ledger", "status", "run", "conversation"] }>; description: "search: restrict results to these kinds; run is available for session-scoped search; conversation searches earlier messages in this repository." }>;
+    around: Parameter<"string", "search: a conversation hit ID; returns the messages around it. limit sets how many (11 by default, 41 at most).">;
+    content: Parameter<"string", "Text proposed for action 'remember' (or index/fetch body). Remember is reviewed for durability, overlap and scope before storage; on review failure it stores as requested.">;
+    justification: Parameter<"string", "Required for remember: state why the fact is durable (still true and useful after the current task ends), how it helps other agents in this project (repo) or in any repo (global), and why the chosen scope is right (global only if true in every repo; otherwise repo).">;
+    link: Parameter<"string", "Optional link/url to attach to a remembered item.">;
+    auto: Parameter<"boolean", "Mark a remembered item as auto-captured.">;
+    supersedes: StringList<"Remember: active memory UUIDs or unique UUID prefixes in the write scope to replace. Credit their size against the cap and archive atomically with the new entry, including when review is unavailable. Unknown, ambiguous, inactive or cross-scope targets reject without a write. Explicit supersedes is not supported for staged/auto writes.">;
+    ledger: typeof RunLedgerParams;
+    profile: typeof workerProfile;
+    agent: Parameter<"string", "SINGLE-mode agent/role for action 'run' (e.g. 'scout','worker','reviewer').">;
+    name: Parameter<"string", "SINGLE-mode display name for the spawned subagent (surfaced in the UI; defaults to a slug of the task). Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst). loop/schedule: case-sensitive trigger name (1 to 40 letters, digits, dots, underscores or hyphens; start with a letter or digit). Defaults: loop and wakeup. Replaces only that independent name; also the skill name for action='skill' (op add/view/approve/reject).">;
+    task: Parameter<"string", "SINGLE-mode task text for action 'run'.">;
+    tasks: Readonly<{
+      type: "array";
+      description: "PARALLEL-mode: subagents to run concurrently. Give each a `name`. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).";
+      items: Readonly<{
+        type: "object";
+        properties: RunFields & Readonly<{
+          task: Readonly<{ type: "string" }>;
+          count: Readonly<{ type: "integer"; minimum: 1 }>;
+          model: Parameter<"string", "Per-item model override for this task.">;
+          thinking: Choice<readonly string[], "Per-item reasoning/thinking level for this task; overrides the resolved model suffix.">;
+          context: Readonly<{ type: "string"; enum: readonly ["fresh", "fork"] }>;
+        }>;
+        required: readonly ["agent", "task"];
+      }>;
+    }>;
+    chain: Readonly<{
+      type: "array";
+      description: "CHAIN-mode: sequential steps ({previous} passed forward). Returns the first run's ID and later steps as pending. Set `name` on a step to message or kill it by name after it starts; otherwise use the ID in its notice.";
+      items: Readonly<{
+        type: "object";
+        properties: RunFields & Readonly<{
+          task: Readonly<{ type: "string" }>;
+          model: Parameter<"string", "Per-item model override for this chain step.">;
+          thinking: Choice<readonly string[], "Per-item reasoning/thinking level for this chain step; overrides the resolved model suffix.">;
+          context: Readonly<{ type: "string"; enum: readonly ["fresh", "fork"] }>;
+        }>;
+      }>;
+    }>;
+    handoff: Choice<readonly ["intercom", "wait"], "No effect; accepted for compatibility. Pipeline stages start a fresh child after a done or failed stage with the previous result as {previous}/{handoff}; cancellation ends the pipeline. Neither value sends a mailbox message or waits synchronously.">;
+    pipeline: Readonly<{
+      type: "array";
+      description: "PIPELINE-mode stages (advanced push-based auto-wake).";
+      items: Readonly<{
+        type: "object";
+        properties: RunFields & Readonly<{
+          role: Readonly<{ type: "string" }>;
+          phase: Readonly<{ type: "string" }>;
+          task: Parameter<"string", "Template: {task}, {previous}, {handoff}, {outputs.<as>}.">;
+          as: Readonly<{ type: "string" }>;
+          model: Parameter<"string", "Per-stage model override for this pipeline stage.">;
+          thinking: Choice<readonly string[], "Per-stage reasoning/thinking level for this pipeline stage; overrides the resolved model suffix.">;
+          skill: Readonly<{ type: "string" }>;
+          context: Readonly<{ type: "string"; enum: readonly ["fresh", "fork"] }>;
+          count: Readonly<{ type: "integer"; minimum: 1 }>;
+          wakeOn: Readonly<{ type: "string"; enum: readonly ["done", "accepted"] }>;
+        }>;
+        required: readonly ["agent"];
+      }>;
+    }>;
+    concurrency: Readonly<{ type: "integer"; minimum: 1; description: "PARALLEL max concurrent (default 4)." }>;
+    model: Parameter<"string", "SINGLE-mode model override; tasks, chain and pipeline use per-item model fields.">;
+    thinking: Choice<readonly string[], "SINGLE-mode reasoning/thinking level; overrides the resolved model suffix. Tasks, chain and pipeline use per-item thinking fields.">;
+    skill: Parameter<"string", "Skill the spawned subagent should follow.">;
+    context: Choice<readonly ["fresh", "fork"], "Child context: fresh, or fork from this session.">;
+    id: Parameter<"string", "Ledger: stable work ID or session number such as L42. Run id/prefix. For ask update/withdraw, use an open ID such as D1. For kill, use an owned remote job ID or unique prefix, a subagent run ID or name, or 'all' for active subagents. A remote job reports cancellation through spider.job_done.">;
+    title: Parameter<"string", "ask: one line, up to 60 characters after trimming. report: one line up to 200 characters, no URLs.">;
+    why: Parameter<"string", "ask: at least 40 characters. Explain what depends on the answer and what you found.">;
+    question: Parameter<"string", "ask: the nonblank question the user needs to answer.">;
+    options: Readonly<{
+      type: "array";
+      description: "ask: 2 to 4 options with unique labels. Other, Type something., and Next are reserved.";
+      items: Readonly<{
+        type: "object";
+        required: readonly ["label", "effect"];
+        additionalProperties: false;
+        properties: Readonly<{
+          label: Parameter<"string", "One line, up to 60 characters.">;
+          effect: Parameter<"string", "At least 20 characters explaining what happens and what it costs.">;
+          preview: Parameter<"string", "Optional Markdown preview.">;
+        }>;
+      }>;
+    }>;
+    recommended: Readonly<{
+      description: "ask: give an exact option label and a nonblank reason. Use null in an update to clear it.";
+      anyOf: readonly [
+        Readonly<{
+          type: "object";
+          required: readonly ["label", "reason"];
+          additionalProperties: false;
+          properties: Readonly<{ label: Readonly<{ type: "string" }>; reason: Readonly<{ type: "string" }> }>;
+        }>,
+        Readonly<{ type: "null" }>,
+      ];
+    }>;
+    multiSelect: Parameter<"boolean", "ask: allow multiple choices. Defaults to false.">;
+    waiting: Parameter<"boolean", "ask: true when work has stopped for this decision. Defaults to false.">;
+    remove: StringList<"status pr: remove PRs using the same reference forms as add.">;
+    timeoutMs: Readonly<{ type: "integer"; minimum: 1; description: "Give up after N ms (message)." }>;
+    interval: Parameter<"string", "loop: fixed interval like 5m or 1h (minimum 60 seconds, maximum 24 days), mutually exclusive with cron. Runs immediately, then keeps one busy occurrence due until idle. Omit both for a self-paced loop.">;
+    at: Parameter<"string", "schedule: strictly future absolute time YYYY-MM-DDTHH:mm[:ss[.fff]] with Z or ±HH:MM offset; exactly one of at and delaySeconds. Also accepts a matching named self-paced re-arm.">;
+    cron: Parameter<"string", "loop: five numeric cron fields (minute hour day-of-month month weekday), mutually exclusive with interval. Starts at its next occurrence, not immediately. Supports stars, ranges, lists and steps.">;
+    tz: Parameter<"string", "loop cron: IANA time zone such as Asia/Kolkata. Defaults to the captured machine zone. Applies only with cron and keeps its spelling across reload and resume.">;
+    delaySeconds: Parameter<"number", "schedule: seconds before a one-shot wakeup, rounded and clamped to 60–3600; waits for idle. Exactly one of delaySeconds and at. Replaces only the same name, default wakeup.">;
+    prompt: Parameter<"string", "loop/schedule: prompt to deliver as a follow-up user message. loop without prompt, interval or cron lists all triggers; timing fields need a prompt. Prompts cannot start with '/' except an exact self-paced /loop <prompt> re-arm with the same name (pass name:\"loop\" for the default loop). For external work (CI, deploys, timers), not polling subagents or remote spider jobs; their completion notices arrive automatically.">;
+    reason: Parameter<"string", "Ledger: reason for a change. schedule: why this delay, in one short sentence. ask withdraw: why the decision no longer matters.">;
+    noop: Parameter<"boolean", "schedule: label a routine check; the wakeup is still scheduled.">;
+    stop: Parameter<"boolean", "loop: stop only the named loop and its re-arm, not an independent one-shot. schedule: cancel only the named one-shot. Defaults: loop and wakeup. No other fields required. Persistent top-level sessions only. Triggers survive /reload and same-session resume; new and fork start empty. Nothing fires during closure or sleep.">;
+    to: Parameter<"string", "Target session name or ID for message, or destination machine alias or ID for control move-self.">;
+    message: Parameter<"string", "Message body for action 'message'.">;
+    kind: Parameter<"string", "message: optional intercom message kind; defaults to 'message'.">;
+    text: Parameter<"string", "Skill candidate final-format SKILL.md (YAML frontmatter with exactly name and a Use when description, then concise body; agent limit 1500 words/16 KB) for action='skill' op=add; free-form request for action='skill' op=distill.">;
+    session: Parameter<"string", "search: exact session ID for session-owned results. import: single transcript file path, taking precedence over sessions and select.">;
+    copy: Readonly<{
+      type: "object";
+      description: "exec: copy a file to or from the on machine in one call. Use absolute paths; preserves file mode and does not overwrite existing files.";
+      properties: Readonly<{ direction: Readonly<{ type: "string"; enum: readonly ["to", "from"] }>; local: Readonly<{ type: "string" }>; remote: Readonly<{ type: "string" }> }>;
+      required: readonly ["direction", "local", "remote"];
+    }>;
+    code: Parameter<"string", "Code to run for action 'exec'/'exec_file'.">;
+    language: Parameter<"string", "Language for action 'exec' (javascript, shell, python, ruby, go, rust, php, perl, r, elixir, csharp, typescript).">;
+    timeout: Parameter<"number", "Max execution time in ms for action 'exec'/'exec_file'.">;
+    background: Parameter<"boolean", "Capture stdout and stderr in durable files from launch. If `timeout` elapses while the process runs, detach with exitCode:null and return log and receipt paths. For remote jobs with `on`, a spider.job_done notice arrives in this session when the job ends; do not poll. Local jobs do not send this notice. Without `timeout`, wait for the real exit. Stopping a foreground command (Escape, timeout, or the output cap) stops its descendants, including those in a new session, so use `background: true` for long-lived servers.">;
+    commands: Readonly<{
+      type: "array";
+      description: "Batch commands for action 'batch': each runs sequentially. Give each {language, code} (+ optional timeout).";
+      items: Readonly<{
+        type: "object";
+        properties: Readonly<{ language: Readonly<{ type: "string" }>; code: Readonly<{ type: "string" }>; timeout: Readonly<{ type: "number" }> }>;
+        required: readonly ["language", "code"];
+      }>;
+    }>;
+    url: Parameter<"string", "URL for action 'fetch'.">;
+    requests: Readonly<{ type: "array"; items: Readonly<{ type: "object"; properties: Readonly<{ url: Readonly<{ type: "string" }>; source: Readonly<{ type: "string" }> }>; required: readonly ["url"] }>; description: "fetch: batch of {url, source?} requests; when supplied, replaces the single url/source request." }>;
+    ttl: Parameter<"number", "fetch: cache lifetime in milliseconds (24 h default); force bypasses this TTL.">;
+    source: Parameter<"string", "Source label for action 'index'/'fetch'.">;
+    path: Parameter<"string", "File/dir path for action 'index'/'exec_file'. report post: regular .md/.txt file up to 8 MiB, or UTF-8 .html/.htm file up to 2 MiB, relative to the session or absolute.">;
+    sessions: StringList<"import: session transcript file paths; used when session is absent.">;
+    select: Readonly<{
+      type: "object";
+      properties: Readonly<{ project: Readonly<{ type: "string" }>; all: Readonly<{ type: "boolean" }>; since: Readonly<{ type: "number" }>; glob: Readonly<{ type: "string" }> }>;
+      description: "import: select local pi session transcripts by project path (default cwd); all replaces project and searches all projects. since is an epoch timestamp in milliseconds: include files modified at or after it. glob is a path substring. Filters combine (AND); used when session and sessions are absent.";
+    }>;
+    commit: Parameter<"boolean", "import: approve staged memory/skill candidates immediately; default leaves them staged.">;
+    sourceMode: Choice<readonly ["pi", "hermes-db", "context-db"], "import: only 'pi' session transcripts are implemented; other modes return an error.">;
+  }>;
+  required: readonly ["action"];
+  additionalProperties: true;
+}>;
+
+export const SPIDER_PARAMETERS: SpiderParameters = {
   type: "object",
+  allOf: [ledgerConstraints, statusConstraints],
   properties: {
     action: {
       type: "string",
       enum: [
         "context", "search", "remember", "recall", "exec", "exec_file", "batch",
-        "index", "fetch", "run", "kill", "todo", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status", "report",
+        "index", "fetch", "run", "kill", "ledger", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status", "report",
       ],
       description: "The spider verb to run. The old notify verb is retired; use ask post or status set.",
     },
@@ -273,9 +482,9 @@ export const SPIDER_PARAMETERS = {
     command: { type: "string", description: "Sub-command when action='control' (e.g. 'doctor','config','memory','bind','unbind','move-self')." },
     apply: { type: "boolean", description: "control migrate: apply changes (default is a dry-run)." },
     mark: { type: "string", description: "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror)." },
-    force: { type: "boolean", description: "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch. todo op=clear: remove all todos in the current session, including open items (default removes only done items; session selectors are rejected)." },
+    force: { type: "boolean", description: "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch." },
     consolidate: { type: "boolean", description: "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived." },
-    op: { type: "string", enum: ["get", "set", "unset", "add", "list", "toggle", "remove", "clear", "sessions", "view", "distill", "approve", "reject", "post", "update", "withdraw", "pr"], description: "Sub-op. control config: get/set/unset. todo: add/list/toggle/remove/clear/sessions/view. ask: post/update/withdraw/list. status: set/view/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing." },
+    op: { type: "string", enum: ["get", "set", "unset", ...ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh"], description: `Sub-op. control config: get/set/unset. Ledger: ${ledgerOperations.join("/")}. ask: post/update/withdraw/list. status: set/view/history/refresh/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.` },
     key: { type: "string", description: "control config key." },
     value: { description: "control config value (for op='set')." },
     sub: { type: "string", description: "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget)." },
@@ -284,11 +493,12 @@ export const SPIDER_PARAMETERS = {
     // scope / cwd (most actions)
     scope: { type: "string", enum: ["global", "repo", "worktree", "project"], description: "control config set/unset: global writes the global config; repo or omitted writes the worktree-local config. Other config scopes are rejected. Memory scope (default repo). \"Is this true in every repo?\" → **global**; otherwise → **repo**. Worktree/project memory was removed; use repo." },
     cwd: { type: "string", description: "Working-directory override. For run: sets the child's working directory and which project's model defaults apply; the run is still recorded in this session's database (or its /bind target), so kill and message find it without a cwd. Other actions use the override's project database." },
+    ...ledgerProperties,
     // search / recall
     query: { type: "string", description: "Search matches any sanitized term. Repo recall ranks all-word matches first (AND), then fills from any-word matches (OR); FTS operators are ignored, and common words are removed unless all terms are common. Global recall matches the whole query as a substring." },
     category: { type: "string", description: "Memory category (remember) or filter (recall); optional skill category for action='skill' op=add." },
-    limit: { type: "number", description: "Max results (search/recall)." },
-    kinds: { type: "array", items: { type: "string", enum: ["memory", "content", "session", "todo", "run", "conversation"] }, description: "search: restrict results to these kinds; run is available for session-scoped search; conversation searches earlier messages in this repository." },
+    limit: { type: "number", description: "Max results for search/recall or Ledger. Ledger and scoped search default to 5, capped at 20 per page." },
+    kinds: { type: "array", items: { type: "string", enum: ["memory", "content", "session", "ledger", "status", "run", "conversation"] }, description: "search: restrict results to these kinds; run is available for session-scoped search; conversation searches earlier messages in this repository." },
     around: { type: "string", description: "search: a conversation hit ID; returns the messages around it. limit sets how many (11 by default, 41 at most)." },
     // remember
     content: { type: "string", description: "Text proposed for action 'remember' (or index/fetch body). Remember is reviewed for durability, overlap and scope before storage; on review failure it stores as requested." },
@@ -297,6 +507,7 @@ export const SPIDER_PARAMETERS = {
     auto: { type: "boolean", description: "Mark a remembered item as auto-captured." },
     supersedes: { type: "array", items: { type: "string" }, description: "Remember: active memory UUIDs or unique UUID prefixes in the write scope to replace. Credit their size against the cap and archive atomically with the new entry, including when review is unavailable. Unknown, ambiguous, inactive or cross-scope targets reject without a write. Explicit supersedes is not supported for staged/auto writes." },
     // run / subagents
+    ledger: RunLedgerParams as typeof RunLedgerParams,
     profile: workerProfile as typeof workerProfile,
     agent: { type: "string", description: "SINGLE-mode agent/role for action 'run' (e.g. 'scout','worker','reviewer')." },
     name: { type: "string", description: "SINGLE-mode display name for the spawned subagent (surfaced in the UI; defaults to a slug of the task). Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst). loop/schedule: case-sensitive trigger name (1 to 40 letters, digits, dots, underscores or hyphens; start with a letter or digit). Defaults: loop and wakeup. Replaces only that independent name; also the skill name for action='skill' (op add/view/approve/reject)." },
@@ -307,6 +518,7 @@ export const SPIDER_PARAMETERS = {
       items: {
         type: "object",
         properties: {
+          ledger: RunLedgerParams as typeof RunLedgerParams,
           profile: workerProfile as typeof workerProfile,
           agent: { type: "string" },
           name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." },
@@ -325,6 +537,7 @@ export const SPIDER_PARAMETERS = {
       items: {
         type: "object",
         properties: {
+          ledger: RunLedgerParams as typeof RunLedgerParams,
           profile: workerProfile as typeof workerProfile,
           agent: { type: "string" },
           name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." },
@@ -339,6 +552,7 @@ export const SPIDER_PARAMETERS = {
     pipeline: {
       type: "array", description: "PIPELINE-mode stages (advanced push-based auto-wake).",
       items: { type: "object", properties: {
+        ledger: RunLedgerParams as typeof RunLedgerParams,
         profile: workerProfile as typeof workerProfile,
         agent: { type: "string" }, name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." }, role: { type: "string" }, phase: { type: "string" },
         task: { type: "string", description: "Template: {task}, {previous}, {handoff}, {outputs.<as>}." },
@@ -352,7 +566,7 @@ export const SPIDER_PARAMETERS = {
     thinking: { type: "string", enum: THINKING_LEVELS as readonly string[], description: "SINGLE-mode reasoning/thinking level; overrides the resolved model suffix. Tasks, chain and pipeline use per-item thinking fields." },
     skill: { type: "string", description: "Skill the spawned subagent should follow." },
     context: { type: "string", enum: ["fresh", "fork"], description: "Child context: fresh, or fork from this session." },
-    id: { type: "string", description: "Run id/prefix (todo toggle/remove: per-session seq). For ask update/withdraw, use an open ID such as D1. For kill, use an owned remote job ID or unique prefix, a subagent run ID or name, or 'all' for active subagents. A remote job reports cancellation through spider.job_done." },
+    id: { type: "string", description: "Ledger: stable work ID or session number such as L42. Run id/prefix. For ask update/withdraw, use an open ID such as D1. For kill, use an owned remote job ID or unique prefix, a subagent run ID or name, or 'all' for active subagents. A remote job reports cancellation through spider.job_done." },
     // ask and status (native session only)
     title: { type: "string", description: "ask: one line, up to 60 characters after trimming. report: one line up to 200 characters, no URLs." },
     why: { type: "string", description: "ask: at least 40 characters. Explain what depends on the answer and what you found." },
@@ -369,13 +583,8 @@ export const SPIDER_PARAMETERS = {
     ] },
     multiSelect: { type: "boolean", description: "ask: allow multiple choices. Defaults to false." },
     waiting: { type: "boolean", description: "ask: true when work has stopped for this decision. Defaults to false." },
-    add: { type: "array", items: { type: "string" }, description: "status pr: add PR numbers from the session's GitHub origin, GitHub PR URLs, or Azure DevOps PR URLs. At most 20 saved PRs. Omit add and remove to list them." },
     remove: { type: "array", items: { type: "string" }, description: "status pr: remove PRs using the same reference forms as add." },
-    headline: { type: "string", description: "status set: one line naming the state of the work." },
-    done: { type: "array", items: { type: "string" }, description: "status set: required one-line bullets, or []." },
-    now: { type: "array", items: { type: "string" }, description: "status set: at least one one-line bullet about what is in progress." },
-    next: { type: "array", items: { type: "string" }, description: "status set: at least one one-line bullet about what comes next." },
-    risks: { type: "array", items: { type: "string" }, description: "status set: optional one-line bullets about risks." },
+    ...statusProperties,
     timeoutMs: { type: "integer", minimum: 1, description: "Give up after N ms (message)." },
     // loop / schedule: persistent named session triggers for external work, never subagent polling
     interval: { type: "string", description: "loop: fixed interval like 5m or 1h (minimum 60 seconds, maximum 24 days), mutually exclusive with cron. Runs immediately, then keeps one busy occurrence due until idle. Omit both for a self-paced loop." },
@@ -384,16 +593,16 @@ export const SPIDER_PARAMETERS = {
     tz: { type: "string", description: "loop cron: IANA time zone such as Asia/Kolkata. Defaults to the captured machine zone. Applies only with cron and keeps its spelling across reload and resume." },
     delaySeconds: { type: "number", description: "schedule: seconds before a one-shot wakeup, rounded and clamped to 60–3600; waits for idle. Exactly one of delaySeconds and at. Replaces only the same name, default wakeup." },
     prompt: { type: "string", description: "loop/schedule: prompt to deliver as a follow-up user message. loop without prompt, interval or cron lists all triggers; timing fields need a prompt. Prompts cannot start with '/' except an exact self-paced /loop <prompt> re-arm with the same name (pass name:\"loop\" for the default loop). For external work (CI, deploys, timers), not polling subagents or remote spider jobs; their completion notices arrive automatically." },
-    reason: { type: "string", description: "schedule: why this delay, in one short sentence. ask withdraw: why the decision no longer matters." },
+    reason: { type: "string", description: "Ledger: reason for a change. schedule: why this delay, in one short sentence. ask withdraw: why the decision no longer matters." },
     noop: { type: "boolean", description: "schedule: label a routine check; the wakeup is still scheduled." },
     stop: { type: "boolean", description: "loop: stop only the named loop and its re-arm, not an independent one-shot. schedule: cancel only the named one-shot. Defaults: loop and wakeup. No other fields required. Persistent top-level sessions only. Triggers survive /reload and same-session resume; new and fork start empty. Nothing fires during closure or sleep." },
     // message
     to: { type: "string", description: "Target session name or ID for message, or destination machine alias or ID for control move-self." },
     message: { type: "string", description: "Message body for action 'message'." },
     kind: { type: "string", description: "message: optional intercom message kind; defaults to 'message'." },
-    // todo
-    text: { type: "string", description: "Todo body for action 'todo' op=add; skill candidate final-format SKILL.md (YAML frontmatter with exactly name and a Use when description, then concise body; agent limit 1500 words/16 KB) for action='skill' op=add; free-form request for action='skill' op=distill." },
-    session: { type: "string", description: "search: exact session ID for session-owned results. todo op=view/toggle/remove: session id/prefix/name in the same project DB; toggle/remove default to current session; 'all' is rejected for toggle/remove and accepted for view. import: single transcript file path, taking precedence over sessions and select." },
+    // skill / search / import
+    text: { type: "string", description: "Skill candidate final-format SKILL.md (YAML frontmatter with exactly name and a Use when description, then concise body; agent limit 1500 words/16 KB) for action='skill' op=add; free-form request for action='skill' op=distill." },
+    session: { type: "string", description: "search: exact session ID for session-owned results. import: single transcript file path, taking precedence over sessions and select." },
     // exec
     copy: { type: "object", description: "exec: copy a file to or from the on machine in one call. Use absolute paths; preserves file mode and does not overwrite existing files.", properties: { direction: { type: "string", enum: ["to", "from"] }, local: { type: "string" }, remote: { type: "string" } }, required: ["direction", "local", "remote"] },
     code: { type: "string", description: "Code to run for action 'exec'/'exec_file'." },
@@ -423,10 +632,31 @@ export const SPIDER_PARAMETERS = {
     sessions: { type: "array", items: { type: "string" }, description: "import: session transcript file paths; used when session is absent." },
     select: { type: "object", properties: { project: { type: "string" }, all: { type: "boolean" }, since: { type: "number" }, glob: { type: "string" } }, description: "import: select local pi session transcripts by project path (default cwd); all replaces project and searches all projects. since is an epoch timestamp in milliseconds: include files modified at or after it. glob is a path substring. Filters combine (AND); used when session and sessions are absent." },
     commit: { type: "boolean", description: "import: approve staged memory/skill candidates immediately; default leaves them staged." },
-    sourceMode: { type: "string", enum: ["pi", "hermes-db", "todos-db", "context-db"], description: "import: only 'pi' session transcripts are implemented; other modes return an error." },
+    sourceMode: { type: "string", enum: ["pi", "hermes-db", "context-db"], description: "import: only 'pi' session transcripts are implemented; other modes return an error." },
   },
   required: ["action"],
   additionalProperties: true,
+} as const;
+
+type SpiderToolInput = Readonly<{
+  name: "spider";
+  parameters: typeof SPIDER_PARAMETERS;
+  prepareArguments(args: unknown): SpiderArgs;
+}>;
+
+// Pi prepares raw arguments before applying its coercing schema validator.
+// Status drafts and selectors must not be changed into another valid request.
+export const SPIDER_TOOL_INPUT: SpiderToolInput = {
+  name: "spider",
+  parameters: SPIDER_PARAMETERS,
+  prepareArguments(args: unknown): SpiderArgs {
+    const input = args as { action?: unknown; op?: unknown } | null;
+    if (input?.action === "status" && (input.op === "view" || input.op === "history" || input.op === "refresh" || input.op === "set") &&
+        !Check(statusConstraints, args)) {
+      throw new Error("Validation failed for tool \"spider\": invalid status arguments.");
+    }
+    return args as SpiderArgs;
+  },
 } as const;
 
 /** Manual and automatic entry points share the same session/project worker. */
@@ -446,17 +676,8 @@ export const UPSTREAM_REPOS_FOR_TESTS: unique symbol = Symbol("upstream-repos-fo
 
 /** control routing lives in-host (doctor/config work in Phase 0; memory in Phase 1). */
 /** Render a control upstream-watch report as a compact panel string. */
-function renderUpstreamReport(report: {
-  packages: Array<{
-    package: string;
-    state: "no-baseline" | "fetch-failed" | "unreachable" | "up-to-date" | "candidates";
-    head: string;
-    candidates: Array<{ commit: string; subject: string }>;
-    reason?: string;
-  }>;
-  todosAdded: number;
-}): string {
-  const lines = [`upstream-watch — ${report.packages.length} package(s) checked, ${report.todosAdded} new cherry-pick todo(s)`];
+function renderUpstreamReport(report: UpstreamWatchReport): string {
+  const lines = [`upstream-watch: ${upstreamSummary(report.packages, ", ")}`];
   for (const p of report.packages) {
     const head = p.head ? ` @ ${p.head.slice(0, 7)}` : "";
     const reason = (p.reason ?? "unknown reason").split("\n")[0];
@@ -476,7 +697,7 @@ function renderUpstreamReport(report: {
       lines.push(`  ${p.package}${head}: up to date`);
       continue;
     }
-    lines.push(`  ${p.package}${head}: ${p.candidates.length} candidate(s)`);
+    lines.push(`  ${p.package}${head}: ${p.candidates.length} candidate${p.candidates.length === 1 ? "" : "s"}`);
     for (const candidate of p.candidates) lines.push(`    • ${candidate.commit.slice(0, 7)} ${candidate.subject}`);
   }
   return lines.join("\n");
@@ -747,7 +968,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
         }
       }
       const upstreamRepos = (fullCtx.pi as { [UPSTREAM_REPOS_FOR_TESTS]?: Record<string, string> })[UPSTREAM_REPOS_FOR_TESTS];
-      const report = await runUpstreamWatch(fullCtx.globalDb, fullCtx.db, fullCtx.sessionId, {
+      const report = await runUpstreamWatch(fullCtx.globalDb, {
         git,
         mirrorRoot,
         upstreamRepos,
@@ -914,6 +1135,32 @@ export function buildActionCtx(
   return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, runProject: sessionRun?.project, runScratchProject, repoDb, globalDb: open(() => readOnlyRepo ? openGlobalReadOnly() : openGlobal()), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions, ...searchSettings };
 }
 
+function readSessionSearch(params: SpiderArgs, ctx: unknown, callerOnly: boolean, ledgerSearch?: LedgerSearchPort) {
+  const sessionId = sessionIdOf(ctx);
+  if (params.on !== undefined) throw new Error("Session search does not support remote execution");
+  const args = callerOnly ? { ...params, session: sessionId || undefined, kinds: ["run"] } : params;
+  if (args.session === undefined) return runSessionSearch(args, undefined);
+  const global = openGlobalReadOnly();
+  let worktree: Db | undefined, repo: Db | undefined;
+  try {
+    const sessionCwd = cwdOf(ctx) ?? process.cwd();
+    const cwd = String(params.cwd ?? sessionCwd);
+    let project: ProjectInfo | undefined;
+    const selectedProject = () => project ??= resolveProject(cwd, { sessionId, explicitCwd: params.cwd !== undefined, mode: "read-only" });
+    const openWorktree = () => worktree = openProjectReadOnly(callerOnly
+      ? resolveSessionRunProject(sessionCwd, sessionId, "read-only") : selectedProject());
+    // Match openSessionHistoryDb: a linked placement takes priority over
+    // the catalog's first store. Proof errors must not fall back to it.
+    if (callerOnly && global && readLocalStorePlacement(global, sessionId)?.kind === "linked") {
+      const linked = openWorktree();
+      return linked ? runSessionSearch(args, undefined, linked) : runSessionSearch(args, global);
+    }
+    const openRepoForSearch = callerOnly || globalConfigValue(cwd, "conversations.enabled").value === false
+      ? undefined : () => repo = openRepoReadOnly(selectedProject());
+    return runSessionSearch(args, global, openWorktree, openRepoForSearch, ledgerSearch);
+  } finally { worktree?.close(); repo?.close(); global?.close(); }
+}
+
 async function dispatchWithDoctorSnapshot(
   pi: PiToolAPI, params: SpiderArgs, ctx: unknown, ownedActions: ReadonlyMap<string, ActionHandler>,
   memoryApprovalRequester: MemoryApprovalRequester,
@@ -998,42 +1245,8 @@ async function dispatchWithDoctorSnapshot(
     return { error: "Publish reports from the current Pi session without cwd or on." };
   }
   const runScope = params.action === "search" ? callerRunScope(params) : undefined;
-  function readSessionSearch(callerOnly: boolean) {
-    if (params.on !== undefined) throw new Error("Session search does not support remote execution");
-    const args = callerOnly ? { ...params, session: sessionId || undefined, kinds: ["run"] } : params;
-    if (args.session === undefined) return runSessionSearch(args, undefined);
-    const global = openGlobalReadOnly();
-    let worktree: Db | undefined, repo: Db | undefined;
-    try {
-      const sessionCwd = cwdOf(ctx) ?? process.cwd();
-      const cwd = String(params.cwd ?? sessionCwd);
-      let project: ProjectInfo | undefined;
-      const selectedProject = () => project ??= resolveProject(cwd, { sessionId, explicitCwd: params.cwd !== undefined, mode: "read-only" });
-      const openWorktree = () => worktree = openProjectReadOnly(callerOnly
-        ? resolveSessionRunProject(sessionCwd, sessionId, "read-only") : selectedProject());
-      // Match openSessionHistoryDb: a linked placement takes priority over
-      // the catalog's first store. Proof errors must not fall back to it.
-      if (callerOnly && global && readLocalStorePlacement(global, sessionId)?.kind === "linked") {
-        const linked = openWorktree();
-        return linked ? runSessionSearch(args, undefined, linked) : runSessionSearch(args, global);
-      }
-      const openRepoForSearch = callerOnly || globalConfigValue(cwd, "conversations.enabled").value === false
-        ? undefined : () => repo = openRepoReadOnly(selectedProject());
-      return runSessionSearch(args, global, openWorktree, openRepoForSearch);
-    } finally { worktree?.close(); repo?.close(); global?.close(); }
-  }
   if (runScope === "only" || (params.action === "search" && params.session !== undefined && params.around === undefined)) {
-    return readSessionSearch(runScope === "only");
-  }
-  if (params.action === "todo" && params.op === "view" && typeof params.session === "string" && params.session.trim() !== "all") {
-    const global = openGlobalReadOnly();
-    try {
-      const result = global ? viewCatalogSession(global, params.session.trim(), sessionId) : null;
-      if (result) {
-        if (params.on !== undefined) throw new Error("Session todo view does not support remote execution");
-        return result;
-      }
-    } finally { global?.close(); }
+    return readSessionSearch(params, ctx, runScope === "only");
   }
   const injectionSnapshot = params.action === "control" && params.command === "doctor"
     ? readInjectionSnapshot(String(params.cwd ?? cwdOf(ctx) ?? process.cwd()), params.cwd === undefined ? sessionId : undefined) : undefined;
@@ -1058,7 +1271,7 @@ async function dispatchWithDoctorSnapshot(
     // Run history is optional for a mixed search. Keep the ordinary cwd/repo hits if its read fails.
     let callerRuns: ReturnType<typeof runSessionSearch> | undefined;
     if (runScope === "mixed") {
-      try { callerRuns = readSessionSearch(true); }
+      try { callerRuns = readSessionSearch(params, ctx, true); }
       catch (error) {
         // JSON parse errors can quote the damaged record itself.
         const reason = error instanceof SyntaxError ? "invalid roaming catalog data"
@@ -1091,7 +1304,7 @@ async function dispatchWithDoctorSnapshot(
 
 type LinkIntercomFactory = { hasConfig(root: string): boolean; create: typeof createHostIntercomLink };
 
-export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; linkIntercom?: LinkIntercomFactory; decisions?: DecisionSessionPorts; reports?: Pick<ReportAdapters, "deliver" | "readQueued"> } = {}): void {
+export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; linkIntercom?: LinkIntercomFactory; decisions?: DecisionSessionPorts; reports?: Pick<ReportAdapters, "deliver" | "readQueued">; ledger?: ParentLedgerPorts; ledgerCurrent?: SearchHost["current"] } = {}): void {
   // Admission must be the first session_start registration, before any producer opens a writer.
   const stopIntent = createStopIntent();
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {}, stopIntent.request);
@@ -1101,6 +1314,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const setAdmissionContext = admissionPorts.setContext.bind(admissionPorts), lockAdmission = admissionPorts.lock.bind(admissionPorts), readyAdmission = admissionPorts.ready?.bind(admissionPorts);
   admissionPorts.setContext = ctx => { activationContext = ctx; setAdmissionContext(ctx); };
   const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request);
+  const accounting = new UsageAccounting();
+  const ledger = process.env.PI_SUBAGENT_CHILD === "1" ? undefined
+    : createParentLedger(() => activationContext, admission,
+      { ...ports.ledger, usage: id => accounting.factory(id) }, (): void => human.reconcile());
   admissionPorts.lock = async (sessionId, file) => {
     try { return await lockAdmission(sessionId, file); }
     catch (error) { throw new MoveSetupError("ownership", error); }
@@ -1109,7 +1326,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     moveActivation = await createMoveActivation({ root: paths.globalRoot, sessionId, file, context: () => activationContext, gate: admission, requestStop: stopIntent.request,
       ...(ports.bootId ? { bootId: ports.bootId } : {}), usage: usageService, embeddings, organism,
       activity: { busy: () => activity.ordinaryCommandActive!() || activity.overlayActive(), bashRunning: () => { const ctx = activationContext; if (!ctx) throw new Error("context-unavailable"); return autoReload.activity.bashRunning(ctx); }, promptOpen: () => autoReload.activity.promptOpen() },
-      others: [{ async pause() { if (!herdr?.drainRoamFeeds) throw new Error("producer-evidence-unavailable"); await herdr.drainRoamFeeds(); }, async resume() {} }, ...(conversations ? [conversations] : [])] });
+      others: [...(ledger ? [ledger] : []), { async pause() { if (!herdr?.drainRoamFeeds) throw new Error("producer-evidence-unavailable"); await herdr.drainRoamFeeds(); }, async resume() {} }, ...(conversations ? [conversations] : [])] });
     const mounted = moveActivation;
     return async () => { try { await mounted?.close(); } finally { if (moveActivation === mounted) moveActivation = null; } };
   };
@@ -1131,6 +1348,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     }
   });
   admissionPorts.onOrdinary = delivery.ready;
+  if (ledger) {
+    hostPi.on("session_start", event => ledger.resume((event as { reason?: string })?.reason));
+    hostPi.on("session_shutdown", () => ledger.dispose());
+    // A restored store or late admission may first be available on the next turn.
+    hostPi.on("before_agent_start", () => { if (!ledger.current()) return ledger.refresh(); });
+  }
   const pi = protectAdmissionApi(delivery.pi, admission) as unknown as PiToolAPI;
   const compactionStatus: CompactionStatusState = {};
   registerCompactionReader(pi as unknown as ExtensionAPI);
@@ -1233,7 +1456,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   scheduler = loopCommand.scheduler;
   setForHost(sessionSchedulers, loopCommand.scheduler);
   let herdr: HerdrMount | undefined;
-  const accounting = new UsageAccounting();
   setForHost(usageRuntimes, accounting);
   const ownedActions = new Map<string, ActionHandler>();
   const registerAction = (name: string, handler: ActionHandler) => {
@@ -1257,10 +1479,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   });
   const organism = new HostOrganismRuntime(getEmbedder, report => {
     const meaningful = report.status === "failed" || report.status === "partial" ||
-      report.memoryStaged + report.skillsStaged + (report.skillsQueued ?? 0) + report.todosAdded > 0 ||
-      (report.todosUpdated ?? 0) > 0 || (report.todoReviewDropped ?? 0) > 0;
+      report.memoryStaged + report.skillsStaged + (report.skillsQueued ?? 0) > 0;
     if (meaningful && ordinaryWorkAllowed()) pi.appendEntry?.("spider.organism", report);
-  }, () => piLoadedSkills(pi), sessionId => accounting.factory(sessionId), ordinaryWorkAllowed);
+  }, () => piLoadedSkills(pi), sessionId => accounting.factory(sessionId), ordinaryWorkAllowed,
+    completedWorkReader(() => ledger?.current(), () => ledger?.project));
   setForHost(organismRuntimes, organism);
   let currentContext: unknown;
   const displayModel = (ref: string) => modelName((currentContext as ExtensionContext | undefined)?.modelRegistry, ref);
@@ -1281,11 +1503,19 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     return db;
   };
   // control is owned by the host from Phase 0; ctx is threaded for memory routing.
-  registerAction("control", (args, ctx) => handleControl(args as SpiderArgs, ctx));
+  registerAction("control", async (args, ctx) => {
+    const result = await handleControl(args, ctx);
+    if (args.command === "bind" || args.command === "unbind") await ledger?.refresh();
+    return result;
+  });
 
   // in-process exec/exec_file/batch handlers (Phase 2 Task 4).
   // Strangler: spider owns exec/exec_file/batch/index/fetch/search/import in-process; legacy context-mode ctx_* MCP tools are deprecated (spider does not register them).
-  registerContextActions(registerAction);
+  registerContextActions((name, handler) => registerAction(name, name !== "import" ? handler : async (args, ctx) => {
+    const result = await handler(args, ctx);
+    await ledger?.recover();
+    return result;
+  }));
   // End owner streams before child cancellation can look like ordinary run completion.
   // Quit keeps its final feed publication after cancellation; reload keeps its handoff.
   (pi as unknown as ExtensionAPI).on('session_shutdown', async event => {
@@ -1293,7 +1523,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     else if (event?.reason === 'new' || event?.reason === 'resume' || event?.reason === 'fork') await herdr?.prepareSessionReplacement?.();
   });
   // subagents runtime: run/message (child-guard + shutdown teardown handled inside).
-  registerSubagentActions({ registerAction }, pi);
+  if (ledger) registerSubagentActions({ registerAction }, pi, ledger.runs);
+  else registerSubagentActions({ registerAction }, pi);
 
   // A child completion will request a parent turn. Keep that parent's cache warm
   // using the live session-owned handles, never a runs-table scan. Past the idle
@@ -1364,18 +1595,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     return { display: renderRecallResult(recs), details: recs };
   });
 
-  // todos (ctx-native): dispatch always supplies ctx.db + ctx.sessionId, so the
-  // action needs no closure deps; the /todos command resolves db+session per call.
-  const todo = makeTodo();
-  registerAction("todo", (args, ctx) => todo(args, {
-    ...ctx,
-    todoReview: () => ({
-      ...todoReviewOptions(ctx.project, ctx.modelRegistry, ctx.usage),
-      assertCanWrite: () => {
-        if (!ordinaryWorkAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
-      },
-    }),
-  }));
   const decisionApi = pi as unknown as ExtensionAPI;
   const queueDecisionNotice = (sessionId: string) => {
     try { herdr?.queueNotification(sessionId as Parameters<HerdrMount["queueNotification"]>[0]); }
@@ -1396,7 +1615,16 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     decisionKey = controlConfig("get", cwd, "decisions.openKey");
     statusKey = controlConfig("get", cwd, "decisions.statusKey");
   } catch { /* The commands and default shortcuts remain available. */ }
-  const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, statusShortcut: statusKey, iconStyle });
+  const initialIconStyle = iconStyle();
+  const currentLedger = (ctx: ExtensionContext) => ledger?.matches(ctx) ? ledger.current() : undefined;
+  const human = registerHumanLedger({
+    // Only expose the command to Pi, not the trusted work-navigation port.
+    registerCommand: (_, { description, handler }) => pi.registerCommand?.("ledger", { description, handler }),
+  }, currentLedger, decisions.active, initialIconStyle);
+  pi.on("session_shutdown", human.dispose);
+  const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, {
+    shortcut: decisionKey, statusShortcut: statusKey, iconStyle, status: human.status,
+  });
   const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active, delivery.blocked);
   // Register after delivery reconciles saved answers. The invisible placeholder
   // uses Pi's raw UI, so it does not count as a visible overlay for Move or reload.
@@ -1406,16 +1634,14 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       ? activationContext.ui : undefined,
   });
   // Decision sessions never open in a subagent child, so the reminder has nothing to do there.
-  const disposeStatusNudge = process.env.PI_SUBAGENT_CHILD === "1" ? () => {} : installStatusNudge(decisionApi, {
-    active: decisions.active, now: () => performance.now(),
-    minutes: () => {
-      const session = decisions.active();
-      const cwd = nativeDecisionCwd(session?.ctx);
-      return (cwd ? statusNudgeMinutes(controlConfig("get", cwd, "decisions.statusNudgeMinutes")) : undefined) ?? DEFAULT_STATUS_NUDGE_MINUTES;
-    },
-  });
-  const decisionHandler: ActionHandler = (args, ctx) => ctx.decisionAccess
-    ? executeDecisionAction(args, ctx.decisionAccess) : { error: "Decisions and status require a native Pi session." };
+  const disposeLedgerReminder = process.env.PI_SUBAGENT_CHILD === "1"
+    ? () => {}
+    : installLedgerReminder(decisionApi, { active: decisions.active });
+  const decisionHandler: ActionHandler = (args, ctx) => {
+    if (args.action === "status" && args.op !== "pr") return { error: "Reports require the active Ledger session." };
+    return ctx.decisionAccess ? executeDecisionAction(args, ctx.decisionAccess)
+      : { error: "Decisions and status require a native Pi session." };
+  };
   registerAction("ask", decisionHandler);
   registerAction("status", decisionHandler);
   registerAction("report", async (args, ctx) => {
@@ -1441,25 +1667,13 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     }
     return skillAction(buildOrganismDeps(ctx), args as SkillActionArgs);
   });
-  const initialIconStyle = iconStyle();
-  const todosCommand = makeTodosCommand({
-      iconStyle: initialIconStyle,
-      getDb: (ctx) => {
-        const sessionId = sessionIdOf(ctx);
-        const cwd = cwdOf(ctx) ?? process.cwd();
-        return openProject(resolveProject(cwd, { sessionId, explicitCwd: false }).projectKey);
-      },
-      getSessionId: (ctx) => sessionIdOf(ctx),
-    });
-  pi.registerCommand?.("todos", todosCommand);
-
   registerSlashCommands(pi as any, {
     run: (a, ctx) =>
       dispatchWithDoctorSnapshot(pi, a as SpiderArgs, ctx, ownedActions, "user") as Promise<{
         content: string;
         details?: unknown;
       }>,
-    alreadyRegistered: new Set(["todos", "agents"]),
+    alreadyRegistered: new Set(["ledger", "agents", "decisions", "status"]),
     iconStyle: initialIconStyle,
     ordinaryWorkAllowed,
     waitForAdmission: () => admission.whenSettled(),
@@ -1560,6 +1774,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       
       const { controlBind } = await import("./control-bind");
       const result = controlBind(openGlobal(), sessionId, path || cwd);
+      if (result.ok) await ledger?.refresh();
       
       const text = result.message ?? (result.ok ? "Session bound" : "Failed to bind");
       
@@ -1582,12 +1797,11 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
 
   const requestSelfMove = registerSelfMove(pi as unknown as ExtensionAPI, () => admission.inspect(), invokeCli);
   const spiderTool: Parameters<PiToolAPI["registerTool"]>[0] = {
-    name: "spider",
+    ...SPIDER_TOOL_INPUT,
     label: "spider",
     description:
-      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; use configured roles and worker profiles, not remembered model pins. Omit model and thinking unless the user asks to override them; subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. report post {title,path} publishes locally or queues a remote snapshot without opening it. Queued is not published until acknowledged. HTML needs a confirmed preview. status view reads the latest report. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Update the status report with status set when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. Posting a decision or a status report notifies the user automatically; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'models'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
+      "spider: unified memory, context/search, Ledger, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; use configured roles and worker profiles, not remembered model pins. Omit model and thinking unless the user asks to override them; subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. report post {title,path} publishes locally or queues a remote snapshot without opening it. Queued is not published until acknowledged. HTML needs a confirmed preview. status view/history read published reports, at most five rows by default; history is newest first. Repeat the operation and selector with each cursor and never auto-page. A history row ID is a report ID; a view row ID is a section ID. Keep details.rows[].text fragments intact and join them by section before parsing JSON. Reports show UTC publication dates and newer facts. status refresh requests an update; each intent uses a fresh host call ID, and retries reuse it. status set requests publication of a complete structured draft with ownerRevision and parts, plus optional corrects. It must include one overview and every required work ID with its revision and explicit evidence IDs, or an unchanged paused part; each part fits 8192 encoded bytes. details.requested is a request receipt, not proof of publication. Check status view for the result. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Request a status update when work starts, reaches a milestone, or when asked for progress. Answer progress questions from the published report. Use plain words without hashes or jargon. A decision post notifies the user; a status notice follows a successful publication, not a request; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; ledger→add with goal, doneWhen and next. Other work changes need id and expectedRevision. Record a checkpoint with record. Deliver only after checking outcome and verification. Use list for active work, id for view/history/steps/evidence/field. Bind a run with ledger:{id,stepId,expectedRevision} on a single run or on each assigned item in tasks, chain or pipeline; control→command('doctor'|'config'|'models'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
       + " To move only the calling session after its turn, use control with command='move-self' and to=<machine>. Works on the Mac, not on a box or while subagents or background jobs run. A first self-move requires interactive Pi as the program Herdr started in the pane, not Pi started from a shell in that pane. Otherwise, close Pi and run spider roam relocate <session> <machine> from the Mac.",
-    parameters: SPIDER_PARAMETERS,
     renderCall: (args: any, theme: any, context: any) => flushLeft(renderSpiderCall(args, theme, { ...context, iconStyle: iconStyle() })),
     renderResult: (result: any, options: any, theme: any, context: any) => flushLeft(renderSpiderResult(result, options, theme,
       { ...context, iconStyle: iconStyle(), modelName: displayModel, sessionTargetName, formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()) }), context?.args?.action === "run"),
@@ -1597,13 +1811,35 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (args?.action === "control" && args.command === "move-self")
         return toToolResult(await requestSelfMove(args, ctx as ExtensionContext, signal instanceof AbortSignal ? signal : undefined));
       if (!ordinaryWorkAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
+      // Callers can bypass Pi validation. Even building a dispatch context registers a project.
+      const rawAction = args?.action;
+      const action = String(rawAction ?? "");
+      if (action === "todo") {
+        const error = "unknown action: todo";
+        return toToolResult({ isError: true, details: { error }, text: `Error: ${error}. Use spider ledger instead.` });
+      }
+      // Only a literal import reaches the importer, which formats arrays like strings in errors.
+      if (rawAction === "import") {
+        const mode = args.sourceMode;
+        if (mode === "todos-db" || (Array.isArray(mode) && String(mode) === "todos-db")) {
+          throw new Error("source mode 'todos-db' not yet implemented");
+        }
+      }
+      if (action === "search") {
+        const page = await executeLedgerSearch(args, {
+          current: ports.ledgerCurrent ?? (() => ledger?.matches(ctx) ? ledger.current() : undefined),
+          get sessionId() { return sessionIdOf(ctx); },
+          session: (params, callerOnly, port) => readSessionSearch(params, ctx, callerOnly, port),
+          repository() { return buildActionCtx(pi, args, this.sessionId, cwdOf(ctx)); },
+        });
+        if (page) return page;
+      }
+      const nativeDecisionAction = action === "ask" || action === "status";
+      if (ctx && !nativeDecisionAction && action !== "ledger") { currentContext = ctx; accounting.activate(ctx); }
       // Stream partial output the way pi's built-in bash tool does. The FIRST call is an
       // empty update fired before any output exists: it materialises the result section
       // immediately, so a long command shows a live (and ctrl+o-expandable) result instead
       // of nothing until exit. Subsequent calls carry cumulative, capped snapshots.
-      const action = String((args as { action?: unknown })?.action ?? "");
-      const nativeDecisionAction = action === "ask" || action === "status";
-      if (ctx && !nativeDecisionAction) { currentContext = ctx; accounting.activate(ctx); }
       const emit = typeof onUpdate === "function" ? (onUpdate as (u: unknown) => void) : undefined;
       const streams = action === "exec" || action === "exec_file" || action === "batch";
       if (emit && streams) emit({ content: [], details: undefined });
@@ -1623,6 +1859,24 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // instead of crashing on .aborted/.addEventListener — same defensive shape as the
       // `typeof onUpdate === "function"` guard just above.
       const abortSignal = signal instanceof AbortSignal ? signal : undefined;
+
+      // Report requests own their transaction and notification. Only PRs
+      // still use the decision store, its scope checks and origin lookup.
+      if (action === "status" && args.op !== "pr") {
+        const report = abortSignal?.aborted ? undefined : ledger?.status(ctx, args, toolCallId);
+        const text = ledger ? "Status access unavailable for this session." : "Report the question or status to your parent instead.";
+        return toToolResult(report ?? { text, details: { rows: [] }, isError: true });
+      }
+
+      // Ledger already budgets the complete Pi reply. Do not resolve an action
+      // cwd, normalize the reply again, or append fallback usage to this page.
+      if (action === "ledger") {
+        if (!ledger?.matches(ctx)) return executeLedger({ authorize: () => undefined }, args, toolCallId, abortSignal);
+        const caller = ctx as ExtensionContext;
+        accounting.activate(caller);
+        return executeLedger({ authorize: ledger.current, project: ledger.project,
+          registry: caller.modelRegistry, usage: accounting.factory(sessionIdOf(caller)) }, args, toolCallId, abortSignal);
+      }
 
       // Normalize the handler result into pi's AgentToolResult shape (content = model-facing
       // text blocks, details = structured payload). TUI Component rendering is separate
@@ -1713,7 +1967,17 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       readRoutingConfig(String(args.cwd ?? cwdOf(callCtx) ?? process.cwd())));
     structuredToolsRegistered = true;
   });
+  // Bind the zero-argument intro ports to the admitted visit, never a cached grant.
+  let introContext: ExtensionContext | undefined;
+  const introGrant = (): LedgerGrant | undefined => introContext && introContext === activationContext
+    ? currentLedger(introContext) : undefined;
   registerIntro(pi as unknown as ExtensionAPI, { admitted: ordinaryWorkAllowed, piVersion: ports.piVersion, iconStyle,
+    ledgerGrant: introGrant,
+    subscribeLedger(refresh) {
+      introContext = activationContext;
+      const stop = human.subscribeIntro(refresh, introGrant);
+      return () => { stop(); introContext = undefined; };
+    },
     interactiveMode: ports.inputBand?.InteractiveMode });
   if (pi.registerCommand) registerWarningsCommand(pi as unknown as ExtensionAPI);
   const usageCommand = registerUsageDashboardCommand(pi as unknown as ExtensionAPI, loadedBundle.url);
@@ -1810,7 +2074,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       const cwd = cwdOf(ctx) ?? process.cwd();
       const actionCtx = buildActionCtx(pi, { action: "kill" } as SpiderArgs, sessionId, cwd, undefined, ctx.modelRegistry, undefined, parentModelOf(ctx));
       // The action ctx has no UI; hand over the session's for adoption failures and RPC notices.
-      adoptReloadedChildren({ ...actionCtx, ui: ctx.ui, mode: ctx.mode });
+      adoptReloadedChildren({ ...actionCtx, ui: ctx.ui, mode: ctx.mode }, { ledger: ledger?.runs });
     } catch (error) {
       // Best-effort, but never silent: the registry TTL will stop whatever is left detached.
       try { ctx.ui?.notify?.(`Subagents could not be re-adopted after the reload: ${String((error as Error)?.message ?? error)}. Detached runs will be stopped shortly.`, "warning"); } catch { /* no UI */ }
@@ -1877,7 +2141,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         const args: SpiderArgs = { action: "kill", id };
         return dispatch(args, buildActionCtx(pi, args, sessionIdOf(ctx), cwdOf(ctx) ?? process.cwd(), undefined, ctx.modelRegistry, undefined, parentModelOf(ctx)), ownedActions);
       },
-      views: { agents: agentsUI, todos: todosCommand, usage: usageCommand,
+      views: { agents: agentsUI, ledger: human.command, usage: usageCommand,
         memory: async ctx => {
           const actionCtx = buildActionCtx(pi, { action: "control", command: "memory", sub: "pending" }, sessionIdOf(ctx), cwdOf(ctx) ?? process.cwd(), undefined, ctx.modelRegistry, undefined, parentModelOf(ctx));
           const result = await handleControl({ action: "control", command: "memory", sub: "pending" }, actionCtx);
@@ -1886,8 +2150,15 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         loop: loopCommand,
       },
       dataSource: {
-        resolveRunDb: owner => openSessionHistoryDb(owner.cwd, owner.sessionId),
-        needs: herdrDecisionNeeds(decisions),
+        resolveRunDb: owner => {
+          const grant = activationContext && ledger?.matches(activationContext) &&
+            owner.cwd === activationContext.cwd && owner.sessionId === sessionIdOf(activationContext) ? ledger.current() : undefined;
+          const history = openSessionHistoryDb(owner.cwd, owner.sessionId);
+          const ledgerOwner = grant && history.dbPath === grant.db.raw.name ? grant.owner : null;
+          // The owner object belongs to this binding, even across same-path reopens.
+          return { ...history, ledgerOwner, ledgerCurrent: () => !!ledgerOwner && ledger?.current()?.owner === ledgerOwner };
+        },
+        needs: herdrDecisionNeeds(decisions, currentLedger),
         openApprovalDbs: openApprovalSnapshot,
         scheduler: sessionSchedulers.get(pi)!,
         readUsage: async (now, owner) => {
@@ -1946,7 +2217,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (event?.reason === "quit" || event?.reason === "reload") {
         decisionDelivery.dispose();
         disposeDecisionBlocked();
-        disposeStatusNudge();
+        disposeLedgerReminder();
       }
       if (event?.reason === "reload") {
         const mounted = moveActivation; moveActivation = null;

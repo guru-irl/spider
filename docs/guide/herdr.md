@@ -16,7 +16,7 @@ Plain `ssh` and other SSH transports to a configured machine are refused, with a
 
 The left sidebar lists your sessions with their subagent runs, consoles, and live commands. Each subagent run gets a viewer with its own message box for steering.
 
-The spider panel shows, for the selected space, what needs your attention, each session's todos, triggers, and credits this month, and the month's credit pace.
+The spider panel shows, for the selected space, what needs your attention, each session's Ledger preview, triggers, and credits this month, and the month's credit pace.
 
 Setup opens each space in one named tab with your sessions as panes. After the core restarts, each restored shell offers to resume its saved session or resumes it automatically when configured.
 
@@ -672,9 +672,9 @@ A sound plays only if an intentional occurrence was created within 15 seconds of
 
 ### Sessions
 
-The **Sessions** list has one row per session in the space. A session that has no tab in any space appears in every space. A row shows a terminal icon, the session name, small counts for live subagents and open todos, and the session's credits this month in the **Credits** column. The word `unavailable` means spider could not read the session's credits. While spider refreshes the figure, the row keeps showing the previous one. The row shows no status, because the sidebar shows it. A session that is not live has a dimmed name, and its tooltip names the state. A session counts as disconnected after more than 20 seconds without a matching heartbeat.
+The **Sessions** list has one row per session in the space. A session that has no tab in any space appears in every space. A row shows a terminal icon, the session name, counts for live subagents and active Ledger work, and the session's credits this month in the **Credits** column. The word `unavailable` means spider could not read the session's credits. While spider refreshes the figure, the row keeps showing the previous one. The row shows no status, because the sidebar shows it. A session that is not live has a dimmed name, and its tooltip names the state. A session counts as disconnected after more than 20 seconds without a matching heartbeat.
 
-Click the terminal icon to focus the session. Click anywhere else on the row to expand it. An expanded row shows up to five open todos, a **+N more** link when there are more, the session's loop and schedule triggers with their next run time, and an **All todos, runs and usage** link that opens a session view in the panel.
+Click the terminal icon to focus the session. Click anywhere else on the row to expand it. The row shows up to five active workstreams, the session's triggers, and a **Ledger, runs and usage** link. The session view shows next actions, latest changes, and counts for paused and ended work. It also indicates due work or a stale report when present. If the Ledger is unavailable, the panel says so instead of showing an empty list. When available, **Open Ledger in Pi** opens the full authorized view.
 
 When the panel reads the session folder and finds no feeds, it says `No live sessions` and offers **Run doctor**. If it could not read the folder, the list says `Spider couldn't read the session feeds, so sessions may be missing here.`, shows the technical reason below it, and offers **Run doctor**. If every feed it found was skipped, the list says `Spider couldn't read any session feed.`
 
@@ -765,7 +765,7 @@ Setup adds five keys to Herdr's terminal section. Each sends a key event that pi
 | Herdr key | Pi shortcut | Opens |
 | --- | --- | --- |
 | Cmd-Shift-A | `ctrl+shift+a` | Agents |
-| Cmd-Shift-O | `ctrl+shift+o` | Todos |
+| Cmd-Shift-O | `ctrl+shift+o` | Ledger |
 | Cmd-Shift-U | `ctrl+shift+u` | Usage |
 | Cmd-Shift-M | `ctrl+shift+m` | Pending memory approvals |
 | Cmd-Shift-K | `ctrl+shift+k` | Upcoming triggers |

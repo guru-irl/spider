@@ -12,7 +12,7 @@
     "@spider/ui": "0.0.0",
     "@spider/models": "0.0.0",
     "@spider/memory": "0.0.0",
-    "@spider/todo": "0.0.0",
+    "@spider/ledger": "0.0.0",
     "@spider/organism": "0.0.0",
     "@spider/superpowers": "0.0.0",
     "fastembed": "^2.1.1",

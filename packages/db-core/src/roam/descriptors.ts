@@ -43,3 +43,9 @@ export const DESCRIPTORS: Readonly<Record<Entity, Descriptor>> = {
     columns: ["session_id", "machine_id", "epoch", "move_id", "updated_at", "state", "destination"],
   },
 };
+
+// Only the historical stream carries checklists. Ledger rows have their own ownership descriptors.
+const { todos: _historical, ...ordinaryV15 } = DESCRIPTORS;
+export function ordinaryDescriptors(schema: 14 | 15): Omit<typeof DESCRIPTORS, "todos"> | typeof DESCRIPTORS {
+  return schema === 15 ? ordinaryV15 : DESCRIPTORS;
+}

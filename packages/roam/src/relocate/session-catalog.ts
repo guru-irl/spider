@@ -1,4 +1,4 @@
-import { getBinding, type Db } from "@spider/db-core";
+import { SCHEMA_VERSION, getBinding, type Db } from "@spider/db-core";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { openRoamPathReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
@@ -46,7 +46,7 @@ export function lookupExactRelocateSession(globalDb: Db, target: string): { sess
   if (!project || !local?.machine_id) return null;
   try {
     const found = readAvailableProjectDb(project.db_path, db => {
-      if (Number(db.pragma("user_version")) !== 14) return false;
+      if (Number(db.pragma("user_version")) !== SCHEMA_VERSION) return false;
       const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id = 1")
         .get() as { machine_id: string; store_key: string | null } | undefined;
       if (!meta || meta.machine_id !== local.machine_id) return false;

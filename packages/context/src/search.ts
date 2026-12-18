@@ -6,7 +6,7 @@
 
 // ─────────────────────────────────────────────────────────
 // Unified hybrid FTS+vector search across memory/content/
-// sessions/todos, fused with RRF and proximity-reranked.
+// sessions, fused with RRF and proximity-reranked.
 // ─────────────────────────────────────────────────────────
 
 import type { Db } from "@spider/db-core";
@@ -17,7 +17,33 @@ import { sanitizeQuery } from "./fts-query";
 import { getReadyEmbedder, knn } from "@spider/memory";
 import { conversationHits, DEFAULT_CONVERSATION_HITS } from "./conversations/search";
 
-export type SearchKind = "memory" | "content" | "session" | "todo" | "run" | "conversation";
+// Ranked stores cannot carry the scope and continuation of a Ledger page.
+// Combine the two only in runSearch / runSessionSearch at the action boundary.
+type RankedKind = "memory" | "content" | "session" | "run" | "conversation";
+export type SearchKind = RankedKind | "ledger" | "status";
+
+type HitInfo = Readonly<Record<string, string | number | boolean | null>>;
+
+/** Filters only. The host binds the database and current grant, reads one page,
+ * then returns a fitter for that same snapshot. Never fetch a continuation here. */
+export interface LedgerSearchRequest {
+  query: string;
+  kind?: "ledger" | "status";
+  sessionId?: string;
+  /** Inclusive lower and exclusive upper UTC date or timestamp. */
+  since?: string;
+  until?: string;
+  limit: number;
+  cursor?: string;
+  /** Pass through to the storage cursor's authenticated selectors. */
+  contextKinds: string;
+}
+
+export type LedgerSearchPort = (request: LedgerSearchRequest) => (budget: number, limit: number) => {
+  content: [{ type: "text"; text: string }];
+  details: { rows: { id: string; text: string; info?: HitInfo }[]; cursor?: string; incomplete?: boolean; unverified?: true };
+  isError?: boolean;
+};
 
 export interface SearchResultRow {
   key: string;
@@ -25,6 +51,7 @@ export interface SearchResultRow {
   id: string;
   title: string;
   snippet: string;
+  info?: HitInfo;
   rrfScore?: number;
   source?: string;
 }
@@ -40,18 +67,18 @@ interface Item {
 }
 
 export interface SearchCtx {
-  worktreeDb: Db;  // sessions, content, todos, worktree vector_map
+  worktreeDb: Db;  // sessions, content, worktree vector_map
   repoDb: Db;      // memory, repo vector_map
 }
 
-export function searchSession(db: Db, sessionId: string, opts: { query: string; limit?: number; kinds?: SearchKind[]; localMachineId?: string }): SearchResultRow[] {
+export function searchSession(db: Db, sessionId: string, opts: { query: string; limit?: number; kinds?: RankedKind[]; localMachineId?: string }): SearchResultRow[] {
   const query = sanitizeQuery(opts.query, "OR");
   const terms = [...query.matchAll(/"([^"]+)"/g)].map(match => match[1]);
   if (!terms.length) return [];
-  const kinds = opts.kinds ?? ["session", "todo", "run"];
+  const kinds: RankedKind[] = opts.kinds ?? ["session", "run"];
   const limit = Number.isSafeInteger(opts.limit) && opts.limit! > 0 ? Math.min(opts.limit!, 100) : 10;
   const results: SearchResultRow[] = [];
-  const hasColumn = (table: "sessions" | "todos" | "run_events", name: string) =>
+  const hasColumn = (table: "sessions" | "run_events", name: string) =>
     (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(column => column.name === name);
   if (kinds.includes("session")) {
     const origin = hasColumn("sessions", "origin_machine") ? "origin_machine" : "'' AS origin_machine";
@@ -61,7 +88,7 @@ export function searchSession(db: Db, sessionId: string, opts: { query: string; 
       const lower = terms.map(term => term.toLowerCase());
       const matches = (value: unknown) => value !== null && value !== undefined && lower.some(term => String(value).toLowerCase().includes(term));
       const metadataMatch = Object.values(row).some(matches);
-      const hits = db.prepare("SELECT content FROM sessions_fts WHERE sessions_fts MATCH ? AND id = ?").all(query, sessionId) as Array<{ content: string | null }>;
+      const hits = db.prepare("SELECT content FROM sessions_fts WHERE sessions_fts MATCH ? AND id = ? LIMIT ?").all(query, sessionId, limit) as Array<{ content: string | null }>;
       const transcript = hits.find(hit => matches(hit.content))?.content;
       if (metadataMatch || transcript) {
         const localText = (db.prepare("SELECT 1 FROM sessions_fts WHERE id = ? AND content IS NOT NULL AND content <> '' LIMIT 1").get(sessionId));
@@ -71,12 +98,6 @@ export function searchSession(db: Db, sessionId: string, opts: { query: string; 
         results.push({ key: `session:${row.id}`, kind: "session", id: row.id, title: row.name ?? row.id, snippet: transcript ? transcript.slice(0, 300) : details });
       }
     }
-  }
-  if (kinds.includes("todo")) {
-    const todoId = hasColumn("todos", "uuid") ? "t.uuid" : "CAST(t.id AS TEXT) AS uuid";
-    const rows = db.prepare(`SELECT ${todoId},t.text FROM todos_fts JOIN todos t ON t.id = todos_fts.rowid WHERE todos_fts MATCH ? AND t.session_id = ? LIMIT ?`)
-      .all(query, sessionId, limit) as Array<{ uuid: string; text: string }>;
-    for (const row of rows) results.push({ key: `todo:${row.uuid}`, kind: "todo", id: row.uuid, title: row.text, snippet: row.text.slice(0, 300) });
   }
   if (kinds.includes("run")) {
     const condition = terms.map(() => "instr(lower(search_text), lower(?)) > 0").join(" OR ");
@@ -106,13 +127,12 @@ export function searchSession(db: Db, sessionId: string, opts: { query: string; 
 
 export async function unifiedSearch(
   ctx: SearchCtx,
-  opts: { query: string; limit?: number; kinds?: SearchKind[]; conversations?: boolean; callerRuns?: SearchResultRow[] },
+  opts: { query: string; limit?: number; kinds?: RankedKind[]; conversations?: boolean; callerRuns?: SearchResultRow[] },
 ): Promise<SearchResultRow[]> {
-  const kinds = opts.kinds ?? (["memory", "content", "session", "todo", "conversation"] as SearchKind[]);
-  const limit = opts.limit ?? 10;
+  const kinds: RankedKind[] = opts.kinds ?? ["memory", "content", "session", "conversation"];
+  const limit = Number.isSafeInteger(opts.limit) && opts.limit! > 0 ? Math.min(opts.limit!, 100) : 10;
   if (kinds.length === 1 && kinds[0] === "conversation") {
-    const conversationLimit = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 100) : 10;
-    return opts.conversations === false ? [] : conversationHits(ctx.repoDb, { query: opts.query, limit: conversationLimit });
+    return opts.conversations === false ? [] : conversationHits(ctx.repoDb, { query: opts.query, limit });
   }
   const m = sanitizeQuery(opts.query, "OR");
   if (!m.trim()) return [];
@@ -202,29 +222,6 @@ export async function unifiedSearch(
     }
   }
 
-  if (kinds.includes("todo")) {
-    try {
-      const rows = ctx.worktreeDb
-        .prepare(
-          "SELECT rowid AS id, text AS text, bm25(todos_fts) AS rank " +
-            "FROM todos_fts WHERE todos_fts MATCH ? ORDER BY rank LIMIT ?",
-        )
-        .all(m, limit) as Array<{ id: number; text: string; rank: number }>;
-      ftsLists.push(
-        rows.map((r) => ({
-          key: `todo:${r.id}`,
-          kind: "todo" as const,
-          id: String(r.id),
-          title: r.text,
-          content: r.text,
-          rank: r.rank,
-        })),
-      );
-    } catch {
-      ftsLists.push([]);
-    }
-  }
-
   if (kinds.includes("run") && opts.callerRuns?.length) {
     ftsLists.push(opts.callerRuns.map(({ snippet, ...hit }) => ({ ...hit, content: snippet })));
   }
@@ -280,13 +277,6 @@ export async function unifiedSearch(
           .get(it.id) as { name: string | null; summary: string | null } | undefined;
         if (!row) return null;
         return { ...it, title: row.name ?? "", content: row.summary ?? "" };
-      }
-      if (it.kind === "todo") {
-        const row = ctx.worktreeDb.prepare("SELECT text FROM todos WHERE id = ?").get(Number(it.id)) as
-          | { text: string }
-          | undefined;
-        if (!row) return null;
-        return { ...it, title: row.text, content: row.text };
       }
       return it;
     })

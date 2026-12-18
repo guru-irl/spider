@@ -3,9 +3,13 @@
 import type { IpcDescriptor, RunSummary, RunViewFrame, SessionFeed, SessionIpcEnvelope, SessionIpcReply, SessionIpcRequest } from '../../src/contracts.js';
 export const FEED_DISCONNECT_MS: number;
 export const FEED_REFRESH_MS: number;
+export const LEDGER_ROWS: number;
+export const LEDGER_BYTES: number;
+export const LEDGER_FIELD_BYTES: number;
 /** Clean display text without trimming or shortening it. */
 export function cleanDisplayName(name: string): string;
 export function parseFeed(text: string): SessionFeed | null;
+export function parseCurrentFeed(text: string): SessionFeed | null;
 export function runForFeedWire(run: RunSummary): Omit<RunSummary, 'status'> & (
   { status: Exclude<RunSummary['status'], 'waiting'>; waiting?: undefined } | { status: 'running'; waiting: true }
 );

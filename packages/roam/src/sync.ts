@@ -3,7 +3,7 @@ import { BULK_REJECTED_CAUSE, causeCode, safeCauseCode, type AgentOperationKind 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { performance } from "node:perf_hooks";
-import type { Db } from "@spider/db-core";
+import { SCHEMA_VERSION, type Db } from "@spider/db-core";
 import { CursorMismatchError, MissingRelayProofError } from "@spider/db-core/roam/apply";
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
@@ -210,7 +210,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     if (!object(decoded) || ![0, 1, 2, 3].includes(decoded.code as number) || decoded.operationId !== id) throw new SyncFailure(1, "Invalid peer outcome");
     if (decoded.code !== 0) {
       if (kind === "receipt" && decoded.code === 3 && decoded.reason === "Receipt is pending") return { pending: true };
-      const reason = agentFailureCode(decoded.reason) ?? (typeof decoded.reason === "string" && (decoded.reason === "roaming-disabled" || /^(?:Roaming todo collision between |Roaming row |Mapping fenced replica |Staging full \(quota\) at )/.test(decoded.reason))
+      const reason = agentFailureCode(decoded.reason) ?? (typeof decoded.reason === "string" && (decoded.reason === "roaming-disabled" || /^(?:Roaming row |Mapping fenced replica |Staging full \(quota\) at )/.test(decoded.reason))
         ? decoded.reason : `peer-${kind}-refused`);
       const cause = safeCauseCode(decoded.causeCode) ?? (reason === "agent-operation-failed" ? causeCode(null, kind) : undefined);
       throw new SyncFailure(decoded.code as 1 | 2 | 3, reason, id, cause, kind);
@@ -220,7 +220,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     return decoded.value;
   }
   function handshake(value: JsonObject, peer: Peer): void {
-    if (value.protocol !== 1 || value.schema !== 14 || value.machineId !== peer.machineId) throw new SyncFailure(1, `Peer ${peer.machineId} protocol, schema or enrolled identity needs repair`);
+    if (value.protocol !== 1 || value.schema !== SCHEMA_VERSION || value.machineId !== peer.machineId) throw new SyncFailure(1, `Peer ${peer.machineId} protocol, schema or enrolled identity needs repair`);
   }
   function bulkBytes(capability: unknown): number | undefined {
     const cap = bulkOffer(capability);
@@ -472,9 +472,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const remaining = exchange?.remaining;
     const move = exchange?.move && { ...exchange.move.fence, storeKey: key };
     remaining?.();
-    const probe = await stores.export(key, 0, 1, randomUUID());
-    const stream = probe.header.senderStream; discard(probe.file);
-    if (exchange && (probe.header.senderMachine !== config.machineId || probe.header.storeKey !== key || stream !== exchange.cut.streamId))
+    // The retained prefix may be historical. Discover the stream without exporting it.
+    const { stream } = stores.head(key);
+    if (exchange && stream !== exchange.cut.streamId)
       throw new SyncFailure(1, "Move source stream changed");
     let checkBulk = true;
     for (;;) {

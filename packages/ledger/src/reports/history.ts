@@ -1,0 +1,102 @@
+import type { Db } from "@spider/db-core";
+import { createCursors } from "../cursor";
+import { pageLimit, type Page } from "../pages";
+import type { Reader } from "../query";
+import { assertOwner } from "../store";
+import type { Owner } from "../types";
+import type { PreviousReport } from "./snapshot";
+
+const bind = createCursors();
+const chunk = 2048;
+const latest = `SELECT version, covered_revision AS coveredRevision FROM ledger_publications
+  WHERE project=? AND session_id=? ORDER BY version DESC LIMIT 1`;
+
+/** Snapshot storage ports. The lease supplies the transaction and current run. */
+export function previous(db: Db, owner: Owner): PreviousReport | null {
+  assertOwner(db, owner);
+  return db.prepare(latest).get(owner.project, owner.sessionId) as PreviousReport | undefined ?? null;
+}
+
+function fragment(value: string): { text: string; moreText: boolean } {
+  const scalars = Array.from(value);
+  return { text: scalars.slice(0, chunk).join(""), moreText: scalars.length > chunk };
+}
+
+export function previousRow(db: Db, owner: Owner, version: number, index: number, offset: number):
+    { text: string; moreText: boolean } | null {
+  assertOwner(db, owner);
+  const row = db.prepare(`SELECT substr(s.payload,?,?) AS text FROM ledger_publications p
+    JOIN ledger_report_sections s USING(publication_id)
+    WHERE p.project=? AND p.session_id=? AND p.version=? AND s.position=?`)
+    .get(offset + 1, chunk + 1, owner.project, owner.sessionId, version, index) as { text: string } | undefined;
+  return row ? fragment(row.text) : null;
+}
+
+export type ReportSelector = number | { reportId: string; sectionId?: string };
+
+type Row = {
+  id: string; position: number; text: string; version: number; publicationId: string; publishedAt: string;
+  coveredRevision: number; unresolvedReviewCount: number; pausedCount: number; corrects: string | null;
+};
+
+/** Latest by default, or an exact version or historical search target. Fit at the host boundary. */
+export function readReport(db: Db, reader: Reader, version?: ReportSelector, cursor?: string): Page {
+  if (version !== undefined && !(typeof version === "number" ? Number.isSafeInteger(version) && version > 0 :
+      version && typeof version.reportId === "string" && version.reportId &&
+      (version.sectionId === undefined || (typeof version.sectionId === "string" && version.sectionId)))) {
+    return { error: "Invalid report selector." };
+  }
+  return page(db, reader, version, cursor);
+}
+
+/** Newest first, one headline per immutable version. */
+export function readReportHistory(db: Db, reader: Reader, cursor?: string): Page {
+  return page(db, reader, "history", cursor);
+}
+
+function page(db: Db, reader: Reader, selector: ReportSelector | "history" | undefined, cursor?: string): Page {
+  const denied = { error: "Report access unavailable." };
+  if (reader.kind !== "parent" && reader.kind !== "human") return denied;
+  const { project, sessionId } = reader.kind === "parent" ? reader.owner : reader;
+  const read = (): Page => {
+    if (reader.kind === "parent") {
+      try { assertOwner(db, reader.owner); } catch { return denied; }
+    }
+    const owner = db.prepare("SELECT revision FROM ledger_owners WHERE project=? AND session_id=?")
+      .get(project, sessionId) as { revision: number } | undefined;
+    const revision = owner?.revision ?? 0;
+    const last = db.prepare(latest).get(project, sessionId) as PreviousReport | undefined;
+    const history = selector === "history";
+    const target = typeof selector === "object" ? selector : undefined;
+    const version = typeof selector === "number" ? selector : last?.version ?? 0;
+    const cursors = bind({ project, revision, reader: reader.kind === "parent" ? sessionId : reader.readerId,
+      authority: JSON.stringify([reader.kind, sessionId, reader.kind === "parent" ? reader.owner.home : null,
+        reader.indexRevision, !!reader.incomplete]),
+      filters: JSON.stringify(["reports", history, selector === undefined, last?.version, version,
+        target?.reportId, target?.sectionId]),
+    });
+    const position = cursor === undefined ? undefined : cursors.open(cursor);
+    if (position && "error" in position) return position;
+    const limit = pageLimit();
+    const offset = position?.offset ?? 0;
+    const key = history ? "p.version" : "s.position";
+    const after = position ? `AND ${key} ${history ? "<" : ">"}${offset ? "=" : ""} @last` : "";
+    const results = db.prepare(`SELECT p.version, p.publication_id AS publicationId, p.published_at AS publishedAt,
+      p.covered_revision AS coveredRevision, p.unresolved AS unresolvedReviewCount, p.paused_count AS pausedCount,
+      p.corrects, ${key} AS position, ${history ? "p.publication_id" : "s.section_id"} AS id,
+      substr(${history ? "p.headline" : "s.payload"}, CASE WHEN ${key}=@last THEN @start ELSE 1 END, @size) AS text
+      FROM ledger_publications p ${history ? "" : "JOIN ledger_report_sections s USING(publication_id)"}
+      WHERE p.project=@project AND p.session_id=@session ${after}
+      ${history ? "" : target ? "AND p.publication_id=@report" : "AND p.version=@version"}
+      ${target?.sectionId ? "AND s.section_id=@section" : ""}
+      ORDER BY ${key} ${history ? "DESC" : "ASC"} LIMIT @count`).all({
+      project, session: sessionId, last: position ? Number(position.sortKey) : null, start: offset + 1,
+      size: chunk + 1, count: limit + 1, version, report: target?.reportId ?? null, section: target?.sectionId ?? null,
+    }) as Row[];
+    return { cursors, limit, incomplete: reader.incomplete, rows: results.map(({ id, position: key, text, ...info }) => ({
+      id, sortKey: String(key), offset: id === position?.id ? offset : 0, ...fragment(text),
+      info: { ...info, newerFacts: revision > info.coveredRevision },
+    })) };
+  };
+  return db.raw.readonly ? db.raw.transaction(read)() : db.transaction(read)();
+}

@@ -4,7 +4,7 @@ import { HerdrError } from '@spider/herdr/client/parse';
 export interface SharedViewCommand { handler(args: string, ctx: ExtensionContext): void | Promise<void> }
 export interface HostViewOptions {
   agents: { open(): void | Promise<void> };
-  todos: SharedViewCommand;
+  ledger: SharedViewCommand;
   usage: SharedViewCommand;
   memory(ctx: ExtensionContext): void | Promise<void>;
   loop: SharedViewCommand;
@@ -18,7 +18,7 @@ export function createHerdrViews(options: HostViewOptions): HerdrViews {
   };
   return {
     agents: owned(() => options.agents.open()),
-    todos: owned(ctx => options.todos.handler('', ctx)),
+    ledger: owned(ctx => options.ledger.handler('', ctx)),
     usage: owned(ctx => options.usage.handler('', ctx)),
     memory: owned(options.memory),
     triggers: owned(ctx => options.loop.handler('', ctx)),

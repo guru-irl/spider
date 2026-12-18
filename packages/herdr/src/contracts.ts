@@ -265,7 +265,15 @@ export interface RunSummary { id: RunId; ownerSessionId: SessionId; name: string
 export function isReplyableRunPhase(status: RunSummary['status'] | null): boolean {
   return status === 'running' || status === 'waiting';
 }
-export interface TodoSummary { seq: number; sessionId: SessionId; text: string; done: boolean }
+/** An authorized active workstream preview, not a storage row or a review item. */
+export interface LedgerRow {
+  sessionId: SessionId; id: string; state: 'Next' | 'Ongoing' | 'Blocked';
+  goal: string; next: string; latest: string; skippedReview?: boolean;
+}
+export interface LedgerCounts { active: number; paused: number; ended: number; due: number; review: number }
+export interface LedgerSummary extends LedgerCounts {
+  ready: true; total: number; staleReport: boolean; rows: LedgerRow[]; truncated: boolean;
+}
 export interface TriggerSummary { name: string; kind: 'loop' | 'schedule'; nextAt: number | null; tz: string | null; state: string; prompt: string }
 export interface PaceSummary { scope: 'shared' | 'session'; used: number | null; budget: number | null; projected: number | null; remaining: number | null; periodStart: number | null; periodEnd: number | null; updatedAt: number | null; unavailableReason: string | null;
   /** The usage dashboard's own formatting of the same values (the panel runtime has no Intl). */
@@ -313,9 +321,11 @@ export interface SessionNeeds {
   status?: { at: number; headline: string };
 }
 export interface SessionFeed {
-  version: 1; sessionId: SessionId; generation: Generation; revision: number; updatedAt: number; owner: Owner;
+  version: 2; sessionId: SessionId; generation: Generation; revision: number; updatedAt: number; owner: Owner;
   placement: SessionPlacement | null; lifecycle: 'live' | 'closed'; closeReason?: 'quit' | 'handoff' | 'replaced'; status: { native: ProgramState | null; effective: ProgramState | null; message: string | null };
-  runs: { rows: RunSummary[]; total: number; truncated: boolean }; todos: { rows: TodoSummary[]; total: number; truncated: boolean };
+  runs: { rows: RunSummary[]; total: number; truncated: boolean };
+  /** Retained snapshots and current sessions without Ledger access have no counts or rows. */
+  ledger: LedgerSummary | { ready: false };
   triggers: TriggerSummary[]; pace: PaceSummary; approvals: ApprovalSummary[]; notifications: PanelNotification[];
   ipc: { address: string; capabilityFile: string } | null; errors: { source: string; message: string }[];
   /** Absent in feeds written before month costs existed. */
@@ -327,7 +337,7 @@ export interface SessionDataSource extends Disposable {
 	snapshot(owner: Owner): Promise<SessionFeed>;
 	subscribe(listener: () => void): () => void;
 }
-export type ViewName = "agents" | "todos" | "usage" | "memory" | "triggers";
+export type ViewName = "agents" | "ledger" | "usage" | "memory" | "triggers";
 export type HerdrViews = Readonly<Record<ViewName,
 	(ctx: ExtensionContext) => Promise<void>>>;
 export interface HerdrConfigBase {

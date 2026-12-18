@@ -1,8 +1,5 @@
-import type { Db, ProjectInfo } from "@spider/db-core";
+import type { Db } from "@spider/db-core";
 import { stageWrite } from "@spider/memory";
-import type { MemoryScope } from "@spider/memory";
-import { reviewedAddTodo, type TodoReviewOptions } from "@spider/todo";
-import { readRunningTodoTasks } from "./drain.js";
 import { SkillStore } from "./skill-usage.js";
 import { checkSkillCandidate, countSkillRejection, type SkillReviewOptions } from "./skill-review.js";
 import type { AppliedSummary, DigestResult, WriteBudget } from "./types.js";
@@ -12,12 +9,8 @@ import { isSupportedMemoryCandidate } from "./memory-candidate.js";
 export interface ApplyDeps {
   db: Db;           // repo DB: memory, skills
   globalDb: Db;
-  worktreeDb: Db;   // worktree DB: todos, sessions
-  scope: MemoryScope;
   sessionId: string;
   skills: SkillStore;
-  project: ProjectInfo;
-  todoReview?: TodoReviewOptions;
   skillReview?: SkillReviewOptions;
   maxSkillProposals?: number;
 }
@@ -36,13 +29,12 @@ export interface ApplyDeps {
  *     downgrading an active/pinned/protected/user-owned skill or re-counting
  *     a byte-identical duplicate proposal; a skip consumes no budget and is
  *     counted under `rejected`, not `skillsStaged`.
- *   - Todos go through the shared reviewer without using the write budget.
  *
  * Iteration order (memory THEN skills) is significant for budget exhaustion.
  * `summary`/`selfName` are persisted by the worker (Task 14), not here.
  */
 export async function applyDigest(deps: ApplyDeps, result: DigestResult, budget: WriteBudget): Promise<AppliedSummary> {
-  const summary: AppliedSummary = { memoryStaged: 0, todosAdded: 0, skillsStaged: 0, dropped: 0, rejected: 0 };
+  const summary: AppliedSummary = { memoryStaged: 0, skillsStaged: 0, dropped: 0, rejected: 0 };
 
   for (const cand of result.memory) {
     if (!isSupportedMemoryCandidate(cand)) {
@@ -113,26 +105,6 @@ export async function applyDigest(deps: ApplyDeps, result: DigestResult, budget:
       countSkillRejection(summary, { outcome: "skipped", reason: "candidate already queued" });
     }
 
-  }
-
-  for (const t of result.todos) {
-    const outcome = await reviewedAddTodo(deps.worktreeDb, {
-      source: "learner", sessionId: deps.sessionId, text: t.text,
-    }, {
-      ...deps.todoReview,
-      getRunningTasks: () => readRunningTodoTasks(deps.worktreeDb, deps.sessionId),
-    });
-    switch (outcome.status) {
-      case "added": summary.todosAdded++; break;
-      case "updated": summary.todosUpdated = (summary.todosUpdated ?? 0) + 1; break;
-      case "duplicate":
-      case "not_actionable": summary.rejected++; break;
-      case "dropped":
-        summary.dropped++;
-        summary.todoReviewDropped = (summary.todoReviewDropped ?? 0) + 1;
-        break;
-      case "review_skipped": throw new Error("An unreviewed learner todo was stored");
-    }
   }
 
   return summary;

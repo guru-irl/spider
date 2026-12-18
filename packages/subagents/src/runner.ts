@@ -1,5 +1,5 @@
 import { appendRunEvent, bus, type Db } from "@spider/db-core";
-import { RPC_WAIT_RESUMED_EVENT, RunStore, isTerminalRunStatus, type RunRow, type RunStatus, type TerminalRunStatus } from "./run-store";
+import { RPC_WAIT_RESUMED_EVENT, RunStore, isTerminalRunStatus, type RunLedgerBinding, type RunRow, type RunStatus, type TerminalRunStatus } from "./run-store";
 import { RunEventTailer } from "./event-tailer";
 import { emitStatus } from "./run-events";
 import { buildChildSpawnSpec, type ChildSpawnSpec } from "./pi-args";
@@ -54,6 +54,7 @@ export type Spawner = (spec: ChildSpawnSpec) => ChildHandle;
 type StopSnapshot = Pick<RunRow, "status" | "ended_at" | "result" | "name"> & { eventId: number };
 
 export interface RunOpts {
+  binding?: RunLedgerBinding;
   agent: string;
   role?: string;
   name?: string;
@@ -83,6 +84,7 @@ export class Runner {
     if (opts.context === "fork" && !this.deps.parentSessionFile) throw new Error("Cannot fork: parent has no session file. Use context:\"fresh\" for an in-memory parent.");
     const thinking = this.deps.modelRegistry === undefined ? undefined : resolveModelThinking(this.deps.modelRegistry, opts.model, opts.thinking);
     const { id } = this.deps.store.create({
+      binding: opts.binding,
       sessionId: this.sessionId,
       parentRunId: opts.parentRunId,
       agent: opts.agent,

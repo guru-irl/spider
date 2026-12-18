@@ -7,7 +7,7 @@
   "dependencies": {
     "@spider/db-core": "0.0.0",
     "@spider/memory": "0.0.0",
-    "@spider/todo": "0.0.0",
+    "@spider/ledger": "0.0.0",
     "@spider/subagents": "0.0.0",
     "@spider/context": "0.0.0",
     "@spider/ui": "0.0.0"

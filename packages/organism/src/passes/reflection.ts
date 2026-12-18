@@ -97,7 +97,7 @@ function vectorFor(db: Db, ownerId: string): Float32Array | null {
  * Pass 5: REFLECTION / SYNTHESIS. Clusters existing ACTIVE memory by vector
  * proximity and asks the model to synthesize each dense cluster into ONE
  * umbrella `insight`. Emits guardrail-filtered `insight` memory candidates only
- * (todos/skills empty). Degrades to `emptyResult()` when `embedder` is null
+ * (skills empty). Degrades to `emptyResult()` when `embedder` is null
  * (FTS-only) or there are no qualifying clusters. Pure aside from the injected
  * `model.complete` call.
  */

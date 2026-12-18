@@ -1,11 +1,12 @@
 import type { Db } from "@spider/db-core";
 import { readTranscript } from "@spider/context";
 import type { DigestMsg } from "@spider/memory";
-import type { Todo } from "@spider/todo";
 import { existsSync } from "node:fs";
 import type { DigestBundle, DrainReason, RunActivity, RunEventRow, TrackEventRow } from "./types.js";
 
 export interface DrainOpts {
+  /** The host scopes this read to the authorized session and returns recent delivered summaries only. */
+  readCompletedWork?: (sessionId: string, limit: number) => readonly string[];
   transcriptPath?: string;
   /** Captured at the lifecycle boundary; also supports in-memory pi sessions. */
   transcript?: readonly DigestMsg[];
@@ -16,7 +17,7 @@ export interface DrainOpts {
 const RUN_LIMIT = 100;
 const RUN_EVENT_LIMIT = 200;
 const TRACKED_EVENT_LIMIT = 40;
-const TODO_LIMIT = 100;
+const COMPLETED_LIMIT = 5;
 const TEXT_CHARS = 2000;
 
 interface RunEventDbRow {
@@ -36,20 +37,9 @@ interface TrackEventDbRow {
   description: string | null;
 }
 
-interface TodoDbRow {
-  seq: number;
-  text: string;
-  done: number;
-}
-
-// SQLite trim defaults to spaces only. Match the whitespace JS trim removes.
-const TASK_WHITESPACE = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
-
-export function readRunningTodoTasks(db: Db, sessionId: string): string[] {
-  const rows = db.prepare(`SELECT substr(task, 1, 512) AS task FROM runs
-    WHERE session_id = ? AND status IN ('running', 'waiting') AND trim(task, ?) <> ''
-    ORDER BY rowid DESC LIMIT 6`).all(sessionId, TASK_WHITESPACE) as { task: string }[];
-  return rows.map(row => row.task);
+// Even if every UTF-16 unit needs a six-byte JSON escape, five summaries fit in 8 KiB.
+export function boundedCompletedWork(rows: readonly string[]): string[] {
+  return rows.slice(0, COMPLETED_LIMIT).map(text => text.slice(0, 260).replace(/[\uD800-\uDBFF]$/, ""));
 }
 
 /**
@@ -87,10 +77,7 @@ export function drainSession(db: Db, sessionId: string, reason: DrainReason, opt
     description: r.description ?? undefined,
   }));
 
-  const todos = (
-    db.prepare(`SELECT seq, substr(text, 1, ?) AS text, done FROM todos
-      WHERE session_id = ? ORDER BY seq DESC LIMIT ?`).all(TEXT_CHARS, sessionId, TODO_LIMIT) as TodoDbRow[]
-  ).reverse().map<Todo>((r) => ({ seq: r.seq, text: r.text, done: !!r.done }));
+  const completedWork = boundedCompletedWork(opts?.readCompletedWork?.(sessionId, COMPLETED_LIMIT) ?? []);
 
   const sessionRow = db.prepare(`SELECT substr(name, 1, ?) AS name FROM sessions WHERE id = ?`).get(TEXT_CHARS, sessionId) as
     | { name: string | null }
@@ -109,5 +96,5 @@ export function drainSession(db: Db, sessionId: string, reason: DrainReason, opt
     );
   }
 
-  return { sessionId, reason, runs, runEvents, events, todos, transcript, sessionName };
+  return { sessionId, reason, runs, runEvents, events, completedWork, transcript, sessionName };
 }

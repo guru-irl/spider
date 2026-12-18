@@ -70,7 +70,7 @@ spider control command:"memory" sub:"forget" uuid:"<uuid>" scope:"repo"
 - A bare model ID must match exactly one available catalog entry, limited to the configured provider if there is one. It does not fall back to the session's provider.
 - If the model is unavailable, the drain records an error. Spider does not fall back to another model.
 - Turning off `organism.enabled` stops automatic work. The foreground memory and skill reviewer toggles are separate settings.
-- The learner proposes new techniques. It cannot patch existing skills, and by default its result proposes no skills.
+- The learner proposes new techniques. It cannot patch existing skills, and by default its result proposes no skills. It cannot create or change Ledger commitments; it may use completed work as bounded read-only input.
 - [Configuration](configuration.md#common-defaults) lists the budgets and the toggles for each pass.
 
 ## Skill validation and staging

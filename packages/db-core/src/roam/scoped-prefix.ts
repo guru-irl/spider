@@ -1,12 +1,14 @@
+import { SCHEMA_VERSION } from "../schema-version";
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
-import { assertRecordChange, isRoamUuid, normalizeHomeProjection, parseRoamJson, storeScope } from "./codec";
+import { assertStoredRecord, isRoamUuid, normalizeHomeProjection, parseRoamJson, storeScope } from "./codec";
 import { compareHlc } from "./hlc";
 import type { ValidatedScopedExchange } from "./scoped-codec";
 import type { ScopedCursor, ScopedParent, ScopedPresentReceiver, ScopedStream } from "./scoped-types";
-import type { Entity, JsonObject, RecordChange } from "./types";
+import type { JsonObject, RecordChange, StoredRecord, StoreKey } from "./types";
+
 
 function snapshot<T>(db: Db, read: () => T): T {
   return db.raw.inTransaction ? read() : db.raw.transaction(read)();
@@ -14,7 +16,7 @@ function snapshot<T>(db: Db, read: () => T): T {
 
 export function readScopedStoreIdentity(db: Db): ScopedPresentReceiver {
   return snapshot(db, () => {
-    if (!db.raw.name || db.raw.name === ":memory:" || db.pragma("user_version") !== 14) throw new Error("Scoped exchange requires a file-backed schema 14 store");
+    if (!db.raw.name || db.raw.name === ":memory:" || db.pragma("user_version") !== SCHEMA_VERSION) throw new Error(`Scoped exchange requires a file-backed schema ${SCHEMA_VERSION} store`);
     const meta = db.prepare(`SELECT machine_id AS machineId, stream_id AS stream, store_key AS storeKey,
       roamable, importing, problem FROM roam_meta WHERE id = 1`).get() as
       (ScopedStream & { roamable: number; importing: number; problem: string | null }) | undefined;
@@ -46,22 +48,27 @@ export function readScopedCursor(db: Db, sender: ScopedStream, receiver: ScopedP
 }
 
 export interface ScopedLedgerRow {
-  seq: number; change_id: string; entity: Entity; row_key: string; op: "put" | "delete";
+  seq: number; change_id: string; entity: StoredRecord["entity"]; row_key: string; op: "put" | "delete";
   hlc_ms: number; hlc_count: number; origin_machine: string; origin_stream: string;
   writer_session: string | null; writer_epoch: number | null; schema_version: number;
   portable_json: string | null;
 }
 
-export function portableEnvelope(row: ScopedLedgerRow): RecordChange {
+function envelope(row: ScopedLedgerRow) {
   let body: JsonObject | null;
   try { body = row.portable_json === null ? null : parseRoamJson(row.portable_json) as JsonObject; }
   catch { throw new Error("Invalid roaming row JSON"); }
   return {
     seq: row.seq, changeId: row.change_id, entity: row.entity, rowKey: row.row_key, op: row.op,
     clock: { ms: row.hlc_ms, count: row.hlc_count, machine: row.origin_machine, stream: row.origin_stream },
-    writerSession: row.writer_session, writerEpoch: row.writer_epoch, schema: row.schema_version as 14,
-    body: row.entity === "session_homes" && body !== null ? normalizeHomeProjection(body) : body,
+    writerSession: row.writer_session, writerEpoch: row.writer_epoch, schema: row.schema_version, body,
   };
+}
+
+export function portableEnvelope(row: ScopedLedgerRow, storeKey: StoreKey): StoredRecord {
+  const record = envelope(row);
+  assertStoredRecord(record, storeKey);
+  return record;
 }
 
 export function canonicalScopedJson(value: unknown): string {
@@ -69,16 +76,16 @@ export function canonicalScopedJson(value: unknown): string {
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 }
 
-function canonicalEnvelope({ seq: _localSequence, ...change }: RecordChange): string {
-  if (change.entity === "session_homes" && change.body !== null) change.body = normalizeHomeProjection(change.body);
+function canonicalEnvelope({ seq: _localSequence, ...change }: StoredRecord): string {
+  if (change.schema === 14 && change.entity === "session_homes" && change.body !== null) change.body = normalizeHomeProjection(change.body);
   return canonicalScopedJson(change);
 }
 
-export function scopedChangeDigest(record: RecordChange): string {
+export function scopedChangeDigest(record: StoredRecord): string {
   return createHash("sha256").update(canonicalEnvelope(record)).digest("hex");
 }
 
-export function scopedHomeDigest(records: Iterable<RecordChange>): { count: number; sha256: string } {
+export function scopedHomeDigest(records: Iterable<StoredRecord>): { count: number; sha256: string } {
   const hash = createHash("sha256");
   let count = 0;
   for (const record of records) {
@@ -88,17 +95,27 @@ export function scopedHomeDigest(records: Iterable<RecordChange>): { count: numb
   return { count, sha256: hash.digest("hex") };
 }
 
-export function scopedParentRun(record: RecordChange): string | null {
-  const column = record.entity === "run_events" ? "run_id" : record.entity === "runs" ? "parent_run_id" : null;
-  const value = column && record.body?.[column];
+export function scopedParentRun(record: StoredRecord): string | null {
+  const { entity, body } = record;
+  if (!body) return null;
+  if (entity === "ledger_events") {
+    // The codec validates the binding. A worker fact may be the only new row for this run.
+    if (body.phase !== "assign" && body.phase !== "result" && body.phase !== "blocker") return null;
+    const change = parseRoamJson(body.change_json as string) as { assignment: { runId: string } };
+    return change.assignment.runId;
+  }
+  const value = entity === "runs" ? body.parent_run_id :
+    entity === "run_events" || entity === "ledger_assignments" ? body.run_id : null;
   return typeof value === "string" ? value : null;
 }
 
 /** A put followed by a winning delete in the same delta does not require a live parent. */
 export function scopedRunRoots(records: readonly RecordChange[]): Set<string> {
-  const selected = new Map<string, RecordChange>();
+  const selected = new Map<string, StoredRecord>();
   for (const record of records) {
-    if (record.entity !== "runs" && record.entity !== "run_events") continue;
+    if (record.schema !== records[0].schema) throw new Error("Mixed scoped parent schemas");
+    if (record.entity !== "runs" && record.entity !== "run_events" &&
+      record.entity !== "ledger_assignments" && record.entity !== "ledger_events") continue;
     const key = `${record.entity}:${record.rowKey}`;
     const earlier = selected.get(key);
     if (!earlier || compareHlc(record.clock, earlier.clock) > 0) selected.set(key, record);
@@ -114,17 +131,19 @@ export function scopedRunRoots(records: readonly RecordChange[]): Set<string> {
 const ledgerColumns = `seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
   writer_session, writer_epoch, schema_version, coalesce(wire_json, body_json) AS portable_json`;
 
-function proveScopedHomes(db: Db, exchange: ValidatedScopedExchange, committed: boolean): void {
+type ReadEnvelope = (row: ScopedLedgerRow) => StoredRecord;
+
+function proveScopedHomes(db: Db, exchange: ValidatedScopedExchange, committed: boolean, read: ReadEnvelope): void {
   const { intent, prefix: { home } } = exchange.header;
   if (!home) return;
   const chain = db.prepare(`SELECT ${ledgerColumns} FROM roam_changes
     WHERE entity = 'session_homes' AND row_key = ? AND origin_machine = ? ORDER BY seq LIMIT ? OFFSET ?`);
   const { sessionId, hubMachine } = intent;
   const prefix = chain.iterate(sessionId, hubMachine, home.count, 0) as IterableIterator<ScopedLedgerRow>;
-  let lastPrefix: RecordChange | undefined;
+  let lastPrefix: StoredRecord | undefined;
   const actual = scopedHomeDigest((function* () {
     for (const row of prefix) {
-      lastPrefix = portableEnvelope(row);
+      lastPrefix = read(row);
       yield lastPrefix;
     }
   })());
@@ -132,7 +151,7 @@ function proveScopedHomes(db: Db, exchange: ValidatedScopedExchange, committed: 
   const suffix = exchange.records.filter(record => record.entity === "session_homes");
   const seen = chain.all(sessionId, hubMachine, suffix.length + 1, home.count) as ScopedLedgerRow[];
   if (seen.length > suffix.length || (committed && seen.length !== suffix.length) ||
-    seen.some((row, i) => scopedChangeDigest(portableEnvelope(row)) !== scopedChangeDigest(suffix[i]))) {
+    seen.some((row, i) => scopedChangeDigest(read(row)) !== scopedChangeDigest(suffix[i]))) {
     throw new Error("Scoped home suffix does not match stored history");
   }
   if (committed) {
@@ -147,36 +166,46 @@ function proveScopedHomes(db: Db, exchange: ValidatedScopedExchange, committed: 
   }
 }
 
-function proveScopedParents(db: Db, exchange: ValidatedScopedExchange, committed: boolean): void {
+function proveScopedParents(db: Db, exchange: ValidatedScopedExchange, committed: boolean, read: ReadEnvelope): void {
   const { intent, prefix } = exchange.header;
   if (intent.role !== "worktree") return;
-  const { sessionId, cursor: { sender } } = intent;
+  const { sessionId } = intent;
   const parents = new Map(prefix.parents.map(parent => [`${parent.entity}:${parent.rowKey}`, parent]));
-  const delta = new Map(exchange.records.map(record => [record.changeId, record]));
+  const delta = new Map<string, StoredRecord>(exchange.records.map(record => [record.changeId, record] as const));
   const findChange = db.prepare(`SELECT ${ledgerColumns} FROM roam_changes WHERE change_id = ?`);
-  const findSession = db.prepare(`SELECT s.id AS session_id, s.origin_machine, NULL AS parent_run_id FROM sessions s
+  const findSession = db.prepare(`SELECT v.change_id, s.id AS session_id, s.origin_machine, NULL AS parent_run_id FROM sessions s
     JOIN roam_versions v ON v.entity = 'sessions' AND v.row_key = s.id AND v.deleted = 0 WHERE s.id = ?`);
-  const findRun = db.prepare(`SELECT r.session_id, r.origin_machine, r.parent_run_id FROM runs r
+  const findRun = db.prepare(`SELECT v.change_id, r.session_id, r.origin_machine, r.parent_run_id FROM runs r
     JOIN roam_versions v ON v.entity = 'runs' AND v.row_key = r.id AND v.deleted = 0 WHERE r.id = ?`);
+  const stored = (changeId: string) => {
+    const row = findChange.get(changeId) as ScopedLedgerRow | undefined;
+    return row && read(row);
+  };
   const prove = (entity: ScopedParent["entity"], rowKey: string): string | null => {
     const key = `${entity}:${rowKey}`;
     const parent = parents.get(key);
     if (!parent) throw new Error("Missing required scoped parent proof");
     parents.delete(key);
     const mustBeStored = parent.evidence === "prefix" || committed;
-    const stored = mustBeStored ? findChange.get(parent.changeId) as ScopedLedgerRow | undefined : undefined;
-    const record = mustBeStored ? stored && portableEnvelope(stored) : delta.get(parent.changeId);
-    if (!record || record.entity !== entity || record.rowKey !== rowKey || record.op !== "put" ||
-      record.writerSession !== sessionId || record.body?.origin_machine !== parent.originMachine || scopedChangeDigest(record) !== parent.sha256) {
+    const matches = (record: StoredRecord) => record.entity === entity && record.rowKey === rowKey && record.op === "put" &&
+      record.writerSession === sessionId && record.body?.origin_machine === parent.originMachine;
+    const record = mustBeStored ? stored(parent.changeId) : delta.get(parent.changeId);
+    if (!record || !matches(record) || scopedChangeDigest(record) !== parent.sha256) {
       throw new Error("Scoped parent envelope does not match proof");
     }
-    if (stored) assertRecordChange(record, sender.storeKey);
     const ancestor = scopedParentRun(record);
     if (mustBeStored) {
       const live = (entity === "sessions" ? findSession : findRun).get(rowKey) as
-        { session_id: string; origin_machine: string; parent_run_id: string | null } | undefined;
+        { change_id: string; session_id: string; origin_machine: string; parent_run_id: string | null } | undefined;
       if (live?.session_id !== sessionId || live.origin_machine !== parent.originMachine || live.parent_run_id !== ancestor) {
         throw new Error("Scoped parent is not live with the proved identity");
+      }
+      // A newer local winner may differ in mutable fields, but must still prove the same parent.
+      if (live.change_id !== parent.changeId) {
+        const winner = stored(live.change_id);
+        if (!winner || !matches(winner) || scopedParentRun(winner) !== ancestor) {
+          throw new Error("Scoped parent winner does not match the proved identity");
+        }
       }
     }
     return ancestor;
@@ -190,12 +219,20 @@ function proveScopedParents(db: Db, exchange: ValidatedScopedExchange, committed
   if (parents.size !== 0) throw new Error("Unexpected scoped parent proof");
 }
 
+function prove(db: Db, exchange: ValidatedScopedExchange, committed: boolean, schema: typeof SCHEMA_VERSION, read: ReadEnvelope): void {
+  if (exchange.header.schema !== schema || db.pragma("user_version") !== schema) throw new Error("Scoped prefix schema mismatch");
+  proveScopedHomes(db, exchange, committed, read);
+  proveScopedParents(db, exchange, committed, read);
+}
+
+function proveCurrent(db: Db, exchange: ValidatedScopedExchange, committed: boolean): void {
+  prove(db, exchange, committed, SCHEMA_VERSION, row => portableEnvelope(row, exchange.header.intent.cursor.sender.storeKey));
+}
+
 export function proveScopedPrefix(db: Db, exchange: ValidatedScopedExchange): void {
-  proveScopedHomes(db, exchange, false);
-  proveScopedParents(db, exchange, false);
+  proveCurrent(db, exchange, false);
 }
 
 export function proveCommittedScopedClosure(db: Db, exchange: ValidatedScopedExchange): void {
-  proveScopedHomes(db, exchange, true);
-  proveScopedParents(db, exchange, true);
+  proveCurrent(db, exchange, true);
 }

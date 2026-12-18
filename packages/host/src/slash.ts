@@ -4,7 +4,7 @@
 // backing handler, so they are intentionally dropped.
 //
 // pi's command handler contract is `(args: string, ctx: ExtensionCommandContext) => Promise<void>`
-// (see @earendil-works/pi-coding-agent types + makeTodosCommand). The FIRST param is the raw
+// (see @earendil-works/pi-coding-agent types and registerLedgerCommand). The FIRST param is the raw
 // argument STRING, the SECOND is the command context (which run() needs to resolve db/session/cwd).
 import { icon, type IconStyle } from "@spider/ui";
 

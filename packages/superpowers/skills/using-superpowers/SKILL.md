@@ -56,7 +56,7 @@ digraph skill_flow {
     "Invoke the skill" [shape=box];
     "Announce: 'Using [skill] to [purpose]'" [shape=box];
     "Has checklist?" [shape=diamond];
-    "Create a todo per item" [shape=box];
+    "Track each outcome with scoped steps" [shape=box];
     "Follow skill exactly" [shape=box];
     "Respond (including clarifications)" [shape=doublecircle];
 
@@ -70,11 +70,13 @@ digraph skill_flow {
     "Might any skill apply?" -> "Respond (including clarifications)" [label="definitely not"];
     "Invoke the skill" -> "Announce: 'Using [skill] to [purpose]'";
     "Announce: 'Using [skill] to [purpose]'" -> "Has checklist?";
-    "Has checklist?" -> "Create a todo per item" [label="yes"];
+    "Has checklist?" -> "Track each outcome with scoped steps" [label="yes"];
     "Has checklist?" -> "Follow skill exactly" [label="no"];
-    "Create a todo per item" -> "Follow skill exactly";
+    "Track each outcome with scoped steps" -> "Follow skill exactly";
 }
 ```
+
+For a checklist that advances a promise, create one workstream per independently deliverable outcome, with required steps for its checklist items. Record the goal, `doneWhen`, and next action in the workstream. Keep a purely procedural checklist in working notes rather than inventing a commitment. A task or worker finishing does not deliver the outcome. The owning parent verifies the promised result before delivery. Use [pi-tools.md](references/pi-tools.md) for the Ledger operations and the non-Spider fallback.
 
 ## Red Flags
 

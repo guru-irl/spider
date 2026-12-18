@@ -6,8 +6,7 @@ This package holds the rendering functions and reusable TUI components for Spide
 
 This package owns these parts:
 
-- The rendering logic for spider's tool-result body for each action: `exec`, `exec_file` and
-  `batch`, `index` and `fetch`, `message`, and the todo checklist.
+- The rendering logic for spider's tool-result bodies, including `exec`, `exec_file`, `batch`, `index`, `fetch`, and `message`. The host renders Ledger tool cards from bounded results.
 - The control screens. These are pure model builders and renderers for stats, the insights
   view (the learning graph), the model catalog, and config.
 - The agent store turns `run_events` into snapshots for the dock, table, list, and grid.
@@ -54,16 +53,17 @@ This package does not do the following, by design:
 
 | File | What it does |
 | --- | --- |
-| `types.ts` | `RenderCtx` (theme, width, expanded), the detail interfaces for each action (`ExecDetails`, `IndexDetails`, `MemoryCardDetails`, `TodoChecklistDetails`, `RunResultDetails`, `MessageDetails`), and the shared helpers `statusIcon`, `kv`, `card`, `sectionRule`. |
+| `types.ts` | `RenderCtx` (theme, width, expanded), action detail interfaces, and the shared helpers `statusIcon`, `kv`, `card`, `sectionRule`. |
 | `exec.ts` | `renderExecCall` (a standalone call header) and `renderExecResult` (the body for exec, exec_file and batch: command preview, exit status, output preview, and an optional line about indexed output). |
 | `index-fetch.ts` | `renderIndexResult` shows the source, the chunk, embedded and skipped counts, and the indexed targets or URLs. |
 | `message.ts` | `renderMessageResult` shows the delivery status, a direction arrow, and a flattened preview of the body for send, ask, reply and broadcast. |
-| `todo-checklist.ts` | `renderTodoChecklist` shows a scope rule, one `✓/○ #id text` line per item, and an `N/total completed` footer. The footer also counts the completed items a list leaves out. |
 
 **`screens/` (renderers for the control screens)**
 
 | File | What it does |
 | --- | --- |
+| `ledger.ts` | Renders an authorized Ledger work page supplied by the host. |
+| `ledger-status.ts` | Renders a published status page supplied by the host. |
 | `stats-collect.ts` | `summarizeStats` combines raw row counts and per-model timing samples into a token-savings estimate and per-model totals. |
 | `stats-view.ts` | `renderStats` and `StatsView` show token savings, row counts, and a per-model table. |
 | `insights-view.ts` | `renderInsights` and `InsightsView` show the organism's learning graph as a stats line, a node list, and an edge list. Both lists have a length cap. |
@@ -107,7 +107,7 @@ The exports below come from `packages/ui/src/index.ts`.
 | `Component` (type) | The interface every widget below implements. |
 | `theme` | The original token lookup (`glyph: "◆"`, `token("rule") === "─"`, and `""` for everything else). Only `SectionRule` uses it. |
 | `SectionRule(title?)` | A full-width rule Component with the selected logo in its title: `◆ title ──────` in text style. For overlays only (see Notes). |
-| `Panel(opts)` | An optional `SectionRule` header plus body lines clamped to the width. `@spider/todo`, `@spider/memory`, and `@spider/context` use it for their own result bodies. |
+| `Panel(opts)` | An optional `SectionRule` header plus body lines clamped to the width. `@spider/memory` and `@spider/context` use it for their own result bodies. |
 | `StatusLine(opts)` | A line with a left part and a right part and a padded gap between them. |
 | `LiveWidget(source, render)` | Wraps a `render(width)` function so that it recomputes only when `source.subscribe` signals a change or the width changes. |
 
@@ -133,12 +133,11 @@ The exports below come from `packages/ui/src/index.ts`.
 
 | Export | Purpose |
 | --- | --- |
-| `RenderCtx`, `ExecKind`, `ExecDetails`, `IndexDetails`, `MemoryRecordView`, `MemoryCardDetails`, `TodoItemView`, `TodoChecklistDetails`, `RunView`, `RunResultDetails`, `MessageDetails` (types) | The render context and the detail shape for each action. Some shapes have no matching renderer in this package (see Notes). |
+| `RenderCtx`, `ExecKind`, `ExecDetails`, `IndexDetails`, `MemoryRecordView`, `MemoryCardDetails`, `RunView`, `RunResultDetails`, `MessageDetails` (types) | The render context and action detail shapes. Some shapes have no matching renderer in this package (see Notes). |
 | `card`, `kv`, `statusIcon`, `sectionRule` | The basic building blocks of the output-UI contract. `card` draws an overlay frame with the glyph in its title. `sectionRule` draws a section rule inside a body, with no glyph. `kv` draws a label and value line. `statusIcon` draws a status glyph in its semantic color. |
 | `renderExecCall`, `renderExecResult` | The call header and result body for `exec`, `exec_file` and `batch`. |
 | `renderIndexResult` | The result body for `index` and `fetch`. |
 | `renderMessageResult` | The result body for `message`. |
-| `renderTodoChecklist` | The result body for the todo checklist. |
 
 **Screens**
 
@@ -180,38 +179,19 @@ Four packages import from `@spider/ui`. `@spider/host` is the main user:
   `MODEL_ROLES`, `getField`, and `coerce`.
 - `packages/host/src/agents/agents-ui.ts` mounts the dock and the Agents table. It opens the host's `run-view/` when a row is selected.
 
-`@spider/context`, `@spider/memory`, and `@spider/todo` each import the `Component` type and the
-`Panel`/`StatusLine` builders from `index.ts` to build their own result bodies.
+`@spider/context` and `@spider/memory` import the `Component` type and the `Panel` and `StatusLine` builders from `index.ts` to build their own result bodies.
 
-In a request, this package comes last. An action handler in `@spider/context`,
-`@spider/memory`, `@spider/todo`, or `@spider/subagents` returns plain data. `@spider/host`
-prepares that data for the model in `result.ts`, which removes any ANSI codes so that the model
-never sees color codes. Separately, host turns the same data into a themed body. It calls a
-renderer or screen here with a `ThemeAdapter` and the current terminal width. The subagents
-footer and grid work differently. Events push updates, instead of each call pulling them.
-`AgentStore` subscribes to the `run_events` bus. The dock and Agents table can repaint as events arrive.
+In a request, this package comes last. An action handler in `@spider/context`, `@spider/memory`, `@spider/ledger`, or `@spider/subagents` returns plain data. `@spider/host` prepares that data for the model in `result.ts`, which removes ANSI codes. Separately, host turns the same data into a themed body using a `ThemeAdapter` and the terminal width. The subagents footer and grid receive pushed events. `AgentStore` subscribes to the `run_events` bus, and the dock and Agents table repaint as events arrive.
 
 ## Notes
 
-- This package has two generations of Component builders. `@spider/todo`, `@spider/memory`, and
-  `@spider/context` still build their result bodies with the original one (`theme`,
-  `SectionRule`, `Panel`, `StatusLine`, `LiveWidget` in `index.ts`). `@spider/host` calls the
-  newer one (`RenderCtx` plus the pure `render*` functions in `renderers/` and `screens/`)
-  directly for exec, index/fetch, message, todo-checklist, stats, insights, models, and config.
-  `LiveWidget` and the capitalized `SectionRule` are exported and have unit tests. At the time
-  of writing, no package outside this one imports them.
+- This package has two generations of Component builders. `@spider/memory` and `@spider/context` use the original builders (`theme`, `SectionRule`, `Panel`, `StatusLine`, `LiveWidget` in `index.ts`). `@spider/host` also calls the newer pure renderers and screens. `LiveWidget` and the capitalized `SectionRule` are exported and have unit tests; no package outside this one imports them.
 - `card()` (with the glyph in its title) and `sectionRule()` (with no glyph) look alike, but
   they belong in different places. `card()` is for standalone overlays that have no outer tool
   frame (mounted through `ctx.ui.custom`). Inside a tool-result renderer it would repeat pi's
   own `◆ <action>` title line (in text style). `docs/output-ui-guidelines.md` documents the full
   contract that this README summarizes.
-- `renderers/types.ts` declares `MemoryRecordView`/`MemoryCardDetails` and
-  `RunView`/`RunResultDetails`, but this package has no `renderers/memory.ts` or
-  `renderers/run.ts`. `@spider/memory` renders the memory-card body (`renderRememberResult`,
-  `renderRecallResult`, `renderPending`, built on this package's `Panel`).
-  `@spider/host/src/render-result.ts` renders the result bodies for subagent runs and unified
-  search inline, with its own local types instead of these two. Only exec, index/fetch,
-  message, and todo-checklist have a full renderer in this package.
+- `renderers/types.ts` declares `MemoryRecordView`, `MemoryCardDetails`, `RunView`, and `RunResultDetails`, but this package has no `renderers/memory.ts` or `renderers/run.ts`. `@spider/memory` renders the memory card body with `Panel`. Host renders subagent and search result bodies. Exec, index/fetch, and message have full tool-result renderers in this package.
 - `package.json` also lists `@spider/ui` as a dependency of `@spider/organism`,
   `@spider/subagents`, and `@spider/superpowers`. No source file in those three packages
   imports it today.
@@ -229,6 +209,6 @@ footer and grid work differently. Events push updates, instead of each call pull
 - [@spider/host](../host/README.md)
 - [@spider/models](../models/README.md)
 - [@spider/memory](../memory/README.md)
-- [@spider/todo](../todo/README.md)
+- [@spider/ledger](../ledger/README.md)
 - [@spider/context](../context/README.md)
 - [Architecture overview](../../docs/architecture/README.md)

@@ -3,7 +3,7 @@ import { closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, rea
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { assertTestConfigPath, getBinding, openDb, openDbReadOnly, readLocalRoamMachineRole, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { SCHEMA_VERSION, assertTestConfigPath, getBinding, openDb, openDbReadOnly, readLocalRoamMachineRole, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { roamMachineRoleMatches, writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
@@ -512,7 +512,7 @@ function useRoot(root: string, write: boolean, options?: CutoverOptions): Cutove
       if (!hasTable(read, "roam_cursors")) throw new Error("Missing roaming catalog tables");
       if (!write) return runContextCutover(root, read, config, false);
     } finally { read.close(); }
-    const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14, busyTimeoutMs: 0 });
+    const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: SCHEMA_VERSION, busyTimeoutMs: 0 });
     try {
       ensureCutoverMachineRole(root, db, config);
       return runContextCutover(root, db, config, true, options);

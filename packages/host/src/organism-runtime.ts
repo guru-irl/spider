@@ -1,5 +1,4 @@
 import { skillReviewOptions } from "./skill-reviewer";
-import { todoReviewOptions } from "./todo-reviewer";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { openGlobal, openProject, openRepo, type Db, type ProjectInfo } from "@spider/db-core";
 import { openSessionRunDb, resolveSessionRunProject } from "./session-run-db";
@@ -64,6 +63,7 @@ export class HostOrganismRuntime {
     private readonly getLoadedSkills?: () => ExistingSkill[],
     private readonly usage?: (sessionId: string) => UsageSinkFactory,
     private readonly admitted: () => boolean = () => true,
+    private readonly readCompletedWork?: (project: ProjectInfo, sessionId: string, limit: number) => readonly string[],
   ) {}
 
   /** False once this instance's own lifecycle-hook registration has failed. */
@@ -110,8 +110,8 @@ export class HostOrganismRuntime {
       reason: "shutdown",
       status: "failed",
       startedAt: now, finishedAt: now, modelCalls: 0,
-      memoryStaged: 0, todosAdded: 0, skillsStaged: 0, dropped: 0, rejected: 0,
-      inputs: { messages: 0, runs: 0, runEvents: 0, events: 0, completedTodos: 0 },
+      memoryStaged: 0, skillsStaged: 0, dropped: 0, rejected: 0,
+      inputs: { messages: 0, runs: 0, runEvents: 0, events: 0, completedWork: 0 },
       errors: [{ phase: "setup", message: `(${phase}) ${message}` }],
     };
     if (!sessionId) return; // Never invent a session id; visible only via a future call that has one.
@@ -182,19 +182,14 @@ export class HostOrganismRuntime {
     entry.context = { ...context, project };
     const thisRuntimeLoadedSkills = () => this.getLoadedSkills?.() ?? [];
     const thisRuntimeUsage = this.usage;
-    const thisRuntimeAdmitted = this.admitted;
     const deps: WorkerDeps = {
       db, worktreeDb, globalDb, project, getEmbedder: this.getEmbedder,
       onDrainReport: this.onDrainReport,
       get org() { return readOrganismConfig(config()); },
       get curator() { return readCuratorConfig(config()); },
       get skillReview() { return skillReviewOptions(project, entry.context.modelRegistry, undefined, thisRuntimeLoadedSkills(), thisRuntimeUsage?.(entry.context.sessionId)); },
-      get todoReview() { return {
-        ...todoReviewOptions(project, entry.context.modelRegistry, thisRuntimeUsage?.(entry.context.sessionId)),
-        assertCanWrite: () => {
-          if (!thisRuntimeAdmitted()) throw new Error("Session ownership is not available; run /spider roam doctor.");
-        },
-      }; },
+      readCompletedWork: (sessionId, limit) => this.admitted() && sessionId === entry.context.sessionId
+        ? this.readCompletedWork?.(project, sessionId, limit) ?? [] : [],
       makeModel: (signal, purpose = "learner") => {
         const current = entry.context;
         const registry = completionRegistry(current.modelRegistry);

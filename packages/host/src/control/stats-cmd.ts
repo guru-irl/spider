@@ -17,7 +17,7 @@ function count(db: Db, table: string): number {
  * Token-savings is a heuristic: `indexedChunks × (avg chunk chars / 4)`.
  */
 interface StatsCtx {
-  worktreeDb: Db;  // content, sessions, runs, todos
+  worktreeDb: Db;  // content, sessions, runs
   repoDb: Db;      // memory
 }
 
@@ -38,7 +38,6 @@ export function collectStats(ctx: StatsCtx, globalDb: Db): StatsSummary {
   const rowCounts: Record<string, number> = {
     content: contentChunks,
     memory: count(ctx.repoDb, "memory"),
-    todos: count(ctx.worktreeDb, "todos"),
     runs: count(ctx.worktreeDb, "runs"),
     sessions: count(ctx.worktreeDb, "sessions"),
   };

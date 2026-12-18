@@ -35,8 +35,7 @@ Cache misses show a warning icon and `Cache miss` label. Dim details show Pi's r
 3. Put status markers, run arrows, and the `$` command prompt at cell 2. Start body text and wrapped lines at cell 5. The glyph and text columns stay the same in both icon styles.
 4. Leave one blank row after a Spider or intercom title if there is a body. Do not add a row to a title-only card. Keep one blank row between call details and their result, and between items such as parallel runs.
 5. Show run and session names where available. Intercom send and ask, and Spider message receipts, fall back to the typed target if the recipient has no known name. Keep the original target in model-facing results.
-6. Use a status icon and a color. Use the circled Nerd Font status icons only for
-   todos. Other success, failure, and warning markers use the plain status icons.
+6. Use a status icon and a color. Use the plain status icons for success, failure, and warning markers.
 7. Use `toolErrorBg` for failures and blocked escalations. Use `toolPendingBg`
    for warnings, questions, and running work. Use `toolSuccessBg` for success.
    Pi chooses the background for default tool shells. These tokens and
@@ -96,12 +95,11 @@ adds dim details. Reply details do not show message IDs.
 
 Align receipt bodies with the card's title text. A decision receipt shows its ID, action, and title, with `waiting` when set. Expanded receipts list the options and mark the recommendation. Decision lists show one row per decision.
 
-A status receipt shows the report number, headline, and counts for Done, Now, and Next. Status view also shows the age when known. Expanded status receipts use muted section headings and `·` bullets. Align wrapped lines with the bullet text. Expanded status cards include a Pull requests section with linked titles and the same bullets. A `status pr` receipt lists the tracked PRs and their states; the status screen places the PR section below the headline.
+A status refresh receipt says whether an update was requested. It does not claim publication. The status reader shows the publication date and version, and indicates newer facts. Earlier publications retain their evidence. Current pull-request tracking is separate and opens from the status reader when available.
 
 ### Organism card
 
-Put the status and the memory, skill, and todo counts on one summary row. Put
-the review instruction below the summary when there is staged work.
+Put the status and the memory and skill counts on one summary row. Put the review instruction below the summary when there is staged work.
 
 ### Compaction cards
 
@@ -175,9 +173,6 @@ stay the same.
 | paused | ■ U+25A0 | ■ U+25A0 |
 | queued | ○ U+25CB | ○ U+25CB |
 | active | ◆ U+25C6 | ◆ U+25C6 |
-| todoDone | ✓ U+2713 | 󰗡 U+F05E1 |
-| todoFailed | × U+00D7 | 󰅚 U+F015A |
-| todoPending | ○ U+25CB | 󰝦 U+F0766 |
 | prompt | ❯ U+276F | ❯ U+276F |
 | execPrompt | $ U+0024 | $ U+0024 |
 | pending | >< | 󰔟 U+F051F |
@@ -194,7 +189,6 @@ stay the same.
 | copy | □ U+25A1 | 󰆏 U+F018F |
 | copied | ✓ U+2713 | 󰄬 U+F012C |
 | content | □ U+25A1 | □ U+25A1 |
-| todo | ▣ U+25A3 | ▣ U+25A3 |
 | bullet | • U+2022 | • U+2022 |
 | select | ▸ U+25B8 | ▸ U+25B8 |
 | arrowLeft | ← U+2190 | ← U+2190 |
@@ -233,9 +227,7 @@ Text mode uses a pulsing `◇` while running. See [Patched Nerd Fonts](guide/con
 
 ## Overlays
 
-Full screens and overlays such as `/todos` and pickers use the active theme, a
-subtle heading rule, spacing between groups, a context line, and a footer with
-key hints. The `card()` frame is for standalone views only.
+Full screens and overlays such as `/ledger` and pickers use the active theme, a subtle heading rule, spacing between groups, a context line, and a footer with key hints. The `card()` frame is for standalone views only.
 
 Covering overlays hide visible transcript images while they are open. Pi draws the images again when the last covering overlay closes.
 

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendRunEvent, bus } from "@spider/db-core";
 import type { Db, RunEvent } from "@spider/db-core";
-import { RunStore, type RunRow } from "./run-store";
+import { AssignmentRefused, RunStore, warnAssignmentRefused, type RunRow } from "./run-store";
 import { emitHandoff } from "./run-events";
 import type { PipelineStage, RunPipelineArgs } from "./schemas";
 
@@ -59,6 +59,7 @@ export class PipelineCoordinator {
     const task = this.interpolate(stage.task ?? (index === 0 ? "{task}" : "{previous}"), previous);
     const parentRunId = this.lastRun?.id;
     const row: RunRow = this.deps.runner.runAsync({
+      binding: stage.ledger && { stageId: `stage-${index}`, target: stage.ledger },
       agent: stage.agent, role: stage.role, name: stage.name, task, model: stage.model, thinking: stage.thinking, skill: stage.skill,
       context: stage.context ?? "fresh", phase: stage.phase ?? `stage-${index}`, parentRunId,
       orchestratorTarget: undefined, intercomSessionName: undefined, async: true,
@@ -80,6 +81,10 @@ export class PipelineCoordinator {
       next = this.spawnStage(nextIndex, previous);
     } catch (error) {
       this.dispose();
+      if (error instanceof AssignmentRefused) {
+        warnAssignmentRefused(this.deps.db, finished, "pipeline", nextIndex + 1);
+        return;
+      }
       throw error;
     }
     emitHandoff(this.deps.db, { runId: finished.id, sessionId: this.deps.sessionId, toRunId: next.id, phase: nextStage.phase, summary: `${finished.role ?? finished.agent}\u2192${nextStage.role ?? nextStage.agent}` });

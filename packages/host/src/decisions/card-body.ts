@@ -90,6 +90,74 @@ function listText(text: string): Listed[] | undefined {
   if (new Set(rows.map(row => row.id)).size === rows.length) return rows;
 }
 
+export function cleanStatusText(text: string): string {
+  return terminalOutput(text, false).replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "").replace(/[\t\u2028\u2029]/gu, " ");
+}
+const statusLine = (value: unknown) => typeof value === "string" ? cleanStatusText(value).replace(/\n+/gu, " ").trim() : "";
+const continuation = (op: "view" | "history") => `More available · repeat status ${op} with the cursor`;
+
+function sectionLines(raw: string, expanded: boolean): string[] {
+  // The page fitter can split a section anywhere, including inside a link.
+  // Never guess missing bytes, fetch another page, or discard the final tail.
+  let part: Record<string, unknown> | undefined;
+  try { part = record(JSON.parse(raw)); } catch { /* Partial section. */ }
+  if (part?.kind === "overview" && typeof part.text === "string") return [statusLine(part.text)];
+  if (!part || (part.kind !== "section" && part.kind !== "paused")) {
+    return [`Section fragment: ${statusLine(raw)}`];
+  }
+  const title = [statusLine(part.state), statusLine(part.goal)].filter(Boolean).join(" · ");
+  const summary = statusLine(part.text);
+  const lines = [title, summary].filter(Boolean);
+  if (!expanded) return [lines.join(" · ")];
+  const blocker = statusLine(part.blocker);
+  const reason = statusLine(part.reason);
+  if (blocker) lines.push(`Blocked: ${blocker}`);
+  if (reason && reason !== blocker) lines.push(`Reason: ${reason}`);
+  for (const [key, label] of [["waitingFor", "Waiting for"], ["resumeWhen", "Resume when"], ["outcome", "Outcome"], ["nextAction", "Next"]] as const) {
+    const value = statusLine(part[key]);
+    if (value) lines.push(`${label}: ${value}`);
+  }
+  if (Array.isArray(part.references)) for (const item of part.references) {
+    const ref = record(item);
+    if (!ref) continue;
+    const link = [ref.kind, ref.state, ref.label, ref.destination].map(statusLine).filter(Boolean);
+    if (link.length) lines.push(`· ${link.join(" · ")}`);
+    const dependency = [ref.dependencyOwner, ref.requiredOutcome].map(statusLine).filter(Boolean);
+    if (dependency.length) lines.push(`  Needs: ${dependency.join(" · ")}`);
+  }
+  return lines;
+}
+
+function publicationLines(op: "view" | "history", data: Record<string, unknown>, expanded: boolean, muted: (text: string) => string): string[] | undefined {
+  if (!Array.isArray(data.rows)) return;
+  const lines: string[] = [];
+  if (data.incomplete === true) lines.push("Incomplete results.");
+  let previousVersion: number | undefined;
+  if (!data.rows.length) lines.push("No matching published report.");
+  for (const item of data.rows) {
+    const row = record(item), info = record(row?.info);
+    const date = statusLine(info?.publishedAt);
+    if (!info || !positiveInteger(info.version) || !date || typeof info.newerFacts !== "boolean") {
+      lines.push("Publication details unavailable.");
+    } else if (info.version !== previousVersion) {
+      previousVersion = info.version;
+      lines.push(muted(`v${info.version} published ${date}, newer facts: ${info.newerFacts ? "yes" : "no"}`));
+      const notes: string[] = [];
+      const count = info.unresolvedReviewCount;
+      if (positiveInteger(count)) notes.push(`${count} unresolved review${count === 1 ? "" : "s"}`);
+      if (positiveInteger(info.pausedCount)) notes.push(`${info.pausedCount} paused`);
+      const corrects = statusLine(info.corrects);
+      if (corrects) notes.push(`Corrects ${corrects}`);
+      if (notes.length) lines.push(notes.join(" · "));
+    }
+    if (typeof row?.text !== "string") continue;
+    if (op === "history") lines.push(statusLine(row.text));
+    else lines.push(...sectionLines(row.text, expanded));
+  }
+  if (typeof data.cursor === "string" && data.cursor) lines.push(muted(continuation(op)));
+  return lines;
+}
+
 function resultText(content: unknown): string {
   if (!Array.isArray(content)) return "";
   return terminalOutput(content.flatMap(block => {
@@ -108,6 +176,15 @@ export function renderDecisionResult(
   const text = resultText(content);
   const data = record(details);
   const rows = (width: number): string[] | undefined => {
+    if (action === "status" && data) {
+      if ((op === "set" || op === "refresh") && typeof data.requested === "boolean") {
+        return [data.requested ? "Report requested. Use status view to check the result." : "No new report requested."];
+      }
+      if (op === "view" || op === "history") {
+        const publication = publicationLines(op, data, expanded, muted);
+        if (publication) return publication;
+      }
+    }
     if (action === "status" && (op === "set" || op === "view")) {
       const saved = reportDetails(details) ?? reportText(text, op === "set");
       const pullRequests = expanded && Array.isArray(data?.pullRequests) ? data.pullRequests.flatMap(raw => {
@@ -160,7 +237,10 @@ export function renderDecisionResult(
   };
   return { render(width) {
     const formatted = rows(width);
-    const body = (formatted ?? text.split("\n").filter(row => row.trim())).map(row => indent + row);
+    // Text-only replays have no structured cursor to omit. Keep the notice, not the token.
+    const fallback = !formatted && action === "status" && (op === "view" || op === "history")
+      ? cleanStatusText(text).replace(/\nCursor: [\w-]+$/u, `\n${continuation(op)}`) : text;
+    const body = (formatted ?? fallback.split("\n").filter(row => row.trim())).map(row => indent + row);
     const wrap = expanded && !(formatted && action === "ask" && op === "list");
     return fitResultLines(body, width, wrap);
   }, invalidate() {} };

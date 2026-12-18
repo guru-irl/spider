@@ -5,7 +5,7 @@ import { v_flex, h_flex, Button, TextView } from 'gpui-base';
 import { exec, run, theme, watchFolder, panes, spaces, shared, setShared, props } from 'herdr';
 import * as herdr from 'herdr';
 import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
-import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge, ownerReadOptions, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
+import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, ledgerOpenRequest, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge, ownerReadOptions, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 import { projectNavigation } from './shared/navigation.js';
 import { describeOpenFailure } from './shared/open-failure.js';
 import { italicName } from './shared/italic.js';
@@ -528,7 +528,7 @@ export default class SpiderPanel extends View {
   sessionRow(row, cx) {
     const t = theme(), feed = row.feed, mono = this.mono(), state = panelSessionState(feed, Date.now()), expanded = this.expanded.has(row.id);
     const toggle = cx => { expanded ? this.expanded.delete(row.id) : this.expanded.add(row.id); cx.notify(); };
-    const FACT_ICONS = { live: `${OWN_ICONS}/bot.svg`, todos: 'mods/spider-chrome/square.svg' };
+    const FACT_ICONS = { live: `${OWN_ICONS}/bot.svg`, ledger: 'mods/spider-chrome/square.svg' };
     // The kind icon leads the row; status lives in the left sidebar. Clicking the icon focuses the session.
     const head = h_flex().id(`session-head-${row.id}`).w_full().py(8).gap(10).items_center().cursor_pointer().on_click((_event, cx) => toggle(cx))
       .child(div().id(`focus-${row.id}`).flex_none().p(2).m(-2).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -545,22 +545,19 @@ export default class SpiderPanel extends View {
         .tooltip(row.cost === null || row.cost === 'unavailable' ? 'Credits this month unavailable' : `Credits this month: ${row.cost}`).child(row.cost === 'unavailable' ? 'n/a' : row.cost ?? '\u2013'))
       .child(svg(`mods/spider-chrome/chevron-${expanded ? 'down' : 'right'}.svg`).size(11).flex_none().text_color(t.dim));
     const link = (id, label) => h_flex().id(id).gap(4).items_center().text_size(12).text_color(t.dim)
-      .cursor_pointer().hover(s => s.text_color(t.foreground)).tab_index(0).tooltip('Show todos, runs and usage')
+      .cursor_pointer().hover(s => s.text_color(t.foreground)).tab_index(0).tooltip('Show Ledger, runs and usage')
       .on_click((_event, cx) => this.showSession(row.id, cx))
       .on_key_down((event, cx) => { const key = event?.keystroke?.key ?? event?.key; if (key === 'enter' || key === 'space') this.showSession(row.id, cx); })
       .child(label).child(svg('mods/spider-chrome/chevron-right.svg').size(10));
     // The session's own items hang off a rail, like the sidebar's thread keylines.
     const detail = v_flex().ml(6).pl(14).mb(8).gap(6).border_l(1.5).border_color(RAIL)
-      .children(row.todos.map(todo => h_flex().gap(8).items_center().min_w(0)
-        .child(svg('mods/spider-chrome/square.svg').size(12).flex_none().text_color(t.dim))
-        .child(div().flex_1().min_w(0).truncate().tooltip(todo.text).child(todo.text))))
-      .when(row.moreTodos > 0, e => e.child(link(`more-todos-${row.id}`, `+${row.moreTodos} more`)))
+      .child(this.ledgerPreview(row, true))
       .children(row.triggers.map(trigger => h_flex().gap(8).items_center().min_w(0)
         .child(svg('mods/spider-chrome/clock.svg').size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().font_family(mono).child(trigger.name))
         .child(div().flex_none().font_family(mono).text_size(11.5).text_color(t.dim).child(trigger.next))))
       .children(feed.errors.map(error => this.problemLine(describeFeedError(error), `${error.source}: ${error.message}`)))
-      .child(link(`view-${row.id}-todos`, 'All todos, runs and usage'));
+      .child(link(`view-${row.id}-ledger`, 'Ledger, runs and usage'));
     return v_flex().id(`session-${row.id}`).w_full().child(head).when(expanded, e => e.child(detail));
   }
   /** The month's credits as a slim pace track pinned to the panel's bottom edge. */
@@ -697,17 +694,52 @@ export default class SpiderPanel extends View {
     const icon = { running: 'spinner', queued: 'clock', paused: 'clock', done: 'check', failed: 'x', cancelled: 'minus' }[status] ?? 'square';
     return svg(`mods/spider-chrome/${icon}.svg`).size(12).flex_none().text_color(status === 'failed' ? t.ansi1 ?? DANGER : t.dim).tooltip(status);
   }
-  /** One session's todos, runs and usage, from its feed. */
+  async openLedger(feed, cx) {
+    const key = `ledger:${feed.sessionId}`;
+    if (this.closed || this.pendingActions.has(key)) return;
+    this.pendingActions.add(key);
+    try {
+      await this.refreshIdentity(cx, feed);
+      if (this.closed || !await this.reload(cx) || this.closed) return;
+      const current = this.feeds.find(value => value.sessionId === feed.sessionId);
+      const request = ledgerOpenRequest(feed, current, this.liveOwners, Date.now());
+      if (!request) return;
+      run('pane.focus', { terminal: current.owner.terminal.address });
+      await this.ipc(current, request);
+    } catch (error) { this.unavailable('Ledger', error.message, cx); }
+    finally { this.pendingActions.delete(key); }
+  }
+  ledgerPreview({ id, ledger, moreActive }, compact) {
+    const t = theme(), view = v_flex().w_full().gap(4).min_w(0);
+    const note = text => div().text_color(t.dim).text_size(12).whitespace_normal().child(text);
+    if (!ledger.ready) return view.child(note('Ledger unavailable for this snapshot'));
+    const { active, paused, ended, due, staleReport } = ledger;
+    if (!compact) view.child(note(`${active} active · ${paused} paused · ${ended} ended`));
+    if (!active) view.child(note('No active work'));
+    for (const work of ledger.rows) {
+      const title = `${work.state} · ${work.goal}`;
+      const item = v_flex().id(`ledger-${id}-${work.id}`).w_full().min_w(0).py(3).gap(2);
+      if (compact) item.child(div().truncate().tooltip(`${title} · Next: ${work.next} · Latest: ${work.latest}`).child(title));
+      else item.child(div().whitespace_normal().child(title)).child(note(`Next: ${work.next}`)).child(note(`Latest: ${work.latest}`));
+      if (work.skippedReview) item.child(note('Duplicate review skipped'));
+      view.child(item);
+    }
+    if (moreActive) view.child(note(`+${moreActive} more active in /ledger`));
+    if (due) view.child(note(`${due} due to resume`));
+    if (staleReport) view.child(note('Report stale'));
+    return view;
+  }
+  /** One session's Ledger, runs and usage, from its feed. */
   sessionView(cx) {
     const t = theme(), mono = this.mono(), feed = this.feeds.find(f => f.sessionId === this.view.id);
     const view = v_flex().id('spider-session-view').w_full();
     if (!feed) return view.child(this.viewHeader('session-view', 'Session', cx)).child(div().text_color(t.dim).child('This session is gone'));
     const model = projectSessionView(feed, Date.now()), row = (id, ...children) => h_flex().id(id).w_full().py(3).gap(8).items_center().min_w(0).children(children);
-    const todos = v_flex().id('session-view-todos').w_full().child(this.sectionTitle('Todos'))
-      .children(model.todos.map(todo => row(`session-todo-${todo.seq}`, svg('mods/spider-chrome/square.svg').size(12).flex_none().text_color(t.dim),
-        div().flex_1().min_w(0).whitespace_normal().child(todo.text))))
-      .when(!model.todos.length, e => e.child(div().py(3).text_color(t.dim).child('No open todos')))
-      .when(model.done > 0, e => e.child(div().py(3).text_size(12).text_color(t.dim).child(`${model.done} done`)));
+    const ledger = v_flex().id('session-view-ledger').w_full().child(this.sectionTitle('Ledger')).child(this.ledgerPreview(model, false));
+    if (ledgerOpenRequest(feed, feed, this.liveOwners, Date.now())) {
+      const label = 'Open Ledger in Pi';
+      ledger.child(this.notificationControl(div().id('open-ledger').py(4).child(label), label, cx => cx.spawn(next => this.openLedger(feed, next))));
+    }
     const runs = v_flex().id('session-view-runs').w_full().child(this.sectionTitle('Runs'))
       .children(model.runs.map(item => {
         const source = feed.runs.rows.find(r => r.id === item.id);
@@ -722,7 +754,7 @@ export default class SpiderPanel extends View {
       .children(model.usage.map(fact => h_flex().w_full().py(3).justify_between().items_center()
         .child(div().text_color(this.muted()).child(fact.label))
         .child(div().font_family(mono).text_color(fact.value === 'Unavailable' ? t.dim : t.foreground).child(fact.value))));
-    return view.child(this.viewHeader('session-view', model.name, cx, true)).child(todos).child(runs).child(usage);
+    return view.child(this.viewHeader('session-view', model.name, cx, true)).child(ledger).child(runs).child(usage);
   }
   statusSeen() {
     const stored = shared(STATUS_SEEN_KEY);

@@ -4,6 +4,7 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { SCHEMA_VERSION } from "../../../db-core/src/schema-version.js";
 import type { EndpointPin } from "../roam-link.js";
 import { ROAM_NODE_VERSIONS } from "../roam-node-versions.js";
 
@@ -101,7 +102,7 @@ function openCatalog(root: string): Catalog {
     db.exec("PRAGMA busy_timeout=100; PRAGMA query_only=ON; BEGIN");
     const version = db.prepare("PRAGMA user_version").get();
     const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get();
-    if (version?.user_version !== 14 || meta?.machine_id !== machineId || meta.store_key !== "global" && meta.store_key !== null ||
+    if (version?.user_version !== SCHEMA_VERSION || meta?.machine_id !== machineId || meta.store_key !== "global" && meta.store_key !== null ||
         !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_homes'").get() ||
         !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_cursors'").get())
       throw new Error("Unproven roaming catalog");

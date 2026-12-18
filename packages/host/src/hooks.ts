@@ -79,6 +79,16 @@ function notifySkippedSkills(cwd: string, ctx: Partial<ExtensionContext> | undef
   else console.warn(notice);
 }
 
+export function upsertSession(db: Db, sessionId: string, ctx: unknown, reason: string | null): void {
+  const sm = (ctx as Partial<ExtensionContext>)?.sessionManager;
+  const sessionName = sm?.getSessionName?.()?.trim() || null;
+  db.prepare(
+    "INSERT INTO sessions(id, name, reason, started_at) VALUES (?, ?, ?, ?) " +
+    "ON CONFLICT(id) DO UPDATE SET reason=excluded.reason, " +
+    "name=COALESCE(excluded.name,sessions.name), ended_at=NULL",
+  ).run(sessionId, sessionName, reason, Date.now());
+}
+
 export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitted: () => boolean = () => true): void {
   // Instance-local: reloads and subagent processes get independent snapshots.
   // Empty snapshots are frozen too, so the first write cannot change the prefix.
@@ -181,13 +191,7 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
           try {
             db = openSessionRunDb(cwd, sessionId).db;
             globalDb = openGlobal();
-            const sm = (ctx as Partial<ExtensionContext>)?.sessionManager;
-            const sessionName = sm?.getSessionName?.()?.trim() || null;
-            db.prepare(
-              "INSERT INTO sessions(id, name, reason, started_at) VALUES (?, ?, ?, ?) " +
-              "ON CONFLICT(id) DO UPDATE SET reason=excluded.reason, " +
-              "name=COALESCE(excluded.name,sessions.name), ended_at=NULL",
-            ).run(sessionId, sessionName, event?.reason ?? null, Date.now());
+            upsertSession(db, sessionId, ctx, event?.reason ?? null);
 
             // Keep these connection lifetimes through the asynchronous operations,
             // then close them. Startup must never poll a made-up session ID.

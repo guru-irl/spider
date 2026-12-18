@@ -1,7 +1,7 @@
 import { lstatSync, type BigIntStats } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { catchUpFile, preflightCatchUpFile } from "@spider/context/conversations/catch-up";
-import { openDb, openDbReadOnly } from "@spider/db-core";
+import { SCHEMA_VERSION, openDb, openDbReadOnly } from "@spider/db-core";
 import { isConversationGeneration } from "@spider/db-core/roam/conversation-feed";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openLinkedStore, readStoreLink, withStoreLinkFence } from "@spider/db-core/roam/store-links";
@@ -78,7 +78,7 @@ export function createStoppedReturnIndexer(options: RelocateAdapterOptions): () 
         const db = withStoreLinkFence(globalDb, () => {
           assertCurrent();
           return openLinkedStore(globalDb, link, path => openDb(path, {
-            fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: BUSY_TIMEOUT_MS, maxCoreSchemaVersion: 14,
+            fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: BUSY_TIMEOUT_MS, maxCoreSchemaVersion: SCHEMA_VERSION,
           }));
         });
         try {

@@ -1,11 +1,20 @@
+import { SCHEMA_VERSION } from "../schema-version";
 import { isSessionRowEntity, SESSION_ROW_ENTITIES } from "../session-row-keys";
-import { DESCRIPTORS } from "./descriptors";
-import type { Descriptor, Entity, Scope } from "./types";
+import { DESCRIPTORS, ordinaryDescriptors } from "./descriptors";
+import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerDescriptor } from "./ledger-descriptors";
+import type { Descriptor, Scope } from "./types";
+
+type CaptureDescriptor = (Descriptor | LedgerDescriptor) & { schema: 14 | 15 };
+
+function sessionSql(descriptor: CaptureDescriptor, row: "NEW" | "OLD"): string | null {
+  if ("owner" in descriptor) return ledgerOwnerSql(descriptor.owner, row, "session_id");
+  return descriptor.sessionColumn === null ? null : `${row}.${descriptor.sessionColumn}`;
+}
 
 const MAX_SAFE_INTEGER = 9007199254740991;
 const UUID_FILL_TABLES = new Set(["todos", "run_events"]);
 
-function projection(descriptor: Descriptor, row: "NEW" | "OLD"): string {
+function projection(descriptor: CaptureDescriptor, row: "NEW" | "OLD"): string {
   const pairs = descriptor.columns.map(column => `'${column}', ${row}.${column}`);
   const lines: string[] = [];
   for (let i = 0; i < pairs.length; i += 3) lines.push(pairs.slice(i, i + 3).join(", "));
@@ -45,7 +54,7 @@ BEGIN
 END;`;
 }
 
-function originFill(descriptor: Descriptor): string {
+function originFill(descriptor: CaptureDescriptor): string {
   return `CREATE TRIGGER roam_${descriptor.table}_origin_fill AFTER INSERT ON ${descriptor.table}
 WHEN NEW.origin_machine IS NULL OR NEW.origin_machine = ''
 BEGIN
@@ -53,17 +62,27 @@ BEGIN
 END;`;
 }
 
-function frozenInsert(descriptor: Descriptor): string {
-  return `CREATE TRIGGER roam_${descriptor.table}_frozen_bi BEFORE INSERT ON ${descriptor.table}
-WHEN (SELECT importing FROM roam_meta WHERE id = 1) = 0
-BEGIN
+// A missing parent is not a native session. Even with deferred foreign keys,
+// resolve the owner before capture (and before projecting imported sections).
+function ownerChecks(descriptor: CaptureDescriptor, ...rows: ("NEW" | "OLD")[]): string[] {
+  if (!("owner" in descriptor) || descriptor.owner === "direct") return [];
+  return rows.map(row => `\tSELECT RAISE(ABORT, 'Missing Ledger owner') WHERE ${sessionSql(descriptor, row)} IS NULL;`);
+}
+
+function frozenWrite(descriptor: CaptureDescriptor, event: "INSERT" | "DELETE"): string {
+  const row = event === "INSERT" ? "NEW" : "OLD";
+  const guards = ownerChecks(descriptor, row);
+  const local = "(SELECT importing FROM roam_meta WHERE id = 1) = 0";
+  const start = guards.length ? `BEGIN\n${guards.join("\n")}` : `WHEN ${local}\nBEGIN`;
+  return `CREATE TRIGGER roam_${descriptor.table}_frozen_${event === "INSERT" ? "bi" : "bd"} BEFORE ${event} ON ${descriptor.table}
+${start}
 	SELECT RAISE(ABORT, 'session is frozen')
-	WHERE (SELECT state FROM roam_sessions WHERE session_id = NEW.${descriptor.sessionColumn})
+	WHERE ${guards.length ? `${local} AND ` : ""}(SELECT state FROM roam_sessions WHERE session_id = ${sessionSql(descriptor, row)})
 		IN ('frozen', 'retired');
 END;`;
 }
 
-function identityChecks(descriptor: Descriptor): string[] {
+function identityChecks(descriptor: CaptureDescriptor): string[] {
   return descriptor.immutable.filter(column => column !== "uuid").map(column => {
     const test = column === "origin_machine"
       ? `OLD.${column} IS NOT NULL AND OLD.${column} != '' AND NEW.${column} IS NOT OLD.${column}`
@@ -73,33 +92,24 @@ function identityChecks(descriptor: Descriptor): string[] {
   });
 }
 
-function beforeUpdate(descriptor: Descriptor): string | null {
+function beforeUpdate(descriptor: CaptureDescriptor): string | null {
   const identity = identityChecks(descriptor);
-  if (descriptor.sessionColumn === null && identity.length === 0) return null;
-  const freeze = descriptor.sessionColumn === null ? [] : [
+  const session = sessionSql(descriptor, "NEW");
+  if (session === null && identity.length === 0) return null;
+  const freeze = session === null ? [] : [
     `\tSELECT RAISE(ABORT, 'session is frozen')
 \tWHERE (SELECT importing FROM roam_meta WHERE id = 1) = 0
-\t\tAND ((SELECT state FROM roam_sessions WHERE session_id = OLD.${descriptor.sessionColumn}) IN ('frozen', 'retired')
-\t\t\tOR (SELECT state FROM roam_sessions WHERE session_id = NEW.${descriptor.sessionColumn}) IN ('frozen', 'retired'));`,
+\t\tAND ((SELECT state FROM roam_sessions WHERE session_id = ${sessionSql(descriptor, "OLD")}) IN ('frozen', 'retired')
+\t\t\tOR (SELECT state FROM roam_sessions WHERE session_id = ${sessionSql(descriptor, "NEW")}) IN ('frozen', 'retired'));`,
   ];
-  const suffix = descriptor.sessionColumn === null ? "identity_bu" : "frozen_bu";
+  const suffix = session === null ? "identity_bu" : "frozen_bu";
   return `CREATE TRIGGER roam_${descriptor.table}_${suffix} BEFORE UPDATE ON ${descriptor.table}
 BEGIN
-${[...freeze, ...identity].join("\n")}
+${[...ownerChecks(descriptor, "OLD", "NEW"), ...freeze, ...identity].join("\n")}
 END;`;
 }
 
-function frozenDelete(descriptor: Descriptor): string {
-  return `CREATE TRIGGER roam_${descriptor.table}_frozen_bd BEFORE DELETE ON ${descriptor.table}
-WHEN (SELECT importing FROM roam_meta WHERE id = 1) = 0
-BEGIN
-	SELECT RAISE(ABORT, 'session is frozen')
-	WHERE (SELECT state FROM roam_sessions WHERE session_id = OLD.${descriptor.sessionColumn})
-		IN ('frozen', 'retired');
-END;`;
-}
-
-function ready(descriptor: Descriptor, row: "NEW" | "OLD"): string[] {
+function ready(descriptor: CaptureDescriptor, row: "NEW" | "OLD"): string[] {
   const checks: string[] = [];
   if (UUID_FILL_TABLES.has(descriptor.table)) checks.push(`${row}.uuid IS NOT NULL AND ${row}.uuid != ''`);
   if (row === "NEW" && descriptor.immutable.includes("origin_machine")) {
@@ -108,12 +118,15 @@ function ready(descriptor: Descriptor, row: "NEW" | "OLD"): string[] {
   return checks;
 }
 
-function captureBody(entity: Entity, descriptor: Descriptor, row: "NEW" | "OLD", op: "put" | "delete"): string {
-  const session = descriptor.sessionColumn === null ? "NULL" : `${row}.${descriptor.sessionColumn}`;
-  const epoch = descriptor.sessionColumn === null ? "NULL"
+function captureBody(descriptor: CaptureDescriptor, row: "NEW" | "OLD", op: "put" | "delete"): string {
+  const session = sessionSql(descriptor, row);
+  const epoch = session === null ? "NULL"
     : `(SELECT epoch FROM roam_sessions WHERE session_id = ${session})`;
   const body = op === "delete" ? "NULL" : projection(descriptor, row);
-  return `\tUPDATE roam_meta SET (hlc_ms, hlc_count) = (
+  const checkProject = "owner" in descriptor
+    ? `\tSELECT RAISE(ABORT, 'Ledger project mismatch') WHERE ${ledgerOwnerSql(descriptor.owner, row, "project")} IS NOT (SELECT store_key FROM roam_meta WHERE id = 1);\n`
+    : "";
+  return `${checkProject}\tUPDATE roam_meta SET (hlc_ms, hlc_count) = (
 \t\tWITH sample(ms) AS (
 \t\t\tSELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
 \t\t)
@@ -126,9 +139,9 @@ function captureBody(entity: Entity, descriptor: Descriptor, row: "NEW" | "OLD",
 \t\torigin_machine, origin_stream, writer_session, writer_epoch,
 \t\tschema_version, body_json
 \t)
-\tSELECT lower(hex(randomblob(16))), '${entity}', ${row}.${descriptor.key}, '${op}', hlc_ms, hlc_count,
-\t\tmachine_id, stream_id, ${session},
-\t\t${epoch}, 14,
+\tSELECT lower(hex(randomblob(16))), '${descriptor.table}', ${row}.${descriptor.key}, '${op}', hlc_ms, hlc_count,
+\t\tmachine_id, stream_id, ${session ?? "NULL"},
+\t\t${epoch}, ${descriptor.schema},
 \t\t${body}
 \tFROM roam_meta WHERE id = 1;
 \tINSERT INTO roam_versions
@@ -141,49 +154,53 @@ function captureBody(entity: Entity, descriptor: Descriptor, row: "NEW" | "OLD",
 \t\torigin_stream = excluded.origin_stream, deleted = excluded.deleted;`;
 }
 
-function capture(entity: Entity, descriptor: Descriptor, event: "INSERT" | "UPDATE" | "DELETE"): string {
+function capture(descriptor: CaptureDescriptor, event: "INSERT" | "UPDATE" | "DELETE"): string {
   const row = event === "DELETE" ? "OLD" : "NEW";
   const op = event === "DELETE" ? "delete" : "put";
   const conditions = [
     ...ready(descriptor, row),
     "(SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)",
   ];
-  if (descriptor.sessionColumn !== null) {
-    conditions.push(`EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = ${row}.${descriptor.sessionColumn})`);
+  const session = sessionSql(descriptor, row);
+  if (session !== null) {
+    conditions.push(`EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = ${session})`);
   }
   if (event === "UPDATE") conditions.push(`${projection(descriptor, "OLD")} IS NOT ${projection(descriptor, "NEW")}`);
   const suffix = event === "INSERT" ? "ai" : event === "UPDATE" ? "au" : "ad";
   return `CREATE TRIGGER roam_${descriptor.table}_capture_${suffix} AFTER ${event} ON ${descriptor.table}
 WHEN ${conditions.join("\n\tAND ")}
 BEGIN
-${captureBody(entity, descriptor, row, op)}
+${captureBody(descriptor, row, op)}
 END;`;
 }
 
-function entityTriggers(entity: Entity, descriptor: Descriptor): string[] {
+function entityTriggers(descriptor: CaptureDescriptor): string[] {
   const triggers: string[] = [];
   if (UUID_FILL_TABLES.has(descriptor.table)) triggers.push(uuidFill(descriptor.table));
   if (descriptor.immutable.includes("uuid")) triggers.push(uuidFixed(descriptor.table));
   if (descriptor.immutable.includes("origin_machine")) triggers.push(originFill(descriptor));
-  if (descriptor.sessionColumn !== null) triggers.push(frozenInsert(descriptor));
-  triggers.push(capture(entity, descriptor, "INSERT"));
+  if (sessionSql(descriptor, "NEW") !== null) triggers.push(frozenWrite(descriptor, "INSERT"));
+  triggers.push(capture(descriptor, "INSERT"));
   const update = beforeUpdate(descriptor);
   if (update !== null) triggers.push(update);
-  if (descriptor.sessionColumn !== null) triggers.push(frozenDelete(descriptor));
-  triggers.push(capture(entity, descriptor, "UPDATE"), capture(entity, descriptor, "DELETE"));
+  if (sessionSql(descriptor, "NEW") !== null) triggers.push(frozenWrite(descriptor, "DELETE"));
+  triggers.push(capture(descriptor, "UPDATE"), capture(descriptor, "DELETE"));
   return triggers;
 }
 
-/** Generate the schema 14 SQL for a canonical store. */
-export function captureSql(scope: Scope): string {
+/** Historical generators pass their schema explicitly. */
+export function captureSql(scope: Scope, schema: 14 | 15 = SCHEMA_VERSION): string {
   const triggers = clockGuards();
-  for (const [entity, descriptor] of Object.entries(DESCRIPTORS) as Array<[Entity, Descriptor]>) {
-    if (descriptor.scope === scope && !isSessionRowEntity(entity)) triggers.push(...entityTriggers(entity, descriptor));
+  for (const descriptor of Object.values(ordinaryDescriptors(schema))) {
+    if (descriptor.scope === scope && !isSessionRowEntity(descriptor.table)) triggers.push(...entityTriggers({ ...descriptor, schema }));
+  }
+  if (scope === "worktree" && schema === 15) {
+    for (const entity of LEDGER_ENTITIES) triggers.push(...entityTriggers({ ...LEDGER_DESCRIPTORS[entity], schema }));
   }
   return triggers.join("\n");
 }
 
 /** Kept out of the canonical store until session row replication is activated. */
-export function sessionRowsCaptureSql(): string {
-  return SESSION_ROW_ENTITIES.flatMap(entity => entityTriggers(entity, DESCRIPTORS[entity])).join("\n");
+export function sessionRowsCaptureSql(schema: 14 | 15 = SCHEMA_VERSION): string {
+  return SESSION_ROW_ENTITIES.flatMap(entity => entityTriggers({ ...DESCRIPTORS[entity], schema })).join("\n");
 }

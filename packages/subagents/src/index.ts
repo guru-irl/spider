@@ -23,7 +23,7 @@ export { diagnoseDurableChildren } from './durable-adoption';
 export * from "./shutdown-reason";
 
 import { attachChildReporter, isSubagentChild } from "./child-reporter";
-import { makeRunHandler, adoptReloadedChildren } from "./actions/run";
+import { makeRunHandler, adoptReloadedChildren, type RunLedgerRuntime } from "./actions/run";
 import { makeMessageHandler } from "./actions/message";
 import { makeKillHandler } from "./actions/kill";
 import { listChildSessions, detachForReload } from "./coordinators";
@@ -43,7 +43,7 @@ export function sessionIdFromCtx(ctx: unknown): string {
   return typeof id === "string" ? id : "";
 }
 
-export { makeRunHandler, makeMessageHandler, makeKillHandler, adoptReloadedChildren };
+export { type RunLedgerRuntime, makeRunHandler, makeMessageHandler, makeKillHandler, adoptReloadedChildren };
 export { steerOwnedRun, type OwnedSteerContext, type OwnedSteerReply } from "./actions/message";
 
 /**
@@ -53,13 +53,13 @@ export { steerOwnedRun, type OwnedSteerContext, type OwnedSteerReply } from "./a
  * early-out semantics + avoids recursive orchestration). NO @spider/host import (host is
  * passed structurally so host->subagents stays a one-way DAG).
  */
-export function registerSubagentActions(host: { registerAction: (name: string, handler: (a: any, c: any) => any) => void }, pi: any): void {
+export function registerSubagentActions(host: { registerAction: (name: string, handler: (a: any, c: any) => any) => void }, pi: any, ledger?: RunLedgerRuntime): void {
   if (isSubagentChild()) {
     try { attachChildReporter(pi); } catch { /* best-effort */ }
     return;
   }
   refreshSubagentSlotsForActivation();
-  host.registerAction("run", makeRunHandler());
+  host.registerAction("run", makeRunHandler({ ledger }));
   host.registerAction("message", makeMessageHandler());
   host.registerAction("kill", makeKillHandler());
   // The ending session is named by ctx (pi passes the session's own context to session_shutdown).

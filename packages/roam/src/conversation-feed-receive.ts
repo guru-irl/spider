@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { loadavg } from "node:os";
-import { openDb, type Db } from "@spider/db-core";
+import { SCHEMA_VERSION, openDb, type Db } from "@spider/db-core";
 import { applyConversationPage, beginConversationFeed, decodeConversationPage, type ConversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
 import { CONVERSATION_FEED_MAX_LOAD, CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed-limits";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
@@ -71,7 +71,7 @@ function withReceiver<T>(options: RelocateAdapterOptions, offer: ConversationFee
     assertMoveSpace(floor, reserveBytes, options.root);
     assertMoveSpace(floor, reserveBytes, dirname(link.file));
     const db = openLinkedStore(options.globalDb, link, file => openDb(file, {
-      fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0, maxCoreSchemaVersion: 14,
+      fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0, maxCoreSchemaVersion: SCHEMA_VERSION,
     }));
     try {
       if (!db.prepare("SELECT 1 FROM conversation_meta WHERE id=1").get()) throw new Error("The conversation index is unavailable");

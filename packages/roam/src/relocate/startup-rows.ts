@@ -244,7 +244,7 @@ function applyStartupRows(plan: ContextRelocatePlan, cuts: readonly StoreCut[], 
           if (exchange.header.intent.role === "worktree") assertForeignRuns(db, plan);
         } };
         applyScopedExchange(db, exchange, { ...admission, effects, now: options.clock.now(), sessionHome: id => replicationHome(() => globalDb, id) });
-        verifyScopedStoreReceipt(db, exchange, admission);
+        verifyScopedStoreReceipt(db, exchange, { ...admission, sessionHome: id => replicationHome(() => globalDb, id) });
       }
     } finally { stores.close(); }
     return proof;
@@ -376,7 +376,7 @@ export function verifyStartupArrival(plan: ContextRelocatePlan, cuts: readonly S
     try {
       db.raw.transaction(() => {
         const receiver = readScopedStoreIdentity(db);
-        verifyScopedStoreReceipt(db, exchange, { receiver, hubMachine: options.config.hubMachineId,
+        verifyScopedStoreReceipt(db, exchange, { receiver, sessionHome: id => replicationHome(() => options.globalDb, id), hubMachine: options.config.hubMachineId,
           assertCurrent: () => assertPinnedMoveLinks(plan, "destination", options) });
         if (i === 0) {
           assertForeignRuns(db, plan);

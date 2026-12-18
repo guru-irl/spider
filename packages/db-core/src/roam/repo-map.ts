@@ -1,3 +1,4 @@
+import { assignStoreKey, ledgerProjects } from "./ledger-seed";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Dirent } from "node:fs";
@@ -56,7 +57,7 @@ function openTarget(globalDb: Db, file: string, scope: Scope, key: StoreKey, ass
     migrate(db, scope, { machineId: machine, globalRoot: dirname(globalDb.raw.name) });
     const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id = 1").get() as { store_key: string | null };
     if (meta.store_key !== null && meta.store_key !== key) throw new Error("Mapping destination belongs to another store");
-    if (assignKey && meta.store_key === null) db.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(key);
+    if (assignKey && meta.store_key === null) assignStoreKey(db, key);
     return db;
   } catch (error) { db.close(); throw error; }
 }
@@ -68,6 +69,9 @@ function validateTarget(db: Db, globalDb: Db, scope: Scope, key: StoreKey): void
   if (!meta || meta.machine_id !== machine || meta.roamable !== 1 || meta.problem !== null || meta.importing !== 0)
     throw new Error("Mapping destination store is not ready for roaming");
   if (meta.store_key !== null && meta.store_key !== key) throw new Error("Mapping destination belongs to another store");
+  // A resumed import may already contain the incoming project's rows.
+  if (scope === "worktree" && meta.store_key === null && ledgerProjects(db).some(project => project !== key))
+    throw new Error("Mapping destination contains native Ledger work; choose another checkout");
   const layout = validateRoamLayout(db, scope, "inspect");
   if (!layout.captureSafe) throw new Error(`Mapping destination is not roamable: ${layout.diagnostic ?? "invalid layout"}`);
 }
@@ -261,7 +265,7 @@ function stampTarget(globalDb: Db, intent: Intent, file: string, scope: Scope): 
     try {
       target.raw.transaction(() => {
         validateTarget(target, globalDb, scope, intent.store_key);
-        target.prepare("UPDATE roam_meta SET store_key=? WHERE id=1 AND store_key IS NULL").run(intent.store_key);
+        assignStoreKey(target, intent.store_key);
       }).immediate();
     } finally { target.close(); }
   }).immediate();
@@ -425,7 +429,7 @@ function publishStore(catalog: Db, file: string, key: StoreKey, storage: StoreLi
         const current = inspectStoreIdentity(db, storeScope(key), candidate.machineId);
         if (!sameFile(candidate, fileIdentity(file)) || current.streamId !== candidate.streamId || current.key !== null)
           throw new Error("Local store identity changed before publication");
-        db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+        assignStoreKey(db, key);
       }).immediate();
     } finally { db.close(); }
   }
@@ -614,7 +618,7 @@ export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" |
         if (role === "hub" || sourcePath === destination) {
           if (fenced) throw new Error("The selected legacy store is fenced");
           if (sourcePath !== destination && exists(destination)) proveOldReplica(destination, key, source, old, !!pending);
-          if (meta.key === null) old.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+          if (meta.key === null) assignStoreKey(old, key);
           return source;
         }
         const directory = privateStoreDirectory(catalog);
@@ -662,7 +666,7 @@ export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" |
               const saved = openDb(temporary, { fileMustExist: true, busyTimeoutMs: 0 });
               try {
                 saved.raw.transaction(() => {
-                  if (meta.key === null) saved.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+                  if (meta.key === null) assignStoreKey(saved, key);
                   writeLocal(saved, cutoverSourceRecord, key, { source, sha256: digest(bytes) });
                 }).immediate();
               } finally { saved.close(); }
@@ -677,7 +681,7 @@ export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" |
           linkSync(staged, destination);
           syncStorePath(directory, true);
         }
-        if (meta.key === null) old.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+        if (meta.key === null) assignStoreKey(old, key);
         if (!sameFile(source, fileIdentity(sourcePath))) throw new Error("The mapped store changed during cutover");
         fenceReplicaForMapping(old, key, { file: destination, device: copy.dev, inode: copy.ino, clearOnCancel: false });
         if (exists(staged)) unlinkSync(staged);
@@ -790,7 +794,7 @@ async function mapBoxSnapshot(catalog: Db, key: StoreKey, file: string, machineI
     if (candidate.streamId !== source.streamId || candidate.key !== sourceCandidate.key || candidate.captureEnabled)
       throw new Error("Invalid private repo snapshot identity");
     const copy = openDb(temp, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
-    try { copy.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key); }
+    try { assignStoreKey(copy, key); }
     finally { copy.close(); }
     syncStorePath(temp);
     syncStorePath(dirname(temp), true);

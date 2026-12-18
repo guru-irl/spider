@@ -1,15 +1,18 @@
+import { SCHEMA_VERSION } from "../schema-version";
 import type { Db } from "../db";
 import { isSessionRowEntity, SESSION_ROW_ENTITIES, type SessionRowEntity } from "../session-row-keys";
-import { DESCRIPTORS } from "./descriptors";
-import { repairTodoSequenceIndex, sessionRowsActive, validateRoamLayout } from "./layout";
+import { DESCRIPTORS, ordinaryDescriptors } from "./descriptors";
+import { sessionRowsActive, validateRoamLayout } from "./layout";
+import { validUnicode } from "./hlc";
+import { LEDGER_ENTITIES, type LedgerEntity } from "./ledger-descriptors";
+import { assignStoreKey, ledgerSeedPage, type LedgerSeedCandidate } from "./ledger-seed";
 import type { Descriptor, Entity, Scope, StoreKey } from "./types";
 
-type SessionEntity = "sessions" | "todos" | "runs" | "run_events" | SessionRowEntity;
-const SESSION_ENTITIES: readonly SessionEntity[] = ["sessions", "todos", "runs", "run_events", ...SESSION_ROW_ENTITIES];
-const BULK_ENTITIES: readonly SessionEntity[] = ["runs", "run_events", "sessions", "todos", ...SESSION_ROW_ENTITIES];
+type SessionEntity = "sessions" | "runs" | "run_events" | SessionRowEntity;
+const SESSION_ENTITIES: readonly SessionEntity[] = ["sessions", "runs", "run_events", ...SESSION_ROW_ENTITIES];
+const BULK_ENTITIES: readonly SessionEntity[] = ["runs", "run_events", "sessions", ...SESSION_ROW_ENTITIES];
 const HARD_BATCH_BYTES = 16 * 1024 * 1024;
 const RECENT_CANCELLATION_MS = 10 * 60 * 1000;
-const DUPLICATE = "Duplicate todo sequence for row IDs ";
 
 export type SeedResult = { complete: boolean; through: number; retryable?: false }
   | { complete: false; through: number; retryable: true; reason: "session too busy to seed" };
@@ -51,7 +54,7 @@ function hasUnversionedRows(db: Db, sessionId: string, entities: readonly Sessio
   });
 }
 
-function markProgress(db: Db, sessionId: string, entities: readonly SessionEntity[], complete: boolean): void {
+function markProgress(db: Db, sessionId: string, entities: readonly (SessionEntity | LedgerEntity)[], complete: boolean): void {
   db.prepare(`INSERT INTO roam_seed_progress (session_id, entity, complete) VALUES ${entities.map(() => "(?, ?, ?)").join(", ")}
     ON CONFLICT(session_id, entity) DO UPDATE SET last_key = NULL, complete = excluded.complete`)
     .run(...entities.flatMap(entity => [sessionId, entity, Number(complete)]));
@@ -71,31 +74,38 @@ function enableStore(db: Db, key: StoreKey): void {
   const meta = db.prepare("SELECT store_key, importing FROM roam_meta WHERE id = 1").get() as { store_key: string | null; importing: number };
   if (meta.importing !== 0) throw new Error("Cannot enable roaming capture during import");
   if (meta.store_key !== null && meta.store_key !== key) throw new Error("Roaming store key cannot change");
-  db.prepare("UPDATE roam_meta SET store_key = ?, capture_enabled = 1 WHERE id = 1").run(key);
+  if (meta.store_key === null) assignStoreKey(db, key);
+  db.exec("UPDATE roam_meta SET capture_enabled = 1 WHERE id = 1");
 }
 
 /** Returns an error instead of throwing so a newly diagnosed trigger drift persists. */
 function checkLayout(db: Db, scope: Scope): string | null {
-  let layout = validateRoamLayout(db, scope);
-  if (scope === "worktree" && layout.diagnostic?.startsWith(DUPLICATE) && !layout.diagnostic.includes("; ")) {
-    repairTodoSequenceIndex(db);
-    layout = validateRoamLayout(db, scope);
-  }
+  const version = db.pragma("user_version");
+  if (version !== SCHEMA_VERSION) throw new Error(`Roaming capture requires schema ${SCHEMA_VERSION}`);
+  const layout = validateRoamLayout(db, scope);
   return layout.captureSafe ? null : layout.diagnostic ?? "Store is not roamable";
 }
 
-function appendSeed(db: Db, entity: Entity, descriptor: Descriptor, rowKey: string, sessionId: string | null, epoch: number | null): void {
+function appendSeed(db: Db, row: { entity: Entity; row_key: string } | LedgerSeedCandidate,
+  sessionId: string | null, epoch: number | null): void {
   db.exec(`UPDATE roam_meta SET (hlc_ms, hlc_count) = (
     WITH sample(ms) AS (SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER))
     SELECT max(roam_meta.hlc_ms, sample.ms),
       CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END FROM sample
   ) WHERE id = 1`);
-  db.prepare(`INSERT INTO roam_changes
+  const insert = `INSERT INTO roam_changes
     (change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream, writer_session, writer_epoch, schema_version, body_json)
-    SELECT lower(hex(randomblob(16))), ?, source.${descriptor.key}, 'put', meta.hlc_ms, meta.hlc_count,
-      meta.machine_id, meta.stream_id, ?, ?, 14, json_object(${projection(descriptor)})
-    FROM ${descriptor.table} AS source CROSS JOIN roam_meta AS meta
-    WHERE source.${descriptor.key} = ? AND meta.id = 1`).run(entity, sessionId, epoch, rowKey);
+    SELECT lower(hex(randomblob(16))), ?, ?, 'put', meta.hlc_ms, meta.hlc_count,
+      meta.machine_id, meta.stream_id, ?, ?, ?, `;
+  const args = [row.entity, row.row_key, sessionId, epoch, SCHEMA_VERSION];
+  if ("body_json" in row) {
+    db.prepare(`${insert}? FROM roam_meta AS meta WHERE meta.id = 1`).run(...args, row.body_json);
+  } else {
+    const descriptor = DESCRIPTORS[row.entity];
+    db.prepare(`${insert}json_object(${projection(descriptor)})
+      FROM ${descriptor.table} AS source CROSS JOIN roam_meta AS meta
+      WHERE source.${descriptor.key} = ? AND meta.id = 1`).run(...args, row.row_key);
+  }
   db.exec(`INSERT INTO roam_versions
     SELECT entity, row_key, change_id, hlc_ms, hlc_count, origin_machine, origin_stream, 0
     FROM roam_changes WHERE seq = last_insert_rowid()`);
@@ -108,6 +118,7 @@ function through(db: Db): number {
 }
 
 export function seedSession(db: Db, sessionId: string, epoch: number, key: StoreKey, limit: number): SeedResult {
+  if (!validUnicode(sessionId) || !validUnicode(key)) throw new Error("Invalid Ledger seed identity");
   checkKey(key, "worktree");
   if (!sessionId || !Number.isSafeInteger(epoch) || epoch < 1 || !Number.isSafeInteger(limit) || limit < 1) {
     throw new Error("Invalid session seed arguments");
@@ -119,47 +130,45 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
       if (problem) return { error: problem } as const;
       enableStore(db, key);
       const optionalActive = sessionRowsActive(db);
-      const captured = (entity: SessionEntity) => optionalActive || !isSessionRowEntity(entity);
+      const descriptors = ordinaryDescriptors(SCHEMA_VERSION);
+      const captured = (entity: SessionEntity) => Object.hasOwn(descriptors, entity) && (optionalActive || !isSessionRowEntity(entity));
       const sessionEntities = SESSION_ENTITIES.filter(captured);
       const state = db.prepare("SELECT epoch, state FROM roam_sessions WHERE session_id = ?").get(sessionId) as { epoch: number; state: string } | undefined;
       if (state && (state.epoch !== epoch || state.state !== "active")) throw new Error("Session membership is not active at the requested epoch");
       if (!state) db.prepare("INSERT INTO roam_sessions (session_id, epoch, state) VALUES (?, ?, 'active')").run(sessionId, epoch);
       const started = db.prepare("SELECT 1 FROM roam_seed_progress WHERE session_id = ? LIMIT 1").get(sessionId);
-      if (!started) {
-        const recentSince = Date.now() - RECENT_CANCELLATION_MS;
-        let bytes = 0;
-        const candidates: Array<{ entity: SessionEntity; rowKey: string }> = [];
-        for (const entity of sessionEntities) {
-          for (const row of seedCandidates(db, entity, sessionId, recentSince)) {
-            bytes += row.bytes;
-            if (bytes > HARD_BATCH_BYTES) throw new SessionTooBusy();
-            candidates.push({ entity, rowKey: row.row_key });
-          }
-        }
-        for (const { entity, rowKey } of candidates) {
-          appendSeed(db, entity, DESCRIPTORS[entity], rowKey, sessionId, epoch);
-        }
-        const complete = !hasUnversionedRows(db, sessionId, sessionEntities);
-        markProgress(db, sessionId, sessionEntities, complete);
-        return { complete, through: through(db) } as const;
-      }
+      // The first active set is atomic. Drain older runs before their Ledger bindings.
       const target = Math.min(limit, HARD_BATCH_BYTES);
+      const entities = started ? BULK_ENTITIES.filter(captured) : sessionEntities;
+      const recentSince = started ? undefined : Date.now() - RECENT_CANCELLATION_MS;
       let bytes = 0;
-      const candidates: Array<{ entity: SessionEntity; rowKey: string }> = [];
-      select: for (const entity of BULK_ENTITIES.filter(captured)) {
-        for (const row of seedCandidates(db, entity, sessionId)) {
+      const candidates: Array<{ entity: SessionEntity; row_key: string }> = [];
+      select: for (const entity of entities) {
+        for (const row of seedCandidates(db, entity, sessionId, recentSince)) {
+          if (!started && bytes + row.bytes > HARD_BATCH_BYTES) throw new SessionTooBusy();
           if (row.bytes > HARD_BATCH_BYTES) throw new Error(`Roaming row ${entity}/${row.row_key} exceeds the hard seed limit`);
-          if (candidates.length > 0 && bytes + row.bytes > target) break select;
-          candidates.push({ entity, rowKey: row.row_key });
+          if (started && candidates.length && bytes + row.bytes > target) break select;
+          candidates.push({ entity, row_key: row.row_key });
           bytes += row.bytes;
-          if (bytes >= target) break select;
+          if (started && bytes >= target) break select;
         }
       }
-      for (const { entity, rowKey } of candidates) {
-        appendSeed(db, entity, DESCRIPTORS[entity], rowKey, sessionId, epoch);
+      for (const row of candidates) appendSeed(db, row, sessionId, epoch);
+      const ordinary = !hasUnversionedRows(db, sessionId, sessionEntities);
+      markProgress(db, sessionId, sessionEntities, ordinary);
+      let complete: boolean;
+      {
+        // Even a full ordinary page must validate the owner before committing membership.
+        const remaining = target - bytes;
+        const page = ledgerSeedPage(db, { project: key, sessionId, epoch }, ordinary ? Math.max(1, remaining) : 1);
+        // A first row can exceed the soft limit only on an otherwise empty page.
+        const fits = !bytes || !page.rows.length || page.rows[0].bytes <= remaining;
+        if (ordinary && fits) {
+          for (const row of page.rows) appendSeed(db, row, sessionId, epoch);
+        }
+        complete = ordinary && fits && page.complete;
+        markProgress(db, sessionId, LEDGER_ENTITIES, complete);
       }
-      const complete = !hasUnversionedRows(db, sessionId, sessionEntities);
-      markProgress(db, sessionId, sessionEntities, complete);
       return { complete, through: through(db) } as const;
     }).immediate();
   } catch (error) {
@@ -173,6 +182,7 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
 }
 
 export function enableMemoryCapture(db: Db, key: StoreKey): void {
+  if (!validUnicode(key)) throw new Error("Invalid Ledger seed identity");
   const scope: Scope = key === "global" ? "global" : "repo";
   checkKey(key, scope);
   const entity: Entity = scope === "global" ? "global_memory" : "memory";
@@ -184,9 +194,23 @@ export function enableMemoryCapture(db: Db, key: StoreKey): void {
     const rows = db.prepare(`SELECT source.${descriptor.key} AS row_key FROM ${descriptor.table} AS source
       WHERE NOT EXISTS (SELECT 1 FROM roam_versions AS version WHERE version.entity = ? AND version.row_key = source.${descriptor.key})
       ORDER BY source.${descriptor.key}`).all(entity) as Array<{ row_key: string }>;
-    for (const row of rows) appendSeed(db, entity, descriptor, row.row_key, null, null);
+    for (const row of rows) appendSeed(db, { entity, row_key: row.row_key }, null, null);
     through(db);
     return null;
   }).immediate();
   if (problem) throw new Error(`Roaming capture is unsafe: ${problem}`);
+}
+
+/** A completed historical seed covered todos, never the newly converted work. */
+export function seedConvertedWork(db: Db): void {
+  const owners = db.prepare(`SELECT m.store_key AS project, s.session_id AS sessionId, s.epoch
+    FROM roam_meta m JOIN roam_sessions s JOIN ledger_owners o ON o.session_id=s.session_id AND o.project=m.store_key
+    WHERE m.id=1 AND m.capture_enabled=1 AND s.state='active'`).all() as { project: StoreKey; sessionId: string; epoch: number }[];
+  for (const owner of owners) {
+    for (;;) {
+      const page = ledgerSeedPage(db, owner, HARD_BATCH_BYTES);
+      for (const row of page.rows) appendSeed(db, row, owner.sessionId, owner.epoch);
+      if (page.complete) break;
+    }
+  }
 }

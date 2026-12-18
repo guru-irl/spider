@@ -5,7 +5,7 @@ function validateDrainReport(report: unknown): DrainReport | undefined {
   const r = report as DrainReport;
   if (!r || r.kind !== "organism-drain" ||
     !["completed", "partial", "failed", "skipped"].includes(r.status)) return undefined;
-  for (const key of ["memoryStaged", "skillsStaged", "todosAdded", "dropped", "rejected", "modelCalls", "startedAt", "finishedAt"] as const) {
+  for (const key of ["memoryStaged", "skillsStaged", "dropped", "rejected", "modelCalls", "startedAt", "finishedAt"] as const) {
     if (typeof r[key] !== "number" || !Number.isFinite(r[key]) || r[key] < 0) return undefined;
   }
   if (!Array.isArray(r.errors) || r.errors.some(e => typeof e?.phase !== "string" || typeof e?.message !== "string")) return undefined;

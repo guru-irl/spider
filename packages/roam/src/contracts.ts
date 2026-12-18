@@ -133,6 +133,7 @@ export interface AgentPorts {
   move?(operation: Operation): Promise<Outcome<JsonObject>>;
 }
 export interface StorePort {
+  head(key: StoreKey): StoreBarrier;
   list(peer: MachineId): readonly StoreKey[];
   cursor(key: StoreKey, machine: MachineId, stream: string): number;
   accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;

@@ -156,7 +156,7 @@ export async function prepareScopedTransfer(request: ScopedTransferRequest, port
   } catch (error) { return fullSync(error); }
 }
 
-export function verifyScopedStoreReceipt(db: Db, exchange: ValidatedScopedExchange, admission: ScopedAdmission & { hubMachine: MachineId }): ScopedReceipt {
+export function verifyScopedStoreReceipt(db: Db, exchange: ValidatedScopedExchange, admission: ScopedAdmission & { hubMachine: MachineId; sessionHome(id: string): ReplicationHome }): ScopedReceipt {
   const { intent, cut } = exchange.header;
   const verify = () => {
     const stored = readScopedReceipt(db, intent.operationId);
@@ -231,7 +231,7 @@ export async function receiveScopedTransfer(request: ScopedTransferRequest, fram
     const receipts = applied.map(({ receiver, access, admission, exchange }) => {
       checkMemory(request, ports);
       access.assertReady("read-back");
-      return verifyScopedStoreReceipt(receiver.db, exchange, { ...admission, hubMachine: ports.hubMachine });
+      return verifyScopedStoreReceipt(receiver.db, exchange, { ...admission, hubMachine: ports.hubMachine, sessionHome: id => receiver.sessionHome(id) });
     });
     return { kind: "verified", value: receipts };
   } catch (error) {

@@ -1,3 +1,5 @@
+import type { SCHEMA_VERSION } from "../schema-version";
+import type { LedgerEntity } from "./ledger-descriptors";
 import type { Db } from "../db";
 import type { SessionRowEntity } from "../session-row-keys";
 
@@ -18,15 +20,20 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 export type JsonObject = { [key: string]: Json };
 export interface Hlc { ms: number; count: number; machine: MachineId; stream: string }
 export interface Home { sessionId: string; machineId: MachineId; epoch: number; moveId: string | null; updatedAt: number }
-export type ReplicationHome = Home | null | "conflict" | "unknown";
-export interface Change {
-  changeId: string; entity: Entity; rowKey: string; op: "put" | "delete"; clock: Hlc;
-  writerSession: string | null; writerEpoch: number | null; schema: 14; body: JsonObject | null;
+export type ReplicationHome = (Home & { state?: string | null; destination?: string | null }) | null | "conflict" | "unknown";
+export interface OrdinaryChange {
+  changeId: string; entity: Exclude<Entity, "todos">; rowKey: string; op: "put" | "delete"; clock: Hlc;
+  writerSession: string | null; writerEpoch: number | null; schema: typeof SCHEMA_VERSION; body: JsonObject | null;
 }
-export interface RecordChange extends Change { seq: number }
+export type LedgerChange = Pick<OrdinaryChange, "changeId" | "rowKey" | "clock"> & {
+  schema: typeof SCHEMA_VERSION; entity: LedgerEntity; writerSession: string; writerEpoch: number;
+} & ({ op: "put"; body: JsonObject } | { op: "delete"; body: null });
+export type Change = OrdinaryChange | LedgerChange;
+export type RecordChange = Change & { seq: number };
 export type BatchRecord = RecordChange | { seq: number; relayedChangeId: string };
+export type StoredRecord = RecordChange | (Omit<OrdinaryChange, "schema" | "entity"> & { schema: 14; entity: Entity; seq: number });
 export interface BatchHeader {
-  protocol: 1; schema: 14; batchId: string; senderMachine: MachineId; senderStream: string;
+  protocol: 1; schema: typeof SCHEMA_VERSION; batchId: string; senderMachine: MachineId; senderStream: string;
   storeKey: StoreKey; after: number; through: number; count: number;
 }
 export interface BatchArtifact {
@@ -54,7 +61,7 @@ export interface BoxLocalReadiness extends ReadinessOwner { origin: "box-local";
 export type Readiness = HubOperationReadiness | BoxLocalReadiness;
 export interface ExportPolicy { encode(entity: Entity, body: JsonObject, origin: MachineId): JsonObject }
 export interface ReplicaWriter {
-  winning(before: { rowid: number; body: JsonObject } | null, after: { rowid: number } | null, change: Change): void;
+  winning(before: { rowid: number; body: JsonObject } | null, after: { rowid: number } | null, change: OrdinaryChange): void;
 }
 export interface ReplicaEffects {
   /** Create a writer for one apply transaction, never shared across commits or rollbacks. */

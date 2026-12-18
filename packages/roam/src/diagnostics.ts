@@ -50,9 +50,7 @@ export function inspectStore(store: DiagnosticStore, enabled: boolean): Diagnost
   const layout = validateRoamLayout(db, scope, "inspect");
   const result: Diagnostic[] = [];
   if (meta.roamable !== 1) {
-    const duplicate = /^Duplicate todo sequence for row IDs ([0-9,]+)(?:;|$)/.exec(meta.problem ?? "");
-    const why = duplicate ? `Duplicate todo sequence for row IDs ${duplicate[1]}`
-      : /^replica identity requires review(?:;|$)/i.test(meta.problem ?? "") ? "replica identity requires review"
+    const why = /^replica identity requires review(?:;|$)/i.test(meta.problem ?? "") ? "replica identity requires review"
       : /^Roaming trigger layout drift:/.test(meta.problem ?? "") ? "capture trigger layout drift"
       : meta.problem ? "the recorded store problem needs private review" : "no reason was recorded";
     result.push({ severity, reason: `${enabled ? "Store" : "Information: store"} ${label} is not roamable: ${why}${enabled ? "" : " (roaming is disabled)"}.`, repairCommand: null });

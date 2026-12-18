@@ -16,7 +16,7 @@ import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { waitReady } from "./hub-readiness";
-import { assertTestConfigPath, openDb, openDbReadOnly } from "@spider/db-core";
+import { SCHEMA_VERSION, assertTestConfigPath, openDb, openDbReadOnly } from "@spider/db-core";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
@@ -378,7 +378,7 @@ export async function enableRoaming(root: string, resolveCli: () => string, bund
         try { discovery = await agent(transport, peer, config, "stores", {}); }
         catch (error) { failures.push(peerPreflightIssue(error, name, argument)); continue; }
         try {
-          if (discovery.protocol !== 1 || discovery.schema !== 14 || discovery.machineId !== peer.machineId || !Array.isArray(discovery.stores)) throw new Error();
+          if (discovery.protocol !== 1 || discovery.schema !== SCHEMA_VERSION || discovery.machineId !== peer.machineId || !Array.isArray(discovery.stores)) throw new Error();
           const keys = [...new Set(discovery.stores.map(key => { storeScope(key); return key as StoreKey; }))];
           if (!keys.includes("global")) throw new Error();
           for (const store of parseUngathered(discovery.ungathered)) information.push({ machine: name, reason: `${store.code}:${store.key ?? store.scope}: ${clean(store.path).slice(0, 512)}` });

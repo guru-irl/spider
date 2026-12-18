@@ -159,17 +159,28 @@ const PUBLIC_2026_12_01: RateVersion = {
     : rate.id === "gemini-4-argon" ? { ...rate, validUntil: "2026-12-01T00:00:00.000Z" } : rate),
 };
 
-const PUBLIC_2027_05_17: RateVersion = {
+// The changelog was published on December 12 UTC; the start of that day is an estimate.
+const PUBLIC_2026_12_12: RateVersion = {
   ...PUBLIC_2026_12_01,
+  id: "copilot-public-2026-12-12", effectiveFrom: "2026-12-12T00:00:00.000Z", sourceAsOf: "2026-12-12",
+  source: PUBLIC_2026_12_01.source + " GPT-6.3 Astra launch: https://github.blog/changelog/2026-12-11-gpt-6-3-astra-in-github-copilot/. Pricing: https://github.com/github/docs/commit/273bec9bb0a06a26f061b597710c8a8efc640cd4. UTC publication-day boundary is an estimate.",
+  models: [...PUBLIC_2026_12_01.models, model("gpt-6.3-astra", [
+    tier("default", 0, 8, 0.4, 10, 40),
+    tier("long-context", 272000, 16, 0.8, 20, 60),
+  ])],
+};
+
+const PUBLIC_2027_05_17: RateVersion = {
+  ...PUBLIC_2026_12_12,
   id: "copilot-public-2027-05-17", effectiveFrom: "2027-05-17T00:00:00.000Z",
-  source: PUBLIC_2026_12_01.source + " MAI Code 2 promotional rates end 2027-05-17.",
-  models: PUBLIC_2026_12_01.models.map(rate => rate.id === "mai-code-2"
+  source: PUBLIC_2026_12_12.source + " MAI Code 2 promotional rates end 2027-05-17.",
+  models: PUBLIC_2026_12_12.models.map(rate => rate.id === "mai-code-2"
     ? model(rate.id, [tier("default", 0, 1, 0.05, 0, 5)])
     : rate.id === "mai-code-2-flash" ? model(rate.id, [tier("default", 0, 0.1, 0.01, 0, 0.5)]) : rate),
 };
 
 export const COPILOT_RATE_VERSIONS: readonly RateVersion[] = [PUBLIC_2026_10_04, PUBLIC_2026_11_11,
-  PUBLIC_2026_11_13, PUBLIC_2026_11_17, PUBLIC_2026_11_18, PUBLIC_2026_12_01, PUBLIC_2027_05_17];
+  PUBLIC_2026_11_13, PUBLIC_2026_11_17, PUBLIC_2026_11_18, PUBLIC_2026_12_01, PUBLIC_2026_12_12, PUBLIC_2027_05_17];
 
 // Public aliases must retain their canonical identity across versions (tested).
 // For a historical call, priceCall resolves aliases within its effective version.

@@ -6,7 +6,7 @@ import { openUsageLedger, type UsageLedger } from "../ledger.js";
 import { openDashboardReader } from "../dashboard-reader.js";
 import { readCorrectedTotal } from "../query-redesign-shared.js";
 import { dashboardBatch, dashboardCall } from "./fixtures/dashboard-ledger.js";
-import { rateFingerprint } from "../reprice.js";
+import { createRepricer, rateFingerprint } from "../reprice.js";
 import { COPILOT_RATE_VERSIONS } from "../rates.js";
 import { priceCall } from "../price.js";
 import type { RateVersion } from "../types.js";
@@ -53,6 +53,38 @@ describe("ledger repricing", () => {
     ledger = openUsageLedger(file); db = openDb(file);
   });
   afterEach(() => { db.close(); ledger.close(); rmSync(root, { recursive: true, force: true }); });
+
+  it("automatically reprices saved Astra tokens once and retains unresolved gaps", () => {
+    // Fingerprint of the complete schedule before Astra 6.3 was added.
+    const oldFingerprint = "2a9f1251c1b24b64ebc368fd01d6f24007f6f276239817c84eb97c200c6895aa";
+    const launch = Date.UTC(2026, 11, 12);
+    const usage = { input: 842, cacheRead: 260000, cacheWrite: 0, output: 512, reasoning: 300 };
+    const solPrice = priceCall({ provider: "github-copilot", id: "gpt-6.2-sol" }, usage, launch);
+    ledger.apply(dashboardBatch([
+      historical("astra-saved", { ts: launch, model: "gpt-6.3-astra", usage, price: { status: "unpriced", reason: "unknown-model" } }),
+      historical("sol-control", { ts: launch, model: "gpt-6.2-sol", usage, price: solPrice }),
+      historical("unknown-model", { ts: launch, model: "unknown-model", usage, price: { status: "unpriced", reason: "unknown-model" } }),
+      historical("missing-model", { ts: launch, model: null, usage, price: { status: "unpriced", reason: "missing-attribution" } }),
+    ]));
+    db.prepare("INSERT INTO ledger_metadata(key,value) VALUES ('reprice-rate-fingerprint',?)").run(oldFingerprint);
+    const before = rows(), identity = identities();
+    const repricer = createRepricer(db);
+    expect(repricer.pass(() => true, 100)).toMatchObject({ state: "complete", processed: 3, total: 3, repriced: 1, changed: 1 });
+    const after = rows();
+    const astra = after.find(row => row.id === "astra-saved")!;
+    expect(astra).toMatchObject({ price_status: "priced", unpriced_reason: null, rate_version: "copilot-public-2026-12-12",
+      tier: "default", aic_input: 0.6736, aic_cache_read: 10.4, aic_cache_write: 0, aic_output: 2.048 });
+    expect(astra.aic as number).toBeCloseTo(13.1216, 10);
+    expect(solPrice.status).toBe("priced");
+    if (solPrice.status !== "priced") throw new Error("expected priced Sol control");
+    expect(astra.aic as number).toBeCloseTo(solPrice.aic * 4, 10);
+    expect(after.find(row => row.id === "sol-control")).toEqual(before.find(row => row.id === "sol-control"));
+    expect(identities()).toEqual(identity);
+    expect(db.prepare("SELECT unpriced_reason AS reason, COUNT(*) AS count FROM calls WHERE price_status='unpriced' GROUP BY unpriced_reason ORDER BY reason").all())
+      .toEqual([{ reason: "missing-attribution", count: 1 }, { reason: "unknown-model", count: 1 }]);
+    expect(repricer.pass(() => true, 100)).toMatchObject({ state: "complete", changed: 0 });
+    expect(rows()).toEqual(after);
+  });
 
   it("reprices pre-October detail but preserves priced, aggregate, unknown and pre-June rows and all identities", () => {
     ledger.apply(dashboardBatch([

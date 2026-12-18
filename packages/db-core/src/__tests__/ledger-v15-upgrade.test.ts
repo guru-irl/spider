@@ -10,6 +10,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { openDb, openDbReadOnly, type Db } from "../db";
 import { migrate } from "../migrate";
 import { GENERATED_SESSION_ROW_TRIGGERS, GENERATED_TRIGGERS } from "../roam/generated";
+import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
 import { inspectRoamLayoutV15 } from "../roam/ledger-layout";
 import type { ExportPolicy, Scope } from "../roam/types";
 import { createReplica } from "./roam-v14-replica";
@@ -141,6 +142,68 @@ it.each(["global", "repo", "worktree"] as const)("replaces %s capture without en
   expect(db.pragma("user_version")).toBe(15);
   expect(inspectRoamLayoutV15(db, scope)).toMatchObject({ triggerDrift: [], sessionRowsActive: false });
   expect(!!db.prepare("SELECT 1 FROM sqlite_master WHERE name='ledger_work'").get()).toBe(scope === "worktree");
+});
+
+it.each(["global", "repo"] as const)("accepts exact v15 %s memory triggers in a v14 layout", scope => {
+  const { db, root } = createReplica(scope, machine);
+  const table = scope === "global" ? "global_memory" : "memory";
+  const triggers = GENERATED_V15_TRIGGERS[scope].filter(trigger => trigger.name.startsWith(`roam_${table}_capture_`));
+  expect(triggers).toHaveLength(3);
+  for (const trigger of triggers) {
+    db.exec(`DROP TRIGGER ${trigger.name}`);
+    db.exec(trigger.sql);
+  }
+  db.exec("UPDATE roam_meta SET capture_enabled=1");
+
+  startup(db, scope, root);
+
+  expect(db.pragma("user_version")).toBe(15);
+  expect(inspectRoamLayoutV15(db, scope)).toMatchObject({ captureSafe: true, triggerDrift: [] });
+  expect(db.prepare("SELECT capture_enabled,problem FROM roam_meta").get()).toEqual({ capture_enabled: 1, problem: null });
+  db.exec(`INSERT INTO ${table}(uuid,category,content,created_at) VALUES ('${first}','insight','before',1);
+    UPDATE ${table} SET content='after' WHERE uuid='${first}';
+    DELETE FROM ${table} WHERE uuid='${first}'`);
+  expect(db.prepare("SELECT entity,op,schema_version FROM roam_changes ORDER BY seq").all()).toEqual([
+    { entity: table, op: "put", schema_version: 15 },
+    { entity: table, op: "put", schema_version: 15 },
+    { entity: table, op: "delete", schema_version: 15 },
+  ]);
+});
+
+it("keeps exact v15 optional session row capture active during upgrade", () => {
+  const { db, root } = createReplica("worktree", machine);
+  for (const trigger of GENERATED_V15_SESSION_ROW_TRIGGERS) db.exec(trigger.sql);
+  db.exec("UPDATE roam_meta SET capture_enabled=1");
+
+  startup(db, "worktree", root);
+
+  expect(db.pragma("user_version")).toBe(15);
+  expect(inspectRoamLayoutV15(db, "worktree")).toMatchObject({ captureSafe: true, triggerDrift: [], sessionRowsActive: true });
+  expect(db.prepare("SELECT capture_enabled,problem FROM roam_meta").get()).toEqual({ capture_enabled: 1, problem: null });
+  db.exec(`INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('owner',3,'active');
+    INSERT INTO decisions(session_id,number,title,why,question,options_json,created_at,updated_at)
+      VALUES ('owner',1,'Plan','why','which','[]',1,2)`);
+  expect(db.prepare("SELECT entity,op,schema_version,writer_session,writer_epoch FROM roam_changes").all()).toEqual([
+    { entity: "decisions", op: "put", schema_version: 15, writer_session: "owner", writer_epoch: 3 },
+  ]);
+});
+
+it("refuses a modified v15 memory trigger without changing the store", () => {
+  const { db, root } = createReplica("repo", machine);
+  const triggers = GENERATED_V15_TRIGGERS.repo.filter(trigger => trigger.name.startsWith("roam_memory_capture_"));
+  const modified = triggers[0].sql.replace("capture_enabled = 1", "capture_enabled = 1 AND 1 = 1");
+  expect(modified).not.toBe(triggers[0].sql);
+  for (const trigger of triggers) {
+    db.exec(`DROP TRIGGER ${trigger.name}`);
+    db.exec(trigger === triggers[0] ? modified : trigger.sql);
+  }
+  db.exec("UPDATE roam_meta SET capture_enabled=1");
+
+  expect(() => startup(db, "repo", root)).toThrow(/^Roaming trigger layout drift: roam_memory_capture_ai$/);
+  expect(db.pragma("user_version")).toBe(14);
+  expect(db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").pluck().get(triggers[0].name))
+    .toBe(modified.trim().replace(/;$/, ""));
+  expect(db.prepare("SELECT capture_enabled,problem FROM roam_meta").get()).toEqual({ capture_enabled: 1, problem: null });
 });
 
 it("upgrades the five-column home table before checking historical capture", () => {

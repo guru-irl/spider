@@ -1,5 +1,7 @@
 import { renameSync, writeFileSync } from 'node:fs';
+import { Container, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui';
 import { expect, onTestFinished, test, vi } from 'vitest';
+import glass from '../../../../herdr/assets/themes/dracula-plus-glass.json' with { type: 'json' };
 import { assistant, pi, setupIsolated, summaryCalls, user } from './harness.js';
 import { registerCompaction, type CompactionStatusState } from '../index.js';
 import { installFixtureWarningFooter, loggedWarnings } from '../../__tests__/fixtures/warning-log.js';
@@ -41,6 +43,129 @@ function busy(threshold = 30) {
     end: () => f.handlers.get('agent_end')({}, f.ctx),
   };
 }
+
+function widgetSession(threshold = 30) {
+  const f = busy(threshold);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+  f.ctx.ui.theme = new pi.Theme(colors as ConstructorParameters<typeof pi.Theme>[0], colors as ConstructorParameters<typeof pi.Theme>[1], 'truecolor');
+  const above = new Container();
+  const requestRender = vi.fn();
+  const view = Object.assign(Object.create(pi.InteractiveMode.prototype), {
+    ui: { requestRender }, widgetContainerAbove: above, widgetContainerBelow: new Container(),
+    extensionWidgetsAbove: new Map(), extensionWidgetsBelow: new Map(),
+  });
+  view.setExtensionWidget('other', () => ({ render: () => ['neighbor'], invalidate() {} }));
+  const setWidget = vi.fn(view.setExtensionWidget.bind(view));
+  f.ctx.ui.setWidget = setWidget;
+  onTestFinished(() => { f.handlers.get('session_shutdown')(); vi.useRealTimers(); });
+  const rows = (width = 80) => above.render(width).map(stripTerminalSequences).map(row => row.trimEnd());
+  const suspend = (percent: number) => {
+    let resume!: () => void;
+    const result = new Promise(resolve => { resume = () => resolve(f.response); });
+    let started!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    f.registry.streamSimple = () => ({ result: () => { started(); return result; } });
+    const draft = f.turn(percent);
+    return { draft, waiting, resume };
+  };
+  return { ...f, rows, above, requestRender, setWidget, suspend };
+}
+
+test('busy widget animates only during the summary and leaves other widgets in place', async () => {
+  const f = widgetSession(32);
+  await f.turn(32);
+  await f.turn(37);
+  expect(f.setWidget).not.toHaveBeenCalled();
+  const before = f.rows();
+  const pending = f.suspend(51.94);
+  await pending.waiting;
+  const rows = f.rows();
+  expect(rows.join('\n')).toMatch(/◐ compacting +51.9% of context\n.*Crossed 42% · Work resumes automatically/);
+  expect(rows.join('\n')).not.toMatch(/esc|cancel/i);
+  expect(rows).toContain('neighbor');
+  for (const width of [1, 9, 20, 35]) {
+    expect(f.above.render(width).slice(2).every(row => visibleWidth(row) <= width)).toBe(true);
+  }
+  expect(f.rows(20).join('\n')).toContain('compacting');
+  f.requestRender.mockClear();
+  vi.advanceTimersByTime(250);
+  expect(f.requestRender).toHaveBeenCalled();
+  expect(f.rows().join('\n')).toContain('◓ compacting');
+  pending.resume();
+  expect((await pending.draft).entries.map((entry: { type: string }) => entry.type)).toEqual(['compaction']);
+  expect(summaryCalls).toHaveLength(1);
+  expect(f.rows()).toEqual(before);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test('busy widget clears before an aborted provider settles and stale completion cannot clear a replacement', async () => {
+  const f = widgetSession();
+  delete f.config['compaction.summaryModel'];
+  f.config['ui.icons'] = 'nerd';
+  f.ctx.signal = f.controller.signal;
+  const before = f.rows();
+  const old = f.suspend(51.9);
+  await old.waiting;
+  expect(f.rows().join('\n')).toContain('\uE3E3 compacting');
+  f.controller.abort();
+  expect(f.rows()).toEqual(before);
+  expect(vi.getTimerCount()).toBe(0);
+  f.ctx.signal = undefined;
+  f.handlers.get('session_start')({}, f.ctx);
+  const next = f.suspend(65);
+  await next.waiting;
+  old.resume();
+  expect(await old.draft).toBeUndefined();
+  expect(f.rows().join('\n')).toContain('65.0% of context');
+  f.handlers.get('session_shutdown')();
+  expect(f.rows()).toEqual(before);
+  expect(vi.getTimerCount()).toBe(0);
+  next.resume();
+  expect(await next.draft).toBeUndefined();
+});
+
+test('busy widget skips unavailable models and back-off and clears on failure', async () => {
+  const f = widgetSession();
+  const before = f.rows();
+  f.response.content = [];
+  expect(await f.turn(40)).toBeUndefined();
+  expect(f.setWidget).toHaveBeenCalled();
+  expect(f.rows()).toEqual(before);
+  expect(vi.getTimerCount()).toBe(0);
+  f.setWidget.mockClear();
+  await f.turn(40);
+  f.registry.getAvailable = () => [];
+  await f.turn(50);
+  expect(f.setWidget).not.toHaveBeenCalled();
+});
+
+test('busy widget stops when Pi replaces it and leaves the replacement alone', async () => {
+  const f = widgetSession();
+  const pending = f.suspend(45);
+  await pending.waiting;
+  const [key] = f.setWidget.mock.calls[0];
+  f.ctx.ui.setWidget(key, () => ({ render: () => ['replacement'], invalidate() {} }));
+  expect(vi.getTimerCount()).toBe(0);
+  pending.resume();
+  await pending.draft;
+  expect(f.rows()).toContain('replacement');
+});
+
+test.each([['rpc', true], ['print', false]] as const)('busy widget stays out of %s sessions', async (mode, hasUI) => {
+  const f = widgetSession();
+  Object.assign(f.ctx, { mode, hasUI });
+  expect((await f.turn(50)).entries[0].type).toBe('compaction');
+  expect(f.setWidget).not.toHaveBeenCalled();
+});
+
+test('busy widget failures do not interfere with a draft', async () => {
+  const f = widgetSession();
+  f.requestRender.mockImplementation(() => { throw Error('detached'); });
+  expect((await f.turn(50)).entries[0].type).toBe('compaction');
+  expect(vi.getTimerCount()).toBe(0);
+  expect(f.rows().join('\n')).not.toContain('compacting');
+});
 
 test('busy parent checkpoints once per stage, then compacts without forcing another turn', async () => {
   const f = busy();

@@ -229,13 +229,74 @@ describe("preflights every item before launch", () => {
   });
 });
 
+describe("routing diagnostics", () => {
+  it("shows an outage before truncation and keeps the original item numbers and copies", async () => {
+    const { handler, ctx, classify } = dispatch();
+    classify.mockResolvedValueOnce(answer()).mockRejectedValueOnce(Error("PRIVATE_PROVIDER_FAILURE"));
+    const { content, details } = await handler({ tasks: [worker, { ...worker, model: "other/id", count: 2 },
+      { task: "PRIVATE_BRIEF", agent: "worker", count: 3 }] }, ctx);
+    expect(content.split("\n")[0]).toMatch(/routing fallback.*3.*routine.*error.*3 copies/i);
+    expect(content).toMatch(/automatic.*1.*integration/i);
+    expect(content).toContain("parallel started: 6 run(s)");
+    expect(details.routeDiagnostics).toEqual([
+      { item: 1, slot: "integration", reason: "classified", copies: 1 },
+      { item: 3, slot: "routine", reason: "error", copies: 3 },
+    ]);
+    expect(JSON.stringify({ content, details })).not.toContain("PRIVATE_PROVIDER_FAILURE");
+    expect(details.runs[1]).toMatchObject({ override: true });
+    for (const row of details.runs.slice(3)) {
+      expect(row).not.toHaveProperty("override");
+      expect(row).not.toHaveProperty("fallback");
+    }
+  });
+
+  it("puts a late timeout ahead of the chain list and preserves thinking adjustments", async () => {
+    const { handler, ctx, classify, complete } = dispatch();
+    const late = deferred<ClassifierResult>();
+    classify.mockResolvedValueOnce(answer()).mockReturnValueOnce(late.promise);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    try {
+      const pending = handler({ chain: [worker, { ...worker, model: "other/id", thinking: "high" },
+        { ...worker, task: "finish" }] }, ctx);
+      await vi.advanceTimersByTimeAsync(2000);
+      const { content, details } = await pending;
+      await complete.promise;
+      expect(content.split("\n")[0]).toMatch(/routing fallback.*3.*routine.*timeout/i);
+      expect(content).toContain("chain started: 3 step(s)");
+      expect(details.routeDiagnostics[1]).toEqual({ item: 3, slot: "routine", reason: "timeout", copies: 1 });
+      expect(details.thinkingDiagnostics[0]).toMatchObject({ step: 2, requested: "high" });
+      expect(content).toContain(details.thinkingDiagnostics[0].notice);
+    } finally { late.resolve(answer()); }
+  });
+
+  it("labels a dedicated planner separately from a classified worker", async () => {
+    const { handler, ctx, lookup } = dispatch();
+    const pi = { ...ctx.pi, getCommands: () => [
+      { source: "skill", name: "skill:writing-plans", sourceInfo: { path: import.meta.filename } },
+    ] };
+    const { content, details } = await handler({ agent: "planner", task: "plan", skill: "writing-plans" }, { ...ctx, pi });
+    expect(details.routeDiagnostics).toEqual([{ item: 1, slot: "architecture", reason: "planner", copies: 1 }]);
+    expect(content).toMatch(/planner.*architecture/i);
+    expect(content).not.toMatch(/classified|routing fallback/i);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
 describe("worker launches", () => {
   it.each(shapes)("%s keeps deliberate and legacy assignments, then routes a shipped default", async shape => {
     const { handler, ctx, spawn, lookup, classify } = dispatch();
     const modelDefaults = { worker: "github-copilot/parent:low" };
     const legacy = { ...ctx, modelDefaults, configuredModels: undefined };
-    const launch = async (item: RouteItem, patch: object = {}) => {
-      const { details } = await handler(shape === "single" ? item : { [shape]: [item] }, { ...legacy, ...patch });
+    const launch = async (item: RouteItem, patch: object = {}, automatic = false) => {
+      const { content, details } = await handler(shape === "single" ? item : { [shape]: [item] }, { ...legacy, ...patch });
+      if (automatic) {
+        expect(details.routeDiagnostics).toEqual([{ item: 1, slot: "integration", reason: "classified", copies: 1 }]);
+        expect(content).toMatch(/automatic.*1.*integration/i);
+      } else {
+        expect(details).not.toHaveProperty("routeDiagnostics");
+        expect(content).not.toMatch(/automatic|routing fallback/i);
+      }
       const row = details.run ?? details.runs[0];
       expect(spawn.mock.calls.at(-1)![0].model).toBe(row.model);
       return row;
@@ -250,7 +311,7 @@ describe("worker launches", () => {
     expect(await launch({ ...worker, model: "other/custom" })).toMatchObject({ model: "other/custom", override: true });
     expect(await launch({ ...worker, model: `${parentModel}:low`, thinking: "high" })).toMatchObject({ model: parentModel, thinking: "high", override: true });
     expect(lookup).not.toHaveBeenCalled();
-    const routed = await launch(worker);
+    const routed = await launch(worker, {}, true);
     expect(routed).toMatchObject({ model: "github-copilot/gpt-6.2-sol", thinking: "high" });
     expect(routed).not.toHaveProperty("override");
     expect(classify).toHaveBeenCalledTimes(1);
@@ -261,7 +322,12 @@ describe("worker launches", () => {
     const pipeline = [{ ...worker, task: "start", count: 9 }, { ...worker, task: "{handoff}" }];
     const pending = handler({ pipeline, tasks: [worker], chain: [worker] }, { ...ctx, workerPolicy: parseWorkerPolicy(true, 1) });
     Object.assign(pipeline[1], { agent: "planner", task: "changed", skill: "unknown", context: "fork" });
-    const { details } = await pending;
+    const { content, details } = await pending;
+    expect(content.split("\n")[0]).toMatch(/routing fallback.*2.*routine.*insufficient/i);
+    expect(details.routeDiagnostics).toEqual([
+      { item: 1, slot: "integration", reason: "classified", copies: 1 },
+      { item: 2, slot: "routine", reason: "insufficient", copies: 1 },
+    ]);
     expect(classify.mock.calls.map(([, request]) => request.state)).toEqual([{ brief: "start" }]);
     expect(details.runs[1]).toMatchObject({ status: "pending", model: "github-copilot/gpt-6.1-terra", thinking: "xhigh", agent: "worker" });
     expect(spawn.mock.calls[0][0].model).toBe("github-copilot/gpt-6.2-sol");

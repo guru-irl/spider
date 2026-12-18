@@ -1,10 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
 import { HOSTING_WARNING_CODE, copyHostingWarning, validHostingWarnings, type SessionHostingWarning } from "./hosting-warning";
 import { parseReadiness } from "@spider/db-core/roam/readiness";
 import { validReadiness } from "./session-control";
 import type { HostingObservation } from "./hosting";
 import type { Peer, RoamConfig, Transport } from "./contracts";
 import { createLocalDiagnosticPorts, type inspectLocalConsumers, type runLocalDoctor } from "./local-diagnostics";
-import type { DiagnosticPorts } from "./diagnostics";
+import type { DiagnosticPorts, SessionRowFleetObservation, SessionRowFleetPorts, SessionRowFleetProbe } from "./diagnostics";
 import { publicBoxRepairCommand } from "./box-repair-command";
 
 type DoctorReport = Awaited<ReturnType<typeof runLocalDoctor>>;
@@ -53,8 +54,41 @@ function consumerSnapshot(value: unknown): ConsumerSnapshot {
   return value as unknown as ConsumerSnapshot;
 }
 
-/** Each enable attempt observes every peer afresh, once per machine. */
-export function compatibleConsumerPorts(root: string, config: RoamConfig, transport: Transport, bundleUrl?: URL, hubPlistDir?: string | null): DiagnosticPorts {
+export interface SessionRowFleetSource {
+  manifest: unknown;
+  approvedManifestDigest: string;
+  transport: Transport;
+  now?(): number;
+  readConfig(): RoamConfig;
+  isRevoked(machineId: string): boolean;
+  /** Collect fresh, bounded evidence for this round on the pinned route. Do not use caller fields or a cached hello. */
+  observe(request: SessionRowFleetProbe & { machineId: string; peer: Peer | null }): Promise<SessionRowFleetObservation | null>;
+}
+
+function releaseConsumerPorts(source: SessionRowFleetSource): SessionRowFleetPorts {
+  return {
+    mode: "session-row-release", manifest: source.manifest, approvedManifestDigest: source.approvedManifestDigest,
+    now: () => source.now ? source.now() : performance.now(),
+    readConfig: () => source.readConfig(),
+    async observe(machine, probe) {
+      const { machineId, peer: enrolled } = machine;
+      const unrevoked = () => !enrolled || source.isRevoked(machineId) === false;
+      if (!unrevoked() || probe.signal.aborted) return null;
+      const peer = enrolled ? await source.transport.resolve(enrolled, { timeoutMs: probe.timeoutMs, signal: probe.signal }) : null;
+      if (!isDeepStrictEqual(peer, enrolled) || !unrevoked() || probe.signal.aborted) return null;
+      const observation = await source.observe({ ...probe, machineId, peer });
+      if (!observation) return null;
+      return { ...observation, peer, isCurrent: () => unrevoked() && observation.isCurrent() };
+    },
+  };
+}
+
+/** Enable uses one legacy snapshot per peer. Release checks use a new proof source for each round. */
+export function compatibleConsumerPorts(source: SessionRowFleetSource): SessionRowFleetPorts;
+export function compatibleConsumerPorts(root: string, config: RoamConfig, transport: Transport, bundleUrl?: URL, hubPlistDir?: string | null): DiagnosticPorts;
+export function compatibleConsumerPorts(...args: [SessionRowFleetSource] | [string, RoamConfig, Transport, URL?, (string | null)?]): DiagnosticPorts | SessionRowFleetPorts {
+  if (args.length === 1) return releaseConsumerPorts(args[0]);
+  const [root, config, transport, bundleUrl, hubPlistDir] = args;
   const local = createLocalDiagnosticPorts(root, [], bundleUrl, hubPlistDir);
   const cache = new Map<string, Promise<ConsumerSnapshot>>();
   function snapshot(peer: Peer): Promise<ConsumerSnapshot> {

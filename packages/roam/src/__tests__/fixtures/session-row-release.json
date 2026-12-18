@@ -1,0 +1,1582 @@
+{
+  "revision": "B-P-v1.1",
+  "context": {
+    "role": "box",
+    "enabled": true,
+    "hubMachineId": "00000000-0000-4000-8000-000000000001",
+    "machineId": "00000000-0000-4000-8000-000000000002",
+    "authenticatedCaller": "00000000-0000-4000-8000-000000000001",
+    "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+    "sessionRowReleaseV1": 1,
+    "compatible": true,
+    "freshAuthority": true,
+    "handlerBound": true,
+    "home": {
+      "sessionId": "session-fixture",
+      "machineId": "00000000-0000-4000-8000-000000000002",
+      "homeEpoch": 7,
+      "moveId": "v0-00000000-0000-4000-8000-000000000006"
+    },
+    "linkedStores": [
+      {
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "storeKey": "worktree:fixture:main",
+        "streamId": "00000000-0000-4000-8000-000000000012",
+        "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+      },
+      {
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "storeKey": "repo:fixture",
+        "streamId": "00000000-0000-4000-8000-000000000022",
+        "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+      }
+    ],
+    "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79"
+  },
+  "requests": {
+    "seed0": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-f2389d11c90f04aaad05ab115eaad9dc415451e6fcab1ea48396688ce9e54b10",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+          },
+          "request": {
+            "action": "seed-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "home": {
+              "sessionId": "session-fixture",
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "homeEpoch": 7,
+              "moveId": "v0-00000000-0000-4000-8000-000000000006"
+            },
+            "seedCut": {
+              "source": {
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "storeKey": "worktree:fixture:main",
+                "streamId": "00000000-0000-4000-8000-000000000012",
+                "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+              },
+              "through": 21,
+              "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+            },
+            "ownerProofDigest": "775a86e9ee9cc4fe9ce5cea9631d8b7dcad0a83c5929cb10bb2ff4fd3b5b0998",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000032",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "f2389d11c90f04aaad05ab115eaad9dc415451e6fcab1ea48396688ce9e54b10"
+        }
+      }
+    },
+    "seed1": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-e1895ca2552aefa118c321af5503380780fcd4187424777e1d6cdbc6afce6933",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+          },
+          "request": {
+            "action": "seed-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "home": {
+              "sessionId": "session-fixture",
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "homeEpoch": 7,
+              "moveId": "v0-00000000-0000-4000-8000-000000000006"
+            },
+            "seedCut": {
+              "source": {
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "storeKey": "worktree:fixture:main",
+                "streamId": "00000000-0000-4000-8000-000000000012",
+                "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+              },
+              "through": 21,
+              "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+            },
+            "ownerProofDigest": "775a86e9ee9cc4fe9ce5cea9631d8b7dcad0a83c5929cb10bb2ff4fd3b5b0998",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000032",
+              "index": 1,
+              "previousReceiptDigest": "accf2fe9f58d5929bd86130172ad8444ccc2064eda75fd873f432f604bee00fd"
+            }
+          },
+          "requestDigest": "e1895ca2552aefa118c321af5503380780fcd4187424777e1d6cdbc6afce6933"
+        }
+      }
+    },
+    "prepare": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-be84a6297168ce1eaa37dc395f2d194a6736db3f27e38b9e395f4fa80d8c53e1",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+          },
+          "request": {
+            "action": "prepare-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000031",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "be84a6297168ce1eaa37dc395f2d194a6736db3f27e38b9e395f4fa80d8c53e1"
+        }
+      }
+    },
+    "deactivate": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-dbc4035aa3222338c49e4a5f1b0fa64baee1b0869e3d00765a5f3c3106a13378",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000005",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+          },
+          "request": {
+            "action": "deactivate-store",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000033",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "dbc4035aa3222338c49e4a5f1b0fa64baee1b0869e3d00765a5f3c3106a13378"
+        }
+      }
+    },
+    "inspect": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "repo:fixture",
+            "streamId": "00000000-0000-4000-8000-000000000022",
+            "instanceDigest": null
+          },
+          "request": {
+            "action": "inspect-backfill",
+            "basis": {
+              "scope": {
+                "kind": "session",
+                "home": {
+                  "sessionId": "session-fixture",
+                  "machineId": "00000000-0000-4000-8000-000000000002",
+                  "homeEpoch": 7,
+                  "moveId": "v0-00000000-0000-4000-8000-000000000006"
+                },
+                "departureDigest": "45f94e36ccc0101bc7d3828bb5379e2d8bf817f18f91d24d06aaae646e53c23a"
+              },
+              "sourceCut": {
+                "source": {
+                  "machineId": "00000000-0000-4000-8000-000000000001",
+                  "storeKey": "repo:fixture",
+                  "streamId": "00000000-0000-4000-8000-000000000021",
+                  "instanceDigest": "4b41969c599202a38d368876a79a2f553d015c6392f8df0dfc8d1b7571bfcc35"
+                },
+                "through": 12,
+                "projectionDigest": "d84e21b0757c720db7561ddbc7ba8d45cedeff334c0276122209d11c4d0342b1"
+              }
+            },
+            "page": {
+              "family": "conversation",
+              "after": null,
+              "limit": 16
+            },
+            "undo": {
+              "entryId": "00000000-0000-4000-8000-000000000008",
+              "format": 2,
+              "sha256": "e80ca007bd4140a6d8c051448fd3bb93825a8040aea69e80760941658ef526b1"
+            }
+          },
+          "requestDigest": "def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75"
+        }
+      }
+    },
+    "backup": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-998d5fb34696826d2495c12d547c71f02d1a73d7f85d4d76a76f964b9ce28792",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "repo:fixture",
+            "streamId": "00000000-0000-4000-8000-000000000022",
+            "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+          },
+          "request": {
+            "action": "backup-backfill",
+            "basis": {
+              "scope": {
+                "kind": "session",
+                "home": {
+                  "sessionId": "session-fixture",
+                  "machineId": "00000000-0000-4000-8000-000000000002",
+                  "homeEpoch": 7,
+                  "moveId": "v0-00000000-0000-4000-8000-000000000006"
+                },
+                "departureDigest": "45f94e36ccc0101bc7d3828bb5379e2d8bf817f18f91d24d06aaae646e53c23a"
+              },
+              "sourceCut": {
+                "source": {
+                  "machineId": "00000000-0000-4000-8000-000000000001",
+                  "storeKey": "repo:fixture",
+                  "streamId": "00000000-0000-4000-8000-000000000021",
+                  "instanceDigest": "4b41969c599202a38d368876a79a2f553d015c6392f8df0dfc8d1b7571bfcc35"
+                },
+                "through": 12,
+                "projectionDigest": "d84e21b0757c720db7561ddbc7ba8d45cedeff334c0276122209d11c4d0342b1"
+              }
+            },
+            "planDigest": "cd2e45ddb18c9e30fc1ece9e426feeeb173d3b47557a35807c1e4e1a5e7fd47e",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000041",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "998d5fb34696826d2495c12d547c71f02d1a73d7f85d4d76a76f964b9ce28792"
+        }
+      }
+    },
+    "restore": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-653f6f2f5bdc61f1b27ee9c666922e5d9463d6b6f008b3461eb2817449dabcf3",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "repo:fixture",
+            "streamId": "00000000-0000-4000-8000-000000000022",
+            "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+          },
+          "request": {
+            "action": "restore-backfill",
+            "basis": {
+              "scope": {
+                "kind": "session",
+                "home": {
+                  "sessionId": "session-fixture",
+                  "machineId": "00000000-0000-4000-8000-000000000002",
+                  "homeEpoch": 7,
+                  "moveId": "v0-00000000-0000-4000-8000-000000000006"
+                },
+                "departureDigest": "45f94e36ccc0101bc7d3828bb5379e2d8bf817f18f91d24d06aaae646e53c23a"
+              },
+              "sourceCut": {
+                "source": {
+                  "machineId": "00000000-0000-4000-8000-000000000001",
+                  "storeKey": "repo:fixture",
+                  "streamId": "00000000-0000-4000-8000-000000000021",
+                  "instanceDigest": "4b41969c599202a38d368876a79a2f553d015c6392f8df0dfc8d1b7571bfcc35"
+                },
+                "through": 12,
+                "projectionDigest": "d84e21b0757c720db7561ddbc7ba8d45cedeff334c0276122209d11c4d0342b1"
+              }
+            },
+            "planDigest": "cd2e45ddb18c9e30fc1ece9e426feeeb173d3b47557a35807c1e4e1a5e7fd47e",
+            "backupReceiptDigest": "554194e72260fa98671f519c37d6233c4bfe32c1ba90c699d0e5df04b7604763",
+            "inputDigest": "1359cf978a641d2d988b7654483598e03d41091b399ccb61b76e8136b0ab00f6",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000043",
+              "index": 0,
+              "previousReceiptDigest": null
+            },
+            "frame": {
+              "family": "conversation",
+              "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "page": {
+                "after": 3,
+                "through": 4,
+                "rows": [
+                  {
+                    "type": "message",
+                    "seq": 4,
+                    "row_key": "2026-01-01T00:00:00.000Z:fixture:0",
+                    "session_id": "session-fixture",
+                    "entry_at": "2026-01-01T00:00:00.000Z",
+                    "entry_id": "fixture",
+                    "part": 0,
+                    "kind": "user",
+                    "label": null,
+                    "text": "Synthetic replay example"
+                  }
+                ]
+              }
+            }
+          },
+          "requestDigest": "653f6f2f5bdc61f1b27ee9c666922e5d9463d6b6f008b3461eb2817449dabcf3"
+        }
+      }
+    },
+    "verify": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-36f2c24879d0e6a86270f592371e84cf723cd8284585f715a05b2781be850577",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "repo:fixture",
+            "streamId": "00000000-0000-4000-8000-000000000022",
+            "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+          },
+          "request": {
+            "action": "verify-backfill",
+            "basis": {
+              "scope": {
+                "kind": "session",
+                "home": {
+                  "sessionId": "session-fixture",
+                  "machineId": "00000000-0000-4000-8000-000000000002",
+                  "homeEpoch": 7,
+                  "moveId": "v0-00000000-0000-4000-8000-000000000006"
+                },
+                "departureDigest": "45f94e36ccc0101bc7d3828bb5379e2d8bf817f18f91d24d06aaae646e53c23a"
+              },
+              "sourceCut": {
+                "source": {
+                  "machineId": "00000000-0000-4000-8000-000000000001",
+                  "storeKey": "repo:fixture",
+                  "streamId": "00000000-0000-4000-8000-000000000021",
+                  "instanceDigest": "4b41969c599202a38d368876a79a2f553d015c6392f8df0dfc8d1b7571bfcc35"
+                },
+                "through": 12,
+                "projectionDigest": "d84e21b0757c720db7561ddbc7ba8d45cedeff334c0276122209d11c4d0342b1"
+              }
+            },
+            "planDigest": "cd2e45ddb18c9e30fc1ece9e426feeeb173d3b47557a35807c1e4e1a5e7fd47e",
+            "activationDigest": null,
+            "expectedReceiptSetDigest": "43d8e0796e5e5c15a6ec6f4b2eb8c536c1c40477bee90fd197d81ac1eb24c181",
+            "page": {
+              "family": "conversation",
+              "after": null,
+              "limit": 16
+            }
+          },
+          "requestDigest": "36f2c24879d0e6a86270f592371e84cf723cd8284585f715a05b2781be850577"
+        }
+      }
+    },
+    "wrongMachine": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-f2389d11c90f04aaad05ab115eaad9dc415451e6fcab1ea48396688ce9e54b10",
+        "machineId": "00000000-0000-4000-8000-000000000003",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+          },
+          "request": {
+            "action": "seed-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "home": {
+              "sessionId": "session-fixture",
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "homeEpoch": 7,
+              "moveId": "v0-00000000-0000-4000-8000-000000000006"
+            },
+            "seedCut": {
+              "source": {
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "storeKey": "worktree:fixture:main",
+                "streamId": "00000000-0000-4000-8000-000000000012",
+                "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+              },
+              "through": 21,
+              "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+            },
+            "ownerProofDigest": "775a86e9ee9cc4fe9ce5cea9631d8b7dcad0a83c5929cb10bb2ff4fd3b5b0998",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000032",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "f2389d11c90f04aaad05ab115eaad9dc415451e6fcab1ea48396688ce9e54b10"
+        }
+      }
+    },
+    "wrongStore": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-385a6ef7f353e3c43049739efffe765804382a83e655818c4c7bc02350fcae79",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:other",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "fad7631ad62bfbc11dfcbbed337d16526016994ea45750952beb6ba21b2548c0"
+          },
+          "request": {
+            "action": "seed-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "home": {
+              "sessionId": "session-fixture",
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "homeEpoch": 7,
+              "moveId": "v0-00000000-0000-4000-8000-000000000006"
+            },
+            "seedCut": {
+              "source": {
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "storeKey": "worktree:fixture:other",
+                "streamId": "00000000-0000-4000-8000-000000000012",
+                "instanceDigest": "fad7631ad62bfbc11dfcbbed337d16526016994ea45750952beb6ba21b2548c0"
+              },
+              "through": 21,
+              "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+            },
+            "ownerProofDigest": "775a86e9ee9cc4fe9ce5cea9631d8b7dcad0a83c5929cb10bb2ff4fd3b5b0998",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000032",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "385a6ef7f353e3c43049739efffe765804382a83e655818c4c7bc02350fcae79"
+        }
+      }
+    },
+    "wrongStream": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-8f691d4c78e98fc45639d592fdfdca0d70bcc60628f20593f6974ba2de2d629f",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000013",
+            "instanceDigest": "5ccf77038ff65c125674cfcf8e0f7360f5103de2a9d5aacb40de852b72c40c82"
+          },
+          "request": {
+            "action": "seed-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "home": {
+              "sessionId": "session-fixture",
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "homeEpoch": 7,
+              "moveId": "v0-00000000-0000-4000-8000-000000000006"
+            },
+            "seedCut": {
+              "source": {
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "storeKey": "worktree:fixture:main",
+                "streamId": "00000000-0000-4000-8000-000000000013",
+                "instanceDigest": "5ccf77038ff65c125674cfcf8e0f7360f5103de2a9d5aacb40de852b72c40c82"
+              },
+              "through": 21,
+              "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+            },
+            "ownerProofDigest": "775a86e9ee9cc4fe9ce5cea9631d8b7dcad0a83c5929cb10bb2ff4fd3b5b0998",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000032",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "8f691d4c78e98fc45639d592fdfdca0d70bcc60628f20593f6974ba2de2d629f"
+        }
+      }
+    },
+    "wrongInstance": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-cc14f7c542f7646cd54c8817dcaf1fb6b0a39e165c810a7f075565f9f7fc795a",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "e61dbbd3c08b835cc7f7925f6ba9f53f0249aee9d562255120cedd5e47b822f5"
+          },
+          "request": {
+            "action": "seed-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "home": {
+              "sessionId": "session-fixture",
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "homeEpoch": 7,
+              "moveId": "v0-00000000-0000-4000-8000-000000000006"
+            },
+            "seedCut": {
+              "source": {
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "storeKey": "worktree:fixture:main",
+                "streamId": "00000000-0000-4000-8000-000000000012",
+                "instanceDigest": "e61dbbd3c08b835cc7f7925f6ba9f53f0249aee9d562255120cedd5e47b822f5"
+              },
+              "through": 21,
+              "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+            },
+            "ownerProofDigest": "775a86e9ee9cc4fe9ce5cea9631d8b7dcad0a83c5929cb10bb2ff4fd3b5b0998",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000032",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "cc14f7c542f7646cd54c8817dcaf1fb6b0a39e165c810a7f075565f9f7fc795a"
+        }
+      }
+    },
+    "wrongEpoch": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-a0402f81579be3f37922371fcd676531869a5784c45c644e4f4264a61c584d3e",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+          },
+          "request": {
+            "action": "seed-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "home": {
+              "sessionId": "session-fixture",
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "homeEpoch": 8,
+              "moveId": "v0-00000000-0000-4000-8000-000000000006"
+            },
+            "seedCut": {
+              "source": {
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "storeKey": "worktree:fixture:main",
+                "streamId": "00000000-0000-4000-8000-000000000012",
+                "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+              },
+              "through": 21,
+              "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+            },
+            "ownerProofDigest": "775a86e9ee9cc4fe9ce5cea9631d8b7dcad0a83c5929cb10bb2ff4fd3b5b0998",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000032",
+              "index": 0,
+              "previousReceiptDigest": null
+            }
+          },
+          "requestDigest": "a0402f81579be3f37922371fcd676531869a5784c45c644e4f4264a61c584d3e"
+        }
+      }
+    },
+    "wrongPredecessor": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-c1ca006e54cc72b2bf94a37a96a735d0464dce0d2ce73370e27a1aea657c9410",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "worktree:fixture:main",
+            "streamId": "00000000-0000-4000-8000-000000000012",
+            "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+          },
+          "request": {
+            "action": "seed-store",
+            "phase": "apply",
+            "activationDigest": "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+            "prepareReceiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79",
+            "home": {
+              "sessionId": "session-fixture",
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "homeEpoch": 7,
+              "moveId": "v0-00000000-0000-4000-8000-000000000006"
+            },
+            "seedCut": {
+              "source": {
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "storeKey": "worktree:fixture:main",
+                "streamId": "00000000-0000-4000-8000-000000000012",
+                "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+              },
+              "through": 21,
+              "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+            },
+            "ownerProofDigest": "775a86e9ee9cc4fe9ce5cea9631d8b7dcad0a83c5929cb10bb2ff4fd3b5b0998",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000032",
+              "index": 1,
+              "previousReceiptDigest": "5d63e824ec019b2913c668444735b4dbfae5187495f3ea54c74721d8ab615156"
+            }
+          },
+          "requestDigest": "c1ca006e54cc72b2bf94a37a96a735d0464dce0d2ce73370e27a1aea657c9410"
+        }
+      }
+    },
+    "changedRestoreStep": {
+      "version": 1,
+      "kind": "data",
+      "operation": {
+        "kind": "session-row-release",
+        "id": "p-25232ee7e9f33705598a94a3e8a0383692bc738eede6b8fbf1e668e1d17e2b3a",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "expectedEpoch": null,
+        "args": {
+          "version": 1,
+          "hubMachineId": "00000000-0000-4000-8000-000000000001",
+          "manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+          "releaseId": "00000000-0000-4000-8000-000000000004",
+          "target": {
+            "machineId": "00000000-0000-4000-8000-000000000002",
+            "storeKey": "repo:fixture",
+            "streamId": "00000000-0000-4000-8000-000000000022",
+            "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+          },
+          "request": {
+            "action": "restore-backfill",
+            "basis": {
+              "scope": {
+                "kind": "session",
+                "home": {
+                  "sessionId": "session-fixture",
+                  "machineId": "00000000-0000-4000-8000-000000000002",
+                  "homeEpoch": 7,
+                  "moveId": "v0-00000000-0000-4000-8000-000000000006"
+                },
+                "departureDigest": "45f94e36ccc0101bc7d3828bb5379e2d8bf817f18f91d24d06aaae646e53c23a"
+              },
+              "sourceCut": {
+                "source": {
+                  "machineId": "00000000-0000-4000-8000-000000000001",
+                  "storeKey": "repo:fixture",
+                  "streamId": "00000000-0000-4000-8000-000000000021",
+                  "instanceDigest": "4b41969c599202a38d368876a79a2f553d015c6392f8df0dfc8d1b7571bfcc35"
+                },
+                "through": 12,
+                "projectionDigest": "d84e21b0757c720db7561ddbc7ba8d45cedeff334c0276122209d11c4d0342b1"
+              }
+            },
+            "planDigest": "cd2e45ddb18c9e30fc1ece9e426feeeb173d3b47557a35807c1e4e1a5e7fd47e",
+            "backupReceiptDigest": "554194e72260fa98671f519c37d6233c4bfe32c1ba90c699d0e5df04b7604763",
+            "inputDigest": "12171c587faf87715965fe8eb5fc1519846916a1a0437ef41d672ec24f533a21",
+            "step": {
+              "workId": "00000000-0000-4000-8000-000000000043",
+              "index": 0,
+              "previousReceiptDigest": null
+            },
+            "frame": {
+              "family": "conversation",
+              "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "page": {
+                "after": 3,
+                "through": 4,
+                "rows": [
+                  {
+                    "type": "message",
+                    "seq": 4,
+                    "row_key": "2026-01-01T00:00:00.000Z:fixture:0",
+                    "session_id": "session-fixture",
+                    "entry_at": "2026-01-01T00:00:00.000Z",
+                    "entry_id": "fixture",
+                    "part": 0,
+                    "kind": "user",
+                    "label": null,
+                    "text": "Synthetic changed payload"
+                  }
+                ]
+              }
+            }
+          },
+          "requestDigest": "25232ee7e9f33705598a94a3e8a0383692bc738eede6b8fbf1e668e1d17e2b3a"
+        }
+      }
+    }
+  },
+  "replies": {
+    "seed0": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-f2389d11c90f04aaad05ab115eaad9dc415451e6fcab1ea48396688ce9e54b10",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "seed-store",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "worktree:fixture:main",
+              "streamId": "00000000-0000-4000-8000-000000000012",
+              "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+            },
+            "requestDigest": "f2389d11c90f04aaad05ab115eaad9dc415451e6fcab1ea48396688ce9e54b10",
+            "workId": "00000000-0000-4000-8000-000000000032",
+            "index": 0,
+            "previousReceiptDigest": null,
+            "status": "progress",
+            "boundary": {
+              "family": "decisions",
+              "through": 1,
+              "committedRows": 1
+            },
+            "proof": {
+              "home": {
+                "sessionId": "session-fixture",
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "homeEpoch": 7,
+                "moveId": "v0-00000000-0000-4000-8000-000000000006"
+              },
+              "sourceCut": {
+                "source": {
+                  "machineId": "00000000-0000-4000-8000-000000000002",
+                  "storeKey": "worktree:fixture:main",
+                  "streamId": "00000000-0000-4000-8000-000000000012",
+                  "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+                },
+                "through": 21,
+                "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+              },
+              "seedDigest": "11ca61d99c124f6612df74df87afd83f322ed0afba400b8854485062cb1b0a27"
+            },
+            "receiptDigest": "accf2fe9f58d5929bd86130172ad8444ccc2064eda75fd873f432f604bee00fd"
+          }
+        }
+      }
+    },
+    "seed1": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-e1895ca2552aefa118c321af5503380780fcd4187424777e1d6cdbc6afce6933",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "seed-store",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "worktree:fixture:main",
+              "streamId": "00000000-0000-4000-8000-000000000012",
+              "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+            },
+            "requestDigest": "e1895ca2552aefa118c321af5503380780fcd4187424777e1d6cdbc6afce6933",
+            "workId": "00000000-0000-4000-8000-000000000032",
+            "index": 1,
+            "previousReceiptDigest": "accf2fe9f58d5929bd86130172ad8444ccc2064eda75fd873f432f604bee00fd",
+            "status": "complete",
+            "boundary": {
+              "family": "status_pull_requests",
+              "through": "github:example/repo/42",
+              "committedRows": 2
+            },
+            "proof": {
+              "home": {
+                "sessionId": "session-fixture",
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "homeEpoch": 7,
+                "moveId": "v0-00000000-0000-4000-8000-000000000006"
+              },
+              "sourceCut": {
+                "source": {
+                  "machineId": "00000000-0000-4000-8000-000000000002",
+                  "storeKey": "worktree:fixture:main",
+                  "streamId": "00000000-0000-4000-8000-000000000012",
+                  "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+                },
+                "through": 21,
+                "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+              },
+              "seedDigest": "1637b19e4e7e64324eca9f22f66790835289ed4291bff60e0604d5ba31ae0c0c"
+            },
+            "receiptDigest": "ff8b86d7620a3706662a66afb0352015e4f96b3b6dd9dbf5cccba06a52bcb2c7"
+          }
+        }
+      }
+    },
+    "prepare": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-be84a6297168ce1eaa37dc395f2d194a6736db3f27e38b9e395f4fa80d8c53e1",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "prepare-store",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "worktree:fixture:main",
+              "streamId": "00000000-0000-4000-8000-000000000012",
+              "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+            },
+            "requestDigest": "be84a6297168ce1eaa37dc395f2d194a6736db3f27e38b9e395f4fa80d8c53e1",
+            "workId": "00000000-0000-4000-8000-000000000031",
+            "index": 0,
+            "previousReceiptDigest": null,
+            "status": "complete",
+            "proof": {
+              "layoutDigest": "65446a8bcef4926b866cf3efa9a399896c16d177c78170388c5936836f5c0290",
+              "optionalGroupDigest": "cc78e228c7839d0b4562a3175ebc39ff7460bfc6ffbae74dbe13e636f51c0fd5",
+              "legacyStartupIndexDigest": "12d614a893000cbcc873d9afb29b78e8e9fe36ab7a0ace0da19406ee2e66663d",
+              "sessionRowsStartupIndexDigest": "97636e5df96c139e6fdfe2e86cd4ae55005d80b9d2c6caa9cbf01e2b4686dd9e"
+            },
+            "receiptDigest": "f09770a940efaa4f9ef0a0555cc19ffe830be0fb9183e6b7fa26bb036c3a1d79"
+          }
+        }
+      }
+    },
+    "deactivate": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-dbc4035aa3222338c49e4a5f1b0fa64baee1b0869e3d00765a5f3c3106a13378",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "deactivate-store",
+            "releaseId": "00000000-0000-4000-8000-000000000005",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "worktree:fixture:main",
+              "streamId": "00000000-0000-4000-8000-000000000012",
+              "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+            },
+            "requestDigest": "dbc4035aa3222338c49e4a5f1b0fa64baee1b0869e3d00765a5f3c3106a13378",
+            "workId": "00000000-0000-4000-8000-000000000033",
+            "index": 0,
+            "previousReceiptDigest": null,
+            "status": "complete",
+            "proof": {
+              "layoutDigest": "41d77f2a67ce9d15b3086558652dec541c1b56a88bffa98fe84f07ecd27cc4d2",
+              "optionalGroupDigest": null,
+              "legacyStartupIndexDigest": "12d614a893000cbcc873d9afb29b78e8e9fe36ab7a0ace0da19406ee2e66663d",
+              "sessionRowsStartupIndexDigest": "97636e5df96c139e6fdfe2e86cd4ae55005d80b9d2c6caa9cbf01e2b4686dd9e"
+            },
+            "receiptDigest": "ef18edc64cd47ac398a35bff062729d0d9313f971fd6b34e3568899642f1502b"
+          }
+        }
+      }
+    },
+    "inspect": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "inspect-backfill",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "repo:fixture",
+              "streamId": "00000000-0000-4000-8000-000000000022",
+              "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+            },
+            "requestDigest": "def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75",
+            "status": "observed",
+            "proof": {
+              "departureProofDigest": "45f94e36ccc0101bc7d3828bb5379e2d8bf817f18f91d24d06aaae646e53c23a",
+              "schemaDigest": "29170a454e54b7e559e6afa3543bc28b13743e1fc3aa70b1f93e0a44d9632d33",
+              "projectionDigest": "e260a321bb60264ac0f3ff3a7df7383140e8bd3854d27d20f896db1f3863d123",
+              "feed": {
+                "sourceStream": "00000000-0000-4000-8000-000000000021",
+                "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "cursor": 3,
+                "head": 4,
+                "collision": null
+              },
+              "items": [
+                {
+                  "keyDigest": "64fdc1863b89850dd0592bc7ba2c9c7473d19f45d6bb9f924c97b8d188c311c8",
+                  "ordinal": 4,
+                  "rowFingerprint": "4675dab2532a8b3935d808e37b5c2ae6fed252a182584d8171abe279169051be",
+                  "state": "present",
+                  "evidence": "undo-2"
+                }
+              ],
+              "nextAfter": null,
+              "undo": {
+                "entryId": "00000000-0000-4000-8000-000000000008",
+                "format": 2,
+                "sha256": "e80ca007bd4140a6d8c051448fd3bb93825a8040aea69e80760941658ef526b1",
+                "through": 1,
+                "tail": "sql-proved"
+              }
+            }
+          }
+        }
+      }
+    },
+    "backup": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-998d5fb34696826d2495c12d547c71f02d1a73d7f85d4d76a76f964b9ce28792",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "backup-backfill",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "repo:fixture",
+              "streamId": "00000000-0000-4000-8000-000000000022",
+              "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+            },
+            "requestDigest": "998d5fb34696826d2495c12d547c71f02d1a73d7f85d4d76a76f964b9ce28792",
+            "workId": "00000000-0000-4000-8000-000000000041",
+            "index": 0,
+            "previousReceiptDigest": null,
+            "status": "complete",
+            "proof": {
+              "backupId": "00000000-0000-4000-8000-000000000042",
+              "bytes": 4096,
+              "sha256": "fd74960e2b09fee91f958b58281f6fc24b21298850188a97d26ad2d786de9e8f"
+            },
+            "receiptDigest": "554194e72260fa98671f519c37d6233c4bfe32c1ba90c699d0e5df04b7604763"
+          }
+        }
+      }
+    },
+    "restore": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-653f6f2f5bdc61f1b27ee9c666922e5d9463d6b6f008b3461eb2817449dabcf3",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "restore-backfill",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "repo:fixture",
+              "streamId": "00000000-0000-4000-8000-000000000022",
+              "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+            },
+            "requestDigest": "653f6f2f5bdc61f1b27ee9c666922e5d9463d6b6f008b3461eb2817449dabcf3",
+            "workId": "00000000-0000-4000-8000-000000000043",
+            "index": 0,
+            "previousReceiptDigest": null,
+            "status": "complete",
+            "boundary": {
+              "family": "conversation",
+              "through": 4,
+              "committedRows": 1
+            },
+            "proof": {
+              "planDigest": "cd2e45ddb18c9e30fc1ece9e426feeeb173d3b47557a35807c1e4e1a5e7fd47e",
+              "inputDigest": "1359cf978a641d2d988b7654483598e03d41091b399ccb61b76e8136b0ab00f6",
+              "readBackDigest": "edc59606e1e4959336b69d17438fe9555fd349a1da9b03e884c4baf715c837d5"
+            },
+            "receiptDigest": "d02b45b2c430461d09f508d31281c332f72eed933872dab7e43d09b6efe3178b"
+          }
+        }
+      }
+    },
+    "verify": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-36f2c24879d0e6a86270f592371e84cf723cd8284585f715a05b2781be850577",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "verify-backfill",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "repo:fixture",
+              "streamId": "00000000-0000-4000-8000-000000000022",
+              "instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+            },
+            "requestDigest": "36f2c24879d0e6a86270f592371e84cf723cd8284585f715a05b2781be850577",
+            "status": "observed",
+            "proof": {
+              "planDigest": "cd2e45ddb18c9e30fc1ece9e426feeeb173d3b47557a35807c1e4e1a5e7fd47e",
+              "receiptSetDigest": "43d8e0796e5e5c15a6ec6f4b2eb8c536c1c40477bee90fd197d81ac1eb24c181",
+              "readBackDigest": "edc59606e1e4959336b69d17438fe9555fd349a1da9b03e884c4baf715c837d5",
+              "keysDigest": "744c668567ef09b23564164aba881e67c9408477bf28704006ae7619d8c1dcaf",
+              "ftsDigest": "e6fe2ba8010d6a73a37b73c4ff2239aca312b1ce0929f07039375cc203730646",
+              "aroundDigest": "d95ac6f87a07875592b6c9d89881be73c5f267c303bb926b301674ca5f94d9ba",
+              "statusOrderDigest": null,
+              "deliveryDigest": null,
+              "prMembershipDigest": null,
+              "nextAfter": null
+            }
+          }
+        }
+      }
+    },
+    "wrongStream": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-f2389d11c90f04aaad05ab115eaad9dc415451e6fcab1ea48396688ce9e54b10",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "seed-store",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "worktree:fixture:main",
+              "streamId": "00000000-0000-4000-8000-000000000013",
+              "instanceDigest": "5ccf77038ff65c125674cfcf8e0f7360f5103de2a9d5aacb40de852b72c40c82"
+            },
+            "requestDigest": "f2389d11c90f04aaad05ab115eaad9dc415451e6fcab1ea48396688ce9e54b10",
+            "workId": "00000000-0000-4000-8000-000000000032",
+            "index": 0,
+            "previousReceiptDigest": null,
+            "status": "progress",
+            "boundary": {
+              "family": "decisions",
+              "through": 1,
+              "committedRows": 1
+            },
+            "proof": {
+              "home": {
+                "sessionId": "session-fixture",
+                "machineId": "00000000-0000-4000-8000-000000000002",
+                "homeEpoch": 7,
+                "moveId": "v0-00000000-0000-4000-8000-000000000006"
+              },
+              "sourceCut": {
+                "source": {
+                  "machineId": "00000000-0000-4000-8000-000000000002",
+                  "storeKey": "worktree:fixture:main",
+                  "streamId": "00000000-0000-4000-8000-000000000012",
+                  "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+                },
+                "through": 21,
+                "projectionDigest": "569fc42473e1b9e0a2a289422c01acdf625decc5c71c40e6768cc9be58a711fb"
+              },
+              "seedDigest": "11ca61d99c124f6612df74df87afd83f322ed0afba400b8854485062cb1b0a27"
+            },
+            "receiptDigest": "fb19f4c4de93ecdd7e9d3d21d136b5ebe5f98af23114a44c2fc7267e62345d59"
+          }
+        }
+      }
+    },
+    "feedHeld": {
+      "ok": true,
+      "value": {
+        "version": 1,
+        "outcome": {
+          "code": 0,
+          "reason": "session-row-release",
+          "operationId": "p-def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75",
+          "home": null,
+          "epoch": null,
+          "repairCommand": null,
+          "value": {
+            "version": 1,
+            "action": "inspect-backfill",
+            "releaseId": "00000000-0000-4000-8000-000000000004",
+            "target": {
+              "machineId": "00000000-0000-4000-8000-000000000002",
+              "storeKey": "repo:fixture",
+              "streamId": "00000000-0000-4000-8000-000000000022"
+            },
+            "requestDigest": "def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75",
+            "status": "held",
+            "code": "feed-collision",
+            "lastReceiptDigest": null,
+            "feed": {
+              "sessionId": "session-fixture",
+              "cursor": 3,
+              "collisionSeq": 4
+            }
+          }
+        }
+      }
+    }
+  },
+  "fixtureRows": {
+    "decisionD1": {
+      "hubStore": {
+        "machineId": "00000000-0000-4000-8000-000000000001",
+        "storeKey": "worktree:fixture:main",
+        "streamId": "00000000-0000-4000-8000-000000000011",
+        "instanceDigest": "43bdf747aa0a71adbbfdda290dff603cef34107a1a4a74e1bb26751e0b26d1d3"
+      },
+      "ownerStore": {
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "storeKey": "worktree:fixture:main",
+        "streamId": "00000000-0000-4000-8000-000000000012",
+        "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+      },
+      "home": {
+        "sessionId": "session-fixture",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "homeEpoch": 7,
+        "moveId": "v0-00000000-0000-4000-8000-000000000006"
+      },
+      "displaced": {
+        "roam_key": "session-fixture/1",
+        "session_id": "session-fixture",
+        "number": 1,
+        "title": "Fixture choice",
+        "why": "Synthetic decision",
+        "question": "Which option?",
+        "options_json": "[{\"label\":\"A\",\"effect\":\"Choose A\"},{\"label\":\"B\",\"effect\":\"Choose B\"}]",
+        "recommended_json": null,
+        "multi_select": 0,
+        "waiting": 0,
+        "state": "answered",
+        "revision": 2,
+        "answer_json": "{\"kind\":\"options\",\"labels\":[\"A\"]}",
+        "note": null,
+        "withdraw_reason": null,
+        "created_at": 1,
+        "updated_at": 3,
+        "answer_seq": 1,
+        "answered_at": 3,
+        "delivered_at": 4
+      },
+      "winner": {
+        "roam_key": "session-fixture/1",
+        "session_id": "session-fixture",
+        "number": 1,
+        "title": "Fixture choice",
+        "why": "Synthetic decision",
+        "question": "Which option?",
+        "options_json": "[{\"label\":\"A\",\"effect\":\"Choose A\"},{\"label\":\"B\",\"effect\":\"Choose B\"}]",
+        "recommended_json": null,
+        "multi_select": 0,
+        "waiting": 0,
+        "state": "answered",
+        "revision": 2,
+        "answer_json": "{\"kind\":\"options\",\"labels\":[\"B\"]}",
+        "note": null,
+        "withdraw_reason": null,
+        "created_at": 1,
+        "updated_at": 3,
+        "answer_seq": 1,
+        "answered_at": 3,
+        "delivered_at": 4
+      },
+      "deliveryIdentity": {
+        "sessionId": "session-fixture",
+        "id": "D1",
+        "answerSeq": 1
+      },
+      "expected": "Hub receives B once. Its private archive retains A and D1:1. A destination-only archive is insufficient."
+    },
+    "feedPrefix": {
+      "exact": {
+        "type": "message",
+        "seq": 4,
+        "row_key": "2026-01-01T00:00:00.000Z:fixture:0",
+        "session_id": "session-fixture",
+        "entry_at": "2026-01-01T00:00:00.000Z",
+        "entry_id": "fixture",
+        "part": 0,
+        "kind": "user",
+        "label": null,
+        "text": "Synthetic replay example"
+      },
+      "divergent": {
+        "type": "message",
+        "seq": 4,
+        "row_key": "2026-01-01T00:00:00.000Z:fixture:0",
+        "session_id": "session-fixture",
+        "entry_at": "2026-01-01T00:00:00.000Z",
+        "entry_id": "fixture",
+        "part": 0,
+        "kind": "user",
+        "label": null,
+        "text": "Synthetic changed payload"
+      },
+      "feed": {
+        "sourceStream": "00000000-0000-4000-8000-000000000021",
+        "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "cursor": 3,
+        "head": 4,
+        "collision": null
+      },
+      "expected": "Exact row is adopted without a new FTS row. Divergence retains cursor 3 and holds at seq 4."
+    },
+    "contentOccurrences": {
+      "rows": [
+        {
+          "sourceIdentityDigest": "33bdcbee84f4f6a55a7ee60c5f1fc77465bc1f84d10bfec4b6b22cd409347f84",
+          "occurrence": 1,
+          "source": "restored:synthetic",
+          "hash": null,
+          "heading": null,
+          "chunk": "Identical synthetic chunk",
+          "is_code": 0,
+          "created_at": 1
+        },
+        {
+          "sourceIdentityDigest": "33bdcbee84f4f6a55a7ee60c5f1fc77465bc1f84d10bfec4b6b22cd409347f84",
+          "occurrence": 2,
+          "source": "restored:synthetic",
+          "hash": null,
+          "heading": null,
+          "chunk": "Identical synthetic chunk",
+          "is_code": 0,
+          "created_at": 1
+        }
+      ],
+      "expected": "Two proved occurrences with NULL paths and two correct FTS joins, never collapsed by payload equality."
+    },
+    "status": {
+      "matchingVersions": [
+        7,
+        8,
+        9,
+        10,
+        11
+      ],
+      "ownerVersionAfterExactAdoption": 12,
+      "provedShift": {
+        "fromVersion": 1,
+        "toVersion": 7,
+        "fingerprint": "5beccd5bfb942747737c0cdc2f239275366d9850043b3cd6e2b2feeb14fdf607"
+      },
+      "prunedVersion": 6
+    }
+  },
+  "cases": [
+    {
+      "name": "pinned-base-red",
+      "request": "seed0",
+      "expected": "Existing v0 data parser refuses unknown operation kind."
+    },
+    {
+      "name": "valid-enrolled",
+      "request": "seed0",
+      "reply": "seed0",
+      "expected": "Exactly one seed commit; matching store, stream, epoch, and progress receipt."
+    },
+    {
+      "name": "lost-reply-identical-retry",
+      "request": "seed0",
+      "reply": "seed0",
+      "expected": "Simulate crash after commit before reply; retry returns same receipt and no second effect."
+    },
+    {
+      "name": "proved-resume",
+      "request": "seed1",
+      "reply": "seed1",
+      "expected": "Accept exact predecessor, one new effect and completion."
+    },
+    {
+      "name": "wrongMachine",
+      "request": "wrongMachine",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongStore",
+      "request": "wrongStore",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongStream",
+      "request": "wrongStream",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongInstance",
+      "request": "wrongInstance",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongEpoch",
+      "request": "wrongEpoch",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongPredecessor",
+      "request": "wrongPredecessor",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "missing-capability",
+      "request": "seed0",
+      "contextOverride": {
+        "sessionRowReleaseV1": null
+      },
+      "expected": "Do not dispatch."
+    },
+    {
+      "name": "stale-authority",
+      "request": "seed0",
+      "contextOverride": {
+        "freshAuthority": false
+      },
+      "expected": "Do not dispatch."
+    },
+    {
+      "name": "incompatible-consumer",
+      "request": "seed0",
+      "contextOverride": {
+        "compatible": false
+      },
+      "expected": "Do not dispatch."
+    },
+    {
+      "name": "untrusted-caller",
+      "request": "seed0",
+      "contextOverride": {
+        "authenticatedCaller": "00000000-0000-4000-8000-000000000003"
+      },
+      "expected": "Caller ID in request does not authenticate sender."
+    },
+    {
+      "name": "unbound-production",
+      "request": "seed0",
+      "contextOverride": {
+        "handlerBound": false
+      },
+      "expected": "No core, target, or journal open."
+    },
+    {
+      "name": "same-step-conflict",
+      "request": "changedRestoreStep",
+      "contextOverride": {
+        "committedReply": "restore"
+      },
+      "expected": "Old receipt survives; changed same-step digest holds."
+    },
+    {
+      "name": "wrong-reply-stream",
+      "request": "seed0",
+      "reply": "wrongStream",
+      "expected": "Caller refuses a self-consistent receipt for another stream."
+    },
+    {
+      "name": "feed-collision",
+      "request": "inspect",
+      "reply": "feedHeld",
+      "expected": "No replay or cursor advance; scoped safe feed hold."
+    },
+    {
+      "name": "changed-departure",
+      "request": "restore",
+      "contextOverride": {
+        "departureDigest": "4cfbdb34532f35ddf5a44bcf78c6fa73781c0efce167dabfc896a752473e16bd"
+      },
+      "expected": "Hold before effect."
+    },
+    {
+      "name": "equal-count-changed-owner",
+      "request": "restore",
+      "contextOverride": {
+        "sourceProjectionDigest": "33c88387fbb2cb9e15a944a0579f56b8c822e8a20a56c7f40c2c1e71e644c1c8"
+      },
+      "expected": "Hold before effect."
+    },
+    {
+      "name": "offline-peer",
+      "contextOverride": {
+        "offline": "00000000-0000-4000-8000-000000000007"
+      },
+      "expected": "Later exact-eight gate holds before any restore, layout, seed, or transfer."
+    },
+    {
+      "name": "omitted-mac-pi",
+      "contextOverride": {
+        "missingKind": "top-level-pi"
+      },
+      "expected": "Later fleet proof refuses an incomplete census."
+    },
+    {
+      "name": "stale-supervisor",
+      "contextOverride": {
+        "installed": "P",
+        "loadedSupervisor": "N"
+      },
+      "expected": "Later fleet proof refuses a P pointer with loaded N."
+    }
+  ]
+}

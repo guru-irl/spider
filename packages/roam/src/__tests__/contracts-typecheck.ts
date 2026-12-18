@@ -6,7 +6,7 @@ import type {
   AgentPorts, ArtifactManifest, BootstrapPeer, CallOptions, Clock, DestinationObservation, Diagnostic, FreezeAck, GitPorts,
   HostIntent, HubPorts, IntercomConfig, IntercomMovePorts, Journal, Limits, MoveCheck, MovePorts, MoveRequest, MoveResult, MoveRefusal, MoveRefusalCode, MoveOutcome, MoveSessionOutcome, ValidatedBlockerId, Operation, Outcome,
   PaneTarget, PaneActionOutcome, WorkspaceRestore, Peer, PlacementPort, PreparedMove, PreparedWorkspace, RecoveryPort, RoamConfig, SessionManifest,
-  StorePort, SyncService, Transport, WorkspaceSnapshot,
+  SessionRowReleaseArgs, SessionRowReleasePort, SessionRowReleaseResult, StorePort, SyncService, Transport, WorkspaceSnapshot,
 } from "@spider/roam/contracts";
 import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "../move-store-cuts";
 import type { BootstrapOptions, Inventory } from "@spider/roam/provision-contracts";
@@ -62,7 +62,9 @@ type _AgentPorts = Assert<Equal<AgentPorts, {
   beforeApply?(): Promise<void>;
   openStore(key: StoreKey): { db: Db; effects: ReplicaEffects; policy: ExportPolicy };
   move?(operation: Operation): Promise<Outcome<JsonObject>>;
+  sessionRowRelease?: SessionRowReleasePort;
 }>>;
+type _SessionRowReleasePort = Assert<Equal<SessionRowReleasePort, (request: SessionRowReleaseArgs) => Promise<SessionRowReleaseResult>>>;
 type _StorePort = Assert<Equal<StorePort, {
   list(peer: MachineId): readonly StoreKey[]; cursor(key: StoreKey, machine: MachineId, stream: string): number;
   accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;

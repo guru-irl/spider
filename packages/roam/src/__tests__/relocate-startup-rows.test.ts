@@ -93,13 +93,14 @@ it("refuses startup verification when the committed home changes", async () => {
   let verification: unknown;
   f.hooks(async (input, run) => {
     if (input.kind === "finalize-arrival" && input.placement.version === 1) {
+      const { home, placement } = input;
       await f.onBox(async () => {
-        const arrival = readLocalArrival(f.target.options.journal, input.home, input.placement);
+        const arrival = readLocalArrival(f.target.options.journal, home, placement);
         if (!arrival) throw new Error("Expected the installed arrival");
-        verifyInstalledArrivalStores(arrival.plan, arrival.installed, input.home, f.target.options);
+        verifyInstalledArrivalStores(arrival.plan, arrival.installed, home, f.target.options);
         verifiedBefore = true;
-        f.writeBoxHome({ ...input.home, updatedAt: input.home.updatedAt + 1 });
-        try { verifyInstalledArrivalStores(arrival.plan, arrival.installed, input.home, f.target.options); }
+        f.writeBoxHome({ ...home, updatedAt: home.updatedAt + 1 });
+        try { verifyInstalledArrivalStores(arrival.plan, arrival.installed, home, f.target.options); }
         catch (error) { verification = error; }
       });
     }

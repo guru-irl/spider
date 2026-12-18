@@ -15,10 +15,11 @@ import type { StoreCut } from "../move-store-cuts";
 import { hash, openStaging, readPrivate, validateManifest } from "../staging";
 import { createStorePort, replicationHome } from "../stores";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, contextStoreLinks, wireContextPlan, withLocalMovePlacement } from "./context-placement";
+import { readManagedHome, sameManagedHome } from "./home";
 import { fields, isStartupDigest, json, parseStoreCuts, startupCaptureDigest, transcriptReadyAction } from "./journal";
 import { MoveRefusal } from "./logical-path";
 import { verifyScopedStoreReceipt } from "./scoped-transfer";
-import type { ContextCapturedSession, ContextRelocatePlan, PlacementV1, RelocateAdapterOptions, StartupRowsProof } from "./types";
+import type { ContextCapturedSession, ContextRelocatePlan, PlacementV1, RelocateAdapterOptions, SettledHome, StartupRowsProof } from "./types";
 
 const outboundAction = "relocate-startup-outbound";
 const inboundAction = "relocate-startup-inbound";
@@ -358,7 +359,7 @@ export function finishStartupPages(plan: ContextRelocatePlan, offer: string, opt
 }
 
 export function verifyStartupArrival(plan: ContextRelocatePlan, cuts: readonly StoreCut[], expected: StartupRowsProof | undefined,
-  links: Links, options: RelocateAdapterOptions, busyTimeoutMs: number): void {
+  links: Links, options: RelocateAdapterOptions, busyTimeoutMs: number, committedHome?: SettledHome): void {
   const saved = plan.startupRows && incoming(plan, options);
   if (!expected) {
     if (saved || (plan.startupRows === 2 && admittedPageOffer(plan, options)))
@@ -371,12 +372,20 @@ export function verifyStartupArrival(plan: ContextRelocatePlan, cuts: readonly S
     throw new Error("The startup proof does not match the admitted capture or cuts");
   const { exchanges, proof } = verifyFrames(plan, cuts, expected.capture, saved.frames, links);
   if (!isDeepStrictEqual(proof, expected)) throw new Error("The startup proof names different frames");
+  // After commit, readLocalArrival has tied this home to the installed plan. The receipt
+  // proves writes made under the move fence, not writes by the new owner.
+  const sessionHome = (id: string) => {
+    if (!committedHome) return replicationHome(() => options.globalDb, id);
+    if (id !== plan.source.sessionId || !sameManagedHome(readManagedHome(options.globalDb, plan.source.sessionId), committedHome))
+      throw new Error("The committed startup home changed");
+    return contextMovingHome(plan);
+  };
   for (const [i, exchange] of exchanges.entries()) {
     const db = openRead(links[i], options, busyTimeoutMs);
     try {
       db.raw.transaction(() => {
         const receiver = readScopedStoreIdentity(db);
-        verifyScopedStoreReceipt(db, exchange, { receiver, sessionHome: id => replicationHome(() => options.globalDb, id), hubMachine: options.config.hubMachineId,
+        verifyScopedStoreReceipt(db, exchange, { receiver, sessionHome, hubMachine: options.config.hubMachineId,
           assertCurrent: () => assertPinnedMoveLinks(plan, "destination", options) });
         if (i === 0) {
           assertForeignRuns(db, plan);

@@ -410,13 +410,13 @@ async function checkInstalledTranscript(plan: ContextRelocatePlan, captured: Con
 
 /** Prove the exact admitted startup rows or the two real contiguous cursors. */
 export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly StoreCut[], options: RelocateAdapterOptions,
-  busyTimeoutMs = 1_000, startupRows?: StartupRowsProof): ArrivalStoreProof {
+  busyTimeoutMs = 1_000, startupRows?: StartupRowsProof, committedHome?: SettledHome): ArrivalStoreProof {
   const placement = plan.destinationPlacement;
   parseStoreCuts(cuts, placement, plan.source.machineId);
   assertPinnedMoveLinks(plan, "destination", options);
   const { links } = contextStoreLinks(placement, options, busyTimeoutMs);
   const session = { sessionId: placement.sessionId, originMachine: placement.historyMachine };
-  if (plan.startupRows || startupRows) verifyStartupArrival(plan, cuts, startupRows, links, options, busyTimeoutMs);
+  if (plan.startupRows || startupRows) verifyStartupArrival(plan, cuts, startupRows, links, options, busyTimeoutMs, committedHome);
   if (startupRows) return { ...session, stores: links, startupRows: { ...startupRows, cuts } };
   const stores = links.map((link, i) => {
     const db = openLinkedStore(options.globalDb, link, file => openDbReadOnly(file, { busyTimeoutMs }));
@@ -443,14 +443,14 @@ export function isBusyArrivalRead(error: unknown): boolean {
   return typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"));
 }
 
-export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, options: RelocateAdapterOptions): void {
+export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, home: SettledHome, options: RelocateAdapterOptions): void {
   try {
     const { proof } = installed;
     const locators = (value: ArrivalStoreProof) => value.startupRows ? value.stores : value.stores.map(({ cursor: _cursor, ...link }) => link);
     let observed: ArrivalStoreProof;
     if (proof.startupRows) {
       const { cuts, ...startupRows } = proof.startupRows;
-      observed = verifyArrivalStores(plan, cuts, options, 0, startupRows);
+      observed = verifyArrivalStores(plan, cuts, options, 0, startupRows, home);
     } else {
       observed = verifyArrivalStores(plan, proof.stores.map(store => store.cursor), options, 0);
     }
@@ -475,7 +475,7 @@ export async function finalizeContextArrival(plan: ContextRelocatePlan, installe
         const saved = readLocalArrival(options.journal, home, placement);
         if (!saved || !isDeepStrictEqual(saved.installed, installed)) throw new MoveRefusal("install-failed", "The saved arrival changed.");
         if (saved.finalized) return;
-        verifyInstalledArrivalStores(plan, installed, options);
+        verifyInstalledArrivalStores(plan, installed, home, options);
         await finalizeArrivalNote(input, {
           preserveBody: true, journal: options.journal, limits: options.limits,
           withBothLocks: (_id, run) => run(), // Both physical locks are already held here.

@@ -875,7 +875,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       // Pi can repeat activation after the active epoch was granted. A later
       // spawn can also follow legitimate edits once the first guard ran.
       if (active || arrival.startupSpawnProved) return;
-      verifyInstalledArrivalStores(arrival.plan, arrival.installed, options);
+      verifyInstalledArrivalStores(arrival.plan, arrival.installed, home, options);
       return stage === "spawn" ? arrival : undefined;
     });
   }

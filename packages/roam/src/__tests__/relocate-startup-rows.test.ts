@@ -10,6 +10,8 @@ import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { exportBatch } from "@spider/db-core/roam/export";
 import type { RecordChange, StoreKey } from "@spider/db-core/roam/types";
 import { createStorePort } from "../stores";
+import { readLocalArrival } from "../relocate/journal";
+import { verifyInstalledArrivalStores } from "../relocate/transfer";
 
 type Fixture = Awaited<ReturnType<typeof contextRelocateFixture>>;
 const otherEvents = 96;
@@ -81,6 +83,70 @@ it("launches with the source Ledger revision after the home commits to the desti
   const returned = await f.relocate(mac);
   expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: mac, epoch: 5 } } });
   expect(f.project.prepare("SELECT revision FROM ledger_owners WHERE session_id=?").pluck().get(id)).toBe(3);
+});
+
+it("refuses startup verification when the committed home changes", async () => {
+  const f = await contextRelocateFixture({ nativeEffects: true, startupRows: true });
+  const { worktree } = ensureNativeStoreLinks(f.hub.db, resolveProjectReadOnlyIn(f.hub.db, f.cwd, id), mac);
+  f.project.prepare("INSERT INTO ledger_owners VALUES (?,?,2,2)").run(worktree, id);
+  let verifiedBefore = false;
+  let verification: unknown;
+  f.hooks(async (input, run) => {
+    if (input.kind === "finalize-arrival" && input.placement.version === 1) {
+      await f.onBox(async () => {
+        const arrival = readLocalArrival(f.target.options.journal, input.home, input.placement);
+        if (!arrival) throw new Error("Expected the installed arrival");
+        verifyInstalledArrivalStores(arrival.plan, arrival.installed, input.home, f.target.options);
+        verifiedBefore = true;
+        f.writeBoxHome({ ...input.home, updatedAt: input.home.updatedAt + 1 });
+        try { verifyInstalledArrivalStores(arrival.plan, arrival.installed, input.home, f.target.options); }
+        catch (error) { verification = error; }
+      });
+    }
+    return run();
+  });
+  const result = await f.relocate();
+  expect(verifiedBefore).toBe(true);
+  expect(verification).toMatchObject({ code: "home-conflict" });
+  expect(result).toMatchObject({ ok: false });
+  expect(f.launches).toEqual([]);
+});
+
+it("refuses a destination written Ledger winner before the first spawn", async () => {
+  const f = await contextRelocateFixture({ nativeEffects: true, startupRows: true });
+  const { worktree } = ensureNativeStoreLinks(f.hub.db, resolveProjectReadOnlyIn(f.hub.db, f.cwd, id), mac);
+  f.project.prepare("INSERT INTO ledger_owners VALUES (?,?,2,2)").run(worktree, id);
+  let written: unknown;
+  let verification: unknown;
+  let verifiedBefore = false;
+  f.hooks(async (input, run) => {
+    if (input.kind === "confirm" && !f.launches.length) {
+      return { ok: false, refusal: { code: "home-conflict", message: "No fixture launch to confirm.", nextStep: "Retry Start." } };
+    }
+    if (input.kind === "start" && input.placement.version === 1) {
+      const { home, placement } = input;
+      f.beforeSpawn(() => {
+        const arrival = readLocalArrival(f.target.options.journal, home, placement);
+        if (!arrival) throw new Error("Expected the installed arrival");
+        verifyInstalledArrivalStores(arrival.plan, arrival.installed, home, f.target.options);
+        verifiedBefore = true;
+        f.withPiStores(true, db => {
+          expect(db.prepare("UPDATE ledger_owners SET revision=3 WHERE session_id=?").run(id).changes).toBe(1);
+          written = db.prepare(`SELECT origin_machine AS machine,writer_session AS session,writer_epoch AS epoch
+            FROM roam_changes WHERE entity='ledger_owners' ORDER BY seq DESC LIMIT 1`).get();
+        }, true);
+        try { verifyInstalledArrivalStores(arrival.plan, arrival.installed, home, f.target.options); }
+        catch (error) { verification = error; }
+      });
+    }
+    return run();
+  });
+  const result = await f.relocate();
+  expect(verifiedBefore).toBe(true);
+  expect(written).toEqual({ machine: destination, session: id, epoch: 3 });
+  expect(verification).toMatchObject({ code: "home-conflict" });
+  expect(result).toMatchObject({ ok: false });
+  expect(f.launches).toEqual([]);
 });
 
 it("launches from the delivered startup rows without sending project events", async () => {

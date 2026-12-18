@@ -72,6 +72,8 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 		{ key: "routing.auto_index_threshold", label: "Auto-index threshold (bytes)", type: "number", default: 10000, min: 0, max: 1000000, description: "Large-output auto-index cutoff." },
 	]},
 	{ id: "models", label: "Model routing", fields: [
+		{ key: "models.workerRouting", label: "Automatic worker routing", type: "boolean", default: true, scope: "global", description: "Classify worker tasks in configured Copilot sessions. Only the user can change this in the global config file." },
+		{ key: "models.workerPremiumLimit", label: "Nonroutine workers per dispatch", type: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER, default: 8, scope: "global", description: "Count automatic nonroutine copies. Zero still allows routine routing. Edit the global config file to change this limit." },
 		{ key: "models.defaults", label: "Role defaults", type: "model-map", default: {}, description: "Explicit agent-role overrides; shipped defaults resolve from the catalog." },
 	]},
 	{ id: "subagents", label: "Subagents", fields: [

@@ -84,18 +84,37 @@ it("a v0 home appearing during initial assignment wins without aborting sync", a
   expect(f.global.db.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get("session-race")).toBeUndefined();
   // Insert the competing v0 row after discovery has found no home but before
   // SQLite resolves the legacy insert's conflict, without a timing-dependent sleep.
-  f.global.db.exec(`CREATE TRIGGER initial_home_race BEFORE INSERT ON session_homes
+  const raceTrigger = `CREATE TRIGGER initial_home_race BEFORE INSERT ON session_homes
     WHEN NEW.session_id='session-race' AND NEW.state IS NULL
     BEGIN
       INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination)
       VALUES ('session-race','${HUB}',4,'${moveId}',4321,'moving','${BOX}');
-    END`);
+    END`;
+  f.global.db.exec(raceTrigger);
   const expected = { session_id: "session-race", machine_id: HUB, epoch: 4, move_id: moveId,
     updated_at: 4321, state: "moving", destination: BOX };
   expect(() => assignInitialHome(f.global.db, "session-race", BOX, HUB)).toThrow("Home lookup failed");
   expect(f.global.db.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get("session-race")).toBeUndefined();
+  f.global.db.exec("DROP TRIGGER initial_home_race");
 
+  // Keep the real discovery results and install the race only while sync
+  // consumes this origin. Export now checks the entire trigger layout.
+  const realOrigins = f.stores.origins.bind(f.stores);
+  vi.spyOn(f.stores, "origins").mockImplementation(() => {
+    const origins = new Map(realOrigins());
+    const entries = origins[Symbol.iterator].bind(origins);
+    origins[Symbol.iterator] = function* () {
+      for (const entry of entries()) {
+        if (entry[0] !== "session-race") { yield entry; continue; }
+        f.global.db.exec(raceTrigger);
+        try { yield entry; }
+        finally { f.global.db.exec("DROP TRIGGER initial_home_race"); }
+      }
+    };
+    return origins;
+  });
   const results = await sync(f).sync(BOX);
+  expect(f.global.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='initial_home_race'").get()).toBeUndefined();
   expect(results.filter(result => result.code !== 0)).toEqual([]);
   expect(f.global.db.prepare("SELECT * FROM session_homes WHERE session_id=?").get("session-race")).toEqual(expected);
   expect(f.remotes.get(BOX)!.global.db.prepare("SELECT * FROM session_homes WHERE session_id=?").get("session-race")).toEqual(expected);

@@ -316,7 +316,11 @@ it.each([true, false])("creation before mapping %s passes composed preflight, se
       expect(await mounted!.ports.barriers(HUB, barriers)).toBe(true);
       for (const db of [f.worktree, ...f.boundDbs]) {
         expect(readSessionState(db, f.sessionId)).toMatchObject({ state: "active", epoch: 1 });
-        expect(db.prepare("SELECT count(*) AS n FROM roam_seed_progress WHERE session_id=? AND complete=1").get(f.sessionId)).toEqual({ n: 4 });
+        expect(db.prepare("SELECT entity FROM roam_seed_progress WHERE session_id=? AND complete=1 ORDER BY entity").pluck().all(f.sessionId)).toEqual([
+          "ledger_assignments", "ledger_events", "ledger_notice_intents", "ledger_operations", "ledger_owners", "ledger_pending",
+          "ledger_publications", "ledger_references", "ledger_report_causes", "ledger_report_sections", "ledger_reviews", "ledger_steps",
+          "ledger_work", "run_events", "runs", "sessions",
+        ]);
         expect(db.prepare("SELECT count(*) AS n FROM roam_seed_progress WHERE session_id=? AND complete=0").get(f.sessionId)).toEqual({ n: 0 });
       }
       // Keep production freeze and stores; replace only the external intake and usage boundary.

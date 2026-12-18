@@ -35,11 +35,13 @@ function historyCoverage(db: Db, project: string, session: string): "complete" |
     .all(project, session, project, session) as Array<{ owner_revision: number; shared: number }>;
   if (rows.length > 256) return "unverified";
   if (!rows.length) return owner.revision === 1 && reserved() ? "complete" : "incomplete";
+  // A published report can cover a first reserved revision, but cannot prove
+  // it was reserved rather than missing. Accept that first-gap ambiguity.
+  const first = rows[0].owner_revision - rows[0].shared;
+  if (first !== 1 && (first !== 2 || !reserved())) return "incomplete";
   let seen = 0;
   for (const row of rows) {
     const revision = row.owner_revision - row.shared;
-    // A published report can cover a first reserved revision, but cannot prove
-    // it was reserved rather than missing. Accept that first-gap ambiguity.
     if (seen && revision > seen + 1) return "incomplete";
     seen = Math.max(seen, revision);
   }

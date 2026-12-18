@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { makeRunHandler } from "../actions/run";
+import { getShared } from "../child-registry";
 import { activeChildCount, getCoordinators, teardownAllAsync } from "../coordinators";
 import { routeRun, type RouteItem } from "../route-run";
 import { RunStore } from "../run-store";
@@ -281,7 +282,7 @@ describe("checked launches", () => {
   it.each(["print", "rpc"])("passes exact model and thinking in all launch paths (%s)", async childMode => {
     const { handler, ctx, spawn, classify, complete, makeStore } = dispatch();
     vi.stubEnv("PI_SUBAGENT_PI_BINARY", `${ctx.runScratchProject.stateRoot}/unused`);
-    onTestFinished(() => vi.unstubAllEnvs());
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     classify.mockResolvedValue(answer("intensive"));
     const context = { ...ctx, childMode };
     const single = await handler(worker, context);
@@ -324,40 +325,42 @@ describe("checked launches", () => {
 
   it.each([["chain", "missing"], ["pipeline", "membership"], ["pipeline", "alias"], ["chain", "auth"]] as const)(
     "rechecks a delayed assignment without clamping in %s (%s)", async (shape, drift) => {
-    const { handler, ctx, spawn, classify } = dispatch();
-    classify.mockResolvedValue(answer("intensive"));
-    const release = deferred();
-    spawn.mockImplementationOnce(() => ({ wait: async () => {
-      await release.promise;
-      return { exitCode: 0, result: "first" };
-    }, kill: () => release.resolve(), detach() {} }));
-    const settled = deferred();
-    const notices: string[] = [];
-    const pi = { sendMessage({ details }: { details: { runId: string } }) {
-      notices.push(details.runId);
-      if (notices.length === 2) settled.resolve();
-    } };
-    const { details } = await handler({ [shape]: [worker, { ...worker, exactAssignment: false }, worker] }, { ...ctx, pi });
-    try {
-      expect(details.runs[1]).toMatchObject({ ...maxPick, status: "pending" });
-      const registry = ctx.modelRegistry;
-      const mapping = registry.find("github-copilot", "gpt-6.1-terra")!.thinkingLevelMap;
-      if (drift === "missing") Reflect.deleteProperty(mapping, "max");
-      else if (drift === "alias") mapping.max = "xhigh";
-      else if (drift === "auth") registry.getProviderAuthStatus = () => ({ configured: false });
-      else registry.getAvailable = () => [];
-    } finally { release.resolve(); }
-    await settled.promise;
-    expect(spawn).toHaveBeenCalledTimes(1);
-    const rows = new RunStore(ctx.db).listForSession(ctx.sessionId);
-    expect(rows).toHaveLength(2);
-    const failed = rows.find(row => row.id !== details.runs[0].id)!;
-    expect(failed).toMatchObject({ ...maxPick, status: "failed", started_at: null, result: expect.stringMatching(drift === "auth" ? /launch failed: .*Copilot.*config/i : /launch failed: .*exact.*max/i) });
-    expect(notices.filter(id => id === failed.id)).toHaveLength(1);
-    expect(classify).toHaveBeenCalledTimes(3);
-    expect(activeChildCount(ctx.sessionId)).toBe(0);
-    expect(getCoordinators(ctx.sessionId, () => { throw Error("missing session"); }).pipelines).toHaveLength(0);
-  });
+      const { handler, ctx, spawn, classify } = dispatch();
+      classify.mockResolvedValue(answer("intensive"));
+      const release = deferred();
+      spawn.mockImplementationOnce(() => ({ wait: async () => {
+        await release.promise;
+        return { exitCode: 0, result: "first" };
+      }, kill: () => release.resolve(), detach() {} }));
+      const settled = deferred();
+      const notices: string[] = [];
+      const pi = { sendMessage({ details }: { details: { runId: string } }) {
+        notices.push(details.runId);
+        if (notices.length === 2) settled.resolve();
+      } };
+      const { details } = await handler({ [shape]: [worker, { ...worker, exactAssignment: false }, worker] }, { ...ctx, pi });
+      try {
+        expect(details.runs[1]).toMatchObject({ ...maxPick, status: "pending" });
+        const registry = ctx.modelRegistry;
+        const mapping = registry.find("github-copilot", "gpt-6.1-terra")!.thinkingLevelMap;
+        if (drift === "missing") Reflect.deleteProperty(mapping, "max");
+        else if (drift === "alias") mapping.max = "xhigh";
+        else if (drift === "auth") registry.getProviderAuthStatus = () => ({ configured: false });
+        else registry.getAvailable = () => [];
+      } finally { release.resolve(); }
+      await settled.promise;
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const rows = new RunStore(ctx.db).listForSession(ctx.sessionId);
+      expect(rows).toHaveLength(2);
+      const failed = rows.find(row => row.id !== details.runs[0].id)!;
+      const reason = drift === "auth" ? /launch failed: .*Copilot.*config/i : /launch failed: .*exact.*max/i;
+      expect(failed).toMatchObject({ ...maxPick, status: "failed", started_at: null, result: expect.stringMatching(reason) });
+      expect(getShared(failed.id)).toBeUndefined();
+      expect(notices.filter(id => id === failed.id)).toHaveLength(1);
+      expect(classify).toHaveBeenCalledTimes(3);
+      expect(activeChildCount(ctx.sessionId)).toBe(0);
+      expect(getCoordinators(ctx.sessionId, () => { throw Error("missing session"); }).pipelines).toHaveLength(0);
+    });
 
   it.each(shapes)("blocks %s on lost configuration after preflight despite a spoofed string flag", async shape => {
     const { handler, ctx, spawn, makeStore } = dispatch();

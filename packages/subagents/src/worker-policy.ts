@@ -14,8 +14,15 @@ export type WorkerPolicy =
   | { kind: "invalid"; reason: string }
   | { kind: "on"; routes: Readonly<Record<Slot, string>>; premiumLimit: number };
 export type ExactPick = { model: string; thinking?: ThinkingLevel };
+
+/** Internal only: a JSON run argument cannot opt into or out of launch checks. */
 export const exactAssignment: unique symbol = Symbol("exactAssignment");
 export type CheckedLaunch = { [exactAssignment]?: ExactPick };
+
+export function checkedLaunch(source: CheckedLaunch): CheckedLaunch {
+  const pick = source[exactAssignment];
+  return pick ? { [exactAssignment]: pick } : {};
+}
 
 export function parseWorkerPolicy(enabled: unknown, premiumLimit: unknown): WorkerPolicy {
   if (enabled === false) return { kind: "off" };

@@ -1,10 +1,11 @@
-import { exactAssignment } from "../worker-policy";
-import type { RunOpts } from "../runner";
 import { describe, it, expect, onTestFinished } from "vitest";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { openDbAt, paths, bus } from "@spider/db-core";
 import { PipelineCoordinator } from "../pipeline";
+import { exactAssignment } from "../worker-policy";
+import type { RunOpts } from "../runner";
 import { RunStore } from "../run-store";
 import { freshDb } from "./helpers/testutil";
 
@@ -102,6 +103,7 @@ describe("PipelineCoordinator", () => {
 describe("checked pipeline", () => {
   it.each(["refused", "failed", "cancelled"] as const)("handles a %s first stage exactly once", outcome => {
     const db = freshDb();
+    const file = db.raw.name;
     const store = new RunStore(db);
     const sessionId = randomUUID();
     const launches: string[] = [];
@@ -114,7 +116,7 @@ describe("checked pipeline", () => {
     } };
     let disposals = 0;
     const coord = new PipelineCoordinator({ db, globalDb: db, store, runner, pi: fakePi(), sessionId, onDispose: () => disposals++ });
-    onTestFinished(() => { coord.dispose(); db.close(); });
+    onTestFinished(() => { coord.dispose(); db.close(); rmSync(file, { force: true }); });
     const pick = { model: "github-copilot/gpt-6.1-terra", thinking: "max" } as const;
     const stage = { agent: "worker", ...pick, [exactAssignment]: pick };
     const { firstRunId } = coord.start({ pipeline: [stage, stage], handoff: "intercom" });

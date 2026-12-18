@@ -1,10 +1,10 @@
-import { exactAssignment } from "../worker-policy";
-import { runParallel } from "../parallel";
 import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Runner, type Spawner, type ChildHandle } from "../runner";
+import { exactAssignment } from "../worker-policy";
+import { runParallel } from "../parallel";
 import { RunStore } from "../run-store";
 import { RunEventTailer } from "../event-tailer";
 import { getChild, teardownSessionAsync } from "../coordinators";
@@ -286,8 +286,11 @@ describe("checked runner", () => {
     const onComplete = vi.fn();
     const spawn = vi.fn(fakeSpawn({ exitCode: 0, result: "done" }));
     const entry = { provider: "github-copilot", id: "gpt-6.1-terra", reasoning: true, thinkingLevelMap: { max: "max" } };
+    // Both alternatives are available. Only the frozen assignment rules them out.
+    const models = [entry, { ...entry, id: "other" }];
     const modelRegistry = { getProvider: () => ({}), getProviderAuthStatus: () => ({ configured: true }),
-      getAvailable: () => [entry], find: () => drift === "catalog" ? undefined : entry };
+      getAvailable: () => models, find: (provider: string, id: string) => drift === "catalog" ? undefined
+        : models.find(model => model.provider === provider && model.id === id) };
     const options = { dbPath, scratchRoot: root, spawn, store, tailer, onComplete, modelRegistry,
       parentModel: "github-copilot/parent", childMode: "print" as const };
     const runner = new Runner(db, sessionId, process.cwd(), options);

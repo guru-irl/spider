@@ -3,6 +3,7 @@ import { appendRunEvent, bus } from "@spider/db-core";
 import type { Db, RunEvent } from "@spider/db-core";
 import { RunStore, type RunRow } from "./run-store";
 import { emitHandoff } from "./run-events";
+import { checkedLaunch, exactAssignment } from "./worker-policy";
 import type { PipelineStage, RunPipelineArgs } from "./schemas";
 
 /**
@@ -40,6 +41,7 @@ export class PipelineCoordinator {
     this.baseTask = args.pipeline[0]?.task ?? "";
     try {
       const first = this.spawnStage(0, "");
+      if (!this.lastRun) return { pipelineId: this.pipelineId, firstRunId: first.id };
       this.off = bus.on((e: RunEvent) => {
         if (e.type !== "status") return;
         const status = (e.payload as any)?.status;
@@ -60,9 +62,15 @@ export class PipelineCoordinator {
     const parentRunId = this.lastRun?.id;
     const row: RunRow = this.deps.runner.runAsync({
       agent: stage.agent, role: stage.role, name: stage.name, task, model: stage.model, thinking: stage.thinking, skill: stage.skill,
-      context: stage.context ?? "fresh", phase: stage.phase ?? `stage-${index}`, parentRunId,
+      ...checkedLaunch(stage), context: stage.context ?? "fresh", phase: stage.phase ?? `stage-${index}`, parentRunId,
       orchestratorTarget: undefined, intercomSessionName: undefined, async: true,
     });
+    // Launch failure was already published before this row could become
+    // the active stage. Only later child failures should advance a checked run.
+    if (stage[exactAssignment] && row.status === "failed") {
+      this.dispose();
+      return row;
+    }
     this.lastRun = row;
     this.stageIndex = index;
     return row;

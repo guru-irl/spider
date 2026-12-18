@@ -231,7 +231,7 @@ it("prefers the linked relocate placement to the first catalog store for caller 
   expect(result.content[0].text).not.toMatch(/only the first worktree store was searched/i);
 }, 5000);
 
-function ledgerTools(registered = false, reserveFirst = false) {
+function ledgerTools(registered = false, reserveFirst = false, missingBeforeFirst = 0) {
   const fixture = createReplica("global", machine);
   const handles: Db[] = [];
   onTestFinished(() => {
@@ -260,6 +260,11 @@ function ledgerTools(registered = false, reserveFirst = false) {
     db.prepare("INSERT INTO sessions(id,started_at,origin_machine) SELECT ?,1,machine_id FROM roam_meta").run(sessionId);
     const owner = { sessionId, project, home: "native" } as const;
     if (reserveFirst && sessionId === "parent") requestReport(db, owner, { eventId: "before-work", ready: false });
+    if (missingBeforeFirst && sessionId === "parent") {
+      db.prepare(`INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,?,?,1)
+        ON CONFLICT(project,session_id) DO UPDATE SET revision=revision+excluded.revision`)
+        .run(project, sessionId, missingBeforeFirst);
+    }
     commitChange(db, owner, { op: "add", operationId: "add",
       goal: `needle ${sessionId}`, doneWhen: "Verified", next: "Check" });
   }
@@ -377,6 +382,18 @@ it("marks a registered store incomplete when its owner history has a gap", async
   const internalGap = await search(args, true);
   expect(internalGap.structuredContent.hits).toHaveLength(4);
   expect(internalGap.structuredContent.incomplete).toBe(true);
+});
+
+it.each([
+  { reserved: false, missing: 1 },
+  { reserved: false, missing: 2 },
+  { reserved: true, missing: 1 },
+])("marks a leading history gap incomplete (reserved: $reserved, missing: $missing)", async ({ reserved, missing }) => {
+  const { search } = ledgerTools(true, reserved, missing);
+  const result = await search({ kinds: ["ledger"], session: "parent" }, true);
+  expect(result.structuredContent.hits).toHaveLength(2);
+  expect(result.structuredContent.incomplete).toBe(true);
+  expect(result.content[0].text).toContain("Incomplete results");
 });
 
 it("accepts a report reservation before work but still detects later gaps", async () => {

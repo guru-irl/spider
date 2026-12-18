@@ -7,6 +7,14 @@ description: Use when starting any conversation - establishes how to find and us
 If you were dispatched as a subagent to execute a specific task, skip this skill.
 </SUBAGENT-STOP>
 
+## Controller triage before bulk reads
+
+For substantial work with dependent steps, cross-boundary changes, uncertain integration or material risk, first locate authoritative paths and check for a usable existing plan. A tiny task, simple lookup or known local fix needs no new planner. Reuse an accepted plan after a freshness check; do not re-plan it. Honor user constraints: if delegation is forbidden, use writing-plans inline when needed.
+
+When a plan is needed, dispatch a standalone `spider run` with `agent:"planner"`, `context:"fresh"` and `skill:"writing-plans"` after any required design approval. Give the goal, acceptance checks, constraints, base, absolute checkout and evidence paths, one writable plan path and a stop rule. Send pointers, no full conversation or file dumps. For architectural work without an approved design, use only bounded read-only discovery before design approval; do not commission an implementation plan yet. See [pi-tools.md](references/pi-tools.md) for the call.
+
+Wait for actual completion without polling. Read the saved plan and relevant spec, check scope, base, risks, dependencies and test gates, then record and use the plan and next task before implementation. Request focused amendments for gaps; do not silently re-plan if the planner fails. The controller owns approval, execution choices, integration and reporting.
+
 <EXTREMELY-IMPORTANT>
 If you think there is even a 1% chance a skill might apply to what you are doing, you ABSOLUTELY MUST invoke the skill.
 

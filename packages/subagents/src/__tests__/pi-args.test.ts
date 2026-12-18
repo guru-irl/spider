@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, onTestFinished, vi } from "vitest";
 afterEach(() => vi.unstubAllEnvs());
 import { paths } from "@spider/db-core";
 import * as fs from "node:fs";
@@ -86,8 +86,12 @@ describe("buildChildSpawnSpec", () => {
   });
 
   it.each(["rpc", "print"] as const)("planner receives a child-only boundary in %s mode", childMode => {
+    const caseRoot = fs.mkdtempSync(path.join(scratchRoot, "planner-"));
+    onTestFinished(() => fs.rmSync(caseRoot, { recursive: true, force: true }));
+    vi.stubEnv("PI_SUBAGENT_PI_BINARY", path.join(caseRoot, "missing-pi"));
     const skill = "/skill/SKILL.md";
-    const planner = buildChildSpawnSpec({ ...base, agent: "planner", task: "Plan the migration", skill, scratchRoot, childMode, supervise: true });
+    const planner = buildChildSpawnSpec({ ...base, agent: "planner", task: "Plan the migration", skill, scratchRoot: caseRoot, childMode, supervise: true });
+    expect(planner.childMode).toBe(childMode);
     const deliveredTask = childMode === "rpc" ? planner.prompt : planner.argv.find(arg => arg.startsWith("Task: "));
     expect(deliveredTask).toContain(`read and follow the skill at ${JSON.stringify(skill)}`);
     expect(deliveredTask).toContain("Plan the migration");
@@ -105,7 +109,7 @@ describe("buildChildSpawnSpec", () => {
     expect(prompt).toMatch(/stop/i);
     expect(prompt).toMatch(/ESCALATION\[severity\]/);
     if (childMode === "rpc") expect(prompt).toMatch(/end your turn and wait/i);
-    const worker = buildChildSpawnSpec({ ...base, role: "planner", skill, scratchRoot, childMode });
+    const worker = buildChildSpawnSpec({ ...base, role: "planner", skill, scratchRoot: caseRoot, childMode });
     const workerPrompt = fs.readFileSync(worker.argv[worker.argv.indexOf("--append-system-prompt") + 1], "utf8");
     expect(workerPrompt).not.toMatch(/planning artifacts/i);
   });

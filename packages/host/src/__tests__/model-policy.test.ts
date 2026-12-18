@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { join, resolve } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
-import { buildActionCtx, default as spiderExtension } from "../extension";
+import { buildActionCtx, SPIDER_PARAMETERS, default as spiderExtension } from "../extension";
 import { assignedModels } from "../control/models-cmd";
 import { controlConfig, modelDefaultLayers } from "../control";
 import { skillReviewOptions } from "../skill-reviewer";
@@ -81,6 +81,11 @@ describe("host model policy", () => {
     expect(rows[1]).toMatchObject({ fallback: true, model: rows[0].model, thinking: rows[0].thinking });
     expect(rows.slice(0, 8).every((r: any) => r.source === "default")).toBe(true);
     expect(JSON.stringify(r)).not.toMatch(/catalog|gpt-5\.4|digest|self_name|upstream_watch/);
+  });
+
+  it("advertises the configured planner", () => {
+    const description = SPIDER_PARAMETERS.properties.agent.description;
+    for (const word of [/planner/i, /fresh/i, /writing-plans/i]) expect(description).toMatch(word);
   });
 
   it("advertises profiles on workers in all four shapes", () => {

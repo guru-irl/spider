@@ -85,6 +85,31 @@ describe("buildChildSpawnSpec", () => {
     expect(spec.sessionFile!.includes("/tmp")).toBe(false);
   });
 
+  it.each(["rpc", "print"] as const)("planner receives a child-only boundary in %s mode", childMode => {
+    const skill = "/skill/SKILL.md";
+    const planner = buildChildSpawnSpec({ ...base, agent: "planner", task: "Plan the migration", skill, scratchRoot, childMode, supervise: true });
+    const deliveredTask = childMode === "rpc" ? planner.prompt : planner.argv.find(arg => arg.startsWith("Task: "));
+    expect(deliveredTask).toContain(`read and follow the skill at ${JSON.stringify(skill)}`);
+    expect(deliveredTask).toContain("Plan the migration");
+    expect(planner.argv).not.toContain("--fork");
+    const exclusions = planner.argv.indexOf("--exclude-tools");
+    const excluded = exclusions < 0 ? [] : planner.argv[exclusions + 1].split(",");
+    expect(excluded).not.toContain("edit");
+    expect(excluded).not.toContain("write");
+    const prompt = fs.readFileSync(planner.argv[planner.argv.indexOf("--append-system-prompt") + 1], "utf8");
+    expect(prompt).toMatch(/planner/i);
+    expect(prompt).toMatch(/work inline/i);
+    expect(prompt).toMatch(/no delegation/i);
+    expect(prompt).toMatch(/planning (?:stage|artifacts)/i);
+    expect(prompt).toMatch(/decisions.*risks.*next checks/i);
+    expect(prompt).toMatch(/stop/i);
+    expect(prompt).toMatch(/ESCALATION\[severity\]/);
+    if (childMode === "rpc") expect(prompt).toMatch(/end your turn and wait/i);
+    const worker = buildChildSpawnSpec({ ...base, role: "planner", skill, scratchRoot, childMode });
+    const workerPrompt = fs.readFileSync(worker.argv[worker.argv.indexOf("--append-system-prompt") + 1], "utf8");
+    expect(workerPrompt).not.toMatch(/planning artifacts/i);
+  });
+
   it.each(["rpc", "print"] as const)("defaults reviewer exclusions without a host list in %s mode", childMode => {
     const spec = buildChildSpawnSpec({ ...base, scratchRoot, agent: "reviewer", childMode });
     const index = spec.argv.indexOf("--exclude-tools");

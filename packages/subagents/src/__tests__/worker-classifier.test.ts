@@ -111,7 +111,7 @@ describe("verified choice", () => {
   it("rejects malformed envelopes, inherited fields, invalid answer types, keys and scores", () => {
     const good = result(choice);
     const scores = choice.probabilities;
-    const invalid = [NaN, Infinity, -1, 1.01, "0.9", null, undefined];
+    const invalid = [NaN, Infinity, -1, 1.01, "0.9", true, null, undefined];
     const answers = [null, { type: "bool", probability: 1 }, Object.create(choice),
       { ...choice, choice: "toString" }, { ...choice, choice: "urgent" }, { ...choice, choice: ["integration"] },
       ...invalid.map(confidence => ({ ...choice, confidence })),

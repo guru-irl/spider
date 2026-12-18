@@ -143,6 +143,12 @@ describe("exact assignment preflight", () => {
     expect(() => assertExact(catalog([terra], [chat("gpt-6.1-terra", changes)]), max)).toThrow(/max/);
   });
 
+  it("names the unavailable model when two assignments use xhigh", () => {
+    for (const model of ["github-copilot/gpt-6.1-terra", "github-copilot/gpt-6.2-sol"]) {
+      expect(() => assertExact(catalog([]), { model, thinking: "xhigh" })).toThrow(`${model} at xhigh`);
+    }
+  });
+
   it("requires a literal xhigh mapping too", () => {
     const pick = { model: "github-copilot/gpt-6.1-terra", thinking: "xhigh" } satisfies ExactPick;
     for (const map of [{}, { xhigh: null }, { xhigh: "" }, { xhigh: "high" }]) {

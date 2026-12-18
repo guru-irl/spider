@@ -156,7 +156,7 @@ describe("synthetic calibration controls", () => {
       probabilities: { routine: 0, intensive: .5, integration: .5, difficult: 0, architecture: 0 } });
     const responses = [
       { id: "routine-h1", text: "Format API docs", value: integration },
-      { id: "intensive-h1", text: "Trace a performance regression", value: intensive },
+      { id: "intensive-h1", text: "Generate all 96 locale test cases from the existing table and verify each expected output", value: intensive },
       { id: "integration-h1", text: "Update schema integration tests", value: tie },
       { id: "difficult-h1", text: "Preserve compatibility during protocol migration", value: difficult },
       { id: "architecture-h1", text: "Choose architecture for distributed invariants", value: { ...architecture, provider: "other" } },

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, onTestFinished, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { openDbAt, bus, paths } from "@spider/db-core";
@@ -8,7 +8,8 @@ import { makeMessageHandler } from "../actions/message";
 import { makeKillHandler } from "../actions/kill";
 import { SUBAGENT_RESULT_INTERCOM_EVENT, SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT } from "../intercom";
 import { RunStore } from "../run-store";
-import { Runner } from "../runner";
+import { parseWorkerPolicy } from "../worker-policy";
+import { Runner, type Spawner } from "../runner";
 import { teardownAll, teardownAllAsync, registerChild, getChild } from "../coordinators";
 import { freshDb, testScratchPath } from "./helpers/testutil";
 import { registerSubagentActions } from "../index";
@@ -547,4 +548,72 @@ it("verifies unknown capabilities even when the action context has no registry",
     expect(notice.content).toMatch(/thinking unverified: unknown model/);
     expect(new RunStore(db).get(result.details.run.id)?.thinking).toBeNull();
   } finally { teardownAll(); db.close(); }
+});
+
+describe("planner uses fresh writing-plans without classification", () => {
+  const planner = { agent: "planner", task: "plan", skill: "writing-plans" };
+  const astra = "github-copilot/gpt-6.3-astra";
+  function fixture() {
+    const db = isolatedRunDb();
+    const path = join(dirname(db.raw.name), "SKILL.md");
+    writeFileSync(path, "Follow this synthetic planning skill.", { flag: "wx" });
+    const spawn = vi.fn<Spawner>(() => ({ wait: async () => ({ exitCode: 0, result: "done" }), kill() {}, detach() {} }));
+    const run = makeRunHandler({ spawner: spawn });
+    const model = { provider: "github-copilot", id: "gpt-6.3-astra", reasoning: true };
+    const lookup = vi.fn(async () => []);
+    const ctx = { db, cwd: process.cwd(), sessionId: randomUUID(), childMode: "print", project: { dbPath: db.raw.name },
+      parentModel: "github-copilot/parent", workerPolicy: parseWorkerPolicy(true, 0), modelDefaults: { planner: "other/static:low" },
+      pi: { getCommands: () => ["writing-plans", "other", "gone"].map(name => ({ source: "skill", name: `skill:${name}`,
+        sourceInfo: { path: name === "gone" ? `${path}.missing` : path } })) },
+      modelRegistry: { getProvider: () => ({}), getProviderAuthStatus: () => ({ configured: true }),
+        getAvailableOfType: lookup, classify: vi.fn(), getAvailable: () => [model],
+        find: (provider: string, id: string) => provider === model.provider && id === model.id ? model : undefined } };
+    return { db, ctx, run, spawn, lookup, path };
+  }
+
+  it("uses the exact baseline, without a manual marker or a premium charge", async () => {
+    const { db, ctx, run, spawn, lookup, path } = fixture();
+    for (const configuredModels of [undefined, { planner: `${astra}:medium` }]) {
+      const { details } = await run(planner, { ...ctx, configuredModels });
+      expect(details.run).toMatchObject({ model: astra, thinking: "medium" });
+      expect(details.run).not.toHaveProperty("override");
+      expect(new RunStore(db).get(details.run.id)).toMatchObject({ model: astra, thinking: "medium" });
+      const spec = spawn.mock.calls.at(-1)![0];
+      expect(spec.model).toBe(astra);
+      expect(spec.argv).toContain("medium");
+      expect(spec.argv.join(" ")).toContain(path);
+    }
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("rejects grouped, forked, missing and unavailable plans before any run", async () => {
+    const { db, ctx, run, spawn, lookup } = fixture();
+    for (const key of ["pipeline", "chain", "tasks"]) {
+      await expect(run({ skill: planner.skill, [key]: [{ agent: "worker", task: "work" }, { agent: "planner", task: "plan" }] }, ctx))
+        .rejects.toThrow(/standalone/i);
+    }
+    await expect(run({ ...planner, context: "fork" }, { ...ctx, parentSessionFile: "fixture" })).rejects.toThrow(/fresh/i);
+    for (const skill of ["gone", "missing"]) {
+      await expect(run({ pipeline: [{ agent: "worker" }, { ...planner, skill }] }, ctx)).rejects.toThrow(/skill/i);
+    }
+    await expect(run(planner, { ...ctx, modelRegistry: { ...ctx.modelRegistry, getAvailable: () => [] } })).rejects.toThrow(/exact worker assignment/);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT count(*) n FROM runs").get()).toEqual({ n: 0 });
+  });
+
+  it("keeps legacy and deliberate overrides, including stage-specific skill precedence", async () => {
+    const { ctx, run, spawn, lookup } = fixture();
+    for (const patch of [{ workerPolicy: undefined }, { workerPolicy: parseWorkerPolicy(false, 0) },
+      { parentModel: "other/id" }, { configuredModels: { planner: "other/static:low" } }]) {
+      expect((await run(planner, { ...ctx, ...patch })).details.run.model).toBe("other/static");
+    }
+    for (const patch of [{ thinking: "high" }, { model: "other/custom" }]) {
+      expect((await run({ ...planner, ...patch }, ctx)).details.run).toMatchObject({ model: patch.model ?? "other/static", override: true });
+    }
+    const { details } = await run({ skill: planner.skill, pipeline: [{ ...planner, skill: "other" }], chain: [{}] }, ctx);
+    expect(details.runs[0].model).toBe("other/static");
+    expect(spawn).toHaveBeenCalledTimes(7);
+    expect(lookup).not.toHaveBeenCalled();
+  });
 });

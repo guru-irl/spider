@@ -40,7 +40,17 @@ Load the matching `SKILL.md` with `read` when `spider skill` is unavailable.
 ## Subagents and auto-wake handoff
 
 `spider run` starts children in the background; completion is pushed as a
-`spider.subagent_done` message. There is no blocking wait and no poll. Use the configured worker by default. For harder tasks, set `profile:"complex"` on the worker. Omit `model` and `thinking` unless the user requests an override. For multi-phase work use
+`spider.subagent_done` message. There is no blocking wait and no poll. For an eligible worker with automatic routing enabled, omit `profile`, `model` and `thinking`, even for harder tasks. Explicit `profile:"complex"` or `profile:"regular"`, model and thinking overrides are deliberate bypasses; use complex for a deliberate manual selection or legacy operation. Honor explicit user overrides; never copy remembered pins.
+
+For substantial work needing a plan, after required design approval, dispatch a standalone planner:
+
+```
+{action:'run',agent:'planner',name:'migration plan',context:'fresh',skill:'writing-plans',cwd:'<absolute checkout>',task:'Plan the migration only. Goal: ... Constraints and stop rule: ... Approved spec and evidence paths: ... Base: ... Write only <absolute plan path>. Return path, decisions, risks, next checks. No subagents.'}
+```
+
+Substitute actual paths and a concrete task, not literal ellipses. Wait for completion without polling, read the returned plan and check it before implementation. Never chain a worker to the planner: a pipeline may advance after failure. Bounded investigation, implementation and independent fresh read-only review remain delegable by path without copying whole prompts or conversations.
+
+For other multi-phase work use
 `spider run { pipeline:[stageA, stageB], handoff:"intercom" }`: each stage is
 a **fresh** child with the prior stage's output, not a resumed process. Set the agent, context and optional worker profile on each task, chain step or pipeline stage. `spider message { to, message }`
 delivers to a live peer session; a headless child cannot be messaged or

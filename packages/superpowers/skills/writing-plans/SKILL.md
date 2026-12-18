@@ -5,11 +5,15 @@ description: Use when you have a spec or requirements for a multi-step task, bef
 
 # Writing Plans
 
+## Delegated child
+
+If you are a delegated child, follow the supplied planning stage and write and self-review only the requested planning file. Work inline; do not delegate, ask the user questions, change source, implement, run git operations or dispatch review. Report the plan path, decisions, risks and next checks succinctly to the parent, then stop. Escalate a blocker or outcome-changing ambiguity to the parent rather than asking the user.
+
 ## Overview
 
 Write implementation plans for an engineer who has not seen this codebase or this spec. Assume they write idiomatic code in the project's language once they know the exact interface and the exact test, and that they will make a reasonable choice wherever the plan leaves one open. What they cannot know is what you decided: which files, which names and signatures, which values from the spec, which tests prove each task. Document those. Give them the whole plan as bite-sized tasks. DRY. YAGNI. TDD. Frequent commits.
 
-**Announce at start:** "I'm using the writing-plans skill to create the implementation plan."
+**When working with the user inline, announce at start:** "I'm using the writing-plans skill to create the implementation plan."
 
 **Context:** If working in an isolated worktree, it should have been created via the `superpowers:using-git-worktrees` skill at execution time.
 
@@ -178,7 +182,11 @@ If you find issues, fix them inline. No need to re-review — just fix and move 
 
 ## Execution Handoff
 
-After saving and self-reviewing the plan, link it for your human partner
+If you are a delegated child, return the requested plan path, decisions, risks and next checks to the parent and stop. Do not offer execution choices or begin implementation.
+
+If you are the controller, read the returned plan and relevant spec, compare scope, base, assumptions, dependencies, risks, ownership and test gates, and record the plan path and next task. Request a focused amendment for a gap; do not silently re-plan. The controller owns the existing user approval and execution choice rules below.
+
+After saving and self-reviewing an inline plan, or checking a returned plan, link it for your human partner
 to read. If they have already explicitly supplied an execution method, ask
 them to review the plan and confirm it captures what they want; wait for that
 review before implementation, then use the preserved method. Otherwise, ask

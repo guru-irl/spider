@@ -72,7 +72,7 @@ concurrently:
     spider run { agent: "worker", task: "Fix batch-completion-behavior.test.ts failures" }
     spider run { agent: "worker", task: "Fix tool-approval-race-conditions.test.ts failures" }
 
-Use the configured worker by default. For harder tasks, set `profile:"complex"` on the worker. Omit `model` and `thinking` unless the user requests an override. To run tasks together, use `spider run { tasks: [ ... ], concurrency: 3 }`. Give each task its own agent, concrete task and optional worker profile. Children report terminal status asynchronously via `spider.subagent_done`.
+For eligible workers with automatic routing enabled, omit `profile`, `model` and `thinking`, even for harder tasks. Explicit `profile:"complex"` or `profile:"regular"`, model and thinking overrides are deliberate bypasses; use complex for deliberate manual selection or legacy operation. Honor explicit user overrides; do not copy remembered pins. To run tasks together, use `spider run { tasks: [ ... ], concurrency: 3 }`. Give each task its own agent and concrete task; set any intended override per item. Children report terminal status asynchronously via `spider.subagent_done`.
 Integrate each result as its completion event
 arrives instead of blocking on the slowest. A `pipeline` with `handoff:"intercom"`
 spawns a fresh next-stage child, never resumes the previous one; `spider message`

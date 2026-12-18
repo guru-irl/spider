@@ -16,6 +16,7 @@ import { runSingle } from "../single";
 import { assignmentResolver, WORKER_PROFILES, type ModelRequest } from "../model-resolve";
 import { checkedLaunch, exactAssignment, type CheckedLaunch } from "../worker-policy";
 import { routeRun, type RouteItem } from "../route-run";
+import type { Decision } from "../worker-classifier";
 import { defaultSpawner } from "../spawn-default";
 import { latestRunOutput } from "../completion-output";
 import { adoptShared, adoptableFor, CHAIN_STEPS_QUERY, getShared, sharedRegistry, type AdoptResult } from "../child-registry";
@@ -235,7 +236,28 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     const childMode = ctx.childMode ?? "rpc";
     let warning: string | undefined;
     const thinkingDiagnostics: Array<{ model?: string; requested?: string; effective?: string; notice?: string; step?: number }> = [];
-    const withWarning = (details: any) => ({ ...details, ...(warning ? { warning } : {}), ...(thinkingDiagnostics.length ? { thinkingDiagnostics } : {}) });
+    const result = (content: string, details: object) => {
+      const routeDiagnostics: Array<{ item: number; slot: Decision["slot"]; reason: Decision["reason"] | "planner"; copies: number }> = [];
+      const fallbacks: string[] = [];
+      const automatic: string[] = [];
+      for (const [index, choice] of choices.entries()) {
+        if (choice.kind === "manual" || choice.kind === "legacy") continue;
+        const item = index + 1;
+        // Only parallel tasks fan out. One decision describes all copies of the original item.
+        const copies = parallel ? items[index].count ?? 1 : 1;
+        const { slot, reason } = choice.kind === "planner" ? { slot: "architecture", reason: "planner" } as const : choice.decision;
+        routeDiagnostics.push({ item, slot, reason, copies });
+        const count = copies > 1 ? ` · ${copies} copies` : "";
+        if (reason === "planner") automatic.push(`Planner: ${slot}`);
+        else if (reason === "classified") automatic.push(`Automatic: #${item} ${slot}${count}`);
+        else fallbacks.push(`Routing fallback: #${item} ${slot} (${reason})${count}`);
+      }
+      return {
+        content: [...fallbacks, ...automatic, content].join("\n"),
+        details: { ...details, ...(warning ? { warning } : {}), ...(thinkingDiagnostics.length ? { thinkingDiagnostics } : {}),
+          ...(routeDiagnostics.length ? { routeDiagnostics } : {}) },
+      };
+    };
     const orchestratorTarget = childMode === "rpc" ? process.env.PI_INTERCOM_SESSION_ID ?? ctx.sessionId : undefined;
     const runnerDeps = { supervise: overrides.supervise ?? (!overrides.spawner && !overrides.makeRunner), supervisorHcBinary: ctx.supervisorHcBinary, environmentPolicy: ctx.environmentPolicy, parentSessionFile: ctx.parentSessionFile, modelRegistry: modelRegistry ?? {}, parentModel, globalDb: ctx.globalDb, store, tailer, spawn: (spec: Parameters<Spawner>[0]) => {
       if (spec.launchWarning) warning = [...new Set([warning, spec.launchWarning].filter(Boolean))].join("\n");
@@ -277,21 +299,20 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       const { pipelineId, firstRunId } = coord.start({ pipeline, handoff: args.handoff ?? "intercom" });
       const first = store.get(firstRunId);
       if (pipeline[0]?.[exactAssignment] && first?.status === "failed") {
-        return { content: `pipeline ${pipelineId} stopped: first run ${firstRunId} failed to launch`,
-          details: withWarning({ pipelineId, firstRunId, runs: [markStarted(first, prepared[0].card)] }) };
+        return result(`pipeline ${pipelineId} stopped: first run ${firstRunId} failed to launch`,
+          { pipelineId, firstRunId, runs: [markStarted(first, prepared[0].card)] });
       }
       const runs = prepared.map(({ launch, card }, index) => index === 0 && first ? markStarted(first, card) : {
         agent: launch.agent, name: launch.name, model: launch.model, ...card,
         ...(index === 0 ? { id: firstRunId, status: "running" } : { status: "pending" }),
       });
-      return { content: `pipeline ${pipelineId} started (${pipeline.length} stages), first run ${firstRunId}`,
-        details: withWarning({ pipelineId, firstRunId, runs }) };
+      return result(`pipeline ${pipelineId} started (${pipeline.length} stages), first run ${firstRunId}`, { pipelineId, firstRunId, runs });
     }
     if (steps) {
       // Each foreground step reports on exit, including the final chain outcome when applicable.
       const prepared = steps.map((item, index) => prepare(item, index, index + 1));
       const chain = prepared.map(item => item.launch);
-      if (!chain.length) return { content: "chain has no steps", details: withWarning({ chain: 0, runs: [] }) };
+      if (!chain.length) return result("chain has no steps", { chain: 0, runs: [] });
       const releaseChain = trackChain(ctx.sessionId);
       // Dispatch waits for the first row; the chain itself keeps its existing lifetime.
       let started = false;
@@ -313,7 +334,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       const runs = [markStarted(first, prepared[0].card), ...pending];
       const list = runs.map(r => `  • ${r.name ?? r.agent}${"id" in r ? ` — ${r.id}` : ""} (${r.status})`).join("\n");
       const notStarted = stopped && chain.length > 1 ? [`later steps not started: ${chain.slice(1).map(step => step.name ?? step.agent ?? "worker").join(", ")}`] : [];
-      return { content: [`chain started: ${chain.length} step(s)`, list, ...notStarted, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), details: withWarning({ chain: chain.length, first: first.name ?? first.agent, runs }) };
+      return result([`chain started: ${chain.length} step(s)`, list, ...notStarted, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), { chain: chain.length, first: first.name ?? first.agent, runs });
     }
     if (parallel) {
       const prepared = parallel.map((task, index) => prepare(task, index));
@@ -321,11 +342,11 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       const rows = await runParallel(runner, tasks, { concurrency: args.concurrency, context: args.context ?? "fresh", skill, async: true });
       const cards = prepared.flatMap(({ launch, card }) => Array.from({ length: launch.count ?? 1 }, () => card));
       const list = rows.map((r: any) => `  • ${r.name ?? r.agent} — ${r.id} (${r.status})`).join("\n");
-      return { content: `parallel started: ${rows.length} run(s)\n${list}`, details: withWarning({ runs: rows.map((row, i) => markStarted(row, cards[i])) }) };
+      return result(`parallel started: ${rows.length} run(s)\n${list}`, { runs: rows.map((row, i) => markStarted(row, cards[i])) });
     }
     const { launch, card } = prepare(args, 0);
     const row: any = await runSingle(runner, { agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, ...checkedLaunch(launch), context: args.context ?? "fresh", async: true });
-    return { content: `run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, details: withWarning({ run: markStarted(row, card) }) };
+    return result(`run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, { run: markStarted(row, card) });
   };
 }
 

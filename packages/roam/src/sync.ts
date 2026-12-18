@@ -636,14 +636,20 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (index >= 0) cursors[index] = { storeKey, stream, through }; else cursors.push({ storeKey, stream, through });
     };
     try {
-      const discovery = (await inventories).get(peer.machineId)!;
+      const round = await inventories;
+      const discovery = round.get(peer.machineId)!;
       if (discovery instanceof Error) throw discovery;
       handshake(discovery, peer); connected = true;
       if (!Array.isArray(discovery.stores)) throw new SyncFailure(1, "Invalid peer store list");
       const keys = [...new Set(discovery.stores.map(key => { storeScope(key); return key as StoreKey; }))].sort();
       if (!keys.includes("global")) throw new SyncFailure(1, "Peer global store is missing");
       const ungathered = parseUngathered(discovery.ungathered);
-      const unavailable = [...localUngathered, ...config.peers.flatMap(other => loadPeerState(globalDb, other.machineId, config.limits.targetBatchBytes).ungathered ?? [])];
+      // Retain failed peers' cached evidence for home safety, but do not use it to block this round's transfers.
+      const currentPeers = config.peers.filter(other => {
+        const inventory = round.get(other.machineId);
+        return inventory !== undefined && !(inventory instanceof Error);
+      });
+      const unavailable = [...localUngathered, ...currentPeers.flatMap(other => loadPeerState(globalDb, other.machineId, config.limits.targetBatchBytes).ungathered ?? [])];
       const blocked = (key: StoreKey) => unavailable.some(store => store.key === key);
       let globalReady = false, pulled = true;
       const gathered: Record<string, boolean> = {}, unknown = new Map<StoreKey, string[] | null>();

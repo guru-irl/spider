@@ -1,7 +1,7 @@
 import type { ClassifierResult } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { makeRunHandler } from "../actions/run";
 import { teardownAllAsync } from "../coordinators";
@@ -12,7 +12,7 @@ import type { Shape } from "../worker-classifier";
 import { parseWorkerPolicy } from "../worker-policy";
 import { registryWith, result } from "./helpers/decision-fixtures";
 import { deferred } from "./helpers/deferred";
-import { freshDb } from "./helpers/testutil";
+import { freshDb, testScratchPath } from "./helpers/testutil";
 
 const parentModel = "github-copilot/parent";
 const baseline = "github-copilot/gpt-6.1-terra:xhigh";
@@ -86,6 +86,8 @@ describe("routes only omitted workers", () => {
 });
 
 function dispatch(ids?: string[]) {
+  const root = mkdtempSync(testScratchPath("dispatch-"));
+  onTestFinished(() => rmSync(root, { force: true, recursive: true }));
   const db = freshDb();
   const file = db.raw.name;
   onTestFinished(async () => {
@@ -100,7 +102,7 @@ function dispatch(ids?: string[]) {
   const abort = new AbortController();
   const charge = vi.fn();
   const complete = deferred();
-  const ctx = { db, sessionId: randomUUID(), cwd: process.cwd(), project: { dbPath: file }, childMode: "print", signal: abort.signal,
+  const ctx = { db, runScratchProject: { stateRoot: root, storage: "worktree" }, sessionId: randomUUID(), cwd: process.cwd(), project: { dbPath: file }, childMode: "print", signal: abort.signal,
     parentModel, modelDefaults: { worker: baseline }, configuredModels: { worker: baseline }, modelRegistry: registry,
     workerPolicy: policy, usage: vi.fn(() => charge), pi: { sendMessage(message: { details?: { chain?: { outcome: string } } }) {
       if (message.details?.chain?.outcome === "complete") complete.resolve();
@@ -149,6 +151,24 @@ describe("preflights every item before launch", () => {
     untouched();
   });
 
+  it("rejects a malformed last task or role before classifying earlier work", async () => {
+    const { handler, ctx, lookup, untouched } = dispatch();
+    for (const last of [{ agent: "worker" }, { ...worker, task: 1 }, { ...worker, agent: 1 }, { ...worker, context: "bad" }]) {
+      await expect(handler({ tasks: [worker, last] }, ctx)).rejects.toThrow(/task|agent|context/i);
+    }
+    expect(lookup).not.toHaveBeenCalled();
+    untouched();
+  });
+
+  it("rejects invalid parallel counts even when all the workers are pinned", async () => {
+    const { registry, lookup } = service();
+    const items = [{ ...worker, model: "other/custom", count: 1.5 }];
+    const input = { shape: "tasks" as const, items, policy, planning: [false], parentModel, registry };
+    await expect(routeRun(input)).rejects.toThrow(/count/i);
+    expect(await routeRun({ ...input, parentModel: "other/parent" })).toEqual([{ kind: "manual" }]);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
   it("refuses unavailable routine fallback and ignores a caller's premiumLimit", async () => {
     const { handler, ctx, untouched } = dispatch(["gpt-6.2-sol"]);
     await expect(handler({ task: "{previous}" }, ctx)).rejects.toThrow(/exact worker assignment/);
@@ -173,6 +193,21 @@ describe("preflights every item before launch", () => {
     expect(spawn).toHaveBeenCalledTimes(3);
     expect(details.runs).toMatchObject(Array(3).fill({ agent: "worker", task: "implement", model: "github-copilot/gpt-6.2-sol", thinking: "high" }));
     for (const [spec] of spawn.mock.calls) expect(spec.model).toBe("github-copilot/gpt-6.2-sol");
+  });
+
+  it("keeps cards aligned with mixed copies and charges each typed response only once", async () => {
+    const { handler, ctx, spawn, classify, charge } = dispatch();
+    classify.mockResolvedValueOnce(answer("routine"));
+    charge.mockImplementation(() => { throw Error("accounting unavailable"); });
+    const { details } = await handler({ tasks: [worker, { ...worker, count: 2, model: "other/id" },
+      { ...worker, count: 2, task: "feature" }, { ...worker, profile: "complex" }] }, { ...ctx, workerPolicy: parseWorkerPolicy(true, 2) });
+    expect(classify).toHaveBeenCalledTimes(2);
+    expect(charge).toHaveBeenCalledTimes(2);
+    const models = ["github-copilot/gpt-6.1-terra", "other/id", "other/id", "github-copilot/gpt-6.2-sol", "github-copilot/gpt-6.2-sol", "github-copilot/gpt-6.1-terra"];
+    expect(spawn.mock.calls.map(([spec]) => spec.model)).toEqual(models);
+    expect(details.runs).toMatchObject(models.map(model => ({ model })));
+    expect(details.runs.map((row: { override?: boolean; fallback?: boolean }) => row.override ? "override" : row.fallback ? "fallback" : "auto"))
+      .toEqual(["auto", "override", "override", "auto", "auto", "fallback"]);
   });
 
   it("freezes unexpanded decisions, using only the omitted first chain task fallback", async () => {

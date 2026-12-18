@@ -103,7 +103,7 @@ it("a v0 home appearing during initial assignment wins without aborting sync", a
   vi.spyOn(f.stores, "origins").mockImplementation(() => {
     const origins = new Map(realOrigins());
     const entries = origins[Symbol.iterator].bind(origins);
-    origins[Symbol.iterator] = function* () {
+    origins[Symbol.iterator] = function* (): Generator<[string, ReadonlySet<string>], undefined> {
       for (const entry of entries()) {
         if (entry[0] !== "session-race") { yield entry; continue; }
         f.global.db.exec(raceTrigger);

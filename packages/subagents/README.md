@@ -304,7 +304,15 @@ schema also documents an `{outputs.<as>}` template variable and a per-stage
 
 ### Model resolution
 
-For harder work, use `agent:"worker"` with `profile:"complex"`. Only workers accept `profile`. The default is `regular`. In a task list, chain or pipeline, put the profile on each worker item, not on the group.
+Leave `model`, `thinking` and `profile` out of worker items to use [automatic routing](../../docs/guide/configuration.md#automatic-worker-routing). It defaults to on for active, configured GitHub Copilot sessions. The host passes the protected policy and persisted role pins separately from resolved role defaults. `routeRun` keeps the exact Terra xhigh worker and Astra medium planner baselines eligible. A different role pin, an explicit model or thinking level, or either worker profile bypasses automatic selection. Other providers, disabled routing and callers without a policy use the existing resolver.
+
+`classifyBriefs` sends Decision 1 at most the first 2,048 Unicode code points of each static worker task, with placeholders removed and no handoff values added. An empty excerpt or an unusable decision falls back to routine with a reason. A fresh standalone `planner` with `writing-plans` uses the architecture assignment without classification. `routeRun` checks exact assignments and counts each nonroutine worker copy against the dispatch limit before creating a run. An unavailable selection or excess count refuses the group, not just the affected item.
+
+Only the user can change `models.workerRouting` (default `true`) and `models.workerPremiumLimit` (default `8`) in global config. Zero permits routine routing. Set `models.workerRouting` to `false` to stop new automatic choices without changing prepared work. The host's assignment display checks local readiness, not service entitlement.
+
+#### Manual and legacy assignments
+
+Only workers accept `profile`. Use `regular` or `complex` on each worker item, not on the group.
 
 `actions/run.ts` and the host's assignment display use `assignmentResolver`. An explicit model wins. A complex worker uses `models.defaults.worker_complex` if configured. Otherwise it follows the regular worker and reports a fallback when a regular assignment exists. `worker_complex` is a configuration key, not an agent name.
 

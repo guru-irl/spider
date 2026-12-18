@@ -102,7 +102,7 @@ import {
   renderRememberResult, renderRecallResult, renderPending, MEMORY_CONSOLIDATE_RENAMED_MESSAGE,
 } from "@spider/memory";
 import { makeTodo, makeTodosCommand, viewCatalogSession } from "@spider/todo";
-import { WORKER_PROFILES, registerSubagentActions, adoptReloadedChildren, adoptableFor, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
+import { parseWorkerPolicy, WORKER_PROFILES, registerSubagentActions, adoptReloadedChildren, adoptableFor, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
 import {
   registerOrganism,
   readOrganismConfig,
@@ -906,12 +906,18 @@ export function buildActionCtx(
   // precedence without ever touching the config file directly.
   const configuredModels = (settings.config["models.defaults"] as Record<string, string> | undefined) ?? {};
   const modelDefaults = args.action === "run" ? models.resolveRoleDefaults(listCatalog(modelRegistry), configuredModels) : configuredModels;
+  const routing = args.action === "run" ? {
+    configuredModels,
+    workerPolicy: settings.globalReadFailed
+      ? { kind: "invalid" as const, reason: "Cannot verify worker routing: check the global config file." }
+      : parseWorkerPolicy(settings.config["models.workerRouting"], settings.config["models.workerPremiumLimit"]),
+  } : undefined;
   const configuredChildMode = settings.config["subagents.childMode"];
   if (args.action === "run" && configuredChildMode !== "rpc" && configuredChildMode !== "print") throw new Error("subagents.childMode must be rpc or print");
   const childMode = configuredChildMode === "print" ? "print" : "rpc";
   const accounting = usageRuntimes.get(pi);
   const searchSettings = args.action === "search" ? { conversations: settings.config["conversations.enabled"] !== false } : undefined;
-  return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, runProject: sessionRun?.project, runScratchProject, repoDb, globalDb: open(() => readOnlyRepo ? openGlobalReadOnly() : openGlobal()), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions, ...searchSettings };
+  return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, runProject: sessionRun?.project, runScratchProject, repoDb, globalDb: open(() => readOnlyRepo ? openGlobalReadOnly() : openGlobal()), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions, ...searchSettings, ...routing };
 }
 
 async function dispatchWithDoctorSnapshot(

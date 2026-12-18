@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { isThinkingLevel, resolveThinking, thinkingFromModel, stripThinkingSuffix, type ThinkingModel } from "@spider/db-core";
 import { catalog, resolveRoleDefaults, type ModelEntry, type EnumeratedModel } from "@spider/models";
 import { readOrganismConfig } from "@spider/organism";
-import { assignmentResolver } from "@spider/subagents";
+import { assignmentResolver, assertExact, eligibleCopilot, parseWorkerPolicy } from "@spider/subagents";
 import { backgroundModel, configuredAux, BACKGROUND_THINKING } from "./background-model";
 import { MODEL_ROLES, CONFIGURABLE_MODEL_ROLES, type ModelAssignment } from "@spider/ui";
 import { DEFAULTS, configValues, controlConfig, modelDefaultLayers, modelDefaultLayerForEdit, configStateRoot, type ConfigProject } from "../control.js";
@@ -125,8 +125,10 @@ export function listCatalog(registry: unknown): ModelEntry[] {
 /** The picker still needs the catalog. The tool result carries only active assignments. */
 export function assignedModels(project: ConfigProject, registry: unknown, parent?: string): {
   assignments: ModelAssignment[]; sources: Record<string, string>; errors: string[];
+  routing?: { enabled: boolean; eligible: boolean; premiumLimit: number; planner: string;
+    candidates: Array<{ slot: string; ref: string; ready: boolean }> };
 } {
-  const { config, sources, errors } = configValues(project);
+  const { config, sources, errors, globalReadFailed } = configValues(project);
   const available = listCatalog(registry);
   const defaults = resolveRoleDefaults(available, config["models.defaults"] as Record<string, string> | undefined);
   const origins = sources["models.defaults"] as Record<string, string> | undefined;
@@ -171,5 +173,18 @@ export function assignedModels(project: ConfigProject, registry: unknown, parent
   }
   const summary = config["compaction.summaryModel"];
   if (typeof summary === "string") automation("compaction", summary, config["compaction.summaryThinking"], "compaction.summaryModel", "compaction.summaryThinking");
-  return { assignments, sources: agentSources, errors };
+  const manual = { assignments, sources: agentSources, errors };
+  const policy = parseWorkerPolicy(config["models.workerRouting"], config["models.workerPremiumLimit"]);
+  if (globalReadFailed || policy.kind !== "on" || !eligibleCopilot(registry, parent)) return manual;
+  // Local availability only. Never discover or call a classifier to display assignments.
+  const candidates = Object.entries(policy.routes).map(([slot, ref]) => {
+    try {
+      assertExact(registry, { model: stripThinkingSuffix(ref)!, thinking: thinkingFromModel(ref) });
+      return { slot, ref, ready: true };
+    } catch {
+      return { slot, ref, ready: false };
+    }
+  });
+  return { ...manual, routing: { enabled: true, eligible: true, premiumLimit: policy.premiumLimit,
+    planner: policy.routes.architecture, candidates } };
 }

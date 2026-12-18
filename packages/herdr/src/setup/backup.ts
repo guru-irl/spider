@@ -82,7 +82,8 @@ function jsonValueEnd(source: string, start: number): number {
   }
   throw new HerdrError('invalid-app-settings', 'Unterminated JSON value');
 }
-function jsonFields(source: string, start: number): JsonField[] {
+/** Return lossless field spans for an object in already parsed JSON text. */
+export function jsonFields(source: string, start: number): JsonField[] {
   if (source[start] !== '{') throw new HerdrError('invalid-app-settings', 'Expected a JSON object');
   const fields: JsonField[] = []; let i = start + 1, previous: number | undefined;
   const whitespace = () => { while (/\s/.test(source[i] ?? '') && i < source.length) i++; };

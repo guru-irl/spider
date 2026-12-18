@@ -11,7 +11,7 @@ export type RouteChoice =
   | { kind: "planner"; ref: string }
   | { kind: "worker"; ref: string; decision: Decision };
 
-export async function routeRun(input: {
+export function routeRun(input: {
   shape: Shape;
   items: readonly RouteItem[];
   baseTask?: string;
@@ -22,7 +22,7 @@ export async function routeRun(input: {
   registry: unknown;
   signal?: AbortSignal;
   onUsage?: (entry: ModelUsage) => void;
-}): Promise<RouteChoice[]> {
+}): RouteChoice[] | Promise<RouteChoice[]> {
   const { shape, items, planning, configuredModels, policy, registry, parentModel, signal } = input;
   signal?.throwIfAborted();
   const workers: { index: number; copies: number; brief: Brief }[] = [];
@@ -48,15 +48,15 @@ export async function routeRun(input: {
   const invalidCount = policy.kind === "on" && shape === "tasks" && items.some(({ count }) =>
     count !== undefined && (!Number.isSafeInteger(count) || count <= 0));
   if (policy.kind === "off" || (!automatic && !invalidCount) || !eligibleCopilot(registry, parentModel)) return choices;
-  if (invalidCount) throw Error("Each parallel count must be a positive safe integer.");
-  if (policy.kind === "invalid") throw Error(policy.reason);
+  if (invalidCount) return Promise.reject(Error("Each parallel count must be a positive safe integer."));
+  if (policy.kind === "invalid") return Promise.reject(Error(policy.reason));
   const { routes, premiumLimit } = policy;
   for (const index of planners) {
-    if (shape !== "single" || items[index].context === "fork") throw Error("Use a fresh standalone planner for writing-plans.");
+    if (shape !== "single" || items[index].context === "fork") return Promise.reject(Error("Use a fresh standalone planner for writing-plans."));
     choices[index] = { kind: "planner", ref: routes.architecture };
   }
-  if (workers.length) {
-    const decisions = await classifyBriefs(registry, workers.map(worker => worker.brief), signal, input.onUsage);
+  if (!workers.length) return checkedChoices();
+  return classifyBriefs(registry, workers.map(worker => worker.brief), signal, input.onUsage).then(decisions => {
     signal?.throwIfAborted();
     if (!eligibleCopilot(registry, parentModel)) throw Error("Copilot is no longer configured for this dispatch.");
     let remaining = premiumLimit;
@@ -68,12 +68,16 @@ export async function routeRun(input: {
       }
       choices[index] = { kind: "worker", ref: routes[decision.slot], decision };
     }
-  }
-  for (const choice of choices) {
-    if (choice.kind === "worker" || choice.kind === "planner") {
-      assertExact(registry, { model: stripThinkingSuffix(choice.ref)!, thinking: thinkingFromModel(choice.ref) });
+    return checkedChoices();
+  });
+
+  function checkedChoices(): RouteChoice[] {
+    for (const choice of choices) {
+      if (choice.kind === "worker" || choice.kind === "planner") {
+        assertExact(registry, { model: stripThinkingSuffix(choice.ref)!, thinking: thinkingFromModel(choice.ref) });
+      }
     }
+    signal?.throwIfAborted();
+    return choices;
   }
-  signal?.throwIfAborted();
-  return choices;
 }

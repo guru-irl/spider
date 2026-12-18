@@ -1,4 +1,4 @@
-import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, type Db } from "@spider/db-core";
+import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, stripThinkingSuffix, thinkingFromModel, type Db } from "@spider/db-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -14,6 +14,7 @@ import { runChain } from "../chain";
 import { runParallel } from "../parallel";
 import { runSingle } from "../single";
 import { assignmentResolver, WORKER_PROFILES, type ModelRequest } from "../model-resolve";
+import { checkedLaunch, exactAssignment, type CheckedLaunch } from "../worker-policy";
 import { routeRun, type RouteItem } from "../route-run";
 import { defaultSpawner } from "../spawn-default";
 import { latestRunOutput } from "../completion-output";
@@ -213,12 +214,6 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       configuredModels: ctx.configuredModels, registry: modelRegistry, parentModel, signal, onUsage,
     });
     signal?.throwIfAborted();
-    const assignments = choices.map((choice, index) => {
-      if (choice.kind === "legacy" || choice.kind === "manual") return original[index];
-      const item = items[index];
-      return assignmentResolver(modelRegistry, { [item.agent ?? "worker"]: choice.ref }, parent)(item);
-    });
-    signal?.throwIfAborted();
     const scratchProject = ctx.runScratchProject ?? (ctx.runProject?.storage === "private" ? ctx.runProject : ctx.project?.storage === "private" ? ctx.project : ctx.cwd);
     if (typeof scratchProject !== "string" && scratchProject.storage === "private") {
       ensurePrivateWorktreeDirectory(scratchProject, "agent-tmp");
@@ -242,7 +237,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     const thinkingDiagnostics: Array<{ model?: string; requested?: string; effective?: string; notice?: string; step?: number }> = [];
     const withWarning = (details: any) => ({ ...details, ...(warning ? { warning } : {}), ...(thinkingDiagnostics.length ? { thinkingDiagnostics } : {}) });
     const orchestratorTarget = childMode === "rpc" ? process.env.PI_INTERCOM_SESSION_ID ?? ctx.sessionId : undefined;
-    const runnerDeps = { supervise: overrides.supervise ?? (!overrides.spawner && !overrides.makeRunner), supervisorHcBinary: ctx.supervisorHcBinary, environmentPolicy: ctx.environmentPolicy, parentSessionFile: ctx.parentSessionFile, modelRegistry: modelRegistry ?? {}, globalDb: ctx.globalDb, store, tailer, spawn: (spec: Parameters<Spawner>[0]) => {
+    const runnerDeps = { supervise: overrides.supervise ?? (!overrides.spawner && !overrides.makeRunner), supervisorHcBinary: ctx.supervisorHcBinary, environmentPolicy: ctx.environmentPolicy, parentSessionFile: ctx.parentSessionFile, modelRegistry: modelRegistry ?? {}, parentModel, globalDb: ctx.globalDb, store, tailer, spawn: (spec: Parameters<Spawner>[0]) => {
       if (spec.launchWarning) warning = [...new Set([warning, spec.launchWarning].filter(Boolean))].join("\n");
       return spawn(spec);
     }, scratchRoot, dbPath, onComplete, reportUsage: (run: import("../run-store").RunRow) => safelyReportUsage(ctx.db, run, row => ctx.reportUsage?.(ctx.db, row)), childMode, reviewerExcludeTools: ctx.reviewerExcludeTools, subagentOnlyExtensions: ctx.subagentOnlyExtensions, orchestratorTarget };
@@ -250,8 +245,16 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       ? overrides.makeRunner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps)
       : new Runner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps);
 
-    const prepare = <T extends ModelRequest>(item: T, index: number, step?: number) => {
-      const { model, resolution, markers } = assignments[index];
+    const prepare = <T extends ModelRequest & CheckedLaunch>(item: T, index: number, step?: number): {
+      launch: T & CheckedLaunch; card: { thinking?: string; fallback?: boolean; override?: boolean };
+    } => {
+      const choice = choices[index];
+      if (choice.kind === "worker" || choice.kind === "planner") {
+        // routeRun already verified this exact ref. Never resolve it again as a role default.
+        const pick = Object.freeze({ model: stripThinkingSuffix(choice.ref)!, thinking: thinkingFromModel(choice.ref) });
+        return { launch: { ...item, ...pick, [exactAssignment]: pick }, card: { thinking: pick.thinking } };
+      }
+      const { model, resolution, markers } = original[index];
       if (resolution.notice) thinkingDiagnostics.push({ model, ...resolution, ...(step !== undefined ? { step } : {}) });
       // Runner needs the requested level to record adjustment notices in the run log.
       return { launch: { ...item, model, thinking: resolution.requested }, card: { ...markers, thinking: resolution.effective } };
@@ -273,6 +276,10 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       coords.pipelines.push(coord);
       const { pipelineId, firstRunId } = coord.start({ pipeline, handoff: args.handoff ?? "intercom" });
       const first = store.get(firstRunId);
+      if (pipeline[0]?.[exactAssignment] && first?.status === "failed") {
+        return { content: `pipeline ${pipelineId} stopped: first run ${firstRunId} failed to launch`,
+          details: withWarning({ pipelineId, firstRunId, runs: [markStarted(first, prepared[0].card)] }) };
+      }
       const runs = prepared.map(({ launch, card }, index) => index === 0 && first ? markStarted(first, card) : {
         agent: launch.agent, name: launch.name, model: launch.model, ...card,
         ...(index === 0 ? { id: firstRunId, status: "running" } : { status: "pending" }),
@@ -317,7 +324,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       return { content: `parallel started: ${rows.length} run(s)\n${list}`, details: withWarning({ runs: rows.map((row, i) => markStarted(row, cards[i])) }) };
     }
     const { launch, card } = prepare(args, 0);
-    const row: any = await runSingle(runner, { agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, context: args.context ?? "fresh", async: true });
+    const row: any = await runSingle(runner, { agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, ...checkedLaunch(launch), context: args.context ?? "fresh", async: true });
     return { content: `run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, details: withWarning({ run: markStarted(row, card) }) };
   };
 }

@@ -1,3 +1,4 @@
+import { checkedLaunch, type CheckedLaunch } from "./worker-policy";
 import type { Runner } from "./runner";
 import type { RunRow } from "./run-store";
 
@@ -7,7 +8,7 @@ function interpolate(tmpl: string, vars: { task: string; previous: string }): st
 
 export async function runChain(
   runner: Runner,
-  steps: Array<{ agent?: string; task?: string; name?: string; model?: string; thinking?: string; context?: "fresh" | "fork" }>,
+  steps: Array<CheckedLaunch & { agent?: string; task?: string; name?: string; model?: string; thinking?: string; context?: "fresh" | "fork" }>,
   base: { task: string; context: "fresh" | "fork"; skill?: string },
   onFirstStarted?: (row: RunRow) => void,
 ): Promise<RunRow[]> {
@@ -23,6 +24,7 @@ export async function runChain(
       name: s.name,
       model: s.model,
       thinking: s.thinking,
+      ...checkedLaunch(s),
       skill: base.skill,
       context: s.context ?? base.context,
       phase: `step-${i + 1}`,

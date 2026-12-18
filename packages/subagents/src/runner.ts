@@ -5,6 +5,7 @@ import { emitStatus } from "./run-events";
 import { buildChildSpawnSpec, type ChildSpawnSpec } from "./pi-args";
 import type { ExecutionEnvironmentPolicy } from '@spider/herdr';
 import { registerChild, unregisterChild } from "./coordinators";
+import { assertExact, eligibleCopilot, exactAssignment, type CheckedLaunch } from "./worker-policy";
 import { resolveModelThinking } from "./model-resolve";
 import { registerShared, releaseShared, setSink, type CompletionSink, type SharedChildEntry, type SharedHandle } from "./child-registry";
 import { decideOutcome, NO_DELIVERABLE_RESULT, summarizeCompletionEvents } from "./completion-output";
@@ -53,7 +54,7 @@ export type Spawner = (spec: ChildSpawnSpec) => ChildHandle;
 
 type StopSnapshot = Pick<RunRow, "status" | "ended_at" | "result" | "name"> & { eventId: number };
 
-export interface RunOpts {
+export interface RunOpts extends CheckedLaunch {
   agent: string;
   role?: string;
   name?: string;
@@ -76,12 +77,13 @@ export class Runner {
     private db: Db,
     private sessionId: string,
     private cwd: string,
-    private deps: { supervise?: boolean; supervisorHcBinary?: string; environmentPolicy?: ExecutionEnvironmentPolicy; parentSessionFile?: string; modelRegistry?: unknown; globalDb?: Db; store: RunStore; tailer: RunEventTailer; spawn: Spawner; scratchRoot: string; dbPath: string; childMode?: "rpc" | "print"; reviewerExcludeTools?: readonly string[]; subagentOnlyExtensions?: string[]; orchestratorTarget?: string; reportUsage?: (run: RunRow) => void; onComplete?: (run: RunRow, status: TerminalRunStatus, result?: string) => void }
+    private deps: { supervise?: boolean; supervisorHcBinary?: string; environmentPolicy?: ExecutionEnvironmentPolicy; parentSessionFile?: string; modelRegistry?: unknown; parentModel?: string; globalDb?: Db; store: RunStore; tailer: RunEventTailer; spawn: Spawner; scratchRoot: string; dbPath: string; childMode?: "rpc" | "print"; reviewerExcludeTools?: readonly string[]; subagentOnlyExtensions?: string[]; orchestratorTarget?: string; reportUsage?: (run: RunRow) => void; onComplete?: (run: RunRow, status: TerminalRunStatus, result?: string) => void }
   ) {}
 
   private makeRun(opts: RunOpts): RunRow {
     if (opts.context === "fork" && !this.deps.parentSessionFile) throw new Error("Cannot fork: parent has no session file. Use context:\"fresh\" for an in-memory parent.");
-    const thinking = this.deps.modelRegistry === undefined ? undefined : resolveModelThinking(this.deps.modelRegistry, opts.model, opts.thinking);
+    const thinking = opts[exactAssignment] || this.deps.modelRegistry === undefined
+      ? undefined : resolveModelThinking(this.deps.modelRegistry, opts.model, opts.thinking);
     const { id } = this.deps.store.create({
       sessionId: this.sessionId,
       parentRunId: opts.parentRunId,
@@ -281,6 +283,16 @@ export class Runner {
   private launch(run: RunRow, opts: RunOpts, survivable: boolean): ChildHandle | undefined {
     let handle: ChildHandle | undefined;
     try {
+      const pick = opts[exactAssignment];
+      if (pick) {
+        if (run.model !== pick.model || (run.thinking ?? undefined) !== pick.thinking) {
+          throw Error("Worker assignment changed after preflight. Dispatch again.");
+        }
+        if (!eligibleCopilot(this.deps.modelRegistry, this.deps.parentModel)) {
+          throw Error("Copilot is no longer configured. Restore access and dispatch again.");
+        }
+        assertExact(this.deps.modelRegistry, pick);
+      }
       this.db.transaction(() => {
         this.deps.store.start(run.id);
         emitStatus(this.db, { runId: run.id, sessionId: this.sessionId, status: "running", summary: run.name ?? undefined });

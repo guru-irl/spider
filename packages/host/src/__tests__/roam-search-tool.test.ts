@@ -21,7 +21,7 @@ import { writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import { registerLinkedFolder, repoKey, storeFixture, worktreeKey } from "../../../db-core/src/__tests__/fixtures/store-links";
 import { addMemory } from "@spider/memory";
-import { commitChange, requestReport } from "@spider/ledger";
+import { commitChange, leaseSnapshot, previous, previousRow, publishReport, requestReport, submitDraft, unresolved } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { RunStore } from "../../../subagents/src/run-store";
 import { emitLog } from "../../../subagents/src/run-events";
@@ -389,6 +389,42 @@ it("accepts a report reservation before work but still detects later gaps", asyn
   const partial = await search(args, true);
   expect(partial.structuredContent.hits).toHaveLength(2);
   expect(partial.structuredContent.incomplete).toBe(true);
+});
+
+it("does not report a gap after publishing a reserved first revision with later work", async () => {
+  const { search, host } = ledgerTools(true, true);
+  const owner = { project: "worktree:example:main", sessionId: "parent", home: "native" } as const;
+  const request = requestReport(host.db, owner, { eventId: "before-work", ready: false });
+  const work = host.db.prepare("SELECT id, revision FROM ledger_work WHERE session_id='parent'").get() as { id: string; revision: number };
+  const snapshot = leaseSnapshot(host.db, owner, request, "reporter", { previous, previousRow, unresolved, isCurrentRun: () => true });
+  submitDraft(snapshot, { kind: "overview", text: "Progress", unresolvedReviewCount: 0 });
+  submitDraft(snapshot, { kind: "section", id: work.id, sourceRevision: work.revision, text: "Check", referenceIds: [] });
+  expect(publishReport(host.db, owner, { snapshot }).coveredRevision).toBe(2);
+  expect(host.db.prepare("SELECT count(*) FROM ledger_pending WHERE session_id='parent'").pluck().get()).toBe(0);
+  expect(host.db.prepare("SELECT capture_enabled FROM roam_meta").pluck().get()).toBe(0);
+  const args = { kinds: ["ledger"], session: "parent" };
+  const result = await search(args, true);
+  expect(result.structuredContent.hits).toHaveLength(2);
+  expect(result.structuredContent.incomplete).toBeFalsy();
+  expect(result.structuredContent.unverified).toBeUndefined();
+  expect(result.content[0].text).not.toMatch(/incomplete|unverified/i);
+  host.db.exec("UPDATE ledger_owners SET revision=revision+1 WHERE session_id='parent'");
+  const gap = await search(args, true);
+  expect(gap.structuredContent.hits).toHaveLength(2);
+  expect(gap.structuredContent.incomplete).toBe(true);
+});
+
+it("does not report a missing revision when two events have the same revision", async () => {
+  const { search, host } = ledgerTools(true);
+  host.db.exec(`INSERT INTO ledger_events(id,project,session_id,work_id,revision,owner_revision,actor,source_event_id,
+      time,phase,decision,reason,evidence,result,step_facts,change_json)
+    SELECT 'duplicate-event',project,session_id,work_id,revision,owner_revision,actor,'duplicate-source',
+      time,phase,decision,reason,evidence,result,step_facts,change_json
+    FROM ledger_events WHERE session_id='parent'`);
+  const result = await search({ kinds: ["ledger"], session: "parent" }, true);
+  expect(result.structuredContent.hits).toHaveLength(3);
+  expect(result.structuredContent.incomplete).toBeFalsy();
+  expect(result.content[0].text).not.toContain("Incomplete results");
 });
 
 it("distinguishes a bounded history check from an observed gap", async () => {

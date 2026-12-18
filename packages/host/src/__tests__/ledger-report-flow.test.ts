@@ -18,16 +18,17 @@ import type { SessionId } from "../../../herdr/src/contracts.js";
 import { type DraftPart, commitChange, type Receipt } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { createReportFlow, type ReportOutcome } from "../ledger/report-flow";
-import type { ReporterModel } from "../ledger/reporter";
+import type { ReporterModel, ReporterModels } from "../ledger/reporter";
 import { readNotifications } from "../notifications/store";
 
 const refresh = { kind: "status-request", eventId: "refresh:1" } as const;
 const overview: DraftPart = { kind: "overview", text: "Waiting for review", unresolvedReviewCount: 0 };
 const section = (work: Receipt): DraftPart => ({ kind: "section", id: work.id, sourceRevision: work.revision,
   text: "Review remains open", referenceIds: "all" });
-const submit = (part: DraftPart) => JSON.stringify({ submit: part, notes: "" });
+const summary = (text = overview.text) => JSON.stringify({ text, unresolvedReviewCount: 0 });
+const models = (editor: ReporterModel): ReporterModels => ({ section: async () => "{}", overview: editor });
 
-function fixture() {
+function fixture(timeoutMs = 30_000) {
   const root = realpathSync(mkdtempSync(join(dirname(scratchDbPath("ledger")), "report-flow-")));
   const handles: Db[] = [];
   const lifetime = new AbortController();
@@ -61,9 +62,9 @@ function fixture() {
   const current = createLedgerAuthority(() => host);
   const grant = current()!;
   const jobs: Promise<ReportOutcome>[] = [];
-  const model: { resolve(): ReporterModel | undefined } = { resolve: () => undefined };
+  const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
   const flow = createReportFlow(grant, {
-    historyDbPath: dbPath, signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+    historyDbPath: dbPath, signal: lifetime.signal, maxTurns: 12, timeoutMs,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
     resolveModel: () => model.resolve(), track: job => jobs.push(job),
   });
@@ -77,12 +78,12 @@ it("groups committed causes on the store request and delivers just one local occ
   const { db, flow, jobs, model, add, notices, pending } = fixture();
   const calls: boolean[] = [];
   const group = db.transaction(() => {
-    const work = add();
+    add();
     const id = db.prepare("SELECT group_id FROM ledger_pending").pluck().get();
-    model.resolve = () => async () => {
-      calls.push(db.raw.inTransaction);
-      return submit(calls.length === 1 ? section(work) : overview);
-    };
+    model.resolve = () => ({
+      section: async () => { calls.push(db.raw.inTransaction); return JSON.stringify({ text: "Review open" }); },
+      overview: async () => { calls.push(db.raw.inTransaction); return summary(); },
+    });
     flow.request({ kind: "started", eventId: "parent:add" });
     flow.request(refresh);
     flow.request(refresh);
@@ -124,7 +125,7 @@ it("leaves facts pending without a model and accepts a later explicit refresh", 
   expect(pending()).toMatchObject({ urgent: 1, lease_id: null });
   expect(db.prepare("SELECT * FROM ledger_publications").all()).toEqual([]);
   expect(notices()).toEqual([]);
-  model.resolve = () => async () => submit(overview);
+  model.resolve = () => models(async () => summary());
   expect(flow.request(refresh)).toBe(false);
   flow.request({ ...refresh, eventId: "refresh:2" });
   expect(await jobs[1]).toMatchObject({ status: "published", delivery: "acknowledged" });
@@ -134,7 +135,7 @@ it("leaves facts pending without a model and accepts a later explicit refresh", 
 it("requires complete coverage and current revisions from both the parent and the reporter", async () => {
   const { flow, model, jobs, add, pending, notices } = fixture();
   const work = add();
-  model.resolve = () => async () => submit(overview);
+  model.resolve = () => models(async () => summary());
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
   const parts = [section(work), overview];
@@ -154,9 +155,9 @@ function holdModel() {
   let begin!: (signal: AbortSignal) => void, finish!: (value: string) => void;
   const started = new Promise<AbortSignal>(resolve => { begin = resolve; });
   const answer = new Promise<string>(resolve => { finish = resolve; });
-  f.model.resolve = () => (_system, _prompt, signal) => { begin(signal); return answer; };
+  f.model.resolve = () => models((_system, _prompt, signal) => { begin(signal); return answer; });
   f.flow.request(refresh);
-  return { ...f, started, finish };
+  return { ...f, started: Promise.race([started, f.jobs[0].then((): never => { throw Error("No overview"); })]), finish };
 }
 
 it("does not let a lost and restored parent grant publish a late answer", async () => {
@@ -166,7 +167,7 @@ it("does not let a lost and restored parent grant publish a late answer", async 
   expect(current()).toBeUndefined();
   host.kind = "parent";
   expect(current()).toBeDefined();
-  finish(submit(overview));
+  finish(summary());
   expect(await jobs[0]).toEqual({ status: "pending" });
   expect(() => flow.request({ ...refresh, eventId: "old" })).toThrow();
   expect(pending()).toMatchObject({ lease_id: null });
@@ -179,7 +180,7 @@ it("cancels a stalled provider and refuses its late answer", async () => {
   lifetime.abort();
   expect(signal.aborted).toBe(true);
   expect(await jobs[0]).toEqual({ status: "pending" });
-  finish(submit(overview));
+  finish(summary());
   expect(pending()).toMatchObject({ lease_id: null });
   expect(notices()).toEqual([]);
 });
@@ -192,7 +193,7 @@ it("lets a new milestone replace a stalled run without holding a write lock", as
   flow.request({ kind: "started", eventId: "parent:add" }, { revision: work.ownerRevision, parts: [section(work), overview] });
   expect(signal.aborted).toBe(true);
   expect(await jobs[1]).toMatchObject({ status: "published" });
-  finish(submit({ ...overview, text: "Obsolete" }));
+  finish(summary("Obsolete"));
   await jobs[0];
   expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
   expect(notices()).toHaveLength(1);
@@ -201,7 +202,7 @@ it("lets a new milestone replace a stalled run without holding a write lock", as
 it("keeps a committed version and reconciles its receipt without rerunning the reporter", async () => {
   const { db, jobs, model, flow, notices } = fixture();
   db.exec("CREATE TRIGGER refuse BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'offline'); END");
-  model.resolve = () => async () => submit(overview);
+  model.resolve = () => models(async () => summary());
   flow.request(refresh);
   expect(await jobs[0]).toMatchObject({ status: "published", delivery: "pending" });
   expect(notices()).toEqual([]);
@@ -213,17 +214,79 @@ it("keeps a committed version and reconciles its receipt without rerunning the r
 
 it("preserves the last publication and the new work when the leased revision changes without another launch", async () => {
   const { db, model, flow, jobs, add, pending, notices } = fixture();
-  model.resolve = () => async () => submit(overview);
+  model.resolve = () => models(async () => summary());
   flow.request(refresh);
   expect(await jobs[0]).toMatchObject({ status: "published" });
-  model.resolve = () => async () => {
+  model.resolve = () => models(async () => {
     add();
-    return submit({ ...overview, text: "Stale revision" });
-  };
+    return summary("Stale revision");
+  });
   flow.request({ ...refresh, eventId: "refresh:2" });
   expect(await jobs[1]).toEqual({ status: "pending" });
   expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
   expect(db.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["Ship"]);
   expect(pending()).toMatchObject({ lease_id: null });
   expect(notices()).toHaveLength(1);
+});
+
+it("drains on one invalid entry even when three siblings ignore cancellation", async () => {
+  const { flow, model, jobs, db, grant, pending, notices } = fixture();
+  for (let i = 0; i < 6; i++) commitChange(db, grant.owner, { op: "add", operationId: `add-${i}`,
+    goal: `Check ${i}`, doneWhen: "Verified", next: "Review" });
+  const signals: AbortSignal[] = [];
+  let finish!: (value: string) => void;
+  const held = new Promise<string>(resolve => { finish = resolve; });
+  onTestFinished(() => finish("{}"));
+  const editor = vi.fn(async () => summary());
+  model.resolve = () => ({ section: async (_, __, signal) => {
+    signals.push(signal);
+    return signals.length === 2 ? "not JSON" : held;
+  }, overview: editor });
+  flow.request(refresh);
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(signals).toHaveLength(4);
+  expect(signals.every(signal => signal.aborted)).toBe(true);
+  expect(pending()).toMatchObject({ lease_id: null });
+  expect(notices()).toEqual([]);
+  expect(db.prepare("SELECT * FROM ledger_publications").all()).toEqual([]);
+  model.resolve = () => ({ section: async () => JSON.stringify({ text: "Ready" }), overview: editor });
+  flow.request({ ...refresh, eventId: "again" });
+  expect(await jobs[1]).toMatchObject({ status: "published" });
+  finish(JSON.stringify({ text: "Late" }));
+  await held;
+  expect(editor).toHaveBeenCalledTimes(1);
+  expect(notices()).toHaveLength(1);
+  expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
+});
+
+it.each([30_000, 180_000])("shares a capped deadline across both roles (host %i)", async budget => {
+  const { flow, model, jobs, add, pending, notices } = fixture(budget);
+  add();
+  const deadline = new AbortController();
+  const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  onTestFinished(() => { timer.mockRestore(); });
+  const signals: AbortSignal[] = [];
+  model.resolve = () => ({
+    section: async (_, __, signal) => { signals.push(signal); return JSON.stringify({ text: "Check" }); },
+    overview: async (_, __, signal) => { signals.push(signal); deadline.abort(); return summary(); },
+  });
+  flow.request(refresh);
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(timer.mock.calls).toEqual([[Math.min(120_000, budget)]]);
+  expect(signals).toHaveLength(2);
+  expect(signals.every(signal => signal.aborted)).toBe(true);
+  expect(pending()).toMatchObject({ lease_id: null });
+  expect(notices()).toEqual([]);
+});
+
+it("includes synchronous resolution even if the deadline timer has not fired", async () => {
+  const { flow, model, jobs, pending } = fixture();
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => { clock.mockRestore(); });
+  const editor = vi.fn(async () => summary());
+  model.resolve = () => { clock.mockReturnValue(30_001); return models(editor); };
+  flow.request(refresh);
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(editor).not.toHaveBeenCalled();
+  expect(pending()).toMatchObject({ lease_id: null });
 });

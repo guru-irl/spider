@@ -146,7 +146,9 @@ function section(db: Db) {
   return { kind: "section", id, sourceRevision: 1, text: "Check delivery", referenceIds: [] };
 }
 function reporter(f: ReturnType<typeof fixture>) {
-  const model = { provider: "github-copilot", id: "gpt-6-luna", reasoning: true, input: ["text"], contextWindow: 128_000 };
+  const luna = { provider: "github-copilot", id: "gpt-6-luna", reasoning: true, input: ["text"], contextWindow: 128_000 };
+  const terra = { ...luna, id: "gpt-6.1-terra" };
+  const requestedIds: string[] = [];
   const signals: AbortSignal[] = [];
   let release!: () => void;
   const ready = new Promise<void>(resolve => { release = resolve; });
@@ -154,20 +156,24 @@ function reporter(f: ReturnType<typeof fixture>) {
   const appendUsage = vi.fn();
   Object.assign(f.ctx.sessionManager, { appendUsage });
   Object.assign(f.ctx, { modelRegistry: {
-    getAvailable: () => [model], find: () => model,
-    streamSimple(_handle: unknown, _context: unknown, { signal }: { signal: AbortSignal }) {
+    getAvailable: () => [luna, terra],
+    find: (_provider: string, id: string) => [luna, terra].find(m => m.id === id),
+    streamSimple(model: typeof luna, context: { messages: { content: string }[] }, { signal }: { signal: AbortSignal }) {
       signals.push(signal);
-      const submit = signals.length === 1 ? section(f.db) : overview;
+      requestedIds.push(model.id);
+      const input = JSON.parse(context.messages[0].content);
+      const answer = model === luna ? { text: `Check delivery: ${input.work?.goal}` }
+        : { text: overview.text, unresolvedReviewCount: input.unresolvedReviewCount };
       return { result: async () => {
         await ready;
-        return { role: "assistant", content: [{ type: "text", text: JSON.stringify({ submit, notes: "" }) }],
+        return { role: "assistant", content: [{ type: "text", text: JSON.stringify(answer) }],
           api: "openai-completions", provider: model.provider, model: model.id, stopReason: "stop", timestamp: 1,
           usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
       } };
     },
   } });
-  return { signals, release, appendUsage };
+  return { signals, release, appendUsage, requestedIds };
 }
 const notices = (db: Db) => readNotifications(db, sessionId as SessionId, Date.now());
 const refresh = { action: "status", op: "refresh" } as const;
@@ -192,6 +198,7 @@ it("keeps the committed Ledger session available while a milestone drafts and pu
   expect(Buffer.byteLength(JSON.stringify(latest))).toBeLessThanOrEqual(8192);
   expect((await f.execute({ action: "status", op: "history" })).details.rows).toMatchObject([{ info: { version: 1 } }]);
   expect(model.signals).toHaveLength(2);
+  expect(model.requestedIds).toEqual(["gpt-6-luna", "gpt-6.1-terra"]);
   expect(model.appendUsage.mock.calls.map(call => call[4])).toEqual(["ledger-report", "ledger-report"]);
   expect(notices(f.db)).toMatchObject([{ message: overview.text }]);
 });
@@ -292,6 +299,7 @@ it("rebinds reporting after a temporary loss of the authorized catalog", async (
   await f.beforeTurn();
   expect(await f.execute(refresh, "second")).toMatchObject({ details: { requested: true } });
   expect(model.signals).toHaveLength(2);
+  expect(model.requestedIds).toEqual(["gpt-6-luna", "gpt-6-luna"]);
 });
 
 const esc = "\x1b", down = "\x1b[B", right = "\x1b[C";

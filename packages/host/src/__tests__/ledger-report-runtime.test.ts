@@ -15,7 +15,7 @@ import {
 import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { SessionId } from "../../../herdr/src/contracts.js";
-import { type DraftPart, commitChange, readWork, type Receipt, prepareAdd, commitPreparedAdd } from "@spider/ledger";
+import { commitChange, readWork, prepareAdd, commitPreparedAdd } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { createReportRuntime, type ReportRuntime } from "../ledger/report-runtime";
 import { GENERATED_TRIGGERS } from "@spider/db-core/roam/generated";
@@ -25,10 +25,7 @@ import { readNotifications } from "../notifications/store";
 
 const command = { op: "add", operationId: "add", goal: "Ship", doneWhen: "Verified", next: "Review", steps: ["Verify"] } as const;
 const ctx = { sessionId: "parent", toolCallId: "refresh" };
-const overview: DraftPart = { kind: "overview", text: "Waiting for review", unresolvedReviewCount: 0 };
-const section = (work: Pick<Receipt, "id" | "revision">): DraftPart => ({ kind: "section", id: work.id, sourceRevision: work.revision,
-  text: "Review remains open", referenceIds: "all" });
-const submit = (part: DraftPart | "next") => JSON.stringify(part === "next" ? { next: "Continue" } : { submit: part, notes: "" });
+const overview = { text: "Waiting for review", unresolvedReviewCount: 0 };
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(dirname(scratchDbPath("ledger")), "report-runtime-")));
@@ -67,19 +64,26 @@ function fixture() {
     admission: { kind: "ordinary", home: null, blockers: [] } };
   const current = createLedgerAuthority(() => host);
   const grant = current()!;
-  const model = { provider: "github-copilot", id: "gpt-6-luna", reasoning: true, input: ["text"], contextWindow: 128_000 };
+  const luna = { provider: "github-copilot", id: "gpt-6-luna", reasoning: true, input: ["text"], contextWindow: 128_000 };
+  const terra = { ...luna, id: "gpt-6.1-terra" };
+  const requestedIds: string[] = [];
   const calls: boolean[] = [];
-  const answers: (DraftPart | "next")[] = [];
+  const signals: AbortSignal[] = [];
   const fake = {
     available: true,
     hold: undefined as undefined | ((signal: AbortSignal) => Promise<void>),
-    getAvailable: () => [model],
-    find: () => model,
-    streamSimple(_handle: unknown, _context: unknown, options: { signal: AbortSignal }) {
+    catalog: [luna, terra],
+    getAvailable: () => fake.catalog,
+    find: (_provider: string, id: string) => fake.catalog.find(m => m.id === id),
+    streamSimple(model: typeof luna, context: { messages: { content: string }[] }, options: { signal: AbortSignal }) {
       calls.push(db.raw.inTransaction);
+      signals.push(options.signal);
+      requestedIds.push(model.id);
+      const input = JSON.parse(context.messages[0].content);
+      const answer = model === luna ? { text: `Review remains open: ${input.work?.goal}` } : overview;
       return { result: async () => {
         await fake.hold?.(options.signal);
-        return { role: "assistant", content: [{ type: "text", text: submit(answers.shift()!) }],
+        return { role: "assistant", content: [{ type: "text", text: JSON.stringify(answer) }],
           api: "openai-completions", provider: model.provider, model: model.id, stopReason: "stop", timestamp: 1,
           usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
@@ -95,11 +99,11 @@ function fixture() {
   const causes = () => db.prepare("SELECT event_id FROM ledger_report_causes ORDER BY event_id").pluck().all();
   const notices = () => readNotifications(db, "parent" as SessionId, Date.now());
   const add = () => commitChange(db, grant.owner, command);
-  return { activate, grant, current, db, add, host, lifetime, answers, fake, calls, causes, notices };
+  return { activate, grant, current, db, add, host, lifetime, signals, requestedIds, fake, calls, causes, notices };
 }
 
 it("requests inside a reviewed add, then publishes and acknowledges once after commit", async () => {
-  const { activate, db, grant, calls, answers, causes, notices } = fixture();
+  const { activate, db, grant, calls, requestedIds, causes, notices } = fixture();
   const runtime = activate()!;
   const prepared = await prepareAdd(db, grant.owner, command, { assertCanWrite: grant.assertCanWrite });
   const add = () => commitPreparedAdd(db, grant.owner, prepared);
@@ -112,9 +116,9 @@ it("requests inside a reviewed add, then publishes and acknowledges once after c
   expect(causes()).toEqual([]);
   expect(calls).toEqual([]);
   const work = add();
-  answers.push(section(work), overview);
   await runtime.drain();
   expect(calls).toEqual([false, false]);
+  expect(requestedIds).toEqual(["gpt-6-luna", "gpt-6.1-terra"]);
   expect(causes()).toEqual(["parent:add"]);
   expect(db.prepare("SELECT acknowledged_at FROM ledger_notice_intents").pluck().all()).toEqual([expect.any(String)]);
   expect(notices()).toMatchObject([{ message: overview.text }]);
@@ -127,10 +131,10 @@ it("requests inside a reviewed add, then publishes and acknowledges once after c
 });
 
 it("leaves unavailable work dormant across activation and recovers only committed receipts", async () => {
-  const { activate, db, add, answers, fake, calls, notices, causes } = fixture();
+  const { activate, db, add, fake, calls, notices, causes } = fixture();
   fake.available = false;
   const first = activate()!;
-  const work = add();
+  add();
   await first.drain();
   expect(db.prepare("SELECT urgent FROM ledger_pending").pluck().all()).toEqual([0]);
   await first.shutdown();
@@ -140,7 +144,6 @@ it("leaves unavailable work dormant across activation and recovers only committe
   expect(calls).toEqual([]);
   expect(first.status({ action: "status", op: "view" }, ctx).isError).toBe(true);
   db.exec("CREATE TRIGGER refuse BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'offline'); END");
-  answers.push(section(work), overview);
   const refresh = () => second.status({ action: "status", op: "refresh" }, ctx).details.requested;
   expect(refresh()).toBe(true);
   await second.drain();
@@ -172,7 +175,7 @@ it("distinguishes material progress and state changes from repeated observations
 });
 
 it.each([false, true])("reports a durable worker outcome once unless replicated (foreign=%s)", async foreign => {
-  const { activate, db, add, grant, current, causes, calls, answers, notices } = fixture();
+  const { activate, db, add, grant, current, causes, calls, notices } = fixture();
   const { id } = add();
   const runtime = activate()!;
   const port = createLedgerAssignments(current);
@@ -187,13 +190,12 @@ it.each([false, true])("reports a durable worker outcome once unless replicated 
   expect(causes()).toEqual([]);
   port.resultsFor(db, run.id)();
   expect(work().revision).toBe(3);
-  answers.push("next", section(work()), overview);
   await runtime.drain();
   port.resultsFor(db, run.id)();
   await runtime.drain();
   const source = db.prepare("SELECT source_event_id FROM ledger_events WHERE phase='result'").pluck().get();
   expect(causes()).toEqual(foreign ? [] : [source]);
-  expect(calls).toHaveLength(foreign ? 0 : 3);
+  expect(calls).toHaveLength(foreign ? 0 : 2);
   expect(notices()).toHaveLength(foreign ? 0 : 1);
 });
 
@@ -247,11 +249,25 @@ it("keeps separate parents on one handle and never hands a stale binding to a ne
 });
 
 it("rejects a late answer after the host loses authority without an explicit abort", async () => {
-  const { activate, host, add, answers, calls, fake, notices } = fixture();
+  const { activate, host, add, calls, fake, notices } = fixture();
   const runtime = activate()!;
   fake.hold = async () => { host.kind = "worker"; };
-  answers.push(section(add()), overview);
+  add();
   await runtime.drain();
   expect(calls).toHaveLength(1);
+  expect(notices()).toEqual([]);
+});
+
+it("leaves the request unleased when Terra is missing and never starts on reactivation", async () => {
+  const { activate, add, fake, db, calls, notices } = fixture();
+  const terra = fake.catalog.pop()!;
+  const first = activate()!;
+  add();
+  await first.drain();
+  expect(db.prepare("SELECT lease_id FROM ledger_pending").pluck().all()).toEqual([null]);
+  await first.shutdown();
+  fake.catalog.push(terra);
+  await activate()!.drain();
+  expect(calls).toEqual([]);
   expect(notices()).toEqual([]);
 });

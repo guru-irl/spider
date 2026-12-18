@@ -15,10 +15,10 @@ import {
 import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { SessionId } from "../../../herdr/src/contracts.js";
-import { type DraftPart, commitChange } from "@spider/ledger";
+import { commitChange } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { createReportFlow, type ReportOutcome } from "../ledger/report-flow";
-import type { ReporterModel } from "../ledger/reporter";
+import type { ReporterModels } from "../ledger/reporter";
 import { readNotifications } from "../notifications/store";
 import { makeStatusAction } from "../ledger/status-action";
 import { toToolResult } from "../result";
@@ -30,7 +30,10 @@ vi.mock("@spider/roam/relocate/home", () => ({ readExactHome: () => ({ kind: "ab
 vi.mock("../notifications/action.js", () => ({ cleanNotificationText: (text: string) => text }));
 
 const overview = { kind: "overview", text: "Waiting for review", unresolvedReviewCount: 0 } as const;
-const submit = (part: DraftPart) => JSON.stringify({ submit: part, notes: "" });
+const models = (text?: string): ReporterModels => ({
+  section: async () => JSON.stringify({ text }),
+  overview: async () => JSON.stringify({ text: overview.text, unresolvedReviewCount: 0 }),
+});
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(dirname(scratchDbPath("ledger")), "status-action-")));
@@ -66,7 +69,7 @@ function fixture() {
     admission: { kind: "ordinary", home: null, blockers: [] } };
   const current = createLedgerAuthority(() => host);
   const grant = current()!;
-  const model: { resolve(): ReporterModel | undefined } = { resolve: () => undefined };
+  const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
   const flow = createReportFlow(grant, {
     historyDbPath: dbPath, signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
@@ -94,8 +97,7 @@ function fixture() {
 it("reads only published reports and records an explicit refresh once, not a publication receipt", async () => {
   const { call, add, jobs, model, notices, db } = fixture();
   const { section } = add();
-  const prompts = [section, overview];
-  model.resolve = () => async () => submit(prompts.shift()!);
+  model.resolve = () => models(section.text);
   for (const op of ["view", "history"]) {
     expect(call({ op }).text).toMatch(/no .*report/i);
   }
@@ -216,7 +218,7 @@ it("fits escaped historical fragments after Pi normalization and rechecks the cu
 
 it("allows the first refresh before any work exists", async () => {
   const { call, jobs, model, notices } = fixture();
-  model.resolve = () => async () => submit(overview);
+  model.resolve = () => models();
   expect(call({ op: "refresh" }, "initial").details.requested).toBe(true);
   expect(await jobs[0]).toMatchObject({ status: "published", publication: { version: 1 } });
   expect(notices()).toHaveLength(1);
@@ -229,10 +231,7 @@ it("skips fresh refresh calls for covered facts but still publishes a linked cor
   expect(await jobs[0]).toMatchObject({ status: "published" });
   const original = call({ op: "view" });
   const corrects = call({ op: "history" }).details.rows[0].id;
-  model.resolve = () => {
-    const parts = [section, overview];
-    return async (_, prompt) => JSON.parse(prompt).more ? JSON.stringify({ next: "" }) : submit(parts.shift()!);
-  };
+  model.resolve = vi.fn(() => models(section.text));
   for (const id of ["again", "once-more"]) {
     const { requested } = call({ op: "refresh" }, id).details;
     const pending = db.prepare("SELECT group_id FROM ledger_pending").get();
@@ -249,6 +248,7 @@ it("skips fresh refresh calls for covered facts but still publishes a linked cor
   expect(await jobs[1]).toMatchObject({ status: "published" });
   expect(call({ op: "view" }).details.rows[0].info).toMatchObject({ version: 2, corrects });
   expect(call({ op: "view", version: 1 })).toEqual(original);
+  expect(model.resolve).not.toHaveBeenCalled();
   expect(notices()).toHaveLength(2);
 });
 

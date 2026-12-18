@@ -14,9 +14,10 @@ interface Group {
     references: Facts[];
     previous?: { state: string; text: string };
     previousOmitted?: true;
+    omittedOlderProgressRecords?: number;
   };
 }
-type SectionInput = Omit<Group, "input"> & { prompt: string };
+type SectionInput = Omit<Group, "input"> & { prompt: string; olderProgressOmitted: boolean };
 
 // A projection may span several pages. Only the last work fragment is complete.
 function* rows(snapshot: Snapshot, check: () => void): Generator<Row> {
@@ -64,6 +65,56 @@ export function encodePrompt(value: unknown): string {
   return prompt;
 }
 
+// Events are read in ID order, not revision order. A checkpoint that changed
+// state, carries a step fact, or owns a reference is not just progress.
+function omitOldProgress(group: Group): void {
+  const { input, sourceRevision } = group;
+  const referenced = new Set(input.references.map(ref => {
+    if (typeof ref.eventId !== "string") throw Error("Invalid report reference");
+    return ref.eventId;
+  }));
+  const ordered = [...input.events];
+  for (const event of ordered) {
+    if (typeof event.id !== "string" || typeof event.phase !== "string" ||
+        typeof event.revision !== "number" || !Number.isSafeInteger(event.revision) ||
+        event.revision < 1 || event.revision > sourceRevision) throw Error("Invalid report event");
+  }
+  ordered.sort((a, b) => (a.revision as number) - (b.revision as number));
+  for (let i = 1; i < ordered.length; i++) {
+    if (ordered[i - 1].revision === ordered[i].revision) throw Error("Conflicting report event revisions");
+  }
+  let newest = 0;
+  for (const event of ordered) if (event.phase === "record") newest = event.revision as number;
+  let state: string | undefined;
+  const progressFields = new Set(["id", "revision", "ownerRevision", "phase", "stepId", "late", "time",
+    "decision", "reason", "result", "stepFacts"]);
+  const omitted = new Set<Facts>();
+  for (const event of ordered) {
+    switch (event.phase) {
+      case "add": state = "next"; break;
+      case "record":
+        if (state === "ongoing" && event.result === "ongoing" && event.revision !== newest &&
+            event.stepId === undefined && event.stepFacts === "" && event.reason === "" && event.late === 0 &&
+            typeof event.decision === "string" && typeof event.time === "string" &&
+            typeof event.ownerRevision === "number" && Number.isSafeInteger(event.ownerRevision) && event.ownerRevision > 0 &&
+            Object.keys(event).every(key => progressFields.has(key)) && !referenced.has(event.id as string)) omitted.add(event);
+        state = "ongoing";
+        break;
+      case "block": state = "blocked"; break;
+      case "pause": state = "paused"; break;
+      case "resume": case "reopen": state = "ongoing"; break;
+      case "deliver": state = "delivered"; break;
+      case "abandon": state = "abandoned"; break;
+      case "update": case "refine": case "assign": case "result": case "blocker": break;
+      default: state = undefined;
+    }
+  }
+  if (omitted.size) {
+    input.events = input.events.filter(event => !omitted.has(event));
+    input.omittedOlderProgressRecords = omitted.size;
+  }
+}
+
 export function collectInputs(snapshot: Snapshot, check: () => void): SectionInput[] {
   const groups = new Map<string, Group>();
   for (const { id, info, text } of rows(snapshot, check)) {
@@ -101,11 +152,18 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
     } else throw Error("Invalid report fact");
   }
   if (groups.size !== snapshot.requiredWorkCount) throw Error("Missing report work");
-  return Array.from(groups.values(), ({ input, ...binding }) => {
-    if (input.previous && Buffer.byteLength(JSON.stringify(input)) > 8192) {
+  return Array.from(groups.values(), group => {
+    const { input, ...binding } = group;
+    let prompt = JSON.stringify(input);
+    if (Buffer.byteLength(prompt) > 8192 && input.previous) {
       delete input.previous;
       input.previousOmitted = true;
+      prompt = JSON.stringify(input);
     }
-    return { ...binding, prompt: encodePrompt(input) };
+    if (Buffer.byteLength(prompt) > 8192) {
+      omitOldProgress(group);
+      prompt = encodePrompt(input);
+    }
+    return { ...binding, prompt, olderProgressOmitted: input.omittedOlderProgressRecords !== undefined };
   });
 }

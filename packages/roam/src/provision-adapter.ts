@@ -32,7 +32,7 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
     "enrollment-conflict", "unsafe-enrollment", "enrollment-identity-mismatch", "enrollment-publication-pending", "invalid-enrollment",
     "consent-required", "invalid-provision-request", "invalid-provision-reply", "invalid-request", "unsafe-path", "unsafe-staging", "unsafe-context",
     "invalid-chunk", "invalid-chunks", "chunk-mismatch", "too-large", "command-failed", "invalid-file", "invalid-release", "release-hash-mismatch",
-    "incomplete-release", "pi-version-mismatch", "unsafe-release", "invalid-switchover-journal",
+    "incomplete-release", "pi-version-mismatch", "published-release-mismatch", "release-install-busy", "unsafe-release", "invalid-switchover-journal",
     "missing-switchover-backup", "sqlite-shim-guard-required", "sqlite-shim-pin-required", "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
     "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth",
     "provider-unavailable", "unsupported-credential-command", "release-arguments-changed", "invalid-release-receipt", "release-evidence-unavailable", "release-evidence-unfiltered",

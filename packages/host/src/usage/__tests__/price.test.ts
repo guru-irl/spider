@@ -26,6 +26,49 @@ const PROMPT_SHAPES = ["input", "cacheRead", "cacheWrite", "mixed"] as const;
 const TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "cacheWrite1h", "reasoning", "totalTokens"] as const;
 
 describe("priceCall", () => {
+  const astra = { provider: "github-copilot", id: "gpt-6.3-astra" };
+  const sol = { provider: "github-copilot", id: "gpt-6.2-sol" };
+  const launch = Date.UTC(2026, 11, 12);
+  const astraTokens = { input: 120000, cacheRead: 100000, cacheWrite: 52000, output: 10000, reasoning: 4000 };
+
+  it.each([
+    [120000, "default", 192, { input: 96, cacheRead: 4, cacheWrite: 52, output: 40 }],
+    [120001, "long-context", 364.0016, { input: 192.0016, cacheRead: 8, cacheWrite: 104, output: 60 }],
+  ] as const)("prices Astra at the %i input tier boundary", (input, tier, aic, components) => {
+    const usage = { ...astraTokens, input };
+    const actual = priceCall(astra, usage, launch);
+    const control = priceCall(sol, usage, launch);
+    expect(actual).toMatchObject({ status: "priced", tier, components, rateVersion: "copilot-public-2026-12-12" });
+    expect(actual.status).toBe("priced");
+    expect(control.status).toBe("priced");
+    if (actual.status !== "priced" || control.status !== "priced") throw new Error("expected priced calls");
+    expect(actual.aic).toBeCloseTo(aic, 10);
+    expect(actual.aic).toBeCloseTo(control.aic * 4, 10);
+  });
+
+  it("uses the documented UTC launch day without changing older schedules", () => {
+    expect(priceCall(astra, astraTokens, launch - 1)).toEqual({ status: "unpriced", reason: "unknown-model" });
+    expect(priceCall(astra, astraTokens, launch)).toMatchObject({ status: "priced", rateVersion: "copilot-public-2026-12-12" });
+    expect(priceCall(sol, { ...ZERO, input: 10000 }, launch - 1)).toMatchObject({
+      status: "priced", aic: 2, rateVersion: "copilot-public-2026-12-01",
+    });
+    expect(priceCall(astra, astraTokens, Date.UTC(2027, 4, 17))).toMatchObject({
+      status: "priced", aic: 192, rateVersion: "copilot-public-2027-05-17",
+    });
+    expect(priceCall({ provider: "github-copilot", id: "mai-code-2" }, { ...ZERO, input: 10000 }, Date.UTC(2027, 4, 17)))
+      .toMatchObject({ status: "priced", aic: 1, rateVersion: "copilot-public-2027-05-17" });
+  });
+
+  it("prices aggregated Astra tokens as a default-tier lower bound", () => {
+    const usage = { ...astraTokens, input: 120001 };
+    const detail = priceCall(astra, usage, launch);
+    const aggregate = priceCall(astra, usage, launch, { aggregate: true });
+    expect(aggregate).toMatchObject({ status: "priced", tier: "aggregate-default-lower-bound", confidence: "estimated" });
+    if (detail.status !== "priced" || aggregate.status !== "priced") throw new Error("expected priced calls");
+    expect(aggregate.aic).toBeCloseTo(192.0008, 10);
+    expect(aggregate.aic).toBeLessThan(detail.aic);
+  });
+
   it("prices September calls with the published snapshot applied since June", () => {
     expect(priceCall(MODEL, { ...ZERO, input: 10000 }, Date.UTC(2026, 8, 15))).toMatchObject({
       status: "priced", aic: 2, rateVersion: "copilot-public-2026-10-04",

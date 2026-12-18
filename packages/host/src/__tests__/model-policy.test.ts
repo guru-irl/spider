@@ -95,6 +95,69 @@ function runContext(catalog: unknown, args: Record<string, unknown> = {}) {
 }
 
 describe("worker routing settings", () => {
+  // Break caught: the nonroutine limit is clipped in a narrow collapsed card.
+  it("keeps eligible routing readable in a narrow pane", async () => {
+    const { catalog } = routingRegistry();
+    const { tool } = toolFixture();
+    const args = { action: "control", command: "models" };
+    const show = (provider: string) => tool.execute("routing-card", args, undefined, undefined,
+      { cwd, sessionId: "routing-card", modelRegistry: catalog, model: { provider, id: "parent" } });
+    const response = await show("github-copilot");
+    const routing = response.details.routing;
+    expect(routing?.eligible).toBe(true);
+    const candidates: Array<{ slot: string; ref: string; ready: boolean }> = routing.candidates;
+    expect(candidates).toHaveLength(5);
+    expect(new Set(candidates.map(candidate => candidate.slot)).size).toBe(5);
+    for (const expanded of [false, true]) {
+      const lines = renderSpiderResult(response, { expanded }, {}, { args }).render(40).map(stripTerminalSequences);
+      expect(lines.filter(line => visibleWidth(line) > 40).map(line => [visibleWidth(line), line]), `expanded=${expanded}`).toEqual([]);
+      const text = lines.join("\n").replace(/\s+/g, " ");
+      expect(text).toMatch(/Automatic routing: on · eligible/i);
+      expect(text).toMatch(/nonroutine limit: 8 per dispatch/i);
+      const start = lines.findIndex(line => line.includes("LOCAL READINESS"));
+      expect(start).toBeGreaterThanOrEqual(0);
+      for (const [index, { slot, status, ref }] of candidates.map(candidate => ({
+        ...candidate, status: candidate.ready ? "ready" : "not ready",
+      })).entries()) {
+        const row = lines.findIndex((line, i) => i > start && new RegExp(`^\\s*${slot}\\s+${status}\\b`).test(line));
+        expect(row, `${slot} status`).toBeGreaterThan(start);
+        if (expanded) {
+          const next = index + 1 < candidates.length
+            ? lines.findIndex((line, i) => i > row && new RegExp(`^\\s*${candidates[index + 1].slot}\\s+`).test(line))
+            : lines.findIndex((line, i) => i > row && /Planner \(writing-plans\)/.test(line));
+          expect(next).toBeGreaterThan(row);
+          expect(lines.slice(row, next).join("").replace(/\s/g, "")).toContain(ref);
+          if (index === candidates.length - 1) {
+            expect(lines.slice(next).join("").replace(/\s/g, "")).toContain(`Planner(writing-plans):${routing.planner}`);
+          }
+        }
+      }
+    }
+    const ineligible = await show("other");
+    expect(renderSpiderResult(ineligible, { expanded: true }, {}, { args }).render(40).join("\n")).not.toMatch(/Automatic routing|LOCAL READINESS|Custom pins/);
+    controlConfig("set", cwd, "models.workerRouting", false, "global");
+    const off = await show("github-copilot");
+    expect(renderSpiderResult(off, { expanded: true }, {}, { args }).render(40).join("\n")).not.toMatch(/Automatic routing|LOCAL READINESS|Custom pins/);
+  });
+
+  // Break caught: the card implies that automatic choices override explicitly configured roles.
+  it("explains that custom worker and planner pins override routing", async () => {
+    const { catalog } = routingRegistry();
+    const { tool } = toolFixture();
+    controlConfig("set", cwd, "models.defaults", {
+      worker: "github-copilot/gpt-6.2-sol:high", planner: "github-copilot/gpt-6.1-terra:xhigh",
+    });
+    const args = { action: "control", command: "models" };
+    const response = await tool.execute("pinned-card", args, undefined, undefined,
+      { cwd, sessionId: "pinned-card", modelRegistry: catalog, model: { provider: "github-copilot", id: "parent" } });
+    expect(response.details.routing?.eligible).toBe(true);
+    expect(response.details.assignments.find((row: { role: string }) => row.role === "worker")).toMatchObject({ model: "github-copilot/gpt-6.2-sol", source: "local" });
+    expect(response.details.assignments.find((row: { role: string }) => row.role === "planner")).toMatchObject({ model: "github-copilot/gpt-6.1-terra", source: "local" });
+    const text = renderSpiderResult(response, { expanded: false }, {}, { args }).render(40).map(stripTerminalSequences).join("\n");
+    expect(text).toMatch(/custom pins (?:override|take precedence over) routing/i);
+    expect(text).toMatch(/worker and planner.*manual defaults/i);
+  });
+
   it("shows readiness without calling Decision 1 and follows the active provider", async () => {
     const { catalog, lookup, classify } = routingRegistry();
     const { tool } = toolFixture();

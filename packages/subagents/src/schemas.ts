@@ -1,4 +1,5 @@
 import { Type, type TObject, type TString, type TOptional, type TInteger } from "typebox";
+import type { ModelRequest } from "./model-resolve";
 
 export const MessageParams: TObject = Type.Object({
   to: Type.String({ description: "Target session name/id" }) as TString,
@@ -15,5 +16,5 @@ export const KNOWN_RUN_EVENT_TYPES: readonly string[] = [
   "completion_delivered", "spider_usage_reported", "rpc_wait_resumed", "child_supervisor", "child_transcript", "chain_steps",
 ];
 
-export interface PipelineStage { agent: string; name?: string; role?: string; phase?: string; task?: string; as?: string; model?: string; thinking?: string; skill?: string; context?: "fresh" | "fork"; count?: number; wakeOn?: "done" | "accepted"; }
+export interface PipelineStage { agent: string; profile?: ModelRequest["profile"]; name?: string; role?: string; phase?: string; task?: string; as?: string; model?: string; thinking?: string; skill?: string; context?: "fresh" | "fork"; count?: number; wakeOn?: "done" | "accepted"; }
 export interface RunPipelineArgs { pipeline: PipelineStage[]; handoff: "intercom" | "wait"; }

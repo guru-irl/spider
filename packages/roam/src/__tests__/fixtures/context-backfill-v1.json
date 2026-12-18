@@ -1,0 +1,135 @@
+{
+	"inspectArgs": {
+		"version": 1,
+		"hubMachineId": "00000000-0000-4000-8000-000000000001",
+		"manifestDigest": "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+		"releaseId": "00000000-0000-4000-8000-000000000004",
+		"target": {
+			"machineId": "00000000-0000-4000-8000-000000000002",
+			"storeKey": "repo:fixture",
+			"streamId": "00000000-0000-4000-8000-000000000022",
+			"instanceDigest": null
+		},
+		"request": {
+			"action": "inspect-backfill",
+			"basis": {
+				"scope": {
+					"kind": "session",
+					"home": {
+						"sessionId": "session-fixture",
+						"machineId": "00000000-0000-4000-8000-000000000002",
+						"homeEpoch": 7,
+						"moveId": "v0-00000000-0000-4000-8000-000000000006"
+					},
+					"departureDigest": "45f94e36ccc0101bc7d3828bb5379e2d8bf817f18f91d24d06aaae646e53c23a"
+				},
+				"sourceCut": {
+					"source": {
+						"machineId": "00000000-0000-4000-8000-000000000001",
+						"storeKey": "repo:fixture",
+						"streamId": "00000000-0000-4000-8000-000000000021",
+						"instanceDigest": "4b41969c599202a38d368876a79a2f553d015c6392f8df0dfc8d1b7571bfcc35"
+					},
+					"through": 12,
+					"projectionDigest": "d84e21b0757c720db7561ddbc7ba8d45cedeff334c0276122209d11c4d0342b1"
+				}
+			},
+			"page": {
+				"family": "conversation",
+				"after": null,
+				"limit": 16
+			},
+			"undo": {
+				"entryId": "00000000-0000-4000-8000-000000000008",
+				"format": 2,
+				"sha256": "e80ca007bd4140a6d8c051448fd3bb93825a8040aea69e80760941658ef526b1"
+			}
+		},
+		"requestDigest": "def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75"
+	},
+	"inspected": {
+		"version": 1,
+		"action": "inspect-backfill",
+		"releaseId": "00000000-0000-4000-8000-000000000004",
+		"target": {
+			"machineId": "00000000-0000-4000-8000-000000000002",
+			"storeKey": "repo:fixture",
+			"streamId": "00000000-0000-4000-8000-000000000022",
+			"instanceDigest": "f16ad99dafb70332755fc5cdec1f49ad1eceea2cfefc7aea3522043f2fa9f480"
+		},
+		"requestDigest": "def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75",
+		"status": "observed",
+		"proof": {
+			"departureProofDigest": "45f94e36ccc0101bc7d3828bb5379e2d8bf817f18f91d24d06aaae646e53c23a",
+			"schemaDigest": "29170a454e54b7e559e6afa3543bc28b13743e1fc3aa70b1f93e0a44d9632d33",
+			"projectionDigest": "e260a321bb60264ac0f3ff3a7df7383140e8bd3854d27d20f896db1f3863d123",
+			"feed": {
+				"sourceStream": "00000000-0000-4000-8000-000000000021",
+				"generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				"cursor": 3,
+				"head": 4,
+				"collision": null
+			},
+			"items": [
+				{
+					"keyDigest": "64fdc1863b89850dd0592bc7ba2c9c7473d19f45d6bb9f924c97b8d188c311c8",
+					"ordinal": 4,
+					"rowFingerprint": "4675dab2532a8b3935d808e37b5c2ae6fed252a182584d8171abe279169051be",
+					"state": "present",
+					"evidence": "undo-2"
+				}
+			],
+			"nextAfter": null,
+			"undo": {
+				"entryId": "00000000-0000-4000-8000-000000000008",
+				"format": 2,
+				"sha256": "e80ca007bd4140a6d8c051448fd3bb93825a8040aea69e80760941658ef526b1",
+				"through": 1,
+				"tail": "sql-proved"
+			}
+		}
+	},
+	"feedHeld": {
+		"version": 1,
+		"action": "inspect-backfill",
+		"releaseId": "00000000-0000-4000-8000-000000000004",
+		"target": {
+			"machineId": "00000000-0000-4000-8000-000000000002",
+			"storeKey": "repo:fixture",
+			"streamId": "00000000-0000-4000-8000-000000000022"
+		},
+		"requestDigest": "def875c0f244676ad3a575f2d1d839b91566401d02823cba9fb7b83ee56afe75",
+		"status": "held",
+		"code": "feed-collision",
+		"lastReceiptDigest": null,
+		"feed": {
+			"sessionId": "session-fixture",
+			"cursor": 3,
+			"collisionSeq": 4
+		}
+	},
+	"decisionD1": {
+		"hubStore": {
+			"machineId": "00000000-0000-4000-8000-000000000001",
+			"storeKey": "worktree:fixture:main",
+			"streamId": "00000000-0000-4000-8000-000000000011",
+			"instanceDigest": "43bdf747aa0a71adbbfdda290dff603cef34107a1a4a74e1bb26751e0b26d1d3"
+		},
+		"ownerStore": {
+			"machineId": "00000000-0000-4000-8000-000000000002",
+			"storeKey": "worktree:fixture:main",
+			"streamId": "00000000-0000-4000-8000-000000000012",
+			"instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+		},
+		"displaced": {
+			"session_id": "session-fixture",
+			"number": 1,
+			"answer_json": "{\"kind\":\"options\",\"labels\":[\"A\"]}"
+		},
+		"winner": {
+			"session_id": "session-fixture",
+			"number": 1,
+			"answer_json": "{\"kind\":\"options\",\"labels\":[\"B\"]}"
+		}
+	}
+}

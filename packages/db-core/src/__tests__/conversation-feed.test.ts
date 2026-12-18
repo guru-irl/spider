@@ -1,9 +1,10 @@
 import { afterEach, expect, it } from "vitest";
 import { createReplica } from "../testutil";
 import {
-  applyConversationPage, beginConversationFeed, conversationFeedHead, decodeConversationPage, exportConversationPage,
+  applyConversationPage, beginConversationFeed, conversationFeedHead, conversationFeedPosition, decodeConversationPage, exportConversationPage,
   type ConversationFeedIdentity,
 } from "../roam/conversation-feed";
+import { legacyFeedCases, legacySession, preBackfillConversations, siblingSession } from "./fixtures/pre-backfill-conversations";
 
 const hubId = "11111111-1111-4111-8111-111111111111";
 const boxId = "22222222-2222-4222-8222-222222222222";
@@ -137,6 +138,36 @@ it("keeps the searchable copy when a new generation assigns an existing key a di
   expect(beginConversationFeed(f.box, next)).toEqual(blocked);
   expect(f.box.prepare(`SELECT m.seq FROM conversation_fts JOIN conversation_messages m ON m.id=conversation_fts.rowid
     WHERE conversation_fts MATCH 'retained'`).pluck().all()).toEqual([6]);
+});
+
+it.each(legacyFeedCases)("keeps the scoped feed authoritative with $name", ({ divergence, rejectedAt }) => {
+  const f = preBackfillConversations(divergence);
+  const messages = () => f.owner.prepare("SELECT id,seq,row_key,session_id,text FROM conversation_messages ORDER BY seq").all();
+  const hits = () => f.owner.prepare(`SELECT m.seq, conversation_fts.rowid AS id FROM conversation_fts
+    JOIN conversation_messages m ON m.id=conversation_fts.rowid
+    WHERE conversation_fts MATCH 'spruce OR cedar OR fern OR moss OR iris OR violet OR poppy' ORDER BY m.seq`).all();
+  const sqliteWrites = () => Number(f.owner.prepare("SELECT total_changes()").pluck().get());
+  const before = { messages: messages(), hits: hits() };
+
+  beginConversationFeed(f.owner, f.prefix);
+  const beforeAdoption = sqliteWrites();
+  expect(applyConversationPage(f.owner, f.prefix, f.page(f.prefix, 0))).toEqual({ cursor: 3, head: 3, collision: null });
+  expect(sqliteWrites()).toBe(beforeAdoption + 1); // Only the receipt changes, not a base or FTS row.
+  expect(messages()).toEqual(before.messages);
+  expect(hits()).toEqual(before.hits);
+  expect(hits()).toEqual(expect.arrayContaining([{ id: 1, seq: 1 }, { id: 2, seq: 3 }]));
+
+  const position = f.receive(f.next);
+  if (rejectedAt === null) {
+    expect(position).toEqual({ cursor: 8, head: 8, collision: null });
+    expect(hits()).toEqual([...before.hits, { id: 4, seq: 5 }, { id: 5, seq: 6 }, { id: 6, seq: 7 }, { id: 7, seq: 8 }]);
+  } else {
+    expect(position).toEqual({ cursor: 3, head: 8, collision: { seq: rejectedAt, through: 8 } });
+    expect(messages()).toEqual(before.messages);
+    expect(hits()).toEqual(before.hits);
+  }
+  expect(conversationFeedPosition(f.owner, legacySession)).toEqual(position);
+  expect(f.owner.prepare("SELECT seq FROM conversation_messages WHERE session_id=?").pluck().all(siblingSession)).toEqual([4]);
 });
 
 it("does not advance past an oversized row or accept data for another scope", () => {

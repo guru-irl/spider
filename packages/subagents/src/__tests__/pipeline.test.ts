@@ -1,3 +1,5 @@
+import { exactAssignment } from "../worker-policy";
+import type { RunOpts } from "../runner";
 import { describe, it, expect, onTestFinished } from "vitest";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -94,5 +96,35 @@ describe("PipelineCoordinator", () => {
     expect(reviewer.name).toBe("reviewer:review-worker-out");
     expect(reviewer.phase).toBe("stage-1");
     coord.dispose();
+  });
+});
+
+describe("checked pipeline", () => {
+  it.each(["refused", "failed", "cancelled"] as const)("handles a %s first stage exactly once", outcome => {
+    const db = freshDb();
+    const store = new RunStore(db);
+    const sessionId = randomUUID();
+    const launches: string[] = [];
+    const runner = { runAsync(opts: RunOpts) {
+      const { id } = store.create({ agent: opts.agent, task: opts.task, sessionId });
+      launches.push(id);
+      if (outcome === "refused") store.finish(id, { status: "failed", result: "Child launch failed" });
+      else store.start(id);
+      return store.get(id)!;
+    } };
+    let disposals = 0;
+    const coord = new PipelineCoordinator({ db, globalDb: db, store, runner, pi: fakePi(), sessionId, onDispose: () => disposals++ });
+    onTestFinished(() => { coord.dispose(); db.close(); });
+    const pick = { model: "github-copilot/gpt-6.1-terra", thinking: "max" } as const;
+    const stage = { agent: "worker", ...pick, [exactAssignment]: pick };
+    const { firstRunId } = coord.start({ pipeline: [stage, stage], handoff: "intercom" });
+    const status = outcome === "refused" ? "failed" : outcome;
+    if (outcome !== "refused") store.finish(firstRunId, { status });
+    // A replayed terminal event must never advance a refused stage.
+    bus.emit({ runId: firstRunId, sessionId, ts: Date.now(), type: "status", payload: { status } });
+    expect(launches).toHaveLength(outcome === "failed" ? 2 : 1);
+    expect(coord.isActive()).toBe(outcome === "failed");
+    expect(disposals).toBe(outcome === "failed" ? 0 : 1);
+    expect(coord.pending()).toBeUndefined();
   });
 });

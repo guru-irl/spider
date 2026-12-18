@@ -1,3 +1,5 @@
+import { exactAssignment } from "../worker-policy";
+import { runParallel } from "../parallel";
 import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -268,5 +270,34 @@ describe("thinking diagnostics on real runs with fixture registries", () => {
       }
       expect(argv.slice(argv.indexOf("--thinking"), argv.indexOf("--thinking") + 2)).toEqual(["--thinking", effective ?? requested]);
     } finally { tailer.stop(); db.close(); }
+  });
+});
+
+describe("checked runner", () => {
+  it.each(["model", "thinking", "catalog"])("refuses %s drift before starting a foreground copy", async drift => {
+    const root = mkdtempSync(testScratchPath("checked-"));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const dbPath = join(root, "project.db");
+    const db = openDbAt(dbPath, "project");
+    const store = new RunStore(db);
+    const tailer = new RunEventTailer(db);
+    const sessionId = randomUUID();
+    onTestFinished(async () => { await teardownSessionAsync(sessionId); tailer.stop(); db.close(); });
+    const onComplete = vi.fn();
+    const spawn = vi.fn(fakeSpawn({ exitCode: 0, result: "done" }));
+    const entry = { provider: "github-copilot", id: "gpt-6.1-terra", reasoning: true, thinkingLevelMap: { max: "max" } };
+    const modelRegistry = { getProvider: () => ({}), getProviderAuthStatus: () => ({ configured: true }),
+      getAvailable: () => [entry], find: () => drift === "catalog" ? undefined : entry };
+    const options = { dbPath, scratchRoot: root, spawn, store, tailer, onComplete, modelRegistry,
+      parentModel: "github-copilot/parent", childMode: "print" as const };
+    const runner = new Runner(db, sessionId, process.cwd(), options);
+    const pick = { model: "github-copilot/gpt-6.1-terra", thinking: "max" } as const;
+    const item = { agent: "worker", task: "test", [exactAssignment]: pick,
+      model: drift === "model" ? "github-copilot/other" : pick.model, thinking: drift === "thinking" ? "high" : pick.thinking };
+    const [row] = await runParallel(runner, [item], { context: "fresh" });
+    expect(row).toMatchObject({ status: "failed", started_at: null, result: expect.stringMatching(/launch failed: .*assignment/i) });
+    expect(spawn).not.toHaveBeenCalled();
+    expect(getChild(sessionId, row.id)).toBeUndefined();
+    expect(onComplete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: row.id }), "failed", row.result);
   });
 });

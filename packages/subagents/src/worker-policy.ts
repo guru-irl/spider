@@ -14,6 +14,8 @@ export type WorkerPolicy =
   | { kind: "invalid"; reason: string }
   | { kind: "on"; routes: Readonly<Record<Slot, string>>; premiumLimit: number };
 export type ExactPick = { model: string; thinking?: ThinkingLevel };
+export const exactAssignment: unique symbol = Symbol("exactAssignment");
+export type CheckedLaunch = { [exactAssignment]?: ExactPick };
 
 export function parseWorkerPolicy(enabled: unknown, premiumLimit: unknown): WorkerPolicy {
   if (enabled === false) return { kind: "off" };

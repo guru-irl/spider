@@ -230,3 +230,17 @@ it("recognizes max suffixes and passes max through the explicit pi CLI flag", ()
   expect(built.args.slice(built.args.indexOf("--model"), built.args.indexOf("--model") + 2)).toEqual(["--model", "acme/model"]);
   expect(built.args.slice(built.args.indexOf("--thinking"), built.args.indexOf("--thinking") + 2)).toEqual(["--thinking", "max"]);
 });
+
+it.each(["print", "rpc"] as const)("encodes each exact worker assignment once in %s mode", childMode => {
+  const root = fs.mkdtempSync(path.join(scratchRoot, "exact-"));
+  onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+  vi.stubEnv("PI_SUBAGENT_PI_BINARY", path.join(root, "unused"));
+  for (const [id, thinking] of [["gpt-6.1-terra", "xhigh"], ["gpt-6.1-terra", "max"], ["gpt-6.2-sol", "high"],
+    ["gpt-6.2-sol", "xhigh"], ["gpt-6.3-astra", "medium"]]) {
+    const model = `github-copilot/${id}`;
+    const spec = buildChildSpawnSpec({ ...base, runId: `${id}-${thinking}`, scratchRoot: root, model, thinking, childMode });
+    expect(spec.childMode).toBe(childMode);
+    expect(spec.argv.flatMap((arg, i) => arg === "--model" ? [spec.argv[i + 1]] : [])).toEqual([model]);
+    expect(spec.argv.flatMap((arg, i) => arg === "--thinking" ? [spec.argv[i + 1]] : [])).toEqual([thinking]);
+  }
+});

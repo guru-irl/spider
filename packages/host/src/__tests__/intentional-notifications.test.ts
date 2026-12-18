@@ -127,7 +127,8 @@ it('notifies once for the published overview, never for a section, replay, rejec
   const f = fixture(false, publicationStores);
   const sessionId = f.ctx.sessionManager.getSessionId() as SessionId;
   const lifecycle = async (type: string, reason: string) => {
-    for (const hook of f.hooks.get(type)!.slice(0, 2)) await hook({ type, reason }, f.ctx);
+    // Admission, compaction delivery, then Ledger. Other producers use different stores.
+    for (const hook of f.hooks.get(type)!.slice(0, 3)) await hook({ type, reason }, f.ctx);
   };
   const observed: string[] = [];
   const off = bus.on(event => { if (event.tool === 'notify') observed.push(event.sessionId); });

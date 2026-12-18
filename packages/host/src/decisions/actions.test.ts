@@ -108,9 +108,9 @@ describe("registered decision actions", () => {
     spiderExtension(fixture.pi as never, { ...hostUnitPorts, ledger: ledger?.ports,
       decisions: answerController ? { openStore, canPost: () => canPost } : undefined });
     const emit = async (type: string, reason: string) => {
-      // The switched store runs only the admission and Ledger hooks.
+      // The switched store runs admission, compaction delivery, and Ledger only.
       const hooks = fixture.hooks.get(type) ?? [];
-      for (const handler of ledger ? hooks.slice(0, 2) : hooks) await handler({ type, reason }, ctx);
+      for (const handler of ledger ? hooks.slice(0, 3) : hooks) await handler({ type, reason }, ctx);
     };
     shutdown.push(() => emit("session_shutdown", "quit"));
     return {
@@ -171,7 +171,7 @@ describe("registered decision actions", () => {
     expect(history.details).toMatchObject({ open: [], closed: [{ id: "D2", state: "withdrawn", withdrawReason: "No longer needed." }, { id: "D1" }] });
     expect(text(history)).toContain("Keep counts fresh.");
     expect(text(await h.run(pr))).toContain("No pull requests.");
-    expect(await h.run(view)).toMatchObject({ isError: true, details: { rows: [] } });
+    expect(await h.run(view)).toMatchObject({ isError: false, details: { rows: [] }, content: [{ text: "No matching published report." }] });
   });
 
   it("refuses every report operation at the decision boundary without touching historical rows", () => {
@@ -296,12 +296,13 @@ describe("registered decision actions", () => {
     expect(openProjectStore(h.id).list()).toEqual([]);
   });
 
-  it.each(["rpc", "print"])("keeps posting refused and PRs available without a switched store in %s", async mode => {
+  it.each(["rpc", "print"])("keeps posting refused and native Ledger status available in %s", async mode => {
     const h = mounted(mode, false);
     await h.start();
     expect(text(await h.run(post))).toMatch(/nobody can answer.*final reply/i);
     expect(text(await h.run(pr))).toContain("No pull requests.");
-    for (const args of [status, view]) expect(await h.run(args)).toMatchObject({ isError: true, details: { rows: [] } });
+    expect(await h.run(status)).toMatchObject({ isError: true, details: { rows: [] } });
+    expect(await h.run(view)).toMatchObject({ isError: false, details: { rows: [] }, content: [{ text: "No matching published report." }] });
     expect((await h.run(list)).details).toEqual({ open: [], closed: [] });
   });
 

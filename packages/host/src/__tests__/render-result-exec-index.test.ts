@@ -229,7 +229,6 @@ describe("render-result exec/index wiring (Phase 8)", () => {
   it.each([
     ["index", { source: "x".repeat(500), chunkCount: 1 }, { path: "note" }],
     ["message", { delivered: true }, { to: "peer", message: "x".repeat(500) }],
-    ["todo", [{ id: 1, text: "x".repeat(500), done: false }], {}],
     ["search", [{ kind: "content", title: "x".repeat(500), snippet: "short" }], {}],
     ["run", { run: { name: "worker", status: "done", result: "x".repeat(500) } }, {}],
     ["control", { ok: true, lines: ["check: " + "x".repeat(500)] }, { command: "doctor" }],

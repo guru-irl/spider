@@ -48,7 +48,10 @@ vi.mock("node:child_process", async importOriginal => {
 function host() {
   const hooks = new Map<string, Array<(...args: any[]) => unknown>>();
   const pi = { registerTool() {}, registerCommand() {}, registerMessageRenderer() {},
-    on(name: string, fn: (...args: any[]) => unknown) { hooks.set(name, [...hooks.get(name) ?? [], fn]); },
+    on(name: string, fn: (...args: any[]) => unknown) {
+      hooks.set(name, [...hooks.get(name) ?? [], fn]);
+      return () => { hooks.set(name, (hooks.get(name) ?? []).filter(handler => handler !== fn)); };
+    },
     async emit(name: string, ctx?: unknown) { for (const fn of hooks.get(name) ?? []) await fn(name === 'session_shutdown' ? { reason: 'quit' } : {}, ctx); } };
   spiderExtension(withPiEvents(pi as never), hostUnitPorts);
   return pi;

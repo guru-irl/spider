@@ -1,0 +1,233 @@
+import type { ClassifierResult } from "@earendil-works/pi-ai";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { makeRunHandler } from "../actions/run";
+import { teardownAllAsync } from "../coordinators";
+import { routeRun, type RouteItem } from "../route-run";
+import { RunStore } from "../run-store";
+import type { Spawner } from "../runner";
+import type { Shape } from "../worker-classifier";
+import { parseWorkerPolicy } from "../worker-policy";
+import { registryWith, result } from "./helpers/decision-fixtures";
+import { deferred } from "./helpers/deferred";
+import { freshDb } from "./helpers/testutil";
+
+const parentModel = "github-copilot/parent";
+const baseline = "github-copilot/gpt-6.1-terra:xhigh";
+const integration = "github-copilot/gpt-6.2-sol:high";
+const policy = parseWorkerPolicy(undefined, undefined);
+const usage = { input: 3, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 4,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+function answer(choice: "routine" | "integration" = "integration"): ClassifierResult {
+  return { ...result({ type: "choice", choice, confidence: .95,
+    probabilities: { routine: 0, intensive: 0, integration: 0, difficult: 0, architecture: 0, [choice]: 1 } }), usage };
+}
+
+function service(ids = ["parent", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"]) {
+  const classify = vi.fn<ModelRegistry["classify"]>(async () => answer());
+  const models = ids.map(id => ({ id, provider: "github-copilot", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" } }));
+  const registry = { ...registryWith(classify), getProvider: () => ({}), getProviderAuthStatus: () => ({ configured: true }),
+    getAvailable: () => models, find: (provider: string, id: string) => models.find(m => m.provider === provider && m.id === id) };
+  const lookup = vi.spyOn(registry, "getAvailableOfType");
+  return { registry, lookup, classify };
+}
+
+const shapes = ["single", "tasks", "chain", "pipeline"] as const;
+const worker = { agent: "worker", task: "implement" };
+const picked = { kind: "worker", ref: integration, decision: { slot: "integration", reason: "classified" } };
+
+describe("routes only omitted workers", () => {
+  it.each(shapes)("%s preserves pins and old callers without classifier discovery", async shape => {
+    const { registry, lookup } = service(["gpt-6.2-sol"]);
+    const input = { shape, items: [worker], planning: [false], policy, parentModel, registry };
+    const invalid = parseWorkerPolicy(true, -1);
+    for (const patch of [{ model: "other/id" }, { thinking: "high" }, { model: "other/id:low", thinking: "high" },
+      { profile: "complex" }, { profile: "regular" }] satisfies RouteItem[]) {
+      expect(await routeRun({ ...input, items: [{ ...worker, ...patch }], policy: invalid })).toEqual([{ kind: "manual" }]);
+    }
+    expect(await routeRun({ ...input, configuredModels: { worker: "other/id" } })).toEqual([{ kind: "manual" }]);
+    for (const patch of [{ parentModel: "parent" }, { parentModel: "other/parent" }, { policy: parseWorkerPolicy(false, 0) },
+      { registry: { ...registry, getProviderAuthStatus: () => ({ configured: false }) } }]) {
+      expect(await routeRun({ ...input, policy: invalid, ...patch })).toEqual([{ kind: "legacy" }]);
+    }
+    await expect(routeRun({ ...input, policy: invalid })).rejects.toThrow(/workerPremiumLimit/);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(await routeRun({ ...input, configuredModels: { worker: baseline, worker_complex: "other/id" } })).toEqual([picked]);
+  });
+
+  it("uses agent rather than a stage role and keeps static briefs in item order", async () => {
+    const { registry, classify } = service();
+    const items = [{ agent: "reviewer", role: "worker", task: "review" }, { ...worker, role: "planner" },
+      { model: "other/id" }, { task: "{handoff}" }, { task: "finish {previous}" }];
+    expect(await routeRun({ shape: "pipeline", items, planning: items.map(() => false), policy, parentModel, registry })).toEqual([
+      { kind: "legacy" }, picked, { kind: "manual" }, { kind: "worker", ref: baseline, decision: { slot: "routine", reason: "insufficient" } }, picked,
+    ]);
+    expect(classify.mock.calls.map(([, request]) => request.state)).toEqual([{ brief: "implement" }, { brief: "finish" }]);
+  });
+
+  it("checks counts and request bounds before discovery, and charges only automatic worker copies", async () => {
+    const { registry, lookup, classify } = service();
+    const input = { shape: "tasks" as const, planning: [false], policy, parentModel, registry };
+    for (const count of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(routeRun({ ...input, items: [worker, { ...worker, count }] })).rejects.toThrow(/count/i);
+    }
+    await expect(routeRun({ ...input, items: Array(9).fill(worker) })).rejects.toThrow(/eight/);
+    expect(lookup).not.toHaveBeenCalled();
+    const items = [{ ...worker, count: 8 }, { ...worker, profile: "regular" as const, count: 2 }];
+    expect(await routeRun({ ...input, items })).toEqual([picked, { kind: "manual" }]);
+    expect(classify).toHaveBeenCalledTimes(1);
+    await expect(routeRun({ ...input, items: [...items, worker] })).rejects.toThrow(/limit/i);
+    expect(await routeRun({ ...input, shape: "pipeline", items: [{ ...worker, count: 9 }] })).toEqual([picked]);
+    classify.mockResolvedValueOnce(answer("routine"));
+    expect(await routeRun({ ...input, items: [worker], policy: parseWorkerPolicy(true, 0) })).toMatchObject([{ ref: baseline }]);
+  });
+});
+
+function dispatch(ids?: string[]) {
+  const db = freshDb();
+  const file = db.raw.name;
+  onTestFinished(async () => {
+    await teardownAllAsync();
+    db.close();
+    rmSync(file, { force: true });
+  });
+  const spawn = vi.fn<Spawner>(() => ({ wait: async () => ({ exitCode: 0, result: "SENTINEL" }), kill() {}, detach() {} }));
+  const makeStore = vi.fn(() => new RunStore(db));
+  const handler = makeRunHandler({ spawner: spawn, makeStore });
+  const { registry, classify, lookup } = service(ids);
+  const abort = new AbortController();
+  const charge = vi.fn();
+  const complete = deferred();
+  const ctx = { db, sessionId: randomUUID(), cwd: process.cwd(), project: { dbPath: file }, childMode: "print", signal: abort.signal,
+    parentModel, modelDefaults: { worker: baseline }, configuredModels: { worker: baseline }, modelRegistry: registry,
+    workerPolicy: policy, usage: vi.fn(() => charge), pi: { sendMessage(message: { details?: { chain?: { outcome: string } } }) {
+      if (message.details?.chain?.outcome === "complete") complete.resolve();
+    } } };
+  const untouched = () => {
+    expect(makeStore).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT count(*) n FROM runs").get()).toEqual({ n: 0 });
+  };
+  return { handler, spawn, classify, lookup, ctx, abort, charge, untouched, complete };
+}
+
+function group(shape: Shape, last: object) {
+  return shape === "single" ? last : { [shape]: [{ ...worker, task: "first" }, last] };
+}
+
+describe("preflights every item before launch", () => {
+  it.each(shapes)("%s holds the entire dispatch until the last decision and honors cancellation", async shape => {
+    const { handler, classify, ctx, untouched, abort } = dispatch();
+    const entered = deferred();
+    const release = deferred<ClassifierResult>();
+    classify.mockImplementation(async (_, request) => {
+      if (request.state.brief === "first") return answer("routine");
+      entered.resolve();
+      return release.promise;
+    });
+    const pending = handler(group(shape, worker), ctx);
+    try {
+      await Promise.race([entered.promise, pending]);
+      untouched();
+      abort.abort();
+      await expect(pending).rejects.toThrow(/abort/i);
+      untouched();
+    } finally { release.resolve(answer()); }
+  });
+
+  it.each(shapes)("%s refuses invalid and unavailable final assignments before store creation", async shape => {
+    const { handler, ctx, lookup, classify, untouched } = dispatch(["parent", "gpt-6.1-terra", "gpt-6.3-astra"]);
+    await expect(handler(group(shape, { ...worker, profile: "bad" }), ctx)).rejects.toThrow(/profile/i);
+    await expect(handler(group(shape, { ...worker, thinking: "bad" }), ctx)).rejects.toThrow(/thinking/i);
+    await expect(handler(group(shape, { ...worker, context: "fork" }), ctx)).rejects.toThrow(/fork/i);
+    await expect(handler({ ...group(shape, worker), skill: "missing" }, ctx)).rejects.toThrow(/skill/i);
+    expect(lookup).not.toHaveBeenCalled();
+    if (shape !== "single") classify.mockResolvedValueOnce(answer("routine"));
+    await expect(handler(group(shape, worker), ctx)).rejects.toThrow(/exact worker assignment/);
+    untouched();
+  });
+
+  it("refuses unavailable routine fallback and ignores a caller's premiumLimit", async () => {
+    const { handler, ctx, untouched } = dispatch(["gpt-6.2-sol"]);
+    await expect(handler({ task: "{previous}" }, ctx)).rejects.toThrow(/exact worker assignment/);
+    for (const limit of [0, 2]) {
+      await expect(handler({ tasks: [{ ...worker, count: 3 }], premiumLimit: 9 },
+        { ...ctx, workerPolicy: parseWorkerPolicy(true, limit) })).rejects.toThrow(/limit/i);
+    }
+    untouched();
+  });
+
+  it("freezes role, task, fan-out and usage sink, with one charge for three copies", async () => {
+    const { handler, ctx, spawn, classify, charge } = dispatch();
+    const item = { ...worker, count: 3 };
+    ctx.workerPolicy = parseWorkerPolicy(true, 3);
+    const pending = handler({ tasks: [item] }, ctx);
+    Object.assign(item, { task: "changed", agent: "reviewer", count: 4, model: "other/id" });
+    ctx.usage.mockReturnValue(vi.fn());
+    const { details } = await pending;
+    expect(classify.mock.calls.map(([, request]) => request.state)).toEqual([{ brief: "implement" }]);
+    expect(ctx.usage).toHaveBeenCalledExactlyOnceWith("worker-routing");
+    expect(charge).toHaveBeenCalledExactlyOnceWith({ provider: "github-copilot", model: "microsoft-decision-1", usage });
+    expect(spawn).toHaveBeenCalledTimes(3);
+    expect(details.runs).toMatchObject(Array(3).fill({ agent: "worker", task: "implement", model: "github-copilot/gpt-6.2-sol", thinking: "high" }));
+    for (const [spec] of spawn.mock.calls) expect(spec.model).toBe("github-copilot/gpt-6.2-sol");
+  });
+
+  it("freezes unexpanded decisions, using only the omitted first chain task fallback", async () => {
+    const { handler, ctx, spawn, classify, complete } = dispatch();
+    const args = { task: "first", chain: [{}, { agent: "reviewer", task: "review" }, { task: "{previous}" },
+      { task: "manual", model: "other/id" }, { task: "finish {task} {previous}" }] };
+    const pending = handler(args, ctx);
+    args.task = "mutated";
+    args.chain[2].task = "mutated";
+    const { details } = await pending;
+    await complete.promise;
+    expect(classify.mock.calls.map(([, request]) => request.state)).toEqual([{ brief: "first" }, { brief: "finish" }]);
+    expect(details.runs[2]).toMatchObject({ status: "pending", model: "github-copilot/gpt-6.1-terra", thinking: "xhigh" });
+    expect(details.runs[3]).toMatchObject({ override: true, model: "other/id" });
+    expect(spawn.mock.calls[2][0].model).toBe(details.runs[2].model);
+    expect(spawn.mock.calls[2][0].argv.join(" ")).toContain("SENTINEL");
+    expect(spawn.mock.calls[4][0].argv.join(" ")).toContain("finish first SENTINEL");
+  });
+});
+
+describe("worker launches", () => {
+  it.each(shapes)("%s keeps deliberate and legacy assignments, then routes a shipped default", async shape => {
+    const { handler, ctx, spawn, lookup, classify } = dispatch();
+    const modelDefaults = { worker: "github-copilot/parent:low" };
+    const legacy = { ...ctx, modelDefaults, configuredModels: undefined };
+    const launch = async (item: RouteItem, patch: object = {}) => {
+      const { details } = await handler(shape === "single" ? item : { [shape]: [item] }, { ...legacy, ...patch });
+      const row = details.run ?? details.runs[0];
+      expect(spawn.mock.calls.at(-1)![0].model).toBe(row.model);
+      return row;
+    };
+    for (const patch of [{ workerPolicy: undefined }, { workerPolicy: parseWorkerPolicy(false, 0) },
+      { configuredModels: modelDefaults }, { parentModel: "other/parent" }]) {
+      expect(await launch(worker, patch)).toMatchObject({ model: parentModel, thinking: "low" });
+    }
+    expect(await launch({ ...worker, profile: "complex" })).toMatchObject({ model: parentModel, fallback: true });
+    expect(await launch({ ...worker, profile: "regular" })).toMatchObject({ model: parentModel });
+    expect(await launch({ ...worker, thinking: "medium" })).toMatchObject({ model: parentModel, thinking: "medium", override: true });
+    expect(await launch({ ...worker, model: "other/custom" })).toMatchObject({ model: "other/custom", override: true });
+    expect(await launch({ ...worker, model: `${parentModel}:low`, thinking: "high" })).toMatchObject({ model: parentModel, thinking: "high", override: true });
+    expect(lookup).not.toHaveBeenCalled();
+    const routed = await launch(worker);
+    expect(routed).toMatchObject({ model: "github-copilot/gpt-6.2-sol", thinking: "high" });
+    expect(routed).not.toHaveProperty("override");
+    expect(classify).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps pipeline decisions and ordering across mutation, and never sends handoffs", async () => {
+    const { handler, ctx, spawn, classify } = dispatch();
+    const pipeline = [{ ...worker, task: "start", count: 9 }, { ...worker, task: "{handoff}" }];
+    const pending = handler({ pipeline, tasks: [worker], chain: [worker] }, { ...ctx, workerPolicy: parseWorkerPolicy(true, 1) });
+    Object.assign(pipeline[1], { agent: "planner", task: "changed", skill: "unknown", context: "fork" });
+    const { details } = await pending;
+    expect(classify.mock.calls.map(([, request]) => request.state)).toEqual([{ brief: "start" }]);
+    expect(details.runs[1]).toMatchObject({ status: "pending", model: "github-copilot/gpt-6.1-terra", thinking: "xhigh", agent: "worker" });
+    expect(spawn.mock.calls[0][0].model).toBe("github-copilot/gpt-6.2-sol");
+  });
+});

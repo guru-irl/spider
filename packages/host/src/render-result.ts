@@ -6,7 +6,7 @@
 import { basename, isAbsolute, posix } from "node:path";
 import { mixColors, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import { parseFrontmatter, type Theme } from "@earendil-works/pi-coding-agent";
-import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
+import { icon, reopenBackground, sectionRule, terminalOutput, type Component, type IconStyle } from "@spider/ui";
 import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
@@ -264,12 +264,28 @@ function thinkingNoticeLines(t: T, details: any, width: number, expanded: boolea
     .flatMap(notice => cardRow(indent, t.fg("muted", notice), width, expanded, visibleWidth(indent)));
 }
 
+function routeNoticeLines(t: T, details: any, indent: string): string[] {
+  if (!Array.isArray(details?.routeDiagnostics)) return [];
+  const fallbacks = new Set<string>();
+  const choices: string[] = [];
+  for (const route of details.routeDiagnostics) {
+    if (!route) continue;
+    const { item, slot, reason, copies } = route;
+    const count = copies > 1 ? ` · ${copies} copies` : "";
+    if (reason === "planner") choices.push(`Planner: ${slot}`);
+    else if (reason === "classified") choices.push(`Automatic: #${item} ${slot}${count}`);
+    else fallbacks.add(`Routing fallback: #${item} ${slot} (${reason})${count}`);
+  }
+  return [...Array.from(fallbacks, line => indent + t.fg("warning", line)), ...choices.map(line => indent + t.fg("muted", line))];
+}
+
 function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), includeSubject = true, chain?: Omit<ChainStep, "step"> & { step?: number }): Component {
   const runs: RunLike[] = Array.isArray(details?.runs) ? details.runs : details?.run ? [details.run] : [];
   return {
     render(width: number): string[] {
       const indent = chain ? chainNameIndent(t, chain.total) : cardDetailIndent();
-      const lines = runs.length ? [] : [indent + t.fg("muted", "(no runs)")];
+      const lines = routeNoticeLines(t, details, indent);
+      if (!runs.length) lines.push(indent + t.fg("muted", "(no runs)"));
       for (const [i, run] of runs.entries()) {
         if (i > 0) lines.push("");
         const step = chain ? { ...chain, step: chain.step ?? i + 1 } : undefined;
@@ -405,6 +421,31 @@ function renderControlStats(t: T, details: any, expanded: boolean): Component {
   return { render: (w: number) => renderStats(summary, th, w, expanded, true), invalidate() {} };
 }
 
+interface ModelRouting {
+  enabled: boolean;
+  eligible: boolean;
+  premiumLimit: number;
+  candidates: Array<{ slot: string; ref: string; ready: boolean }>;
+  planner: string;
+}
+
+function renderModelRouting(t: T, routing: ModelRouting | undefined, width: number): string[] {
+  if (!routing) return [];
+  const { enabled, eligible, premiumLimit, candidates, planner } = routing;
+  const status = !enabled ? "off" : eligible ? "on · eligible" : "on · not eligible";
+  const lines = [detailRow(t, `Automatic routing: ${status} · nonroutine limit: ${premiumLimit} per dispatch`)];
+  if (!enabled || !eligible) return lines;
+  const indent = cardDetailIndent();
+  lines.push(detailRow(t, "Worker and planner assignments above are manual defaults.", "muted"));
+  lines.push(indent + sectionRule(adaptTheme(t), "LOCAL READINESS", Math.max(1, width - indent.length)));
+  for (const { slot, ref, ready } of candidates) {
+    const label = ready ? "ready" : "not ready";
+    lines.push(indent + slot.padEnd(14) + t.fg(ready ? "muted" : "warning", label.padEnd(11)) + ref);
+  }
+  lines.push(detailRow(t, `Planner (writing-plans): ${planner}`));
+  return lines;
+}
+
 /** Current assignments, edit confirmations, and saved results from the catalog view. */
 function renderControlModels(t: T, details: any, expanded: boolean): Component {
   const th = adaptTheme(t);
@@ -424,6 +465,7 @@ function renderControlModels(t: T, details: any, expanded: boolean): Component {
   if (Array.isArray(details?.assignments)) {
     return { render: (width: number) => [
       ...renderAssignments(details.assignments, th, width, expanded),
+      ...renderModelRouting(t, details.routing, width),
       ...fitResultLines(renderConfigErrors(t, details), width, expanded, CARD_TEXT_COLUMN),
     ], invalidate() {} };
   }

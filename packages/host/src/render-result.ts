@@ -433,10 +433,14 @@ function renderModelRouting(t: T, routing: ModelRouting | undefined, width: numb
   if (!routing) return [];
   const { enabled, eligible, premiumLimit, candidates, planner } = routing;
   const status = !enabled ? "off" : eligible ? "on · eligible" : "on · not eligible";
-  const lines = [detailRow(t, `Automatic routing: ${status} · nonroutine limit: ${premiumLimit} per dispatch`)];
-  if (!enabled || !eligible) return lines;
+  if (!enabled || !eligible) return [detailRow(t, `Automatic routing: ${status} · nonroutine limit: ${premiumLimit} per dispatch`)];
+  const lines = [
+    detailRow(t, `Automatic routing: ${status}`),
+    detailRow(t, `nonroutine limit: ${premiumLimit} per dispatch`),
+    detailRow(t, "Worker and planner: manual defaults.", "muted"),
+    detailRow(t, "Custom pins override routing.", "muted"),
+  ];
   const indent = cardDetailIndent();
-  lines.push(detailRow(t, "Worker and planner assignments above are manual defaults.", "muted"));
   lines.push(indent + sectionRule(adaptTheme(t), "LOCAL READINESS", Math.max(1, width - indent.length)));
   for (const { slot, ref, ready } of candidates) {
     const label = ready ? "ready" : "not ready";

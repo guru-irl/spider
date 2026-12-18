@@ -7,12 +7,13 @@ import { seedSession } from "../roam/seed";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { openDb, type Db } from "../db";
+import { openDb, openDbReadOnly, type Db } from "../db";
 import { migrate } from "../migrate";
 import { GENERATED_SESSION_ROW_TRIGGERS, GENERATED_TRIGGERS } from "../roam/generated";
 import { inspectRoamLayoutV15 } from "../roam/ledger-layout";
 import type { ExportPolicy, Scope } from "../roam/types";
 import { createReplica } from "./roam-v14-replica";
+import { V6 } from "./fixtures/historical-schemas";
 
 const machine = "11111111-1111-4111-8111-111111111111";
 const first = "a".repeat(32);
@@ -190,12 +191,18 @@ it.each(["cycle", "blank", "blank-session", "blank-parent", "time", "uuid", "nul
   } finally { warning.mockRestore(); }
 });
 
-it.each(["missing", "extra", "partial", "global"])("opens with capture off after %s v14 trigger drift", problem => {
+it.each(["missing", "extra", "modified-todos", "partial", "global"])("opens with capture off after %s v14 trigger drift", problem => {
   const scope = problem === "global" ? "global" : "worktree";
   const { db, root } = createReplica(scope, machine);
   db.exec("UPDATE roam_meta SET capture_enabled=1");
   if (problem === "missing") db.exec(`DROP TRIGGER ${GENERATED_TRIGGERS.worktree[0].name}`);
   if (problem === "extra") db.exec("CREATE TRIGGER extra AFTER INSERT ON todos BEGIN SELECT 1; END");
+  const todoCapture = GENERATED_TRIGGERS.worktree.find(trigger => trigger.name === "roam_todos_capture_ai")!;
+  const changedTodoCapture = todoCapture.sql.replace("capture_enabled = 1", "capture_enabled = 1 AND 1 = 1");
+  if (problem === "modified-todos") {
+    db.exec(`DROP TRIGGER ${todoCapture.name}`);
+    db.exec(changedTodoCapture);
+  }
   if (problem === "partial") db.exec(GENERATED_SESSION_ROW_TRIGGERS[0].sql);
   if (problem === "global") db.exec("CREATE TRIGGER extra AFTER INSERT ON session_homes BEGIN SELECT 1; END");
   startup(db, scope, root);
@@ -204,6 +211,120 @@ it.each(["missing", "extra", "partial", "global"])("opens with capture off after
   expect(db.prepare("SELECT capture_enabled,problem FROM roam_meta").get()).toEqual({
     capture_enabled: 0, problem: expect.stringMatching(/trigger layout drift/i),
   });
+  if (problem === "global") {
+    expect(db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='extra'").pluck().get())
+      .toBe("CREATE TRIGGER extra AFTER INSERT ON session_homes BEGIN SELECT 1; END");
+  }
+  if (problem === "extra" || problem === "modified-todos") {
+    const name = problem === "extra" ? "extra" : todoCapture.name;
+    const sql = problem === "extra" ? "CREATE TRIGGER extra AFTER INSERT ON todos BEGIN SELECT 1; END"
+      : changedTodoCapture.trim().replace(/;$/, "");
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?").get(name)).toBeUndefined();
+    const directory = join(root, "roam", "backups");
+    const backups = readdirSync(directory).filter(name => name.endsWith("-v14.db"));
+    expect(backups).toHaveLength(1);
+    const backup = openDbReadOnly(join(directory, backups[0]))!;
+    try {
+      expect(backup.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").pluck().get(name)).toBe(sql);
+    } finally { backup.close(); }
+  }
+});
+
+it.each([
+  ["global", "roam_session_homes_capture_ai", false],
+  ["worktree", "roam_runs_capture_ai", false],
+  ["worktree", "roam_decisions_capture_ai", true],
+] as const)("refuses to replace changed %s trigger %s on a surviving table", (scope, name, optional) => {
+  const { db, root } = createReplica(scope, machine);
+  const triggers = optional ? GENERATED_SESSION_ROW_TRIGGERS : GENERATED_TRIGGERS[scope];
+  const trigger = triggers.find(candidate => candidate.name === name)!;
+  if (optional) for (const candidate of triggers) db.exec(candidate.sql);
+  db.exec(`DROP TRIGGER ${name}`);
+  const unknown = trigger.sql.replace("capture_enabled = 1", "capture_enabled = 1 AND 1 = 1");
+  expect(unknown).not.toBe(trigger.sql);
+  db.exec(unknown);
+  db.exec("UPDATE roam_meta SET capture_enabled=1");
+
+  expect(() => startup(db, scope, root)).toThrow(/trigger layout drift/i);
+  expect(db.pragma("user_version")).toBe(14);
+  expect(db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").pluck().get(name))
+    .toBe(unknown.trim().replace(/;$/, ""));
+  expect(db.prepare("SELECT capture_enabled,problem FROM roam_meta").get()).toEqual({ capture_enabled: 1, problem: null });
+});
+
+it.each([true, false])("backs up stray v14 repo todos before retiring them, FTS present: %s", hasFts => {
+  const { db, root } = createReplica("repo", machine);
+  db.exec(V6.worktree);
+  if (!hasFts) db.exec("DROP TABLE todos_fts");
+  db.exec(`INSERT INTO memory(uuid,category,content,created_at) VALUES ('memory','insight','Keep this memory',1);
+    INSERT INTO todos(id,session_id,seq,text,done,created_at) VALUES
+      (1,'session',1,'Open work',0,1),(2,'session',2,'Done work',1,2)`);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  onTestFinished(() => warning.mockRestore());
+
+  startup(db, "repo", root);
+
+  expect(db.pragma("user_version")).toBe(15);
+  expect(db.prepare("SELECT uuid,content FROM memory").all()).toEqual([{ uuid: "memory", content: "Keep this memory" }]);
+  expect(db.prepare("SELECT name FROM sqlite_master WHERE name IN ('todos','todos_fts')").all()).toEqual([]);
+  expect(warning).toHaveBeenCalledWith("Spider skipped 2 repo todos; see the pre-upgrade backup.");
+  const directory = join(root, "roam", "backups");
+  const backups = readdirSync(directory).filter(name => name.endsWith("-v14.db"));
+  expect(backups).toHaveLength(1);
+  const backup = openDbReadOnly(join(directory, backups[0]))!;
+  try {
+    expect(backup.prepare("SELECT id,session_id,seq,text,done FROM todos ORDER BY id").all()).toEqual([
+      { id: 1, session_id: "session", seq: 1, text: "Open work", done: 0 },
+      { id: 2, session_id: "session", seq: 2, text: "Done work", done: 1 },
+    ]);
+    expect(!!backup.prepare("SELECT 1 FROM sqlite_master WHERE name='todos_fts'").get()).toBe(hasFts);
+  } finally { backup.close(); }
+});
+
+it("backs up stray v6 repo todos before a direct upgrade to v15", () => {
+  const { root } = createReplica("repo", machine);
+  const db = openDb(join(root, "v6.db"));
+  try {
+    db.exec(V6.worktree);
+    db.raw.pragma("user_version = 6");
+    db.exec(`INSERT INTO memory(uuid,category,content,created_at) VALUES ('memory','insight','Keep memory',1);
+      INSERT INTO todos(id,session_id,seq,text,created_at) VALUES (7,'session',1,'Keep todo',1)`);
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    onTestFinished(() => warning.mockRestore());
+
+    startup(db, "repo", root);
+
+    expect(db.pragma("user_version")).toBe(15);
+    expect(db.prepare("SELECT uuid,content FROM memory").all()).toEqual([{ uuid: "memory", content: "Keep memory" }]);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE name IN ('todos','todos_fts')").all()).toEqual([]);
+    expect(warning).toHaveBeenCalledWith("Spider skipped 1 repo todo; see the pre-upgrade backup.");
+    const directory = join(root, "roam", "backups");
+    const backups = readdirSync(directory).filter(name => name.endsWith("-v6.db"));
+    expect(backups).toHaveLength(1);
+    const backup = openDbReadOnly(join(directory, backups[0]))!;
+    try { expect(backup.prepare("SELECT id,session_id,seq,text FROM todos").all()).toEqual([
+      { id: 7, session_id: "session", seq: 1, text: "Keep todo" },
+    ]); } finally { backup.close(); }
+  } finally { db.close(); }
+});
+
+it("rolls back repo todo retirement if later layout validation fails", () => {
+  const { db, root } = createReplica("repo", machine);
+  db.exec(V6.worktree);
+  db.exec(`INSERT INTO todos(session_id,seq,text,created_at) VALUES ('session',1,'Keep in backup',1);
+    CREATE VIEW idx_todos_uuid AS SELECT 1`);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  onTestFinished(() => warning.mockRestore());
+  expect(() => startup(db, "repo", root)).toThrow(/retired todo storage/i);
+  expect(db.pragma("user_version")).toBe(14);
+  expect(db.prepare("SELECT text FROM todos").pluck().all()).toEqual(["Keep in backup"]);
+  expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name='todos_fts'").get()).toBeDefined();
+  const directory = join(root, "roam", "backups");
+  const backups = readdirSync(directory).filter(name => name.endsWith("-v14.db"));
+  expect(backups).toHaveLength(1);
+  const backup = openDbReadOnly(join(directory, backups[0]))!;
+  try { expect(backup.prepare("SELECT text FROM todos").pluck().all()).toEqual(["Keep in backup"]); }
+  finally { backup.close(); }
 });
 
 function nativeWork() {

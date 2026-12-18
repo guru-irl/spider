@@ -147,6 +147,13 @@ export function upgradeLedgerV15(db: Db, scope: Scope, options: {
   if (from === "v14") {
     const old = checkRoamStructure(db, scope, GENERATED_TRIGGERS[scope], GENERATED_SESSION_ROW_TRIGGERS, 14);
     sessionRows = old.hasSessionRows && !GENERATED_SESSION_ROW_TRIGGERS.some(trigger => old.drift.has(trigger.name));
+    const replaced = new Set([...GENERATED_TRIGGERS[scope], ...(old.hasSessionRows ? GENERATED_SESSION_ROW_TRIGGERS : [])]
+      .map(trigger => trigger.name));
+    // Unknown triggers on retired todo tables remain in the pre-upgrade backup.
+    // Refuse rather than replace an unknown trigger on a surviving table.
+    const unsafe = old.actual.filter(trigger => replaced.has(trigger.name) && old.drift.has(trigger.name) &&
+      trigger.tbl_name !== "todos" && trigger.tbl_name !== "todos_fts");
+    if (unsafe.length) throw new Error(`Roaming trigger layout drift: ${unsafe.map(trigger => trigger.name).sort().join(", ")}`);
     for (const trigger of GENERATED_TRIGGERS[scope]) db.exec(`DROP TRIGGER IF EXISTS main.${trigger.name}`);
     if (old.hasSessionRows) for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS main.${trigger.name}`);
     if (old.drift.size) {
@@ -155,6 +162,13 @@ export function upgradeLedgerV15(db: Db, scope: Scope, options: {
       db.prepare("UPDATE roam_meta SET capture_enabled=0, problem=? WHERE id=1")
         .run(!problem ? drift : problem.includes(drift) ? problem : `${problem}; ${drift}`);
     }
+  }
+  if (scope === "repo") {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='todos'").get()) {
+      const count = db.prepare("SELECT count(*) FROM todos").pluck().get() as number;
+      if (count) console.warn(`Spider skipped ${count} repo todo${count === 1 ? "" : "s"}; see the pre-upgrade backup.`);
+    }
+    db.exec("DROP TABLE IF EXISTS main.todos_fts; DROP TABLE IF EXISTS main.todos");
   }
   if (scope === "worktree") {
     for (const sql of [LEDGER_CORE_SQL, LEDGER_REVIEW_SQL, LEDGER_SNAPSHOT_SQL, LEDGER_PUBLICATION_SQL]) db.exec(sql);

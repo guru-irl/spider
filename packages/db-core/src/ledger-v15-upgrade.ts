@@ -146,9 +146,15 @@ export function upgradeLedgerV15(db: Db, scope: Scope, options: {
   if (from !== "fresh" && scope === "global") migrateHomeV0(db);
   if (from === "v14") {
     const old = checkRoamStructure(db, scope, GENERATED_TRIGGERS[scope], GENERATED_SESSION_ROW_TRIGGERS, 14);
-    sessionRows = old.hasSessionRows && !GENERATED_SESSION_ROW_TRIGGERS.some(trigger => old.drift.has(trigger.name));
     const replaced = new Set([...GENERATED_TRIGGERS[scope], ...(old.hasSessionRows ? GENERATED_SESSION_ROW_TRIGGERS : [])]
       .map(trigger => trigger.name));
+    // Replacing an already-current definition is safe; compare SQLite's stored SQL exactly.
+    const current = new Map([...GENERATED_V15_TRIGGERS[scope], ...(old.hasSessionRows ? GENERATED_V15_SESSION_ROW_TRIGGERS : [])]
+      .map(trigger => [trigger.name, trigger.sql.trim().replace(/;$/, "")]));
+    for (const trigger of old.actual) {
+      if (replaced.has(trigger.name) && current.get(trigger.name) === trigger.sql) old.drift.delete(trigger.name);
+    }
+    sessionRows = old.hasSessionRows && !GENERATED_SESSION_ROW_TRIGGERS.some(trigger => old.drift.has(trigger.name));
     // Unknown triggers on retired todo tables remain in the pre-upgrade backup.
     // Refuse rather than replace an unknown trigger on a surviving table.
     const unsafe = old.actual.filter(trigger => replaced.has(trigger.name) && old.drift.has(trigger.name) &&

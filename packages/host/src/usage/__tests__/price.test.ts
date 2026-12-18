@@ -32,10 +32,10 @@ describe("priceCall", () => {
   const astraTokens = { input: 120000, cacheRead: 100000, cacheWrite: 52000, output: 10000, reasoning: 4000 };
 
   it.each([
-    [120000, "default", 192, { input: 96, cacheRead: 4, cacheWrite: 52, output: 40 }],
-    [120001, "long-context", 364.0016, { input: 192.0016, cacheRead: 8, cacheWrite: 104, output: 60 }],
-  ] as const)("prices Astra at the %i input tier boundary", (input, tier, aic, components) => {
-    const usage = { ...astraTokens, input };
+    [272000, "default", 192, { input: 96, cacheRead: 4, cacheWrite: 52, output: 40 }],
+    [272001, "long-context", 364.0016, { input: 192.0016, cacheRead: 8, cacheWrite: 104, output: 60 }],
+  ] as const)("prices Astra at %i prompt tokens", (promptTotal, tier, aic, components) => {
+    const usage = { ...astraTokens, input: promptTotal - astraTokens.cacheRead - astraTokens.cacheWrite };
     const actual = priceCall(astra, usage, launch);
     const control = priceCall(sol, usage, launch);
     expect(actual).toMatchObject({ status: "priced", tier, components, rateVersion: "copilot-public-2026-12-12" });
@@ -46,7 +46,7 @@ describe("priceCall", () => {
     expect(actual.aic).toBeCloseTo(control.aic * 4, 10);
   });
 
-  it("uses the documented UTC launch day without changing older schedules", () => {
+  it("uses the estimated UTC publication-day boundary without changing older schedules", () => {
     expect(priceCall(astra, astraTokens, launch - 1)).toEqual({ status: "unpriced", reason: "unknown-model" });
     expect(priceCall(astra, astraTokens, launch)).toMatchObject({ status: "priced", rateVersion: "copilot-public-2026-12-12" });
     expect(priceCall(sol, { ...ZERO, input: 10000 }, launch - 1)).toMatchObject({

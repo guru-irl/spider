@@ -123,7 +123,7 @@ const PUBLIC_2026_11_11: RateVersion = {
     : rate),
 };
 
-// Launch-day boundaries use UTC midnight because the changelog gives dates, not hours.
+// Launch-day boundaries use UTC midnight as an estimate, not an exact effective time.
 const PUBLIC_2026_11_13: RateVersion = {
   ...PUBLIC_2026_11_11,
   id: "copilot-public-2026-11-13", effectiveFrom: "2026-11-13T00:00:00.000Z", sourceAsOf: "2026-11-28",

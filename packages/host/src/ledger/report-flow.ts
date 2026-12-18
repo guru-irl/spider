@@ -63,12 +63,14 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
       controller.signal.throwIfAborted();
       checkParent();
       if (db.raw.inTransaction) throw Error("Report requires committed state");
-      const signal = AbortSignal.any([host.signal, controller.signal, AbortSignal.timeout(host.timeoutMs)]);
+      const timeout = Math.min(host.timeoutMs, 120_000);
+      const deadline = performance.now() + timeout;
+      const signal = AbortSignal.any([host.signal, controller.signal, AbortSignal.timeout(timeout)]);
       const runId = randomUUID();
       const ports: SnapshotPorts = {
         previous, previousRow, unresolved,
         isCurrentRun: (target, group, run) => active === controller && !signal.aborted && group === request &&
-          run === runId && isDeepStrictEqual(target, owner) && checkParent(),
+          run === runId && isDeepStrictEqual(target, owner) && checkParent() && performance.now() < deadline,
       };
       if (direct) {
         snapshot = leaseSnapshot(db, owner, request, runId, ports);

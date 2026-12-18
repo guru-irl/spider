@@ -209,11 +209,13 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     if (ctx.workerPolicy?.kind === "on") {
       try { onUsage = ctx.usage?.("worker-routing"); } catch { /* Accounting is optional. */ }
     }
-    const choices = await routeRun({
+    const routing = routeRun({
       shape: stages ? "pipeline" : steps ? "chain" : parallel ? "tasks" : "single",
       items, baseTask: args.task, planning, policy: ctx.workerPolicy ?? { kind: "off" },
       configuredModels: ctx.configuredModels, registry: modelRegistry, parentModel, signal, onUsage,
     });
+    // An unrouted chain must report a launch failure before its owner can close the DB.
+    const choices = Array.isArray(routing) ? routing : await routing;
     signal?.throwIfAborted();
     const scratchProject = ctx.runScratchProject ?? (ctx.runProject?.storage === "private" ? ctx.runProject : ctx.project?.storage === "private" ? ctx.project : ctx.cwd);
     if (typeof scratchProject !== "string" && scratchProject.storage === "private") {

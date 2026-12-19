@@ -3,7 +3,7 @@ import { chmodSync, readFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, un
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { migrate, openDb, type Db } from "@spider/db-core";
-import { putPlan, readBinding, readPlan, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
+import { putPlan, readAck, readBinding, readPlan, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
 import { canonicalScopedJson, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
 import type { Pin, Sha } from "@spider/db-core/roam/upgrade-contracts";
 import * as hc from "@spider/herdr/client/hc";
@@ -149,12 +149,17 @@ it.each(["fresh", "noLegacy", "upgrade"] as const)("%s schedules, inventories an
   expect(readUpgrade(f.global.db).kind).toBe(kind);
   expect((await sync.sync(BOX2))[0]?.code).not.toBe(0);
   expect(contacted()).toEqual([]);
-  const round = await sync.sync(BOX);
-  expect(round.filter(result => result.code)).toEqual([]);
+  const failed = (results: Awaited<ReturnType<typeof sync.sync>>) => results.filter(result => result.code).map(result => result.reason);
+  expect(failed(await sync.sync(BOX))).toEqual([]);
+  if (kind === "upgrade") {
+    const key = f.remotes.get(BOX)!.worktree.storeKey;
+    for (const machine of [HUB, BOX]) expect(readAck(f.global.db, key, machine)).toBeDefined();
+  }
   expect(contacted()).toEqual([BOX]);
   expect(f.calls.map(row => row.operation.kind)).toContain("inventory");
   resolve.mockClear();
-  expect((await sync.syncBackground()).filter(result => result.code)).toEqual([]);
+  expect(failed(await sync.syncBackground())).toEqual(kind === "upgrade"
+    ? [`Ledger holder unavailable (${f.remotes.get(BOX2)!.worktree.storeKey})`] : []);
   expect(contacted()).toEqual([BOX]);
   resolve.mockClear();
   sync.start();

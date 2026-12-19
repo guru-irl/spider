@@ -97,7 +97,8 @@ async function snapshotTranscript(file: string, sessionId: string): Promise<Tran
       }
       if (!text(row.type) || row.type === "session" || !text(row.id) || !text(row.timestamp) || entries.has(row.id) ||
           !(row.parentId === null || typeof row.parentId === "string" && entries.has(row.parentId))) throw new Error("Invalid session graph");
-      if (row.type === "compaction" && (typeof row.firstKeptEntryId !== "string" || !entries.has(row.firstKeptEntryId)))
+      if (row.type === "compaction" && (typeof row.firstKeptEntryId !== "string" ||
+          row.firstKeptEntryId !== row.id && !entries.has(row.firstKeptEntryId)))
         throw new Error("Invalid compaction boundary");
       entries.add(row.id); physicalLeaf = row.id;
     };

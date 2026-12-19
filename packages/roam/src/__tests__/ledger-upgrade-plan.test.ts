@@ -49,7 +49,7 @@ function temporaryRelease(control: string) {
 
 function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
   alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>, third: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
-  privateRegistration = false, skipVerdictAssertions = false) {
+  privateRegistration = false, skipVerdictAssertions = false, allowHolds = false) {
   const pkg = temporaryRelease(f.control);
   const cohort = "joined";
   const contents = f.sources.map(source => {
@@ -68,8 +68,10 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
     const content = collectOffline(listed, { cohort, scratchRoot: f.control });
     // Isolate the later replay path from the collector's own JSON check.
     if (bypassJournalJsonErrors) content.errors = content.errors.filter(error => error.code !== "journal-invalid-json");
-    expect(content.errors).toEqual([]);
-    expect(content.files.flatMap(file => file.errors)).toEqual([]);
+    if (!allowHolds) {
+      expect(content.errors).toEqual([]);
+      expect(content.files.flatMap(file => file.errors)).toEqual([]);
+    }
     if (listed !== source) {
       expect(content.files.find(file => file.scope === "repo")?.project).toBeNull();
       expect(content.catalog!.tables.projects!.rows).toHaveLength(privateRegistration ? 1 : 0);
@@ -175,6 +177,59 @@ it("resumes a proved old cutover whose project binding predates folder associati
   expect(readFileSync(source).equals(before)).toBe(true);
 });
 
+it.each(["work-fence", "repo-fence", "third-stream", "registration"] as const)(
+  "holds an old cutover when its %s is unproved", problem => {
+    const f = roamingInput("first"), pair = retiredWorktree(f, false), local = f.sources[1];
+    if (problem === "work-fence" || problem === "repo-fence") {
+      const db = openDb(problem === "work-fence" ? pair.source : pair.repo.source, { fileMustExist: true });
+      try { db.prepare("DELETE FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").run(); }
+      finally { db.close(); }
+    } else if (problem === "registration") {
+      const db = openDb(join(local.globalRoot, "spider.db"), { fileMustExist: true });
+      try { db.prepare("UPDATE projects SET git_common_dir=?").run(join(local.projects[0].project, "other")); }
+      finally { db.close(); }
+    } else {
+      const staged = join(local.globalRoot, "roam", "stores", ".cutover-staged-third.db");
+      copyFileSync(pair.source, staged);
+      const db = openDb(staged, { fileMustExist: true });
+      try { db.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run("33333333-3333-4333-8333-333333333333"); }
+      finally { db.close(); }
+    }
+    const { inspection, plan } = fixture("first", f, undefined, 2, undefined, false, false, true, true);
+    expect(inspection.impacts.some(item => item.status === "hold")).toBe(true);
+    expect(plan().code).not.toBe(0);
+    expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+  },
+);
+
+it.each(["source-fence", "source-inode", "target-history", "target-inode", "third-stream"] as const)(
+  "does not start apply after %s changes the proved cutover", change => {
+    const f = roamingInput("first"), { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f);
+    const planned = plan(), global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
+    expect(planned.code, planned.err).toBe(0);
+    if (change === "source-fence" || change === "target-history") {
+      const db = openDb(change === "source-fence" ? source : target, { fileMustExist: true });
+      try {
+        if (change === "source-fence") db.prepare("DELETE FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").run();
+        else db.prepare("UPDATE roam_meta SET hlc_count=hlc_count+1 WHERE id=1").run();
+      } finally { db.close(); }
+    } else if (change === "source-inode" || change === "target-inode") {
+      const path = change === "source-inode" ? source : target, bytes = readFileSync(path);
+      renameSync(path, `${path}.old`); writeFileSync(path, bytes);
+    } else {
+      const staged = join(f.sources[1].globalRoot, "roam", "stores", ".cutover-staged-third.db");
+      copyFileSync(source, staged);
+      const db = openDb(staged, { fileMustExist: true });
+      try { db.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run("33333333-3333-4333-8333-333333333333"); }
+      finally { db.close(); }
+    }
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+    expect(apply(planned.out).code).not.toBe(0);
+    expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+    expect(existsSync(join(f.sources[1].globalRoot, "roam", "backups"))).toBe(false);
+  },
+);
+
 it.each(["none", "source", "source-fence", "source-inode", "target", "target-proof", "target-inode", "backup", "third-stream"] as const)(
   "resumes a partially applied retired-copy plan and refuses %s changes", change => {
     const f = roamingInput("first"), { source, target } = retiredWorktree(f);
@@ -258,6 +313,20 @@ it("refuses recovery if a completed target backup changes before remaining commi
   expect(changed).toBe(true);
   expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
   expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it("refuses before migration if the retained source changes during backup", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f);
+  const planned = plan(), global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
+  expect(planned.code, planned.err).toBe(0);
+  let changed = false;
+  atBackupPublication(() => { if (!changed) { changed = true; appendFileSync(source, "changed"); } });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(changed).toBe(true);
+  expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+  const active = openDb(target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(14); } finally { active.close(); }
 });
 
 it("holds an exclusive fence on each retired source through backup and migration", () => {

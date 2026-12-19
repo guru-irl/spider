@@ -181,11 +181,11 @@ export function checkDelivery(a: LegacyInventory, b: LegacyInventory): SlotGap[]
 
 // Only the journal decoder can supply a departure. Never serialize these
 // bindings into the plan: inspect and apply both replay the collected bytes.
+type MoveCut = { key: string; sender: string; streamId: string; through: number };
 export type ReadDeparture = (hub: string, root: string, key: string, moveId: string) => {
-  source: Home; arrival: Home; historyMachine: string; destinationStream: string;
-  cut: { key: string; sender: string; streamId: string; through: number };
-  sourcePlacement: unknown; destinationPlacement: unknown;
-};
+  source: Home; arrival: Home; historyMachine: string; sourcePlacement: unknown;
+} & ({ disposition?: "relocated"; destinationStream: string; cut: MoveCut; destinationPlacement: unknown } |
+  { disposition: "undone"; destinationMachine: string; cut?: MoveCut });
 
 export function proveMovedHistory(hub: string, root: string, key: string, chain: StoredRecord[],
   stores: LegacyInventory[], readDeparture?: ReadDeparture): { authorized: Set<string>; placements: Map<string, unknown>; first: string } {
@@ -195,6 +195,7 @@ export function proveMovedHistory(hub: string, root: string, key: string, chain:
   const placements = new Map<string, unknown>(), authorized = new Set<string>();
   const intervals = new Map<number, { machine: string; after: number; through: number; arrival: string | null; departure: string | null }>();
   const last = new Map<string, number>();
+  const arrivals = new Map<string, Map<string, number>>();
   const running = (index: number): Home => {
     const body = chain[index].body;
     if (body?.state !== "running" || body.epoch !== index + 1 || body.session_id !== root || !isRoamUuid(body.machine_id) ||
@@ -210,16 +211,30 @@ export function proveMovedHistory(hub: string, root: string, key: string, chain:
     let through = source.head!, move: string | null = null;
     if (i + 1 < chain.length) {
       const moving = chain[i + 1].body, next = running(i + 2);
-      if (moving?.state !== "moving" || !text(moving.move_id) || moving.destination !== next.machineId ||
-          moving.updated_at !== next.updatedAt || next.moveId !== moving.move_id) throw new Error("Unproved move transition");
+      if (moving?.state !== "moving" || moving.session_id !== root || moving.machine_id !== machine || moving.epoch !== home.epoch + 1 ||
+          !text(moving.move_id) || moving.updated_at !== next.updatedAt || next.moveId !== moving.move_id) {
+        throw new Error("Unproved move transition");
+      }
       move = moving.move_id;
       const departure = readDeparture(hub, root, key, move), { cut } = departure;
-      if (!matches(home, departure.source) || !matches(next, departure.arrival) || departure.historyMachine !== first ||
-          departure.destinationStream !== store(next.machineId).stream || cut.sender !== machine || cut.streamId !== source.stream ||
+      const undone = departure.disposition === "undone";
+      if (undone ? moving.destination !== departure.destinationMachine || next.machineId !== machine : moving.destination !== next.machineId) {
+        throw new Error("Unproved move transition");
+      }
+      // A new home is checked before its first row is inserted, so its saved plan has updatedAt=0.
+      const firstPreflight = i === 0 && home.epoch === 1 && home.moveId === null && home.updatedAt > 0 &&
+        departure.source.updatedAt === 0 && matches({ ...home, updatedAt: 0 }, departure.source);
+      if (undone && !cut) throw new Error("Missing undo boundary");
+      if (!(matches(home, departure.source) || firstPreflight) || !matches(next, departure.arrival) || departure.historyMachine !== first ||
+          !undone && departure.destinationStream !== store(next.machineId).stream || !cut || cut.sender !== machine || cut.streamId !== source.stream ||
           cut.key !== key || !integer(cut.through) || cut.through < after || cut.through > source.head!) throw new Error("Move cut disagrees with history");
       through = cut.through;
       placements.set(machine, departure.sourcePlacement);
-      placements.set(next.machineId, departure.destinationPlacement);
+      if (!undone) {
+        placements.set(next.machineId, departure.destinationPlacement);
+        const proven = arrivals.get(next.machineId) ?? new Map<string, number>();
+        proven.set(move, next.epoch); arrivals.set(next.machineId, proven);
+      }
     }
     intervals.set(home.epoch, { machine, after, through, arrival: home.moveId, departure: move });
     last.set(machine, home.epoch);
@@ -228,13 +243,17 @@ export function proveMovedHistory(hub: string, root: string, key: string, chain:
   for (const file of stores) {
     const machine = file.machine!, epoch = last.get(machine), interval = epoch && intervals.get(epoch);
     const membership = unique(file.tables.roam_sessions?.rows.filter(r => r.session_id === root) ?? [], "membership");
+    const priorArrival = typeof membership.move_id === "string" ? arrivals.get(machine)?.get(membership.move_id) : undefined;
     if (machine === tip.machineId) {
       if (membership.state !== "active" || membership.epoch !== tip.epoch || membership.freeze_seq !== null ||
-          membership.move_id !== null && membership.move_id !== tip.moveId) throw new Error("Conflicting active membership");
+          membership.move_id !== null && membership.move_id !== tip.moveId && !(priorArrival !== undefined && priorArrival < tip.epoch)) {
+        throw new Error("Conflicting active membership");
+      }
     } else if (interval) {
       // Participant activation pins the arrival ID. A v0 freeze changes only state.
       if (!["frozen", "retired"].includes(String(membership.state)) || membership.epoch !== epoch ||
-          membership.move_id !== null && membership.move_id !== interval.arrival && membership.move_id !== interval.departure ||
+          membership.move_id !== null && membership.move_id !== interval.arrival && membership.move_id !== interval.departure &&
+            !(priorArrival !== undefined && epoch !== undefined && priorArrival < epoch) ||
           membership.freeze_seq !== null && membership.freeze_seq !== interval.through) throw new Error("Conflicting frozen membership");
     } else if (membership.state !== "retired" || !integer(membership.epoch) || !intervals.has(membership.epoch) ||
         membership.freeze_seq !== null || membership.move_id !== null) {

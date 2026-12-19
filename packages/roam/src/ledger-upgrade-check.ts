@@ -1,7 +1,7 @@
 import type { CheckedFile, HomeProof } from "@spider/db-core/roam/upgrade-contracts";
 import { checkedCut, evidenceDigest, type CollectedFile, type Owner, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
-import { parseRoamJson } from "@spider/db-core/roam/codec";
+import { parseJournalJson } from "@spider/db-core/roam/codec";
 import type { LegacyInventory } from "@spider/db-core/roam/upgrade-input";
 import { isBoxParticipant } from "./ledger-upgrade-moves";
 import { replayUpgradeEvidence } from "./ledger-upgrade-replay";
@@ -23,7 +23,7 @@ function replay(bundle: Manifest) {
         pending.add(canonicalScopedJson([part.machine, op.operation_id]));
         continue;
       }
-      if (typeof op.result_json !== "string" || parseRoamJson(op.result_json) === null) throw new Error("Incomplete journal operation");
+      if (typeof op.result_json !== "string" || parseJournalJson(op.result_json) === null) throw new Error("Incomplete journal operation");
     }
     for (const freeze of journal?.tables.freeze_journal?.rows ?? []) {
       if (freeze.state !== "complete" && freeze.state !== "aborted") throw new Error("Unsettled freeze or undo");

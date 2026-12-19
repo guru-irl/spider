@@ -1,10 +1,10 @@
-import { isBoxParticipant, readDepartures } from "./ledger-upgrade-moves";
+import { isBoxParticipant, pendingMoveHolds, readDepartures } from "./ledger-upgrade-moves";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type Database from "better-sqlite3";
 import { openSqliteRaw, type Db } from "@spider/db-core";
-import { isRoamUuid, parseRoamJson } from "@spider/db-core/roam/codec";
+import { isRoamUuid, parseJournalJson, parseRoamJson } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { validUnicode } from "@spider/db-core/roam/hlc";
@@ -240,6 +240,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   if (!text(options.cohort) || options.cohort.length > 128) throw new Error("Invalid cohort");
   const scratch = pathValue(options.scratchRoot); assertDirectory(scratch);
   const errors: Issue[] = [], files = new Map<string, FileEntry>();
+  const repoProjects = new Map<string, Set<string>>();
   const bytesByPath = new Map<string, Buffer>();
   let totalBytes = 0;
   const retain = (path: string): Buffer => {
@@ -261,8 +262,12 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     else {
       if (scope !== "unknown" && entry.scope !== "unknown" && entry.scope !== scope) entry.errors.push({ code: "conflicting-scope" });
       if (entry.scope === "unknown") entry.scope = scope;
-      if (project && entry.project && project !== entry.project) entry.errors.push({ code: "conflicting-project" });
+      if (project && entry.project && project !== entry.project && entry.scope !== "repo") entry.errors.push({ code: "conflicting-project" });
       if (!entry.project) entry.project = project;
+    }
+    if (entry.scope === "repo" && project) {
+      const owners = repoProjects.get(path) ?? new Set<string>();
+      owners.add(project); repoProjects.set(path, owners);
     }
     if (!entry.origins.includes(origin)) entry.origins.push(origin);
     if (key && !entry.expectedKeys.includes(key)) entry.expectedKeys.push(key);
@@ -284,6 +289,19 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
         continue;
       }
       add(row.db_path, "worktree", "catalog", row.project_key);
+      const folders = rows("roam_folder_associations").filter(folder => folder.path === row.project_key &&
+        typeof row.repo_key === "string" && folder.repo_key === `repo:${row.repo_key}`);
+      const links = rows("roam_store_links"), folder = folders[0];
+      const work = folder && links.filter(link => link.store_key === folder.worktree_key);
+      const repo = folder && links.filter(link => link.store_key === folder.repo_key);
+      const privatePair = folders.length === 1 && work?.length === 1 && repo?.length === 1 &&
+        work[0].file === row.db_path && work[0].storage === "private" && repo[0].storage === "private";
+      // Identity and folder inode checks run below on the retained snapshots.
+      if (privatePair) continue;
+      if (row.db_path !== join(row.project_key, ".spider", "project.db")) {
+        files.get(row.db_path)!.errors.push({ code: "repo-location-unproved" });
+        continue;
+      }
       if (row.git_common_dir !== null && row.git_common_dir !== undefined) {
         if (absolute(row.git_common_dir)) add(join(row.git_common_dir, "spider", "repo.db"), "repo", "catalog", row.project_key);
         else errors.push({ code: "invalid-registration", path: row.db_path });
@@ -361,6 +379,17 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       if (failure) files.get(path)!.errors.push(failure);
     }
   } catch (error) { privateProblem = issue(privateDir, error); errors.push({ ...privateProblem, code: "private-stores-unreadable" }); }
+
+  // A shared native repo is named by every registration's same Git common directory.
+  for (const [path, projects] of repoProjects) if (projects.size > 1) {
+    const rows = catalog?.tables.projects?.rows ?? [];
+    const registrations = [...projects].map(project => rows.filter(row => row.project_key === project));
+    const common = registrations[0]?.[0]?.git_common_dir, repoKey = registrations[0]?.[0]?.repo_key;
+    if (!absolute(common) || join(common, "spider", "repo.db") !== path || registrations.some(matches => matches.length !== 1 ||
+        matches[0].git_common_dir !== common || matches[0].repo_key !== repoKey)) {
+      files.get(path)!.errors.push({ code: "conflicting-project" });
+    }
+  }
 
   // All known source directories must be outside scratch before F01 creates a copy.
   const sourceRoots = [sources.globalRoot, ...sources.transcriptRoots, ...sources.projects.map(p => p.project), ...sources.repos.map(p => p.project),
@@ -446,7 +475,9 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
         return !!work && !!repo && work.storage === repo.storage && !!repoFile && repoFile.kind === "present" &&
           !file.errors.some(error => invalid.includes(error.code)) && !repoFile.errors.some(error => invalid.includes(error.code));
       });
-      if (registrations.length !== 1 && !validAssociation) file.errors.push({ code: "unverified-project" });
+      if (inside(privateDir, file.path) ? !validAssociation : registrations.length !== 1 && !validAssociation) {
+        file.errors.push({ code: "unverified-project" });
+      }
     } catch { file.errors.push({ code: "unverified-project" }); }
   }
 
@@ -550,8 +581,10 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   for (const [table, contents] of Object.entries(journal?.tables ?? {})) {
     for (const row of contents?.rows ?? []) for (const [column, data] of Object.entries(row)) {
       if (!column.endsWith("_json") || data === null) continue;
-      try { if (typeof data !== "string") throw new Error("Invalid JSON"); json(Buffer.from(data, "utf8")); }
-      catch { errors.push({ code: "journal-invalid-json", path: journalPath, detail: `${table}.${column}` }); }
+      try {
+        if (typeof data !== "string") throw new Error("Invalid JSON");
+        parseJournalJson(data);
+      } catch { errors.push({ code: "journal-invalid-json", path: journalPath, detail: `${table}.${column}` }); }
     }
   }
   const headerErrors: Issue[] = [];
@@ -942,12 +975,29 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
   // Only departures reached from an ordered home chain can discharge a participant operation.
   const pending = new Set(parts.flatMap(({ content }) => (content.journal?.tables.roam_operations?.rows ?? [])
     .filter(row => row.result_json == null).map(row => canonicalScopedJson([content.machine, row.operation_id ?? null]))));
-  const verdicts = verifyInputs(evidence, readDepartures(parts.map(part => part.content), pending));
-  if (pending.size) for (const verdict of verdicts) {
-    if (!verdict.candidate) continue;
-    verdict.candidate = false;
-    verdict.reasons = [];
-    verdict.unresolved.push("Unmatched participant operation");
+  const initialHolds = pendingMoveHolds(parts.map(part => part.content), pending);
+  const isolated = new Set(initialHolds.unknown ? [] : [...initialHolds.roots].filter(([, reason]) =>
+    reason === "Hub move record missing or pruned").map(([key]) => key));
+  const verdicts = verifyInputs(evidence, readDepartures(parts.map(part => part.content), pending), isolated);
+  if (pending.size) {
+    const holds = pendingMoveHolds(parts.map(part => part.content), pending);
+    for (const verdict of verdicts) {
+      const part = parts.find(item => item.content.machine === verdict.machine)?.content;
+      const key = part?.files.find(file => file.path === verdict.file)?.inventory?.storeKey;
+      const reason = holds.unknown ? "Unidentified participant operation" :
+        holds.roots.get(canonicalScopedJson([verdict.root, key]));
+      if (!reason) continue;
+      const wasCandidate = verdict.candidate;
+      verdict.candidate = false;
+      if (wasCandidate) verdict.reasons = [];
+      if (reason === "Hub move record missing or pruned") {
+        verdict.unresolved = verdict.unresolved.filter(item => item !== "Missing move checkpoint");
+      }
+      if ((wasCandidate || reason === "Hub move record missing or pruned" ||
+          holds.unknown && verdict.unresolved.includes("Missing move checkpoint")) && !verdict.unresolved.includes(reason)) {
+        verdict.unresolved.push(reason);
+      }
+    }
   }
   return { sha256: hash(canonicalScopedJson(canonical)), verdicts, impacts: fileImpact(verdicts) };
 }

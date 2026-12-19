@@ -5,13 +5,14 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { openDbReadOnly, type Db } from "../db";
 import { isRoamUuid, parseRoamJson, storeScope } from "./codec";
+import { DESCRIPTORS } from "./descriptors";
 import { containsPath, matchesSavedInodeAtSamePath } from "./store-links";
 import { LedgerUpgradeHold } from "./upgrade-state";
 import { GENERATED_TRIGGERS } from "./generated";
 import { canonicalScopedJson, portableEnvelope, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import { checkHomeChain } from "./upgrade-history";
 import { originalChanges, proveMovedHistory, type ReadDeparture } from "./upgrade-evidence";
-import type { JsonObject, Scope, StoredRecord } from "./types";
+import type { Entity, JsonObject, Scope, StoredRecord } from "./types";
 
 export type LegacyInventory = {
   version: number;
@@ -46,6 +47,24 @@ export type StoreEvidence = {
     errors: HistoryIssue[];
   };
 };
+
+/** A repo's single display project can stand for several registrations of one Git common directory. */
+function registeredRepo(part: StoreEvidence["part"], registration: Record<string, unknown>, repo: StoreEvidence["part"]["files"][number]): boolean {
+  const { project_key: project, real_path: real, db_path: work, git_common_dir: common } = registration;
+  if (typeof project !== "string" || typeof real !== "string" || typeof work !== "string" ||
+      !isAbsolute(project) || resolve(project) !== project || !isAbsolute(real) || resolve(real) !== real ||
+      !containsPath(project, real) || work !== join(project, ".spider", "project.db") || repo.scope !== "repo") return false;
+  const path = common === null && real === project ? join(project, ".spider", "repo.db") :
+    typeof common === "string" && isAbsolute(common) && resolve(common) === common ? join(common, "spider", "repo.db") : null;
+  if (!path || repo.path !== path || !repo.project) return false;
+  if (repo.project === project) return true;
+  if (typeof common !== "string" || !Object.hasOwn(registration, "repo_key")) return false;
+  const owner = part.catalog?.tables.projects?.rows.filter(row => row.project_key === repo.project) ?? [];
+  return owner.length === 1 && owner[0].git_common_dir === common && Object.hasOwn(owner[0], "repo_key") &&
+    owner[0].repo_key === registration.repo_key && typeof owner[0].real_path === "string" &&
+    containsPath(repo.project, owner[0].real_path) && owner[0].db_path === join(repo.project, ".spider", "project.db") &&
+    repo.inventory?.nativeProject === repo.project;
+}
 
 const historyColumns: Record<string, string[]> = {
   roam_meta: ["id", "machine_id", "stream_id", "store_key", "capture_enabled", "importing", "roamable", "problem", "hlc_ms", "hlc_count"],
@@ -229,7 +248,7 @@ function classifyHistoryCore(e: StoreEvidence): "native" | "roamed" | "unknown" 
         ? join(project, ".spider", "repo.db")
         : typeof common === "string" && isAbsolute(common) && resolve(common) === common ? join(common, "spider", "repo.db") : null;
       if (!repo || part.files.filter(candidate => candidate.path === repo && candidate.scope === "repo" &&
-          candidate.project === project && candidate.inventory?.nativeProject === project).length !== 1) return "unknown";
+          candidate.inventory?.nativeProject === candidate.project && registeredRepo(part, registration, candidate)).length !== 1) return "unknown";
     }
     // Check every related store before returning either native or roamed. A
     // repo's memory origin is not recorded, so nonempty memory cannot prove absence.
@@ -1045,12 +1064,9 @@ function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { ro
           throw new Error("Unproved effective project");
         }
         const registration = registrations[0];
-        const common = registration.git_common_dir;
-        const repo = common === null && registration.real_path === project && top.file.path === join(project, ".spider", "project.db")
-          ? join(project, ".spider", "repo.db")
-          : typeof common === "string" && isAbsolute(common) && resolve(common) === common ? join(common, "spider", "repo.db") : null;
-        if (!repo || linked && linked.path !== repo || !part.files.some(file => file.path === repo && file.scope === "repo" && file.kind === "present" &&
-            file.project === project && file.inventory && file.errors.length === 0)) throw new Error("Unproved effective repo");
+        const repos = part.files.filter(file => file.kind === "present" && file.inventory && file.errors.length === 0 &&
+          registeredRepo(part, registration, file));
+        if (repos.length !== 1 || linked && linked !== repos[0]) throw new Error("Unproved effective repo");
       }
       const bindings = part.catalog?.tables.session_bindings?.rows ?? [];
       const matching = bindings.filter(row => row.session_id === current.row.id);
@@ -1208,7 +1224,8 @@ function configuredMachines(part: ReplayPart): string[] {
   return [...result];
 }
 
-function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile, root: string, readDeparture?: ReadDeparture): { machine: string; epoch: number } {
+function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile, root: string, readDeparture?: ReadDeparture,
+  isolatedHolds: ReadonlySet<string> = new Set()): { machine: string; epoch: number } {
   const key = file.inventory?.storeKey;
   if (!key || !key.startsWith("worktree:")) throw new Error("Worktree has no roaming key");
   const configurations = origin.content.configuration.filter(item => item.path === join(origin.content.sources.globalRoot, "roam", "config.json"));
@@ -1248,17 +1265,12 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
       throw new Error("Holder catalog disagrees with global evidence");
     }
     const linked = associatedRepo(part, work);
-    if (linked && part.machine !== hub[0].content.machine) return { origin: matches[0], file: work, global, linked };
+    if (linked && part.machine !== hub[0].content.machine) return { origin: matches[0], file: work, global, linked, repo: linked };
     const registrations = (catalog.tables.projects?.rows ?? []).filter(row => row.project_key === work.project && row.db_path === work.path);
     if (registrations.length !== 1 || !work.project) throw new Error("Holder project registration is unproved");
-    const registration = registrations[0], common = registration.git_common_dir;
-    const repoPath = common === null && registration.real_path === work.project && work.path === join(work.project, ".spider", "project.db")
-      ? join(work.project, ".spider", "repo.db")
-      : typeof common === "string" && isAbsolute(common) && resolve(common) === common ? join(common, "spider", "repo.db") : null;
-    if (!repoPath || linked && linked.path !== repoPath || part.files.filter(candidate => candidate.path === repoPath && candidate.scope === "repo" && candidate.project === work.project).length !== 1) {
-      throw new Error("Holder repository is unproved");
-    }
-    return { origin: matches[0], file: work, global, linked };
+    const repos = part.files.filter(candidate => registeredRepo(part, registrations[0], candidate));
+    if (repos.length !== 1 || linked && linked !== repos[0]) throw new Error("Holder repository is unproved");
+    return { origin: matches[0], file: work, global, linked, repo: repos[0] };
   });
   for (const member of members) for (const machine of configuredMachines(member.origin.content)) {
     const peer = e.parts.find(candidate => candidate.content.machine === machine);
@@ -1267,7 +1279,7 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
           !e.stores.some(ref => ref.part === peer.sha256 && ref.file === candidate.path))) throw new Error("Configured peer evidence is incomplete");
   }
   const allFiles = members.flatMap(member => [{ origin: member.origin, file: member.file }, { origin: member.origin, file: member.global },
-    ...member.origin.content.files.filter(item => item.scope === "repo" && (item === member.linked || item.project === member.file.project)).map(item => ({ origin: member.origin, file: item }))]);
+    { origin: member.origin, file: member.repo }]);
   // Memory crosses worktree boundaries. Include shared streams for origin and receipt checks,
   // but never add their machines to the worktree's membership or writer intervals.
   const repoKey = `repo:${key.slice("worktree:".length, key.lastIndexOf(":"))}`;
@@ -1340,9 +1352,53 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
   // The same store can contain a moved session and a stationary one. Never
   // borrow one root's former writers to explain changes for another root.
   const owner = proveOwner(root), owners = new Map([[root, owner]]);
+  type IsolatedIdentity = { entity: StoredRecord["entity"]; rowKey: string; session: string | null; safe: boolean; seen: boolean };
+  const identities = new Map<string, IsolatedIdentity>();
+  if (isolatedHolds.size) {
+    for (const member of members) for (const change of originalChanges(member.file.inventory!)) {
+      const id = canonicalScopedJson([change.entity, change.rowKey]), prior = identities.get(id);
+      if (!prior) identities.set(id, { entity: change.entity, rowKey: change.rowKey, session: change.writerSession, safe: change.op === "put", seen: false });
+      else if (prior.session !== change.writerSession || change.op !== "put") prior.safe = false;
+    }
+    const byEntity = new Map<StoredRecord["entity"], Map<string, IsolatedIdentity>>();
+    for (const identity of identities.values()) {
+      let rows = byEntity.get(identity.entity);
+      if (!rows) { rows = new Map(); byEntity.set(identity.entity, rows); }
+      rows.set(identity.rowKey, identity);
+    }
+    for (const [entity, identitiesForEntity] of byEntity) {
+      if (!Object.hasOwn(DESCRIPTORS, entity)) {
+        for (const identity of identitiesForEntity.values()) identity.safe = false;
+        continue;
+      }
+      const descriptor = DESCRIPTORS[entity as Entity];
+      if (descriptor.scope !== "worktree" || !descriptor.sessionColumn) {
+        for (const identity of identitiesForEntity.values()) identity.safe = false;
+        continue;
+      }
+      for (const member of members) {
+        const table = member.file.inventory!.tables[descriptor.table];
+        if (!table) { for (const identity of identitiesForEntity.values()) identity.safe = false; continue; }
+        for (const row of table.rows) {
+          const key = row[descriptor.key];
+          const identity = typeof key === "string" ? identitiesForEntity.get(key) : undefined;
+          if (identity) {
+            identity.seen = true;
+            if (row[descriptor.sessionColumn] !== identity.session) identity.safe = false;
+          }
+        }
+      }
+    }
+  }
   const authorized = (change: StoredRecord) => {
     const session = change.writerSession;
     if (!session) return false;
+    // A held root is independent only when every retained write and live row
+    // for the identity names that same session. Deletes have no body, so they
+    // and missing or conflicting identities continue to hold the store.
+    const identity = identities.get(canonicalScopedJson([change.entity, change.rowKey]));
+    if (session !== root && change.op === "put" && identity?.safe && identity.seen &&
+        isolatedHolds.has(canonicalScopedJson([session, key]))) return true;
     let proof = owners.get(session);
     if (!proof) {
       proof = proveOwner(session);
@@ -1405,8 +1461,9 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
   const related = (left: ReplayFile, right: ReplayFile) => [...keys(left)].some(key => keys(right).has(key));
   const worktrees = all.filter(item => item.file.scope === "worktree");
   const seeds = file.scope === "worktree" ? [{ origin, file }] : worktrees.filter(item => item.origin === origin &&
-    (file.scope === "global" && file.path === join(part.sources.globalRoot, "spider.db") ||
-      file.scope === "repo" && file.project !== null && file.project === item.file.project));
+    (file.scope === "global" && file.path === join(part.sources.globalRoot, "spider.db") || file.scope === "repo" &&
+      (file.project !== null && file.project === item.file.project || (part.catalog?.tables.projects?.rows ?? []).some(registration =>
+        registration.project_key === item.file.project && registration.db_path === item.file.path && registeredRepo(part, registration, file)))));
   const unknownDependency = file.kind !== "present" && ownKeys.size === 0;
   // Without a child binding its effective store could be any worktree on the
   // recorded origin. Follow only those stores and their known matching peers.
@@ -1431,7 +1488,7 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
 }
 
 /** Candidate findings only. Input explanation and delivery remain separate and unset. */
-export function verifyInputs(e: CohortEvidence, readDeparture?: ReadDeparture): FileVerdict[] {
+export function verifyInputs(e: CohortEvidence, readDeparture?: ReadDeparture, isolatedHolds: ReadonlySet<string> = new Set()): FileVerdict[] {
   const verdicts: FileVerdict[] = [];
   for (const origin of e.parts) for (const file of origin.content.files) {
     const base: FileVerdict = { machine: origin.content.machine, file: file.path, scope: file.scope, classification: "unknown",
@@ -1481,7 +1538,7 @@ export function verifyInputs(e: CohortEvidence, readDeparture?: ReadDeparture): 
             verdicts.push({ ...entry, classification: "native", owner: { machine: origin.content.machine, epoch: null },
               candidate: true, reasons: ["Proved native root"] });
           } else {
-            const owner = proveRoaming(e, origin, file, root, readDeparture);
+            const owner = proveRoaming(e, origin, file, root, readDeparture, isolatedHolds);
             verdicts.push({ ...entry, classification: "roamed", owner, candidate: true, reasons: ["Proved roaming root"] });
           }
         } catch (error) {

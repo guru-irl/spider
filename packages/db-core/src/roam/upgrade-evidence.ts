@@ -14,6 +14,10 @@ export function evidenceDigest(value: unknown): Sha {
   return createHash("sha256").update(canonicalScopedJson(value)).digest("hex") as Sha;
 }
 
+export class UnmatchedRepoRowError extends Error {
+  constructor() { super("Repository todo rows do not exactly match the proved home. Reconcile them and recollect the cohort."); }
+}
+
 // One replayed ancestry decision per owner on this machine. A NULL SQL
 // parent is not a decision. Only the collector's verified links belong here.
 export type Owner = {
@@ -515,12 +519,13 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
     for (const source of own?.sources ?? []) {
       if (source.session === root && source.instance === inventory.file.instance) continue;
       const match = selected?.sources.some(s => sameOriginal(s, source));
-      if (!match) throw new Error("Unexplained worker or repo contribution");
       const origin = unique(files.filter(f => f.inventory.file.instance === source.instance), "source file");
-      if (home !== holder && origin.inventory.scope === "repo" &&
-          homeRepoRows.has(canonicalScopedJson([origin.inventory.storeKey, source.id, source.digest]))) {
+      if (home !== holder && origin.inventory.scope === "repo") {
+        if (!match || !homeRepoRows.has(canonicalScopedJson([origin.inventory.storeKey, source.id, source.digest]))) {
+          throw new UnmatchedRepoRowError();
+        }
         peerRepoSources.push(source);
-      }
+      } else if (!match) throw new Error("Unexplained worker or repo contribution");
       origin.dispositions = [...origin.dispositions, disposition(source, home === holder ? "convert" : "replica")];
     }
     holder.dispositions = [...holder.dispositions, ...dispositions];
@@ -644,12 +649,8 @@ export function checkedCut(collected: readonly CollectedFile[], facts: ReplayedC
       }
     }
   }
-  // Keep the rest of the cohort usable, but block preflight on an unmatched copy.
-  for (const source of deferred) if (!assigned.has(source)) {
-    const file = unique(files.filter(f => f.inventory.file.instance === source.instance), "repo source");
-    file.dispositions = [...file.dispositions, { instance: source.instance, id: String(source.id), digest: source.digest,
-      kind: "unresolved", reason: "No exact original at a proved home" }];
-  }
+  // No machine may commit while a peer original lacks an exact home mapping.
+  if (deferred.some(source => !assigned.has(source))) throw new UnmatchedRepoRowError();
   for (const file of files) {
     const { inventory } = file;
     for (const row of inventory.tables.todos?.rows ?? []) {

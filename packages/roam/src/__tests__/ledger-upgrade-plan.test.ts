@@ -1071,7 +1071,7 @@ it("holds an undo recorded after commit-home", async () => {
 
 it("names an undischarged participant when confirmation refuses an otherwise ready inventory", async () => {
   const f = await movedInput("undone"), extraId = "v0-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
-  const { inspection, plan, manifest, output } = fixture("first", f, undefined, 0, box => {
+  const state = fixture("first", f, undefined, 0, box => {
     const operations = box.journal!.tables.roam_operations!.rows;
     const actions = box.journal!.tables.roam_operation_actions!.rows;
     const incoming = actions.find(row => row.action === incomingMoveAction)!;
@@ -1085,14 +1085,14 @@ it("names an undischarged participant when confirmation refuses an otherwise rea
     operations.push({ ...operations[0], operation_id: extraId,
       digest: evidenceDigest({ machineId: HUB, expectedEpoch: extra.source.epoch, kind: "relocate-v0", args: { plan: extra } }) });
   }, false, false, true);
+  const { inspection, plan, manifest, output } = state;
   const roots = inspection.verdicts.filter(v => v.scope === "worktree");
   expect(roots.length).toBeGreaterThan(0);
   expect(roots.every(v => v.candidate)).toBe(true);
   expect(inspection.impacts.every(impact => impact.status === "candidate" || impact.status === "context")).toBe(true);
-  const planned = plan();
-  expect(planned.code, planned.err).toBe(0);
-  const selected = confirmedManifest(manifest, output);
-  expect(() => confirmedFiles(selected, selected.cohort, planned.out, [])).toThrow("Undischarged participant operation");
+  expect(plan().code).not.toBe(0);
+  const digest = priorPlan(state), selected = confirmedManifest(manifest, output);
+  expect(() => confirmedFiles(selected, selected.cohort, digest, [])).toThrow("Undischarged participant operation");
 });
 
 it("rejects a home chain that undoes the move instead of arriving", async () => {
@@ -1292,11 +1292,13 @@ it.each(["missing upload receipt", "unproved partial download", "missing holder 
         else expect(target.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(HUB).changes).toBeGreaterThan(0);
       } finally { target.close(); }
     }
-    const { inspection, plan, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, true);
+    const state = fixture("first", f, undefined, 2, undefined, false, false, true);
+    const { inspection, plan, manifest, output } = state;
     const planned = plan();
     if (problem === "missing holder receipt") {
-      expect(planned.code, planned.err).toBe(0);
-      expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])).toThrow("Incomplete delivery");
+      expect(planned.code).not.toBe(0);
+      const digest = priorPlan(state);
+      expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, [])).toThrow("Incomplete delivery");
     } else {
       const reason = problem === "missing upload receipt" ? "Global peer upload delivery is unproved; sync before upgrade" :
         "Global peer hub-stream delivery is unproved; sync before upgrade";

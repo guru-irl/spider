@@ -1536,7 +1536,10 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
     if (replayNativeFiles(part, row.id).length === 1) return false;
     try { return !replayPlacement(part, row.id); } catch { return true; }
   }).map(row => String(row.id));
-  if (file.scope === "repo" && todos) {
+  const repoLayoutUnproved = file.scope === "repo" && !!todos &&
+    (!["id", "session_id", "seq", "text", "done", "created_at", "updated_at"].every(column => todos.columns.includes(column)) ||
+      todos.rows.some(row => !validText(row.uuid) || row.done !== 0 && row.done !== 1));
+  if (file.scope === "repo" && todos && repoLayoutUnproved) {
     for (const row of todos.rows) if (validText(row.session_id) && !unresolvedSessions.includes(row.session_id)) unresolvedSessions.push(row.session_id);
   }
   unresolvedSessions.sort();
@@ -1575,9 +1578,6 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
   const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
   const dependentFiles = dependents.map(item => ({ machine: item.origin.content.machine, file: item.file.path }))
     .sort((a, b) => compare(a.machine, b.machine) || compare(a.file, b.file));
-  const repoLayoutUnproved = file.scope === "repo" && !!todos &&
-    (!["id", "session_id", "seq", "text", "done", "created_at", "updated_at"].every(column => todos.columns.includes(column)) ||
-      todos.rows.some(row => row.done !== 0 && row.done !== 1));
   const affectedCount = todos && !repoLayoutUnproved && todos.columns.includes("done") && todos.rows.every(row => row.done === 0 || row.done === 1)
     ? todos.rows.filter(row => row.done === 0).length : null;
   return { fileId: inventory?.file.instance ?? null, kind: file.kind, storeKey: inventory?.storeKey ?? null,

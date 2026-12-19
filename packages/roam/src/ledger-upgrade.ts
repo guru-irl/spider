@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { assertTestConfigPath, backupBeforeMigration, migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
-import { checkedHubCut, evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
+import { checkedHubCut, evidenceDigest, UnmatchedRepoRowError } from "@spider/db-core/roam/upgrade-evidence";
 import { inspectLegacyFile, type LegacyInventory } from "@spider/db-core/roam/upgrade-input";
 import { acknowledgeStore } from "@spider/db-core/roam/upgrade-readback";
 import { readAck, readRoot, assertCheckedTransaction, assertConvertibleInput, committedUpgrade, confirmNativeReadback, installCheckedProof, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
@@ -503,10 +503,14 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
         disposition === "convert" && !isRoamUuid(home) || disposition === "backup-only" && home !== undefined))) return bad();
   try {
     if (kind === "plan") {
-      const { bundle } = inventoryBundle(flags.get("--manifest")!);
+      const input = inventoryBundle(flags.get("--manifest")!), { bundle } = input;
       const limit = flags.get("--limit")!;
       if (!/^[1-9][0-9]*$/.test(limit)) return bad();
       const plan = checkedPlan(bundle, releaseDigest(runningPackageRoot()), Number(limit), []);
+      const manifest: Manifest = { version: 1, cohort: bundle.cohort, parts: bundle.parts.map(part => part.content),
+        writers: bundle.writers, stores: bundle.stores, holders: bundle.holders, resolutions: plan.resolutions,
+        evidence: { ...input, plan } };
+      confirmedFiles(manifest, bundle.cohort, evidenceDigest(plan), []);
       io.out(`${writePrivateJson(flags.get("--out")!, plan)}\n`);
     } else if (kind === "collect") {
       if (!ports?.collect) throw new Error("Evidence collection is unavailable");
@@ -552,7 +556,8 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
     }
     return 0;
   } catch (error) {
-    io.err(error instanceof UnsupportedResolutions ? `${error.message}\n` : "Ledger migration request refused.\n");
+    io.err(error instanceof UnsupportedResolutions || error instanceof UnmatchedRepoRowError
+      ? `${error.message}\n` : "Ledger migration request refused.\n");
     return 1;
   }
 }

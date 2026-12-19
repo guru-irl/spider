@@ -1,3 +1,4 @@
+import { readDepartures } from "./ledger-upgrade-moves";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -934,6 +935,6 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
   holders.sort((a, b) => order(a.key, b.key));
   const evidence: CohortEvidence = { cohort: raw.cohort, parts, writers, stores, holders };
   const canonical = { version: 1, cohort: raw.cohort, parts: rawParts, writers, stores, holders, resolutions: raw.resolutions };
-  const verdicts = verifyInputs(evidence);
+  const verdicts = verifyInputs(evidence, readDepartures(parts.map(part => part.content)));
   return { sha256: hash(canonicalScopedJson(canonical)), verdicts, impacts: fileImpact(verdicts) };
 }

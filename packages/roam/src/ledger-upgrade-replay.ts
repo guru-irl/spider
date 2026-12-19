@@ -1,3 +1,4 @@
+import { readDepartures } from "./ledger-upgrade-moves";
 import { join } from "node:path";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
@@ -93,5 +94,5 @@ export function replayUpgradeEvidence(manifest: Manifest): ReplayedCut {
     }
   }
   return { hub, release: plan.releaseDigest, limit: plan.limit, generation, writers, observed: writers, owners, missing,
-    pins, placements, backup, operations: [] };
+    pins, placements, backup, operations: [], readDeparture: readDepartures(bundle.parts.map(part => part.content)) };
 }

@@ -352,30 +352,58 @@ describe("plan-scoped SDD workspace and artifacts", () => {
       plan: "# Plan\n## Global Constraints\n- Node 22 only\n## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nWrite the tokenizer.\n## Notes\nKeep the API stable.\n## Task 2: Printer\nPrint.\n",
       task: "1",
       expected: "## Global Constraints\n- Node 22 only\n\n---\n\n## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nWrite the tokenizer.\n## Notes\nKeep the API stable.\n",
-      last: false,
+      warnOnCut: false,
     },
     {
       name: "same-depth steps",
       plan: "# Plan\n### Task 1: Parser\n### Step 1: Write the failing test\nAdd parser.test.ts.\n### Step 2: Implement\nWrite parser.ts.\n### Task 2: Printer\nPrint.\n",
       task: "1",
       expected: "### Task 1: Parser\n### Step 1: Write the failing test\nAdd parser.test.ts.\n### Step 2: Implement\nWrite parser.ts.\n",
-      last: false,
+      warnOnCut: false,
     },
     {
       name: "nested numbered and lettered tasks with notes",
       plan: "## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nTokenize.\n#### Task 1a: Lexer\nLex.\n## Notes\nKeep the API.\n## Task 2: Printer\nPrint.\n",
       task: "1",
       expected: "## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nTokenize.\n#### Task 1a: Lexer\nLex.\n## Notes\nKeep the API.\n",
-      last: false,
+      warnOnCut: false,
     },
     {
-      name: "last task with sub-tasks and closing checks",
+      name: "last task before higher-rank closing checks",
       plan: "# Plan\n### Task 1: Parser\nParse.\n### Task 2: Printer\nPrint.\n#### Task 2.1: Format\nFormat.\n##### Task 2a: Output\nWrite output.\n#### Step 1: Verify\nCheck output.\n## Final verification\nRun everything.\n",
       task: "2",
       expected: "### Task 2: Printer\nPrint.\n#### Task 2.1: Format\nFormat.\n##### Task 2a: Output\nWrite output.\n#### Step 1: Verify\nCheck output.\n",
-      last: true,
+      warnOnCut: true,
     },
-  ])("extracts the whole $name brief for both workflows", ({ plan, task, expected, last }) => {
+    {
+      name: "last task with same-depth closing checks",
+      plan: "# Plan\n### Task 1: Parser\nParse.\n### Task 2: Printer\nPrint.\n### Final verification\nRun everything.\n",
+      task: "2",
+      expected: "### Task 2: Printer\nPrint.\n",
+      warnOnCut: true,
+    },
+    {
+      name: "non-last task followed by a higher-rank section",
+      plan: "# Plan\n### Task 1: Parser\nParse.\n## Other section\nNot task one.\n### Task 2: Printer\nPrint.\n",
+      task: "1",
+      expected: "### Task 1: Parser\nParse.\n## Other section\nNot task one.\n",
+      warnOnCut: false,
+    },
+    {
+      name: "same-depth step before a last task's nested heading",
+      plan: "### Task 1: Work\nStart.\n### Step 1: Prepare\nPrepare.\n#### Task 1.1: Detail\nFinish.\n### Final verification\nRun everything.\n",
+      task: "1",
+      expected: "### Task 1: Work\nStart.\n### Step 1: Prepare\nPrepare.\n#### Task 1.1: Detail\nFinish.\n",
+      warnOnCut: true,
+    },
+    {
+      name: "lettered sub-task before an alphanumeric next task",
+      plan: "### Task 1: Work\nStart.\n#### Task 1.a: Detail\nFinish.\n### Task A2: Other\nOther work.\n",
+      task: "1",
+      expected: "### Task 1: Work\nStart.\n#### Task 1.a: Detail\nFinish.\n",
+      warnOnCut: false,
+    },
+  ])("extracts the whole $name brief for both workflows", ({ plan, task, expected, warnOnCut }) => {
     const root = fixture();
     fs.writeFileSync(path.join(root, "plan-a.md"), plan);
     const out = path.join(root, "brief.md");
@@ -385,7 +413,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(started.status, started.stderr).toBe(0);
     const inlineBrief = path.join(root, ".superpowers/sdd/plan-a", `task-${task}-brief.md`);
     expect([fs.readFileSync(out, "utf8"), fs.readFileSync(inlineBrief, "utf8")]).toEqual([expected, expected]);
-    if (last) {
+    if (warnOnCut) {
       expect(direct.stderr).toContain("ends before");
       expect(started.stderr).toContain("ends before");
     } else {

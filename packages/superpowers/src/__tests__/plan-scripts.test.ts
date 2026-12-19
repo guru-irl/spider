@@ -9,15 +9,12 @@ const skills = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..
 const sdd = process.env.SDD_SCRIPTS_ROOT ?? path.join(skills, "subagent-driven-development/scripts");
 const inline = process.env.INLINE_SCRIPTS_ROOT ?? path.join(skills, "executing-plans/scripts");
 const roots: string[] = [];
-let sequence = 0;
 
 function run(cwd: string, command: string, ...args: string[]) {
   return spawnSync(command, args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
 }
 function fixture() {
-  const root = testScratchPath(`plan-scripts-${process.pid}-${sequence++}`);
-  fs.rmSync(root, { recursive: true, force: true });
-  fs.mkdirSync(root, { recursive: true });
+  const root = fs.mkdtempSync(testScratchPath("plan-scripts-"));
   roots.push(root);
   expect(run(root, "git", "init", "-q", "-b", "main").status).toBe(0);
   fs.writeFileSync(path.join(root, "plan-a.md"), "# Plan A\n\n## Task 1: First\n\nA-only requirement.\n\n## Task 2: Second\n\nSecond requirement.\n");
@@ -444,6 +441,47 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(fs.readdirSync(root)).toEqual(before);
     expect(fs.readdirSync(dir)).toEqual(["sentinel"]);
     expect(fs.readFileSync(path.join(dir, "sentinel"), "utf8")).toBe("keep");
+  });
+
+  it.each([0o600, 0o640, 0o444])("preserves an existing brief's mode %#", (mode) => {
+    const root = fixture();
+    const out = path.join(root, "brief.md");
+    fs.writeFileSync(out, "previous");
+    fs.chmodSync(out, mode);
+    const result = run(root, "bash", "-c", 'umask 0022; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
+    expect(fs.statSync(out).mode & 0o7777).toBe(mode);
+  });
+
+  it.each([
+    ["0022", 0o644],
+    ["0027", 0o640],
+    ["0077", 0o600],
+    ["0000", 0o666],
+  ])("creates a brief with the default mode for umask %s", (mask, mode) => {
+    const root = fixture();
+    const out = path.join(root, "brief.md");
+    const result = run(root, "bash", "-c", 'umask "$1"; shift; exec bash "$@"', "brief-test", mask, path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
+    expect(fs.statSync(out).mode & 0o7777).toBe(mode);
+  });
+
+  it("keeps the staged brief private while extracting under a permissive umask", () => {
+    const root = fixture();
+    const bin = path.join(root, "bin");
+    const capture = path.join(root, "stage-mode");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh
+"$MODE_NODE" -e 'const fs = require("node:fs"); const files = fs.readdirSync(".").filter(name => /^brief[.]md[.][0-9]+[.]new$/.test(name)); if (files.length !== 1) process.exit(1); fs.writeFileSync(process.env.MODE_CAPTURE, String(fs.statSync(files[0]).mode & 0o777));' || exit 1
+exec /usr/bin/awk "$@"
+`, { mode: 0o755 });
+    const out = path.join(root, "brief.md");
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `MODE_NODE=${process.execPath}`, `MODE_CAPTURE=${capture}`, "bash", "-c", 'umask 0000; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    expect(result.status, result.stderr).toBe(0);
+    expect(Number(fs.readFileSync(capture, "utf8"))).toBe(0o600);
+    expect(fs.statSync(out).mode & 0o777).toBe(0o666);
   });
 
   it("keeps the previous brief when a broken fence hides another task", () => {

@@ -373,7 +373,7 @@ describe("brainstorming companion scripts", () => {
   async function startSession(durable: boolean) {
     const project = freshRoot("brainstorm");
     const args = [path.join(brainstormScripts, "start-server.sh"), "--port", "0"];
-    if (durable) args.push("--project-dir", project);
+    if (durable) args.push("--project-dir", ".");
     const result = spawnSync("bash", ["-c", 'umask 022; exec bash "$@"', "fixture", ...args], {
       cwd: project,
       encoding: "utf8",
@@ -395,11 +395,18 @@ describe("brainstorming companion scripts", () => {
     const response = await fetch(info.url);
     expect(response.status).toBe(200);
     expect(await response.text()).toContain("Brainstorm Companion");
-    return { project, session, state };
+    return { project, session, state, info, response };
   }
 
   it("starts in project scratch, serves HTTP and stops without leaving session files", async () => {
-    const { project, session, state } = await startSession(false);
+    const { project, session, state, info, response } = await startSession(false);
+    const fragment = '<p>Keep $& and $$ literal</p>';
+    fs.writeFileSync(path.join(info.screen_dir, "literal.html"), fragment);
+    const cookie = response.headers.get("set-cookie")!.split(";")[0];
+    const screen = await fetch(new URL("/", info.url), { headers: { cookie } });
+    expect(screen.status).toBe(200);
+    expect(await screen.text()).toContain(fragment);
+
     const pid = Number(fs.readFileSync(path.join(state, "server.pid"), "utf8"));
     expect(session.startsWith(path.join(project, ".spider/scratch/superpowers/brainstorm") + path.sep)).toBe(true);
     const stopped = spawnSync("bash", [path.join(brainstormScripts, "stop-server.sh"), session], { encoding: "utf8" });
@@ -438,6 +445,20 @@ describe("writing-skills render-graphs", () => {
     expect(result.status).not.toBe(0);
     expect(output).toContain("Error: graphviz (dot) not found.");
     expect(output).not.toContain("ReferenceError: require is not defined");
+  });
+
+  it.each([false, true])("reports a failed render with CRLF input (combine=%s)", combine => {
+    const fixture = renderFixture();
+    const skill = path.join(fixture, "SKILL.md");
+    fs.writeFileSync(skill, fs.readFileSync(skill, "utf8").replaceAll("\n", "\r\n"));
+    const bin = path.dirname(fixture);
+    fs.writeFileSync(path.join(bin, "dot"), '#!/bin/sh\n[ "$1" = "-V" ]\n', { mode: 0o755 });
+    const result = spawnSync(process.execPath, [renderScript, fixture, ...(combine ? ["--combine"] : [])], {
+      encoding: "utf8", env: { ...process.env, PATH: bin },
+    });
+    expect(result.stdout).toContain("Found 1 diagram");
+    expect(result.stderr).toContain("Error running dot:");
+    expect(result.status).toBe(1);
   });
 
   it("renders a discovered diagram to SVG", () => {

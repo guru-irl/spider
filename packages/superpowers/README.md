@@ -36,7 +36,7 @@ These are the 15 skills on disk under `skills/` today:
 - `writing-plans`
 - `writing-skills`
 
-The package keeps the upstream package name and directory layout unchanged, so diffs against `obra/superpowers` stay easy to read.
+See the [skill port record](UPSTREAM.md) for the stable tag, local changes and deferred files.
 
 ## Key modules
 
@@ -88,8 +88,8 @@ This package is not on the path of an ordinary `spider` tool call. It runs at tw
 - Every normal run fetches the `upstream_repo` stored in the global database into `~/.pi/agent/spider/upstream/<package>`. It checks up to four packages at the same time. It returns findings in configured insertion order, which for default packages is the seed list order. Git runs asynchronously, with a 60-second timeout for fetches and a 10-second timeout for local plumbing commands. Credential and SSH prompts are off. A source that is unavailable or needs authentication fails with a reason, instead of blocking pi or showing a prompt in its TUI. A fetch failure, a timeout, or an unreachable ref is reported for that package, and the remaining checks continue.
 - The state is `up-to-date` only when a baseline exists and the fetched upstream range is empty. A package without a baseline is `no-baseline`, even when it has zero candidates. Inspect the upstream, then set a baseline with `spider control upstream-watch --mark <package> <ref>`.
 - `upstream-watch` never merges or creates work. It fetches and diffs commit ranges. Moving `last_reviewed_commit` forward is a separate review decision. `--mark` stores the resolved full SHA, not the text of a branch or tag.
-- `pstack` starts at the vendored upstream commit `046341e`. `db-core` is first-party and is not watched, even if an older installation still has its row.
-- The `SKILL.md` of `using-superpowers` and its `references/` folder are written for pi only. No other harness names appear in `SKILL.md`. `references/` holds a single file, `pi-tools.md`, which maps skill actions to `spider` verbs. A few supporting files that ship with other skills still mention other tools in passing, as background material and not as instructions. Examples are `brainstorming/visual-companion.md` and `writing-skills/anthropic-best-practices.md`.
+- The repository-wide `pstack` watch starts at its original seed `046341e`. `db-core` is first-party and is not watched, even if an older installation still has its row.
+- The `SKILL.md` of `using-superpowers` and its `references/` folder are written for pi only. No other harness names appear in `SKILL.md`. `references/` holds a single file, `pi-tools.md`, which maps skill actions to `spider` verbs. A few supporting files that ship with other skills still mention other tools in passing, as background material and not as instructions. Examples are `brainstorming/visual-companion.md` and `writing-skills/references/anthropic-best-practices.md`.
 
 ## See also
 

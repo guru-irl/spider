@@ -283,7 +283,8 @@ If `$STATE_DIR/events` doesn't exist, the user didn't interact with the browser 
 ## Cleaning Up
 
 ```bash
-bash scripts/stop-server.sh $SESSION_DIR
+# SESSION_DIR is the parent of state_dir in server-info.
+bash scripts/stop-server.sh "$SESSION_DIR"
 ```
 
 If the session used `--project-dir`, mockup files persist in `.superpowers/brainstorm/` for later reference. Only sessions under `.spider/scratch/superpowers/brainstorm/` get deleted on stop.

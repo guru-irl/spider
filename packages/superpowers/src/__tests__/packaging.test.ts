@@ -31,7 +31,8 @@ describe("npm skill packaging", () => {
     });
     const files = JSON.parse(output)[0].files.map((file: { path: string }) => file.path) as string[];
     expect(skillFiles().length).toBeGreaterThanOrEqual(46);
-    expect([...skillFiles(), "packages/pstack/LICENSE"].filter(file => !files.includes(file))).toEqual([]);
+    const writingGuides = ["discovery.md", "flowcharts.md", "bulletproofing.md"].map(file => `packages/superpowers/skills/writing-skills/references/${file}`);
+    expect([...skillFiles(), ...writingGuides, "packages/pstack/LICENSE"].filter(file => !files.includes(file))).toEqual([]);
     expect(herdrPackageAssets.filter(file => !files.includes(file))).toEqual([]);
   });
 });

@@ -19,7 +19,7 @@ import { execFileSync } from 'child_process';
 
 function extractDotBlocks(markdown) {
   const blocks = [];
-  const regex = /```dot\n([\s\S]*?)```/g;
+  const regex = /```dot\r?\n([\s\S]*?)```/g;
   let match;
 
   while ((match = regex.exec(markdown)) !== null) {
@@ -147,6 +147,7 @@ function main() {
       fs.writeFileSync(dotPath, combined);
       console.log(`  Source: ${skillName}_combined.dot`);
     } else {
+      process.exitCode = 1;
       console.error('  Failed to render combined diagram');
     }
   } else {
@@ -158,6 +159,7 @@ function main() {
         fs.writeFileSync(outputPath, svg);
         console.log(`  Rendered: ${block.name}.svg`);
       } else {
+        process.exitCode = 1;
         console.error(`  Failed: ${block.name}`);
       }
     }

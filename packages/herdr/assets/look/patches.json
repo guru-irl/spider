@@ -1298,10 +1298,16 @@
             "file": "main.js"
           },
           {
+            "id": "a-agents-live-focus",
+            "file": "main.js",
+            "anchor": "const shown = focused()?.agent;",
+            "replacement": "// The queued model can lag behind keyboard focus. Keep the agent block identity for children.\n    const focus = focused(), shown = focus?.agent;\n    const activePane = focus?.pane ?? (focus?.terminal && snapshot.panes.find(p => p.terminal === focus.terminal)?.pane);"
+          },
+          {
             "id": "a-agents-row-machine",
             "file": "main.js",
             "anchor": "const machine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;",
-            "replacement": "const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
+            "replacement": "const selected = activePane ? a.pane === activePane : Boolean(focus?.terminal && a.address === focus.terminal);\n      if (a.focused !== selected) a = { ...a, focused: selected };\n      const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
           },
           {
             "id": "a-agents-row-full",
@@ -1969,7 +1975,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "bcc9407e7930a572c13cd43c48d80ef1e220f350dc4c790e43d20799d4f76d27",
+        "agents/main.js": "864bd5b69100685d6aeef9b3efd471c7c407e1831c9dd1b7dfb0446149b263f1",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "8ab6f9d69afbf6e753ecb76759f91c4a8efd2dacf11cc63c578fd12f07b39f5e",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -2083,6 +2089,7 @@
           "a-agents-list",
           "render-projection-begin",
           "a-agents-model-render-cache",
+          "a-agents-live-focus",
           "a-agents-model-duration",
           "a-agents-model-priority",
           "live-child-priority",
@@ -2923,10 +2930,16 @@
             "file": "main.js"
           },
           {
+            "id": "a-agents-live-focus",
+            "file": "main.js",
+            "anchor": "const shown = focused()?.agent;",
+            "replacement": "// The queued model can lag behind keyboard focus. Keep the agent block identity for children.\n    const focus = focused(), shown = focus?.agent;\n    const activePane = focus?.pane ?? (focus?.terminal && snapshot.panes.find(p => p.terminal === focus.terminal)?.pane);"
+          },
+          {
             "id": "a-agents-row-machine",
             "file": "main.js",
             "anchor": "const machine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;",
-            "replacement": "const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
+            "replacement": "const selected = activePane ? a.pane === activePane : Boolean(focus?.terminal && a.address === focus.terminal);\n      if (a.focused !== selected) a = { ...a, focused: selected };\n      const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
           },
           {
             "id": "a-agents-row-full",
@@ -3618,7 +3631,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "466a65187176292690f7f579479ad7cce09eca25c074fb20b2131c739ae6aa6c",
+        "agents/main.js": "92ee4966f9fb0b1b8e8b0c3ff8e56c2bf8ea8bdb29df272b42991ca8ce769f75",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "0b2864cb7a4e29226a0160931b1a28e60d17b7ac16b1c0c2e1ef13a763968ce8",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -3735,6 +3748,7 @@
           "a-agents-list",
           "render-projection-begin",
           "a-agents-model-render-cache",
+          "a-agents-live-focus",
           "a-agents-model-duration",
           "a-agents-nested-filter",
           "a-agents-model-priority",
@@ -4586,10 +4600,16 @@
             "file": "main.js"
           },
           {
+            "id": "a-agents-live-focus",
+            "file": "main.js",
+            "anchor": "const shown = focused()?.agent;",
+            "replacement": "// The queued model can lag behind keyboard focus. Keep the agent block identity for children.\n    const focus = focused(), shown = focus?.agent;\n    const activePane = focus?.pane ?? (focus?.terminal && snapshot.panes.find(p => p.terminal === focus.terminal)?.pane);"
+          },
+          {
             "id": "a-agents-row-machine",
             "file": "main.js",
             "anchor": "const machine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;",
-            "replacement": "const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
+            "replacement": "const selected = activePane ? a.pane === activePane : Boolean(focus?.terminal && a.address === focus.terminal);\n      if (a.focused !== selected) a = { ...a, focused: selected };\n      const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
           },
           {
             "id": "a-agents-row-full",
@@ -5287,7 +5307,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "ddfdb407c6953cd9e8b8be9b75fe52fe6004de2be07a9cc11175eb642039f22d",
+        "agents/main.js": "b2f87c735da6ace335dcc6dddafdf769aef6280067f818403df2726148568367",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "7afbfbce44a7b562862e1a063e04d5c5566d30bae0fbefb2645b81bad999daf7",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -5405,6 +5425,7 @@
           "a-agents-list",
           "render-projection-begin",
           "a-agents-model-render-cache",
+          "a-agents-live-focus",
           "a-agents-model-duration",
           "a-agents-nested-filter",
           "a-agents-model-priority",

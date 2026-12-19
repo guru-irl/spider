@@ -9,7 +9,8 @@ import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { validUnicode } from "@spider/db-core/roam/hlc";
-import { collectChildBindings, fileImpact, inspectLegacyFile, retiredNativeCopy, verifyInputs, type ChildBinding, type CohortEvidence, type EvidenceReference, type LegacyInventory, type ReplayPart } from "@spider/db-core/roam/upgrade-input";
+import { collectChildBindings, fileImpact, inspectLegacyFile, legacyTables, retiredNativeCopy, verifyInputs, type ChildBinding, type CohortEvidence, type EvidenceReference, type LegacyInventory, type ReplayPart } from "@spider/db-core/roam/upgrade-input";
+import { EVIDENCE_PART_LIMIT, estimateEvidenceTables } from "@spider/db-core/roam/upgrade-budget";
 import type { Scope } from "@spider/db-core/roam/types";
 import { parseConfig, withoutWorkspaceLimit } from "./config";
 import { parsePlacement } from "./relocate/journal";
@@ -18,9 +19,11 @@ import { parsePlacement } from "./relocate/journal";
 const JSON_LIMIT = 4 * 1024 * 1024;
 export const EVIDENCE_BUNDLE_LIMIT: number = 512 * 1024 * 1024;
 const DB_LIMIT = 4 * 1024 * 1024 * 1024;
-const CATALOG_LIMIT = 1024 * 1024 * 1024;
+// The catalog is inspected before the collector can safely create snapshots.
+const CATALOG_LIMIT = 256 * 1024 * 1024;
 const TOTAL_DB_LIMIT = 16 * 1024 * 1024 * 1024;
 const HEADER_LIMIT = 64 * 1024;
+const TRANSCRIPT_LINE_LIMIT = 128 * 1024 * 1024;
 const ENTRY_LIMIT = 10000;
 const TRANSCRIPT_LIMIT = 250000;
 const ROW_LIMIT = 2000000;
@@ -123,6 +126,7 @@ function sidecars(path: string): void {
 }
 function databaseBytes(path: string): Buffer {
   sidecars(path);
+  if (lstatSync(path).size > CATALOG_LIMIT) throw new Error("Evidence catalog snapshot size exceeds limit");
   const bytes = readBounded(path, CATALOG_LIMIT);
   sidecars(path);
   return bytes;
@@ -216,12 +220,13 @@ function openSnapshot(snapshot: DatabaseSnapshot): Database.Database {
   } finally { closeSync(fd); }
   return openSqliteRaw(snapshot.file, { readonly: true, fileMustExist: true });
 }
-function snapshotTables(snapshot: DatabaseSnapshot, names?: readonly string[]): Tables {
+function snapshotTables(snapshot: DatabaseSnapshot, names?: readonly string[], limit = EVIDENCE_PART_LIMIT): { tables: Tables; size: number } {
   const db = openSnapshot(snapshot);
   try {
+    const namesToRead = names ?? (db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[]).map(row => row.name);
+    const size = estimateEvidenceTables(db, namesToRead, limit);
     if (db.pragma("quick_check", { simple: true }) !== "ok") throw new Error("Inconsistent SQLite snapshot");
-    const tables = names ?? (db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[]).map(row => row.name);
-    return tableSnapshot(db, tables);
+    return { tables: tableSnapshot(db, namesToRead), size };
   } finally { db.close(); }
 }
 // The normal inventory intentionally projects only migration-relevant tables.
@@ -288,7 +293,7 @@ function issue(path: string, error: unknown): Issue {
   const e = error as NodeJS.ErrnoException;
   const message = error instanceof Error ? error.message : "";
   return { path, code: e?.code === "ENOENT" ? "missing" : /sidecar/i.test(message) ? "sqlite-sidecar"
-    : /oversized/i.test(message) ? "source-too-large" : /aggregate limit/i.test(message) ? "evidence-limit"
+    : /oversized/i.test(message) ? "source-too-large" : /aggregate limit|evidence.*limit/i.test(message) ? "evidence-limit"
     : /unsafe|symlink/i.test(message) ? "unsafe-source" : /changed/i.test(message) ? "changed-source" : "unreadable-source",
     ...(message ? { detail: message } : {}) };
 }
@@ -341,14 +346,23 @@ function header(path: string, expected: boolean): Header | null {
 
     const digest = createHash("sha256").update(line), decoder = new TextDecoder("utf-8", { fatal: true });
     const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, before.size - end - 1)), ids = new Set<string>();
-    let position = end + 1, pending = "";
+    let position = end + 1, pending: Buffer[] = [], length = 0;
+    const append = (bytes: Buffer) => {
+      length += bytes.length;
+      if (length > TRANSCRIPT_LINE_LIMIT) throw new Error("Transcript entry exceeds size limit");
+      if (bytes.length) pending.push(Buffer.from(bytes));
+    };
     while (position < before.size) {
       const count = readSync(fd, chunk, 0, Math.min(chunk.length, before.size - position), position);
       if (!count) throw new Error("Changed transcript");
-      const part = chunk.subarray(0, count); digest.update(part); pending += decoder.decode(part, { stream: true });
-      let newline: number;
-      while ((newline = pending.indexOf("\n")) !== -1) {
-        const body = pending.slice(0, newline); pending = pending.slice(newline + 1);
+      const part = chunk.subarray(0, count); digest.update(part);
+      let start = 0;
+      while (start < part.length) {
+        const newline = part.indexOf(10, start);
+        if (newline < 0) { append(part.subarray(start)); break; }
+        append(part.subarray(start, newline));
+        const body = decoder.decode(pending.length === 1 ? pending[0] : Buffer.concat(pending, length));
+        pending = []; length = 0; start = newline + 1;
         if (!body.trim()) continue;
         const entry: unknown = parseJournalJson(body);
         if (!record(entry)) throw new Error("Invalid transcript entry");
@@ -361,8 +375,7 @@ function header(path: string, expected: boolean): Header | null {
       }
       position += count;
     }
-    pending += decoder.decode();
-    if (pending.length) throw new Error("Incomplete transcript entry");
+    if (length) throw new Error("Incomplete transcript entry");
     if (!sameStat(before, fstatSync(fd)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed transcript");
     const contentSha256 = digest.digest("hex");
     return { path, id: parsed.id, cwd: parsed.cwd, version: version as number, timestamp: parsed.timestamp,
@@ -435,7 +448,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   const errors: Issue[] = [], files = new Map<string, FileEntry>();
   const repoProjects = new Map<string, Set<string>>();
   const snapshots = new Map<string, DatabaseSnapshot>();
-  let totalBytes = 0, snapshotSequence = 0, snapshotDir: string | undefined;
+  let totalBytes = 0, evidenceBytes = 0, snapshotSequence = 0, snapshotDir: string | undefined;
   const retain = (path: string): DatabaseSnapshot => {
     const existing = snapshots.get(path);
     if (existing) return existing;
@@ -474,10 +487,11 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   for (const row of sources.projects) add(row.path, "worktree", "declared", row.project);
   for (const row of sources.repos) add(row.path, "repo", "declared", row.project);
   for (const row of sources.additional) add(row.path, row.scope, "declared", row.project ?? null);
-  let catalog: ManifestPart["catalog"] = null;
+  let catalog: ManifestPart["catalog"] = null, catalogLimit: Issue | undefined;
   try {
-    const snapshot = retain(global);
-    catalog = { path: global, sha256: snapshot.sha256, tables: snapshotTables(snapshot, CATALOG_TABLES) };
+    const snapshot = retain(global), captured = snapshotTables(snapshot, CATALOG_TABLES, EVIDENCE_PART_LIMIT - evidenceBytes);
+    evidenceBytes += captured.size;
+    catalog = { path: global, sha256: snapshot.sha256, tables: captured.tables };
     const rows = (name: string) => catalog!.tables[name]?.rows ?? [];
     for (const row of rows("projects")) {
       if (!absolute(row.real_path) || !absolute(row.project_key) || !absolute(row.db_path) || !inside(row.project_key, row.real_path)) {
@@ -559,7 +573,11 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
         }
       } catch { errors.push({ code: "invalid-mapping-state", detail: row.peer_stream }); }
     }
-  } catch (error) { errors.push({ ...issue(global, error), code: "catalog-unavailable" }); }
+  } catch (error) {
+    const problem = issue(global, error);
+    if (problem.code === "evidence-limit") catalogLimit = problem;
+    errors.push({ ...problem, code: "catalog-unavailable" });
+  }
 
   const privateDir = join(sources.globalRoot, "roam", "stores");
   let privateNames: string[] = [], privateProblem: Issue | undefined;
@@ -589,7 +607,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     const path = join(privateDir, name); let scope: Scope | "unknown" = "unknown", key: string | undefined, failure: Issue | undefined;
     try {
       const snapshot = retain(path);
-      const meta = snapshotTables(snapshot, ["roam_meta"]).roam_meta?.rows.find(row => row.id === 1);
+      const meta = snapshotTables(snapshot, ["roam_meta"]).tables.roam_meta?.rows.find(row => row.id === 1);
       if (typeof meta?.store_key === "string") { key = meta.store_key; if (key.startsWith("worktree:")) scope = "worktree"; else if (key.startsWith("repo:")) scope = "repo"; }
     } catch (error) { failure = issue(path, error); }
     add(path, scope, "private", null, key);
@@ -612,12 +630,16 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     if (!file.origins.includes("declared")) file.errors.push({ code: "not-declared" });
     if (file.expectedKeys.length > 1) file.errors.push({ code: "conflicting-keys" });
     if (file.scope === "unknown") { file.errors.push({ code: "unknown-scope" }); continue; }
+    if (file.path === global && catalogLimit) { file.errors.push(catalogLimit); continue; }
     try {
       if (missing(file.path)) { file.kind = "missing"; file.errors.push({ code: "missing" }); continue; }
-      const snapshot = retain(file.path);
+      const snapshot = retain(file.path), db = openSnapshot(snapshot);
+      let size: number;
+      try { size = estimateEvidenceTables(db, legacyTables, EVIDENCE_PART_LIMIT - evidenceBytes); } finally { db.close(); }
       const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
       if (inspected.kind === "missing") throw new Error("Changed source");
       if (snapshot.sha256 !== inspected.inventory.file.sha256) throw new Error("Changed source");
+      evidenceBytes += size;
       file.kind = "present"; file.inventory = inspected.inventory;
       file.changeRefs = (file.inventory.tables.roam_changes?.rows ?? []).map((row, index) => {
         if (typeof row.seq !== "number" || typeof row.change_id !== "string") throw new Error("Invalid change identity");
@@ -796,7 +818,11 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   }
   const journalPath = join(sources.globalRoot, "roam", "journal.db");
   let journal: ManifestPart["journal"] = null, journalMissing = false;
-  try { const snapshot = retain(journalPath); journal = { path: journalPath, sha256: snapshot.sha256, tables: snapshotTables(snapshot) }; }
+  try {
+    const snapshot = retain(journalPath), captured = snapshotTables(snapshot, undefined, EVIDENCE_PART_LIMIT - evidenceBytes);
+    evidenceBytes += captured.size;
+    journal = { path: journalPath, sha256: snapshot.sha256, tables: captured.tables };
+  }
   catch (error) { const problem = issue(journalPath, error); journalMissing = problem.code === "missing"; if (!journalMissing) errors.push({ ...problem, code: "journal-unavailable" }); }
   if (configuration.some(item => item.path.endsWith(`${sep}config.json`) && item.kind === "present")) {
     if (journalMissing) errors.push({ code: "journal-missing", path: journalPath });

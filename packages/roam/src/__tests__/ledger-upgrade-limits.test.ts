@@ -55,8 +55,11 @@ it("skips a standard-named JSONL whose first line is not a session", () => {
 it("scans a multi-megabyte transcript line with linear newline-search work", () => {
   const f = fixture(), file = join(f.root, "long.jsonl");
   const prefix = '{"type":"message","id":"turn"';
-  const content = `${f.header("long")}\n${JSON.stringify({ type: "message", id: "turn", parentId: null,
-    timestamp: TIME, payload: `${"x".repeat(4 * 1024 * 1024)}🌍` })}\n`;
+  const entry = { type: "message", id: "turn", parentId: null, timestamp: TIME, payload: "" };
+  const lead = JSON.stringify(entry).slice(0, -2);
+  // Put the first byte of a multibyte character at the end of a read chunk.
+  entry.payload = `${"x".repeat(65535 - Buffer.byteLength(lead))}🌍${"x".repeat(4 * 1024 * 1024)}`;
+  const content = `${f.header("long")}\n${JSON.stringify(entry)}\n`;
   writeFileSync(file, content);
   const original = String.prototype.indexOf, concat = Buffer.concat;
   let scanned = 0, concatenated = 0;
@@ -315,6 +318,15 @@ it("holds when separate database projections exceed the aggregate part budget", 
   expect(part.journal).toBeNull();
   expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "journal-unavailable", path: journal,
     detail: expect.stringMatching(/evidence.*size.*limit/i) })]));
+});
+
+it("holds a session with invalid UTF-8 in a body line", () => {
+  const f = fixture(), file = join(f.root, "invalid-utf8.jsonl");
+  writeFileSync(file, Buffer.concat([Buffer.from(`${f.header("session")}\n{"type":"message","id":"turn","parentId":null,"timestamp":"${TIME}","text":"`),
+    Buffer.from([0xc3, 0x28]), Buffer.from('"}\n')]));
+  const part = f.collect();
+  expect(part.headers.some(header => header.path === file)).toBe(false);
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
 });
 
 it("holds a session whose entry refers to missing history", () => {

@@ -12,6 +12,7 @@ import { GENERATED_TRIGGERS } from "./generated";
 import { canonicalScopedJson, portableEnvelope, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import { checkHomeChain } from "./upgrade-history";
 import { checkDelivery, originalChanges, proveMovedHistory, type ReadDeparture } from "./upgrade-evidence";
+import { estimateEvidenceTables } from "./upgrade-budget";
 import type { Entity, JsonObject, Scope, StoredRecord } from "./types";
 
 export type LegacyInventory = {
@@ -358,7 +359,7 @@ function classifyHistoryCore(e: StoreEvidence): "native" | "roamed" | "unknown" 
   }
 }
 
-const legacyTables = ["roam_meta", "global_memory", "memory", "sessions", "runs", "run_events", "run_routes", "session_bindings", "roam_locations",
+export const legacyTables = ["roam_meta", "global_memory", "memory", "sessions", "runs", "run_events", "run_routes", "session_bindings", "roam_locations",
   "session_homes", "roam_sessions", "roam_seed_progress", "todos", "roam_changes", "roam_versions", "roam_receipts",
   "roam_cursors"] as const;
 
@@ -384,6 +385,7 @@ function inventorySnapshot(db: Db, scope: Scope, file: LegacyInventory["file"], 
   const read = () => {
     const version = Number(db.pragma("user_version"));
     if (!Number.isSafeInteger(version) || version < 0 || version > 14) throw new Error("Not a legacy schema");
+    estimateEvidenceTables(db.raw, legacyTables);
     if (db.pragma("quick_check") !== "ok") throw new Error("Inconsistent SQLite snapshot");
     const schema = legacyRows(db, "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name");
     const names = new Set(schema.filter(row => row.type === "table").map(row => row.name));

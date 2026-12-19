@@ -88,7 +88,7 @@ Open Decisions or Status from the dock, with `/decisions` or `/status`, or with 
 
 ## Skills included with spider
 
-Spider ships two skill collections, adapted to pi and the `spider` tool. Spider's instructions ask the agent to load a matching skill before it acts, and you can run one yourself with `/skill:<name>`.
+Spider ships its own skills and two collections adapted to pi and the `spider` tool. Spider's instructions ask the agent to load a matching skill before it acts, and you can run one yourself with `/skill:<name>`.
 
 ![The why skill investigates stock alert paging and answers with commit and issue citations](docs/assets/readme/skills.png)
 
@@ -96,6 +96,11 @@ Spider ships two skill collections, adapted to pi and the `spider` tool. Spider'
 - [pstack](https://github.com/cursor/plugins) by Lauren Tan, through Michael Denyer's [pstack-claude](https://github.com/michael-denyer/pstack-claude) port: 33 skills. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).
 
 Both collections keep upstream's wording except where it names another host's tools: subagents start through `spider run` and commands run through `spider exec`. The pstack copies also name model roles instead of model IDs and drop references to pstack skills that spider doesn't ship. [UPSTREAM.md](packages/pstack/UPSTREAM.md) records each pstack file as kept, changed, or removed. `spider control upstream-watch` checks both upstreams for new commits and files them as todos to review; nothing merges on its own.
+
+Spider also ships two skills under the [MIT license](LICENSE):
+
+- Run [`/skill:release-notes`](packages/superpowers/spider-skills/release-notes/SKILL.md) to prepare a changelog or review a release draft.
+- Run [`/skill:security-review`](packages/superpowers/spider-skills/security-review/SKILL.md) to review a change or component for security risks.
 
 Spider loads `.spider/skills` only when Pi trusts the project. If Pi does not protect any resources in the folder, Spider requires a saved trust decision, `--approve`, or a global `defaultProjectTrust` of `"always"`. A saved refusal takes precedence over that default. If Spider skips the folder, it shows a notice once per session. Use Pi's `/trust` command to save a decision.
 

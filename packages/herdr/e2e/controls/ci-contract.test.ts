@@ -157,8 +157,8 @@ describe('release installation contract', () => {
     }
   });
 
-  it('publishes the two package names, checksums, and custom notes against an existing tag', () => {
-    const publish = step(workflow('release').jobs.publish!, 'Publish GitHub release');
+  it('stages both packages and checksums in a draft for release note review', () => {
+    const publish = step(workflow('release').jobs.publish!, 'Create draft GitHub release');
     const parent = join(process.cwd(), '.spider/scratch');
     mkdirSync(parent, { recursive: true });
     const directory = mkdtempSync(join(parent, 'release-contract-'));
@@ -177,9 +177,10 @@ fs.writeFileSync('release.json', JSON.stringify(process.argv.slice(2)));
       const args = JSON.parse(readFileSync(join(directory, '.spider/scratch/packaging/release.json'), 'utf8'));
       expect(args.slice(0, 3)).toEqual(['release', 'create', 'v0.2.0']);
       expect(args).toEqual(expect.arrayContaining(['--notes-file', 'notes.md', '--verify-tag',
-        'guru-irl-spider-0.2.0.tgz', 'guru-irl-spider.tgz', 'SHA256SUMS', 'release-notes.md']));
+        'guru-irl-spider-0.2.0.tgz', 'guru-irl-spider.tgz', 'SHA256SUMS', '--draft']));
+      expect(args).not.toContain('evidence.md');
       expect(args).not.toContain('--generate-notes');
-      expect(args).not.toContain('--draft');
+      expect(args).not.toContain('release-notes.md');
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

@@ -5,20 +5,10 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { addsRoamingGuide, describeCommit, git, previousTag, readHistory, tagVersion } from './history.mjs';
 
-const AREAS = new Map([
-  ['Herdr', ['herdr']],
-  ['Roaming (preview)', ['roam', 'roaming', 'hub', 'federation']],
-  ['Subagents', ['subagents', 'subagent', 'agents', 'intercom']],
-  ['Memory and learning', ['memory', 'organism', 'learning', 'skills', 'pstack', 'db', 'db-core']],
-  ['Interface', ['ui', 'tui', 'dashboard', 'usage', 'themes', 'input-band', 'copy-buttons', 'chrome', 'host']],
-  ['Search and execution', ['search', 'index', 'context', 'exec', 'execution', 'fetch', 'loop', 'schedule', 'tool', 'tools']],
-  ['Fixes', []],
-  ['Performance', []],
-]);
-const scopes = new Map([...AREAS].flatMap(([area, aliases]) => aliases.map(scope => [scope, area])));
-const maintenance = new Set(['test', 'ci', 'chore', 'docs']);
+const draftMarker = 'Draft only.';
+const upgrade = 'Breaking changes or upgrade steps';
+const sections = ['New', 'Improved', 'Fixed', upgrade, 'Install or update'];
 const ASSET = 'guru-irl-spider.tgz';
-const NOTES_ASSET = 'release-notes.md';
 const withheld = JSON.parse(readFileSync(new URL('./withheld-topics.json', import.meta.url), 'utf8'))
   .map(pattern => new RegExp(pattern, 'i'));
 const hasWithheldTopic = text => withheld.some(pattern => pattern.test(text));
@@ -62,151 +52,85 @@ function checkPublicText(text) {
   }
 }
 
-function clean(text) {
-  return text.replace(/(?:\s*\(#\d+\))+$/, '')
-    .replace(/[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u200d\ufe0f\u20e3]/gu, '')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s<>()]+|\b[\w.%+-]+@[\w.-]+\.[a-z]{2,}\b/gi, '\x07')
-    .replace(/(?<![\w/])(?:(?:~|[a-z]:)?(?:[\\/][\w.~%-]+){2,}|[\\/](?:home|Users|tmp|private|var|mnt|opt)\b)/gi, '\x07')
-    .replace(/\b(?:[a-z0-9-]+\.)+(?:internal|local|lan|corp|example|invalid|test)\b|\b(?:\d{1,3}\.){3}\d{1,3}\b/gi, '\x07')
-    .replace(/[\x00-\x06\x08-\x1f\s]+/g, ' ')
-    .trim();
-}
-
-function sentence(text, fromSubject = false) {
-  let value = clean(text);
-  if (!value) return '';
-  if (fromSubject) value = value[0].toUpperCase() + value.slice(1);
-  if (!/[.!?]$/.test(value)) value += '.';
-  return value.replace(/[\\`*_\[\]<>@]/g, '\\$&').replaceAll('\x07', '[omitted]');
-}
-
-function noteData(commits) {
-  const groups = new Map([...AREAS.keys()].map(area => [area, []]));
-  const highlights = [];
-  const withheldCounts = new Map([...AREAS.keys()].map(area => [area, 0]));
-  let maintenanceCount = 0;
-  for (const raw of commits) {
-    const commit = describeCommit(raw);
-    if (hasWithheldTopic(commit.subject) || onlyWithheldPaths(commit.files)) {
-      if (!commit.breaking && maintenance.has(commit.type)) maintenanceCount++;
-      else if (commit.userFacing) {
-        const area = commit.type === 'perf' ? 'Performance' : scopes.get(commit.scope) ?? 'Fixes';
-        withheldCounts.set(area, withheldCounts.get(area) + 1);
-      }
-      continue;
+// Review only the editor's text, never infer public prose from Git metadata.
+export function checkReleaseNotes(text) {
+  checkPublicText(text);
+  if (Buffer.byteLength(text) > 60_000) throw new Error('Shorten the release notes to fit the release page');
+  const [summary, ...lines] = text.trim().split(/\r?\n/).filter(line => line.trim());
+  if (!summary || /^[#-]/.test(summary)) throw new Error('Start with one summary line');
+  if (summary.startsWith(draftMarker)) throw new Error('Replace the draft instructions with a summary');
+  const seen = new Set();
+  const placeholder = /(?:^|[.!?]\s+)(?:none|n\/a)\s*(?:\(|[.!?](?:\s|$))/;
+  function checkSentence(sentence) {
+    const key = sentence.trim().toLowerCase();
+    if (!/[.!?]$/.test(key) || placeholder.test(key) || /\b(?:and|or|but)\.$/.test(key)) {
+      throw new Error(`Write a complete sentence: ${sentence}`);
     }
-    for (const trailer of commit.trailers) {
-      const text = sentence(trailer);
-      if (text) highlights.push(text);
-    }
-    if (!commit.breaking && maintenance.has(commit.type)) {
-      maintenanceCount++;
-      continue;
-    }
-    if (!commit.userFacing) continue;
-    const area = commit.type === 'perf' ? 'Performance' : scopes.get(commit.scope) ?? 'Fixes';
-    const text = sentence(commit.detail, true) || 'See the commit for details.';
-    groups.get(area).push({ ...commit, text });
+    if (seen.has(key)) throw new Error(`Duplicate release text: ${sentence}`);
+    seen.add(key);
   }
-  return { groups, highlights, maintenanceCount, withheldCounts };
-}
-
-export function readCuratedReleaseNotes(tag, head, cwd) {
-  tagVersion(tag);
-  const path = `docs/releases/${tag}.md`;
-  if (!git(['ls-tree', head, '--', path], cwd)) return undefined;
-  const text = git(['show', `${head}:${path}`], cwd).trim();
-  const parts = text.split(/\r?\n\s*\r?\n/);
-  const opening = parts[0]?.split(/\r?\n/).join(' ').trim();
-  const bullets = parts.slice(1).join('\n').split(/\r?\n/).filter(line => line.trim());
-  if (!opening || opening.startsWith('#') || !bullets.length || bullets.some(line => !/^-\s+\S/.test(line))) {
-    throw new Error(`${path} must contain an opening paragraph followed by highlight bullets`);
+  checkSentence(summary);
+  let previous = -1;
+  let bullets = 0;
+  for (const line of lines) {
+    if (line.startsWith('## ')) {
+      const index = sections.indexOf(line.slice(3));
+      if (index <= previous || (previous >= 0 && !bullets)) throw new Error(`Empty or unexpected section near ${line}`);
+      previous = index;
+      bullets = 0;
+    } else {
+      if (previous < 0 || !line.startsWith('- ')) throw new Error('Expected section headings and bullets after the summary');
+      checkSentence(line.slice(2));
+      bullets++;
+    }
   }
-  return { opening, highlights: bullets.map(line => line.replace(/^-\s+/, '')) };
+  if (!bullets) throw new Error('Include at least one bullet in each section');
 }
 
-function paragraph(groups, highlights, curated, withheldCounts) {
-  if (curated) return curated.opening;
-  if (highlights.length) return highlights.slice(0, 2).join(' ');
-  const areas = [...groups].filter(([area, changes]) => changes.length || withheldCounts.get(area)).map(([area]) => area);
-  const count = [...groups].reduce((total, [area, changes]) => total + changes.length + withheldCounts.get(area), 0);
-  if (!count) return 'This release has no user-facing changes.';
-  const names = areas.length === 1 ? areas[0] : `${areas.slice(0, -1).join(', ')} and ${areas.at(-1)}`;
-  return `This release has ${count} user-facing ${count === 1 ? 'change' : 'changes'} in ${names}.`;
+const maintenancePath = /(^|\/)(?:__tests__|tests?|e2e|fixtures|\.github\/workflows)\/|\.(?:test|spec)\.[^/]+$|\.md$/i;
+
+function candidates(commits) {
+  return commits.map(describeCommit).filter(commit => commit.userFacing && !hasWithheldTopic(commit.subject) &&
+    !onlyWithheldPaths(commit.files) && !(commit.files?.length && commit.files.every(file => maintenancePath.test(file))));
 }
 
-function render({ tag, repo, commits, prs = new Map(), roamingGuide = false, curated }, compact = false, highlightLimit = Infinity) {
+function renderEvidence(root, commits, prs) {
+  const entries = new Map();
+  for (const commit of candidates(commits)) {
+    const { sha, type, breaking } = commit;
+    const pr = prs.get(sha);
+    const key = pr ?? sha;
+    const entry = entries.get(key) ?? { links: pr ? [`[PR #${pr}](${root}/pull/${pr})`] : [] };
+    const trailers = (commit.trailers ?? []).filter(text => !hasWithheldTopic(text)).map(text => `Release-note: ${text}`);
+    entry.links.push(`[${sha.slice(0, 8)}](${root}/commit/${sha}) ${[commit.subject, ...trailers].join(' / ')}`);
+    const section = breaking ? upgrade : type === 'feat' ? 'New' : type === 'perf' ? 'Improved' : 'Fixed';
+    // A follow-up fix must not hide a new feature or a breaking change in the same PR.
+    if (!entry.section || section === upgrade || (entry.section !== upgrade && section === 'New')) entry.section = section;
+    entries.set(key, entry);
+  }
+  const lines = ['# Evidence for /skill:release-notes', '', 'Check these leads against the full range. Do not publish this file.', ''];
+  for (const section of sections) {
+    const group = [...entries.values()].filter(entry => entry.section === section);
+    if (group.length) lines.push(`## ${section}`, '', ...group.map(entry => `- ${entry.links.join(' ')}`), '');
+  }
+  return lines.join('\n');
+}
+
+export function buildReleaseNotes({ tag, repo, commits, prs = new Map(), roamingGuide = false }) {
   const root = `https://github.com/${repo}`;
   const release = `${root}/releases/download/${tag}`;
   const source = `npm:@guru-irl/spider@${root}/releases/latest/download/${ASSET}`;
-  if (curated) checkPublicText([curated.opening, ...curated.highlights].join('\n'));
-  const data = noteData(commits);
-  const { groups, maintenanceCount, withheldCounts } = data;
-  const highlights = curated?.highlights ?? data.highlights;
-  const lines = [`# Spider ${tag}`, '', paragraph(groups, highlights, curated, withheldCounts), ''];
-  if (highlights.length || compact) {
-    lines.push('## Highlights', '', ...highlights.slice(0, highlightLimit).map(text => `- ${text}`));
-    if (highlights.length > highlightLimit) lines.push('- More highlights are in the full release notes.');
-    if (!highlights.length) lines.push('- No highlights provided.');
-    lines.push('');
-  }
-  if (compact) lines.push('## Changes', '');
-  for (const [area, changes] of groups) {
-    const hidden = withheldCounts.get(area);
-    const count = changes.length + hidden;
-    if (!count) continue;
-    if (compact) {
-      lines.push(`- ${area}: ${count} ${count === 1 ? 'change' : 'changes'}`);
-      continue;
-    }
-    lines.push(`## ${area}`, '');
-    for (const { sha, text } of changes) {
-      const links = [`[Commit ${sha.slice(0, 8)}](${root}/commit/${sha})`];
-      const pr = prs.get(sha);
-      if (pr) links.push(`[PR #${pr}](${root}/pull/${pr})`);
-      lines.push(`- ${text} ${links.join(' · ')}`);
-    }
-    if (hidden) lines.push(`- and ${hidden} internal roaming ${hidden === 1 ? 'change' : 'changes'}.`);
-    lines.push('');
-  }
-  if (compact) lines.push('', `[Download the full release notes](${release}/${NOTES_ASSET}).`, '');
-  if (!compact && maintenanceCount) lines.push(`Maintenance: ${maintenanceCount} ${maintenanceCount === 1 ? 'commit' : 'commits'}.`, '');
-  lines.push('## Install or update', '', 'Quit Pi before installing or updating Spider.', '',
-    'On Linux x64, prefix the GitHub tarball install and update commands below with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`.', '',
-    'To install the latest release:', '',
-    '```sh', `pi install ${source}`, '```', '', 'If you already installed from the latest-release URL, update with:', '',
-    '```sh', `pi update ${source}`, '```', '',
-    `To pin this release, install \`npm:@guru-irl/spider@${release}/guru-irl-spider-${tagVersion(tag)}.tgz\` instead.`, '',
-    'Verify either tarball against `SHA256SUMS`.', '', 'If you use roaming, upgrade every machine together.');
-  if (roamingGuide) lines.push('', `[Read the roaming upgrade guide](${root}/blob/${tag}/docs/guide/roaming-upgrade.md) before upgrading.`);
+  const lines = [`${draftMarker} Run /skill:release-notes for ${tag} before publishing. See evidence.md in the prepared-release artifact.`, ''];
+  if (roamingGuide) lines.push(`## ${upgrade}`, '', `- [Read the roaming upgrade guide](${root}/blob/${tag}/docs/guide/roaming-upgrade.md) before upgrading.`, '');
+  lines.push('## Install or update', '', '- Quit Pi before installing or updating Spider. If you use roaming, upgrade every machine together.',
+    '- On Linux x64, prefix any install or update command with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`.',
+    `- To install the latest release, run \`pi install ${source}\`.`,
+    `- If you installed from the latest-release URL, run \`pi update ${source}\`.`,
+    `- To pin ${tag}, run \`pi install npm:@guru-irl/spider@${release}/guru-irl-spider-${tagVersion(tag)}.tgz\`.`,
+    '- Verify either tarball against `SHA256SUMS`.');
   const text = `${lines.join('\n')}\n`;
   checkPublicText(text);
-  return text;
-}
-
-export const renderNotes = options => render(options);
-
-export function buildReleaseNotes(options, bodyLimit = 60_000) {
-  const full = renderNotes(options);
-  if (Buffer.byteLength(full) <= bodyLimit) return { full, body: full };
-  const highlights = options.curated?.highlights ?? noteData(options.commits).highlights;
-  const compactLimit = Math.min(bodyLimit, 12_000);
-  let body = render(options, true, highlights.length);
-  if (Buffer.byteLength(body) <= compactLimit) return { full, body };
-  body = render(options, true, 0);
-  if (Buffer.byteLength(body) > compactLimit) throw new Error('Release summary exceeds the body size limit');
-  let low = 0;
-  let high = highlights.length - 1;
-  while (low < high) {
-    const count = Math.ceil((low + high) / 2);
-    const candidate = render(options, true, count);
-    if (Buffer.byteLength(candidate) <= compactLimit) {
-      low = count;
-      body = candidate;
-    } else high = count - 1;
-  }
-  return { full, body };
+  return { body: text, evidence: renderEvidence(root, commits, prs) };
 }
 
 export function mergedPullNumbers(objects, shas) {
@@ -220,7 +144,7 @@ export function mergedPullNumbers(objects, shas) {
 
 function associatedPullRequests(repo, commits) {
   const [owner, name] = repo.split('/');
-  const shas = commits.filter(commit => describeCommit(commit).userFacing).map(commit => commit.sha);
+  const shas = candidates(commits).map(commit => commit.sha);
   const prs = new Map();
   // Batch commit objects in the same GraphQL query. Bound each request so a
   // large first release cannot time out or exceed GitHub's query limits.
@@ -236,18 +160,21 @@ function associatedPullRequests(repo, commits) {
 }
 
 function run() {
-  const [tag, ref, fullPath, bodyPath] = process.argv.slice(2);
+  const [tag, ref, evidencePath, bodyPath] = process.argv.slice(2);
+  if (tag === '--check' && ref) {
+    checkReleaseNotes(readFileSync(ref, 'utf8'));
+    return;
+  }
   const repo = process.env.GITHUB_REPOSITORY;
-  if (!ref || !fullPath || !repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
-    throw new Error('Usage: GITHUB_REPOSITORY=OWNER/REPO node scripts/release/notes.mjs TAG COMMIT FULL.md [BODY.md]');
+  if (!ref || !evidencePath || !repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+    throw new Error('Usage: GITHUB_REPOSITORY=OWNER/REPO node scripts/release/notes.mjs TAG COMMIT EVIDENCE.md [BODY.md]');
   }
   const head = git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
   const base = previousTag(head, tag);
   const commits = readHistory(base, head);
   const prs = associatedPullRequests(repo, commits);
-  const curated = readCuratedReleaseNotes(tag, head);
-  const { full, body } = buildReleaseNotes({ tag, repo, commits, prs, curated, roamingGuide: addsRoamingGuide(base, head) });
-  writeFileSync(fullPath, full);
+  const { evidence, body } = buildReleaseNotes({ tag, repo, commits, prs, roamingGuide: addsRoamingGuide(base, head) });
+  writeFileSync(evidencePath, evidence);
   if (bodyPath) writeFileSync(bodyPath, body);
   console.log(`Release notes: ${commits.length} commits since ${base ?? 'the start of the repository'}, ${prs.size} linked to merged PRs.`);
 }

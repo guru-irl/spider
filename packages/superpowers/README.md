@@ -13,6 +13,11 @@ This package owns:
 
 It does not own the `spider skill` action itself. The host and organism packages load and invoke skills at runtime. This package only supplies the file paths and the AGENTS.md text that tells the agent to use them. It does not merge upstream changes. `upstream-watch` only diffs and records, and it never applies anything. It does not implement memory, search, todos, or subagent dispatch. The AGENTS.md content it writes describes how to use those features, but the other spider packages implement them.
 
+Spider maintains two skills in `spider-skills/` separately from the vendored collections:
+
+- [release-notes](spider-skills/release-notes/SKILL.md) covers changelogs and release drafts.
+- [security-review](spider-skills/security-review/SKILL.md) covers security reviews of changes and components.
+
 These are the 15 skills on disk under `skills/` today:
 
 - `brainstorming`

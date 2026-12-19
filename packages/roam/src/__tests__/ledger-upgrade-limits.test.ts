@@ -52,6 +52,19 @@ it("accepts fractional session metadata but rejects a rounded version literal", 
   expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: bad })]));
 });
 
+it("discovers roaming sessions and skips old non-session headers", () => {
+  const f = fixture(), sessions = join(f.global.root, "sessions"), roaming = join(sessions, "roaming");
+  mkdirSync(roaming, { recursive: true });
+  f.source.transcriptRoots = [sessions];
+  const file = join(roaming, `${RUN}.jsonl`);
+  writeFileSync(file, `${f.header(RUN)}\n`);
+  writeFileSync(join(roaming, "old.jsonl"), `${JSON.stringify({ id: "old", cwd: f.global.root, timestamp: TIME })}\n`);
+  const part = f.collect();
+  expect(part.headers).toEqual([expect.objectContaining({ path: file, id: RUN })]);
+  expect(part.transcriptDiscovery?.skippedNonSessions).toBe(1);
+  expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
+});
+
 it("does not traverse unrelated worktrees or node_modules under an agent temp root", () => {
   const f = fixture(), other = join(f.root, "worktree");
   mkdirSync(join(other, "node_modules"), { recursive: true });

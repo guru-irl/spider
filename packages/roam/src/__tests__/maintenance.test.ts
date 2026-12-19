@@ -147,9 +147,18 @@ it("does not admit an unsafe roaming root or lock directory", async () => {
   await expect(endPause(root, runA)).rejects.toThrow();
   expect(readPause(root)).toEqual({ version: 1, run: runA });
   expect(starts).toBe(0);
-  chmodSync(root, 0o777);
+  chmodSync(roam, 0o777);
   expect(readPause(root)).toEqual({ closed: true });
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
+});
+
+it("admits services when the global root is group-writable", async () => {
+  const root = fixture();
+  chmodSync(root, 0o770);
+  expect(readPause(root)).toBeNull();
+  await expect(withAdmission(root, async () => "ready")).resolves.toEqual({ admitted: true, value: "ready" });
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
+  await expect(endPause(root, runA)).resolves.toBe("released");
 });
 
 it("reports an unconfirmed pause after publication if directory sync fails", async () => {
@@ -193,9 +202,10 @@ it("holds on unlink failure and never restores after failed release sync", async
     if (typeof path === "string" && path.startsWith(marker + ".")) { restores++; throw new Error("restore attempted"); } return open(path, flags, mode);
   });
   syncBuiltinESMExports();
-  vi.spyOn(registry, "syncStateDirectory").mockRejectedValueOnce(new Error("sync failed"));
+  vi.spyOn(registry, "syncStateDirectory").mockRejectedValueOnce(new Error("sync failed")).mockRejectedValueOnce(new Error("sync failed again"));
   await expect(endPause(root, runA)).resolves.toBe("released-unconfirmed");
   expect(readPause(root)).toBeNull(); expect(restores).toBe(0);
+  await expect(endPause(root, runA)).resolves.toBe("released-unconfirmed");
   await expect(endPause(root, runA)).resolves.toBe("released");
 });
 

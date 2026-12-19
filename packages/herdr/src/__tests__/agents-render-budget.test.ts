@@ -82,7 +82,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     ...moveExports('shared/move-progress.js', 'createMoveDisplays, movePopupBounds, selectMoveRows'),
     ...moveExports('agents/move-rows.js', 'renderMoveRow, renderMoveStatus, withMoveDetail'),
   } : {};
-  const palette = new Proxy({}, { get: () => '#808080' });
+  const palette = new Proxy({}, { get: (_, key) => key === 'selected' ? '#29292a' : '#808080' });
   const config = { modId: 'spider-agents', feedRoot: 'feeds', nodePath: 'node', cliPath: 'cli', labelContract: contract, ...(presented ? { paneServiceConfigured: true } : {}), retention: { completedRows: 50, completedHours: 24 } };
   const openPopups = new Map<string, unknown>();
   let overlaySequence = 0, sharedWrites = 0;
@@ -480,6 +480,64 @@ function localInventory(count = 1) {
   const toggle = () => find(h.render(), 'finished-toggle-core/t0').events.on_click({}, h.cx);
   return { ...h, start, clock, snapshot, idle, refresh, parent, children, toggle, find };
 }
+
+function selectedAgents(h: ReturnType<typeof localInventory>, addresses: string[]) {
+  const frame = h.render();
+  return addresses.filter(address => h.find(frame, `ag-${address}`).styles.bg?.[0] === '#29292a');
+}
+
+it('moves the selected agent on the first frame of a same-tab pane switch', async ({ onTestFinished }) => {
+  const h = localInventory(2);
+  onTestFinished(() => h.view.close());
+  const { agents, panes, spaces, focus } = h.state;
+  agents[1].tab = panes[1].tab = 'tab0';
+  spaces[0].tabs.length = 1;
+  agents[0].focused = panes[0].focused = true;
+  focus.terminal = 't0';
+  await h.ready();
+  const selected = () => selectedAgents(h, ['core/t0', 'core/t1']);
+  expect(selected()).toEqual(['core/t0']);
+  await h.flush();
+  agents[0].focused = panes[0].focused = false;
+  agents[1].focused = panes[1].focused = true;
+  // The agent block can keep showing t0 while the keyboard moves to pane1.
+  Object.assign(focus, { pane: 'pane1', terminal: 't1' });
+  expect.soft(selected()).toEqual(['core/t1']);
+  await h.flush();
+  expect(selected()).toEqual(['core/t1']);
+});
+
+it('follows live focus across machines and clears selection outside agents with unchanged inventory', async ({ onTestFinished }) => {
+  const h = localInventory();
+  onTestFinished(() => h.view.close());
+  const { agents, panes, spaces, terminals, focus } = h.state;
+  const machine = 'box.invalid', address = `${machine}/t0`, pane = `${machine}/pane0`;
+  const remote = { space: 'remote', tab: 'remote-tab', pane };
+  spaces.push({ id: remote.space, name: 'Remote', machine, tabs: [{ id: remote.tab, name: 'Remote' }] });
+  agents.push({ ...agents[0], ...remote, address, space_name: 'Remote' });
+  terminals.push({ ...terminals[0], address, labels: {} });
+  panes.push({ ...panes[0], ...remote, terminal: address });
+  agents[0].focused = panes[0].focused = true;
+  focus.terminal = 't0';
+  await h.ready();
+  const selected = () => selectedAgents(h, ['core/t0', address]);
+  expect(selected()).toEqual(['core/t0']);
+  await h.flush();
+  h.state.focus = { ...remote, terminal: address, agent: 't0' };
+  expect.soft(selected()).toEqual([address]);
+  await h.flush();
+  expect.soft(selected()).toEqual([address]);
+  h.state.focus = { ...remote, pane: null, terminal: address, agent: 't0' };
+  expect.soft(selected()).toEqual([address]);
+  h.state.focus = { ...focus, pane: 'shell', terminal: 'shell' };
+  expect.soft(selected()).toEqual([]);
+  h.state.focus = { ...focus, pane: 'mod', terminal: null };
+  expect.soft(selected()).toEqual([]);
+  h.state.focus = null;
+  expect.soft(selected()).toEqual([]);
+  h.state.focus = { ...focus, shown: address };
+  expect(selected()).toEqual(['core/t0']);
+});
 
 it('updates local activity through a failed request and repeated old inventory, then accepts newer pane content', async () => {
   const h = localInventory();

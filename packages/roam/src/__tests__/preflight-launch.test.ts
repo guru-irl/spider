@@ -40,7 +40,7 @@ function fixture(pax = false): { root: string; input: LaunchInput; deps: string;
   const evidence = pairs.map(([path, name]) => ({ path, sha256: createHash("sha256").update(readFileSync(join(deps, path))).digest("hex"),
     version: JSON.parse(readFileSync(join(deps, name, "package.json"), "utf8")).version as string })).sort((a, b) => a.path < b.path ? -1 : 1);
   return { root, deps, files, evidence, input: { node: process.execPath, path: dirname(process.execPath),
-    activeCli, stageDir, depsRoot: deps, archivePath, archiveSha256, role: "box" } };
+    activeCli, stageDir, depsRoot: deps, archivePath, archiveSha256, role: "hub" } };
 }
 function repack(input: LaunchInput): LaunchInput {
   const parent = dirname(input.archivePath!);
@@ -63,8 +63,8 @@ it("verifies the archive and returns the complete manifest in isolation", async 
   const { input, files, evidence } = fixture(true);
   vi.stubEnv("NODE_OPTIONS", "--require=/not-a-real-hook");
   vi.stubEnv("NODE_PATH", "/not-a-real-module-path");
-  onTestFinished(() => vi.unstubAllEnvs());
-  expect(await probeLaunch(input)).toEqual({ ok: true, files, deps: evidence });
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  expect(await probeLaunch({ ...input, role: "box" })).toEqual({ ok: true, files, deps: evidence });
 });
 it("reuses the saved manifest for installed readback and detects drift", async () => {
   const { input, files, evidence } = fixture();
@@ -109,7 +109,8 @@ it.each(["active", "staged", "supervisor"] as const)("rejects a failing %s help 
   const { input } = fixture();
   if (kind === "active") writeFileSync(input.activeCli, "process.exit(1)");
   else writeFileSync(join(input.stageDir, "dist", "roam", kind === "staged" ? "cli.mjs" : "supervisor.mjs"), "process.exit(1)");
-  expect(await probeLaunch(kind === "active" ? input : repack(input))).toEqual({ ok: false, reason: "cli" });
+  const request = kind === "active" ? input : repack(input);
+  expect(await probeLaunch({ ...request, role: kind === "supervisor" ? "box" : "hub" })).toEqual({ ok: false, reason: "cli" });
 });
 it("rejects a missing SQLite native binding even if the parent has one", async () => {
   const { input, deps } = fixture();

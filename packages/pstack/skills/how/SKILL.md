@@ -7,7 +7,7 @@ description: "Use for \"how does X work\", code walkthroughs before changing som
 
 Explore the codebase to answer "how does X work?" questions. Produce architectural explanations at the level of a senior engineer onboarding onto a subsystem, enough to build a working mental model, not so much that it reads like annotated source code.
 
-Use `spider run` with `agent: "researcher"` for explorers and explainers. Give every child `context: "fresh"` and instructions not to edit files.
+Use `spider run` with `agent: "researcher"`. Give the child `context: "fresh"` and instructions not to edit files.
 
 If the scope is ambiguous, state your interpretation and explore. The user can redirect.
 

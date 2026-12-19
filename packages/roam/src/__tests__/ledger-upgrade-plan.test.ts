@@ -7,10 +7,9 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
-import { checkedCut, originalChanges, proveMovedHistory } from "@spider/db-core/roam/upgrade-evidence";
+import { checkedCut, evidenceDigest, originalChanges, proveMovedHistory, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { openDb, writeRoamMachineRole } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
-import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
@@ -41,10 +40,10 @@ function temporaryRelease(control: string) {
 }
 
 function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
-  changeBox?: (part: ReturnType<typeof collectOffline>) => void) {
+  alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>) => void) {
   const pkg = temporaryRelease(f.control);
   const cohort = "joined";
-  const parts = f.sources.map(source => {
+  const contents = f.sources.map(source => {
     chmodSync(join(source.globalRoot, "roam"), 0o700);
     const repo = openDb(source.repos[0].path, { fileMustExist: true });
     try {
@@ -61,10 +60,11 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
     if (listed !== source) {
       expect(content.files.find(file => file.scope === "repo")?.project).toBeNull();
       expect(content.catalog!.tables.projects!.rows).toHaveLength(0);
-      changeBox?.(content);
     }
-    return { content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") };
+    return content;
   });
+  alter?.(contents[1], contents[0]);
+  const parts = contents.map(content => ({ content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") }));
   const refs = parts.flatMap(part => part.content.files.map(file => ({ part: part.sha256, file: file.path })));
   const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key, parts: parts.map(p => p.sha256) }));
   const bundle = { version: 1, cohort, parts, writers: refs, stores: refs, holders, resolutions: [] };
@@ -112,7 +112,8 @@ async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lat
       writeRoamMachineRole(global, { version: 1, role: index ? "box" : "hub", machineId: machine, hubMachineId: HUB });
       const replica = mode === "boxMove" && machine === HUB;
       if (nativeOrigin && !replica) writeLocal(global, "relocate-native-origin", sessionId, nativeOrigin);
-      writeLocal(global, "relocate-managed", sessionId, replica ? undefined : placement);
+      const saved = index && problem === "placement" ? { ...placement, logicalPath: ["elsewhere"] } : placement;
+      writeLocal(global, "relocate-managed", sessionId, replica ? undefined : saved);
       if (mode === "mixed" && !index) {
         const other = file.replace("_parent.jsonl", "_other.jsonl");
         writeFileSync(other, `${JSON.stringify({ type: "session", version: 3, id: "other", timestamp, cwd })}\n`);
@@ -148,6 +149,8 @@ async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lat
       sourcePlacement: from.placement, destinationPlacement: to.placement });
     const moveId = plan.moveId, artifactId = sessionArtifactForMove(moveId);
     const sourceCuts = from.links.map(({ key, machineId, streamId }, i) => ({ key, sender: machineId, streamId, through: i ? 0 : through }));
+    if (problem === "beyond head") sourceCuts[0].through += 1000;
+    if (problem === "swapped stream") sourceCuts[0].streamId = to.links[0].streamId;
     const session = await inspectSession(from.placement.file, sessionId);
     const transcriptArtifact = await stageArtifact(session.file, "session", DEFAULT_LIMITS, { root: join(f.root, "stage"), artifactId });
     const captured = parseContextCapture({ session: { ...session, artifactId }, transcriptArtifact, sourceCuts }, plan);
@@ -171,13 +174,17 @@ async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lat
     const installed = { placement: to.placement, session: { ...await inspectSession(to.placement.file, sessionId), artifactId: moveId },
       proof: { sessionId, originMachine: historyMachine, stores: to.links.map((link, i) => ({ ...link, cursor: sourceCuts[i] })) },
       arrival: { ...note, bytes: arrivalNoteBytes({ ...note, sessionId, moveId, leaf: session.leaf }) } };
+    if (problem === "installed stream") installed.proof.stores[0].streamId = from.links[0].streamId;
     const receipt = parseContextInstall(installed, plan, captured, captured.sourceCuts);
     to.journal.record(moveId, transcriptReadyAction, json({ session: installed.session }));
     recordInstalledSession(to.journal, moveId, receipt);
     if (problem !== "finalize") recordFinalizedArrival(to.journal, plan, receipt);
     const result = { disposition: "relocated", home, moveId, placement: to.placement, terminal: "fixture" };
-    await journal.save(parseCheckpoint({ version: 1, plan, completed: steps, captured, installed, terminal: "fixture",
-      result: problem === "incomplete" ? null : result, destinationCuts: sourceCuts }));
+    const destinationCuts = structuredClone(sourceCuts);
+    if (problem === "different cuts") destinationCuts[0].through--;
+    const undone = { ...result, disposition: "undone", home: { ...home, machineId: from.placement.machineId }, placement: from.placement };
+    await journal.save(parseCheckpoint({ version: 1, plan, completed: problem === "no commit" ? steps.slice(0, 6) : steps,
+      captured, installed, terminal: "fixture", result: problem === "incomplete" ? null : problem === "undo" ? undone : result, destinationCuts }));
   }
   return f;
 }
@@ -214,6 +221,9 @@ it.each([
   ["late", "Write outside frozen move interval"], ["lateSession", "Write outside frozen move interval"],
   ["boundary", "Missing move checkpoint"], ["capture", "Missing or conflicting source capture"],
   ["freeze", "Conflicting frozen membership"],
+  ["different cuts", "Conflicting move checkpoint"], ["beyond head", "Move cut disagrees with history"],
+  ["swapped stream", "Unbound participant store"], ["installed stream", "Unproved move arrival"],
+  ["no commit", "Conflicting move checkpoint"], ["undo", "Conflicting move checkpoint"], ["placement", "Move placement disagrees"],
   ["unmatched", "Unmatched participant operation"], ["role", "Conflicting move participant role"],
   ["finalize", "Unproved move arrival"], ["outside", "Move placement disagrees"],
   ["receipt", "Incomplete move delivery"], ["gap", "Missing legacy stream"],
@@ -235,6 +245,53 @@ it.each([
     finally { db.close(); }
   }
   expect(fixture("first", f, reason).plan().code).not.toBe(0);
+});
+
+it.each(["digest", "result"] as const)("rejects a hub %s inconsistent with the checkpoint", async problem => {
+  const f = await movedInput("moved");
+  const input = fixture("first", f, problem === "digest" ? "Unbound move operation" : "Incomplete move journal", 0, (_, hub) => {
+    const tables = hub.journal!.tables, operation = tables.roam_operations!.rows[0];
+    const actions = tables.roam_operation_actions!.rows;
+    if (problem === "digest") {
+      const { plan } = JSON.parse(String(actions.find(row => row.action === "relocate-context-source")!.result_json));
+      operation.digest = evidenceDigest({ machineId: HUB, kind: "relocate-v0", expectedEpoch: 1, args: { plan: { ...plan, startedAt: 99 } } });
+    } else {
+      const value = JSON.parse(String(operation.result_json));
+      value.result.terminal = "different";
+      operation.result_json = actions.find(row => row.action === "done")!.result_json = JSON.stringify(value);
+    }
+  });
+  expect(input.plan().code).not.toBe(0);
+});
+
+it("rejects a home chain that undoes the move instead of arriving", async () => {
+  const { parts } = fixture("first", await movedInput("moved"));
+  const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
+  const stores = parts.map(part => part.content.files.find(file => file.scope === "worktree")!.inventory!);
+  chain[2].body!.machine_id = HUB;
+  expect(() => proveMovedHistory(HUB, "parent", WORK_KEY, chain, stores, readDepartures(parts.map(p => p.content), new Set())))
+    .toThrow("Unproved move transition");
+});
+
+// Exercise the apply proof independently: neither inspectBundleFile nor a pending-operation
+// check can make this assertion pass in place of checkedCut's own departure replay.
+it.each(["returned", "late", "lateSession", "missing reader"] as const)("replays the move interval at confirmation: %s", async mode => {
+  const stale = mode === "late" || mode === "lateSession";
+  const f = await movedInput(mode === "missing reader" ? "returned" : mode);
+  const { parts } = fixture("first", f, stale ? "Write outside frozen move interval" : undefined);
+  const files = parts.flatMap(({ content }) => content.files.map(file => ({ machine: content.machine,
+    globalRoot: content.sources.globalRoot, inventory: file.inventory! })));
+  const generation = evidenceDigest(parts.map(part => part.content.configuration)), writers = parts.map(part => part.content.machine);
+  const owners = files.filter(f => f.inventory.scope === "worktree").map(({ machine, inventory }) =>
+    ({ machine, project: WORK_KEY, instance: inventory.file.instance, session: "parent", root: "parent" }));
+  const facts: ReplayedCut = { hub: HUB, release: evidenceDigest("release"), generation, writers, observed: writers,
+    limit: 65536, owners, missing: [], operations: [], backup: files.map(f => f.inventory.file.sha256 as ReturnType<typeof evidenceDigest>),
+    placements: owners.map(({ machine, root, project }) => ({ machine, root, project, home: HUB, epoch: 5, generation })),
+    pins: files.map(({ machine, inventory }) => ({ machine, key: inventory.storeKey!, instance: inventory.file.instance, stream: inventory.stream! })),
+    readDeparture: mode === "missing reader" ? undefined : readDepartures(parts.map(p => p.content), new Set()) };
+  const confirm = () => checkedCut(files, facts, evidenceDigest(parts), []);
+  if (mode === "returned") expect(confirm().flatMap(file => file.roots.map(root => root.kind)).sort()).toEqual(["home", "waiting"]);
+  else expect(confirm).toThrow(stale ? "Write outside frozen move interval" : "Missing move checkpoint");
 });
 
 it.each([

@@ -1,6 +1,6 @@
 # @spider/pstack
 
-This package vendors 33 pstack skills into spider, adapted to pi and the `spider` tool. Thirty-one come from [pstack-claude](https://github.com/michael-denyer/pstack-claude) at commit `ef14a979d2c0769e98d11ec2d45ac0a41ceaea6c` (`plugins/pstack/skills/`). `ketchup` and `ketchup-video` come from Lauren Tan's official pstack plugin in [cursor/plugins](https://github.com/cursor/plugins) at commit `37a77f767cd0a409a746e00bff005f6a9166d218` (`pstack/skills/`). The copies are edited in place, the same way `@spider/superpowers` keeps its skills.
+Spider adapts 33 skills from Lauren Tan's [official pstack plugin](https://github.com/cursor/plugins/tree/main/pstack). [UPSTREAM.md](UPSTREAM.md) records the source commit and the changes for Pi.
 
 ## The skills
 
@@ -16,7 +16,7 @@ Nine upstream working skills:
 - `teach`: explain a body of work plainly, built on `how` and `why`.
 - `technical-writing`: a layered standard for docs, PR descriptions, and commit messages.
 - `unslop`: cut AI tells from writing.
-- `why`: investigate why code has its shape, with one investigator per evidence source and a synthesizer.
+- `why`: trace decisions through commits and PR discussions. Cite what the authors wrote and distinguish it from inference.
 
 Twenty-four engineering principles. Each is a short skill that an agent applies when the situation in its description comes up:
 
@@ -24,16 +24,15 @@ Twenty-four engineering principles. Each is a short skill that an agent applies 
 
 ## How the copies differ from upstream
 
-See [the source record](UPSTREAM.md) for per-file adaptations and retained references.
+The official plugin defines the workflows. Spider translates tool calls and subagent roles for Pi.
 
-- Skills dispatch subagents through `spider run` (a researcher, scout or reviewer role, `context: "fresh"`, told not to edit files). The skills run shell commands through `spider exec`, search through `spider search`, and read web pages through `spider fetch`.
-- Skills name agent roles. Spider resolves each model and thinking level from configuration.
-- References to pstack skills that spider does not ship, to pstack's per-platform mappings, and to its model override sheet were removed or rewritten, so each instruction makes sense without them.
-- `why` routes only to sources spider can reach: git and the codebase, GitHub through `gh`, past sessions and memory through `spider search`, and web pages through `spider fetch`. Its connector guides for other services were removed.
+- `how` gives one read-only researcher the inline brief through `spider run`. `show-me-your-work` uses a fresh reviewer for its audit.
+- Use `spider exec` for commands and `spider run` for subagents. Use the configured roles instead of hard-coded models.
+- `why` starts with the decision history. Neither `how` nor `why` requires a separate prompt template or a fixed report format.
 - `show-me-your-work` keeps its log under `.spider/scratch/`, and `scripts/log.sh` refuses to write anywhere else.
-- Frontmatter has `name` and `description`. The two ketchup skills also keep `disable-model-invocation: true`, so pi loads them only by command. The other skills drop upstream's `user-invocable: false`, which pi ignores.
+- Pi can discover the skills by name and description. Only `ketchup` and `ketchup-video` keep `disable-model-invocation: true`, so you invoke those two by command.
 
-[UPSTREAM.md](UPSTREAM.md) lists every upstream file and whether it is kept unchanged, changed, or removed.
+The [file list](UPSTREAM.md#bundled-files) distinguishes upstream files from the local report skill.
 
 ## Tests
 
@@ -41,8 +40,8 @@ See [the source record](UPSTREAM.md) for per-file adaptations and retained refer
 
 ## Upstream changes
 
-Review new pstack-claude commits with spider's upstream-watch (the `upstream-watch` skill and `spider control upstream-watch`). It returns commits since the last reviewed baseline without creating Ledger work. Review each change against [UPSTREAM.md](UPSTREAM.md), apply it by hand with the same adaptations, update the provenance table, and mark the new baseline. Nothing merges automatically. Check the official plugin separately for changes to `ketchup` and `ketchup-video`.
+Run `spider control upstream-watch` to find changes under `pstack/` in `cursor/plugins`. Compare the bundled skills against the commit in [UPSTREAM.md](UPSTREAM.md). Follow upstream simplifications and deletions. Translate tool calls for Spider, check the results, and record the new source commit. The watch does not merge changes or create Ledger work.
 
 ## License
 
-MIT. See [LICENSE](LICENSE), carried verbatim from upstream.
+MIT. [LICENSE](LICENSE) and [NOTICE.md](../../NOTICE.md#pstack) retain the original and port credits.

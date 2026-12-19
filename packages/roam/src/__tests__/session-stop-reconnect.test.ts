@@ -85,6 +85,7 @@ function fixture({ online = true, old = false, ownerLive = false, boxEnabled = t
   const owner = { pid: 83007, startIdentity: "owner-start" };
   let refusalAfterImport = false, observation: ((home: StoppedHome) => Promise<V0Result<unknown>> | V0Result<unknown>) | undefined;
   let beforeObservation: (() => Promise<void>) | undefined;
+  let beforeWorktreeCursor: (() => Promise<void>) | undefined;
   const worktree = createReplica("worktree", box), localWorktree = createReplica("worktree", mac);
   cleanups.push(local.close, replica.close, worktree.close, localWorktree.close);
   const key = worktree.storeKey;
@@ -152,6 +153,8 @@ function fixture({ online = true, old = false, ownerLive = false, boxEnabled = t
       calls.push(request);
       for (const listener of callListeners) listener();
       if (!online) throw offline();
+      if (request.kind === "data" && request.operation.kind === "cursor" && request.operation.args.storeKey === key)
+        await beforeWorktreeCursor?.();
       let reply: V0Result<unknown>;
       if (request.kind === "hello" && old) reply = { ok: true, value: { version: 1, machineId: box, pi: true, spider: true } };
       else if (old && (request.kind === "ensure-stopped" || request.kind === "session-observation")) reply = unsupported;
@@ -204,6 +207,7 @@ function fixture({ online = true, old = false, ownerLive = false, boxEnabled = t
   return { local, replica, runtime, cache, time, calls, resolutions, effects, key, refusedStores, macConfig, agent,
     online(value: boolean) { online = value; }, refuseAfterImport() { refusalAfterImport = true; },
     reply(fn: typeof observation) { observation = fn; }, holdObservation(fn: typeof beforeObservation) { beforeObservation = fn; },
+    holdWorktreeCursor(fn: typeof beforeWorktreeCursor) { beforeWorktreeCursor = fn; },
     waitForCalls, waitForRecord,
     async status() { return projectSessionStatus(await runtime.homes.read(id), cache.current(id), id, time.clock.now()); },
     async hub() {
@@ -230,6 +234,22 @@ async function record(f: Fixture, observation: StopObservation) {
   expect(observations(f), JSON.stringify({ sync, offsets, calls: f.calls.map(r => r.kind) })).toHaveLength(previous + 1);
   await f.time.waitForTimer(offsets => !offsets.includes(readyMs));
 }
+
+it("publishes Stop when the current sync already sent the running home", async () => {
+  const f = fixture(), sent = deferred(), release = deferred();
+  f.holdWorktreeCursor(() => { sent.resolve(); return release.promise; });
+  const earlier = f.runtime.sync.sync(box);
+  try {
+    await Promise.race([sent.promise, earlier.then(() => { throw Error("Expected worktree after global"); })]);
+    expect(await f.agent.homes.read(id)).toEqual(running);
+    const stopped: StoppedHome = { ...running, state: "stopped", epoch: 8, updatedAt: f.time.clock.now() };
+    expect(await f.runtime.homes.compareAndSwap(running, stopped)).toMatchObject({ kind: "applied" });
+    const publication = f.runtime.adapters.stop.publishStopped(stopped, box);
+    release.resolve();
+    expect(await publication).toEqual({ ok: true, value: undefined });
+    expect(await f.agent.homes.read(id)).toEqual(stopped);
+  } finally { release.resolve(); await earlier; }
+});
 
 it("resumes a saved hard stop after reconnect", async () => {
   // Give the local index cycle a different cadence from the 120 s peer backoff.

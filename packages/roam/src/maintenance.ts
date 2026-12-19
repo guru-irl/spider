@@ -1,3 +1,4 @@
+/** Machine-local maintenance fence. A missing roam directory stays closed; create it before admission. */
 import { lstatSync, realpathSync } from "node:fs";
 import { rename, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
@@ -16,7 +17,7 @@ function directory(globalRoot: string): string {
   const global = lstatSync(globalRoot), info = lstatSync(root);
   if (!global.isDirectory() || global.isSymbolicLink() || !info.isDirectory() || info.isSymbolicLink() ||
       typeof process.getuid === "function" && (global.uid !== process.getuid() || info.uid !== process.getuid()) ||
-      process.platform !== "win32" && ((global.mode & 0o022) !== 0 || (info.mode & 0o7777) !== 0o700)) throw new Error("Unsafe roaming root");
+      process.platform !== "win32" && (info.mode & 0o7777) !== 0o700) throw new Error("Unsafe roaming root");
   return root;
 }
 
@@ -71,10 +72,9 @@ export async function endPause(root: string, run: string): Promise<"released" | 
   validateRun(run);
   return locked(root, async () => {
     const current = readablePause(root);
-    if (!current) return "released";
-    if (current.run !== run) throw new Error("Maintenance run does not own pause");
+    if (current && current.run !== run) throw new Error("Maintenance run does not own pause");
     const dir = directory(root);
-    await unlink(join(dir, "maintenance.json"));
+    if (current) await unlink(join(dir, "maintenance.json"));
     try { await syncStateDirectory(dir); return "released"; }
     catch { return "released-unconfirmed"; }
   });

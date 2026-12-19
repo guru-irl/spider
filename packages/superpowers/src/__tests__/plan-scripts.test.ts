@@ -343,6 +343,72 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(brief).toContain("Keep APIs.");
     expect(brief).toContain("Second.");
     expect(brief).not.toMatch(/First\.|Run everything/);
+    expect(result.stderr).toContain("ends before");
+  });
+
+  it.each([
+    {
+      name: "nested task and notes",
+      plan: "# Plan\n## Global Constraints\n- Node 22 only\n## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nWrite the tokenizer.\n## Notes\nKeep the API stable.\n## Task 2: Printer\nPrint.\n",
+      task: "1",
+      expected: "## Global Constraints\n- Node 22 only\n\n---\n\n## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nWrite the tokenizer.\n## Notes\nKeep the API stable.\n",
+      last: false,
+    },
+    {
+      name: "same-depth steps",
+      plan: "# Plan\n### Task 1: Parser\n### Step 1: Write the failing test\nAdd parser.test.ts.\n### Step 2: Implement\nWrite parser.ts.\n### Task 2: Printer\nPrint.\n",
+      task: "1",
+      expected: "### Task 1: Parser\n### Step 1: Write the failing test\nAdd parser.test.ts.\n### Step 2: Implement\nWrite parser.ts.\n",
+      last: false,
+    },
+    {
+      name: "nested numbered and lettered tasks with notes",
+      plan: "## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nTokenize.\n#### Task 1a: Lexer\nLex.\n## Notes\nKeep the API.\n## Task 2: Printer\nPrint.\n",
+      task: "1",
+      expected: "## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nTokenize.\n#### Task 1a: Lexer\nLex.\n## Notes\nKeep the API.\n",
+      last: false,
+    },
+    {
+      name: "last task with sub-tasks and closing checks",
+      plan: "# Plan\n### Task 1: Parser\nParse.\n### Task 2: Printer\nPrint.\n#### Task 2.1: Format\nFormat.\n##### Task 2a: Output\nWrite output.\n#### Step 1: Verify\nCheck output.\n## Final verification\nRun everything.\n",
+      task: "2",
+      expected: "### Task 2: Printer\nPrint.\n#### Task 2.1: Format\nFormat.\n##### Task 2a: Output\nWrite output.\n#### Step 1: Verify\nCheck output.\n",
+      last: true,
+    },
+  ])("extracts the whole $name brief for both workflows", ({ plan, task, expected, last }) => {
+    const root = fixture();
+    fs.writeFileSync(path.join(root, "plan-a.md"), plan);
+    const out = path.join(root, "brief.md");
+    const direct = script(root, sdd, "task-brief", "plan-a.md", task, out);
+    const started = script(root, inline, "task-start", "plan-a.md", task);
+    expect(direct.status, direct.stderr).toBe(0);
+    expect(started.status, started.stderr).toBe(0);
+    const inlineBrief = path.join(root, ".superpowers/sdd/plan-a", `task-${task}-brief.md`);
+    expect([fs.readFileSync(out, "utf8"), fs.readFileSync(inlineBrief, "utf8")]).toEqual([expected, expected]);
+    if (last) {
+      expect(direct.stderr).toContain("ends before");
+      expect(started.stderr).toContain("ends before");
+    } else {
+      expect(direct.stderr).not.toContain("ends before");
+      expect(started.stderr).not.toContain("ends before");
+    }
+  });
+
+  it.each([false, true])("refuses an output directory (symlink: %s) without writing", (symlink) => {
+    const root = fixture();
+    const dir = path.join(root, "outdir");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "sentinel"), "keep");
+    const out = symlink ? path.join(root, "outlink") : dir;
+    if (symlink) fs.symlinkSync(dir, out);
+    const before = fs.readdirSync(root);
+    const result = script(root, sdd, "task-brief", "plan-a.md", "1", out);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("output path is a directory");
+    expect(result.stdout).toBe("");
+    expect(fs.readdirSync(root)).toEqual(before);
+    expect(fs.readdirSync(dir)).toEqual(["sentinel"]);
+    expect(fs.readFileSync(path.join(dir, "sentinel"), "utf8")).toBe("keep");
   });
 
   it("keeps the previous brief when a broken fence hides another task", () => {

@@ -72,10 +72,16 @@
     "file": "main.js"
   },
   {
+    "id": "a-agents-live-focus",
+    "file": "main.js",
+    "anchor": "const shown = focused()?.agent;",
+    "replacement": "// The queued model can lag behind keyboard focus. Keep the agent block identity for children.\n    const focus = focused(), shown = focus?.agent;\n    const activePane = focus?.pane ?? (focus?.terminal && snapshot.panes.find(p => p.terminal === focus.terminal)?.pane);"
+  },
+  {
     "id": "a-agents-row-machine",
     "file": "main.js",
     "anchor": "const machine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;",
-    "replacement": "const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
+    "replacement": "// Remote session rows can lack a pane ID. Herdr names their terminals by alias, not core ID.\n      const target = !a.pane && a.navigation?.sessionId ? snapshot.paneNavigation?.index.sources.get(a.navigation.sessionId)?.target : null;\n      const mirrored = target?.alias && target.address === a.address ? `${target.alias}/${target.terminalId}` : null;\n      const selected = activePane && a.pane ? a.pane === activePane : Boolean(focus?.terminal && (focus.terminal === a.address || focus.terminal === mirrored));\n      if (a.focused !== selected) a = { ...a, focused: selected };\n      const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
   },
   {
     "id": "a-agents-row-full",

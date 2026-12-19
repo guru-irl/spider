@@ -82,7 +82,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     ...moveExports('shared/move-progress.js', 'createMoveDisplays, movePopupBounds, selectMoveRows'),
     ...moveExports('agents/move-rows.js', 'renderMoveRow, renderMoveStatus, withMoveDetail'),
   } : {};
-  const palette = new Proxy({}, { get: () => '#808080' });
+  const palette = new Proxy({}, { get: (_, key) => key === 'selected' ? '#29292a' : '#808080' });
   const config = { modId: 'spider-agents', feedRoot: 'feeds', nodePath: 'node', cliPath: 'cli', labelContract: contract, ...(presented ? { paneServiceConfigured: true } : {}), retention: { completedRows: 50, completedHours: 24 } };
   const openPopups = new Map<string, unknown>();
   let overlaySequence = 0, sharedWrites = 0;
@@ -139,6 +139,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const text = (node: any): string[] => typeof node === 'string' ? [node] : node && typeof node === 'object' ? (node.items ?? []).flatMap(text) : [];
   return {
     state, config, view, cx, watches, timers, flush, step, render, text, storage, storageWrites, sharedState, execCalls, runCalls, openPopups,
+    find: findRow,
     get feedReads() { return feedReads; },
     get sharedWrites() { return sharedWrites; },
     get historyReads() { return historyReads; },
@@ -476,10 +477,110 @@ function localInventory(count = 1) {
   };
   const parent = () => h.view.spiderModel.list.find((a: any) => a.address === 'core/t0').status;
   const children = () => h.view.spiderModel.rows.get('core/t0');
-  const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
-  const toggle = () => find(h.render(), 'finished-toggle-core/t0').events.on_click({}, h.cx);
-  return { ...h, start, clock, snapshot, idle, refresh, parent, children, toggle, find };
+  const toggle = () => h.find(h.render(), 'finished-toggle-core/t0').events.on_click({}, h.cx);
+  return { ...h, start, clock, snapshot, idle, refresh, parent, children, toggle };
 }
+
+function findRow(node: any, id: string): any {
+  return node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => findRow(item, id)).find(Boolean);
+}
+
+function selectedAgents(h: ReturnType<typeof fixture>, addresses: string[]) {
+  const frame = h.render();
+  return addresses.filter(address => h.find(frame, `ag-${address}`).styles.bg?.[0] === '#29292a');
+}
+
+it('moves the selected agent on the first frame of a same-tab pane switch', async ({ onTestFinished }) => {
+  const h = localInventory(2);
+  onTestFinished(() => h.view.close());
+  const { agents, panes, spaces, focus } = h.state;
+  agents[1].tab = panes[1].tab = 'tab0';
+  spaces[0].tabs.length = 1;
+  agents[0].focused = panes[0].focused = true;
+  focus.terminal = 't0';
+  await h.ready();
+  const selected = () => selectedAgents(h, ['core/t0', 'core/t1']);
+  expect(selected()).toEqual(['core/t0']);
+  await h.flush();
+  agents[0].focused = panes[0].focused = false;
+  agents[1].focused = panes[1].focused = true;
+  // The agent block can keep showing t0 while the keyboard moves to pane1.
+  Object.assign(focus, { pane: 'pane1', terminal: 't1' });
+  expect.soft(selected()).toEqual(['core/t1']);
+  await h.flush();
+  expect(selected()).toEqual(['core/t1']);
+});
+
+for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+  it(`${version}: follows a pane switch while the sidebar is collapsed without a pane service`, async ({ onTestFinished }) => {
+    const h = fixture(version, 2, 0);
+    onTestFinished(() => h.view.close());
+    await h.ready();
+    expect(selectedAgents(h, ['t0', 't1'])).toEqual(['t0']);
+    h.state.sidebarWidth = 76;
+    h.state.focus = { space: 'space', tab: 'tab1', pane: 'pane1', terminal: 't1', agent: 't0' };
+    expect(h.find(h.render(), 'ag-list')).toBeUndefined();
+    h.state.sidebarWidth = 268;
+    expect(selectedAgents(h, ['t0', 't1'])).toEqual(['t1']);
+  });
+}
+
+it('follows a remote session without a navigation pane by its exact terminal', async ({ onTestFinished }) => {
+  const h = localInventory(2);
+  onTestFinished(() => h.view.close());
+  const row = h.snapshot.rows[1];
+  const alias = 'box.invalid', address = `${alias}/t1`, pane = `${alias}/pane1`;
+  // The pane service uses core IDs. Herdr's mirror uses the machine alias.
+  row.target = { ...row.target, coreId: 'remote', alias, address: 'remote/t1' };
+  row.owner = { ...row.owner, terminal: { ...row.owner.terminal, coreId: 'remote' } };
+  row.machineKey = alias;
+  const { agents, terminals, panes, feeds } = h.state;
+  feeds.pop();
+  Object.assign(agents[1], { address, pane });
+  terminals.find((t: { address: string }) => t.address === 't1').address = address;
+  Object.assign(panes[1], { terminal: address, pane });
+  await h.ready();
+  const selected = () => selectedAgents(h, ['core/t0', 'remote/t1']);
+  expect(selected()).toEqual(['core/t0']);
+  h.state.focus = { space: 'space', tab: 'tab1', pane, terminal: address, agent: 't0' };
+  expect.soft(selected()).toEqual(['remote/t1']);
+  await h.flush();
+  expect.soft(selected()).toEqual(['remote/t1']);
+  h.state.focus = { ...h.state.focus, pane: 'other.invalid/pane1', terminal: 'other.invalid/t1' };
+  expect(selected()).toEqual([]);
+});
+
+it('follows live focus across machines and clears selection outside agents with unchanged inventory', async ({ onTestFinished }) => {
+  const h = localInventory();
+  onTestFinished(() => h.view.close());
+  const { agents, panes, spaces, terminals, focus } = h.state;
+  const machine = 'box.invalid', address = `${machine}/t0`, pane = `${machine}/pane0`;
+  const remote = { space: 'remote', tab: 'remote-tab', pane };
+  spaces.push({ id: remote.space, name: 'Remote', machine, tabs: [{ id: remote.tab, name: 'Remote' }] });
+  agents.push({ ...agents[0], ...remote, address, space_name: 'Remote' });
+  terminals.push({ ...terminals[0], address, labels: {} });
+  panes.push({ ...panes[0], ...remote, terminal: address });
+  agents[0].focused = panes[0].focused = true;
+  focus.terminal = 't0';
+  await h.ready();
+  const selected = () => selectedAgents(h, ['core/t0', address]);
+  expect(selected()).toEqual(['core/t0']);
+  await h.flush();
+  h.state.focus = { ...remote, terminal: address, agent: 't0' };
+  expect.soft(selected()).toEqual([address]);
+  await h.flush();
+  expect.soft(selected()).toEqual([address]);
+  h.state.focus = { ...remote, pane: null, terminal: address, agent: 't0' };
+  expect.soft(selected()).toEqual([address]);
+  h.state.focus = { ...focus, pane: 'shell', terminal: 'shell' };
+  expect.soft(selected()).toEqual([]);
+  h.state.focus = { ...focus, pane: 'mod', terminal: null };
+  expect.soft(selected()).toEqual([]);
+  h.state.focus = null;
+  expect.soft(selected()).toEqual([]);
+  h.state.focus = { ...focus, shown: address };
+  expect(selected()).toEqual(['core/t0']);
+});
 
 it('updates local activity through a failed request and repeated old inventory, then accepts newer pane content', async () => {
   const h = localInventory();

@@ -78,6 +78,24 @@ it("finds a child when an agent root contains over 10,000 unrelated files", () =
   expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
 });
 
+it("collects and inspects more than 10,000 valid Pi sessions", () => {
+  const f = fixture(), sessions = join(f.global.root, "sessions"), project = join(sessions, "project");
+  mkdirSync(project, { recursive: true });
+  f.source.transcriptRoots = [sessions];
+  for (let i = 0; i < 10001; i++) {
+    writeFileSync(join(project, `2026-01-01T00-00-00-000Z_session-${i}.jsonl`), `${f.header(`session-${i}`)}\n`);
+  }
+  const part = f.collect();
+  expect(part.headers).toHaveLength(10001);
+  expect(part.headers).toEqual(expect.arrayContaining([expect.objectContaining({ id: "session-10000" })]));
+  expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
+  const digest = createHash("sha256").update(`${canonicalScopedJson(part)}\n`).digest("hex");
+  const bundle = { version: 1, cohort: "fixture", parts: [{ sha256: digest, content: part }], writers: [], stores: [], holders: [], resolutions: [] };
+  const path = join(f.outside, "bundle.json");
+  writeFileSync(path, JSON.stringify(bundle), { mode: 0o600 });
+  expect(inspectBundleFile(path).verdicts).toEqual([expect.objectContaining({ file: join(f.global.root, "spider.db") })]);
+});
+
 it("does not duplicate a transcript when listed roots overlap", () => {
   const f = fixture(), dir = join(f.root, "subagent-sessions", RUN);
   mkdirSync(dir, { recursive: true });

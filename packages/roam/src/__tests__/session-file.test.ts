@@ -314,6 +314,14 @@ it("accepts retain-none compaction and selects the last physical entry when dorm
   expect(inspected.cwd).toBe(f.cwd);
 }, 5000);
 
+it("rejects a compaction boundary on a different branch", async () => {
+  const f = fixture();
+  appendFileSync(f.file,
+    line({ type: "compaction", id: "sibling", parentId: "later", timestamp: stamp, firstKeptEntryId: "later", summary: "x", tokensBefore: 1 }) +
+    line({ type: "compaction", id: "other", parentId: "later", timestamp: stamp, firstKeptEntryId: "sibling", summary: "x", tokensBefore: 1 }));
+  await expect(inspectSession(f.file, sessionId)).rejects.toThrow(/invalid compaction boundary/i);
+}, 5000);
+
 it("source prefix or metadata append invalidates frozen manifest", async () => {
   const f = fixture();
   const original = readFileSync(f.file);

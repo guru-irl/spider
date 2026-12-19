@@ -1308,8 +1308,9 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
     }
     const history = (global: ReplayFile) => originalChanges(global.inventory!).filter(r => r.entity === "session_homes" && r.rowKey === root);
     const hubHistory = history(hubMember.global);
-    if (home.epoch === 1 && (hubHistory.length !== 1 || hubHistory[0].clock.machine !== hubMachine ||
-        hubHistory[0].clock.stream !== hubStream)) throw new Error("Unproved ordered home history");
+    if (home.epoch === 1 && (hubHistory.length !== 1 &&
+        !(hubHistory.length === 2 && hubHistory[0].body?.state === null && hubHistory[1].body?.state === "running") ||
+        hubHistory[0].clock.machine !== hubMachine || hubHistory[0].clock.stream !== hubStream)) throw new Error("Unproved ordered home history");
     if (hubHistory.at(-1)?.op !== "put" || !same(hubHistory.at(-1)?.body, home)) throw new Error("Home history and row disagree");
     const digest = checkHomeChain(hubHistory, hubMachine, hubStream, root, home as JsonObject);
     const moved = home.epoch > 1 ? proveMovedHistory(hubMachine, root, key, hubHistory,

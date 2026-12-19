@@ -189,6 +189,10 @@ export type ReadDeparture = (hub: string, root: string, key: string, moveId: str
 
 export function proveMovedHistory(hub: string, root: string, key: string, chain: StoredRecord[],
   stores: LegacyInventory[], readDeparture?: ReadDeparture): { authorized: Set<string>; placements: Map<string, unknown>; first: string } {
+  if (chain[0]?.body?.state === null) {
+    checkHomeChain(chain, hub, chain[0].clock.stream, root, chain.at(-1)?.body ?? undefined);
+    chain = chain.slice(1);
+  }
   if (chain.length < 3 || chain.length % 2 !== 1) throw new Error("Invalid move history length");
   if (!readDeparture) throw new Error("Missing move checkpoint");
   const store = (machine: string) => unique(stores.filter(s => s.machine === machine && s.storeKey === key), "move store");

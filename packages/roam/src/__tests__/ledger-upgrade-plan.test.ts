@@ -390,6 +390,20 @@ it("converts an adopted legacy home after its first move with a zero preflight t
   expect(apply(planned.out).code).toBe(0);
 });
 
+it("holds an adopted move with a mismatched first-home timestamp", async () => {
+  const f = await movedInput("moved", "initial-mismatch", true);
+  expect(fixture("first", f, "Move cut disagrees with history").plan().code).not.toBe(0);
+});
+
+it("rejects a changed unmanaged prefix before proving an adopted move", async () => {
+  const { parts } = fixture("first", await movedInput("moved", "initial-zero", true));
+  const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
+  const stores = parts.map(part => part.content.files.find(file => file.scope === "worktree")!.inventory!);
+  chain[0].body!.machine_id = BOX;
+  expect(() => proveMovedHistory(HUB, "parent", WORK_KEY, chain, stores, readDepartures(parts.map(p => p.content), new Set())))
+    .toThrow("Invalid original home history");
+});
+
 it("accepts the zero timestamp saved by first-home preflight", async () => {
   const f = await movedInput("returned", "initial-zero");
   const { plan, apply } = fixture("first", f);

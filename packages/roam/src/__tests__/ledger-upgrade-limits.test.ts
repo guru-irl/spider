@@ -42,6 +42,16 @@ it("skips terminal capture JSONL while retaining a real child transcript", () =>
   expect(part.transcriptDiscovery?.skippedNonSessions).toBe(2);
 });
 
+it("accepts fractional session metadata but rejects a rounded version literal", () => {
+  const f = fixture(), good = join(f.root, "good.jsonl"), bad = join(f.root, "bad.jsonl");
+  const base = `"type":"session","id":"session","cwd":${JSON.stringify(f.global.root)},"timestamp":"${TIME}"`;
+  writeFileSync(good, `{${base},"version":3,"elapsedMs":1713.5}\n`);
+  writeFileSync(bad, `{${base},"version":3.00000000000000000001}\n`);
+  const part = f.collect();
+  expect(part.headers).toEqual([expect.objectContaining({ path: good, id: "session" })]);
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: bad })]));
+});
+
 it("does not traverse unrelated worktrees or node_modules under an agent temp root", () => {
   const f = fixture(), other = join(f.root, "worktree");
   mkdirSync(join(other, "node_modules"), { recursive: true });

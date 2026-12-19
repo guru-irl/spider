@@ -189,10 +189,11 @@ export type ReadDeparture = (hub: string, root: string, key: string, moveId: str
 
 export function proveMovedHistory(hub: string, root: string, key: string, chain: StoredRecord[],
   stores: LegacyInventory[], readDeparture?: ReadDeparture): { authorized: Set<string>; placements: Map<string, unknown>; first: string } {
-  if (!readDeparture || chain.length < 3 || chain.length % 2 !== 1) throw new Error("Missing move checkpoint");
+  if (chain.length < 3 || chain.length % 2 !== 1) throw new Error("Invalid move history length");
+  if (!readDeparture) throw new Error("Missing move checkpoint");
   const store = (machine: string) => unique(stores.filter(s => s.machine === machine && s.storeKey === key), "move store");
   const placements = new Map<string, unknown>(), authorized = new Set<string>();
-  const intervals = new Map<number, { machine: string; after: number; through: number; move: string | null }>();
+  const intervals = new Map<number, { machine: string; after: number; through: number; arrival: string | null; departure: string | null }>();
   const last = new Map<string, number>();
   const running = (index: number): Home => {
     const body = chain[index].body;
@@ -220,7 +221,7 @@ export function proveMovedHistory(hub: string, root: string, key: string, chain:
       placements.set(machine, departure.sourcePlacement);
       placements.set(next.machineId, departure.destinationPlacement);
     }
-    intervals.set(home.epoch, { machine, after, through, move });
+    intervals.set(home.epoch, { machine, after, through, arrival: home.moveId, departure: move });
     last.set(machine, home.epoch);
   }
   const central = store(hub);
@@ -231,10 +232,13 @@ export function proveMovedHistory(hub: string, root: string, key: string, chain:
       if (membership.state !== "active" || membership.epoch !== tip.epoch || membership.freeze_seq !== null ||
           membership.move_id !== null && membership.move_id !== tip.moveId) throw new Error("Conflicting active membership");
     } else if (interval) {
+      // Participant activation pins the arrival ID. A v0 freeze changes only state.
       if (!["frozen", "retired"].includes(String(membership.state)) || membership.epoch !== epoch ||
-          membership.move_id !== null && membership.move_id !== interval.move ||
+          membership.move_id !== null && membership.move_id !== interval.arrival && membership.move_id !== interval.departure ||
           membership.freeze_seq !== null && membership.freeze_seq !== interval.through) throw new Error("Conflicting frozen membership");
-    } else if (membership.state !== "retired" || membership.epoch !== tip.epoch || membership.freeze_seq !== null || membership.move_id !== null) {
+    } else if (membership.state !== "retired" || !integer(membership.epoch) || !intervals.has(membership.epoch) ||
+        membership.freeze_seq !== null || membership.move_id !== null) {
+      // v14 apply keeps the first received writer epoch. It never grants this replica a writing interval.
       throw new Error("Conflicting replica membership");
     }
     const session = unique(file.tables.sessions?.rows.filter(r => r.id === root) ?? [], "moved session");

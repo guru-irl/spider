@@ -1291,7 +1291,7 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
     const home = hubHomes[0];
     if (!isRoamUuid(home.machine_id) || typeof home.epoch !== "number" || !Number.isSafeInteger(home.epoch) || home.epoch < 1 ||
         home.epoch === 1 && home.move_id !== null || home.state !== "running" || home.destination !== null) {
-      throw new Error("Home is not a settled initial epoch");
+      throw new Error("Home is not a settled running epoch");
     }
     const history = (global: ReplayFile) => originalChanges(global.inventory!).filter(r => r.entity === "session_homes" && r.rowKey === root);
     const hubHistory = history(hubMember.global);

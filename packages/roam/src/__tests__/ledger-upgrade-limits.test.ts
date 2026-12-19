@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import fs, { closeSync, constants, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -116,6 +116,30 @@ it("collects a valid worktree database larger than 256 MiB", () => {
   expect(file?.errors.some(error => error.code === "source-too-large")).toBe(false);
   expect(file).toMatchObject({ kind: "present", scope: "worktree", inventory: { tables: { sessions: { rows: [] } } } });
   expect(statSync(path).size).toBe(size);
+});
+
+it("does not modify a source when a snapshot is replaced before opening", () => {
+  const f = fixture(), roam = join(f.global.root, "roam"), journal = join(roam, "journal.db");
+  mkdirSync(roam);
+  const db = openDb(journal);
+  db.exec("CREATE TABLE evidence(id INTEGER)"); db.close();
+  const descriptor = openSync(journal, "r+");
+  try { writeSync(descriptor, Buffer.from([2, 2]), 0, 2, 18); } finally { closeSync(descriptor); }
+  const before = readFileSync(journal), original = fs.openSync;
+  let substituted = false;
+  const spy = vi.spyOn(fs, "openSync").mockImplementation(((path: Parameters<typeof fs.openSync>[0], flags: Parameters<typeof fs.openSync>[1], mode?: Parameters<typeof fs.openSync>[2]) => {
+    if (!substituted && typeof path === "string" && path.includes("spider-collector-") && flags === (constants.O_RDWR | constants.O_NOFOLLOW)) {
+      substituted = true; unlinkSync(path); linkSync(journal, path);
+    }
+    return original(path, flags, mode);
+  }) as typeof fs.openSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  let part: ReturnType<typeof collectOffline> | undefined;
+  try { part = f.collect(); } catch { /* Assert the source is unchanged even on refusal. */ }
+  expect(substituted).toBe(true);
+  expect(readFileSync(journal)).toEqual(before);
+  expect(part?.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "journal-unavailable" })]));
 });
 
 it("retains and inspects a journal beyond 100,000 rows without losing pending operations", () => {

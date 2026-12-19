@@ -28,6 +28,7 @@ import { acquireBulkArtifactLease, acquireTransferLease, defaultStagingRoot, kin
 import { removeOutgoing, type StoreAdapter } from "./stores";
 import { parseFirstHomeWithheld, type FirstHomeWithheld } from "./first-home-diagnostics";
 import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "./move-store-cuts";
+import { ledgerAdmissionUnavailable, peerNotAdmitted, holderUnavailable, globalIncomplete, globalChanged, syncCauseCode, syncReason, syncStoreLabel, type SyncPhase } from "./sync-reason";
 
 export interface SyncPorts {
   stagingRoot?: string;
@@ -69,6 +70,9 @@ class SyncFailure extends Error {
   constructor(code: 1 | 2 | 3, message: string, operationId: string | null = null, causeCode?: string, operationKind?: AgentOperationKind, cause?: unknown) {
     super(message, { cause }); this.code = code; this.operationId = operationId; this.causeCode = causeCode; this.operationKind = operationKind;
   }
+}
+class AttributedFailure {
+  constructor(readonly error: unknown, readonly phase: SyncPhase, readonly key: StoreKey) {}
 }
 class QuarantinedStore extends SyncFailure {
   constructor(readonly sessions: string[]) { super(1, "Peer store is quarantined"); }
@@ -675,17 +679,17 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     while (!round.globalFailed && needsJoinedGlobal(round)) {
       try {
         if (round.changedStream || round.required?.stream !== stores.head("global").stream)
-          throw new SyncFailure(1, "Global stream changed during synchronization");
+          throw new SyncFailure(1, globalChanged);
         if (!round.globalPushed) {
           if (results.some(result => result.code !== 0)) { round.globalFailed = true; break; }
-          throw new SyncFailure(1, "Global synchronization did not complete");
+          throw new SyncFailure(1, globalIncomplete);
         }
         const target = round.required!, before = round.cursor?.stream === target.stream ? round.cursor.through : 0;
         await push(peer, "global", results, observe, undefined, round.holder);
         if (!round.cursor || round.cursor.stream !== target.stream ||
             round.cursor.through < target.through && round.cursor.through <= before)
           throw new SyncFailure(3, "Peer global cursor did not reach the required head");
-      } catch (error) { round.globalFailed = true; throw error; }
+      } catch (error) { round.globalFailed = true; throw new AttributedFailure(error, "push", "global"); }
     }
   }
   async function peerSync(peer: Peer, inventories: Promise<Map<string, JsonObject | Error>>, round: PeerRound, planned?: PlannedPeer): Promise<Outcome<ApplyReceipt>[]> {
@@ -737,7 +741,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         } catch (error) {
           if (error instanceof QuarantinedStore) { gathered[key] = true; unknown.set(key, error.sessions); }
           else pulled = false;
-          results.push(failure(error, peer.machineId));
+          results.push(failure(error, peer.machineId, "pull", key));
         }
       }
       const inventoryUnchanged = updatePeerState(peer, state => {
@@ -765,7 +769,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           await push(peer, key, results, observe);
           if (key === "global") round.globalPushed = true;
         } catch (error) {
-          results.push(failure(error, peer.machineId));
+          results.push(failure(error, peer.machineId, "push", key));
           if (key === "global") { round.globalFailed = true; break; }
         }
       }
@@ -787,7 +791,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     });
     return results;
   }
-  function failure(error: unknown, id: string): Outcome<ApplyReceipt> {
+  function failure(error: unknown, id: string, phase: SyncPhase = "gather", key?: StoreKey): Outcome<ApplyReceipt> {
+    if (error instanceof AttributedFailure) { phase = error.phase; key = error.key; error = error.error; }
     if (error instanceof HistoryRequired) return outcome(1, error.message, id);
     const peerFailure = peerFailureReason(error);
     if (peerFailure) return outcome(1, peerFailure, id);
@@ -796,9 +801,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     if (error instanceof RecoveryArtifactError) return outcome(error.code, error.message, id);
     if (error instanceof RecoveryResponseError) return { ...outcome(error.code, error.reason, error.operationId), operationKind: error.operationKind,
       ...(error.causeCode ? { causeCode: error.causeCode } : {}) };
+    const cause = error instanceof SyncFailure ? error.causeCode : syncCauseCode(error);
     return { ...outcome(error instanceof SyncFailure ? error.code : error && typeof error === "object" && "retryable" in error && error.retryable ? 3 : 1,
-      error instanceof SyncFailure ? error.message : "Store synchronization refused", error instanceof SyncFailure ? error.operationId ?? id : id),
-      ...(error instanceof SyncFailure && error.causeCode ? { causeCode: error.causeCode } : {}),
+      error instanceof SyncFailure ? error.message : syncReason(error, phase, key), error instanceof SyncFailure ? error.operationId ?? id : id),
+      ...(cause ? { causeCode: cause } : {}),
       ...(error instanceof SyncFailure && error.operationKind ? { operationKind: error.operationKind } : {}) };
   }
   function schedule(peer: Peer, ms: number) {
@@ -855,11 +861,13 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (!peer || !admitted(peer) || !inventory || inventory instanceof Error || !Array.isArray(inventory.stores) ||
           !inventory.stores.includes(holder.key) || parseUngathered(inventory.ungathered).some(s => s.key === holder.key) ||
           localUngathered.some(s => s.key === holder.key) || holder.key !== "global" && !ready.has(holder.machine))
-        throw new SyncFailure(1, "Ledger holder unavailable");
+        throw new SyncFailure(1, holderUnavailable);
       return peer;
     }
     function transfer(holder: Pin, direction: "pull" | "push") {
-      const peer = peerFor(holder), state = results.get(holder.machine)!;
+      let peer: Peer;
+      try { peer = peerFor(holder); } catch (error) { throw new AttributedFailure(error, direction, holder.key); }
+      const state = results.get(holder.machine)!;
       return queueSync(globalDb, async () => {
         const key = holder.key;
         if (direction === "pull") {
@@ -869,7 +877,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           await push(peer, key, state.results, (k, stream, through) => state.cursors.set(k, { stream, through }), undefined, holder);
           if (key === "global") state.globalPushed = true;
         }
-      }, { background: backgroundSlots, machineId: holder.machine });
+      }, { background: backgroundSlots, machineId: holder.machine }).catch(error => { throw new AttributedFailure(error, direction, holder.key); });
     }
     const globals = plan.holders.filter(p => p.key === "global" && p.machine !== plan.hub);
     for (const holder of globals) results.set(holder.machine, { results: [], gathered: new Set(), cursors: new Map(), globalPushed: false });
@@ -891,12 +899,12 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         for (const holder of holders) {
           const peer = results.get(holder.machine);
           if (peer) {
-            const result = failure(error, holder.machine);
+            const result = failure(error, holder.machine, "gather", key);
             peer.results.push(result); peerStoreFailures.add(result);
           }
         }
-        const result = failure(error, "");
-        failures.push({ ...result, reason: `${result.reason} (${key})` });
+        const result = failure(error, "", "gather", key);
+        failures.push({ ...result, reason: `${result.reason} (${syncStoreLabel(key)})` });
       }
     }
     return { peers: results, failures, peerStoreFailures };
@@ -927,7 +935,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     return round;
   }
   function run(peer: Peer): Promise<readonly Outcome<ApplyReceipt>[]> {
-    if (!admitted(peer)) return Promise.resolve([outcome(1, "Peer is not admitted", peer.machineId)]);
+    if (!admitted(peer)) return Promise.resolve([outcome(1, peerNotAdmitted, peer.machineId)]);
     const existing = inFlight.get(peer.machineId);
     if (existing) {
       const round = peerRounds.get(peer.machineId)!, head = stores.head("global");
@@ -946,7 +954,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const work = ready.then(planned => queueSync(globalDb, async () => {
       if (!admitted(peer) || planned && !planned.peers.has(peer.machineId)) {
         round.globalFailed = true;
-        return [outcome(1, "Peer is not admitted", peer.machineId)];
+        return [outcome(1, peerNotAdmitted, peer.machineId)];
       }
       return peerSync(peer, inventories, round, planned?.peers.get(peer.machineId));
     }, { background: backgroundSlots, machineId: peer.machineId }));
@@ -1064,7 +1072,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         try {
           plan = upgradePlan(globalDb);
           peers = plan ? dispatchPeers(config).filter(peer => plan!.holders.some(p => p.key === "global" && p.machine === peer.machineId)) : dispatchPeers(config);
-        } catch { return [outcome(1, "Ledger admission plan unavailable", "")]; }
+        } catch { return [outcome(1, ledgerAdmissionUnavailable, "")]; }
       }
       if (machine && peers.length !== 1) return [outcome(2, "Machine is not enrolled", "")];
       const runs = Promise.all(peers.map(run));

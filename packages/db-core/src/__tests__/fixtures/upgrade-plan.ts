@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { onTestFinished } from "vitest";
 import { openDb } from "../../db";
+import { replicaPath } from "../../roam/catalog";
 import { writeLocal } from "../../roam/local-state";
 import { createReplica } from "../roam-v14-replica";
 import { openJournal } from "../../../../roam/src/journal";
@@ -42,11 +43,10 @@ function addRegistration(globalFile: string, project: string, work: string): voi
     .run(project, project, work);
   db.close();
 }
-function putRepo(project: string, machine: string): string {
+function putRepo(project: string, machine: string, path = join(project, ".spider", "repo.db")): string {
   const repo = createReplica("repo", machine);
   repo.db.prepare("UPDATE roam_meta SET store_key=NULL").run();
   repo.db.close();
-  const path = join(project, ".spider", "repo.db");
   renameSync(join(repo.root, "store.db"), path);
   return path;
 }
@@ -93,7 +93,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
     };
     const globalRoot = join(root, machine, "global"), project = join(root, machine, "project");
     mkdirSync(globalRoot, { recursive: true }); mkdirSync(join(project, ".spider"), { recursive: true });
-    const globalFile = join(globalRoot, "spider.db"), workFile = join(project, ".spider", "project.db");
+    const globalFile = join(globalRoot, "spider.db");
     copyFileSync(sourceFile("global"), globalFile);
     originalMachine(globalRoot, machine);
     const roam = join(globalRoot, "roam");
@@ -104,11 +104,14 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
       sources.push({ version: 1, machine, globalRoot, projects: [], repos: [], transcriptRoots: [], additional: [] });
       continue;
     }
-    copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
-    const repoFile = putRepo(project, machine);
-    addRegistration(globalFile, project, workFile);
-    const header = machine === HUB ? writeSession(root, project) : join(root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
     const global = openDb(globalFile, { fileMustExist: true });
+    const privatePair = moving && machine === BOX;
+    const workFile = privatePair ? replicaPath(global, WORK_KEY) : join(project, ".spider", "project.db");
+    if (privatePair) mkdirSync(join(roam, "stores"), { mode: 0o700 });
+    copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
+    const repoFile = putRepo(project, machine, privatePair ? replicaPath(global, REPO_KEY) : undefined);
+    if (!privatePair) addRegistration(globalFile, project, workFile);
+    const header = machine === HUB ? writeSession(root, project) : join(root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
     if (mode === "unhomed") {
       global.prepare("UPDATE roam_meta SET capture_enabled=0").run();
       global.prepare("DELETE FROM session_homes WHERE session_id=?").run(session);

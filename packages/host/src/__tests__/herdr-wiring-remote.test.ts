@@ -19,11 +19,11 @@ vi.mock('./herdr-fixture-inventory.testutil.js', async importOriginal => {
     async createHostHerdrHarness(mode: 'fake' | 'hc') {
       const h = await fixture.createHostHerdrHarness(mode);
       if (mode === 'fake') {
-        // Only the harness's hc binary takes the socket path. The mount still
-        // uses recorded-hc, and payloads, viewers and streams stay subprocesses.
+        // Keep payloads, viewers and streams as subprocesses. Bounded cleanup
+        // requests use the same fake core without a per-request CLI startup.
         // During overlapping cleanup the older harness goes back to processes.
         restoreFixtureTransport?.();
-        restoreFixtureTransport = installFastCoreTransport(h);
+        restoreFixtureTransport = installFastCoreTransport(h, { boundedBinary: join(h.root, 'recorded-hc') });
       }
       return h;
     },
@@ -172,16 +172,16 @@ if (argv[0] === 'file' && argv[1] === 'write' && argv.at(-1).endsWith('/.spider-
     },
     async afterFinish(f, id) {
       const root = join(f.config.globalRoot, 'herdr/jobs');
-      let job: Awaited<ReturnType<typeof readJobJournal>>[number] | undefined;
+      const state: { job?: Awaited<ReturnType<typeof readJobJournal>>[number] } = {};
       await vi.waitFor(async () => {
-        job = (await readJobJournal(root, f.owner!)).find(row => row.id === id);
-        expect(Boolean(job?.settledMarked || job?.cleanupFailure)).toBe(true);
+        state.job = (await readJobJournal(root, f.owner!)).find(row => row.id === id);
+        expect(Boolean(state.job?.settledMarked || state.job?.cleanupFailure)).toBe(true);
       }, { timeout: 10000 });
-      if (job?.cleanupFailure) {
+      if (state.job?.cleanupFailure) {
         // The journal write precedes the sweep's diagnostic callback.
         await vi.waitFor(() => expect(f.errors.length).toBeGreaterThan(0), { timeout: 10000 });
       } else {
-        expect(JSON.parse(await readFile(join(job!.remoteDirectory, '.spider-settled'), 'utf8'))).toMatchObject({ version: 1, jobId: id });
+        expect(JSON.parse(await readFile(join(state.job!.remoteDirectory, '.spider-settled'), 'utf8'))).toMatchObject({ version: 1, jobId: id });
         await expect(access(join(f.h.root, 'held-cleanup-cli'))).rejects.toMatchObject({ code: 'ENOENT' });
       }
     },

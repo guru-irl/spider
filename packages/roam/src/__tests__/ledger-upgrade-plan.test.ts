@@ -288,6 +288,23 @@ it("inspects and confirms a move with fractional checkpoint timing", async () =>
   expect(applied.code, applied.err).toBe(0);
 });
 
+it("applies a plan when unrelated agent output appears after collection", async () => {
+  const f = await movedInput("returned", "timing"), root = join(f.root, "agent-tmp");
+  mkdirSync(root);
+  f.sources[0].transcriptRoots.push(root);
+  const { plan, apply, parts } = fixture("first", f, undefined, f.sources.length, undefined, true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  writeFileSync(join(root, "capture.jsonl"), '{"t":1713.5,"line":"output"}\n');
+  const before = parts.find(part => part.content.machine === f.sources[0].machine)!.content;
+  const after = collectOffline(f.sources[0], { cohort: "joined", scratchRoot: f.control });
+  expect(after.transcriptDiscovery?.skippedNonSessions).toBe(1);
+  expect({ ...after, transcriptDiscovery: before.transcriptDiscovery }).toEqual(before);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
 it("converts a first hub-to-box move and return with deployed journal shapes", async () => {
   const f = await movedInput("returned", "realistic");
   const { plan, apply, parts } = fixture("first", f, undefined, f.sources.length, undefined, false, true);

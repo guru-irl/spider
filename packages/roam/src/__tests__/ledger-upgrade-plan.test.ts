@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import nodeFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import nodeUrl from "node:url";
@@ -10,7 +11,7 @@ import { verifyRepoDisposition } from "../../../db-core/src/ledger-v15-upgrade";
 import { checkHomeChain } from "@spider/db-core/roam/upgrade-history";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkedCut, evidenceDigest, originalChanges, proveMovedHistory, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
-import { openDb, openDbReadOnly, writeRoamMachineRole } from "@spider/db-core";
+import { openDb, openDbReadOnly, openSqliteRaw, writeRoamMachineRole } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
@@ -134,7 +135,7 @@ function retiredWorktree(f: ReturnType<typeof roamingInput>) {
       worktreeKey: WORK_KEY, repoKey: "repo:fixture-repo" });
   } finally { global.close(); }
   for (const pair of pairs) openDb(pair.target, { fileMustExist: true }).close();
-  return pairs[0];
+  return { ...pairs[0], repo: pairs[1] };
 }
 
 it("retains a proved retired copy as context while confirming and applying its active copy", () => {
@@ -157,7 +158,7 @@ it("retains a proved retired copy as context while confirming and applying its a
   expect(readFileSync(source).equals(before)).toBe(true);
 });
 
-it.each(["none", "source", "target", "backup", "third-stream"] as const)(
+it.each(["none", "source", "source-fence", "source-inode", "target", "target-proof", "target-inode", "backup", "third-stream"] as const)(
   "resumes a partially applied retired-copy plan and refuses %s changes", change => {
     const f = roamingInput("first"), { source, target } = retiredWorktree(f);
     const { plan, apply, manifest, output } = fixture("first", f);
@@ -169,7 +170,21 @@ it.each(["none", "source", "target", "backup", "third-stream"] as const)(
     upgradeLocal([targetFile], HUB);
     const global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
     if (change === "source") appendFileSync(source, "changed");
+    if (change === "source-fence") {
+      const db = openDb(source, { fileMustExist: true });
+      try { db.prepare("DELETE FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").run(); }
+      finally { db.close(); }
+    }
+    if (change === "source-inode" || change === "target-inode") {
+      const path = change === "source-inode" ? source : target, bytes = readFileSync(path);
+      renameSync(path, `${path}.old`); writeFileSync(path, bytes);
+    }
     if (change === "target") appendFileSync(target, "changed");
+    if (change === "target-proof") {
+      const db = openDb(target, { fileMustExist: true });
+      try { db.prepare("UPDATE roam_ledger_upgrade SET proof='{}' WHERE k=?").run('["store"]'); }
+      finally { db.close(); }
+    }
     if (change === "backup") {
       const directory = join(f.sources[1].globalRoot, "roam", "backups");
       const prefix = `worktree-${createHash("sha256").update(target).digest("hex")}-v14`;
@@ -195,6 +210,130 @@ it.each(["none", "source", "target", "backup", "third-stream"] as const)(
     }
   },
 );
+
+function atBackupPublication(effect: (path: string) => void) {
+  const original = nodeFs.linkSync;
+  const spy = vi.spyOn(nodeFs, "linkSync").mockImplementation((source, target) => {
+    original(source, target);
+    if (typeof target === "string" && target.includes("/backups/") && target.endsWith(".db.json")) effect(target);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+}
+
+it("refuses recovery if a completed target backup changes before remaining commits", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f);
+  const { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  const file = files.find(item => item.inventory.file.path === target)!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  upgradeLocal([file], HUB);
+  const before = readFileSync(source), global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
+  const directory = join(f.sources[1].globalRoot, "roam", "backups");
+  const prefix = `worktree-${createHash("sha256").update(target).digest("hex")}-v14`;
+  const backup = join(directory, readdirSync(directory).find(name => name.startsWith(prefix) && name.endsWith(".db"))!);
+  let changed = false;
+  atBackupPublication(() => {
+    if (!changed) { changed = true; appendFileSync(backup, "changed"); }
+  });
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(changed).toBe(true);
+  expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it("holds an exclusive fence on each retired source through backup and migration", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f);
+  const { plan, apply } = fixture("first", f), before = readFileSync(source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  let outcome = "not attempted";
+  atBackupPublication(() => {
+    if (outcome !== "not attempted") return;
+    let db: ReturnType<typeof openDb> | undefined;
+    try {
+      db = openDb(source, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
+      db.exec("BEGIN IMMEDIATE");
+      db.prepare("UPDATE roam_meta SET hlc_count=hlc_count WHERE id=1").run();
+      outcome = "writer admitted";
+    } catch (error) {
+      if (!["SQLITE_BUSY", "SQLITE_LOCKED"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      outcome = "blocked";
+    } finally {
+      if (db?.raw.inTransaction) db.exec("ROLLBACK");
+      db?.close();
+    }
+  });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(outcome).toBe("blocked");
+  expect(readFileSync(source).equals(before)).toBe(true);
+  const active = openDb(target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(15); } finally { active.close(); }
+});
+
+it("refuses an active backup with changed unprojected history before any migration", () => {
+  const f = roamingInput("first"), original = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try { original.exec("CREATE TABLE custom_history(value TEXT); INSERT INTO custom_history VALUES ('original')"); }
+  finally { original.close(); }
+  const { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f);
+  const planned = plan(), before = readFileSync(source), global = join(f.sources[1].globalRoot, "spider.db");
+  const beforeGlobal = readFileSync(global);
+  expect(planned.code, planned.err).toBe(0);
+  const prefix = `worktree-${createHash("sha256").update(target).digest("hex")}-v14`;
+  let changed = false;
+  atBackupPublication(manifest => {
+    if (changed || !manifest.includes(`/backups/${prefix}`)) return;
+    changed = true;
+    const path = manifest.slice(0, -5), backup = openSqliteRaw(path, { fileMustExist: true });
+    try { backup.exec("UPDATE custom_history SET value='changed'"); } finally { backup.close(); }
+    const saved = JSON.parse(readFileSync(manifest, "utf8"));
+    saved.sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+    writeFileSync(manifest, JSON.stringify(saved));
+  });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(changed).toBe(true);
+  expect(readFileSync(source).equals(before)).toBe(true);
+  expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+  const active = openDb(target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(14); } finally { active.close(); }
+});
+
+it("upgrades a cutover copy with gaps in unprojected row identities", () => {
+  const f = roamingInput("first"), original = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try { original.exec("CREATE TABLE custom_history(value TEXT); INSERT INTO custom_history VALUES ('first'),('removed'),('last'); DELETE FROM custom_history WHERE value='removed'"); }
+  finally { original.close(); }
+  const { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f), before = readFileSync(source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+  const db = openDb(target, { fileMustExist: true });
+  try { expect(db.prepare("SELECT rowid,value FROM custom_history ORDER BY rowid").all()).toEqual([{ rowid: 1, value: "first" }, { rowid: 3, value: "last" }]); }
+  finally { db.close(); }
+});
+
+it.each(["repo", "both"] as const)("resumes after the %s retired-copy targets commit first", completed => {
+  const f = roamingInput("first"), pair = retiredWorktree(f);
+  const { plan, apply, manifest, output } = fixture("first", f);
+  const sourceBytes = [readFileSync(pair.source), readFileSync(pair.repo.source)], planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  const paths = completed === "repo" ? [pair.repo.target] : [pair.target, pair.repo.target];
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  upgradeLocal(files.filter(file => paths.includes(file.inventory.file.path)), HUB);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(pair.source).equals(sourceBytes[0])).toBe(true);
+  expect(readFileSync(pair.repo.source).equals(sourceBytes[1])).toBe(true);
+  for (const target of [pair.target, pair.repo.target]) {
+    const db = openDb(target, { fileMustExist: true });
+    try { expect(db.pragma("user_version")).toBe(15); } finally { db.close(); }
+  }
+});
 
 async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false, legacyEpoch = 1) {
   const f = roamingInput(mode, adopted, legacyEpoch), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";

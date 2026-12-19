@@ -1,9 +1,12 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, readdirSync, realpathSync, rmdirSync, statfsSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-/** A guard must deny source writes, enforce a 30s deadline, and reap its child before settling. */
+const DEFAULT_BUDGET_MS = 10 * 60 * 1000;
+const SPACE_MARGIN = 16n * 1024n * 1024n;
+
+/** A guard must deny source writes, enforce the request budget, and reap its child before settling. */
 export type BackupGuard = {
-  run(request: { sources: readonly string[]; output: string }): Promise<readonly { source: string; copy: string }[]>;
+  run(request: { sources: readonly string[]; output: string; budgetMs: number }): Promise<readonly { source: string; copy: string }[]>;
 };
 // The guard must pin Node, this source, and the absolute wrapper and addon paths.
 // It passes the latter as argv[1] and argv[2], and the request on private stdin.
@@ -13,12 +16,17 @@ const path = require('node:path');
 if (!path.isAbsolute(process.argv[1]) || !path.isAbsolute(process.argv[2])) process.exit(1);
 const Database = require(process.argv[1]);
 const binding = process.argv[2];
-const deadline = Date.now() + 30000;
-const timer = setTimeout(() => process.exit(1), 30000);
+const request = JSON.parse(fs.readFileSync(0, 'utf8'));
+if (!Array.isArray(request.sources) || request.sources.length > 64 || !path.isAbsolute(request.output) ||
+    !Number.isSafeInteger(request.budgetMs) || request.budgetMs < 1 || request.budgetMs > 2147483647) process.exit(1);
+const deadline = process.hrtime.bigint() + BigInt(request.budgetMs) * 1000000n;
+const timer = setTimeout(() => process.exit(1), request.budgetMs);
+function checkBudget() { if (process.hrtime.bigint() >= deadline) throw Error('Backup time budget exhausted'); }
+function checkSpace(bytes) {
+  const space = fs.statfsSync(request.output, { bigint: true });
+  if (space.bavail * space.bsize < (bytes * 11n + 9n) / 10n + ${SPACE_MARGIN}n) throw Error('Insufficient backup space');
+}
 (async () => {
-  const request = JSON.parse(fs.readFileSync(0, 'utf8'));
-  if (!Array.isArray(request.sources) || request.sources.length > 64 || !path.isAbsolute(request.output)) throw Error();
-  let total = 0;
   const result = [];
   for (const [i, source] of request.sources.entries()) {
     const copy = path.join(request.output, i + '.db');
@@ -26,22 +34,16 @@ const timer = setTimeout(() => process.exit(1), 30000);
     if (!before.isFile() || before.nlink !== 1n || fs.realpathSync(source) !== source) throw Error();
     fs.closeSync(fs.openSync(copy, 'wx', 0o600));
     const db = new Database(source, { readonly: true, fileMustExist: true, timeout: 1000, nativeBinding: binding });
-    let pageSizeBytes = 0;
     try {
-      const pageSize = db.pragma('page_size', { simple: true });
-      const pages = db.pragma('page_count', { simple: true });
-      if (!Number.isSafeInteger(pageSize * pages) || pageSize * pages > 268435456) throw Error();
-      pageSizeBytes = pageSize * pages;
-      total += pageSizeBytes;
-      if (total > 536870912) throw Error();
+      checkBudget();
+      const pageSize = BigInt(db.pragma('page_size', { simple: true }));
       await db.backup(copy, { progress: info => {
-        if (Date.now() >= deadline || info.totalPages * pageSize > 268435456 ||
-            total - pageSize * pages + info.totalPages * pageSize > 536870912) throw Error();
+        checkBudget();
+        checkSpace(BigInt(info.remainingPages) * pageSize);
         return 128;
       } });
+      checkBudget();
     } finally { db.close(); }
-    total += fs.statSync(copy).size - pageSizeBytes;
-    if (total > 536870912) throw Error();
     const after = fs.lstatSync(source, { bigint: true });
     if (!after.isFile() || after.nlink !== 1n || before.dev !== after.dev || before.ino !== after.ino ||
         fs.realpathSync(source) !== source) throw Error();
@@ -50,16 +52,19 @@ const timer = setTimeout(() => process.exit(1), 30000);
       if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete' ||
           dest.pragma('integrity_check', { simple: true }) !== 'ok') throw Error();
     } finally { dest.close(); }
+    checkBudget();
     if (['-wal', '-shm', '-journal'].some(s => fs.existsSync(copy + s))) throw Error();
     result.push({ source, copy });
   }
   process.stdout.write(JSON.stringify(result));
-})().then(() => clearTimeout(timer), () => { clearTimeout(timer); process.exitCode = 1; });
+})().then(() => clearTimeout(timer), error => {
+  clearTimeout(timer);
+  if (error.message === 'Backup time budget exhausted' || error.message === 'Insufficient backup space') process.stderr.write(error.message);
+  process.exitCode = 1;
+});
 `;
 
 const MAX_SOURCES = 64;
-const MAX_DB = 256n * 1024n * 1024n;
-const MAX_TOTAL = 512n * 1024n * 1024n;
 const SIDECARS = ["", "-wal", "-shm", "-journal"] as const;
 type Identity = { dev: bigint; ino: bigint; size: bigint };
 function canonical(path: string): void {
@@ -86,7 +91,7 @@ function same(a: Identity | null, b: Identity | null): boolean {
 }
 function outputFile(path: string): void {
   const st = file(path);
-  if (!st || st.size < 100n || st.size > MAX_DB) throw new Error("Invalid backup copy");
+  if (!st || st.size < 100n) throw new Error("Invalid backup copy");
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const opened = fstatSync(fd, { bigint: true }), header = Buffer.alloc(100);
@@ -96,7 +101,9 @@ function outputFile(path: string): void {
 }
 
 /** The returned copies are independent local evidence, not a fleet-wide restore set. */
-export async function backupStores(sources: readonly string[], scratch: string, guard: BackupGuard): Promise<ReadonlyMap<string, string>> {
+export async function backupStores(sources: readonly string[], scratch: string, guard: BackupGuard, options: { budgetMs?: number } = {}): Promise<ReadonlyMap<string, string>> {
+  const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
+  if (!Number.isSafeInteger(budgetMs) || budgetMs < 1 || budgetMs > 2147483647) throw new Error("Invalid backup time budget");
   if (!guard || typeof guard.run !== "function") throw new Error("Backup guard required");
   if (!Array.isArray(sources) || sources.length === 0 || sources.length > MAX_SOURCES) throw new Error("Invalid backup sources"); sources = [...sources];
   const scratchStat = directory(scratch);
@@ -110,18 +117,27 @@ export async function backupStores(sources: readonly string[], scratch: string, 
       const key = `${part.dev}:${part.ino}`;
       if (identities.has(key)) throw new Error("Aliased backup sources");
       identities.add(key);
-      if (part.size > MAX_DB) throw new Error("Backup source exceeds limit"); bytes += part.size;
+      bytes += part.size;
     }
+    const fd = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const header = Buffer.alloc(100);
+      const opened = fstatSync(fd, { bigint: true });
+      if (!same(parts[0], opened)) throw new Error("Backup source changed");
+      const count = readSync(fd, header, 0, 100, 0);
+      if (count < 100 && opened.size !== 0n) throw new Error("Invalid backup source header");
+      if (count === 100 && header[18] === 2 && header[19] === 2 && (!parts[1] || !parts[2]))
+        throw new Error("Backup would create sidecar");
+    } finally { closeSync(fd); }
     return { parts, parentStat };
   });
-  if (bytes > MAX_TOTAL) throw new Error("Backup sources exceed limit");
   const space = statfsSync(scratch, { bigint: true });
-  if (space.bavail * space.bsize < bytes + 16n * 1024n * 1024n) throw new Error("Insufficient backup space");
+  if (space.bavail * space.bsize < (bytes * 11n + 9n) / 10n + SPACE_MARGIN) throw new Error("Insufficient backup space");
   const output = mkdtempSync(join(scratch, "backup-"));
   const outputStat = directory(output);
   const names = sources.map((_, i) => `${i}.db`);
   try {
-    const rows = await guard.run({ sources: [...sources], output });
+    const rows = await guard.run({ sources: [...sources], output, budgetMs });
     if (!same(scratchStat, directory(scratch)) || !same(outputStat, directory(output)) ||
         (lstatSync(scratch).mode & 0o7777) !== 0o700 || (lstatSync(output).mode & 0o7777) !== 0o700 ||
         !Array.isArray(rows) || rows.length !== sources.length) throw new Error("Invalid backup result");

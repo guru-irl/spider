@@ -94,7 +94,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
 
-async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false) {
+async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false) {
   const f = roamingInput(mode, adopted), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
   if (problem?.startsWith("shared")) {
     const source = f.sources[0], project = source.projects[0].project, common = join(project, ".git");
@@ -248,15 +248,16 @@ async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" 
       if (problem === "retry-conflict") retried.session.sha256 = "f".repeat(64);
       recordInstalledSession(to.journal, moveId, retried);
     }
-    if (problem !== "finalize" && mode !== "undone" || problem === "late install") recordFinalizedArrival(to.journal, plan, receipt);
+    const undo = mode === "undone" || mode === "undo-return" && index === 1;
+    if (problem !== "finalize" && !undo || problem === "late install") recordFinalizedArrival(to.journal, plan, receipt);
     if (problem === "startup spawn") recordStartupSpawn(to.journal, plan, receipt);
     if (problem === "retry-after" || problem === "late install") recordInstalledSession(to.journal, moveId, receipt);
     const result = { disposition: "relocated", home, moveId, placement: to.placement, terminal: "fixture" };
     const destinationCuts = structuredClone(sourceCuts);
     if (problem === "different cuts") destinationCuts[0].through--;
     const undone = { ...result, disposition: "undone", home: { ...home, machineId: from.placement.machineId }, placement: from.placement };
-    await journal.save(parseCheckpoint({ version: 1, plan, completed: problem === "no commit" || mode === "undone" ? steps.slice(0, 6) : steps,
-      captured, installed, terminal: "fixture", result: problem === "incomplete" ? null : problem === "undo" || mode === "undone" ? undone : result, destinationCuts }));
+    await journal.save(parseCheckpoint({ version: 1, plan, completed: problem === "no commit" || undo ? steps.slice(0, 6) : steps,
+      captured, installed, terminal: "fixture", result: problem === "incomplete" ? null : problem === "undo" || undo ? undone : result, destinationCuts }));
   }
   if (problem === "metadata") {
     placements[0].journal.begin({ id: "metrics", machineId: HUB, expectedEpoch: null, kind: "metrics", args: {} });
@@ -595,6 +596,40 @@ it("rejects an earlier move that was not this participant's arrival", async () =
     .run("v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"); }
   finally { box.close(); }
   expect(fixture("first", f, "Conflicting active membership").plan().code).not.toBe(0);
+});
+
+it("converts after an installed return to the hub is undone back to the box", async () => {
+  const f = await movedInput("undo-return"), id = "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const { plan, apply, parts } = fixture("first", f);
+  const hubActions = parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.operation_id === id);
+  expect(hubActions.map(row => row.action)).toEqual(expect.arrayContaining(["relocate-checkpoint", incomingMoveAction, "relocate-installed", "done"]));
+  const checkpoint = JSON.parse(String(hubActions.filter(row => row.action === "relocate-checkpoint").at(-1)!.result_json)).checkpoint;
+  expect(checkpoint).toMatchObject({ plan: { source: { machineId: BOX, epoch: 3 }, destinationPlacement: { machineId: HUB } },
+    captured: expect.any(Object), installed: expect.any(Object), result: { disposition: "undone", home: { machineId: BOX, epoch: 5 } } });
+  expect(checkpoint.completed).toContain("install-destination");
+  expect(checkpoint.completed).not.toContain("commit-home");
+  const pending = new Set([canonicalScopedJson([BOX, id])]);
+  const departure = readDepartures(parts.map(part => part.content), pending)(HUB, "parent", WORK_KEY, id);
+  expect(departure).toMatchObject({ disposition: "undone", destinationMachine: HUB, arrival: { machineId: BOX, epoch: 5 } });
+  expect(pending.size).toBe(0);
+  const unbound = structuredClone(parts.map(part => part.content));
+  const actions = unbound[0].journal!.tables.roam_operation_actions!.rows;
+  const incoming = actions.findIndex(row => row.operation_id === id && row.action === incomingMoveAction);
+  expect(incoming).toBeGreaterThanOrEqual(0);
+  actions.splice(incoming, 1);
+  expect(() => readDepartures(unbound, new Set())(HUB, "parent", WORK_KEY, id)).toThrow("Unbound participant plan");
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const index of [1, 0]) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[index].globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+    const db = openDb(f.workFiles[index], { fileMustExist: true });
+    try {
+      expect(db.prepare("SELECT session_id,goal FROM ledger_work").all()).toEqual(index === 1
+        ? [{ session_id: "parent", goal: "After undone return" }] : []);
+    } finally { db.close(); }
+  }
 });
 
 it("accepts a proven undone move and keeps the original machine as home", async () => {

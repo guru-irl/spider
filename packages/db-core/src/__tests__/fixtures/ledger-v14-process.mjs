@@ -7,7 +7,7 @@ import { verifyV14Archive } from "./v14-archive.ts";
 
 const [archive, caseRoot, mode, delivery, adoption] = process.argv.slice(2);
 verifyV14Archive(archive, "LEDGER_V14_SOURCE", 118, "6ed992e61792ff2b1f534ef02f0d069122d3db34e6d19ef95a9c9ff900f4d89c");
-const returning = ["returned", "revisit", "revisit-return", "late", "lateSession"].includes(mode);
+const returning = ["returned", "undo-return", "revisit", "revisit-return", "late", "lateSession"].includes(mode);
 const betweenBoxes = mode === "boxMove";
 const moving = betweenBoxes || returning || mode === "moved" || mode === "mixed-runs" || mode === "mixed" || mode === "undone";
 if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && mode !== "globalOnly" && mode !== "repoOnly") throw new Error(`Unknown fixture mode: ${mode}`);
@@ -134,7 +134,10 @@ if (mode === "probe") {
             source.prepare("UPDATE session_homes SET epoch=2,updated_at=2,state='moving',move_id=?,destination=?").run(out, second);
             source.prepare("UPDATE session_homes SET epoch=3,state='running',machine_id=?,destination=NULL").run(first);
           } else move(2, out, second);
-          if (returning) move(4, back, first);
+          if (mode === "undo-return") {
+            source.prepare("UPDATE session_homes SET epoch=4,updated_at=4,state='moving',move_id=?,destination=?").run(back, first);
+            source.prepare("UPDATE session_homes SET epoch=5,state='running',machine_id=?,destination=NULL").run(second);
+          } else if (returning) move(4, back, first);
           if (mode === "revisit" || mode === "revisit-return") move(6, again, second);
           if (mode === "revisit-return") move(8, final, first);
           if (mode === "mixed" || mode === "mixed-runs") source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES ('other',?,1,1,'running')").run(hub);
@@ -180,13 +183,19 @@ if (mode === "probe") {
         await sync(second, 3, out);
         if (returning) {
           freeze(b, second, 3);
-          activate(a, 5);
-          // Deliberately deliver a stale first-epoch change after the return in the negative controls.
-          if (mode !== "returned" && mode !== "revisit" && mode !== "revisit-return") a.prepare("UPDATE roam_sessions SET epoch=1 WHERE session_id='parent'").run();
-          if (mode === "lateSession") a.prepare("UPDATE sessions SET name='stale' WHERE id='parent'").run();
-          else a.prepare("UPDATE todos SET done=?,updated_at=6 WHERE seq=2").run(Number(mode === "late"));
-          a.prepare("UPDATE roam_sessions SET epoch=5 WHERE session_id='parent'").run();
-          await sync(first, 5, back);
+          if (mode === "undo-return") {
+            activate(b, 5);
+            b.prepare("UPDATE todos SET text='After undone return',updated_at=6 WHERE seq=2").run();
+            await sync(second, 5, back);
+          } else {
+            activate(a, 5);
+            // Deliberately deliver a stale first-epoch change after the return in the negative controls.
+            if (mode !== "returned" && mode !== "revisit" && mode !== "revisit-return") a.prepare("UPDATE roam_sessions SET epoch=1 WHERE session_id='parent'").run();
+            if (mode === "lateSession") a.prepare("UPDATE sessions SET name='stale' WHERE id='parent'").run();
+            else a.prepare("UPDATE todos SET done=?,updated_at=6 WHERE seq=2").run(Number(mode === "late"));
+            a.prepare("UPDATE roam_sessions SET epoch=5 WHERE session_id='parent'").run();
+            await sync(first, 5, back);
+          }
         }
         if (mode === "revisit" || mode === "revisit-return") {
           freeze(a, first, 5);

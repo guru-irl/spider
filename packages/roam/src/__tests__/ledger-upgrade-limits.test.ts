@@ -24,7 +24,7 @@ function fixture() {
   mkdirSync(root);
   const source: SourceList = { version: 1, machine: MACHINE, globalRoot: global.root,
     projects: [], repos: [], transcriptRoots: [root], additional: [] };
-  const collect = () => collectOffline(source, { cohort: "fixture", scratchRoot: outside });
+  const collect = (transcriptLimit?: number) => collectOffline(source, { cohort: "fixture", scratchRoot: outside, transcriptLimit });
   const header = (id: string) => JSON.stringify({ type: "session", version: 3, id, cwd: global.root, timestamp: TIME });
   return { global, outside, root, source, collect, header };
 }
@@ -92,33 +92,21 @@ it("does not traverse unrelated worktrees or node_modules under an agent temp ro
   expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
 });
 
-it("finds a child when an agent root contains over 10,000 unrelated files", () => {
+it("counts session candidates, not unrelated files, toward the discovery limit", () => {
   const f = fixture(), dir = join(f.root, "subagent-sessions", RUN);
   mkdirSync(dir, { recursive: true });
   const child = join(dir, `${RUN}.jsonl`);
   writeFileSync(child, `${f.header("child")}\n`);
-  for (let i = 0; i < 10001; i++) writeFileSync(join(f.root, `output-${i}.txt`), "");
-  const part = f.collect();
-  expect(part.headers).toEqual([expect.objectContaining({ path: child })]);
+  for (let i = 0; i < 4; i++) writeFileSync(join(f.root, `session-${i}.jsonl`), `${f.header(`session-${i}`)}\n`);
+  for (let i = 0; i < 30; i++) writeFileSync(join(f.root, `output-${i}.jsonl`), '{"t":1.5,"line":"output"}\n');
+  const part = f.collect(5);
+  expect(part.headers).toHaveLength(5);
+  expect(part.headers).toEqual(expect.arrayContaining([expect.objectContaining({ path: child })]));
+  expect(part.transcriptDiscovery?.skippedNonSessions).toBe(30);
   expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
-});
-
-it("collects and inspects more than 10,000 valid Pi sessions", () => {
-  const f = fixture(), sessions = join(f.global.root, "sessions"), project = join(sessions, "project");
-  mkdirSync(project, { recursive: true });
-  f.source.transcriptRoots = [sessions];
-  for (let i = 0; i < 10001; i++) {
-    writeFileSync(join(project, `2026-01-01T00-00-00-000Z_session-${i}.jsonl`), `${f.header(`session-${i}`)}\n`);
-  }
-  const part = f.collect();
-  expect(part.headers).toHaveLength(10001);
-  expect(part.headers).toEqual(expect.arrayContaining([expect.objectContaining({ id: "session-10000" })]));
-  expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
-  const digest = createHash("sha256").update(`${canonicalScopedJson(part)}\n`).digest("hex");
-  const bundle = { version: 1, cohort: "fixture", parts: [{ sha256: digest, content: part }], writers: [], stores: [], holders: [], resolutions: [] };
-  const path = join(f.outside, "bundle.json");
-  writeFileSync(path, JSON.stringify(bundle), { mode: 0o600 });
-  expect(inspectBundleFile(path).verdicts).toEqual([expect.objectContaining({ file: join(f.global.root, "spider.db") })]);
+  writeFileSync(join(f.root, "session-extra.jsonl"), `${f.header("extra")}\n`);
+  const over = f.collect(5);
+  expect(over.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-root-unreadable", detail: "Transcript discovery limit exceeded" })]));
 });
 
 it("does not follow a foreign placement even if it names local history", () => {

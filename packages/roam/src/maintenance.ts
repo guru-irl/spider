@@ -1,5 +1,5 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { unlink } from "node:fs/promises";
+import { rename, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
@@ -24,51 +24,65 @@ function validateRun(run: string): void {
   if (typeof run !== "string" || !runId.test(run)) throw new Error("Invalid maintenance run");
 }
 
-export function readPause(root: string): Pause | null {
-  const value = readPrivateProvisionJson(join(directory(root), "maintenance.json"), 1024);
-  if (value === undefined) return null;
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join(",") !== "run,version") throw new Error("Invalid maintenance state");
-  const state = value as Record<string, unknown>;
-  if (state.version !== 1 || typeof state.run !== "string" || !runId.test(state.run)) throw new Error("Invalid maintenance state");
-  return { version: 1, run: state.run };
+/** Null means verified absence; unreadable state stays closed. */
+export function readPause(root: string): Pause | { closed: true } | null {
+  try {
+    const value = readPrivateProvisionJson(join(directory(root), "maintenance.json"), 1024);
+    if (value === undefined) { directory(root); return null; }
+    if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join(",") !== "run,version") throw new Error("Invalid maintenance state");
+    const state = value as Record<string, unknown>;
+    if (state.version !== 1 || typeof state.run !== "string" || !runId.test(state.run)) throw new Error("Invalid maintenance state");
+    return { version: 1, run: state.run };
+  } catch { return { closed: true }; }
+}
+
+function readablePause(root: string): Pause | null {
+  const pause = readPause(root);
+  if (pause && "closed" in pause) throw new Error("Maintenance state unreadable");
+  return pause;
 }
 
 function locked<T>(root: string, work: () => Promise<T>): Promise<T> {
   return withProcessLock(directory(root), key, work, { timeoutMs: 5000 });
 }
 
-export async function beginPause(root: string, run: string): Promise<Pause> {
+/** Re-read and retry an unconfirmed pause before stopping agents. */
+export async function beginPause(root: string, run: string): Promise<Pause & { status: "paused" | "paused-unconfirmed" }> {
   validateRun(run);
   return locked(root, async () => {
-    const current = readPause(root);
+    const current = readablePause(root);
     if (current && current.run !== run) throw new Error("Maintenance owned by another run");
     const pause: Pause = current ?? { version: 1, run };
-    if (!current) await writePrivateJson(join(directory(root), "maintenance.json"), pause);
-    else await syncStateDirectory(directory(root));
-    return pause;
+    let published = current !== null;
+    try {
+      if (current) await syncStateDirectory(directory(root));
+      else await writePrivateJson(join(directory(root), "maintenance.json"), pause, async (source, target) => {
+        await rename(source, target); published = true;
+      });
+    } catch (error) {
+      if (!published) throw error;
+      return { ...pause, status: "paused-unconfirmed" };
+    }
+    return { ...pause, status: "paused" };
   });
 }
 
-export async function endPause(root: string, run: string): Promise<void> {
+export async function endPause(root: string, run: string): Promise<"released" | "released-unconfirmed"> {
   validateRun(run);
-  await locked(root, async () => {
-    const current = readPause(root);
-    if (!current || current.run !== run) throw new Error("Maintenance run does not own pause");
-    const dir = directory(root), file = join(dir, "maintenance.json");
-    await unlink(file);
-    try { await syncStateDirectory(dir); }
-    catch (error) {
-      // Removal was visible but not confirmed durable. Re-publish before unlocking.
-      try { await writePrivateJson(file, current); }
-      catch (restoreError) { throw new AggregateError([error, restoreError], "Maintenance pause restoration failed"); }
-      throw error;
-    }
+  return locked(root, async () => {
+    const current = readablePause(root);
+    if (!current) return "released";
+    if (current.run !== run) throw new Error("Maintenance run does not own pause");
+    const dir = directory(root);
+    await unlink(join(dir, "maintenance.json"));
+    try { await syncStateDirectory(dir); return "released"; }
+    catch { return "released-unconfirmed"; }
   });
 }
 
 export async function withAdmission<T>(root: string, start: () => Promise<T>): Promise<{ admitted: true; value: T } | { admitted: false; run: string }> {
   return locked(root, async () => {
-    const pause = readPause(root);
+    const pause = readablePause(root);
     return pause ? { admitted: false, run: pause.run } : { admitted: true, value: await start() };
   });
 }

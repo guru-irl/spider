@@ -1,4 +1,4 @@
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -30,19 +30,21 @@ function fixture(durable = false): string {
   }
   return root;
 }
-
 it("serializes competing runs and lets only the owner release the pause", async () => {
   const root = fixture();
+  for (const run of ["", "run-a", runA.toUpperCase(), `${runA}\n`]) await expect(beginPause(root, run)).rejects.toThrow();
   const results = await Promise.allSettled([beginPause(root, runA), beginPause(root, runB)]);
   const winners = results.filter(result => result.status === "fulfilled");
   expect(winners).toHaveLength(1);
-  const pause = readPause(root)!;
+  const pause = readPause(root);
+  if (!pause || !("run" in pause)) throw new Error("Expected a readable pause");
   expect([runA, runB]).toContain(pause.run);
-  await expect(beginPause(root, pause.run)).resolves.toEqual(pause);
+  await expect(beginPause(root, pause.run)).resolves.toEqual({ ...pause, status: "paused" });
   await expect(endPause(root, pause.run === runA ? runB : runA)).rejects.toThrow();
   expect(readPause(root)).toEqual(pause);
   await endPause(root, pause.run);
   expect(readPause(root)).toBeNull();
+  await expect(withAdmission(root, async () => { throw new Error("startup failed"); })).rejects.toThrow("startup failed");
 });
 
 function deferred() {
@@ -50,7 +52,6 @@ function deferred() {
   const promise = new Promise<void>(resolve => { release = resolve; });
   return { promise, release };
 }
-
 it("denies paused initialization and releases the lock before a service parks", async () => {
   const root = fixture(), stopped = deferred();
   let starts = 0;
@@ -103,33 +104,31 @@ it("reobserves the same run after publication succeeds but its reply is lost", a
   spy.mockRestore(); syncBuiltinESMExports();
   expect(readPause(root)).toEqual({ version: 1, run: runA });
   await expect(beginPause(root, runB)).rejects.toThrow();
-  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA });
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
 });
 
 it.each([
-  ["invalid JSON", "not json"],
-  ["wrong version", JSON.stringify({ version: 2, run: runA })],
-  ["invalid run", JSON.stringify({ version: 1, run: "not-a-uuid" })],
-  ["extra fields", JSON.stringify({ version: 1, run: runA, extra: true })],
+  ["invalid JSON", "not json"], ["wrong version", JSON.stringify({ version: 2, run: runA })],
+  ["invalid run", JSON.stringify({ version: 1, run: "not-a-uuid" })], ["extra fields", JSON.stringify({ version: 1, run: runA, extra: true })],
 ])("refuses initialization for %s", async (_label, data) => {
   const root = fixture();
   writeFileSync(join(root, "roam", "maintenance.json"), data, { mode: 0o600, flag: "wx" });
   let starts = 0;
-  expect(() => readPause(root)).toThrow();
+  expect(readPause(root)).toEqual({ closed: true });
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
   await expect(beginPause(root, runA)).rejects.toThrow();
   await expect(endPause(root, runA)).rejects.toThrow();
   expect(starts).toBe(0);
 });
 
-it.each(["symlink", "hard link", "public mode"])("does not admit an unsafe %s marker", async kind => {
+it.each(["symlink", "dangling symlink", "hard link", "public mode"])("does not admit an unsafe %s marker", async kind => {
   const root = fixture(), marker = join(root, "roam", "maintenance.json"), other = join(root, "other");
   writeFileSync(other, JSON.stringify({ version: 1, run: runA }), { mode: 0o600, flag: "wx" });
-  if (kind === "symlink") symlinkSync(other, marker);
+  if (kind === "symlink" || kind === "dangling symlink") symlinkSync(kind === "symlink" ? other : join(root, "missing"), marker);
   else if (kind === "hard link") linkSync(other, marker);
   else { writeFileSync(marker, JSON.stringify({ version: 1, run: runA }), { mode: 0o600 }); chmodSync(marker, 0o644); }
   let starts = 0;
-  expect(() => readPause(root)).toThrow();
+  expect(readPause(root)).toEqual({ closed: true });
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
   expect(starts).toBe(0);
 });
@@ -139,22 +138,32 @@ it("does not admit an unsafe roaming root or lock directory", async () => {
   mkdirSync(other, { mode: 0o700 });
   rmSync(roam, { recursive: true }); symlinkSync(other, roam);
   let starts = 0;
-  expect(() => readPause(root)).toThrow();
+  expect(readPause(root)).toEqual({ closed: true });
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
-  rmSync(roam); mkdirSync(roam, { mode: 0o700 }); symlinkSync(other, join(roam, "locks"));
+  rmSync(roam); mkdirSync(roam, { mode: 0o700 }); await beginPause(root, runA);
+  rmSync(join(roam, "locks"), { recursive: true }); symlinkSync(other, join(roam, "locks"));
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
   await expect(beginPause(root, runA)).rejects.toThrow();
-  expect(readPause(root)).toBeNull();
+  await expect(endPause(root, runA)).rejects.toThrow();
+  expect(readPause(root)).toEqual({ version: 1, run: runA });
   expect(starts).toBe(0);
+  chmodSync(root, 0o777);
+  expect(readPause(root)).toEqual({ closed: true });
+  await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
 });
 
-it("refuses a global root that another user can replace", async () => {
-  const root = fixture();
-  chmodSync(root, 0o777);
-  let starts = 0;
-  expect(() => readPause(root)).toThrow();
-  await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
-  expect(starts).toBe(0);
+it("reports an unconfirmed pause after publication if directory sync fails", async () => {
+  const root = fixture(true), dir = join(root, "roam"), open = fsPromises.open; let failFile = true;
+  const spy = vi.spyOn(fsPromises, "open").mockImplementation(async (path, flags, mode) => {
+    const handle = await open(path, flags, mode);
+    if ((failFile && typeof path === "string" && path.startsWith(join(dir, "maintenance.json."))) || (!failFile && path === dir)) handle.sync = async () => { throw new Error("sync failed"); };
+    return handle;
+  });
+  syncBuiltinESMExports(); await expect(beginPause(root, runA)).rejects.toThrow("sync failed"); expect(readPause(root)).toBeNull(); failFile = false;
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused-unconfirmed" });
+  expect(readPause(root)).toEqual({ version: 1, run: runA });
+  spy.mockRestore(); syncBuiltinESMExports();
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
 });
 
 it("holds without authorization when initialization exceeds the lock deadline", async () => {
@@ -168,40 +177,36 @@ it("holds without authorization when initialization exceeds the lock deadline", 
     await rejected;
     expect(readPause(root)).toBeNull();
   } finally { vi.useRealTimers(); finish.release(); await started.catch(() => {}); }
-  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA });
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
 });
 
-it("rejects malformed run IDs without changing an open fence", async () => {
-  const root = fixture();
-  for (const run of ["", "run-a", runA.toUpperCase(), `${runA}\n`]) {
-    await expect(beginPause(root, run)).rejects.toThrow();
-    await expect(endPause(root, run)).rejects.toThrow();
-  }
-  expect(readPause(root)).toBeNull();
-});
-
-it("releases admission after initialization fails", async () => {
-  const root = fixture();
-  await expect(withAdmission(root, async () => { throw new Error("startup failed"); })).rejects.toThrow("startup failed");
-  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA });
-});
-
-it("does not clear an existing pause when its lock becomes unsafe", async () => {
-  const root = fixture(), roam = join(root, "roam"), other = join(root, "other");
+it("holds on unlink failure and never restores after failed release sync", async () => {
+  const root = fixture(true), marker = join(root, "roam", "maintenance.json"), unlink = fsPromises.unlink;
   await beginPause(root, runA);
-  mkdirSync(other, { mode: 0o700 });
-  rmSync(join(roam, "locks"), { recursive: true }); symlinkSync(other, join(roam, "locks"));
-  await expect(endPause(root, runA)).rejects.toThrow();
-  await expect(beginPause(root, runA)).rejects.toThrow();
+  const deny = vi.spyOn(fsPromises, "unlink").mockImplementation(async path => { if (path === marker) throw new Error("unlink failed"); return unlink(path); });
+  syncBuiltinESMExports();
+  await expect(endPause(root, runA)).rejects.toThrow("unlink failed");
   expect(readPause(root)).toEqual({ version: 1, run: runA });
+  deny.mockRestore(); syncBuiltinESMExports();
+  const open = fsPromises.open; let restores = 0;
+  vi.spyOn(fsPromises, "open").mockImplementation(async (path, flags, mode) => {
+    if (typeof path === "string" && path.startsWith(marker + ".")) { restores++; throw new Error("restore attempted"); } return open(path, flags, mode);
+  });
+  syncBuiltinESMExports();
+  vi.spyOn(registry, "syncStateDirectory").mockRejectedValueOnce(new Error("sync failed"));
+  await expect(endPause(root, runA)).resolves.toBe("released-unconfirmed");
+  expect(readPause(root)).toBeNull(); expect(restores).toBe(0);
+  await expect(endPause(root, runA)).resolves.toBe("released");
 });
 
-it("keeps the fence when clearing cannot sync the directory", async () => {
-  const root = fixture();
-  await beginPause(root, runA);
-  const spy = vi.spyOn(registry, "syncStateDirectory").mockRejectedValueOnce(new Error("sync failed"));
-  await expect(endPause(root, runA)).rejects.toThrow("sync failed");
-  spy.mockRestore();
-  expect(readPause(root)).toEqual({ version: 1, run: runA });
-  expect(await withAdmission(root, async () => "unsafe")).toEqual({ admitted: false, run: runA });
+it.each(["EACCES", "EIO"])("reports a closed fence on %s", async code => {
+  const root = fixture(), marker = join(root, "roam", "maintenance.json");
+  const open = fs.openSync;
+  vi.spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+    if (path === marker) throw Object.assign(new Error("denied"), { code });
+    return open(path, flags, mode);
+  });
+  syncBuiltinESMExports();
+  expect(readPause(root)).toEqual({ closed: true });
+  await expect(withAdmission(root, async () => "unsafe")).rejects.toThrow();
 });

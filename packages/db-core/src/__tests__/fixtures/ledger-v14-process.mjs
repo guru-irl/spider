@@ -277,6 +277,7 @@ if (mode === "probe") {
         const changes = await validateBatch(upload, { storeKey, senderMachine, senderStream, now: Date.now(), peerToHub: true });
         assert.equal(applyBatch(source, changes, options).through, after + 1);
         await forward(expected, "memory", expected + 1);
+        if (mode === "globalOnly") await send(target, source, () => null);
         assert.equal(source.prepare("SELECT content FROM global_memory").pluck().get(), "Shared note");
       }
     } finally { source?.close(); target?.close(); extra?.close(); }

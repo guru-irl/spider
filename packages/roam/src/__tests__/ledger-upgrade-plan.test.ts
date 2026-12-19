@@ -1136,6 +1136,28 @@ it("plans and confirms a global-only peer that uploaded memory without downloadi
   expect(applied.code, applied.err).toBe(0);
 });
 
+it.each(["missing upload receipt", "unproved partial download", "missing holder receipt"] as const)(
+  "refuses global-only peer evidence with %s", problem => {
+    const f = roamingInput("globalOnly"), third = f.sources[2].machine;
+    const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+    const hubStream = hub.prepare("SELECT stream_id FROM roam_meta").pluck().get();
+    if (problem === "missing upload receipt") {
+      expect(hub.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(third).changes).toBe(1);
+    }
+    hub.close();
+    if (problem !== "missing upload receipt") {
+      const target = openDb(join(f.sources[problem === "unproved partial download" ? 2 : 1].globalRoot, "spider.db"), { fileMustExist: true });
+      try {
+        if (problem === "unproved partial download") target.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,1)").run(HUB, hubStream);
+        else expect(target.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(HUB).changes).toBeGreaterThan(0);
+      } finally { target.close(); }
+    }
+    const { plan, manifest, output } = fixture("first", f);
+    const planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])).toThrow("Incomplete delivery");
+  });
+
 it("converts open work without changing peer memory, its history or local repo memory", () => {
   const { plan, apply, global, local, f } = fixture("memory");
   const snapshot = (schema: number) => {

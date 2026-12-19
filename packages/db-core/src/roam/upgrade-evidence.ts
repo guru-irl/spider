@@ -144,7 +144,7 @@ function receiptMatches(file: LegacyInventory, records: StoredRecord[], receipt:
   return hash.digest("hex") === receipt.sha256;
 }
 
-function direction(from: LegacyInventory, to: LegacyInventory, records: StoredRecord[], destination: StoredRecord[]): SlotGap[] {
+function direction(from: LegacyInventory, to: LegacyInventory, records: StoredRecord[], destination: StoredRecord[], allowTail = false): SlotGap[] {
   const sender = from.machine!;
   const matches = (row: Record<string, unknown>) => row.peer_machine === sender && row.peer_stream === from.stream;
   const cursors = to.tables.roam_cursors?.rows.filter(matches);
@@ -163,7 +163,7 @@ function direction(from: LegacyInventory, to: LegacyInventory, records: StoredRe
   const gaps: SlotGap[] = [];
   for (const record of records) {
     const { seq, changeId, entity } = record;
-    if (seq > cursor) { gaps.push({ sender, seq, reason: "tail" }); continue; }
+    if (seq > cursor) { if (!allowTail) gaps.push({ sender, seq, reason: "tail" }); continue; }
     const alias = changeId.startsWith(MEMORY_REPLAY_PREFIX) ? changeId.slice(MEMORY_REPLAY_PREFIX.length) : MEMORY_REPLAY_PREFIX + changeId;
     const other = installed.get(changeId) ?? (sameMemoryVersion(entity, changeId, alias) ? installed.get(alias) : undefined);
     if (!other || scopedChangeDigest({ ...other, changeId }) !== scopedChangeDigest(record)) gaps.push({ sender, seq, reason: "skip" });
@@ -171,11 +171,11 @@ function direction(from: LegacyInventory, to: LegacyInventory, records: StoredRe
   return gaps;
 }
 
-export function checkDelivery(a: LegacyInventory, b: LegacyInventory): SlotGap[] {
+export function checkDelivery(a: LegacyInventory, b: LegacyInventory, allowFirstTail = false): SlotGap[] {
   try {
     if (a.storeKey !== b.storeKey || a.machine === b.machine) throw new Error("Different stores");
     const left = originalChanges(a), right = originalChanges(b);
-    return [...direction(a, b, left, right), ...direction(b, a, right, left)];
+    return [...direction(a, b, left, right, allowFirstTail), ...direction(b, a, right, left)];
   } catch { return [{ sender: a.machine ?? "unknown", seq: 0, reason: "stream" }]; }
 }
 
@@ -439,7 +439,11 @@ function checkWriters(files: readonly CollectedFile[], facts: ReplayedCut): Pin[
   if (facts.hub) {
     for (const { inventory: file } of files) {
       const central = unique(files.filter(f => f.machine === facts.hub && f.inventory.storeKey === file.storeKey), "hub store").inventory;
-      if (central !== file && checkDelivery(central, file).length) throw new Error("Incomplete delivery");
+      // A peer collected only for shared-memory origins and receipts need not
+      // have downloaded the hub's global tail. Still prove its upload and any
+      // prefix it did receive; actual worktree holders must be fully synced.
+      const originOnly = file.scope === "global" && !files.some(f => f.machine === file.machine && f.inventory.scope === "worktree");
+      if (central !== file && checkDelivery(central, file, originOnly).length) throw new Error("Incomplete delivery");
       for (const record of originalChanges(file)) {
         const author = unique(pins.filter(p => p.key === file.storeKey && p.machine === record.clock.machine), "original writer");
         if (author.stream !== record.clock.stream) throw new Error("Wrong original writer stream");

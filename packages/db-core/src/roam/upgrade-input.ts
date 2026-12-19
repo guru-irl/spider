@@ -39,7 +39,7 @@ export type StoreEvidence = {
     machine: string;
     sources: { machine: string; globalRoot: string };
     files: { path: string; scope: Scope | "unknown"; project: string | null; kind: "present" | "missing" | "refused";
-      expectedKeys?: string[]; projectIdentity?: { path: string; dev: string; ino: string }; inventory?: LegacyInventory; errors: HistoryIssue[] }[];
+      expectedKeys?: string[]; projectIdentity?: { path: string; dev: string; ino: string }; cutoverDigest?: string; inventory?: LegacyInventory; errors: HistoryIssue[] }[];
     catalog: { path: string; sha256: string; tables: HistoryTables } | null;
     journal: { path: string; sha256: string; tables: HistoryTables } | null;
     machineDirectory: { path: string; kind: "missing" | "present" | "refused"; entries?: string[]; sha256?: string };
@@ -139,6 +139,75 @@ function completeHistoryInventory(inventory: LegacyInventory, scope: Scope, mach
     (meta[0].roamable === 1 && meta[0].problem === null || nativeDuplicateQuarantine(inventory)) &&
     Number.isSafeInteger(meta[0].hlc_ms) && Number.isSafeInteger(meta[0].hlc_count) &&
     typeof meta[0].hlc_ms === "number" && meta[0].hlc_ms >= 0 && typeof meta[0].hlc_count === "number" && meta[0].hlc_count >= 0;
+}
+
+type RetiredSourcePart = Pick<StoreEvidence["part"], "machine" | "sources" | "files" | "catalog">;
+type RetiredSourceFile = RetiredSourcePart["files"][number];
+
+/** A retired native copy remains evidence, but is never a second writable store. */
+export function retiredNativeCopy(part: RetiredSourcePart, source: RetiredSourceFile): boolean {
+  try {
+    const old = source.inventory, key = old?.storeKey, directory = join(part.sources.globalRoot, "roam", "stores");
+    if (!old || source.kind !== "present" || (source.scope !== "worktree" && source.scope !== "repo") ||
+        !key || containsPath(directory, source.path) || old.file.path !== source.path ||
+        source.errors.some(issue => issue.code !== "alias-different-identity") ||
+        !completeHistoryInventory(old, source.scope, part.machine)) return false;
+    const links = part.catalog?.tables.roam_store_links?.rows.filter(link => link.store_key === key) ?? [];
+    if (links.length !== 1) return false;
+    const link = links[0], expected = join(directory, `${createHash("sha256").update(key).digest("hex")}.db`);
+    if (link.storage !== "private" || link.file !== expected || link.machine_id !== part.machine || link.stream_id !== old.stream ||
+        typeof link.dev !== "string" || typeof link.ino !== "string") return false;
+    const targets = part.files.filter(file => file.path === expected), target = targets[0], current = target?.inventory;
+    const unrelatedErrors = ["alias-different-identity", "child-evidence", "not-declared", "repo-location-unproved", "unverified-project"];
+    if (targets.length !== 1 || !current || target.kind !== "present" || target.scope !== source.scope ||
+        target.errors.some(issue => !unrelatedErrors.includes(issue.code)) || current.file.path !== target.path ||
+        current.file.instance === old.file.instance || current.file.dev !== link.dev || current.file.ino !== link.ino ||
+        typeof source.cutoverDigest !== "string" || !/^[0-9a-f]{64}$/.test(source.cutoverDigest) ||
+        source.cutoverDigest !== target.cutoverDigest || current.storeKey !== key || current.stream !== old.stream ||
+        !completeHistoryInventory(current, source.scope, part.machine)) return false;
+    // Equal heads alone do not prove equal changes or unlogged legacy rows.
+    const changes = old.tables.roam_changes!.rows;
+    if (changes.some((row, index) => typeof row.seq !== "number" || !Number.isSafeInteger(row.seq) || row.seq < 0 ||
+        index > 0 && (typeof changes[index - 1].seq !== "number" || (changes[index - 1].seq as number) >= row.seq)) ||
+        old.head !== (changes.length ? changes[changes.length - 1].seq : 0)) return false;
+    if (old.head !== current.head || Object.keys(old.tables).length !== Object.keys(current.tables).length ||
+        Object.keys(old.tables).some(name => name !== "roam_cursors" &&
+          canonicalScopedJson(old.tables[name]) !== canonicalScopedJson(current.tables[name]))) return false;
+    const cursors = (inventory: LegacyInventory) => inventory.tables.roam_cursors!.rows;
+    const fence = (inventory: LegacyInventory) => cursors(inventory).filter(row => row.peer_machine === "" && row.peer_stream === "mapping-fence");
+    if (fence(old).length !== 1 || fence(current).length !== 0) return false;
+    const local = (inventory: LegacyInventory, kind: string): unknown => {
+      const prefix = `spider-local:${kind}:`, found: unknown[] = [];
+      for (const cursor of cursors(inventory)) {
+        if (cursor.peer_machine !== "" || typeof cursor.peer_stream !== "string" || !cursor.peer_stream.startsWith(prefix)) continue;
+        const value: unknown = parseRoamJson(cursor.peer_stream.slice(prefix.length));
+        if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== "string") throw new Error("Invalid cutover record");
+        if (value[0] === key) found.push(value[1]);
+      }
+      if (found.length !== 1) throw new Error("Missing or ambiguous cutover record");
+      return found[0];
+    };
+    const hint = local(old, "mapping-fence-target"), receipt = local(current, "context-cutover-source");
+    const ownRecord = (row: Record<string, unknown>, kind: string): boolean => {
+      const prefix = `spider-local:${kind}:`;
+      if (row.peer_machine !== "" || typeof row.peer_stream !== "string" || !row.peer_stream.startsWith(prefix)) return false;
+      const value: unknown = parseRoamJson(row.peer_stream.slice(prefix.length));
+      return Array.isArray(value) && value.length === 2 && value[0] === key;
+    };
+    const previousCursors = cursors(old).filter(row => !(row.peer_machine === "" && row.peer_stream === "mapping-fence") &&
+      !ownRecord(row, "mapping-fence-target"));
+    const currentCursors = cursors(current).filter(row => !ownRecord(row, "context-cutover-source"));
+    if (canonicalScopedJson(previousCursors) !== canonicalScopedJson(currentCursors)) return false;
+    if (!isRecord(hint) || hint.file !== target.path || hint.device !== current.file.dev || hint.inode !== current.file.ino ||
+        hint.clearOnCancel !== false || !isRecord(receipt) || !isRecord(receipt.source) ||
+        typeof receipt.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(receipt.sha256)) return false;
+    const saved = receipt.source;
+    if (saved.key !== key || saved.file !== source.path || saved.storage !== "native" || saved.machineId !== part.machine ||
+        saved.streamId !== old.stream || saved.dev !== old.file.dev || saved.ino !== old.file.ino) return false;
+    if (receipt.copy !== undefined && (!isRecord(receipt.copy) || receipt.copy.dev !== current.file.dev ||
+        receipt.copy.ino !== current.file.ino || receipt.copy.birthtimeNs !== current.file.birthtimeNs)) return false;
+    return true;
+  } catch { return false; }
 }
 
 function hasUnprovedHistory(inventory: LegacyInventory, machine: string): boolean {
@@ -861,6 +930,7 @@ export type FileVerdict = {
   scope: Scope | "unknown";
   impact: {
     fileId: string | null;
+    retired?: true;
     kind: "present" | "missing" | "refused";
     storeKey: string | null;
     fileIssues: string[];
@@ -886,6 +956,17 @@ export type FileVerdict = {
 
 type ReplayFile = ReplayPart["files"][number];
 type ReplayOrigin = CohortEvidence["parts"][number];
+function cutoverOriginal(part: ReplayPart, target: ReplayFile): ReplayFile | undefined {
+  if (!target.project || !target.projectIdentity || !target.inventory?.storeKey) return undefined;
+  const key = target.inventory.storeKey;
+  const linked = part.catalog?.tables.roam_store_links?.rows.filter(row => row.store_key === key && row.file === target.path) ?? [];
+  if (linked.length !== 1 || (part.catalog?.tables.roam_folder_associations?.rows ?? []).some(row =>
+    row.path === target.project && row.worktree_key !== key)) return undefined;
+  const originals = part.files.filter(file => file.project === target.project && file.projectIdentity &&
+    canonicalScopedJson(file.projectIdentity) === canonicalScopedJson(target.projectIdentity) &&
+    file.inventory?.storeKey === key && retiredNativeCopy(part, file));
+  return originals.length === 1 ? originals[0] : undefined;
+}
 const replayRows = (file: ReplayFile, name: string): Record<string, unknown>[] => {
   const table = file.inventory?.tables[name];
   if (!table || !Array.isArray(table.rows)) throw new Error(`Missing ${name} evidence`);
@@ -940,10 +1021,10 @@ function associatedRepo(part: ReplayPart, work: ReplayFile): ReplayFile | undefi
   if (folders.length !== 1 || folders[0].worktree_key !== key || folders[0].repo_key !== repoKey || !matches(folders[0], project)) return fail();
   const linked = (store: string, scope: "worktree" | "repo") => {
     const path = storage === "private" ? join(directory, `${createHash("sha256").update(store).digest("hex")}.db`)
-      : part.files.find(file => file.inventory?.storeKey === store)?.path;
+      : part.files.find(file => file.inventory?.storeKey === store && !retiredNativeCopy(part, file))?.path;
     if (!path || containsPath(directory, path) !== (storage === "private")) return fail();
     const links = tables.roam_store_links?.rows.filter(row => row.store_key === store || row.file === path) ?? [];
-    const files = part.files.filter(file => file.path === path || file.inventory?.storeKey === store);
+    const files = part.files.filter(file => !retiredNativeCopy(part, file) && (file.path === path || file.inventory?.storeKey === store));
     const link = links[0], file = files[0], inventory = file?.inventory;
     if (links.length !== 1 || link.store_key !== store || link.file !== path || link.storage !== storage ||
         link.machine_id !== part.machine || files.length !== 1 || file.path !== path || file.scope !== scope ||
@@ -967,7 +1048,7 @@ function placementCwd(part: ReplayPart, work: ReplayFile, repo: ReplayFile | und
 }
 
 function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { root: string; file: ReplayFile } {
-  const worktrees = part.files.filter(file => file.scope === "worktree" && file.kind === "present" && file.inventory);
+  const worktrees = part.files.filter(file => file.scope === "worktree" && file.kind === "present" && file.inventory && !retiredNativeCopy(part, file));
   const located = new Map<string, { store: string; row: SessionRow; file: ReplayFile }[]>();
   for (const file of worktrees) {
     for (const row of replayRows(file, "sessions")) {
@@ -1008,8 +1089,8 @@ function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { ro
       const header = matchingHeaders[0], name = basename(header.path), fork = name.endsWith(`_${run.id}.jsonl`);
       if (name !== `${run.id}.jsonl` && !(fork && /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(name.slice(0, -(`_${run.id}.jsonl`.length)))) ||
           fork && header.id !== run.id || header.id !== binding.child || header.version !== 3) throw new Error("Conflicting child header");
-      const child = lookup(binding.child);
-      const registered = (part.catalog?.tables.projects?.rows ?? []).filter(row => row.db_path === child.file.path &&
+      const child = lookup(binding.child), original = cutoverOriginal(part, child.file);
+      const registered = (part.catalog?.tables.projects?.rows ?? []).filter(row => row.db_path === (original?.path ?? child.file.path) &&
         row.project_key === child.file.project && (row.project_key === header.cwd || row.real_path === header.cwd));
       if (child.store !== binding.childStore || child.row.origin_machine !== part.machine || registered.length !== 1) {
         throw new Error("Unproved child store");
@@ -1246,7 +1327,8 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
   const members = holder[0].parts.map(digest => {
     const matches = e.parts.filter(item => item.sha256 === digest);
     if (matches.length !== 1) throw new Error("Missing holder part");
-    const worktrees = matches[0].content.files.filter(item => item.scope === "worktree" && item.inventory?.storeKey === key);
+    const worktrees = matches[0].content.files.filter(item => item.scope === "worktree" && item.inventory?.storeKey === key &&
+      !retiredNativeCopy(matches[0].content, item));
     const globals = matches[0].content.files.filter(item => item.path === join(matches[0].content.sources.globalRoot, "spider.db"));
     if (worktrees.length !== 1 || globals.length !== 1) throw new Error("Missing holder stores");
     const part = matches[0].content, work = worktrees[0], global = globals[0];
@@ -1268,15 +1350,15 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
     if (linked && part.machine !== hub[0].content.machine) return { origin: matches[0], file: work, global, linked, repo: linked };
     const registrations = (catalog.tables.projects?.rows ?? []).filter(row => row.project_key === work.project && row.db_path === work.path);
     if (registrations.length !== 1 || !work.project) throw new Error("Holder project registration is unproved");
-    const repos = part.files.filter(candidate => registeredRepo(part, registrations[0], candidate));
+    const repos = part.files.filter(candidate => !retiredNativeCopy(part, candidate) && registeredRepo(part, registrations[0], candidate));
     if (repos.length !== 1 || linked && linked !== repos[0]) throw new Error("Holder repository is unproved");
     return { origin: matches[0], file: work, global, linked, repo: repos[0] };
   });
   for (const member of members) for (const machine of configuredMachines(member.origin.content)) {
     const peer = e.parts.find(candidate => candidate.content.machine === machine);
     if (!peer || peer.content.errors.length || !peer.content.files.some(candidate => candidate.scope === "global" && candidate.kind === "present") ||
-        peer.content.files.some(candidate => candidate.kind !== "present" || candidate.errors.length ||
-          !e.stores.some(ref => ref.part === peer.sha256 && ref.file === candidate.path))) throw new Error("Configured peer evidence is incomplete");
+        peer.content.files.some(candidate => !e.stores.some(ref => ref.part === peer.sha256 && ref.file === candidate.path) ||
+          !retiredNativeCopy(peer.content, candidate) && (candidate.kind !== "present" || candidate.errors.length))) throw new Error("Configured peer evidence is incomplete");
   }
   const allFiles = members.flatMap(member => [{ origin: member.origin, file: member.file }, { origin: member.origin, file: member.global },
     { origin: member.origin, file: member.repo }]);
@@ -1286,7 +1368,7 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
   for (const peer of e.parts) {
     if (members.some(member => member.origin === peer)) continue;
     for (const file of peer.content.files) {
-      if (file.scope === "global" || file.scope === "repo" && file.inventory?.storeKey === repoKey) allFiles.push({ origin: peer, file });
+      if (!retiredNativeCopy(peer.content, file) && (file.scope === "global" || file.scope === "repo" && file.inventory?.storeKey === repoKey)) allFiles.push({ origin: peer, file });
     }
   }
   for (const { origin: owner, file: candidate } of allFiles) {
@@ -1471,7 +1553,8 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
     return registrations.filter(registration => registration.db_path === file.path && registration.project_key === file.project &&
       (registration.real_path === headers[0].cwd || registration.project_key === headers[0].cwd)).length === 1;
   }).map(row => String(row.id)).sort();
-  const all = e.parts.flatMap(item => item.content.files.map(candidate => ({ origin: item, file: candidate })));
+  const all = e.parts.flatMap(item => item.content.files.filter(candidate => !retiredNativeCopy(item.content, candidate))
+    .map(candidate => ({ origin: item, file: candidate })));
   const keys = (candidate: ReplayFile) => new Set([...(candidate.expectedKeys ?? []), ...(candidate.inventory?.storeKey ? [candidate.inventory.storeKey] : [])]);
   const ownKeys = keys(file);
   const related = (left: ReplayFile, right: ReplayFile) => [...keys(left)].some(key => keys(right).has(key));
@@ -1510,6 +1593,12 @@ export function verifyInputs(e: CohortEvidence, readDeparture?: ReadDeparture, i
     const base: FileVerdict = { machine: origin.content.machine, file: file.path, scope: file.scope, classification: "unknown",
       impact: impactFacts(e, origin, file), root: null, owner: null, sourceIds: [], unresolved: [], reasons: [],
       candidate: false, inputsExplained: null, slotsDelivered: null };
+    if (retiredNativeCopy(origin.content, file)) {
+      verdicts.push({ ...base, impact: { ...base.impact, retired: true, fileIssues: [], repoRows: 0, repoLayoutUnproved: false,
+        affectedCount: null, missingOrigins: [], unresolvedSessions: [], delayedRoots: [], dependentFiles: [] },
+        reasons: ["Verified retired native cutover source"] });
+      continue;
+    }
     if (file.scope !== "worktree" || file.kind !== "present" || !file.inventory) {
       verdicts.push({ ...base, unresolved: [file.kind === "present" ? "No worktree root in this file" : "File evidence unavailable"] });
       continue;
@@ -1606,7 +1695,8 @@ export function fileImpact(verdicts: FileVerdict[]): FileImpact[] {
     if (fact.repoLayoutUnproved) reasons.push("Repository todo layout is unproved.");
     const bad = fact.kind !== "present" || fact.fileIssues.length > 0 || fact.repoRows > 0 || fact.repoLayoutUnproved || first.scope === "worktree" &&
       (group.some(verdict => !verdict.candidate) || fact.missingOrigins.length > 0 || fact.unresolvedSessions.length > 0);
-    const status: FileImpact["status"] = bad ? "hold" : first.scope === "worktree" ? "candidate" : "context";
+    if (fact.retired) reasons.push("Verified retired native cutover source; preserve this file.");
+    const status: FileImpact["status"] = fact.retired ? "context" : bad ? "hold" : first.scope === "worktree" ? "candidate" : "context";
     const nextEvidence: string[] = [];
     if (status === "hold") {
       if (fact.missingOrigins.length) nextEvidence.push("Collect the missing origin and its named files.");

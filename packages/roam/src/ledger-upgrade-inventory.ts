@@ -6,9 +6,10 @@ import type Database from "better-sqlite3";
 import { openSqliteRaw, type Db } from "@spider/db-core";
 import { isRoamUuid, parseJournalJson, parseRoamJson } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { validUnicode } from "@spider/db-core/roam/hlc";
-import { collectChildBindings, fileImpact, inspectLegacyFile, verifyInputs, type ChildBinding, type CohortEvidence, type EvidenceReference, type LegacyInventory, type ReplayPart } from "@spider/db-core/roam/upgrade-input";
+import { collectChildBindings, fileImpact, inspectLegacyFile, retiredNativeCopy, verifyInputs, type ChildBinding, type CohortEvidence, type EvidenceReference, type LegacyInventory, type ReplayPart } from "@spider/db-core/roam/upgrade-input";
 import type { Scope } from "@spider/db-core/roam/types";
 import { parseConfig, withoutWorkspaceLimit } from "./config";
 import { parsePlacement } from "./relocate/journal";
@@ -40,7 +41,7 @@ export type SourceList = { version: 1; machine: string; globalRoot: string; proj
 type Issue = { code: string; path?: string; detail?: string };
 type FileEntry = { path: string; scope: Scope | "unknown"; project: string | null; origins: string[]; expectedKeys: string[];
   kind: "present" | "missing" | "refused"; inventory?: LegacyInventory;
-  projectIdentity?: { path: string; dev: string; ino: string };
+  projectIdentity?: { path: string; dev: string; ino: string }; cutoverDigest?: string;
   changeRefs?: { seq: number; changeId: string; row: number; sha256: string }[]; errors: Issue[] };
 type Header = { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string; contentSha256?: string };
 export type ManifestPart = { version: 1; cohort: string; machine: string; sources: SourceList; files: FileEntry[];
@@ -221,6 +222,64 @@ function snapshotTables(snapshot: DatabaseSnapshot, names?: readonly string[]): 
     if (db.pragma("quick_check", { simple: true }) !== "ok") throw new Error("Inconsistent SQLite snapshot");
     const tables = names ?? (db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[]).map(row => row.name);
     return tableSnapshot(db, tables);
+  } finally { db.close(); }
+}
+// The normal inventory intentionally projects only migration-relevant tables.
+// A retired-copy proof also needs to account for every other table without
+// retaining their contents. The input is a verified private snapshot.
+function cutoverDigest(snapshot: DatabaseSnapshot, key: string): string {
+  const db = openSnapshot(snapshot), digest = createHash("sha256").update("spider-cutover-content-v1\n");
+  try {
+    const schema = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Record<string, unknown>[];
+    digest.update(canonicalScopedJson(schema));
+    const tableList = db.prepare("PRAGMA table_list").all() as { schema: string; name: string; wr: number }[];
+    const tables = schema.filter(row => row.type === "table" && typeof row.name === "string").map(row => row.name as string);
+    const atom = (value: unknown): unknown => {
+      if (value === null) return ["null"];
+      if (typeof value === "bigint") return ["integer", String(value)];
+      if (typeof value === "number" && Number.isFinite(value)) return ["real", value];
+      if (typeof value === "string") return ["text", value];
+      if (Buffer.isBuffer(value)) return ["blob", value.toString("base64")];
+      throw new Error("Unsupported cutover table value");
+    };
+    for (const name of tables) {
+      const quoted = `"${name.replaceAll('"', '""')}"`;
+      const columnInfo = db.prepare(`PRAGMA table_info(${quoted})`).all() as { name: string; pk: number }[];
+      const columns = columnInfo.map(column => column.name);
+      const info = tableList.filter(table => table.schema === "main" && table.name === name);
+      if (info.length !== 1 || (info[0].wr !== 0 && info[0].wr !== 1)) throw new Error("Unknown cutover table layout");
+      const hasRowid = info[0].wr === 0;
+      const extended = db.prepare(`PRAGMA table_xinfo(${quoted})`).all() as { name: string }[];
+      const columnNames = new Set(extended.map(column => column.name.toLowerCase()));
+      const rowid = ["_rowid_", "rowid", "oid"].find(candidate => !columnNames.has(candidate));
+      if (hasRowid && !rowid) throw new Error("Hidden row identity is unavailable");
+      const primary = columnInfo.filter(column => column.pk > 0).sort((a, b) => a.pk - b.pk);
+      if (!hasRowid && !primary.length) throw new Error("Primary key is unavailable");
+      const sorted = hasRowid ? `"${rowid}"` : primary.map(column => `"${column.name.replaceAll('"', '""')}" COLLATE BINARY`).join(",");
+      const sql = `SELECT ${hasRowid ? `"${rowid}",` : ""}* FROM ${quoted} ORDER BY ${sorted}`;
+      digest.update(`${canonicalScopedJson({ name, columns, hasRowid })}\n`);
+      let count = 0;
+      for (const row of db.prepare(sql).safeIntegers().raw().iterate() as Iterable<unknown[]>) {
+        const offset = hasRowid ? 1 : 0;
+        const machine = row[offset + columns.indexOf("peer_machine")], stream = row[offset + columns.indexOf("peer_stream")];
+        if (name === "roam_cursors" && machine === "" && typeof stream === "string") {
+          if (stream === "mapping-fence") continue;
+          let omitted = false;
+          for (const kind of ["mapping-fence-target", "context-cutover-source"]) {
+            const prefix = `spider-local:${kind}:`;
+            if (!stream.startsWith(prefix)) continue;
+            const local: unknown = parseRoamJson(stream.slice(prefix.length));
+            if (!Array.isArray(local) || local.length !== 2 || typeof local[0] !== "string") throw new Error("Invalid cutover record");
+            if (local[0] === key) omitted = true;
+          }
+          if (omitted) continue;
+        }
+        digest.update(`${hash(canonicalScopedJson(row.map(atom)))}\n`);
+        count++;
+      }
+      digest.update(`${canonicalScopedJson({ count })}\n`);
+    }
+    return digest.digest("hex");
   } finally { db.close(); }
 }
 const CATALOG_TABLES = ["projects", "session_bindings", "roam_store_links", "roam_folder_associations", "roam_repo_maps", "roam_workspace_maps", "roam_locations", "session_homes", "roam_home_actions", "roam_cursors", "run_routes"];
@@ -588,13 +647,31 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     if (prior) { file.errors.push({ code: "duplicate-instance" }); prior.errors.push({ code: "duplicate-instance" }); }
     else instances.set(file.inventory.file.instance, file);
   }
-  const keyOwners = new Map<string, FileEntry>();
-  for (const file of fileList) if (file.inventory?.storeKey) {
-    const prior = keyOwners.get(file.inventory.storeKey);
-    if (prior && prior.inventory?.file.instance !== file.inventory.file.instance) {
-      file.errors.push({ code: "alias-different-identity" }); prior.errors.push({ code: "alias-different-identity" });
-    } else keyOwners.set(file.inventory.storeKey, file);
+  for (const link of catalog?.tables.roam_store_links?.rows ?? []) {
+    if (link.storage !== "private" || !text(link.store_key) || !absolute(link.file)) continue;
+    const target = fileList.find(file => file.path === link.file && file.inventory?.storeKey === link.store_key);
+    const candidates = fileList.filter(file => file.inventory?.storeKey === link.store_key && !inside(privateDir, file.path));
+    if (!target || !candidates.length) continue;
+    for (const file of [target, ...candidates]) {
+      const snapshot = snapshots.get(file.path);
+      if (!snapshot) continue;
+      try { file.cutoverDigest = cutoverDigest(snapshot, link.store_key); } catch { /* Incomplete comparison remains a hold. */ }
+    }
   }
+  const proofPart = { machine: sources.machine, sources, files: fileList, catalog };
+  const retired = (file: FileEntry) => retiredNativeCopy(proofPart, file);
+  const markAliases = () => {
+    const keyOwners = new Map<string, FileEntry>();
+    const flag = (file: FileEntry) => {
+      if (!file.errors.some(error => error.code === "alias-different-identity")) file.errors.push({ code: "alias-different-identity" });
+    };
+    for (const file of fileList) if (file.inventory?.storeKey && !retired(file)) {
+      const prior = keyOwners.get(file.inventory.storeKey);
+      if (prior && prior.inventory?.file.instance !== file.inventory.file.instance) { flag(file); flag(prior); }
+      else keyOwners.set(file.inventory.storeKey, file);
+    }
+  };
+  markAliases();
 
   for (const file of fileList) if (file.kind === "present" && file.scope === "worktree" && file.project && file.inventory) {
     const registrations = catalog?.tables.projects?.rows.filter(row => row.project_key === file.project && row.db_path === file.path &&
@@ -621,6 +698,25 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       }
     } catch { file.errors.push({ code: "unverified-project" }); }
   }
+  // Old box cutovers can precede folder associations. Their fenced source and
+  // published copy still identify the original project's child transcripts.
+  const cutoverOrigins = new Map<FileEntry, FileEntry>();
+  for (const source of fileList) {
+    if (source.scope !== "worktree" || !source.project || !source.projectIdentity || !retired(source)) continue;
+    const link = catalog?.tables.roam_store_links?.rows.find(row => row.store_key === source.inventory?.storeKey);
+    const target = fileList.find(file => file.path === link?.file);
+    if (!target || target.project || (catalog?.tables.roam_folder_associations?.rows ?? []).some(folder =>
+      folder.path === source.project && folder.worktree_key !== source.inventory?.storeKey)) continue;
+    const registration = catalog?.tables.projects?.rows.filter(row => row.project_key === source.project && row.db_path === source.path) ?? [];
+    if (registration.length !== 1) continue;
+    target.project = source.project;
+    target.projectIdentity = { ...source.projectIdentity };
+    const { digest: _digest, ...observed } = target.inventory!;
+    const withProject = { ...observed, nativeProject: source.project };
+    target.inventory = { ...withProject, digest: hash(canonicalScopedJson(withProject)) };
+    cutoverOrigins.set(target, source);
+  }
+  markAliases();
 
   const roamingDirectory = machineDirectory(join(sources.globalRoot, "roam"));
   if (roamingDirectory.kind === "refused") errors.push({ code: "machine-directory-unreadable", path: roamingDirectory.path });
@@ -771,18 +867,82 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       errors.push({ code: "unverified-session-binding", ...(text(row.session_id) ? { detail: row.session_id } : {}) });
     }
   }
+  // A box also seeds ordinary local Pi sessions, without a managed launch.
+  // Accept that origin only when the cold evidence excludes a prior move; this
+  // does not establish a home or grant migration authority.
+  const localOrigin = (row: Record<string, unknown>): boolean => {
+    if (!catalog || !journal || !text(row.session_id) || !absolute(row.file) || !absolute(row.cwd) || row.home_json !== null ||
+        typeof row.stores_json !== "string") return false;
+    const id = row.session_id;
+    const requiredCatalog = ["session_homes", "roam_home_actions", "roam_cursors"];
+    const requiredJournal = ["roam_operations", "roam_operation_actions", "roam_journal_sweep", "freeze_journal", "freeze_store_rosters"];
+    if (requiredCatalog.some(name => !catalog!.tables[name]) || requiredJournal.some(name => !journal!.tables[name]) ||
+        journal.tables.roam_journal_sweep!.rows.length) return false;
+    if (catalog.tables.session_homes!.rows.some(home => home.session_id === id) ||
+        catalog.tables.roam_home_actions!.rows.some(action => action.session_id === id)) return false;
+    const globalFile = fileList.find(file => file.path === global && file.kind === "present");
+    const changes = globalFile?.inventory?.tables.roam_changes, versions = globalFile?.inventory?.tables.roam_versions;
+    if (globalFile?.scope !== "global" || globalFile.errors.length || globalFile.inventory?.machine !== sources.machine ||
+        globalFile.inventory.storeKey !== "global" || !changes || !versions || [changes, versions].some(table => table.rows.some(change =>
+      change.entity === "session_homes" && change.row_key === id))) return false;
+    // Any saved session-specific local state other than a matching local-origin
+    // record is evidence to inspect, not proof of an untouched local launch.
+    for (const cursor of catalog.tables.roam_cursors!.rows) {
+      if (cursor.peer_machine !== "" || typeof cursor.peer_stream !== "string" || !cursor.peer_stream.includes(id)) continue;
+      const prefix = "spider-local:participant-origin:";
+      if (!cursor.peer_stream.startsWith(prefix)) return false;
+      try {
+        const value = json(Buffer.from(cursor.peer_stream.slice(prefix.length), "utf8"));
+        if (!Array.isArray(value) || value.length !== 2 || value[0] !== id || !record(value[1]) ||
+            value[1].kind !== "box-local" || value[1].machineId !== sources.machine || value[1].epoch !== 1 ||
+            value[1].file !== row.file || value[1].cwd !== row.cwd) return false;
+      } catch { return false; }
+    }
+    // A freeze is retained after completion; an operation or other journal
+    // record mentioning the session is also a reason not to infer no move.
+    if (Object.values(journal.tables).some(table => table?.rows.some(entry => canonicalScopedJson(entry).includes(id)))) return false;
+    const matches = headers.filter(header => header.id === id);
+    if (matches.length !== 1 || matches[0].path !== row.file || matches[0].cwd !== row.cwd || matches[0].version !== 3 ||
+        !sources.transcriptRoots.some(root => {
+          if (basename(root) !== "sessions" || !inside(root, row.file as string)) return false;
+          const parts = relative(root, row.file as string).split(sep), suffix = `_${id}.jsonl`;
+          return parts.length === 2 && parts[1].endsWith(suffix) &&
+            /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(parts[1].slice(0, -suffix.length));
+        })) return false;
+    let keys: ReturnType<typeof parseLocationStores>;
+    try { keys = parseLocationStores(json(Buffer.from(row.stores_json, "utf8"))); } catch { return false; }
+    const worktrees = fileList.filter(file => (file.scope === "worktree" || file.scope === "unknown") && !retired(file));
+    if (worktrees.some(file => file.scope !== "worktree" || file.kind !== "present" || !file.inventory ||
+        !file.inventory.tables.sessions || !file.inventory.tables.roam_sessions)) return false;
+    const owners = worktrees.flatMap(file => (file.inventory!.tables.sessions!.rows.filter(session => session.id === id)).map(session => ({ file, session })));
+    if (owners.length !== 1) return false;
+    const { file, session } = owners[0], inventory = file.inventory!;
+    if (inventory.machine !== sources.machine || session.origin_machine !== sources.machine || session.parent_session_id !== null || !inventory.storeKey ||
+        !keys.some(key => key === inventory.storeKey) || keys.filter(key => key.startsWith("worktree:")).length !== 1 ||
+        !file.project || !file.projectIdentity || file.projectIdentity.path !== file.project ||
+        file.errors.some(error => ["unverified-project", "conflicting-project", "conflicting-scope", "key-mismatch", "machine-mismatch",
+          "link-identity-mismatch", "private-name-mismatch", "alias-different-identity", "duplicate-instance"].includes(error.code))) return false;
+    const registration = catalog.tables.projects?.rows.some(project => project.db_path === (cutoverOrigins.get(file)?.path ?? file.path) &&
+      project.project_key === file.project && (project.project_key === row.cwd || project.real_path === row.cwd));
+    const association = catalog.tables.roam_folder_associations?.rows.some(folder => folder.path === file.project && folder.path === row.cwd &&
+      folder.worktree_key === inventory.storeKey && typeof folder.dev === "string" && typeof folder.ino === "string" &&
+      matchesSavedInodeAtSamePath({ dev: folder.dev, ino: folder.ino }, file.projectIdentity!));
+    if (!registration && !association) return false;
+    const states = worktrees.flatMap(work => work.inventory!.tables.roam_sessions!.rows.filter(state => state.session_id === id));
+    return states.length === 1 && states[0].epoch === 1 && states[0].state === "active" && states[0].move_id === null && states[0].freeze_seq === null;
+  };
   for (const row of catalog?.tables.roam_locations?.rows ?? []) {
     if (!text(row.session_id) || row.file === null) continue;
     if (!absolute(row.file)) { errors.push({ code: "invalid-location", detail: row.session_id }); continue; }
-    if (!managed.has(row.session_id)) errors.push({ code: "location-origin-unproved", path: row.file, detail: row.session_id });
+    if (!managed.has(row.session_id) && !localOrigin(row)) errors.push({ code: "location-origin-unproved", path: row.file, detail: row.session_id });
   }
 
   const childBindings: ChildBinding[] = [];
   const open = new Map<string, Db>();
-  const worktrees = fileList.filter(file => file.kind === "present" && file.scope === "worktree" && file.project && snapshots.has(file.path));
-  const dispatches = fileList.filter(file => file.kind === "present" && file.scope === "worktree" &&
+  const worktrees = fileList.filter(file => file.kind === "present" && file.scope === "worktree" && file.project && snapshots.has(file.path) && !retired(file));
+  const dispatches = fileList.filter(file => file.kind === "present" && file.scope === "worktree" && !retired(file) &&
     (!!file.inventory?.tables.runs?.rows.length || !!file.inventory?.tables.run_events?.rows.some(row => row.type === "child_transcript")));
-  const incompleteStores = fileList.some(file => (file.scope === "worktree" || file.scope === "unknown") &&
+  const incompleteStores = fileList.some(file => !retired(file) && (file.scope === "worktree" || file.scope === "unknown") &&
     (file.kind !== "present" || !file.project || file.errors.some(error => ["unverified-project", "conflicting-project", "conflicting-scope",
       "key-mismatch", "machine-mismatch", "link-identity-mismatch", "private-name-mismatch", "alias-different-identity", "duplicate-instance"].includes(error.code))));
   try {
@@ -790,7 +950,8 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       const db = sqliteWrapper(snapshots.get(file.path)!, file.path); open.set(file.path, db);
       const cwds = new Set([file.project!]);
       for (const row of catalog?.tables.projects?.rows ?? []) {
-        if (row.db_path !== file.path || row.project_key !== file.project || !absolute(row.real_path) || !inside(file.project!, row.real_path)) continue;
+        const registeredFile = cutoverOrigins.get(file)?.path ?? file.path;
+        if (row.db_path !== registeredFile || row.project_key !== file.project || !absolute(row.real_path) || !inside(file.project!, row.real_path)) continue;
         try { assertDirectory(row.real_path); cwds.add(row.real_path); } catch { file.errors.push({ code: "unverified-project" }); }
       }
       return [...cwds].sort(order).map(cwd => ({ store: file.inventory?.storeKey ?? file.path, cwd, db }));
@@ -976,10 +1137,13 @@ function checkPart(value: unknown, cohort: string): asserts value is ManifestPar
   list(value.files);
   const paths = new Set<string>(), instances = new Set<string>();
   for (const file of value.files) {
-    shape(file, ["path", "scope", "project", "origins", "expectedKeys", "kind", "errors"], ["inventory", "projectIdentity", "changeRefs"]);
+    shape(file, ["path", "scope", "project", "origins", "expectedKeys", "kind", "errors"], ["inventory", "projectIdentity", "changeRefs", "cutoverDigest"]);
     if (!absolute(file.path) || paths.has(file.path) || !["global", "worktree", "repo", "unknown"].includes(String(file.scope)) ||
         !(file.project === null || absolute(file.project)) || !["present", "missing", "refused"].includes(String(file.kind))) throw new Error("Invalid or duplicate source file");
     paths.add(file.path); strings(file.origins); strings(file.expectedKeys); list(file.errors); file.errors.forEach(checkIssue);
+    if (file.cutoverDigest !== undefined && (!digestText(file.cutoverDigest) || file.kind !== "present" || file.scope === "global")) {
+      throw new Error("Invalid cutover comparison digest");
+    }
     if (file.kind === "present") {
       if (!Object.hasOwn(file, "inventory") || file.scope === "unknown") throw new Error("Missing present inventory");
       checkInventory(file.inventory, file.path, String(file.scope));

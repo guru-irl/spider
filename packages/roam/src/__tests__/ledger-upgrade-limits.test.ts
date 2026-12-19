@@ -100,6 +100,13 @@ it("retains and inspects a journal beyond 100,000 rows without losing pending op
   expect(inspectBundleFile(path).verdicts).toEqual([expect.objectContaining({ file: join(f.global.root, "spider.db"), candidate: false })]);
 });
 
+it("holds a session whose entry refers to missing history", () => {
+  const f = fixture(), file = join(f.root, "session.jsonl");
+  writeFileSync(file, `${f.header("session")}\n${JSON.stringify({ type: "message", id: "turn", parentId: "missing", timestamp: TIME, message: {} })}\n`);
+  const part = f.collect();
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
+});
+
 it("holds a session whose valid header is followed by corrupt JSONL", () => {
   const f = fixture(), file = join(f.root, "session.jsonl");
   writeFileSync(file, `${f.header("session")}\n{"type":"message"\n`);

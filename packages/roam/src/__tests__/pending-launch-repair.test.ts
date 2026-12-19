@@ -46,7 +46,7 @@ const BOX = "00000000-0000-4000-8000-000000000002", HUB = "00000000-0000-4000-80
 const fixtures: ReturnType<typeof createReplica>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 async function participantFixture() {
-  const global = createReplica("global", BOX), worktree = createReplica("worktree", BOX); fixtures.push(global, worktree);
+  const global = createReplica("global", BOX, { file: "spider.db" }), worktree = createReplica("worktree", BOX); fixtures.push(global, worktree);
   const root = global.root, stateRoot = join(root, "herdr"), file = join(worktree.root, "session.jsonl");
   const config = { enabled: false, role: "box" as const, machineId: BOX, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "fixture.service", syncMs: 120000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
   mkdirSync(join(root, "roam"), { mode: 0o700 });
@@ -73,7 +73,6 @@ async function productionLaunchFixture(boundary?: "crash" | "stale" | "lost-invo
   const f = await participantFixture();
   const agentDirectory = join(f.root, "agent"); mkdirSync(agentDirectory, { mode: 0o700 });
   writeFileSync(join(agentDirectory, "auth.json"), JSON.stringify({ fixture: { type: "api_key", key: "fixture-only" } }), { mode: 0o600 });
-  await f.global.db.raw.backup(join(f.root, "spider.db"));
   let preflightFails = !boundary, spawns = 0, faulted = false, processIdentity = "supervisor-1";
   let coreProbe: (() => Promise<string>) | undefined, nativeRun: LocalExactHc["run"] | undefined;
   const prepared: Array<{ phase: string; operationId: string }> = [], reservations: string[] = [];
@@ -127,14 +126,13 @@ async function productionLaunchFixture(boundary?: "crash" | "stale" | "lost-invo
   let service = await start();
   const recovery = { hc: { ...hc, coreId: async () => "core-1" }, bootId: async () => "boot-1", probe: inventory.probe,
     clock: { now: () => 100, wait: async () => {} } };
-  const hub = createReplica("global", HUB); fixtures.push(hub);
+  const hub = createReplica("global", HUB, { file: "spider.db" }); fixtures.push(hub);
   mkdirSync(join(hub.root, "roam"), { mode: 0o700 });
   const hubConfig = { ...f.ports.config, role: "hub", machineId: HUB, peers: [{ machineId: BOX, alias: "box-1.invalid", node: "/home/fixture/node",
     pi: "/home/fixture/pi", cli: "/home/fixture/spider", core: "/home/fixture/hc", globalRoot: "/home/fixture/global" }] };
   writeFileSync(join(hub.root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
   writeFileSync(join(hub.root, "roam", "config.json"), JSON.stringify(hubConfig), { mode: 0o600 });
   hub.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?,?,1,NULL,1)").run("session-1", BOX);
-  await hub.db.raw.backup(join(hub.root, "spider.db"));
   const release = join(hub.root, "release.js");
   writeFileSync(release, "// SPIDER_BUILD_ID=01234567@2026-01-01T00:00:00.000Z v0.1.0\n", { mode: 0o700 });
   const bundleUrl = pathToFileURL(release);
@@ -379,7 +377,6 @@ it("supported participant resume reaches the durable production boundary before 
   vi.stubEnv("HOME", f.root);
   try {
     await f.authority.stop("session-1");
-    await f.global.db.raw.backup(join(f.root, "spider.db"));
     vi.spyOn(hcModule, "observeCoreIdentity").mockResolvedValue({ coreId: "core-1", socket: join(f.root, "core.sock"), sessionNamespace: "fixture" } as never);
     // Redirect only the packaged build read. Doctor's checks remain real.
     const packagedBuild = fileURLToPath(new URL("../../extension.js", import.meta.url));
@@ -450,7 +447,6 @@ it.each(["launcher-lease", "absent-lease", "reused-pid"] as const)("stop settles
   const f = await missingStartedTerminalFixture();
   if (ownership === "absent-lease") { const lease = (await f.leases.get(f.file))!; await f.leases.release(f.file, lease.token, { mode: "cutover" }); }
   if (ownership === "reused-pid") f.process({ kind: "live", startIdentity: "reused-process" });
-  await f.global.db.raw.backup(join(f.root, "spider.db"));
   expect((await runLocalDoctor({ root: f.root, currentCore: async () => "core-1", launchRecovery: f.recovery })).diagnostics)
     .toEqual(expect.arrayContaining([expect.objectContaining({ reason: expect.stringMatching(/exact launch.*pending/i) })]));
   expect(await handleSessionOperation(f.operation, f.ports, { wake: async () => {}, launchRecovery: f.recovery })).toMatchObject({ code: 0, reason: "stopped-intent" });
@@ -538,7 +534,6 @@ it.each([false, true])("stop clears a reservation before authorization completes
   await f.intents.update("session-1", null, { intent: f.intent, failures: [], supervision: { kind: "idle", nextAttemptAt: null } });
   let invocations = 0;
   const launch = createDurableLaunchPort({ intents: f.intents, operationId: () => "reserved-1", async authorize() {
-    await f.global.db.raw.backup(join(f.root, "spider.db"));
     const before = await runLocalDoctor({ root: f.root });
     expect(before.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "block", repairCommand: "spider roam doctor" })]));
     expect(await handleSessionOperation(f.operation, f.ports, { wake: async () => {} })).toMatchObject({ code: 0, reason: "stopped-intent" });
@@ -573,7 +568,6 @@ it("stop settles a disabled stopped participant's exited exact launch without re
   expect((await f.authority.get("session-1"))?.desired).toBe("stopped");
   await supervisor.reconcile();
   expect(launches).toBe(0);
-  await f.global.db.raw.backup(join(f.root, "spider.db"));
   const report = await runLocalDoctor({ root: f.root, currentCore: async () => "core-1", launchRecovery: f.recovery });
   expect(report.diagnostics.filter(row => /exact launch.*pending/i.test(row.reason))).toEqual([]);
   expect(f.spawns()).toBe(0);
@@ -645,7 +639,6 @@ it("stop refuses to declare an invoking reservation settled when its ID lock is 
 
 it("doctor does not prescribe stop for an invoking reservation without a handoff", async () => {
   const f = await fixture(); await f.lock.cancelHandoff("launch-1");
-  await f.global.db.raw.backup(join(f.root, "spider.db"));
   const report = await runLocalDoctor({ root: f.root, currentCore: async () => "core-1", launchRecovery: f.recovery });
   expect(report.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "block",
     reason: expect.stringMatching(/session-1.*launch-1.*pending.*adopted-owner evidence is unavailable.*pinned core is available.*restore ownership evidence/i), repairCommand: null })]));
@@ -790,7 +783,6 @@ it.each(["unprobed", "matches", "unavailable", "changed"] as const)("disabled pe
 
 it("disabled doctor reports the same pending-launch block that enable must refuse", async () => {
   const f = await fixture();
-  await f.global.db.raw.backup(join(f.root, "spider.db"));
   const report = await runLocalDoctor({ root: f.root, currentCore: async () => "core-1", launchRecovery: f.recovery });
   expect(report.enabled).toBe(false);
   expect(report.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "block", reason: expect.stringMatching(/session-1.*launch-1.*pending/i), repairCommand: "spider roam doctor" })]));

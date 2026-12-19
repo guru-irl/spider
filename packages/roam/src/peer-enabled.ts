@@ -1,10 +1,11 @@
+import { dispatchPeers } from "./peer-policy";
 import { randomUUID } from "node:crypto";
 import type { Diagnostic, Journal, Peer, RoamConfig, Transport } from "./contracts";
 import type { ProvisionTransport } from "./transport";
 import { remoteDoctor } from "./remote-observations";
 export async function setEnrolledPeerEnabled(input: { config: RoamConfig; peer: Peer; enabled: boolean; operationId?: string; journal: Journal; transport: ProvisionTransport }): Promise<void> {
   const { config, peer, enabled, journal, transport } = input;
-  if (config.role !== "hub" || !config.peers.some(row => JSON.stringify(row) === JSON.stringify(peer))) throw new Error("machine-not-enrolled");
+  if (config.role !== "hub" || !dispatchPeers(config).some(row => JSON.stringify(row) === JSON.stringify(peer))) throw new Error("machine-not-enrolled");
   const operationId = input.operationId ?? randomUUID();
   const begun = journal.begin({ id: operationId, machineId: peer.machineId, expectedEpoch: null, kind: "explicit-participant-control", args: { hubMachineId: config.machineId, enabled } });
   if (begun.kind === "done") {
@@ -22,7 +23,7 @@ export async function setEnrolledPeerEnabled(input: { config: RoamConfig; peer: 
 export async function peerEnabledDiagnostics(config: RoamConfig, transport: Transport): Promise<Diagnostic[]> {
   if (config.role !== "hub") return [];
   const findings: Diagnostic[] = [];
-  for (const peer of config.peers) {
+  for (const peer of dispatchPeers(config)) {
     try {
       const report = await remoteDoctor(transport, peer, config);
       if (report.enabled !== config.enabled) findings.push({ reason: `peer-enabled-mismatch:${peer.machineId}`, severity: "warning", repairCommand: config.enabled ? "spider roam enable" : "spider roam disable" });

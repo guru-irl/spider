@@ -15,6 +15,7 @@ import type { ScopedHome, ScopedIntent, ScopedParent } from "../roam/scoped-type
 import type { Change, RecordChange, ReplicaEffects } from "../roam/types";
 import { A, B, C, NOW, SA, SB, SESSION, batch, clock, deleted, memory, replica, session, note } from "./roam-apply-fixture";
 import type { ReplicaFixture } from "./roam-fixture";
+import { verifyV14Archive } from "./fixtures/v14-archive";
 
 const cap = 262144;
 const moveId = `v0-${SA}`;
@@ -425,8 +426,8 @@ it("rejects a staged resend from the box without advancing its cursor", async ()
 });
 
 const archive = process.env.ROAM_V14_SOURCE;
-it.runIf(Boolean(archive) || process.env.ROAM_V14_REQUIRED === "1")("the archived schema 14 opener refuses a current receipted store", async () => {
-  expect(archive, "ROAM_V14_SOURCE must be set when compatibility is required").toBeTruthy();
+it("the archived schema 14 opener refuses a current receipted store", async () => {
+  verifyV14Archive(archive, "ROAM_V14_SOURCE", 86, "625fc49d7c362db15208b14ebe7579c4001efa10ec748bdae53306cb55d014a6");
   accessSync(join(archive!, "packages/db-core/src/registry.ts"), constants.R_OK);
   accessSync(join(archive!, "packages/db-core/src/roam/layout.ts"), constants.R_OK);
   const global = await globalStore();

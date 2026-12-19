@@ -1,26 +1,25 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { ExtensionContext, SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
-import {
-  GLOBAL_SCHEMA,
-  installLedgerSchema,
-  openDb,
-  resolveProjectReadOnlyIn,
-  WORKTREE_SCHEMA,
-  type Db,
-  installLedgerPublicationSchema,
-  installLedgerReviewSchema,
-  installLedgerSnapshotSchema,
-} from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { commitChange } from "@spider/ledger";
 import { SPIDER_PARAMETERS, SPIDER_TOOL_INPUT } from "../extension";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { createReportFlow, type ReportOutcome } from "../ledger/report-flow";
+import { createReportPreferences } from "../ledger/report-preferences";
+import { billingTime, windowedHistory } from "./fixtures/windowed-session";
 import { makeStatusAction } from "../ledger/status-action";
 import { toToolResult } from "../result";
+
+// The synthetic project is a plain directory. Do not probe the enclosing checkout.
+vi.mock(import("../../../db-core/src/native-paths"), () => ({ discoverGit: () => ({ checkedAt: 0, fingerprint: "" }) }));
+
+beforeEach(() => { vi.stubEnv("PI_SUBAGENT_CHILD", "0"); });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 const tool = { ...SPIDER_TOOL_INPUT, description: "" };
 function validate(args: ToolCall["arguments"]) {
@@ -29,7 +28,7 @@ function validate(args: ToolCall["arguments"]) {
 }
 const overview = { kind: "overview", text: "Review open", unresolvedReviewCount: 0 } as const;
 
-function fixture(label = "Proof") {
+function fixture(label = "Proof", sessionId = "parent") {
   const root = realpathSync(mkdtempSync(join(dirname(scratchDbPath("ledger")), "status-contract-")));
   const handles: Db[] = [];
   const lifetime = new AbortController();
@@ -37,41 +36,33 @@ function fixture(label = "Proof") {
   onTestFinished(async () => {
     lifetime.abort();
     await Promise.allSettled(jobs);
-    vi.unstubAllEnvs();
     try { for (const db of handles.reverse()) db.close(); }
     finally { rmSync(root, { recursive: true, force: true }); }
   });
-  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
-  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const globalDb = openDb(join(root, "catalog.db"));
   handles.push(globalDb);
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   const cwd = join(root, "selected");
   mkdirSync(cwd);
-  const { dbPath } = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
+  const { dbPath } = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
   const db = openDb(dbPath);
   handles.push(db);
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", machine);
-  installLedgerSchema(db);
-  installLedgerReviewSchema(db);
-  installLedgerSnapshotSchema(db);
-  installLedgerPublicationSchema(db);
-  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
-  const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
+  installLedgerDb(db, machine);
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
+  const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx: { cwd, sessionManager: { getSessionId: () => sessionId } },
     admission: { kind: "ordinary", home: null, blockers: [] } };
   const current = createLedgerAuthority(() => host);
   const grant = current()!;
+  const resolveModel = vi.fn(() => undefined);
   const flow = createReportFlow(grant, {
     historyDbPath: dbPath, signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
-    resolveModel: () => undefined, track: job => jobs.push(job),
+    resolveModel, track: job => jobs.push(job),
   });
   const handle = makeStatusAction(grant, current, flow);
   const callValidated = (parsed: ReturnType<typeof validate>, toolCallId = "call") => {
-    const reply = handle(parsed, { sessionId: "parent", toolCallId });
+    const reply = handle(parsed, { sessionId, toolCallId });
     expect(Buffer.byteLength(JSON.stringify(toToolResult(reply)))).toBeLessThanOrEqual(8192);
     return reply;
   };
@@ -81,7 +72,7 @@ function fixture(label = "Proof") {
   const referenceIds = db.prepare("SELECT id FROM ledger_references WHERE work_id=?").pluck().all(work.id) as string[];
   const section = { kind: "section", id: work.id, sourceRevision: work.revision, text: "Review open", referenceIds } as const;
   const draft = { action: "status", op: "set", ownerRevision: work.ownerRevision, parts: [overview, section] };
-  return { call, callValidated, draft, section, db, jobs, work, grant };
+  return { call, callValidated, draft, section, db, jobs, work, grant, host, current, flow, resolveModel };
 }
 
 it("passes explicit direct evidence through Pi and reads the published version and its section", async () => {
@@ -249,4 +240,289 @@ it("keeps PR lists and decisions distinct from direct reports", () => {
   expect(validate({ action: "search", query: "report", cursor: 42 })).toEqual({ action: "search", query: "report", cursor: "42" });
   expect(validate({ action: "search", query: "report", cursor: null })).toEqual({ action: "search", query: "report" });
   expect(validate({ action: "ask", op: "update", id: "D1", title: null })).toEqual({ action: "ask", op: "update", id: "D1" });
+});
+
+const preferences = { action: "status", op: "preferences" } as const;
+const defaults = { instructions: "", table: false };
+const note = { instructions: "Lead with blockers.", table: true };
+
+it("passes status preferences through Pi without converting false or dropping the empty reset", () => {
+  const patches: ToolCall["arguments"][] = [{}, note, { table: false }, { instructions: "" }, defaults, { instructions: ` ${"界".repeat(170)}ab ` }];
+  for (const patch of patches) {
+    const args = { ...preferences, ...patch };
+    expect(validate(args)).toEqual(args);
+  }
+  expect(SPIDER_PARAMETERS.properties.op.description).toContain("preferences");
+  expect(() => validate({ action: "search", op: "preferences" })).toThrow(/Validation failed/);
+  for (const op of ["view", "refresh", "pr"]) expect(() => validate({ action: "status", op, table: false })).toThrow(/Validation failed/);
+});
+
+it("saves only for the current parent without requesting a report or disclosing the note on write", () => {
+  const { grant, current, flow, db, jobs, resolveModel, host } = fixture();
+  const { store, entries, notify } = session();
+  const handle = makeStatusAction(grant, current, flow, store);
+  const ctx = { sessionId: "parent", toolCallId: "save" };
+  const update = { ...preferences, ...note };
+  const before = db.prepare("SELECT total_changes()").pluck().get();
+  const saved = handle(update, ctx);
+  expect(saved.isError, saved.text).not.toBe(true);
+  expect(JSON.stringify(saved)).not.toContain(note.instructions);
+  expect(JSON.parse(handle(preferences, ctx).text)).toEqual(note);
+  expect(handle({ ...preferences, table: false }, { sessionId: "parent" }).isError).toBe(true);
+  const revoked = makeStatusAction({ ...grant, assertCanWrite() { throw Error("retired"); } }, current, flow, store);
+  expect(revoked({ ...preferences, table: false }, ctx).isError).toBe(true);
+  for (const args of [preferences, update]) {
+    expect(handle(args, { ...ctx, sessionId: "other" }).isError).toBe(true);
+  }
+  host.kind = "worker";
+  for (const args of [preferences, update]) expect(handle(args, ctx).isError).toBe(true);
+  host.kind = "parent";
+  expect(current()).toBeDefined();
+  for (const args of [preferences, update]) expect(handle(args, ctx).isError).toBe(true);
+  expect(entries).toHaveLength(1);
+  expect(notify).not.toHaveBeenCalled();
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+  expect(jobs).toHaveLength(0);
+  expect(resolveModel).not.toHaveBeenCalled();
+});
+
+it("rejects invalid preference patches before Pi can coerce them and again at direct dispatch", () => {
+  const { grant, current, flow } = fixture();
+  const { store, entries } = session();
+  const handle = makeStatusAction(grant, current, flow, store);
+  for (const patch of [
+    { table: "false" }, { table: 1 }, { table: null }, { instructions: true }, { instructions: null },
+    { instructions: "\ud800" }, { instructions: "界".repeat(171) }, { instructions: "\u001b[31m" }, { instructions: "a\u0085b" },
+    { sessionId: "parent" }, { session: "other" }, { cursor: "next" }, { extra: true },
+  ]) {
+    const args = { ...preferences, ...note, ...patch };
+    expect(() => SPIDER_TOOL_INPUT.prepareArguments(args), JSON.stringify(patch)).toThrow(/Validation failed/);
+    expect(handle(args, { sessionId: "parent", toolCallId: "save" }).isError).toBe(true);
+  }
+  expect(entries).toHaveLength(0);
+  expect(store.read()).toEqual(defaults);
+});
+
+function session(entries: SessionEntry[] = [], header: Partial<SessionHeader> = {}, windowed = false) {
+  const identity: SessionHeader = { type: "session", id: "parent", cwd: "/project", timestamp: billingTime, ...header };
+  const notify = vi.fn();
+  const manager = {
+    getSessionId: () => identity.id,
+    getHeader: () => identity,
+    getSessionFile: (): string | undefined => "/sessions/active.jsonl",
+    getEntries: () => {
+      if (windowed) throw Error("Stock history not available");
+      return entries.slice();
+    },
+    ...(windowed ? windowedHistory(() => entries, () => entries.at(-1)?.id ?? null) : {}),
+  };
+  const ctx = { sessionManager: manager, ui: { notify } } as unknown as ExtensionContext;
+  const pi = { appendEntry(customType: string, data?: unknown) {
+    entries.push({ type: "custom", id: String(entries.length), parentId: entries.at(-1)?.id ?? null,
+      timestamp: billingTime, customType, data: structuredClone(data) });
+  } };
+  const activate = () => createReportPreferences(pi, ctx);
+  return { store: activate(), activate, entries, manager, pi, notify, identity };
+}
+
+it("does not scan the session at startup or reread it for each report section", () => {
+  const { store, manager, activate } = session();
+  store.update(note);
+  const history = vi.spyOn(manager, "getEntries");
+  const resumed = activate();
+  expect(history).not.toHaveBeenCalled();
+  expect(resumed.read()).toEqual(note);
+  expect(resumed.read()).toEqual(note);
+  expect(history).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("round trips trimmed notes and a reset across compaction (windowed: %s)", windowed => {
+  const { grant, current, flow } = fixture();
+  const { entries, store } = session([], {}, windowed);
+  const handle = makeStatusAction(grant, current, flow, store);
+  const call = (patch: ToolCall["arguments"]) => {
+    const reply = handle(validate({ ...preferences, ...patch }), { sessionId: "parent", toolCallId: "prefs" });
+    expect(reply.isError, reply.text).not.toBe(true);
+    return reply.text;
+  };
+  const long = "界".repeat(170) + "ab";
+  expect(JSON.parse(call({}))).toEqual(defaults);
+  call({ instructions: `  ${long} `, table: true });
+  call({ instructions: long });
+  expect(entries).toHaveLength(1);
+  expect(JSON.parse(call({}))).toEqual({ instructions: long, table: true });
+  call({ table: false });
+  expect(JSON.parse(call({}))).toEqual({ instructions: long, table: false });
+  call({ instructions: note.instructions });
+  call({ table: true });
+  entries.push({ type: "custom", customType: "other", id: "kept", parentId: entries.at(-1)!.id, timestamp: billingTime },
+    { type: "compaction", id: "compact", parentId: "kept", firstKeptEntryId: "kept", summary: "Summary", tokensBefore: 50, timestamp: billingTime });
+  const resumed = session(structuredClone(entries), { cwd: "/moved" }, windowed);
+  expect(resumed.store.read()).toEqual(note);
+  resumed.store.update({ instructions: "" });
+  expect(resumed.store.read()).toEqual({ instructions: "", table: true });
+  resumed.store.update(defaults);
+  expect(resumed.activate().read()).toEqual(defaults);
+});
+
+it("keeps two active parents independent even if the second can see copied entries", () => {
+  const first = fixture();
+  const second = fixture("Proof", "other");
+  const primary = session();
+  const save = makeStatusAction(first.grant, first.current, first.flow, primary.store);
+  expect(save({ ...preferences, ...note }, { sessionId: "parent", toolCallId: "one" }).isError).not.toBe(true);
+  const other = session(structuredClone(primary.entries), { id: "other" });
+  const handle = makeStatusAction(second.grant, second.current, second.flow, other.store);
+  const ctx = { sessionId: "other", toolCallId: "two" };
+  expect(JSON.parse(handle(preferences, ctx).text)).toEqual(defaults);
+  expect(handle({ ...preferences, table: true }, ctx).isError).not.toBe(true);
+  expect(other.activate().read()).toEqual({ ...defaults, table: true });
+  expect(primary.activate().read()).toEqual(note);
+});
+
+it("isolates copied history by session and header, including a fork that reuses the parent ID", () => {
+  const parent = session();
+  parent.store.update(note);
+  const copied = structuredClone(parent.entries);
+  expect(session().store.read()).toEqual(defaults);
+  expect(session(copied, { id: "other" }).store.read()).toEqual(defaults);
+  expect(session(copied, { timestamp: "2026-10-05T12:00:00.000Z" }).store.read()).toEqual(defaults);
+  const timestamp = "2026-10-06T12:00:00.000Z";
+  const fork = session(copied, { timestamp, parentSession: "/private/parent.jsonl" });
+  expect(fork.store.read()).toEqual(defaults);
+  const own = { instructions: "List checks first.", table: true };
+  fork.store.update({ table: true });
+  expect(fork.activate().read()).toEqual({ instructions: "", table: true });
+  fork.store.update(own);
+  expect(fork.activate().read()).toEqual(own);
+  expect(JSON.stringify(copied)).not.toContain("/private/");
+  expect(session(copied).store.read()).toEqual(note);
+  expect(session(copied, { timestamp: "2026-10-07T12:00:00.000Z", parentSession: "/private/other.jsonl" }).store.read()).toEqual(defaults);
+  for (const header of [{ timestamp, cwd: "/moved", parentSession: "/new/parent.jsonl" }, { timestamp, cwd: "/moved" }]) {
+    expect(session(structuredClone(copied), header).store.read()).toEqual(own);
+  }
+  parent.identity.timestamp = "2026-10-05T12:00:00.000Z";
+  expect(parent.store.read()).toEqual(defaults);
+  expect(() => parent.store.update(defaults)).toThrow();
+  expect(parent.entries).toHaveLength(1);
+});
+
+it("does not expose or modify copied history from a child process", () => {
+  const { store, entries, activate } = session();
+  store.update(note);
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  const child = activate();
+  expect(child.read()).toEqual(defaults);
+  expect(() => child.update(defaults)).toThrow();
+  expect(entries).toHaveLength(1);
+});
+
+it("refuses invalid values before appending even on the storage boundary", () => {
+  const { store, entries } = session();
+  store.update(note);
+  expect(() => store.update({ instructions: "a".repeat(513), table: false })).toThrow();
+  expect(entries).toHaveLength(1);
+  expect(store.read()).toEqual(note);
+});
+
+it("reports unavailable preferences safely and retries until history recovers", () => {
+  const { grant, current, flow } = fixture();
+  const { manager, store, activate, notify } = session();
+  store.update(note);
+  const history = manager.getEntries;
+  manager.getEntries = () => { throw Error(note.instructions); };
+  const resumed = activate();
+  const handle = makeStatusAction(grant, current, flow, resumed);
+  const read = () => handle(preferences, { sessionId: "parent" });
+  for (let i = 0; i < 2; i++) {
+    const result = read();
+    expect(result).toMatchObject({ isError: true, text: expect.stringMatching(/cannot.*preferences/i) });
+    expect(JSON.stringify(result)).not.toContain(note.instructions);
+    expect(resumed.read()).toEqual(defaults);
+  }
+  expect(notify).toHaveBeenCalledOnce();
+  manager.getEntries = history;
+  expect(JSON.parse(read().text)).toEqual(note);
+  expect(resumed.read()).toEqual(note);
+  expect(notify).toHaveBeenCalledOnce();
+});
+
+it("refuses to describe a damaged reset as known defaults until repaired", () => {
+  const { grant, current, flow } = fixture();
+  const { entries, store, activate, notify } = session();
+  store.update(note);
+  store.update(defaults);
+  const reset = entries.at(-1)!;
+  if (reset.type !== "custom") throw Error("Expected reset");
+  reset.data = { ...reset.data as object, table: null };
+  const resumed = activate();
+  const handle = makeStatusAction(grant, current, flow, resumed);
+  const ctx = { sessionId: "parent", toolCallId: "repair" };
+  expect(resumed.read()).toEqual(defaults);
+  const result = handle(preferences, ctx);
+  expect(result).toMatchObject({ isError: true, text: expect.stringMatching(/cannot.*preferences/i) });
+  expect(JSON.stringify(result)).not.toContain(note.instructions);
+  expect(handle({ ...preferences, table: true }, ctx).isError).toBe(true);
+  expect(notify).toHaveBeenCalledOnce();
+  expect(handle({ ...preferences, ...defaults }, ctx).isError).not.toBe(true);
+  expect(JSON.parse(handle(preferences, ctx).text)).toEqual(defaults);
+  expect(activate().read()).toEqual(defaults);
+});
+
+it("does not resurrect a previous note behind a malformed latest snapshot", () => {
+  const { entries, store } = session();
+  store.update(note);
+  const last = entries.at(-1)!;
+  if (last.type !== "custom") throw Error("Expected a persisted custom entry");
+  expect(last.data).toMatchObject({ version: 1, sessionId: "parent", ...note });
+  for (const change of [{ extra: true }, { version: 2 }, { instructions: "a\0b" }, { table: "false" }, { lineage: null }, { sessionId: null }]) {
+    const data = { ...last.data as object, ...change };
+    const restored = session([...entries, { ...last, id: "bad", parentId: last.id, data }]);
+    expect(restored.store.read()).toEqual(defaults);
+    expect(restored.notify).toHaveBeenCalledWith(expect.any(String), "warning");
+    expect(JSON.stringify(restored.notify.mock.calls)).not.toContain(note.instructions);
+    expect(() => restored.store.update({ table: false })).toThrow();
+    expect(restored.entries).toHaveLength(2);
+    restored.store.update(defaults);
+    expect(restored.entries).toHaveLength(3);
+    expect(restored.activate().read()).toEqual(defaults);
+  }
+});
+
+it("refuses ephemeral and unreadable storage and warns without exposing underlying errors", () => {
+  const partial = session([], {}, true);
+  partial.manager.iterateHistoryMetadata = () => { throw Error("Incomplete history"); };
+  const windowed = partial.activate();
+  expect(windowed.read()).toEqual(defaults);
+  expect(partial.notify).toHaveBeenCalledWith(expect.any(String), "warning");
+  expect(() => windowed.update(note)).toThrow();
+  expect(partial.entries).toHaveLength(0);
+  const { manager, activate, notify, entries } = session();
+  manager.getEntries = () => { throw Error(note.instructions); };
+  const unavailable = activate();
+  expect(unavailable.read()).toEqual(defaults);
+  expect(notify).toHaveBeenCalledWith(expect.any(String), "warning");
+  expect(JSON.stringify(notify.mock.calls)).not.toContain(note.instructions);
+  expect(() => unavailable.update({ table: true })).toThrow();
+  expect(() => unavailable.update(note)).toThrow();
+  manager.getEntries = () => [];
+  manager.getSessionFile = () => undefined;
+  expect(() => activate().update(note)).toThrow();
+  expect(entries).toHaveLength(0);
+});
+
+it("does not acknowledge an ignored append or one that leaves a different latest entry", () => {
+  const { grant, current, flow } = fixture();
+  const { pi, store, activate } = session();
+  store.update(note);
+  const append = pi.appendEntry;
+  for (const replacement of [() => {}, () => { throw Error(note.instructions); },
+    (type: string, data?: unknown) => append(type, { ...data as object, instructions: "Different" })]) {
+    pi.appendEntry = replacement;
+    const handle = makeStatusAction(grant, current, flow, activate());
+    const reply = handle({ ...preferences, ...defaults }, { sessionId: "parent", toolCallId: "save" });
+    expect(reply.isError).toBe(true);
+    expect(JSON.stringify(reply)).not.toContain(note.instructions);
+    expect(activate().read()).not.toEqual(defaults);
+  }
 });

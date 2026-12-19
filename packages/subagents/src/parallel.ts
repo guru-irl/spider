@@ -1,10 +1,11 @@
 import type { RunLedgerTarget } from "./schemas";
+import { checkedLaunch, type CheckedLaunch } from "./worker-policy";
 import type { Runner, RunOpts } from "./runner";
 import type { RunRow } from "./run-store";
 
 export async function runParallel(
   runner: Runner,
-  tasks: Array<{ agent: string; task: string; ledger?: RunLedgerTarget; name?: string; count?: number; model?: string; thinking?: string; context?: "fresh" | "fork" }>,
+  tasks: Array<CheckedLaunch & { agent: string; task: string; ledger?: RunLedgerTarget; name?: string; count?: number; model?: string; thinking?: string; context?: "fresh" | "fork" }>,
   opts: { concurrency?: number; context: "fresh" | "fork"; skill?: string; async?: boolean }
 ): Promise<RunRow[]> {
   const expanded: RunOpts[] = [];
@@ -14,7 +15,7 @@ export async function runParallel(
       expanded.push({
         binding: t.ledger && { stageId: `parallel-${childIndex}`, target: t.ledger },
         agent: t.agent, task: t.task, name: t.name, model: t.model, thinking: t.thinking,
-        skill: opts.skill, context: t.context ?? opts.context, childIndex,
+        ...checkedLaunch(t), skill: opts.skill, context: t.context ?? opts.context, childIndex,
       });
     }
   }
@@ -29,8 +30,7 @@ export async function runParallel(
   async function worker() {
     while (next < expanded.length) {
       const i = next++;
-      const e = expanded[i];
-      results[i] = await runner.runForeground(e);
+      results[i] = await runner.runForeground(expanded[i]);
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, expanded.length) }, () => worker()));

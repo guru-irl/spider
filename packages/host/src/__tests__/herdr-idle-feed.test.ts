@@ -66,6 +66,13 @@ function addWork(db: Db, owner: ReturnType<typeof seedFeedLedger>, goal: string)
   return commitChange(db, owner, { op: 'add', operationId: goal, goal, next: 'Check results', doneWhen: 'Verified' });
 }
 
+function seedFinalRunStore(file: string, goal: string) {
+  if (existsSync(file)) rmSync(file);
+  const db = openDbAt(file, 'worktree');
+  try { addWork(db, seedFeedLedger(db, 'owner'), goal); }
+  finally { db.close(); }
+}
+
 function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false, makeScheduler?: () => HostDataSourceOptions['scheduler']) {
   const parent = join(paths.scratch('worktree', process.cwd()), 'herdr-idle-feed'); mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, 'case-'));
@@ -81,7 +88,7 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
   });
   onTestFinished(() => { noFlush.mockRestore(); syncBuiltinESMExports(); });
   syncBuiltinESMExports();
-  const closeAtFinish = (db: Db) => { onTestFinished(() => db.close()); db.raw.pragma('synchronous = OFF'); return db; };
+  const closeAtFinish = (db: Db) => { onTestFinished(() => { if (db.raw.open) db.close(); }); db.raw.pragma('synchronous = OFF'); return db; };
   const runFile = join(root, 'runs.db'), globalFile = join(root, 'global.db'), repoFile = join(root, 'repo.db');
   const runDb = closeAtFinish(openDbAt(runFile, 'worktree')), globalDb = closeAtFinish(openDbAt(globalFile, 'global'));
   const repoDb = missingRepo ? undefined : closeAtFinish(openDbAt(repoFile, 'repo'));
@@ -249,7 +256,13 @@ it('reads the replacement on the tick after an atomic rename during the first op
   } finally { next.close(); }
   f.setAfterRunOpen(() => { f.setAfterRunOpen(() => {}); renameSync(replacement, f.runFile); });
   await f.startFeed({ cold: true });
-  expect(goals(f.feed())[0]).toBe('First work');
+  expect(f.feed().ledger).toEqual({ ready: false });
+  const opens = f.counts.runOpens;
+  await f.advance();
+  expect(f.counts.runOpens).toBeGreaterThan(opens);
+  expect(f.feed().ledger).toEqual({ ready: false });
+  f.runDb.close();
+  seedFinalRunStore(f.runFile, 'Replacement work');
   await f.advance();
   expect(goals(f.feed())).toEqual(['Replacement work']);
 });
@@ -404,10 +417,17 @@ it('switches readers after an atomic replacement of the run database', async ({ 
     next.raw.pragma('wal_checkpoint(TRUNCATE)'); next.raw.pragma('journal_mode = DELETE');
   } finally { next.close(); }
   renameSync(replacement, f.runFile);
+  const opens = f.counts.runOpens;
+  await f.advance();
+  expect(f.counts.runOpens).toBeGreaterThan(opens);
+  expect(f.feed().ledger).toEqual({ ready: false });
+  expect(f.feed().runs.rows).toEqual([]);
+  expect(f.handles[0].raw.open).toBe(false);
+  f.runDb.close();
+  seedFinalRunStore(f.runFile, 'Replaced database');
   await f.advance();
   expect(goals(f.feed())).toEqual(['Replaced database']);
   expect(f.feed().runs.rows).toEqual([]);
-  expect(f.handles[0].raw.open).toBe(false);
 });
 
 it('refreshes global approvals after a later repository watch fails', async ({ onTestFinished }) => {
@@ -450,9 +470,12 @@ it('retries when a database disappears between opening it and setting the watch'
   f.globalDb.prepare("UPDATE global_memory SET content='changed' WHERE uuid='global-1'").run();
   f.setAfterRunOpen(() => { f.setAfterRunOpen(() => {}); rmSync(f.runFile); });
   vi.setSystemTime(start + 4000);
-  expect(goals(await f.source.snapshot(f.owner))).toContain('First work');
+  expect((await f.source.snapshot(f.owner)).ledger).toEqual({ ready: false });
   vi.setSystemTime(start + 6000);
   await expect(f.source.snapshot(f.owner)).rejects.toThrow(/Fixture DB missing/);
+  f.runDb.close();
+  seedFinalRunStore(f.runFile, 'Recovered work');
+  expect(goals(await f.source.snapshot(f.owner))).toEqual(['Recovered work']);
 });
 
 it('rechecks a linked store when an existing SQLite sidecar becomes unsafe', async ({ onTestFinished }) => {

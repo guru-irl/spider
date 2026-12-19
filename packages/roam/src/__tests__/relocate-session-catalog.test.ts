@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { bindSession, openDbAt, type Db } from "@spider/db-core";
+import { bindSession, migrate, openDb, openDbAt, type Db } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { roamReplicaPath } from "@spider/db-core/roam/reads";
@@ -39,16 +39,16 @@ afterEach(() => {
 function fixture() {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "catalog-"));
   roots.push(root);
-  const global = openDbAt(join(root, "global.db"), "global");
-  global.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machine);
+  const global = openDb(join(root, "global.db"));
+  migrate(global, "global", { machineId: machine, globalRoot: root });
   dbs.push(global);
   return { root, global };
 }
 function addProject(global: Db, root: string, key: string, rows: Array<{ id: string; name: string | null }>, origin = machine) {
   const dir = join(root, key); mkdirSync(join(dir, ".spider"), { recursive: true });
   const path = join(dir, ".spider", "project.db");
-  const project = openDbAt(path, "worktree");
-  project.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machine);
+  const project = openDb(path);
+  migrate(project, "worktree", { machineId: machine, globalRoot: root });
   for (const row of rows) project.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES (?,?,?,?)").run(row.id, row.name, 1, origin);
   project.close();
   global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?)")
@@ -160,8 +160,9 @@ describe("exact relocation session catalog lookup", () => {
       }
       for (const key of ["worktree:fixture:one", "worktree:fixture:two"] as const) {
         const path = roamReplicaPath(global, key); mkdirSync(dirname(path), { recursive: true });
-        const replica = openDbAt(path, "worktree");
-        replica.prepare("UPDATE roam_meta SET machine_id=?,store_key=? WHERE id=1").run(machine, key);
+        const replica = openDb(path);
+        migrate(replica, "worktree", { machineId: machine, globalRoot: root });
+        replica.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
         replica.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES (?,?,?,?)").run(`replica-${key}`, null, 1, machine);
         replica.close();
       }

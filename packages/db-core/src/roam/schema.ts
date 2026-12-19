@@ -83,8 +83,7 @@ CREATE TABLE roam_home_actions (
 );`;
 
 // Local only. Existing v14 catalogs acquire these tables on first link publication.
-export function ensureStoreLinkSchema(catalog: Db): void {
-  catalog.exec(`
+export const STORE_LINK_SCHEMA = `
     CREATE TABLE IF NOT EXISTS roam_store_links (
       store_key TEXT PRIMARY KEY NOT NULL,
       file TEXT NOT NULL UNIQUE,
@@ -98,7 +97,10 @@ export function ensureStoreLinkSchema(catalog: Db): void {
       repo_key TEXT NOT NULL REFERENCES roam_store_links(store_key)
     );
     CREATE INDEX IF NOT EXISTS idx_roam_folder_common ON roam_folder_associations(git_common_dir);
-  `);
+  `;
+
+export function ensureStoreLinkSchema(catalog: Db): void {
+  catalog.exec(STORE_LINK_SCHEMA);
 }
 
 const WORKTREE = `

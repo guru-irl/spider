@@ -44,10 +44,10 @@ export interface ActionCtx {
   modelRegistry?: unknown;
   /** Fully-qualified active model from ExtensionContext; used for subagent model inheritance. */
   parentModel?: string;
-  /** The persisted `models.defaults` role->ref map (control models set), resolved once per
-   *  dispatch by buildActionCtx. Subagents cannot import @spider/host to read config
-   *  directly, so this is how packages/subagents/src/actions/run.ts sees it: explicit
-   *  `model:` on a call -> configured or shipped modelDefaults[<agent role>] -> inherit the parent's model. */
+  /** Persisted pins only. Shipped defaults must not suppress automatic routing. */
+  configuredModels?: Readonly<Record<string, string>>;
+  workerPolicy?: import("@spider/subagents").WorkerPolicy;
+  /** Configured and shipped role defaults for manual and legacy assignments. */
   modelDefaults?: Record<string, string>;
   childMode?: "rpc" | "print";
   /** User-global reviewer exclusions; run arguments cannot widen this profile. */

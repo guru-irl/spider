@@ -38,9 +38,9 @@ function fixture() {
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
   const { id } = commitChange(db, owner, add("Ship"));
-  const selection: StatusSelection = { db, ownerLabel: "River", draft: "idle",
+  const selection: StatusSelection = { db, owner, ownerLabel: "River", draft: "idle",
     reader: { kind: "human", readerId: "viewer", project: owner.project, sessionId: owner.sessionId, indexRevision: 1 } };
-  function publish(version: number, count = 1, label = "Proof") {
+  function publish(version: number, count = 1, label = "Proof", goal = "Ship") {
     const report = `report-${version}`;
     db.prepare(`INSERT INTO ledger_publications VALUES(?, 'example', 'parent', ?, ?, 1, ?, ?, 3, 0, NULL)`)
       .run(report, version, report, `2026-01-0${version}T12:00:00Z`, `Release ${version}`);
@@ -48,7 +48,7 @@ function fixture() {
     insert.run(report, 0, "overview", JSON.stringify({ kind: "overview", text: `Release ${version}` }));
     for (let i = 1; i <= count; i++) {
       const work = i === 1 ? id : `work-${i}`;
-      insert.run(report, i, work, JSON.stringify({ kind: "section", id: work, state: "ongoing", goal: "Ship",
+      insert.run(report, i, work, JSON.stringify({ kind: "section", id: work, state: "ongoing", goal: i === 1 ? goal : `Task ${i}`,
         text: `Update ${version}.${i}`, nextAction: "Verify", references: Array.from({ length: i === 1 ? 6 : 0 }, (_, n) => ({
           id: `ref-${n}`, label: `${n} ${label}`, destination: n ? "file:///private/archive" : `https://example.org/v${version}`,
         })) }));
@@ -161,7 +161,7 @@ it("clears stale targets on selection changes, loss of access or a failed read",
   let current: StatusSelection | undefined = selection;
   const p = panel(() => current);
   p.press(down, "v");
-  current = { ...selection, reader: { ...selection.reader, sessionId: "other", incomplete: true } };
+  current = { ...selection, owner: { ...owner, sessionId: "other" }, reader: { ...selection.reader, sessionId: "other", incomplete: true } };
   expect(p.press("\r")).not.toMatch(/Proof|Release 1/);
   expect(p.text()).toContain("Incomplete");
   current = selection;
@@ -262,5 +262,70 @@ it("keeps the report accessible if the separate current PR page fails", async ()
   expect(p.press("p")).toContain("Pull requests unavailable");
   expect(p.text()).not.toContain("private");
   expect(p.press(esc)).toContain("Release 1");
+  await p.close();
+});
+
+it("places the table between the saved overview and details without changing evidence selection", async () => {
+  const { db, selection, publish, id } = fixture();
+  publish(1, 6, "Proof", "Ship 界面\u001b[31m\u202e");
+  publish(2);
+  commitChange(db, owner, { op: "update", id, expectedRevision: 1, operationId: "edit", reason: "Changed",
+    goal: "Live goal", next: "Live next" });
+  const targets: StatusTarget[] = [];
+  selection.navigate = target => { targets.push(target); };
+  selection.table = true;
+  const p = panel(() => selection);
+  expect(p.press("h")).not.toContain("Workstream");
+  const wide = p.press(down, "\r");
+  expect(wide).toMatch(/Newer facts[\s\S]*Release 1\s+Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 4 +Ongoing +Verify\s+ongoing · Ship 界面/);
+  expect(wide).not.toMatch(/Task 5|Live goal|Live next|\u202e/);
+  const [header, first, second] = wide.split("\n").filter(line => /Workstream|Ongoing/.test(line));
+  for (const row of [first, second]) {
+    expect(visibleWidth(row.slice(0, row.indexOf("Ongoing")))).toBe(header.indexOf("State"));
+    expect(visibleWidth(row.slice(0, row.indexOf("Verify")))).toBe(header.indexOf("Next action"));
+  }
+  expect(p.text(32)).toMatch(/Workstream: Ship 界面\s+State: Ongoing\s+Next action: Verify/);
+  expect(p.press(right)).toMatch(/Workstream +State +Next action\s+Task 5 +Ongoing +Verify\s+Task 6 +Ongoing +Verify/);
+  expect(p.press(left, down, "v")).toContain("0 Proof");
+  p.press("\r", esc, "\r");
+  expect(targets).toEqual([{ kind: "reference", reportId: "report-1", workId: id, referenceId: "ref-0" },
+    { kind: "work", reportId: "report-1", workId: id }]);
+  selection.table = false;
+  p.refresh();
+  expect(p.text()).not.toContain("Workstream");
+  expect(p.text()).toContain("Update 1.1");
+  p.press(esc, esc);
+  await p.close();
+});
+
+it("shows a split section in the table once and keeps its final evidence reachable", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 2, "界".repeat(380));
+  selection.table = true;
+  const p = panel(() => selection);
+  const pages = [p.text()];
+  while (pages.length < 12 && !pages.at(-1)!.includes("Update 1.1")) pages.push(p.press(right));
+  expect([...pages.join("\n").matchAll(/Ship +Ongoing +Verify/g)]).toHaveLength(1);
+  expect(pages.find(page => page.includes("Continue"))).toContain("Workstream");
+  expect(pages.at(-1)).toContain("Update 1.1");
+  expect(p.press("v")).toContain("0 界");
+  p.press(esc);
+  await p.close();
+});
+
+it("does not invent table rows for missing, incomplete or overview-only reports", async () => {
+  const { selection, publish } = fixture();
+  selection.table = true;
+  const p = panel(() => selection);
+  expect(p.text()).toContain("No published report");
+  selection.reader.incomplete = true;
+  p.refresh();
+  expect(p.text()).toContain("Report unavailable");
+  expect(p.text()).not.toContain("Workstream");
+  selection.reader.incomplete = false;
+  publish(1, 0);
+  p.refresh();
+  expect(p.text()).toContain("Release 1");
+  expect(p.text()).not.toMatch(/Workstream|No published report|unavailable/);
   await p.close();
 });

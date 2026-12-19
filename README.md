@@ -110,6 +110,19 @@ Spider loads `.spider/skills` only when Pi trusts the project. If Pi does not pr
 3. Ask pi to remember a project convention and link to where it's written down. Run `/memory` to see active notes.
 4. Ask pi to add a Ledger workstream with a goal, a completion condition, and a next action. Run `/ledger` to see it.
 
+## Run compatibility tests
+
+Before `npm test` or an individual compatibility test, prepare both pinned schema 14 sources from local Git objects. Run these commands in Bash from the checkout root, then run tests in the same shell:
+
+```bash
+archives=$(GIT_NO_LAZY_FETCH=1 bash scripts/ci/roam-v14-source.sh --offline) || exit 1
+{ read -r ROAM_V14_SOURCE && read -r LEDGER_V14_SOURCE; } <<< "$archives" || exit 1
+export ROAM_V14_SOURCE LEDGER_V14_SOURCE ROAM_V14_REQUIRED=1
+[[ -d "$ROAM_V14_SOURCE" && -d "$LEDGER_V14_SOURCE" && "$ROAM_V14_SOURCE" != "$LEDGER_V14_SOURCE" ]] || exit 1
+```
+
+The offline command never fetches. If a pinned commit is missing, obtain its Git objects before rerunning the command. Each run creates clean archives under the checkout's ignored `.spider/scratch` directory.
+
 ## Documentation
 
 - [Docs index](docs/README.md) and [reference](docs/reference.md)

@@ -97,6 +97,8 @@ Align receipt bodies with the card's title text. A decision receipt shows its ID
 
 A status refresh receipt says whether an update was requested. It does not claim publication. The status reader shows the publication date and version, and indicates newer facts. Earlier publications retain their evidence. Current pull-request tracking is separate and opens from the status reader when available.
 
+When the session requests a table, show the published workstream, state, and next action in `/status` and the expanded `status view` card. For a pause, show the resume condition instead of suggesting work has restarted. Keep full details and evidence available. Use labeled rows when the three columns cannot fit. Keep notifications and history headlines short.
+
 ### Organism card
 
 Put the status and the memory and skill counts on one summary row. Put the review instruction below the summary when there is staged work.

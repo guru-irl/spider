@@ -1,7 +1,7 @@
 import { join, dirname, relative, isAbsolute } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { openDbReadOnly } from "@spider/db-core";
+import { openDbReadOnly, type Db } from "@spider/db-core";
 import { localMachineLabel } from "../../../herdr/src/machine-label";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -408,6 +408,12 @@ async function checkInstalledTranscript(plan: ContextRelocatePlan, captured: Con
   return { ...observed, artifactId: plan.moveId };
 }
 
+export function readArrivalThrough(db: Db, cut: StoreCut): number | undefined {
+  const through = (db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?")
+    .pluck().get(cut.sender, cut.streamId) ?? 0) as number;
+  return Number.isSafeInteger(through) && through >= cut.through ? through : undefined;
+}
+
 /** Prove the exact admitted startup rows or the two real contiguous cursors. */
 export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly StoreCut[], options: RelocateAdapterOptions,
   busyTimeoutMs = 1_000, startupRows?: StartupRowsProof, committedHome?: SettledHome): ArrivalStoreProof {
@@ -423,9 +429,8 @@ export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly St
     try {
       return db.raw.transaction(() => {
         const cut = cuts[i];
-        const through = (db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?")
-          .pluck().get(cut.sender, cut.streamId) ?? 0) as number;
-        if (!Number.isSafeInteger(through) || through < cut.through) throw new Error("The receiving cursor does not cover the frozen cut");
+        const through = readArrivalThrough(db, cut);
+        if (through === undefined) throw new Error("The receiving cursor does not cover the frozen cut");
         if (i === 0) {
           const row = db.prepare("SELECT id,origin_machine FROM sessions WHERE id=?").get(placement.sessionId) as { id: string; origin_machine: string } | undefined;
           if (row?.id !== placement.sessionId || row.origin_machine !== placement.historyMachine)

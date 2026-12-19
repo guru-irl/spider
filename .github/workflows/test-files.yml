@@ -30,6 +30,8 @@ jobs:
     name: root files
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    env:
+      ROAM_V14_REQUIRED: '1'
     steps:
       - uses: actions/checkout@v4
       - name: Check inputs
@@ -70,6 +72,10 @@ jobs:
           sudo rm -rf "$rundir"
           test ! -e "$rundir"
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
+
+      - name: Prepare schema 14 compatibility source
+        if: steps.inputs.outputs.root == 'true'
+        run: bash scripts/ci/roam-v14-source.sh
 
       - name: Run test files
         if: steps.inputs.outputs.root == 'true'

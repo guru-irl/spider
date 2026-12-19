@@ -21,6 +21,23 @@ describe("auto-wake rewrite guard", () => {
   it("tells the controller not to reset a ledger naming another plan", () => {
     expect(read("subagent-driven-development/SKILL.md")).toMatch(/names another plan, stop; do not reset, reuse or delete it/i);
   });
+  it("hands off before bulk reads and resumes from the saved plan", () => {
+    const controller = read("using-superpowers/SKILL.md");
+    const triage = controller.split("</SUBAGENT-STOP>")[1]?.split("<EXTREMELY-IMPORTANT>")[0] ?? "";
+    for (const field of [/agent:\s*["']planner["']/, /context:\s*["']fresh["']/, /skill:\s*["']writing-plans["']/]) expect(triage).toMatch(field);
+    expect(triage).toMatch(/before bulk reads/i);
+    expect(triage).toMatch(/tiny|simple lookup/i);
+    expect(triage).toMatch(/existing.*plan|accepted.*plan/i);
+    for (const requirement of [/goal/i, /constraints/i, /evidence paths/i, /no.*(?:dumps|full.*conversation)/i]) expect(triage).toMatch(requirement);
+    expect(triage).toMatch(/read.*(?:saved|returned).*plan[\s\S]*use.*(?:plan|file)[\s\S]*before implementation/i);
+    for (const rel of ["executing-plans/SKILL.md", "subagent-driven-development/SKILL.md"]) {
+      const skill = read(rel);
+      expect(skill).toMatch(/read.*plan[\s\S]*use.*(?:plan|file)[\s\S]*before.*(?:setup|workspace)/i);
+    }
+    const planner = read("writing-plans/SKILL.md");
+    expect(planner.indexOf("delegated child")).toBeGreaterThan(-1);
+    expect(planner.indexOf("delegated child")).toBeLessThan(planner.indexOf("## Execution Handoff"));
+  });
   it("describes Pi discovery above a non-git directory", () => {
     expect(read("using-superpowers/references/pi-tools.md")).toMatch(/filesystem root when not in a repo/);
     expect(read("using-superpowers/SKILL.md")).toMatch(/filesystem root when not in a repo/);
@@ -54,7 +71,7 @@ describe("configured dispatch instructions", () => {
     "dispatching-parallel-agents/SKILL.md", "executing-plans/SKILL.md", "requesting-code-review/SKILL.md",
     "subagent-driven-development/SKILL.md", "subagent-driven-development/implementer-prompt.md",
     "subagent-driven-development/re-review-prompt.md", "subagent-driven-development/task-reviewer-prompt.md",
-    "using-superpowers/SKILL.md", "using-superpowers/references/pi-tools.md", "writing-plans/SKILL.md", ...pstack,
+    "using-superpowers/SKILL.md", "using-superpowers/references/pi-tools.md", "writing-plans/SKILL.md", "brainstorming/SKILL.md", ...pstack,
   ];
   // Match dispatch fields (including JSON and example placeholders), not mentions of overrides.
   const pin = /provider-qualified|github-copilot\/|\b(?:model|thinking)["'`]?\s*:\s*(?:["'`<\[]|[\w.-]+\/|(?:off|minimal|low|medium|high|xhigh|max)\b)|pass it as `model`/i;
@@ -74,10 +91,14 @@ describe("configured dispatch instructions", () => {
 
 describe("dispatching-parallel-agents is spider-native", () => {
   const md = read("dispatching-parallel-agents/SKILL.md");
-  it("uses configured roles and profiles instead of model pins", () => {
+  it("uses configured roles and routing instead of model pins", () => {
     expect(md).toMatch(/spider\.subagent_done/);
-    for (const text of [md, buildSpiderBlock(), read("subagent-driven-development/SKILL.md")]) {
-      expect(text).toContain('profile:"complex"');
+    const block = buildSpiderBlock();
+    const subagentSkill = read("subagent-driven-development/SKILL.md");
+    for (const text of [md, subagentSkill]) expect(text).toContain('profile:"complex"');
+    expect(block).toContain("Omit `profile`, `model` and `thinking` for automatic routing.");
+    expect(block).not.toContain('profile:"complex"');
+    for (const text of [md, block, subagentSkill]) {
       expect(text).not.toMatch(/provider-qualified|github-copilot\//);
     }
     const examples = md.split("\n").filter((line) => line.includes('agent: "worker"') && line.includes('task: "Fix'));

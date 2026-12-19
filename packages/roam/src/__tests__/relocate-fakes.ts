@@ -115,6 +115,7 @@ export function ports(s: FakeState): RelocatePorts & {confirmPending: RelocatePo
     return ok(value);
   };
   const result: RelocatePorts & {confirmPending: RelocatePorts["confirm"]} = {
+    verifyLedger: async () => ok(undefined), // Fresh sessions have no legacy ledger.
     withSession: async (_id, run) => {
       expect(_id).toBe(sessionId);
       expect(s.locked).toBe(false);

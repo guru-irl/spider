@@ -9,6 +9,9 @@ import { createReplica } from "@spider/db-core/testutil";
 import { openDbAt, openRoamStoreReadOnly, resolveProject, setGlobalDbPathForTests } from "../registry";
 import { paths } from "../paths";
 import * as migration from "../migrate";
+import { openDb } from "../db";
+import { assertPlannedStore, readUpgrade } from "../roam/upgrade-state";
+import { scopedFileIdentity } from "../roam/scoped-prefix";
 import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
 import { linkVerifiedStore, readFolderAssociation, readStoreLink, verifyAssociatedFolder, verifyStoreLink } from "../roam/store-links";
@@ -21,6 +24,7 @@ import { validateBatch } from "../roam/codec";
 import { createReplicaEffects } from "../roam/effects";
 import { createExportPolicy } from "../roam/event-policy";
 import { exportBatch } from "../roam/export";
+import { assignStoreKey } from "../roam/ledger-seed";
 import { seedSession } from "../roam/seed";
 import { cancelMapping, discoverRepository, ensureNativeStoreLinks, ensurePrivateStoreLink, mapLegacyRepositoryCheckout, mapRepository, mapWorkspace, resolveRepositoryKey, resumePendingMappings } from "../roam/repo-map";
 import { localEntries, readLocal, writeLocal } from "../roam/local-state";
@@ -196,22 +200,44 @@ it("repeated map refreshes a changed root fingerprint without merging", async ()
 }, 5000);
 afterEach(() => { for (const fixture of fixtures.splice(0)) fixture.close(); });
 
+function worktree(file: string, globalRoot: string, machineId = local) {
+  mkdirSync(dirname(file), { recursive: true });
+  const db = openDb(file);
+  migration.migrate(db, "worktree", { machineId, globalRoot });
+  return db;
+}
+
+// The replica is a local file. Remote writers contribute envelopes through
+// import, never by replacing a migrated database's machine identity.
+async function receiveReplica(global: ReturnType<typeof createReplica>, tombstone = false) {
+  const peer = createReplica("worktree", remote);
+  fixtures.push(peer);
+  peer.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('remote-session',1,?)").run(remote);
+  expect(seedSession(peer.db, "remote-session", 1, key, 1024 * 1024).complete).toBe(true);
+  peer.db.exec("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-one','remote-session',1,'keep','worker','done')");
+  if (tombstone) {
+    peer.db.exec("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-two','remote-session',2,'delete','worker','done')");
+    peer.db.exec("DELETE FROM runs WHERE id = 'task-two'");
+  }
+  const source = worktree(replicaPath(global.db, key), global.root);
+  assignStoreKey(source, key);
+  const artifact = await exportBatch(peer.db, { after: 0, targetBytes: 1024 * 1024, batchId: "receive-replica" },
+    createExportPolicy((_path, origin) => ({ machineId: origin, reference: "unavailable" })));
+  const now = Date.now();
+  const batch = await validateBatch(artifact, { storeKey: key, senderMachine: remote, senderStream: artifact.header.senderStream, now });
+  applyBatch(source, batch, { hubMachine: local, effects: createReplicaEffects(() => {}), now, sessionHome: () => null });
+  catalogReplica(global.db, key, source);
+  return { source, peer: peer.db };
+}
+
 it("mapping merges versions tombstones and retains redirect", async () => {
   const global = createReplica("global", local);
   fixtures.push(global);
-  const replicaFile = replicaPath(global.db, key);
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
-  const replica = openDbAt(replicaFile, "worktree");
+  const { source: replica } = await receiveReplica(global, true);
   const workspace = join(global.root, "checkout");
   mkdirSync(workspace);
   try {
-    replica.prepare("UPDATE roam_meta SET machine_id = ?, store_key = ?, capture_enabled = 1 WHERE id = 1").run(remote, key);
-    replica.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('remote-session',1,'active')");
-    replica.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('remote-session',1,?)").run(remote);
-    replica.exec("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-one','remote-session',1,'keep','worker','done')");
-    replica.exec("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-two','remote-session',2,'delete','worker','done')");
-    replica.exec("DELETE FROM runs WHERE id = 'task-two'");
-    catalogReplica(global.db, key, replica);
     const versions = replica.prepare("SELECT * FROM roam_versions ORDER BY entity,row_key").all();
     await mapWorkspace(global.db, { repoKey: "fixture-repo", workspaceId: "fixture-workspace", path: workspace });
     expect(savedLegacyPath(global.db, "fixture-repo", "fixture-workspace")).toBe(workspace);
@@ -225,21 +251,16 @@ it("mapping merges versions tombstones and retains redirect", async () => {
   } finally { replica.close(); }
 }, 5000);
 
-function interruptedFixture() {
+async function interruptedFixture() {
   const global = createReplica("global", local);
   fixtures.push(global);
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
-  const source = openDbAt(replicaPath(global.db, key), "worktree");
-  source.prepare("UPDATE roam_meta SET machine_id = ?, store_key = ?, capture_enabled = 1 WHERE id = 1").run(remote, key);
-  source.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('remote-session',1,'active')");
-  source.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('remote-session',1,?)").run(remote);
-  source.exec("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-one','remote-session',1,'keep','worker','done')");
-  catalogReplica(global.db, key, source);
+  const { source, peer } = await receiveReplica(global);
   const workspace = join(global.root, "checkout");
   mkdirSync(workspace);
   const input = { repoKey: "fixture-repo", workspaceId: "fixture-workspace", path: workspace };
   global.db.exec("CREATE TRIGGER fail_mapping BEFORE INSERT ON roam_workspace_maps BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
-  return { global, source, workspace, input };
+  return { global, source, peer, workspace, input };
 }
 
 async function incomingBatch() {
@@ -253,17 +274,15 @@ async function incomingBatch() {
 }
 
 it.each(["duplicate diagnosis", "other store key", "import in progress", "foreign machine", "trigger drift", "native Ledger"] as const)("rejects %s before recording an intent or fencing", async problem => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   f.global.db.exec("DROP TRIGGER fail_mapping");
   mkdirSync(join(f.workspace, ".spider"), { recursive: true });
-  const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+  const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root, problem === "foreign machine" ? remote : local);
   try {
-    target.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(local);
     if (problem === "native Ledger") target.prepare("INSERT INTO ledger_owners VALUES (?,'local',1,2)").run(f.workspace);
     if (problem === "duplicate diagnosis") target.exec("UPDATE roam_meta SET roamable=0, problem='Duplicate todo sequence for row IDs 17,29'");
     if (problem === "other store key") target.exec("UPDATE roam_meta SET store_key='worktree:other:workspace'");
     if (problem === "import in progress") target.exec("UPDATE roam_meta SET importing=1");
-    if (problem === "foreign machine") target.prepare("UPDATE roam_meta SET machine_id=?").run(remote);
     if (problem === "trigger drift") target.exec("CREATE TRIGGER foreign_guard BEFORE INSERT ON runs BEGIN SELECT 1; END");
     if (process.platform !== "win32") { chmodSync(join(f.workspace, ".spider"), 0o755); chmodSync(target.raw.name, 0o644); }
     const before = target.prepare("SELECT store_key,roamable,problem,importing FROM roam_meta").get();
@@ -280,10 +299,10 @@ it.each(["duplicate diagnosis", "other store key", "import in progress", "foreig
 }, 5000);
 
 it("resumes after the target commit but before the global publication commit", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try {
       expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
       expect(target.prepare("SELECT task AS text FROM runs").all()).toEqual([{ text: "keep" }]);
@@ -303,7 +322,7 @@ it("resumes after the target commit but before the global publication commit", a
 }, 5000);
 
 it("rolls back the global mapping if redirect publication fails", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     f.global.db.exec("CREATE TRIGGER fail_redirect BEFORE INSERT ON roam_cursors WHEN NEW.peer_stream LIKE 'spider-local:mapping-redirect:%' BEGIN SELECT RAISE(ABORT, 'redirect failed'); END");
@@ -311,7 +330,7 @@ it("rolls back the global mapping if redirect publication fails", async () => {
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
     expect(mappingRedirect(f.global.db, key)).toBeNull();
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try { expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key }); }
     finally { target.close(); }
     f.global.db.exec("DROP TRIGGER fail_redirect");
@@ -323,12 +342,12 @@ it("rolls back the global mapping if redirect publication fails", async () => {
 }, 5000);
 
 it("cancels a pending mapping and its fence, allowing imports and a different target", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeDefined();
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try {
       expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
       cancelMapping(f.global.db, key);
@@ -350,7 +369,7 @@ it("cancels a pending mapping and its fence, allowing imports and a different ta
 }, 5000);
 
 it("does not publish an in-flight mapping after cancellation and remapping", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     const old = mapWorkspace(f.global.db, f.input).then(() => null, error => String(error));
@@ -370,13 +389,12 @@ it("does not publish an in-flight mapping after cancellation and remapping", asy
 }, 5000);
 
 it("does not publish an older attempt after cancellation and a same-path retry", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   mkdirSync(join(f.workspace, ".spider"), { recursive: true });
-  const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+  const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
   const originalPrepare = f.global.db.prepare.bind(f.global.db);
   let replaced = false;
   try {
-    target.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(local);
     f.global.db.exec("DROP TRIGGER fail_mapping");
     f.global.db.prepare = sql => {
       const statement = originalPrepare(sql);
@@ -403,7 +421,7 @@ it("does not publish an older attempt after cancellation and a same-path retry",
 }, 5000);
 
 it("cancels when opening the source failed before fencing", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     f.source.exec("UPDATE roam_meta SET store_key=NULL; PRAGMA user_version=16");
@@ -417,10 +435,10 @@ it("cancels when opening the source failed before fencing", async () => {
 }, 5000);
 
 it("cleans an orphan fence at startup after target cleanup committed", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try {
       f.source.exec("CREATE TRIGGER fail_unfence BEFORE DELETE ON roam_cursors WHEN OLD.peer_machine='' AND OLD.peer_stream='mapping-fence' BEGIN SELECT RAISE(ABORT, 'unfence failed'); END");
       expect(() => cancelMapping(f.global.db, key)).toThrow("unfence failed");
@@ -442,10 +460,10 @@ it("cleans an orphan fence at startup after target cleanup committed", async () 
 }, 5000);
 
 it("cleans an orphan target identity and fence at startup after the cancellation commit", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try {
       target.exec("CREATE TRIGGER fail_unstamp BEFORE UPDATE OF store_key ON roam_meta WHEN NEW.store_key IS NULL BEGIN SELECT RAISE(ABORT, 'unstamp failed'); END");
       expect(() => cancelMapping(f.global.db, key)).toThrow("unstamp failed");
@@ -465,7 +483,7 @@ it("cleans an orphan target identity and fence at startup after the cancellation
 }, 5000);
 
 it("cleans an orphan fence without a target locator on startup", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.source.exec("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES ('','mapping-fence',0)");
     expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
@@ -478,11 +496,11 @@ it("cleans an orphan fence without a target locator on startup", async () => {
 }, 5000);
 
 it("records one failed orphan cleanup and continues cleaning another", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   const secondKey = "worktree:fixture-repo:second" as const;
-  const secondSource = openDbAt(replicaPath(f.global.db, secondKey), "worktree");
+  const secondSource = worktree(replicaPath(f.global.db, secondKey), f.global.root);
   try {
-    secondSource.prepare("UPDATE roam_meta SET machine_id=?,store_key=? WHERE id=1").run(remote, secondKey);
+    assignStoreKey(secondSource, secondKey);
     const second = join(f.global.root, "second-checkout"); mkdirSync(second);
     const other = { repoKey: "fixture-repo", workspaceId: "second", path: second };
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
@@ -513,10 +531,9 @@ it("records one failed orphan cleanup and continues cleaning another", async () 
 it("recovers an interrupted target identity when no replica existed before mapping", async () => {
   const global = createReplica("global", local); fixtures.push(global);
   const workspace = join(global.root, "checkout"); mkdirSync(join(workspace, ".spider"), { recursive: true });
-  const target = openDbAt(join(workspace, ".spider", "project.db"), "worktree");
+  const target = worktree(join(workspace, ".spider", "project.db"), global.root);
   const input = { repoKey: "fixture-repo", workspaceId: "fixture-workspace", path: workspace };
   try {
-    target.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(local);
     expect(existsSync(replicaPath(global.db, key))).toBe(false);
     global.db.exec("CREATE TRIGGER fail_mapping BEFORE INSERT ON roam_workspace_maps BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
     await expect(mapWorkspace(global.db, input)).rejects.toThrow("interrupted");
@@ -535,11 +552,11 @@ it("recovers an interrupted target identity when no replica existed before mappi
 }, 5000);
 
 it.each(["outside the workspace layout", "to a different workspace database"] as const)("refuses an orphan locator %s", async variant => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   const otherFile = variant === "outside the workspace layout" ? join(f.global.root, "unrelated.db") : join(f.global.root, "other", ".spider", "project.db");
-  const unrelated = openDbAt(otherFile, "worktree");
+  const unrelated = worktree(otherFile, f.global.root);
   try {
-    unrelated.prepare("UPDATE roam_meta SET machine_id=?,store_key=? WHERE id=1").run(local, key);
+    assignStoreKey(unrelated, key);
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     const original = readLocal<{ file: string; clearOnCancel: boolean }>(f.source, "mapping-fence-target", key)!;
     writeLocal(f.source, "mapping-fence-target", key, { ...original, file: unrelated.raw.name });
@@ -553,7 +570,7 @@ it.each(["outside the workspace layout", "to a different workspace database"] as
 }, 5000);
 
 it("retains an orphan fence when its target locator is malformed", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     const original = readLocal(f.source, "mapping-fence-target", key);
@@ -562,7 +579,7 @@ it("retains an orphan fence when its target locator is malformed", async () => {
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeDefined();
     writeLocal(f.source, "mapping-fence-target", key, original);
     await resumePendingMappings(f.global.db);
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try { expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: null }); }
     finally { target.close(); }
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined();
@@ -570,14 +587,13 @@ it("retains an orphan fence when its target locator is malformed", async () => {
 }, 5000);
 
 it("keeps the fence when the target database is replaced before recovery", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   const file = join(f.workspace, ".spider", "project.db"), original = `${file}.original`, replacement = `${file}.replacement`;
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     renameSync(file, original);
-    const other = openDbAt(file, "worktree");
+    const other = worktree(file, f.global.root);
     try {
-      other.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(local);
       f.global.db.exec("DROP TRIGGER fail_mapping");
       await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(/mapping fence target/i);
       expect(() => cancelMapping(f.global.db, key)).toThrow(/changed mapping fence target/i);
@@ -594,11 +610,11 @@ it("keeps the fence when the target database is replaced before recovery", async
 }, 5000);
 
 it("does not remove a target identity that already existed before mapping", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   mkdirSync(join(f.workspace, ".spider"), { recursive: true });
-  const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+  const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
   try {
-    target.prepare("UPDATE roam_meta SET machine_id=?,store_key=? WHERE id=1").run(local, key);
+    assignStoreKey(target, key);
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     cancelMapping(f.global.db, key);
     expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
@@ -608,10 +624,10 @@ it("does not remove a target identity that already existed before mapping", asyn
 }, 5000);
 
 it("preserves a target identity claimed by a local session before cancellation", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try {
       target.exec("INSERT INTO sessions(id,started_at) VALUES ('local-session',1)");
       expect(seedSession(target, "local-session", 1, key, 1024 * 1024).complete).toBe(true);
@@ -624,10 +640,10 @@ it("preserves a target identity claimed by a local session before cancellation",
 }, 5000);
 
 it("keeps the target and fence intact when the global cancellation commit fails", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try {
       f.global.db.exec("CREATE TRIGGER fail_cancel BEFORE DELETE ON roam_cursors WHEN OLD.peer_stream LIKE 'spider-local:mapping-intent:%' BEGIN SELECT RAISE(ABORT, 'cancel commit failed'); END");
       expect(() => cancelMapping(f.global.db, key)).toThrow("cancel commit failed");
@@ -643,13 +659,12 @@ it("keeps the target and fence intact when the global cancellation commit fails"
 }, 5000);
 
 it("records a failed resume and continues resuming other pending mappings", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   const secondKey = "worktree:fixture-repo:second" as const;
-  const secondSource = openDbAt(replicaPath(f.global.db, secondKey), "worktree");
+  const secondSource = worktree(replicaPath(f.global.db, secondKey), f.global.root);
   try {
-    secondSource.prepare("UPDATE roam_meta SET machine_id=?, store_key=?, capture_enabled=1").run(remote, secondKey);
-    secondSource.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('second-session',1,'active')");
-    secondSource.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('second-session',1,?)").run(remote);
+    secondSource.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('second-session',1,?)").run(local);
+    expect(seedSession(secondSource, "second-session", 1, secondKey, 1024 * 1024).complete).toBe(true);
     const second = join(f.global.root, "second-checkout"); mkdirSync(second);
     const other = { repoKey: "fixture-repo", workspaceId: "second", path: second };
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
@@ -673,7 +688,7 @@ it("records a failed resume and continues resuming other pending mappings", asyn
 }, 5000);
 
 it("skips a malformed pending intent while resuming a healthy one", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     writeLocal(f.global.db, "mapping-intent", "invalid", null);
@@ -687,7 +702,7 @@ it("skips a malformed pending intent while resuming a healthy one", async () => 
 }, 5000);
 
 it("import after verification is refused by the mapping fence", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     const batch = await incomingBatch();
@@ -708,7 +723,7 @@ it("import after verification is refused by the mapping fence", async () => {
 }, 5000);
 
 it("fenced replica refusal is retryable and names the store", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     await mapWorkspace(f.global.db, f.input);
@@ -722,14 +737,14 @@ it("fenced replica refusal is retryable and names the store", async () => {
 }, 5000);
 
 it("local writes during mapping keep verification valid", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     mkdirSync(join(f.workspace, ".spider"), { recursive: true });
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try {
-      target.prepare("UPDATE roam_meta SET machine_id = ?, store_key = ? WHERE id = 1").run(local, key);
-      const artifact = await exportBatch(f.source, { after: 0, targetBytes: 1024 * 1024, batchId: "initial-copy" }, createExportPolicy((_path, origin) => ({ machineId: origin, reference: "unavailable" })));
+      assignStoreKey(target, key);
+      const artifact = await exportBatch(f.peer, { after: 0, targetBytes: 1024 * 1024, batchId: "initial-copy" }, createExportPolicy((_path, origin) => ({ machineId: origin, reference: "unavailable" })));
       const now = Date.now();
       const batch = await validateBatch(artifact, { storeKey: key, senderMachine: remote, senderStream: artifact.header.senderStream, now });
       applyBatch(target, batch, { hubMachine: local, effects: createReplicaEffects(() => {}), now, sessionHome: () => null });
@@ -748,10 +763,10 @@ it("local writes during mapping keep verification valid", async () => {
 }, 5000);
 
 it("mapping refuses publication if target no longer contains a replica version", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     try { target.prepare("DELETE FROM roam_versions WHERE entity = 'runs' AND row_key = 'task-one'").run(); }
     finally { target.close(); }
     f.global.db.exec("DROP TRIGGER fail_mapping");
@@ -761,7 +776,7 @@ it("mapping refuses publication if target no longer contains a replica version",
 }, 5000);
 
 it("pending mappings resume after reopening the global store", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     f.global.db.exec("DROP TRIGGER fail_mapping");
@@ -777,7 +792,7 @@ it("pending mappings resume after reopening the global store", async () => {
 }, 5000);
 
 it("concurrent retries of the same mapping converge without duplicate changes", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     const outcomes = await Promise.allSettled([mapWorkspace(f.global.db, f.input), mapWorkspace(f.global.db, f.input)]);
@@ -791,10 +806,10 @@ it("concurrent retries of the same mapping converge without duplicate changes", 
 }, 5000);
 
 it("interrupted mapping resumes without duplicate changes", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
-    const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
+    const target = worktree(join(f.workspace, ".spider", "project.db"), f.global.root);
     target.prepare("INSERT INTO sessions(id, started_at, origin_machine) VALUES ('target-session', 1, ?)").run(local);
     const before = target.prepare("SELECT change_id FROM roam_changes ORDER BY change_id").all();
     target.close();
@@ -814,7 +829,7 @@ it("interrupted mapping resumes without duplicate changes", async () => {
 }, 5000);
 
 it("mapping is invisible until verification commits", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
@@ -825,7 +840,7 @@ it("mapping is invisible until verification commits", async () => {
 }, 5000);
 
 it("conflicting pending mapping is refused", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
     const other = join(f.global.root, "other");
@@ -837,7 +852,7 @@ it("conflicting pending mapping is refused", async () => {
 }, 5000);
 
 it("repeated completed mapping is a no-op", async () => {
-  const f = interruptedFixture();
+  const f = await interruptedFixture();
   try {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     await mapWorkspace(f.global.db, f.input);
@@ -977,10 +992,18 @@ it("links only a private snapshot for an explicitly mapped box DB file", async (
   try {
     source.exec("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('first','insight','snapshot row','active','user',1)");
     const streamId = source.prepare("SELECT stream_id FROM roam_meta").pluck().get();
+    const original = readUpgrade(source);
     const input = { repoKey: "explicit", dbFile: file, role: "box" } as const;
     await mapRepository(global.db, input);
     const link = verifyStoreLink(global.db, key);
     expect(link).toMatchObject({ file: replicaPath(global.db, key), storage: "private", streamId });
+    const installed = openDb(link.file, { fileMustExist: true });
+    try {
+      expect(readUpgrade(installed).instance).toBe(scopedFileIdentity(link.file).instance);
+      expect(readUpgrade(installed).instance).not.toBe(original.instance);
+      expect(() => assertPlannedStore(global.db, key, installed)).not.toThrow();
+    } finally { installed.close(); }
+    expect(readUpgrade(source)).toEqual(original);
     expect(ensurePrivateStoreLink(global.db, key, local)).toEqual(link);
     expect(source.prepare("SELECT store_key FROM roam_meta").pluck().get()).toBeNull();
     source.exec("UPDATE memory SET content='after snapshot'");
@@ -990,6 +1013,15 @@ it("links only a private snapshot for an explicitly mapped box DB file", async (
     finally { read?.close(); }
     expect(global.db.prepare("SELECT count(*) FROM roam_folder_associations").pluck().get()).toBe(0);
   } finally { source.close(); }
+});
+
+it("rejects a copied source proof before authorizing a box snapshot", async () => {
+  const global = locatorFixture(), file = join(global.root, "copy.db");
+  const source = nativeStore(join(global.root, "original.db"), "repo");
+  try { await source.raw.backup(file); }
+  finally { source.close(); }
+  await expect(mapRepository(global.db, { repoKey: "copied", dbFile: file, role: "box" })).rejects.toThrow(/proof/i);
+  expect(readStoreLink(global.db, "repo:copied")).toBeUndefined();
 });
 
 it("retries private store creation after an interrupted migration", () => {
@@ -1009,11 +1041,13 @@ it("retries private store creation after an interrupted migration", () => {
 
 it("reuses an existing private replica without changing its stream", async () => {
   const global = locatorFixture();
-  const replica = createReplica("repo", local); fixtures.push(replica);
   const key = "repo:fixture-repo", file = replicaPath(global.db, key);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  await replica.db.raw.backup(file);
-  const streamId = replica.db.prepare("SELECT stream_id FROM roam_meta").pluck().get();
+  const replica = openDbAt(file, "repo", { allowRoamStoreCreation: true });
+  assignStoreKey(replica, key);
+  const streamId = replica.prepare("SELECT stream_id FROM roam_meta").pluck().get();
+  replica.close();
+  expect(readStoreLink(global.db, key)).toBeUndefined();
   expect(ensurePrivateStoreLink(global.db, key, local)).toMatchObject({ file, streamId, storage: "private" });
   expect(verifyStoreLink(global.db, key)).toMatchObject({ file, streamId, storage: "private" });
 });
@@ -1140,16 +1174,18 @@ it("does not assign a key at another store's private path", async () => {
 
 
 it.each(["original", "replaced"] as const)("keeps the legacy fence's proof of the %s destination", async mode => {
-  const global = locatorFixture(), replica = createReplica("repo", local); fixtures.push(replica);
+  const global = locatorFixture();
   const key = "repo:fixture-repo", checkout = join(global.root, "checkout"), file = join(checkout, ".spider", "repo.db");
   const native = nativeStore(file, "repo");
   try { native.prepare("UPDATE roam_meta SET store_key=?").run(key); }
   finally { native.close(); }
   const { dev, ino } = statSync(file, { bigint: true });
-  fenceReplicaForMapping(replica.db, key, { file, device: String(dev), inode: String(ino), clearOnCancel: false });
-  const privateFile = replicaPath(global.db, key);
-  mkdirSync(dirname(privateFile), { recursive: true, mode: 0o700 });
-  await replica.db.raw.backup(privateFile);
+  mkdirSync(dirname(replicaPath(global.db, key)), { recursive: true, mode: 0o700 });
+  const replica = openDbAt(replicaPath(global.db, key), "repo", { allowRoamStoreCreation: true });
+  try {
+    assignStoreKey(replica, key);
+    fenceReplicaForMapping(replica, key, { file, device: String(dev), inode: String(ino), clearOnCancel: false });
+  } finally { replica.close(); }
   global.db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("fixture-repo", checkout);
   writeLocal(global.db, "mapping-redirect", key, file);
   if (mode === "replaced") {

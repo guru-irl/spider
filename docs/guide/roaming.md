@@ -24,6 +24,8 @@ If you repeat a completed enrollment while the hub is disabled, the command retu
 
 ## Upgrade a box
 
+If you are moving from schema 14 to 15, [sync every machine and upgrade the Ledger offline](roaming-upgrade.md#upgrade-roaming-databases-offline). Installing a release on a box does not migrate its roaming databases.
+
 Each Spider release specifies the exact pi version to install on boxes. When the pin changes, the upgrade replaces pi in place under the same npm prefix. It does not restart sessions or roll back pi.
 
 1. On the box, follow the [disable procedure](#forget-and-remove-a-box) in step 2, without retiring the box. Close the enrollment's pi sessions and leave roaming disabled during the upgrade.

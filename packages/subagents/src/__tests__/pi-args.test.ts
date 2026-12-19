@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, onTestFinished, vi } from "vitest";
 afterEach(() => vi.unstubAllEnvs());
 import { paths } from "@spider/db-core";
 import * as fs from "node:fs";
@@ -83,6 +83,35 @@ describe("buildChildSpawnSpec", () => {
     expect(spec.sessionFile!.startsWith(scratchRoot)).toBe(true);
     expect(spec.sessionFile!.endsWith(".jsonl")).toBe(true);
     expect(spec.sessionFile!.includes("/tmp")).toBe(false);
+  });
+
+  it.each(["rpc", "print"] as const)("planner receives a child-only boundary in %s mode", childMode => {
+    const caseRoot = fs.mkdtempSync(path.join(scratchRoot, "planner-"));
+    onTestFinished(() => fs.rmSync(caseRoot, { recursive: true, force: true }));
+    vi.stubEnv("PI_SUBAGENT_PI_BINARY", path.join(caseRoot, "missing-pi"));
+    const skill = "/skill/SKILL.md";
+    const planner = buildChildSpawnSpec({ ...base, agent: "planner", task: "Plan the migration", skill, scratchRoot: caseRoot, childMode, supervise: true });
+    expect(planner.childMode).toBe(childMode);
+    const deliveredTask = childMode === "rpc" ? planner.prompt : planner.argv.find(arg => arg.startsWith("Task: "));
+    expect(deliveredTask).toContain(`read and follow the skill at ${JSON.stringify(skill)}`);
+    expect(deliveredTask).toContain("Plan the migration");
+    expect(planner.argv).not.toContain("--fork");
+    const exclusions = planner.argv.indexOf("--exclude-tools");
+    const excluded = exclusions < 0 ? [] : planner.argv[exclusions + 1].split(",");
+    expect(excluded).not.toContain("edit");
+    expect(excluded).not.toContain("write");
+    const prompt = fs.readFileSync(planner.argv[planner.argv.indexOf("--append-system-prompt") + 1], "utf8");
+    expect(prompt).toMatch(/planner/i);
+    expect(prompt).toMatch(/work inline/i);
+    expect(prompt).toMatch(/no delegation/i);
+    expect(prompt).toMatch(/planning (?:stage|artifacts)/i);
+    expect(prompt).toMatch(/decisions.*risks.*next checks/i);
+    expect(prompt).toMatch(/stop/i);
+    expect(prompt).toMatch(/ESCALATION\[severity\]/);
+    if (childMode === "rpc") expect(prompt).toMatch(/end your turn and wait/i);
+    const worker = buildChildSpawnSpec({ ...base, role: "planner", skill, scratchRoot: caseRoot, childMode });
+    const workerPrompt = fs.readFileSync(worker.argv[worker.argv.indexOf("--append-system-prompt") + 1], "utf8");
+    expect(workerPrompt).not.toMatch(/planning artifacts/i);
   });
 
   it.each(["rpc", "print"] as const)("defaults reviewer exclusions without a host list in %s mode", childMode => {
@@ -200,4 +229,18 @@ it("recognizes max suffixes and passes max through the explicit pi CLI flag", ()
   const built = buildPiArgs({ baseArgs: [], task: "hi", sessionEnabled: false, inheritProjectContext: false, inheritSkills: false, model: "acme/model:max" });
   expect(built.args.slice(built.args.indexOf("--model"), built.args.indexOf("--model") + 2)).toEqual(["--model", "acme/model"]);
   expect(built.args.slice(built.args.indexOf("--thinking"), built.args.indexOf("--thinking") + 2)).toEqual(["--thinking", "max"]);
+});
+
+it.each(["print", "rpc"] as const)("encodes each exact worker assignment once in %s mode", childMode => {
+  const root = fs.mkdtempSync(path.join(scratchRoot, "exact-"));
+  onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+  vi.stubEnv("PI_SUBAGENT_PI_BINARY", path.join(root, "unused"));
+  for (const [id, thinking] of [["gpt-6.1-terra", "xhigh"], ["gpt-6.1-terra", "max"], ["gpt-6.2-sol", "high"],
+    ["gpt-6.2-sol", "xhigh"], ["gpt-6.3-astra", "medium"]]) {
+    const model = `github-copilot/${id}`;
+    const spec = buildChildSpawnSpec({ ...base, runId: `${id}-${thinking}`, scratchRoot: root, model, thinking, childMode });
+    expect(spec.childMode).toBe(childMode);
+    expect(spec.argv.flatMap((arg, i) => arg === "--model" ? [spec.argv[i + 1]] : [])).toEqual([model]);
+    expect(spec.argv.flatMap((arg, i) => arg === "--thinking" ? [spec.argv[i + 1]] : [])).toEqual([thinking]);
+  }
 });

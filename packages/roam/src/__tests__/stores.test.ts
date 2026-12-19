@@ -197,11 +197,10 @@ it("registered store discovery is cached until the registry changes", () => {
   expect(stores.openStore(added.storeKey).db.raw.name).toBe(added.db.raw.name);
 }, 5000);
 it("registered repository memory resolves to its existing store", async () => {
-  const { global, source, stores } = fixture(); const repo = createReplica("repo", HUB); fixtures.push(repo);
+  const { global, source, stores } = fixture(); const repo = createReplica("repo", HUB, { file: "spider/repo.db" }); fixtures.push(repo);
   repo.db.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('memory-a','convention','portable',1)").run();
   enableMemoryCapture(repo.db, repo.storeKey);
-  const directory = join(repo.root, "spider"); mkdirSync(directory, { mode: 0o700 }); const file = join(directory, "repo.db");
-  await repo.db.raw.backup(file); chmodSync(file, 0o600);
+  const file = repo.db.raw.name;
   global.db.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,db_path,created_at,last_seen_at) VALUES ('registered',?,?,?,1,1)")
     .run(source.root, repo.root, source.db.raw.name);
   const batch = await stores.export(repo.storeKey, 0, 4096, "repository-batch");

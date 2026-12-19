@@ -1,3 +1,4 @@
+import { assertDispatch } from "./peer-policy";
 import { HOSTING_WARNING_CODE, copyHostingWarning, validHostingWarnings, type SessionHostingWarning } from "./hosting-warning";
 import { parseReadiness } from "@spider/db-core/roam/readiness";
 import { validReadiness } from "./session-control";
@@ -13,7 +14,9 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 export async function remoteObservation(transport: Transport, peer: Peer, kind: "consumers" | "doctor" | "hosting", config: RoamConfig): Promise<unknown> {
+  assertDispatch(config, peer);
   const handle = await transport.resolve(peer);
+  assertDispatch(config, handle);
   const bytes = await transport.exec(handle, ["roam", "observe", kind], { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes });
   const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   if (!record(value) || value.version !== 1 || value.machineId !== peer.machineId || value.kind !== kind || !record(value.value))

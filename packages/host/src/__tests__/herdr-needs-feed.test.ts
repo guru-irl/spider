@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import type { Component } from '@earendil-works/pi-tui';
 import {
   bus,
-  GLOBAL_SCHEMA,
   installLedgerSchema,
   openDb,
   openDbAt,
@@ -20,7 +19,6 @@ import {
   installLedgerReviewSchema,
   installLedgerSnapshotSchema,
 } from '@spider/db-core';
-import { addRoamSchema } from '@spider/db-core/roam/schema';
 import * as admission from '../roam/admission.js';
 import * as sessions from '../decisions/session.js';
 import * as screens from '../decisions/screens.js';
@@ -90,8 +88,7 @@ async function fixture(admitted = false) {
   function registerProject() {
     const catalog = openDb(catalogPath);
     try {
-      catalog.exec(GLOBAL_SCHEMA);
-      addRoamSchema(catalog, 'global', machine);
+      installLedgerDb(catalog, machine, 'global');
       return resolveProjectReadOnlyIn(catalog, root, owner.sessionId);
     } finally { catalog.close(); }
   }

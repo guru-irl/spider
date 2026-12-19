@@ -1,7 +1,10 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
+import { collectOffline } from "../../../roam/src/ledger-upgrade-inventory";
+import { openDb } from "../db";
+import { migrate } from "../migrate";
 
 const wrapper = "better-sqlite3";
 const selector = "packages/db-core/src/sqlite-native.ts";
@@ -50,6 +53,33 @@ function valueLoads(file: string, text: string): number[] {
   scan(text, 1);
   return violations;
 }
+
+it("refuses inventory snapshots when the native selection is refused", () => {
+  const parent = join(process.cwd(), ".spider", "scratch");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(join(parent, "sqlite-inventory-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const globalRoot = join(root, "global"), scratchRoot = join(root, "evidence");
+  mkdirSync(globalRoot); mkdirSync(scratchRoot);
+  const machine = "11111111-1111-4111-8111-111111111111";
+  const db = openDb(join(globalRoot, "spider.db"));
+  try { migrate(db, "global", { machineId: machine, globalRoot }); }
+  finally { db.close(); }
+  const source = { version: 1 as const, machine, globalRoot, projects: [], repos: [], transcriptRoots: [], additional: [] };
+  const options = { cohort: "fixture", scratchRoot };
+  expect(collectOffline(source, options).catalog?.tables.projects?.rows).toEqual([]);
+
+  const key = Symbol.for("spider.sqlite-native-pin.v1");
+  const host: typeof process & { [key]?: unknown } = process;
+  const previous = Object.getOwnPropertyDescriptor(host, key);
+  onTestFinished(() => { if (previous) Object.defineProperty(host, key, previous); else delete host[key]; });
+  host[key] = { kind: "refused", reason: "SQLite verification refused" };
+  const refused = collectOffline(source, options);
+  expect(refused.catalog).toBeNull();
+  expect(refused.errors).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: "catalog-unavailable", detail: "SQLite verification refused" }),
+  ]));
+});
 
 it("routes runtime better-sqlite3 loads through the native selector", () => {
   const forbidden: string[] = [];

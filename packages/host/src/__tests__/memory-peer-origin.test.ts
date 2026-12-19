@@ -10,6 +10,7 @@ import {
   openDb,
   openDbReadOnly,
   openRepo,
+  paths,
   resolveProject,
   setGlobalDbPathForTests,
   installLedgerReviewSchema,
@@ -142,10 +143,12 @@ it("lets the agent reject received memory but not approve it", async ({ onTestFi
 
 it("refuses repo memory approval through the tool when the text came from a peer", async ({ onTestFinished }) => {
   const hub = hubFixture(onTestFinished);
+  const previousRoot = paths.globalRoot;
+  onTestFinished(() => { paths.globalRoot = previousRoot; });
+  paths.globalRoot = hub.root;
   const run = toolFixture(hub, onTestFinished);
   const db = openRepo(resolveProject(hub.root));
   onTestFinished(() => db.close());
-  db.prepare("UPDATE roam_meta SET machine_id = ? WHERE id = 1").run(HUB);
   const uuid = await receiveMemory({ db, storeKey: "repo:fixture-repo" }, onTestFinished, "repo");
   expect(await run("approve", uuid, "repo")).toMatchObject({ isError: true,
     content: [{ text: expect.stringMatching(/^Error:.*box-a\.invalid.*memory review/i) }],

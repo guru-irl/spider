@@ -1,9 +1,8 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { bus, GLOBAL_SCHEMA, installLedgerSchema, openDb, resolveProjectReadOnlyIn, WORKTREE_SCHEMA, type Db } from "@spider/db-core";
-import { GENERATED_TRIGGERS } from "@spider/db-core/roam/generated";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { bus, openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { commitChange, readWork } from "@spider/ledger";
 import { registerSubagentActions, RunStore, teardownCoordinators, emitEscalation, emitLog, emitStatus } from "../../../subagents/src/index";
@@ -35,15 +34,10 @@ function fixture(managed = false) {
   const cwd = join(root, "project");
   mkdirSync(cwd);
   const globalDb = open(join(root, "catalog.db"));
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
   const db = open(project.dbPath);
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", machine);
-  for (const trigger of GENERATED_TRIGGERS.worktree) db.exec(trigger.sql);
-  db.exec("CREATE INDEX idx_run_events_run_id ON run_events(run_id,id)");
-  installLedgerSchema(db);
+  installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
   const host: LedgerHostSession = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => sessionId } },
     db, globalDb, admission: { kind: "ordinary", home: null, blockers: [] } };

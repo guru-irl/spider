@@ -1,6 +1,7 @@
 import type { Db } from "@spider/db-core";
 import type { Owner } from "@spider/ledger";
 import { createLedgerAssignments } from "./assignments";
+import { readOwned } from "./owner-read";
 
 const assignmentPageSize = 20;
 type Reserve = (run: () => void) => void;
@@ -42,7 +43,7 @@ export function createResultPages(db: Db, owner: Owner, read: Reserve, write: Re
   function advance() {
     const [runId] = pending;
     pending.delete(runId);
-    if (runId === null) return read(discover);
+    if (runId === null) return read(() => readOwned(db, owner, discover));
     const consume = consumers.get(runId) ?? port.resultsFor(db, runId);
     let page: ReturnType<typeof consume>;
     write(() => { page = consume(); });

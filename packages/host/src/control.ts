@@ -1,14 +1,16 @@
 // packages/host/src/control.ts
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve } from "node:path";
 import { bundleDoctorLine, type LoadedBundle } from "./build-id";
 import { openGlobalReadOnly, openProjectReadOnly, openRepoReadOnly, resolveProject, paths, assertTestConfigPath, isThinkingLevel, THINKING_LEVELS, type Db, type ProjectInfo, ensurePrivateWorktreeDirectory } from "@spider/db-core";
 import { getVectorState, getVectorErrors, getEmbedDrainState, getEmbedderState, getEmbedLeaseState, safeReviewError } from "@spider/memory";
+import { parseWorkerPolicy } from "@spider/subagents";
 import { resolveSessionRunProject } from "./session-run-db";
 import { getEmbeddingRuntimeErrors } from "./embedding-runtime";
 import { bundledSkillCollections } from '../../superpowers/src/skills-dir.js';
 import { diagnoseDurableChildren } from '../../subagents/src/durable-adoption.js';
+import { upgradeDiagnostic } from "@spider/db-core/roam/upgrade-diagnostic";
 
 import { DEFAULT_INTRO_STYLE, DEFAULT_UPDATE_NOTICE, isAbsolutePathList, isIconStyle, isIntroStyle, isToolSelectorList, isUpdateNoticeMode } from "@spider/ui";
 import { isUsageConfigKey, readUsageConfig, USAGE_DEFAULTS, usageConfigError } from "./usage/config.js";
@@ -45,6 +47,8 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   ...ROUTING_SAFETY_DEFAULTS,
   "embeddings.drain": true,
   "conversations.enabled": true,
+  "models.workerRouting": true,
+  "models.workerPremiumLimit": 8,
   "subagents.childMode": "rpc",
   "subagents.keepCacheWarm": true,
   "subagents.keepCacheWarmMaxIdleMinutes": 60,
@@ -69,6 +73,7 @@ export const REVIEWER_CONFIG_KEYS: readonly string[] = Object.freeze([
 
 export const GLOBAL_ONLY_CONFIG_KEYS: readonly string[] = Object.freeze([
   "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled", ACCENT_KEY, "conversations.enabled",
+  "models.workerRouting", "models.workerPremiumLimit",
   ...REVIEWER_CONFIG_KEYS,
 ]);
 
@@ -86,10 +91,12 @@ class ConfigParseError extends Error {}
 
 function readJson(file: string): Record<string, unknown> {
   assertTestConfigPath(file);
-  if (!existsSync(file)) return {};
   let text: string;
-  try { text = readFileSync(file, "utf-8"); }
-  catch (error) {
+  try {
+    // Only a missing file permits defaults. Inaccessible paths and broken links may hide an opt-out.
+    if (!lstatSync(file, { throwIfNoEntry: false })) return {};
+    text = readFileSync(file, "utf-8");
+  } catch (error) {
     throw new ConfigParseError(`unreadable config file ${file}: ${error instanceof Error ? error.message : String(error)}`);
   }
   try {
@@ -184,6 +191,8 @@ function configLayers(cwd: ConfigProject, localRoot = configStateRoot(cwd), glob
       errors.push(`invalid value for exec.enforce in ${file}: expected a boolean`);
     }
   }
+  const policy = parseWorkerPolicy(global.config["models.workerRouting"], global.config["models.workerPremiumLimit"]);
+  if (policy.kind === "invalid") errors.push(`invalid worker routing in ${globalFile}: ${policy.reason}`);
   if (Object.hasOwn(global.config, ACCENT_KEY) && !storedAccent(global.config[ACCENT_KEY])) {
     errors.push(`invalid ${ACCENT_KEY} in ${globalFile}: expected a /color palette name`);
   }
@@ -268,7 +277,7 @@ function normalizeLearningPasses(layer: Record<string, unknown>): Record<string,
 
 /** Effective config and its provenance come from the same read of both layers. */
 export function configValues(cwd: ConfigProject, localRoot?: string, globalRoot: string = paths.globalRoot): {
-  config: Record<string, unknown>; sources: Record<string, ConfigSource>; errors: string[]; warnings: string[]; globalFile: string;
+  config: Record<string, unknown>; sources: Record<string, ConfigSource>; errors: string[]; warnings: string[]; globalFile: string; globalReadFailed?: boolean;
 } {
   const layers = configLayers(cwd, localRoot, globalRoot);
   const g = normalizeLearningPasses(layers.global.config);
@@ -333,7 +342,8 @@ export function configValues(cwd: ConfigProject, localRoot?: string, globalRoot:
     sources["models.defaults"] = Object.fromEntries(Object.keys({ ...global, ...local }).map(role =>
       [role, Object.hasOwn(local, role) ? "local" : "global"]));
   }
-  return { config: all, sources, errors: layers.errors, warnings: layers.warnings, globalFile: layers.globalFile };
+  return { config: all, sources, errors: layers.errors, warnings: layers.warnings, globalFile: layers.globalFile,
+    ...(layers.global.error ? { globalReadFailed: true } : {}) };
 }
 
 export interface ConfigWriteResult {
@@ -352,6 +362,11 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: ConfigProject, k
   if (key === undefined) throw new Error(`control config ${op}: key required`);
   if (op === "set" && GLOBAL_ONLY_CONFIG_KEYS.includes(key) && scope !== "global") {
     throw new Error(`${key} is global-only; use scope:"global"`);
+  }
+  if (op === "set" && (key === "models.workerRouting" || key === "models.workerPremiumLimit")) {
+    // Validate each write independently, including a limit set while routing is off.
+    const policy = key === "models.workerRouting" ? parseWorkerPolicy(value ?? null, undefined) : parseWorkerPolicy(true, value ?? null);
+    if (policy.kind === "invalid") throw new Error(policy.reason);
   }
   if (op === "set" && key === ACCENT_KEY && !storedAccent(value)) {
     throw new Error(`${ACCENT_KEY} must be a /color palette name`);
@@ -470,6 +485,15 @@ export function controlDoctor(cwd: string, sessionId?: string, bundle?: LoadedBu
   if (drainEnabled === false) lines.push("- embeddings: drain disabled; queue age is informational");
 
   const checkRoaming = (db: Db, scope: string): void => {
+    try {
+      if (upgradeDiagnostic(db).length) {
+        ok = false;
+        lines.push(`- Ledger (${scope}) held; run spider roam doctor`);
+      }
+    } catch {
+      ok = false;
+      lines.push(`- Ledger (${scope}) unavailable; run spider roam doctor`);
+    }
     try {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roam_meta'").get()) return;
       const meta = db.prepare("SELECT store_key, capture_enabled, roamable, problem FROM roam_meta WHERE id = 1").get() as

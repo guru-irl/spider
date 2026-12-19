@@ -18,6 +18,8 @@ import { createReplica } from "@spider/db-core/testutil";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createHomeStore } from "../relocate/home";
 import * as codec from "@spider/db-core/roam/codec";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
@@ -630,7 +632,14 @@ it("rejects an unrelated repo key, wrong moving epoch, and wrong hub for a keyed
 // not enough: apply must compare it with the one pinned for this move.
 function replaceStoreLink(catalog: Db, key: StoreKey, store: Db) {
   const stream = "44444444-4444-4444-8444-444444444444";
-  store.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run(stream);
+  // Model a valid replacement, not a corrupt store that fails on open.
+  const proof = readUpgrade(store);
+  expect(proof.kind).toBe("fresh");
+  store.raw.transaction(() => {
+    store.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run(stream);
+    store.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?")
+      .run(canonicalScopedJson({ ...proof, stream }), '["store"]');
+  }).immediate();
   expect(catalog.prepare("UPDATE roam_store_links SET stream_id=? WHERE store_key=?").run(stream, key).changes).toBe(1);
   expect(verifyStoreLink(catalog, key).streamId).toBe(stream);
 }
@@ -1038,6 +1047,14 @@ describe("relocate adapters", () => {
     f.options.transport={...f.options.transport,exec:async(_peer,_argv,input)=>{activated++;return Buffer.from(JSON.stringify(await handleRelocateAgent(JSON.parse(input.stdin!.toString()),destination)));}};
     f.options.sync.sync=async machine=>{if(machine!==box)throw new Error("wrong destination");targetHome=home;return [];};
     const adapters=createRelocateAdapters(f.options),placement={...source.value.placement,machineId:box};
+    // The destination receives the home first. Neither a missing project row
+    // nor a child with the same ID can stand in for the actual parent.
+    for (const fault of ["missing", "child"]) {
+      if (fault === "child") worktree.db.prepare("INSERT INTO sessions(id,started_at,origin_machine,parent_session_id) VALUES (?,1,?,'other')").run(id, hub);
+      expect(await adapters.setHome.activate(home,placement)).toMatchObject({ok:false,refusal:{code:"home-unavailable"}});
+      expect(worktree.db.prepare("SELECT * FROM roam_sessions WHERE session_id=?").get(id)).toBeUndefined();
+    }
+    worktree.db.prepare("UPDATE sessions SET parent_session_id=NULL WHERE id=?").run(id);
     expect(await adapters.setHome.activate(home,placement)).toEqual({ok:true,value:undefined});
     expect(worktree.db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id)).toEqual({epoch:16,state:"active"});
     const previous=activated;f.options.sync.sync=async()=>{throw new Error("offline");};
@@ -1249,6 +1266,7 @@ describe("relocate adapters", () => {
     const work = <T>(value: T) => { wall += 10; monotonic += 1; return Promise.resolve({ ok: true as const, value }); };
     const unexpectedFirstHome = async () => { throw new Error("unexpected first-home operation"); };
     const p: RelocatePorts = {
+      verifyLedger: async () => ({ ok: true, value: undefined }),
       readExactHome: unexpectedFirstHome, fenceResident: unexpectedFirstHome, unfenceResident: unexpectedFirstHome,
       homes: {
         read: async () => { wall += 10; monotonic++; return home; },

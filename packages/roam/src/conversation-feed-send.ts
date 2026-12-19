@@ -1,3 +1,4 @@
+import { dispatchPeers } from "./peer-policy";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { openDbReadOnly, type Db } from "@spider/db-core";
@@ -27,7 +28,7 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
   // coverage only after this sender has confirmed the active mode.
   const confirmedRepoMode = new Map<string, boolean>();
   const sharedRepo = () => config.shareRepoConversations === true;
-  const enrolled = (peer: Peer) => config.enabled && config.peers.some(current => sameIntercomRoute(current, peer));
+  const enrolled = (peer: Peer) => config.enabled && dispatchPeers(config).some(current => sameIntercomRoute(current, peer));
   const mayShare = (peer: Peer) => enrolled(peer) && !hasQueuedOrActiveMove(peer.machineId) && !hasMovingHome(globalDb, peer.machineId);
   async function candidates(peer: Peer): Promise<Feed[]> {
     const rows = globalDb.prepare("SELECT session_id FROM session_homes WHERE machine_id=? AND move_id IS NOT NULL AND state IN ('stopped','running') ORDER BY session_id")

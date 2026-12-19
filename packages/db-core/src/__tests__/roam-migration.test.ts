@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -8,7 +8,14 @@ import { openDb, type Db } from "../db";
 import { migrate } from "../migrate";
 import { openDbAt, resolveProject, setGlobalDbPathForTests } from "../registry";
 import { V13 } from "./fixtures/historical-schemas";
-import type { Scope } from "../roam/types";
+import type { MachineId, Scope } from "../roam/types";
+import { inspectNativeStart, routeRepoRows } from "../roam/upgrade-evidence";
+import { addRoamSchema } from "../roam/schema";
+import { GENERATED_TRIGGERS } from "../roam/generated";
+import { assertLedgerReady } from "../roam/upgrade-state";
+import { collectNativeEvidence } from "../roam/upgrade-native";
+import { inspectLegacyFile } from "../roam/upgrade-input";
+import { nativeInput } from "./fixtures/upgrade-plan";
 
 const roots: string[] = [];
 const MACHINE = "11111111-1111-4111-8111-111111111111";
@@ -146,14 +153,133 @@ describe("roaming schema migration", () => {
     expect(existsSync(root)).toBe(false);
   }, 5000);
 
-  it("converts duplicate historical sequences into distinct open work", () => {
-    const root = fixtureRoot(), db = oldDb(root, "worktree");
+  function duplicateTodos(root: string, version: 13 | 14) {
+    const source = oldDb(root, "worktree");
     try {
-      db.exec(`INSERT INTO todos (id, session_id, seq, text, created_at) VALUES
+      source.exec("INSERT INTO sessions(id,started_at) VALUES ('session-a',1)");
+      source.exec(`INSERT INTO todos (id, session_id, seq, text, created_at) VALUES
         (17, 'session-a', 1, 'first', 1), (29, 'session-a', 1, 'second', 1)`);
-      migrate(db, "worktree", { machineId: MACHINE, globalRoot: root, projectKey: root });
-      expect(db.prepare("SELECT goal FROM ledger_work ORDER BY goal").pluck().all()).toEqual(["first", "second"]);
-      expect(db.prepare("SELECT roamable,problem FROM roam_meta").get()).toEqual({ roamable: 1, problem: null });
+      if (version === 14) {
+        addRoamSchema(source, "worktree", MACHINE);
+        for (const trigger of GENERATED_TRIGGERS.worktree) source.exec(trigger.sql);
+        source.raw.pragma("user_version = 14");
+      }
+    } finally { source.close(); }
+    return join(root, "worktree-old.db");
+  }
+
+  it("holds the same v13 duplicate sequences without original UUIDs before backfill", () => {
+    const root = fixtureRoot(), path = duplicateTodos(root, 13), before = readFileSync(path);
+    const observed = inspectLegacyFile(path, "worktree", { nativeProject: root });
+    if (observed.kind !== "present") throw new Error("Missing legacy fixture");
+    expect(routeRepoRows([observed.inventory], []).impacts.filter(item => item.reason === "missing original UUID")
+      .map(item => item.id).sort()).toEqual(["17", "29"]);
+    const db = openDb(path);
+    try { expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/migration required/i); }
+    finally { db.close(); }
+    expect(readFileSync(path).equals(before)).toBe(true);
+  });
+
+  function nativeProject() {
+    const { root: agent, sources: [source] } = nativeInput(false);
+    vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    chmodSync(join(source.globalRoot, "roam"), 0o700);
+    const { project: root, path } = source.projects[0];
+    return { agent, root, path, options: { machineId: MACHINE, globalRoot: source.globalRoot } };
+  }
+
+  function finishedChild(outside: boolean, withTodo: boolean) {
+    const fixture = nativeProject();
+    const { agent, root, path } = fixture;
+    const run = "22222222-2222-4222-8222-222222222222";
+    const directory = join(outside ? agent : root, ".spider", "scratch", "subagent-sessions", run);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, `${run}.jsonl`), JSON.stringify({ type: "session", version: 3,
+      id: "child", timestamp: "2026-01-01T00:00:00.000Z", cwd: root }) + "\n");
+    const legacy = openDb(path);
+    try {
+      legacy.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('child',1,?)").run(MACHINE);
+      legacy.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES (?,'parent','worker','done',?)").run(run, MACHINE);
+      legacy.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,?,'parent',1,'child_transcript',?)")
+        .run("e".repeat(32), run, JSON.stringify({ version: 1, directory }));
+      if (withTodo) legacy.prepare("INSERT INTO todos(id,uuid,session_id,seq,text,created_at,done) VALUES (1,?,'child',1,'child work',1,0)")
+        .run("a".repeat(32));
+    } finally { legacy.close(); }
+    return fixture;
+  }
+
+  it("converts a finished native child's work under the dispatching root", () => {
+    const { path, root, options } = finishedChild(false, true);
+    const db = openDb(path);
+    try {
+      expect(inspectNativeStart(db, "worktree", options.globalRoot).roots).toMatchObject([{ root: "parent", rows: [{ session: "child" }] }]);
+      migrate(db, "worktree", options);
+      assertLedgerReady(db, root, "parent");
+      expect(db.prepare("SELECT session_id,goal FROM ledger_work").all()).toEqual([{ session_id: "parent", goal: "child work" }]);
+    } finally { db.close(); }
+  });
+
+  it("keeps a finished child's resolved root in the native cut even without todos or a SQL parent", () => {
+    const { path, options } = finishedChild(false, false);
+    const db = openDb(path);
+    try {
+      expect(db.prepare("SELECT parent_session_id FROM sessions WHERE id='child'").pluck().get()).toBeNull();
+      const { facts } = collectNativeEvidence(db, "worktree", options.globalRoot);
+      expect(facts.owners).toContainEqual(expect.objectContaining({ session: "child", parent: "parent", root: "parent" }));
+      const checked = inspectNativeStart(db, "worktree", options.globalRoot);
+      expect(checked.roots).toMatchObject([{ root: "parent", rows: [] }]);
+      expect(checked).toMatchObject({ childRoots: [{ session: "child", root: "parent" }] });
+    } finally { db.close(); }
+  });
+
+  it("holds a native child transcript outside every registered project", () => {
+    const { path, options } = finishedChild(true, true);
+    const db = openDb(path);
+    try {
+      expect(() => inspectNativeStart(db, "worktree", options.globalRoot)).toThrow(/unlisted transcript root/);
+      expect(() => migrate(db, "worktree", options)).toThrow(/migration required/i);
+      expect(db.pragma("user_version")).toBe(14);
+      expect(existsSync(join(options.globalRoot, "roam", "backups"))).toBe(false);
+    } finally { db.close(); }
+  });
+
+  function nativeDuplicates() {
+    const fixture = nativeProject();
+    const { agent, root, path } = fixture;
+    renameSync(path, join(agent, "unused.db"));
+    renameSync(duplicateTodos(agent, 14), path);
+    writeFileSync(join(agent, "sessions", "project", "2026-01-01T00-00-00-000Z_session-a.jsonl"),
+      JSON.stringify({ type: "session", version: 3, id: "session-a", timestamp: "2026-01-01T00:00:00.000Z", cwd: root }) + "\n");
+    return fixture;
+  }
+
+  it("converts duplicate historical sequences into distinct open work", () => {
+    const { root, path, options } = nativeDuplicates();
+    const result = openDb(path, { fileMustExist: true });
+    try {
+      expect(result.prepare("SELECT roamable,problem FROM roam_meta").get()).toEqual({
+        roamable: 0, problem: "Duplicate todo sequence for row IDs 17,29",
+      });
+      const ids = result.prepare("SELECT uuid FROM todos").pluck().all().map(uuid => `work:${JSON.stringify(["todo", "session-a", uuid])}`);
+      migrate(result, "worktree", options);
+      assertLedgerReady(result, root, "session-a");
+      expect(result.prepare("SELECT goal FROM ledger_work ORDER BY goal").pluck().all()).toEqual(["first", "second"]);
+      expect(result.prepare("SELECT id FROM ledger_work ORDER BY id").pluck().all()).toEqual(ids.sort());
+      expect(result.prepare("SELECT roamable,problem FROM roam_meta").get()).toEqual({ roamable: 1, problem: null });
+    } finally { result.close(); }
+  });
+
+  it.each(["problem='Other quarantine'", "problem=NULL", "roamable=1", "problem='Duplicate todo sequence for row IDs 17,30'",
+    "store_key='worktree:fixture-repo:fixture-workspace'"])("holds other native quarantine states: %s", change => {
+    const { path, options } = nativeDuplicates();
+    const legacy = openDb(path);
+    try { legacy.exec(`UPDATE roam_meta SET ${change}`); } finally { legacy.close(); }
+    const db = openDb(path);
+    try {
+      expect(() => migrate(db, "worktree", options)).toThrow(/migration required/i);
+      expect(db.pragma("user_version")).toBe(14);
+      expect(existsSync(join(options.globalRoot, "roam", "backups"))).toBe(false);
     } finally { db.close(); }
   });
 

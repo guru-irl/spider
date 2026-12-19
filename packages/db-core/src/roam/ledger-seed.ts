@@ -1,3 +1,5 @@
+import { nativeSeedProject } from "./upgrade-state";
+import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { GENERATED_LEDGER_LAYOUT, GENERATED_V15_TRIGGERS } from "./generated-v15";
 import { inspectRoamLayoutV15 } from "./ledger-layout";
@@ -5,6 +7,8 @@ import type { Db } from "../db";
 import { HARD_BATCH_BYTES, storeScope } from "./codec";
 import { validUnicode } from "./hlc";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerEntity } from "./ledger-descriptors";
+import { canonicalScopedJson } from "./scoped-prefix";
+import type { Binding, RootProof, Sha } from "./upgrade-contracts";
 import type { StoreKey } from "./types";
 
 export interface LedgerSeedOwner {
@@ -21,6 +25,26 @@ export interface LedgerSeedCandidate {
 }
 
 const PAGE_ROWS = 256;
+
+/** Digest the native conversion snapshot without inventing a roaming origin. */
+export function nativeLedgerDigest(db: Db, binding: Binding): Sha {
+  if (!db.raw.inTransaction) throw new Error("Native Ledger readback requires a transaction");
+  if (!validUnicode(binding.project) || !binding.project || !validUnicode(binding.root) || !binding.root) {
+    throw new Error("Invalid native Ledger binding");
+  }
+  const rows: Array<{ entity: LedgerEntity; key: string; body: unknown }> = [];
+  for (const entity of [...LEDGER_ENTITIES].sort()) {
+    const descriptor = LEDGER_DESCRIPTORS[entity];
+    const projection = descriptor.columns.map(column => `'${column}',source.${column}`).join(", ");
+    const found = db.prepare(`SELECT source.${descriptor.key} AS row_key, json_object(${projection}) AS body_json
+      FROM ${descriptor.table} AS source WHERE ${ledgerOwnerSql(descriptor.owner, "source", "project")} = ?
+        AND ${ledgerOwnerSql(descriptor.owner, "source", "session_id")} = ?
+      ORDER BY source.${descriptor.key} COLLATE BINARY`).all(binding.project, binding.root) as
+        Array<{ row_key: string; body_json: string }>;
+    for (const row of found) rows.push({ entity, key: row.row_key, body: JSON.parse(row.body_json) });
+  }
+  return createHash("sha256").update(canonicalScopedJson(rows)).digest("hex") as Sha;
+}
 
 // Restoring a snapshot need not preserve insertion order. The review key groups
 // each decision with its resolution, and a correction cites an earlier version.
@@ -102,7 +126,8 @@ export function assignStoreKey(db: Db, key: StoreKey): void {
     if (meta.store_key === key) return;
     if (meta.store_key !== null) throw new Error("Roaming store key cannot change");
     if (key.startsWith("worktree:")) {
-      const projects = ledgerProjects(db);
+      const native = nativeSeedProject(db), projects = ledgerProjects(db);
+      if (native && projects.some(project => project !== native)) throw new Error("Native project identity changed");
       if (projects.length > 1) throw new Error("Cannot enroll multiple Ledger projects in one worktree");
       if (projects.length && projects[0] !== key) {
         if (!isAbsolute(projects[0]) || meta.capture_enabled || db.prepare("SELECT 1 FROM roam_changes LIMIT 1").get() ||
@@ -128,4 +153,25 @@ export function assignStoreKey(db: Db, key: StoreKey): void {
     }
     db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
   }).immediate();
+}
+
+/** The caller owns a snapshot of the committed conversion, before edits or enrollment. */
+export function checkNativeRows(db: Db, proof: Extract<RootProof, { kind: "native" }>): void {
+  if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Invalid native Ledger references");
+  if (nativeLedgerDigest(db, proof.owner) !== proof.rows) throw new Error("Native readback digest changed");
+  const sourceIds = new Set<string>();
+  const workIds = new Set<string>();
+  const actual = db.prepare("SELECT id,display_number FROM ledger_work WHERE project=? AND session_id=?")
+    .all(proof.owner.project, proof.owner.root) as Array<{ id: string; display_number: number }>;
+  const byId = new Map(actual.map(row => [row.id, row.display_number]));
+  for (const mapping of proof.mapping) {
+    const sourceId = JSON.stringify([mapping.instance, mapping.id]);
+    const workId = `work:${JSON.stringify(["todo", mapping.session, mapping.uuid])}`;
+    if (sourceIds.has(sourceId) || mapping.workId !== workId || byId.get(workId) !== mapping.number) {
+      throw new Error("Native readback mapping changed");
+    }
+    sourceIds.add(sourceId);
+    workIds.add(workId);
+  }
+  if (workIds.size !== byId.size) throw new Error("Native readback mapping is incomplete");
 }

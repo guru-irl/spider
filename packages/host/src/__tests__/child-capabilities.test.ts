@@ -15,6 +15,7 @@ describe("child capability diagnostics", () => {
       for (const key of ["PI_SUBAGENT_CHILD", "PI_SUBAGENT_RUN_ID", "PI_SPIDER_DB_PATH", "PI_SPIDER_SESSION_ID"]) vi.stubEnv(key, env[key]);
       const hooks = new Map<string, ((e: any) => void)[]>();
       registerSubagentActions({ registerAction }, { on(name: string, fn: (e: any) => void) { hooks.set(name, [...hooks.get(name) ?? [], fn]); } });
+      expect(await dispatch({ action: "run", agent: "planner", skill: "writing-plans", task: "nested" }, { db } as ActionCtx)).toMatchObject({ code: "unavailable_in_child" });
       for (const name of ["agent_start", "turn_start", "message_end", "session_shutdown"]) for (const fn of hooks.get(name) ?? []) fn({ message: { role: "assistant", content: [{ type: "text", text: "foreign report" }], stopReason: "stop" } });
       expect(db.prepare("SELECT id FROM run_events WHERE run_id=?").all(id)).toEqual([]);
       expect(store.get(id)?.status).toBe("running");

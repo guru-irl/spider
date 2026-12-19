@@ -28,6 +28,7 @@ import { applyLedgerWinner } from "./ledger-apply";
 import { isLedgerEntity } from "./ledger-codec";
 import { LEDGER_DESCRIPTORS } from "./ledger-descriptors";
 import { assertImportStore, assertLedgerLoser, isLedgerChange } from "./ledger-import";
+import { assertRecordedGap, assessSeedImport, includeGapDependency, recordUnresolved, unresolvedDependencies } from "./upgrade-readback";
 
 
 // Match the memory package's default without making replication enforce write limits.
@@ -342,7 +343,9 @@ function assertScopedOwner(db: Db, change: OrdinaryChange, old: Version | undefi
   }
 }
 
-type MergeMode = { kind: "normal"; mapping: boolean; skipped: RowSkipCounts } | { kind: "scoped"; moving?: ValidatedScopedExchange["header"]["intent"]["expectedHome"] };
+type MergeMode = { kind: "normal"; mapping: boolean; skipped: RowSkipCounts; header: BatchHeader; held: ReadonlySet<number>;
+  dependencies: { all: boolean; roots: Set<string> } }
+  | { kind: "scoped"; moving?: ValidatedScopedExchange["header"]["intent"]["expectedHome"] };
 
 /** Shared row merger. The caller owns the transaction and its acknowledgment. */
 function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, options: ApplyOptions,
@@ -412,6 +415,12 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
           current?.state === "moving" && current.machineId === sender ? current : undefined;
         owner = ledgerImportOwner(change, home, sender, options.hubMachine, moving);
       }
+      if (mode.kind === "normal" && (mode.held.has(record.seq) || mode.dependencies.all ||
+          mode.dependencies.roots.has(change.writerSession))) {
+        recordUnresolved(db, mode.header, record, "pending-seed");
+        includeGapDependency(db, mode.dependencies, mode.header.storeKey, change.writerSession);
+        continue;
+      }
     }
     if (seen) {
       if (match === "exact" || (match === "incoming-staged" && sender === options.hubMachine)) continue;
@@ -458,6 +467,8 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     }
     if (peer !== null && !authorizePeerChange(db, change, old, peer, options.hubMachine, options.sessionHome, mode.kind === "normal")) {
       if (mode.kind === "scoped") throw new Error("Scoped row lacks peer authority");
+      recordUnresolved(db, mode.header, record, "unauthorized");
+      includeGapDependency(db, mode.dependencies, mode.header.storeKey, change.writerSession);
       mode.skipped.unauthorized++;
       continue;
     }
@@ -693,6 +704,29 @@ function applyReceipt({ header, sha256 }: IncomingBatch, applyMs: number | null)
   return { batchId: header.batchId, stream: header.senderStream, through: header.through, sha256, applyMs };
 }
 
+function replayEvidence(db: Db, header: BatchHeader, options: ApplyOptions): (row: BatchRecord) => void {
+  const changes = prepareChangeLookup(db);
+  const relays = relayLookup(db);
+  return row => {
+    if (assertRecordedGap(db, header, row)) return;
+    if ("relayedChangeId" in row) {
+      proveRelayedRecord(relays, header.senderMachine, row.relayedChangeId);
+      return;
+    }
+    const { seq: _seq, ...change } = row;
+    let found = changes.get(change.changeId) as StoredChange | undefined;
+    let candidate = change;
+    if (!found && isMemoryReplay(change.entity, change.changeId)) {
+      const originalId = change.changeId.slice(MEMORY_REPLAY_PREFIX.length);
+      found = changes.get(originalId) as StoredChange | undefined;
+      candidate = { ...change, changeId: originalId };
+    }
+    if (!found || matchEnvelope(found, candidate, options.hubMachine) === "different") {
+      throw new Error("Missing gap or applied evidence for replayed roaming row");
+    }
+  };
+}
+
 /** A retry validates the same file, then starts after the last committed merge transaction. */
 export async function applyBulkBatch(db: Db, artifact: Pick<BatchArtifact, "header" | "sha256">, raw: RawBulkFile, options: ApplyBulkOptions): Promise<ApplyReceipt> {
   const started = performance.now();
@@ -729,7 +763,18 @@ export async function applyBulkBatch(db: Db, artifact: Pick<BatchArtifact, "head
     });
     const readCheckpoint = db.raw.transaction(() => {
       assertImportStore(db, header.storeKey);
-      return replayReceipt(db, batch) ? null : resumeThrough(db, batch, raw.sha256);
+      const replay = replayReceipt(db, batch);
+      const through = replay ? header.through : resumeThrough(db, batch, raw.sha256);
+      if (through > header.after) {
+        const checkEvidence = replayEvidence(db, header, options);
+        for (const window of windows) {
+          for (const row of readBulkWindow(fd, window, header.storeKey)) {
+            if (row.seq <= through) checkEvidence(row);
+          }
+          if (window.through >= through) break;
+        }
+      }
+      return replay ? null : through;
     });
     const through = readCheckpoint();
     if (through === null) return applyReceipt(batch, null);
@@ -742,7 +787,10 @@ export async function applyBulkBatch(db: Db, artifact: Pick<BatchArtifact, "head
       // The window can release the receiver after commit but before we
       // acknowledge a replay or send the post-commit notification.
       assertImportStore(db, header.storeKey);
-      if (outcome.kind === "replay") return applyReceipt(batch, null);
+      if (outcome.kind === "replay") {
+        if (readCheckpoint() !== null) throw new Error("Roaming bulk receipt disappeared");
+        return applyReceipt(batch, null);
+      }
       notifyApply(outcome, header, options);
       if (window.through !== header.through) await setImmediate();
     }
@@ -763,7 +811,11 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
       throw new Error("Invalid Ledger receiver identity");
     }
     if (db.pragma("user_version") !== SCHEMA_VERSION) throw new Error(`Expected a schema ${SCHEMA_VERSION} store`);
-    if (replayReceipt(db, batch)) return { kind: "replay" as const };
+    if (replayReceipt(db, batch)) {
+      const checkEvidence = replayEvidence(db, header, options);
+      for (const row of changes) checkEvidence(row);
+      return { kind: "replay" as const };
+    }
     assertImportStore(db, header.storeKey);
     if (db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?").get(FENCE_MACHINE, FENCE_STREAM)) {
       throw new MappingFenceError(header.storeKey);
@@ -791,13 +843,15 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
         continue;
       }
       const skip = checkBatchAuthor(change, header.senderMachine, options, receivingOnHub);
-      if (skip && isLedgerEntity(change.entity)) {
+      if (skip) {
         const { seq: _seq, ...envelope } = change;
         const local = (relayChanges ??= prepareChangeLookup(db)).get(change.changeId) as StoredChange | undefined;
-        if (!local || matchEnvelope(local, envelope, options.hubMachine) !== "exact")
-          throw new Error("Unproved relayed Ledger change");
+        const exact = !!local && matchEnvelope(local, envelope, options.hubMachine) === "exact";
+        if (isLedgerEntity(change.entity) && !exact) throw new Error("Unproved relayed Ledger change");
+        if (!exact) recordUnresolved(db, header, change, skip);
+        skipped[skip]++;
+        continue;
       }
-      if (skip) { skipped[skip]++; continue; }
       applicable.push(change);
     }
     // A mapping stages into an unassigned store. Bind its key only inside
@@ -807,8 +861,23 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
       db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(header.storeKey);
       meta.store_key = header.storeKey;
     }
+    // Read the file identity while importing is still zero, under this same
+    // write transaction. Exact stored replays keep the existing merger checks.
+    const held = new Set<number>(), verified = new Set<string>();
+    for (const record of applicable) {
+      if (isLedgerChange(record) && !verified.has(record.writerSession)) {
+        const local = (relayChanges ??= prepareChangeLookup(db)).get(record.changeId) as StoredChange | undefined;
+        const { seq: _seq, ...change } = record;
+        if (!local || matchEnvelope(local, change, options.hubMachine) !== "exact") {
+          const decision = assessSeedImport(db, record, header.senderMachine);
+          if (decision === "hold") held.add(record.seq);
+          else if (decision === "verified") verified.add(record.writerSession);
+        }
+      }
+    }
+    const dependencies = unresolvedDependencies(db, header.storeKey);
     const { changed, changedMemory } = mergeChanges(db, applicable, meta, options, header.senderMachine, peer,
-      { kind: "normal", mapping: unassignedTarget, skipped });
+      { kind: "normal", mapping: unassignedTarget, skipped, header, held, dependencies });
     if (staging) db.prepare("UPDATE roam_meta SET store_key=NULL WHERE id=1").run();
     if (rawSha256 !== undefined && through < header.through) {
       writeLocal(db, bulkProgress, bulkKey(header), { ...bulkIdentity(batch, rawSha256), appliedThrough: through });

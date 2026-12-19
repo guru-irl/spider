@@ -14,6 +14,18 @@ function snapshot<T>(db: Db, read: () => T): T {
   return db.raw.inTransaction ? read() : db.raw.transaction(read)();
 }
 
+export function scopedFileIdentity(name: string): { path: string; dev: string; ino: string; birthtimeNs: string | null; instance: string } {
+  const path = realpathSync(name);
+  const stat = statSync(path, { bigint: true });
+  if (!stat.isFile()) throw new Error("Scoped store is not a file");
+  const dev = String(stat.dev), ino = String(stat.ino);
+  const birthtimeNs = stat.birthtimeNs === 0n ? null : String(stat.birthtimeNs);
+  const fields = [path, dev, ino];
+  if (birthtimeNs !== null) fields.push(birthtimeNs);
+  const instance = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+  return { path, dev, ino, birthtimeNs, instance };
+}
+
 export function readScopedStoreIdentity(db: Db): ScopedPresentReceiver {
   return snapshot(db, () => {
     if (!db.raw.name || db.raw.name === ":memory:" || db.pragma("user_version") !== SCHEMA_VERSION) throw new Error(`Scoped exchange requires a file-backed schema ${SCHEMA_VERSION} store`);
@@ -25,13 +37,7 @@ export function readScopedStoreIdentity(db: Db): ScopedPresentReceiver {
     }
     const { machineId, stream, storeKey } = meta;
     storeScope(storeKey);
-    const file = realpathSync(db.raw.name);
-    const stat = statSync(file, { bigint: true });
-    if (!stat.isFile()) throw new Error("Scoped store is not a file");
-    const fields = [file, String(stat.dev), String(stat.ino)];
-    if (stat.birthtimeNs !== 0n) fields.push(String(stat.birthtimeNs));
-    const instance = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
-    return { kind: "present", store: { machineId, stream, storeKey }, instance };
+    return { kind: "present", store: { machineId, stream, storeKey }, instance: scopedFileIdentity(db.raw.name).instance };
   });
 }
 

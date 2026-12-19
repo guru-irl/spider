@@ -1,4 +1,5 @@
 import { cardDetailIndent, fitResultLines, renderStatusPullRequest, statusAge, terminalOutput, type Component, type ThemeAdapter } from "@spider/ui";
+import { renderReportTable, reportTableRow, type ReportTableRow } from "../../../ui/src/screens/report-table.js";
 import { parsePullRequest, pullRequestLabel } from "./pull-requests.js";
 import type { StatusReport } from "./types.js";
 
@@ -128,10 +129,13 @@ function sectionLines(raw: string, expanded: boolean): string[] {
   return lines;
 }
 
-function publicationLines(op: "view" | "history", data: Record<string, unknown>, expanded: boolean, muted: (text: string) => string): string[] | undefined {
+function publicationLines(op: "view" | "history", data: Record<string, unknown>, expanded: boolean,
+  muted: (text: string) => string, width: number): string[] | undefined {
   if (!Array.isArray(data.rows)) return;
   const lines: string[] = [];
   if (data.incomplete === true) lines.push("Incomplete results.");
+  const table: ReportTableRow[] = [];
+  let detailsAt: number | undefined;
   let previousVersion: number | undefined;
   if (!data.rows.length) lines.push("No matching published report.");
   for (const item of data.rows) {
@@ -152,7 +156,17 @@ function publicationLines(op: "view" | "history", data: Record<string, unknown>,
     }
     if (typeof row?.text !== "string") continue;
     if (op === "history") lines.push(statusLine(row.text));
-    else lines.push(...sectionLines(row.text, expanded));
+    else {
+      if (expanded && row.id !== "overview") {
+        detailsAt ??= lines.length;
+        const cells = reportTableRow(info);
+        if (cells) table.push(cells);
+      }
+      lines.push(...sectionLines(row.text, expanded));
+    }
+  }
+  if (detailsAt !== undefined && table.length) {
+    lines.splice(detailsAt, 0, "", ...renderReportTable(table, width, muted), "");
   }
   if (typeof data.cursor === "string" && data.cursor) lines.push(muted(continuation(op)));
   return lines;
@@ -181,7 +195,7 @@ export function renderDecisionResult(
         return [data.requested ? "Report requested. Use status view to check the result." : "No new report requested."];
       }
       if (op === "view" || op === "history") {
-        const publication = publicationLines(op, data, expanded, muted);
+        const publication = publicationLines(op, data, expanded, muted, Math.max(1, width - indent.length));
         if (publication) return publication;
       }
     }

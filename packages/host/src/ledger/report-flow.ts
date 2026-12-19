@@ -34,6 +34,8 @@ export type ReportOutcome =
 export interface ReportHost extends LocalHistory, Pick<ReporterRun, "skills" | "maxTurns" | "signal"> {
   timeoutMs: number;
   resolveModel(): ReporterRun["model"] | undefined;
+  writingInstructions?: () => string;
+  warnInstructionsOmitted?: () => void;
   track(job: Promise<ReportOutcome>): void;
 }
 
@@ -79,8 +81,10 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
       } else {
         const model = host.resolveModel();
         if (!model) return { status: "pending" };
+        const writingInstructions = host.writingInstructions?.();
         const result = await runReporter({ db, owner, request, runId, ports, model, signal,
-          skills: host.skills, maxTurns: host.maxTurns });
+          skills: host.skills, maxTurns: host.maxTurns, writingInstructions,
+          warnInstructionsOmitted: () => host.warnInstructionsOmitted?.() });
         if (result.status === "incomplete") return { status: "pending" };
         snapshot = result.snapshot;
       }

@@ -562,6 +562,15 @@ describe("v0 local runtime",()=>{
   expect(f.launches).toHaveLength(1);
   expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
  });
+ it("refuses a child session imported after activation at launch and on reactivation", async () => {
+  const {f,local,placement,project,importSession} = await launchGateFixture();
+  expect(await local.activate(f.home,placement)).toMatchObject({ok:true});
+  await importSession();
+  project.prepare("UPDATE sessions SET parent_session_id='another-session' WHERE id=?").run(id);
+  expect(await local.start(f.home,placement)).toMatchObject({ok:false,refusal:{code:"home-conflict"}});
+  expect(await local.activate(f.home,placement)).toMatchObject({ok:false,refusal:{code:"home-unavailable"}});
+  expect(f.launches).toHaveLength(0);
+ });
  it("never starts a relocated session with a conflicting origin",async()=>{
   const {f,project,loop,report,sessionRow} = await launchGateFixture();
   project.prepare("INSERT INTO sessions(id,started_at) VALUES (?,2)").run(id);

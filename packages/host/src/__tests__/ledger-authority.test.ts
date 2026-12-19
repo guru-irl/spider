@@ -1,11 +1,12 @@
+import { installHome } from "./fixtures/ledger-upgrade";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { bindSession, GLOBAL_SCHEMA, installLedgerSchema, openDb, REPO_SCHEMA, resolveProjectReadOnlyIn, WORKTREE_SCHEMA, type Db } from "@spider/db-core";
+import { bindSession, migrate, openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { readBinding } from "@spider/db-core/roam/upgrade-state";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { makeLedger, commitPreparedAdd, prepareAdd, commitChange } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
@@ -29,16 +30,13 @@ function fixture() {
     return db;
   };
   const globalDb = open(join(root, "catalog.db"));
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machineId);
+  migrate(globalDb, "global", { machineId, globalRoot: root });
   const cwd = join(root, "selected");
   mkdirSync(cwd);
   const selected = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
   expect(selected.projectKey).toBe(cwd);
   const db = open(selected.dbPath);
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", machineId);
-  installLedgerSchema(db);
+  migrate(db, "worktree", { machineId, globalRoot: root });
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machineId);
   const ctx = { cwd, sessionManager: { getSessionId: () => "parent" } };
   const host: LedgerHostSession = { kind: "parent", ctx, db, globalDb,
@@ -60,6 +58,58 @@ function fixture() {
   }
   return { root, cwd, host, db, globalDb, current, register, participate, open };
 }
+
+it("refuses a prepared add if its upgrade generation changes before commit", async () => {
+  const { db, globalDb, current, cwd, host } = fixture();
+  const home = installHome(db, globalDb, cwd);
+  host.admission.home = home.admission;
+  expect(current()).toBeUndefined();
+  home.release();
+  expect(current()).toBeDefined();
+  const grant = current()!;
+  const prepared = await prepareAdd(db, grant.owner, add, { assertCanWrite: grant.assertCanWrite, skipReason: "reviewer disabled" });
+  globalDb.prepare(`UPDATE roam_ledger_upgrade SET proof=json_set(proof,'$.binding.generation',?) WHERE k=?`)
+    .run("b".repeat(64), '["store"]');
+  expect(() => commitPreparedAdd(db, grant.owner, prepared)).toThrow(/authority/i);
+  expect(db.prepare("SELECT id FROM ledger_work").all()).toEqual([]);
+});
+
+it("retires a prepared grant even if both stores now agree on a different generation", async () => {
+  const { db, globalDb, current, cwd, host } = fixture();
+  const home = installHome(db, globalDb, cwd);
+  host.admission.home = home.admission;
+  home.release();
+  const grant = current()!;
+  const prepared = await prepareAdd(db, grant.owner, add, { assertCanWrite: grant.assertCanWrite, skipReason: "reviewer disabled" });
+  const old = readBinding(db)!.generation;
+  for (const store of [globalDb, db]) {
+    store.prepare("UPDATE roam_ledger_upgrade SET proof=replace(proof,?,?)").run(old, "c".repeat(64));
+  }
+  expect(current()?.owner).toEqual(grant.owner);
+  expect(() => commitPreparedAdd(db, grant.owner, prepared)).toThrow(/authority/i);
+  expect(db.prepare("SELECT id FROM ledger_work").all()).toEqual([]);
+});
+
+it("does not turn a verified replica receipt into a parent grant", () => {
+  const { db, globalDb, current, cwd, host } = fixture();
+  const home = installHome(db, globalDb, cwd);
+  home.release();
+  host.admission.home = home.admission;
+  expect(current()?.owner.project).toBe(home.key);
+  host.ctx.sessionManager.getSessionId = () => "sibling";
+  host.admission.home = null;
+  expect(current()).toBeUndefined();
+  home.verifySibling();
+  expect(current()).toBeUndefined();
+});
+
+it("does not grant a held child through native fallback", () => {
+  const { db, current } = fixture();
+  db.exec("UPDATE sessions SET parent_session_id='other' WHERE id='parent'");
+  expect(current()).toBeUndefined();
+  db.exec("UPDATE sessions SET parent_session_id=NULL WHERE id='parent'");
+  expect(current()?.owner.home).toBe("native");
+});
 
 it("uses the selected native project before registration and never creates a new binding or store", () => {
   const { root, cwd, host, db, globalDb, current } = fixture();
@@ -205,11 +255,10 @@ it("does not reuse a reviewed grant or model snapshot after losing admission", (
 });
 
 it("refuses native fallback when the managed placement no longer proves both stores", () => {
-  const { current, db, globalDb, cwd, participate, open } = fixture();
+  const { current, db, globalDb, cwd, root, participate, open } = fixture();
   participate();
   const repo = open(resolveProjectReadOnlyIn(globalDb, cwd, "parent").repoDbPath);
-  repo.exec(REPO_SCHEMA);
-  addRoamSchema(repo, "repo", machineId);
+  migrate(repo, "repo", { machineId, globalRoot: root });
   const repoKey = "repo:example";
   repo.prepare("UPDATE roam_meta SET store_key=?").run(repoKey);
   for (const [handle, key] of [[db, project], [repo, repoKey]] as const) {

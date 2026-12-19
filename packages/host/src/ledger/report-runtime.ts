@@ -3,9 +3,12 @@ import type { LedgerGrant } from "./authority";
 import { createReportFlow, type ReportHost } from "./report-flow";
 import { createReportModelProvider, type ReportModelProviderOptions } from "./report-model";
 import { makeStatusAction } from "./status-action";
+import type { ReportPreferenceStore } from "./report-preferences";
 
 export interface ReportRuntimeOptions extends ReportModelProviderOptions,
-  Pick<ReportHost, "signal" | "historyDbPath" | "maxTurns" | "timeoutMs"> {}
+  Pick<ReportHost, "signal" | "historyDbPath" | "maxTurns" | "timeoutMs" | "warnInstructionsOmitted"> {
+  preferences?: ReportPreferenceStore;
+}
 
 export interface ReportRuntime {
   status: ReturnType<typeof makeStatusAction>;
@@ -40,6 +43,7 @@ export function createReportRuntime(
     if (next?.db === grant.db && next.owner === grant.owner) return next;
     revoke();
   };
+  let omissionPending = false;
   const flow = createReportFlow({
     ...grant,
     assertCanWrite() {
@@ -48,6 +52,11 @@ export function createReportRuntime(
     },
   }, {
     ...createReportModelProvider(options), track, signal: lifetime.signal,
+    writingInstructions: () => options.preferences?.read().instructions ?? "",
+    warnInstructionsOmitted() {
+      omissionPending = true;
+      options.warnInstructionsOmitted?.();
+    },
     historyDbPath: options.historyDbPath, maxTurns: options.maxTurns, timeoutMs: options.timeoutMs,
   });
   const unbind = bindReportMilestones(grant.db, grant.owner, flow.request);
@@ -68,8 +77,14 @@ export function createReportRuntime(
     }
   }
   track(recover());
+  const status = makeStatusAction(grant, live, flow, options.preferences);
   return {
-    status: makeStatusAction(grant, live, flow),
+    status(args, ctx) {
+      const reply = status(args, ctx);
+      if (!omissionPending || args.op !== "view" || reply.isError) return reply;
+      omissionPending = false;
+      return { ...reply, text: `Part of a recent draft had no room for your writing instructions.\n${reply.text}` };
+    },
     drain,
     shutdown() { revoke(); return drain(); },
   };

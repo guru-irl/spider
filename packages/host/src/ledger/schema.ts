@@ -167,7 +167,17 @@ type PartsSchema = Readonly<{
 const parts: PartsSchema = { type: "array", minItems: 1, items: { anyOf: [overview, section, paused] },
   contains: overview, minContains: 1, maxContains: 1 } as const;
 
-type StatusProperties = Readonly<{
+const preferenceFields = {
+  instructions: { type: "string", description: "status preferences: writing guidance for this session, up to 512 UTF-8 bytes after trimming. Empty clears it." },
+  table: { type: "boolean", description: "status preferences: show a summary table in full reports for this session. False turns it off." },
+} as const;
+
+const preferenceOperation = {
+  properties: { op: { const: "preferences" }, instructions: { type: "string" }, table: { type: "boolean" } },
+  propertyNames: { enum: ["action", "op", "instructions", "table"] },
+} as const;
+
+type StatusProperties = typeof preferenceFields & Readonly<{
   add: Described<StringArraySchema, "status pr: array of PR numbers as strings from the session's GitHub origin, GitHub URLs or Azure DevOps URLs. At most 20 saved PRs. Omit add and remove to list them.">;
   version: Described<typeof revision, "status view: exact positive report version; omit for latest.">;
   reportId: Described<typeof statusText, "status view: publication ID from a history row.">;
@@ -178,6 +188,7 @@ type StatusProperties = Readonly<{
 }>;
 
 export const statusProperties: StatusProperties = {
+  ...preferenceFields,
   add: { type: "array", items: { type: "string" }, description: "status pr: array of PR numbers as strings from the session's GitHub origin, GitHub URLs or Azure DevOps URLs. At most 20 saved PRs. Omit add and remove to list them." },
   version: { ...revision, description: "status view: exact positive report version; omit for latest." },
   reportId: { ...statusText, description: "status view: publication ID from a history row." },
@@ -194,6 +205,7 @@ type StatusConstraints = Readonly<{
   then: Readonly<{
     required: readonly ["op"];
     oneOf: readonly [
+      typeof preferenceOperation,
       Readonly<{
         properties: Readonly<{ op: { readonly const: "view" }; cursor: typeof statusCursor; version: typeof revision; reportId: typeof statusText; sectionId: typeof statusText }>;
         propertyNames: Readonly<{ enum: readonly ["action", "op", "cursor", "version", "reportId", "sectionId"] }>;
@@ -220,6 +232,7 @@ export const statusConstraints: StatusConstraints = {
   then: {
     required: ["op"],
     oneOf: [
+      preferenceOperation,
       {
         properties: { op: { const: "view" }, cursor: statusCursor, version: revision, reportId: statusText, sectionId: statusText },
         propertyNames: { enum: ["action", "op", "cursor", "version", "reportId", "sectionId"] },

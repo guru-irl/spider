@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { openDb, openDbAt } from "@spider/db-core";
+import { migrate, openDb, openDbAt } from "@spider/db-core";
 import { HerdrError } from "@spider/herdr/client/parse";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { parseV0AgentReply, parseV0AgentRequest, parseV0BrokerReply, parseV0RelayAgentRequest, V0_ASK_MAX_MS, V0_INTERCOM_BYTES, V0_INTERCOM_MS, type V0AgentRequest, type V0BrokerOp, type V0Endpoint, type V0Reply, type V0RouteResult, type V0Text } from "@spider/intercom/roam-v0";
@@ -41,9 +41,10 @@ function machineFixture(machineId: string): { root: string; agentDir: string } {
     mode: "core-only", core: { binary: "/usr/bin/env", config: join(root, "core.toml") },
     globalRoot: root, agentDirectory: agentDir, shellRc: join(root, "shell.rc"), machines: [],
   }), { mode: 0o600 });
-  const db = openDbAt(join(root, "spider.db"), "global");
+  const db = openDb(join(root, "spider.db"));
   try {
-    db.prepare("UPDATE roam_meta SET machine_id=?,store_key='global' WHERE id=1").run(machineId);
+    migrate(db, "global", { machineId, globalRoot: root });
+    db.prepare("UPDATE roam_meta SET store_key='global' WHERE id=1").run();
     const insert = db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,?,1,'running')");
     insert.run("alice", MAC, 1);
     insert.run("ben", BOX, 2);

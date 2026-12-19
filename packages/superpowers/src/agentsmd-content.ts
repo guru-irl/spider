@@ -28,7 +28,7 @@ Prefer \`spider\` verbs over raw built-ins:
 - \`spider run\`: async single, chain, parallel or pipeline.
   - Name: Use one or two words describing the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
   - Plan: \`agent:"planner"\`, \`skill:"writing-plans"\`, \`context:"fresh"\`. Send the goal, constraints and paths. Ask for the plan path, decisions and risks.
-  - Work: use configured roles. For harder work use \`agent:"worker"\` with \`profile:"complex"\`. Omit \`model\` and \`thinking\` unless asked. Put overrides on each task or stage.
+  - Work: use \`agent:"worker"\`. Omit \`profile\`, \`model\` and \`thinking\` for automatic routing. Put requested overrides on each task or stage.
   - Review: use \`pipeline:[worker, reviewer]\` for multi-phase work. Give reviewers \`context:"fresh"\` and no edits.
   - Coordinate: use \`spider message\` by run ID. Wait for \`spider.subagent_done\`. Never poll or sleep. No nested subagents unless assigned.
 - \`spider context\` reads usage and stages. On warning, checkpoint progress and next step. After compaction, let Pi continue the tool run. If yielding unfinished work, arrange ONE continuation: child or job completion, or a named \`spider schedule\` for an external wait. Never duplicate it or start a loop.

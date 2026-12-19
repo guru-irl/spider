@@ -2,7 +2,7 @@ import { sanitizeQuery, type Db } from "@spider/db-core";
 import { createCursors, type Position } from "./cursor.js";
 import { pageLimit, type Page, type PageRow } from "./pages.js";
 import { searchSql, type SearchQuery } from "./search.js";
-import { assertOwner } from "./store.js";
+import { assertLedgerAccess, assertOwner } from "./store.js";
 import type { Owner, Work } from "./types.js";
 
 /** Host grants one selected owner. Advance indexRevision on publication or replica changes outside owner revisions. */
@@ -163,9 +163,10 @@ export function readPage(db: Db, reader: Reader, request: ReadRequest): Page {
   const plan = projection(request);
   if (!plan) return invalid;
   const read = (): Page => {
-    if (reader.kind === "parent") {
-      try { assertOwner(db, reader.owner); } catch { return denied; }
-    }
+    try {
+      if (reader.kind === "parent") assertOwner(db, reader.owner);
+      else assertLedgerAccess(db, project, sessionId);
+    } catch { return denied; }
     const snapshot = db.prepare("SELECT revision FROM ledger_owners WHERE project=? AND session_id=?")
       .get(project, sessionId) as { revision: number } | undefined;
     const { cursor, limit: requested, ...selectors } = request;

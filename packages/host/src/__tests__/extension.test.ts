@@ -8,7 +8,6 @@ import { SessionManager, type ExtensionUIContext, type Theme } from "@earendil-w
 import { stripTerminalSequences, type Component, type TUI } from "@earendil-works/pi-tui";
 import {
   bindSession,
-  GLOBAL_SCHEMA,
   openDb,
   paths,
   REPO_SCHEMA,
@@ -16,7 +15,6 @@ import {
   setGlobalDbPathForTests,
   type Db,
 } from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { ToolReply } from "@spider/ledger";
 import * as admission from "../roam/admission";
@@ -140,8 +138,7 @@ function ledgerFixture(cwd: string, malformedLocal?: string) {
     return db;
   }
   const globalDb = open(join(scratch, "catalog.db"));
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   bindSession(globalDb, sessionId, bound);
   const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
   expect(project.projectKey).toBe(bound);

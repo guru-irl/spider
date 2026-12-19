@@ -8,14 +8,12 @@ import { join } from 'node:path';
 import {
   appendEvent,
   bus,
-  GLOBAL_SCHEMA,
   openDb,
   openDbAt,
   paths,
   resolveProjectReadOnlyIn,
   setGlobalDbPathForTests,
 } from '@spider/db-core';
-import { addRoamSchema } from '@spider/db-core/roam/schema';
 import * as admission from '../roam/admission.js';
 import * as mountModule from '../herdr/mount.js';
 import { RunStore } from '../../../subagents/src/run-store.js';
@@ -43,7 +41,7 @@ function fixture(child = false, stores?: typeof publicationStores) {
   const tools: any[] = [], hooks = new Map<string, Function[]>();
   const pi = { on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; },
     registerTool: (tool: any) => tools.push(tool), registerCommand() {}, sendMessage: appLaunches, getSessionName: () => 'spiderman' };
-  const ctx = { cwd: root, mode: 'rpc', hasUI: false, ui: { notify: appLaunches }, sessionManager: { getSessionId: () => 'parent-session', getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
+  const ctx = { cwd: root, mode: 'rpc', hasUI: false, ui: { notify: appLaunches }, sessionManager: { getSessionId: () => 'parent-session', getHeader: () => ({ type: 'session', id: 'parent-session', timestamp: '2026-01-01T00:00:00.000Z' }), getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
   const ledger = stores?.(root, ctx.sessionManager.getSessionId());
   spiderExtension(withPiEvents(pi as never), { ...hostUnitPorts, ledger, decisions: { canPost: () => true } });
   const tool = tools.find(item => item.name === 'spider')!;
@@ -97,8 +95,7 @@ function publicationStores(cwd: string, sessionId: string) {
   const catalog = join(cwd, 'catalog.db');
   const globalDb = openDb(catalog);
   try {
-    globalDb.exec(GLOBAL_SCHEMA);
-    addRoamSchema(globalDb, 'global', machine);
+    installLedgerDb(globalDb, machine, 'global');
     const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
     const db = openDb(project.dbPath);
     try {

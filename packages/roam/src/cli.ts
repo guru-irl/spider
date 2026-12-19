@@ -1,3 +1,5 @@
+import { dispatchOptions, dispatchPeers } from "./peer-policy";
+import { runLedgerUpgradeCli, type UpgradeCliPorts } from "./ledger-upgrade";
 import { runIntercomLinkReceive } from "./relocate/intercom";
 import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
 import { runIntercomLinkPoll, runIntercomLinkProbe, runV0LinkOnce } from "./relocate/relay-poll";
@@ -54,9 +56,14 @@ import type { IntercomCliOptions } from "./intercom-cli";
 import { DEFAULT_SSH, DEFAULT_SSH_KEYGEN, DEFAULT_SSH_KEYSCAN } from "./intercom-ssh-defaults";
 import { enrollmentCauseCode } from "./intercom-enrollment";
 import { brokerStartupCause, revocationCauseCode } from "./cause-codes";
+import { collectToFile, inspectBundleFile } from "./ledger-upgrade-inventory";
 
 const HELP = `Usage: spider <command>
 
+  spider control migrate collect --cohort <name> --sources <file> --out <file>
+  spider control migrate inspect --manifest <file> [--plan <plan> --committed-home <file> --out <proof>]
+  spider control migrate plan --manifest <file> --limit <negotiated bytes> --out <plan>
+  spider control migrate apply --manifest <file> --plan <plan> --cohort <name> --confirm <plan SHA256> [--home-proof <proof>]
   spider roam setup [--hc <absolute path>] [--json]
   spider roam status [--json]
   spider roam sync [machine]
@@ -86,6 +93,25 @@ const HELP = `Usage: spider <command>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
   spider roam set-home <session> <machine> --force
+
+The collect source file is private JSON with all paths absolute and normalized:
+  {"version":1,"machine":"<uuid>","globalRoot":"<dir>",
+   "projects":[{"path":"<database>","project":"<worktree>"}],
+   "repos":[{"path":"<database>","project":"<worktree>"}],
+   "transcriptRoots":["<dir>"],
+   "additional":[{"path":"<database>","scope":"worktree|repo|global"}]}
+Use empty arrays where needed. Place the input, scratch and output outside all source directories.
+The output is private evidence and named holds, not permission to migrate.
+
+The private inspect bundle contains:
+  {"version":1,"cohort":"<name>","parts":[{"sha256":"<part digest>","content":{...}}],
+   "writers":[{"part":"<part digest>","file":"<absolute path>"}],
+   "stores":[{"part":"<part digest>","file":"<absolute path>"}],
+   "holders":[{"key":"<store key>","parts":["<part digest>"]}],"resolutions":[]}
+Use the digest printed by collect and the exact collected JSON as content. Include every store,
+writer and holder, including former writers. Use explicit empty arrays where needed.
+This release accepts only empty resolutions. Missing or ambiguous transcripts remain held.
+Inspect prints candidate findings, not permission to migrate. Input and delivery checks remain unset.
 
 For machine-readable output, --json must come last except with stop and start.
 Stop and start accept their flags in any order. Use -- before a session name starting with a dash.
@@ -177,7 +203,39 @@ function setupPendingCause(error: unknown): { code: string } {
   return { code: enrollmentCauseCode(error) };
 }
 
-export async function main(argv: readonly string[], io: CommandIO, options?: { bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
+export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
+  if (options?.ledgerUpgrade && argv[0] === "control" && argv[1] === "migrate") return runLedgerUpgradeCli(argv.slice(2), io, options.ledgerUpgrade);
+  if (argv[0] === "control" && argv[1] === "migrate" && argv[2] === "collect") {
+    const use = "Use spider control migrate collect --cohort <name> --sources <file> --out <file>.\n";
+    if (argv.length !== 9) { io.err(use); return 2; }
+    const options = new Map<string, string>();
+    for (let i = 3; i < argv.length; i += 2) {
+      if (!["--cohort", "--sources", "--out"].includes(argv[i]) || options.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("--")) { io.err(use); return 2; }
+      options.set(argv[i], argv[i + 1]);
+    }
+    if (options.size !== 3) { io.err(use); return 2; }
+    try {
+      const result = collectToFile(options.get("--cohort")!, options.get("--sources")!, options.get("--out")!);
+      io.out(`Collected ${result.files} files with ${result.holds} holds. SHA256 ${result.sha256}\n`);
+      return 0;
+    } catch (error) {
+      io.err(`Collection refused: ${clean(error instanceof Error ? error.message : "unavailable evidence")}\n`);
+      return 1;
+    }
+  }
+  if (argv[0] === "control" && argv[1] === "migrate" && argv[2] === "inspect" && !argv.includes("--committed-home")) {
+    if (argv.length !== 5 || argv[3] !== "--manifest" || !argv[4] || argv[4].startsWith("--")) {
+      io.err("Use spider control migrate inspect --manifest <file>.\n"); return 2;
+    }
+    try {
+      io.out(`${JSON.stringify(inspectBundleFile(argv[4]))}\n`);
+      return 0;
+    } catch (error) {
+      io.err(`Inspection refused: ${clean(error instanceof Error ? error.message : "unavailable evidence")}\n`);
+      return 1;
+    }
+  }
+  if (argv[0] === "control" && argv[1] === "migrate") return runLedgerUpgradeCli(argv.slice(2), io, options?.ledgerUpgrade);
   let root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
   const privateRoot = argv[0] === "--global-root";
   if (privateRoot) {
@@ -632,7 +690,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         if (options?.moveFactory) runtime.agent.move = async op => {
           const sessionId = op.args.sessionId as string;
           const herdr = loadHerdrConfig(root);
-          const transport = createTransport({ binary: herdr.core.binary, env: process.env, enrolled: runtime.config.peers });
+          const transport = createTransport(dispatchOptions(runtime.config, herdr.core.binary, process.env));
           const { openFreezeJournal } = await import("./journal");
           const mounted = await options.moveFactory!({ root, globalDb: runtime.db, config: runtime.config, journal: openFreezeJournal(join(root, "roam", "journal.db")), transport, sessionId, operation: op });
           try {
@@ -743,7 +801,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     catch { return emitOutcome(io, outcome(1, "sync-unavailable"), jsonOutput, "Roaming synchronization is unavailable.\n"); }
     if (config.role !== "hub") return emitOutcome(io, outcome(1, "mac-hub-required"), jsonOutput, "Run this command on the Mac hub.\n");
     if (!config.enabled) return emitOutcome(io, outcome(1, "roaming-disabled"), jsonOutput, "Roaming synchronization is unavailable while disabled.\n");
-    const peers = argv[2] === undefined ? [] : config.peers.filter(candidate => candidate.alias === argv[2] || candidate.machineId === argv[2]);
+    const peers = argv[2] === undefined ? [] : dispatchPeers(config).filter(candidate => candidate.alias === argv[2] || candidate.machineId === argv[2]);
     if (argv[2] !== undefined && peers.length !== 1) return emitOutcome(io, outcome(2, "machine-not-enrolled"), jsonOutput, "Machine is not enrolled.\n");
     const peer = peers[0];
     try {
@@ -816,11 +874,11 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         }
         if (!config?.enabled) {
           const rows: Awaited<ReturnType<typeof peerEnabledDiagnostics>> = [];
-          if (config?.role === "hub" && config.peers.length) {
+          if (config?.role === "hub" && dispatchPeers(config).length) {
             try {
-              const herdr = loadHerdrConfig(root), transport = createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers });
+              const herdr = loadHerdrConfig(root), transport = createTransport(dispatchOptions(config, herdr.core.binary, process.env));
               rows.push(...await peerEnabledDiagnostics(config, transport));
-            } catch { rows.push(...config.peers.map(peer => ({ reason: `peer-enabled-unavailable:${peer.machineId}`, severity: "warning" as const, repairCommand: "spider roam doctor" }))); }
+            } catch { rows.push(...dispatchPeers(config).map(peer => ({ reason: `peer-enabled-unavailable:${peer.machineId}`, severity: "warning" as const, repairCommand: "spider roam doctor" }))); }
           }
           if (config) rows.push(...localStoreInventoryDiagnostics(root), ...await localPendingLaunchDiagnostics({ root, machineId: config.machineId }));
           rows.push(...localHostingWarningDiagnostics(root), ...localMoveSetupDiagnostics(root), ...await localPublicationDiagnostics(root));
@@ -850,10 +908,10 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
             "Remote doctor is unavailable (roaming-config-unavailable). Run spider roam doctor. No data was changed.\n");
         }
         if (config.role !== "hub") return emitOutcome(io, outcome(1, "mac-hub-required"), jsonOutput, "Run remote doctor on the Mac hub.\n");
-        const peer = config.peers.find(candidate => candidate.alias === argv[2] || candidate.machineId === argv[2]);
+        const peer = dispatchPeers(config).find(candidate => candidate.alias === argv[2] || candidate.machineId === argv[2]);
         if (!peer) return emitOutcome(io, outcome(2, "machine-not-enrolled"), jsonOutput, "Remote doctor is unavailable (machine-not-enrolled). No data was changed.\n");
         const herdr = loadHerdrConfig(root);
-        report = await remoteDoctor(createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers }), peer, config);
+        report = await remoteDoctor(createTransport(dispatchOptions(config, herdr.core.binary, process.env)), peer, config);
         report = { ...report, consumers: report.enabled ? report.consumers : [], diagnostics: [
           ...report.diagnostics.filter(row => !row.reason.startsWith("legacy-upgrade-") && (report.enabled ||
             row.reason.startsWith("core-pin-") || row.reason.startsWith("pi-launcher-") || row.reason.startsWith("store-") || isPendingLaunchDiagnostic(row) ||
@@ -866,11 +924,11 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         report = { ...report, diagnostics: [...report.diagnostics, ...readMoveBindingDiagnostics(root)] };
         let config: ReturnType<typeof readLocalIdentity> | undefined;
         try { config = readLocalIdentity(root); } catch { /* Local doctor already reports invalid or missing configuration. */ }
-        if (config?.role === "hub" && config.peers.length) {
+        if (config?.role === "hub" && dispatchPeers(config).length) {
           try {
-            const herdr = loadHerdrConfig(root), transport = createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers });
+            const herdr = loadHerdrConfig(root), transport = createTransport(dispatchOptions(config, herdr.core.binary, process.env));
             report = { ...report, diagnostics: [...report.diagnostics, ...await peerEnabledDiagnostics(config, transport)] };
-          } catch { report = { ...report, diagnostics: [...report.diagnostics, ...config.peers.map(peer => ({ reason: `peer-enabled-unavailable:${peer.machineId}`, severity: "warning" as const, repairCommand: "spider roam doctor" }))] }; }
+          } catch { report = { ...report, diagnostics: [...report.diagnostics, ...dispatchPeers(config).map(peer => ({ reason: `peer-enabled-unavailable:${peer.machineId}`, severity: "warning" as const, repairCommand: "spider roam doctor" }))] }; }
         }
       }
       const code = report.diagnostics.some(diagnostic => diagnostic.severity === "block") ? 1 : 0;

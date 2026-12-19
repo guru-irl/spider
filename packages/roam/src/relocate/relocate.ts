@@ -1,3 +1,4 @@
+import { LedgerRefusal } from "./ledger-gate";
 import { randomUUID } from "node:crypto";
 import type { Clock } from "../contracts";
 import type { StoreCut } from "../move-store-cuts";
@@ -141,7 +142,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   let step: RelocateStep = "check";
   let entered = false;
   const refusalForError = (error: unknown): V0Refusal => {
-    if (error instanceof PortRefusal) return error.refusal;
+    if (error instanceof PortRefusal || error instanceof LedgerRefusal) return error.refusal;
     if (error instanceof AwayHomeRecoveryRequired) return error.refusal(request.sessionId);
     if (error instanceof MacSessionOccupied) return error.refusal(`spider roam relocate ${request.sessionId} ${request.destinationMachine}`);
     return { code: failureCodes[step], message: `Relocation could not finish ${step}.`,
@@ -161,6 +162,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   }
   async function finalizeArrival(home: SettledHome, placement: SessionPlacement): Promise<void> {
     if (placement.version !== 1 || home.moveId === null) return;
+    value(await ports.verifyLedger(request, home, "resume"));
     if (!ports.finalizeArrival) refuse("install-failed", "This destination cannot prove its committed arrival note.");
     value(await ports.finalizeArrival(home, placement));
   }
@@ -172,6 +174,10 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     return { ok: true, value: { home, moveId: home.moveId, disposition, stop } };
   }
   const cas = async (expected: RelocateHome, next: RelocateHome, review?: { hold: WorkspaceConfigHold; placement: SessionPlacement }) => {
+    // A failed publication can roll back only to the exact source, not to the
+    // destination named by the original request.
+    const target = next.destination ?? next.machineId;
+    value(await ports.verifyLedger({ ...request, destinationMachine: target }, expected, next.state === "moving" ? "mark" : "commit"));
     const firstMark = next.state === "moving" && next.moveId === unstartedMove;
     const result = await (next.state === "stopped" ? requireStoppedPlacements().commitStopped(expected, next, review)
       : ports.homes.compareAndSwap(expected, next)).catch(async error => {
@@ -216,7 +222,12 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     if (startPending && !readiness && !result.ok && result.refusal.code === "start-pending") throw new PortRefusal(startPending);
     return value(result);
   };
+  const activate = async (home: RunningHome, placement: SessionPlacement) => {
+    value(await ports.verifyLedger(request, home, "resume"));
+    value(await ports.activate(home, placement));
+  };
   const start = async (home: RunningHome, placement: SessionPlacement) => {
+    value(await ports.verifyLedger(request, home, "resume"));
     const result = await ports.start(home, placement);
     if (result.ok) return { terminal: result.value.terminal, confirmed: null };
     if (result.refusal.code !== "start-pending") throw new PortRefusal(result.refusal);
@@ -239,6 +250,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       const checkTiming = beginTiming("check");
       entered = true;
       home = await ports.homes.read(request.sessionId);
+      value(await ports.verifyLedger(request, home, "enter"));
+      if (home?.moveId) value(await ports.verifyLedger(request, home, "resume"));
       let checkedFirst: RelocateCheckpoint | undefined;
       let firstMarkTiming: StartedTiming | undefined;
       let initialPlacement: SessionPlacement | undefined;
@@ -258,11 +271,13 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         const id = request.sessionId;
         const existing = await ports.readExactHome(id);
         if (existing.kind === "present" && existing.home) refuse("home-conflict", "The initial session home changed during check.");
+        value(await ports.verifyLedger(request, candidate, "initialize"));
         // Replacing a prior attempt's token never reopens resident admission.
         const fenceId = randomUUID();
         try {
           firstHomeFencePending = true;
           value(await ports.fenceResident(machineId, id, fenceId));
+          value(await ports.verifyLedger(request, candidate, "initialize"));
           const initialize = ports.initializeMoveHome ?? ports.homes.initialize;
           home = await initialize(id, machineId);
           // The session is homed now, and its home governs admission.
@@ -311,7 +326,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           if (disposition === "relocated") ports.queueSourceSync?.(pending.plan.source.machineId);
           value(await ports.publishHome(home, home.machineId));
           if (disposition === "relocated") await finalizeArrival(home, placement);
-          value(await ports.activate(home, placement));
+          await activate(home, placement);
           step = "start-destination";
           entering(step);
           const started = await start(home, placement);
@@ -353,7 +368,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         entering(step);
         value(await ports.publishHome(home, home.machineId));
         await finalizeArrival(home, placement);
-        value(await ports.activate(home, placement));
+        await activate(home, placement);
         const localPid = await ports.unlabelledLocalRunner?.(home);
         if (localPid) return { ok: true, value: { moveId, home, placement,
           terminal: `pid:${localPid}`, localPid, disposition: "already-home", ...(firstHomeAssigned && { firstHomeAssigned: true as const }) } };
@@ -411,6 +426,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         }
         step = "stop-source";
         entering(step);
+        value(await ports.verifyLedger(request, moving, "mark"));
         value(await ports.stopSource(plan, moving, true));
         const restored: SettledHome = { ...home, state: plan.source.state, destination: null,
           epoch: home.epoch + 1, updatedAt: plan.startedAt };
@@ -423,7 +439,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         }
         await cas(home, restored);
         value(await ports.publishHome(restored, restored.machineId));
-        value(await ports.activate(restored, plan.sourcePlacement));
+        await activate(restored, plan.sourcePlacement);
         step = "start-destination";
         entering(step);
         const started = await start(restored, plan.sourcePlacement);
@@ -458,6 +474,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       step = "stop-source";
       if (!done(step)) {
         const timing = beginTiming(step);
+        value(await ports.verifyLedger(request, moving, "mark"));
         value(await ports.stopSource(plan, moving));
         await complete(step, timing);
       }
@@ -530,7 +547,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       await complete(step, commitTiming);
       step = "start-destination";
       const startTiming = beginTiming(step);
-      value(await ports.activate(committed, installed.placement));
+      await activate(committed, installed.placement);
       const started = await start(committed, installed.placement);
       await complete(step, startTiming, { terminal: started.terminal });
       step = "confirm";

@@ -1,12 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Component, type TUI } from "@earendil-works/pi-tui";
-import { installLedgerSchema, openDbAt, installLedgerPublicationSchema } from "@spider/db-core";
+import { installLedgerSchema, openDbAt, installLedgerPublicationSchema, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { INJECTION_NOTE } from "@spider/memory";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { registerHumanLedger } from "../ledger/human";
+import { createLedgerAuthority } from "../ledger/authority";
 import { executeDecisionAction, type DecisionAccess } from "./actions";
 import { renderDecisionResult } from "./card-body";
 import { pullRequestView } from "./pull-requests";
@@ -18,10 +19,10 @@ const ado = "https://dev.azure.com/example/sample/_git/repo/pullrequest/17";
 const legacy = "https://Example.visualstudio.com/Sample/_git/Repo/pullrequest/17";
 const pr = { action: "status", op: "pr" } as const;
 
-function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "status-prs-"));
+function fixture(nativeProject = false) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "status-prs-")));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  const db = openDbAt(join(dir, "project.db"), "worktree");
+  const db = openDbAt(nativeProject ? join(dir, ".spider", "project.db") : join(dir, "project.db"), "worktree");
   onTestFinished(() => db.close());
   const changes: string[] = [];
   const edits: boolean[] = [];
@@ -29,7 +30,7 @@ function fixture() {
   const access: DecisionAccess = { store, canPost: false, onChange: change => changes.push(change.kind),
     pullRequests: { origin: "git@github.com:Example/Repo.git", edited: added => edits.push(added), refresh() {} } };
   const run = (args: Parameters<typeof executeDecisionAction>[0]) => executeDecisionAction(args, access);
-  return { db, store, changes, edits, run };
+  return { dir, db, store, changes, edits, run };
 }
 
 it("stores one key for numbers and URLs, including both Azure URL forms", () => {
@@ -79,10 +80,17 @@ it("keeps pull requests separate from historical reports, notifications, and oth
 });
 
 it("shows current PRs separately from published and earlier reports without fetching or writing", async () => {
-  const { run, db, store } = fixture();
+  const { run, dir, db, store } = fixture(true);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", dirname(dir));
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const globalDb = openDbAt(join(dir, "catalog.db"), "global");
+  onTestFinished(() => globalDb.close());
+  const project = resolveProjectReadOnlyIn(globalDb, dir, "session");
+  expect(project.dbPath).toBe(db.raw.name);
   installLedgerSchema(db);
   installLedgerPublicationSchema(db);
-  const owner = { project: "example", sessionId: "session", home: "native" } as const;
+  db.prepare("INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, 1, machine_id FROM roam_meta").run("session");
+  const owner = { project: project.projectKey, sessionId: "session", home: "native" } as const;
   db.prepare("INSERT INTO ledger_owners(project, session_id, revision, next_number) VALUES (?, ?, 1, 1)").run(owner.project, owner.sessionId);
   db.prepare("INSERT INTO ledger_publications VALUES (?, ?, ?, 1, ?, 1, ?, ?, 0, 0, NULL)")
     .run("publication", owner.project, owner.sessionId, "group", "2026-01-02T00:00:00.000Z", "Ledger release");
@@ -105,14 +113,16 @@ it("shows current PRs separately from published and earlier reports without fetc
     const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
     component = factory(tui, theme, {} as never, resolve) as Component;
   });
-  const ctx = { mode: "tui", hasUI: true, ui: { custom }, sessionManager: { getSessionId: () => "session" } } as unknown as ExtensionContext;
+  const ctx = { cwd: dir, mode: "tui", hasUI: true, ui: { custom }, sessionManager: { getSessionId: () => "session" } } as unknown as ExtensionContext;
   let fetches = 0;
   const session = new DecisionSession("session", ctx, { store, close() {} }, () => true, () => {}, async () => {
     fetches++;
     return { kind: "unavailable" };
   });
-  const grant = { db, owner, reader: { kind: "parent", owner, indexRevision: 1 } as const, assertCanWrite() { throw new Error("Unexpected write"); } };
-  const human = registerHumanLedger({ registerCommand() {} }, () => grant, () => session, "nerd");
+  const authority = createLedgerAuthority(() => ({ kind: "parent", ctx, db, globalDb,
+    admission: { kind: "ordinary", home: null, blockers: [] } }));
+  expect(authority()).toMatchObject({ owner });
+  const human = registerHumanLedger({ registerCommand() {} }, authority, () => session, "nerd");
   const abort = new AbortController();
   const changes = () => db.prepare("SELECT total_changes()").pluck().get();
   const before = changes();

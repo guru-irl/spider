@@ -4,8 +4,12 @@ import { isSessionRowEntity, SESSION_ROW_ENTITIES, type SessionRowEntity } from 
 import { DESCRIPTORS, ordinaryDescriptors } from "./descriptors";
 import { sessionRowsActive, validateRoamLayout } from "./layout";
 import { validUnicode } from "./hlc";
-import { LEDGER_ENTITIES, type LedgerEntity } from "./ledger-descriptors";
-import { assignStoreKey, ledgerSeedPage, type LedgerSeedCandidate } from "./ledger-seed";
+import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerEntity } from "./ledger-descriptors";
+import { assignStoreKey, ledgerSeedPage, type LedgerSeedCandidate, type LedgerSeedOwner } from "./ledger-seed";
+import { closeNativeEnrollment, nativeSeedProject } from "./upgrade-state";
+import { acknowledgeStore } from "./upgrade-readback";
+import { readScopedStoreIdentity } from "./scoped-prefix";
+import type { Completion, SeedRange } from "./upgrade-contracts";
 import type { Descriptor, Entity, Scope, StoreKey } from "./types";
 
 type SessionEntity = "sessions" | "runs" | "run_events" | SessionRowEntity;
@@ -123,11 +127,15 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
   if (!sessionId || !Number.isSafeInteger(epoch) || epoch < 1 || !Number.isSafeInteger(limit) || limit < 1) {
     throw new Error("Invalid session seed arguments");
   }
+  const nested = db.raw.inTransaction;
+  let enrollment: Completion | undefined;
   let result: SeedResult | { error: string };
   try {
     result = db.raw.transaction(() => {
       const problem = checkLayout(db, "worktree");
       if (problem) return { error: problem } as const;
+      const project = nativeSeedProject(db);
+      if (project && nested) throw new Error("Native enrollment requires its own commit");
       enableStore(db, key);
       const optionalActive = sessionRowsActive(db);
       const descriptors = ordinaryDescriptors(SCHEMA_VERSION);
@@ -169,6 +177,7 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
         complete = ordinary && fits && page.complete;
         markProgress(db, sessionId, LEDGER_ENTITIES, complete);
       }
+      if (complete && project) enrollment = closeNativeEnrollment(db, project, key, sessionId);
       return { complete, through: through(db) } as const;
     }).immediate();
   } catch (error) {
@@ -178,6 +187,10 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
     throw error;
   }
   if ("error" in result) throw new Error(`Roaming capture is unsafe: ${result.error}`);
+  if (enrollment) {
+    const ack = acknowledgeStore(db, [enrollment], readScopedStoreIdentity(db));
+    if (ack.entries[0]?.kind !== "verified") throw new Error("Native enrollment readback held");
+  }
   return result;
 }
 
@@ -201,16 +214,61 @@ export function enableMemoryCapture(db: Db, key: StoreKey): void {
   if (problem) throw new Error(`Roaming capture is unsafe: ${problem}`);
 }
 
-/** A completed historical seed covered todos, never the newly converted work. */
-export function seedConvertedWork(db: Db): void {
-  const owners = db.prepare(`SELECT m.store_key AS project, s.session_id AS sessionId, s.epoch
-    FROM roam_meta m JOIN roam_sessions s JOIN ledger_owners o ON o.session_id=s.session_id AND o.project=m.store_key
-    WHERE m.id=1 AND m.capture_enabled=1 AND s.state='active'`).all() as { project: StoreKey; sessionId: string; epoch: number }[];
-  for (const owner of owners) {
-    for (;;) {
-      const page = ledgerSeedPage(db, owner, HARD_BATCH_BYTES);
-      for (const row of page.rows) appendSeed(db, row, owner.sessionId, owner.epoch);
-      if (page.complete) break;
-    }
+/** Seed exactly one converted home inside its caller's migration transaction. */
+export function seedConvertedWork(db: Db, owner: LedgerSeedOwner): SeedRange {
+  if (!db.raw.inTransaction) throw new Error("Converted seed requires a transaction");
+  const after = through(db);
+  const meta = db.prepare("SELECT machine_id,stream_id FROM roam_meta WHERE id=1").get() as
+    { machine_id: string; stream_id: string } | undefined;
+  if (!meta?.machine_id || !meta.stream_id) throw new Error("Converted seed has no origin");
+  const ledgerPlaceholders = LEDGER_ENTITIES.map(() => "?").join(",");
+  if (db.prepare(`SELECT 1 FROM roam_changes WHERE writer_session=? AND entity IN (${ledgerPlaceholders}) LIMIT 1`)
+      .get(owner.sessionId, ...LEDGER_ENTITIES)) throw new Error("Converted seed already has Ledger history");
+  if (db.prepare(`SELECT 1 FROM roam_versions v LEFT JOIN roam_changes c ON c.change_id=v.change_id
+      WHERE v.entity IN (${ledgerPlaceholders}) AND (c.change_id IS NULL OR c.entity<>v.entity OR c.row_key<>v.row_key) LIMIT 1`)
+      .get(...LEDGER_ENTITIES)) throw new Error("Converted seed has an untraceable Ledger version");
+
+  const counts = new Map<LedgerEntity, number>();
+  for (const entity of LEDGER_ENTITIES) {
+    const descriptor = LEDGER_DESCRIPTORS[entity];
+    const where = `${ledgerOwnerSql(descriptor.owner, "source", "project")} = ? AND
+      ${ledgerOwnerSql(descriptor.owner, "source", "session_id")} = ?`;
+    const count = db.prepare(`SELECT count(*) FROM ${descriptor.table} AS source WHERE ${where}`).pluck()
+      .get(owner.project, owner.sessionId) as number;
+    counts.set(entity, count);
+    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source JOIN roam_versions AS v
+      ON v.entity = ? AND v.row_key = source.${descriptor.key} WHERE ${where} LIMIT 1`)
+      .get(entity, owner.project, owner.sessionId)) throw new Error("Converted seed already has versions");
   }
+  const n = counts.get("ledger_work")!;
+  for (const entity of LEDGER_ENTITIES) {
+    const expected = entity === "ledger_owners" ? Number(n > 0)
+      : entity === "ledger_work" || entity === "ledger_events" || entity === "ledger_operations" ? n : 0;
+    if (counts.get(entity) !== expected) throw new Error("Invalid converted seed rows");
+  }
+  if (n) {
+    const state = db.prepare("SELECT revision,next_number FROM ledger_owners WHERE project=? AND session_id=?")
+      .get(owner.project, owner.sessionId) as { revision: number; next_number: number } | undefined;
+    if (!state || state.revision !== n || state.next_number !== n + 1) throw new Error("Invalid converted seed owner");
+  }
+
+  for (;;) {
+    const page = ledgerSeedPage(db, owner, HARD_BATCH_BYTES);
+    for (const row of page.rows) appendSeed(db, row, owner.sessionId, owner.epoch);
+    if (page.complete) break;
+  }
+  const end = through(db);
+  const rows = db.prepare(`SELECT c.seq,c.change_id,c.origin_machine,c.origin_stream,c.writer_session,c.writer_epoch,c.schema_version,
+    v.change_id AS version_id,v.deleted AS tombstone
+    FROM roam_changes c LEFT JOIN roam_versions v ON v.entity=c.entity AND v.row_key=c.row_key
+    WHERE c.seq>? ORDER BY c.seq`).all(after) as Array<{
+      seq: number; change_id: string; origin_machine: string; origin_stream: string; writer_session: string;
+      writer_epoch: number; schema_version: number; version_id: string | null; tombstone: number | null;
+    }>;
+  const expected = n ? 1 + 3 * n : 0;
+  if (rows.length !== expected || end !== after + expected || rows.some((row, i) => row.seq !== after + i + 1 ||
+      row.origin_machine !== meta.machine_id || row.origin_stream !== meta.stream_id || row.writer_session !== owner.sessionId ||
+      row.writer_epoch !== owner.epoch || row.schema_version !== SCHEMA_VERSION || row.version_id !== row.change_id || row.tombstone !== 0) ||
+      new Set(rows.map(row => row.change_id)).size !== rows.length) throw new Error("Incomplete converted seed");
+  return { after, through: end, ids: rows.map(row => row.change_id) };
 }

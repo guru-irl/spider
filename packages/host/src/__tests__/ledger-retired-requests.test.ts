@@ -45,7 +45,7 @@ function fixture(bound = false) {
   vi.spyOn(native, "discoverGit").mockReturnValue({ checkedAt: 0, fingerprint: "" });
   const open = sqlite.openSqliteRaw;
   const opens = vi.spyOn(sqlite, "openSqliteRaw").mockImplementation((file, options) => {
-    if (!file.startsWith(root + sep)) return processAttempt();
+    if (typeof file !== "string" || !file.startsWith(root + sep)) return processAttempt();
     const handle = open(file, options);
     handles.push(handle);
     return handle;

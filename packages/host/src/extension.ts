@@ -104,8 +104,9 @@ import {
 } from "@spider/memory";
 import type { LedgerGrant } from "./ledger/authority";
 import { publicationPreview, registerHumanLedger } from "./ledger/human";
+import { parsePreferencePatch } from "./ledger/report-preferences";
 import { ledgerConstraints, ledgerOperations, ledgerProperties, statusConstraints, statusProperties } from "./ledger/schema";
-import { RunLedgerParams, WORKER_PROFILES, registerSubagentActions, adoptReloadedChildren, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
+import { RunLedgerParams, parseWorkerPolicy, WORKER_PROFILES, registerSubagentActions, adoptReloadedChildren, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
 import {
   registerOrganism,
   readOrganismConfig,
@@ -281,7 +282,7 @@ interface PiToolAPI {
 
 const workerProfile: { type: "string"; enum: typeof WORKER_PROFILES; description: string } = {
   type: "string", enum: WORKER_PROFILES,
-  description: "Worker only. Use regular (default) or complex for harder work. Set on each item for grouped runs. Omit model and thinking unless the user requests an override.",
+  description: "Worker only. For eligible sessions with automatic routing enabled, omit profile, model and thinking even for harder work. Explicit regular or complex profiles and model or thinking overrides bypass automatic routing. Use complex for deliberate manual selection or legacy operation; honor explicit overrides. Set profiles on each item for grouped runs.",
 };
 
 type Parameter<T extends string, D extends string> = Readonly<{ type: T; description: D }>;
@@ -304,7 +305,7 @@ type SpiderParameters = Readonly<{
     mark: Parameter<"string", "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror).">;
     force: Parameter<"boolean", "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch.">;
     consolidate: Parameter<"boolean", "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived.">;
-    op: Choice<readonly ["get", "set", "unset", ...typeof ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh"], `Sub-op. control config: get/set/unset. Ledger: ${string}. ask: post/update/withdraw/list. status: set/view/history/refresh/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.`>;
+    op: Choice<readonly ["get", "set", "unset", ...typeof ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], `Sub-op. control config: get/set/unset. Ledger: ${string}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.`>;
     key: Parameter<"string", "control config key.">;
     value: Readonly<{ description: "control config value (for op='set')." }>;
     sub: Parameter<"string", "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget).">;
@@ -324,7 +325,7 @@ type SpiderParameters = Readonly<{
     supersedes: StringList<"Remember: active memory UUIDs or unique UUID prefixes in the write scope to replace. Credit their size against the cap and archive atomically with the new entry, including when review is unavailable. Unknown, ambiguous, inactive or cross-scope targets reject without a write. Explicit supersedes is not supported for staged/auto writes.">;
     ledger: typeof RunLedgerParams;
     profile: typeof workerProfile;
-    agent: Parameter<"string", "SINGLE-mode agent/role for action 'run' (e.g. 'scout','worker','reviewer').">;
+    agent: Parameter<"string", "SINGLE-mode agent/role for action 'run' (e.g. 'scout','worker','reviewer'). For a standalone plan, use planner with context fresh and skill writing-plans; give a concrete task and plan path.">;
     name: Parameter<"string", "SINGLE-mode display name for the spawned subagent (surfaced in the UI; defaults to a slug of the task). Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst). loop/schedule: case-sensitive trigger name (1 to 40 letters, digits, dots, underscores or hyphens; start with a letter or digit). Defaults: loop and wakeup. Replaces only that independent name; also the skill name for action='skill' (op add/view/approve/reject).">;
     task: Parameter<"string", "SINGLE-mode task text for action 'run'.">;
     tasks: Readonly<{
@@ -484,7 +485,7 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
     mark: { type: "string", description: "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror)." },
     force: { type: "boolean", description: "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch." },
     consolidate: { type: "boolean", description: "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived." },
-    op: { type: "string", enum: ["get", "set", "unset", ...ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh"], description: `Sub-op. control config: get/set/unset. Ledger: ${ledgerOperations.join("/")}. ask: post/update/withdraw/list. status: set/view/history/refresh/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.` },
+    op: { type: "string", enum: ["get", "set", "unset", ...ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], description: `Sub-op. control config: get/set/unset. Ledger: ${ledgerOperations.join("/")}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.` },
     key: { type: "string", description: "control config key." },
     value: { description: "control config value (for op='set')." },
     sub: { type: "string", description: "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget)." },
@@ -509,7 +510,7 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
     // run / subagents
     ledger: RunLedgerParams as typeof RunLedgerParams,
     profile: workerProfile as typeof workerProfile,
-    agent: { type: "string", description: "SINGLE-mode agent/role for action 'run' (e.g. 'scout','worker','reviewer')." },
+    agent: { type: "string", description: "SINGLE-mode agent/role for action 'run' (e.g. 'scout','worker','reviewer'). For a standalone plan, use planner with context fresh and skill writing-plans; give a concrete task and plan path." },
     name: { type: "string", description: "SINGLE-mode display name for the spawned subagent (surfaced in the UI; defaults to a slug of the task). Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst). loop/schedule: case-sensitive trigger name (1 to 40 letters, digits, dots, underscores or hyphens; start with a letter or digit). Defaults: loop and wakeup. Replaces only that independent name; also the skill name for action='skill' (op add/view/approve/reject)." },
     task: { type: "string", description: "SINGLE-mode task text for action 'run'." },
     tasks: {
@@ -645,14 +646,17 @@ type SpiderToolInput = Readonly<{
 }>;
 
 // Pi prepares raw arguments before applying its coercing schema validator.
-// Status drafts and selectors must not be changed into another valid request.
+// Status drafts, selectors and preferences must not be changed into another valid request.
 export const SPIDER_TOOL_INPUT: SpiderToolInput = {
   name: "spider",
   parameters: SPIDER_PARAMETERS,
   prepareArguments(args: unknown): SpiderArgs {
-    const input = args as { action?: unknown; op?: unknown } | null;
-    if (input?.action === "status" && (input.op === "view" || input.op === "history" || input.op === "refresh" || input.op === "set") &&
-        !Check(statusConstraints, args)) {
+    const input = args as Record<string, unknown> | null;
+    const preferences = input?.op === "preferences";
+    const checkStatus = input?.action === "status" && (preferences || input.op === "view" || input.op === "history" ||
+      input.op === "refresh" || input.op === "set");
+    if ((checkStatus && !Check(statusConstraints, args)) ||
+        (preferences ? input.action !== "status" || !parsePreferencePatch(input) : input?.instructions !== undefined || input?.table !== undefined)) {
       throw new Error("Validation failed for tool \"spider\": invalid status arguments.");
     }
     return args as SpiderArgs;
@@ -1127,12 +1131,18 @@ export function buildActionCtx(
   // precedence without ever touching the config file directly.
   const configuredModels = (settings.config["models.defaults"] as Record<string, string> | undefined) ?? {};
   const modelDefaults = args.action === "run" ? models.resolveRoleDefaults(listCatalog(modelRegistry), configuredModels) : configuredModels;
+  const routing = args.action === "run" ? {
+    configuredModels,
+    workerPolicy: settings.globalReadFailed
+      ? { kind: "invalid" as const, reason: "Cannot verify worker routing: check the global config file." }
+      : parseWorkerPolicy(settings.config["models.workerRouting"], settings.config["models.workerPremiumLimit"]),
+  } : undefined;
   const configuredChildMode = settings.config["subagents.childMode"];
   if (args.action === "run" && configuredChildMode !== "rpc" && configuredChildMode !== "print") throw new Error("subagents.childMode must be rpc or print");
   const childMode = configuredChildMode === "print" ? "print" : "rpc";
   const accounting = usageRuntimes.get(pi);
   const searchSettings = args.action === "search" ? { conversations: settings.config["conversations.enabled"] !== false } : undefined;
-  return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, runProject: sessionRun?.project, runScratchProject, repoDb, globalDb: open(() => readOnlyRepo ? openGlobalReadOnly() : openGlobal()), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions, ...searchSettings };
+  return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, runProject: sessionRun?.project, runScratchProject, repoDb, globalDb: open(() => readOnlyRepo ? openGlobalReadOnly() : openGlobal()), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions, ...searchSettings, ...routing };
 }
 
 function readSessionSearch(params: SpiderArgs, ctx: unknown, callerOnly: boolean, ledgerSearch?: LedgerSearchPort) {
@@ -1317,7 +1327,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const accounting = new UsageAccounting();
   const ledger = process.env.PI_SUBAGENT_CHILD === "1" ? undefined
     : createParentLedger(() => activationContext, admission,
-      { ...ports.ledger, usage: id => accounting.factory(id) }, (): void => human.reconcile());
+      { ...ports.ledger, usage: id => accounting.factory(id), appendEntry: (type, data) => pi.appendEntry?.(type, data) },
+      (): void => human.reconcile());
   admissionPorts.lock = async (sessionId, file) => {
     try { return await lockAdmission(sessionId, file); }
     catch (error) { throw new MoveSetupError("ownership", error); }
@@ -1620,7 +1631,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const human = registerHumanLedger({
     // Only expose the command to Pi, not the trusted work-navigation port.
     registerCommand: (_, { description, handler }) => pi.registerCommand?.("ledger", { description, handler }),
-  }, currentLedger, decisions.active, initialIconStyle);
+  }, currentLedger, decisions.active, initialIconStyle, ctx => ledger?.hold(ctx), () => ledger?.reportTable ?? false);
   pi.on("session_shutdown", human.dispose);
   const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, {
     shortcut: decisionKey, statusShortcut: statusKey, iconStyle, status: human.status,
@@ -1800,7 +1811,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     ...SPIDER_TOOL_INPUT,
     label: "spider",
     description:
-      "spider: unified memory, context/search, Ledger, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; use configured roles and worker profiles, not remembered model pins. Omit model and thinking unless the user asks to override them; subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. report post {title,path} publishes locally or queues a remote snapshot without opening it. Queued is not published until acknowledged. HTML needs a confirmed preview. status view/history read published reports, at most five rows by default; history is newest first. Repeat the operation and selector with each cursor and never auto-page. A history row ID is a report ID; a view row ID is a section ID. Keep details.rows[].text fragments intact and join them by section before parsing JSON. Reports show UTC publication dates and newer facts. status refresh requests an update; each intent uses a fresh host call ID, and retries reuse it. status set requests publication of a complete structured draft with ownerRevision and parts, plus optional corrects. It must include one overview and every required work ID with its revision and explicit evidence IDs, or an unchanged paused part; each part fits 8192 encoded bytes. details.requested is a request receipt, not proof of publication. Check status view for the result. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Request a status update when work starts, reaches a milestone, or when asked for progress. Answer progress questions from the published report. Use plain words without hashes or jargon. A decision post notifies the user; a status notice follows a successful publication, not a request; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; ledger→add with goal, doneWhen and next. Other work changes need id and expectedRevision. Record a checkpoint with record. Deliver only after checking outcome and verification. Use list for active work, id for view/history/steps/evidence/field. Bind a run with ledger:{id,stepId,expectedRevision} on a single run or on each assigned item in tasks, chain or pipeline; control→command('doctor'|'config'|'models'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
+      "spider: unified memory, context/search, Ledger, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; for eligible workers with automatic routing enabled omit profile, model and thinking, even for harder work. Explicit profiles or model and thinking overrides bypass routing; use complex for deliberate manual selection or legacy operation and honor explicit overrides. For a standalone plan use planner with fresh context and writing-plans; never copy remembered model pins. Subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. report post {title,path} publishes locally or queues a remote snapshot without opening it. Queued is not published until acknowledged. HTML needs a confirmed preview. status view/history read published reports, at most five rows by default; history is newest first. Repeat the operation and selector with each cursor and never auto-page. A history row ID is a report ID; a view row ID is a section ID. Keep details.rows[].text fragments intact and join them by section before parsing JSON. Reports show UTC publication dates and newer facts. status preferences reads settings for this session. Supply instructions for future automatic drafts or table for full views, or both. Empty instructions and table:false reset them without requesting a report. status refresh requests an update; each intent uses a fresh host call ID, and retries reuse it. status set requests publication of a complete structured draft with ownerRevision and parts, plus optional corrects. It must include one overview and every required work ID with its revision and explicit evidence IDs, or an unchanged paused part; each part fits 8192 encoded bytes. details.requested is a request receipt, not proof of publication. Check status view for the result. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Request a status update when work starts, reaches a milestone, or when asked for progress. Answer progress questions from the published report. Use plain words without hashes or jargon. A decision post notifies the user; a status notice follows a successful publication, not a request; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; ledger→add with goal, doneWhen and next. Other work changes need id and expectedRevision. Record a checkpoint with record. Deliver only after checking outcome and verification. Use list for active work, id for view/history/steps/evidence/field. Bind a run with ledger:{id,stepId,expectedRevision} on a single run or on each assigned item in tasks, chain or pipeline; control→command('doctor'|'config'|'models'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
       + " To move only the calling session after its turn, use control with command='move-self' and to=<machine>. Works on the Mac, not on a box or while subagents or background jobs run. A first self-move requires interactive Pi as the program Herdr started in the pane, not Pi started from a shell in that pane. Otherwise, close Pi and run spider roam relocate <session> <machine> from the Mac.",
     renderCall: (args: any, theme: any, context: any) => flushLeft(renderSpiderCall(args, theme, { ...context, iconStyle: iconStyle() })),
     renderResult: (result: any, options: any, theme: any, context: any) => flushLeft(renderSpiderResult(result, options, theme,

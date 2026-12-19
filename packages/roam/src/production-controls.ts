@@ -1,3 +1,5 @@
+import { withPeerPolicy } from "./local-identity";
+import { dispatchOptions, dispatchPeers } from "./peer-policy";
 import { launchctlBinary, systemctlBinary } from "./service-manager";
 import { resolveParticipantPi } from "./launcher";
 import { causeCode, safeCauseCode, type CauseStep } from "./cause-codes";
@@ -114,7 +116,8 @@ function v0EnablePeers(root: string, config: RoamConfig): readonly Peer[] {
   const db = openDbReadOnly(file);
   try {
     if (!db && existsSync(file)) throw new Error("Cannot verify peer revocations. Run spider roam doctor.");
-    return db ? config.peers.filter(peer => !isRevoked(db, peer.machineId)) : config.peers;
+    const peers = dispatchPeers(config);
+    return db ? peers.filter(peer => !isRevoked(db, peer.machineId)) : peers;
   } finally { db?.close(); }
 }
 
@@ -129,7 +132,7 @@ async function pendingLegacyLaunchWarnings(root: string, config: RoamConfig, tra
   const issues = pending(config.machineId, "Local machine", "spider roam doctor", await localPendingLaunchDiagnostics({ root, machineId: config.machineId }));
   try {
     if (!transport) return issues;
-    const peers = config.peers;
+    const peers = dispatchPeers(config);
     for (let offset = 0; offset < peers.length; offset += config.limits.peerConcurrency) {
       const batch = await Promise.all(peers.slice(offset, offset + config.limits.peerConcurrency).map(async peer => {
         const doctor = `spider roam doctor ${peer.machineId}`;
@@ -220,9 +223,9 @@ export async function configureV0Service(root: string, enabled: boolean, options
       }
       if (connection) {
         const peers = v0EnablePeers(root, config);
-        const preflight = { ...config, peers };
+        const preflight = withPeerPolicy(config, { ...config, peers });
         const env = { ...process.env, HC_SESSION: connection.env.HC_SESSION, HC_SOCKET: connection.env.HC_SOCKET };
-        const transport = peers.length ? createTransport({ binary: connection.binary, env, enrolled: peers }) : null;
+        const transport = peers.length ? createTransport(dispatchOptions(preflight, connection.binary, env)) : null;
         const hubPlistDir = config.role === "hub" ? options.launchd?.plistDir : null;
         await assertCompatibleConsumers(preflight, transport
           ? compatibleConsumerPorts(root, preflight, transport, options.bundleUrl, hubPlistDir)
@@ -369,10 +372,10 @@ export async function enableRoaming(root: string, resolveCli: () => string, bund
     return await locked(root, initial, async () => {
       const config = readLocalIdentity(root), herdr = loadHerdrConfig(root);
       if (config.machineId !== initial.machineId || config.role !== "hub") throw new Error("Roaming configuration changed during the operation");
-      const transport = createTransport({ binary: herdr.core.binary, env, enrolled: config.peers });
+      const transport = createTransport(dispatchOptions(config, herdr.core.binary, env));
       const inventories: Array<{ peer: Peer; keys: StoreKey[] }> = [], failures: Array<{ reason: string; repairCommand: string; detail?: string; causeCode?: string }> = [];
       const information: Array<{ machine: string; reason: string }> = [];
-      for (const peer of config.peers) {
+      for (const peer of dispatchPeers(config)) {
         const name = clean(peer.alias), argument = /^[A-Za-z0-9_]/.test(peer.alias) ? name : peer.machineId;
         let discovery: JsonObject;
         try { discovery = await agent(transport, peer, config, "stores", {}); }
@@ -458,11 +461,11 @@ export async function enableRoaming(root: string, resolveCli: () => string, bund
           }
         } finally { stores.close(); }
       } finally { local.close(); }
-      if (config.peers.length) {
+      if (dispatchPeers(config).length) {
         const journal = openJournal(join(root, "roam", "journal.db"));
-        const provisioning = createProvisionTransport({ binary: herdr.core.binary, env, enrolled: config.peers }, journal);
+        const provisioning = createProvisionTransport(dispatchOptions(config, herdr.core.binary, env), journal);
         step = "enable-peer-flag";
-        for (const peer of config.peers) { changed = true; await setEnrolledPeerEnabled({ config, peer, enabled: true, journal, transport: provisioning }); }
+        for (const peer of dispatchPeers(config)) { changed = true; await setEnrolledPeerEnabled({ config, peer, enabled: true, journal, transport: provisioning }); }
       }
       step = "enable-config";
       if (!config.enabled) { changed = true; await writeEnabled(root, config, true); }
@@ -512,11 +515,11 @@ export async function disableRoaming(root: string): Promise<ControlResult> {
         if (servicePresent()) { step = "disable-service"; changed = true; await removeHubService({ globalRoot: root }, servicePorts()); }
         if (config.enabled) { step = "disable-config"; changed = true; await writeEnabled(root, config, false); }
         const unconfirmed: string[] = [];
-        if (config.peers.length) {
+        if (dispatchPeers(config).length) {
           try {
             const herdr = loadHerdrConfig(root), journal = openJournal(journalFile);
-            const provisioning = createProvisionTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers }, journal);
-            for (const peer of config.peers) {
+            const provisioning = createProvisionTransport(dispatchOptions(config, herdr.core.binary, process.env), journal);
+            for (const peer of dispatchPeers(config)) {
               try { await setEnrolledPeerEnabled({ config, peer, enabled: false, operationId: pendingPeerDisable(journalFile, peer), journal, transport: provisioning }); }
               catch { unconfirmed.push(peer.alias); }
             }

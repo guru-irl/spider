@@ -1,3 +1,4 @@
+import { assertLegacyLedger } from "./relocate/ledger-gate";
 import { createHash } from "node:crypto";
 import type { Db } from "@spider/db-core";
 import type { Home, MachineId } from "@spider/db-core/roam/types";
@@ -30,6 +31,7 @@ function validateInitialHome(db: Db, sessionId: string, originMachine: MachineId
   if (!isMachineId(originMachine)) throw new Error("Invalid origin machine");
 }
 function insertInitialHome(db: Db, sessionId: string, originMachine: MachineId): void {
+  assertLegacyLedger(db);
   db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?,?,1,NULL,?) ON CONFLICT(session_id) DO NOTHING")
     .run(sessionId, originMachine, Date.now());
 }
@@ -49,6 +51,7 @@ export function assignInitialHome(db: Db, sessionId: string, originMachine: Mach
 }
 export function markInitialConflict(db: Db, sessionId: string, hubMachine: MachineId): void {
   hub(db, hubMachine, sessionId);
+  assertLegacyLedger(db);
   db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?,'',1,NULL,?) ON CONFLICT(session_id) DO NOTHING")
     .run(sessionId, Date.now());
 }
@@ -67,6 +70,7 @@ function action(db: Db, expected: Home, nextMachine: MachineId, moveId: string):
 export function casHome(db: Db, expected: Home, nextMachine: MachineId, moveId: string, hubMachine: MachineId): Home {
   hub(db, hubMachine, expected.sessionId);
   return db.raw.transaction(() => {
+    assertLegacyLedger(db);
     const row = legacyRow(db, expected.sessionId);
     const { prior, digest } = action(db, expected, nextMachine, moveId);
     if (prior?.cancelled) throw new Error("Home action was cancelled");
@@ -92,6 +96,7 @@ export function resolveInitialConflict(db: Db, expectedMarker: Home, machineId: 
       !Number.isSafeInteger(expectedMarker.updatedAt) || expectedMarker.updatedAt < 0 || !isMachineId(machineId))
     throw new Error("Invalid initial conflict marker");
   return db.raw.transaction(() => {
+    assertLegacyLedger(db);
     const row = legacyRow(db, expectedMarker.sessionId);
     if (!row || row.machine_id !== "" || row.epoch !== 1 || row.move_id !== null || row.updated_at !== expectedMarker.updatedAt)
       throw new Error("Initial conflict marker changed");

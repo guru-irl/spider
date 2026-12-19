@@ -6,6 +6,7 @@ import { createReplica, type ReplicaFixture } from "../testutil";
 import { exportBatch } from "./export";
 import { readLocal, writeLocal } from "./local-state";
 import { claimMachineIdentity } from "./machine";
+import { LedgerUpgradeHold } from "./upgrade-state";
 
 const HUB = "10000000-0000-4000-8000-000000000001";
 const BOX = "10000000-0000-4000-8000-000000000002";
@@ -47,11 +48,12 @@ it("reports box when a hub backup is restored on a machine that never enrolled",
   mkdirSync(root);
   const file = join(root, "spider.db");
   fixture.db.prepare("VACUUM INTO ?").run(file);
-  const db = core.openDb(file);
-  try {
-    core.migrate(db, "global");
-    expect(core.readRoamMachineRole(db, root)).toBe("box");
-  } finally { db.close(); }
+  const writable = core.openDb(file);
+  try { expect(() => core.migrate(writable, "global")).toThrow(LedgerUpgradeHold); }
+  finally { writable.close(); }
+  const db = core.openDbReadOnly(file)!;
+  try { expect(core.readRoamMachineRole(db, root)).toBe("box"); }
+  finally { db.close(); }
 });
 
 it("reports box when the machine identity file cannot be read as an identity", () => {

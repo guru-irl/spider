@@ -1,25 +1,18 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import {
-  GLOBAL_SCHEMA,
-  installLedgerSchema,
-  openDb,
-  resolveProjectReadOnlyIn,
-  WORKTREE_SCHEMA,
-  type Db,
-  installLedgerPublicationSchema,
-  installLedgerReviewSchema,
-  installLedgerSnapshotSchema,
-} from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { SessionId } from "../../../herdr/src/contracts.js";
-import { type DraftPart, commitChange, type Receipt } from "@spider/ledger";
+import { type DraftPart, commitChange, previousRow, type Receipt } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { createReportFlow, type ReportOutcome } from "../ledger/report-flow";
 import type { ReporterModel, ReporterModels } from "../ledger/reporter";
 import { readNotifications } from "../notifications/store";
+
+// The fixture is a plain directory. Only replace Git discovery, not store authority.
+vi.mock(import("../../../db-core/src/native-paths"), () => ({ discoverGit: () => ({ checkedAt: 0, fingerprint: "" }) }));
 
 const refresh = { kind: "status-request", eventId: "refresh:1" } as const;
 const overview: DraftPart = { kind: "overview", text: "Waiting for review", unresolvedReviewCount: 0 };
@@ -38,24 +31,17 @@ function fixture(timeoutMs = 30_000) {
     try { for (const db of handles.reverse()) db.close(); }
     finally { rmSync(root, { recursive: true, force: true }); }
   });
-  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const globalDb = openDb(join(root, "catalog.db"));
   handles.push(globalDb);
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   const cwd = join(root, "selected");
   mkdirSync(cwd);
   const { dbPath } = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
   const db = openDb(dbPath);
   handles.push(db);
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", machine);
-  installLedgerSchema(db);
-  installLedgerReviewSchema(db);
-  installLedgerSnapshotSchema(db);
-  installLedgerPublicationSchema(db);
+  installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
   const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
     admission: { kind: "ordinary", home: null, blockers: [] } };
@@ -102,6 +88,107 @@ it("groups committed causes on the store request and delivers just one local occ
   expect(flow.request(refresh)).toBe(false);
   expect(flow.request({ kind: "started", eventId: "parent:add" })).toBe(false);
   expect(pending()).toBeUndefined();
+});
+
+it("captures one note per draft and bypasses guidance for direct drafts", async () => {
+  const f = fixture();
+  const work = f.add();
+  let preference = "Use short sentences about the launch", reads = 0, resolutions = 0;
+  const calls: { role: string; system: string; prompt: string }[] = [];
+  let first = true;
+  const model: ReporterModels = {
+    section: async (system, prompt) => {
+      calls.push({ role: "section", system, prompt });
+      if (first) { preference = "Put open checks before outcomes"; first = false; }
+      return JSON.stringify({ text: "Review remains open" });
+    },
+    overview: async (system, prompt) => {
+      calls.push({ role: "overview", system, prompt });
+      return summary("Published update");
+    },
+  };
+  const jobs: Promise<ReportOutcome>[] = [];
+  const flow = createReportFlow(f.grant, {
+    historyDbPath: f.db.raw.name, signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+    skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+    resolveModel: () => { resolutions++; return model; }, track: job => jobs.push(job),
+    writingInstructions: () => { reads++; return preference; },
+  });
+  flow.request({ kind: "started", eventId: "milestone" });
+  expect(await jobs[0]).toMatchObject({ status: "published" });
+  expect(reads).toBe(1);
+  expect(calls.map(call => call.role)).toEqual(["section", "overview"]);
+  expect(calls.map(call => JSON.parse(call.prompt).writingInstructions)).toEqual([
+    "Use short sentences about the launch", "Use short sentences about the launch",
+  ]);
+  expect(calls.every(call => !call.system.includes("Use short sentences about the launch"))).toBe(true);
+
+  flow.request({ ...refresh, eventId: "refresh:next" });
+  expect(await jobs[1]).toMatchObject({ status: "published" });
+  expect(reads).toBe(2);
+  expect(calls.slice(2).map(call => call.role)).toEqual(["section", "overview"]);
+  expect(calls.slice(2).map(call => JSON.parse(call.prompt).writingInstructions)).toEqual([
+    "Put open checks before outcomes", "Put open checks before outcomes",
+  ]);
+
+  const directOverview: DraftPart = { kind: "overview", text: "Parent wording", unresolvedReviewCount: 0 };
+  flow.request({ ...refresh, eventId: "refresh:direct" }, { revision: work.ownerRevision, parts: [section(work), directOverview] });
+  expect(await jobs[2]).toMatchObject({ status: "published" });
+  expect(reads).toBe(2);
+  expect(resolutions).toBe(2);
+  expect(calls).toHaveLength(4);
+  function row(version: number, position: number) {
+    let text = "";
+    for (;;) {
+      const part = previousRow(f.db, f.grant.owner, version, position, Array.from(text).length)!;
+      text += part.text;
+      if (!part.moreText) return JSON.parse(text);
+    }
+  }
+  for (const version of [1, 2]) {
+    expect(row(version, 0).text).toBe("Published update");
+    expect(row(version, 1).text).toBe("Review remains open");
+  }
+  expect(row(3, 0).text).toBe("Parent wording");
+  expect(row(3, 1).text).toBe("Review remains open");
+  expect(JSON.stringify(f.notices())).not.toContain("Use short sentences about the launch");
+  expect(JSON.stringify(f.notices())).not.toContain("Put open checks before outcomes");
+});
+
+it.each(["open", "closed"])("publishes complete facts after an omitted-note warning with the UI %s", async ui => {
+  async function draft(doneWhen: string, note: string) {
+    const f = fixture();
+    commitChange(f.db, f.grant.owner, { op: "add", operationId: "large", goal: "Verify", next: "Check", doneWhen });
+    const calls: { role: string; system: string; prompt: string }[] = [];
+    const warn = vi.fn(() => { if (ui === "closed") throw Error("UI closed"); });
+    const jobs: Promise<ReportOutcome>[] = [];
+    const flow = createReportFlow(f.grant, {
+      historyDbPath: f.db.raw.name, signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+      skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+      resolveModel: () => ({
+        section: async (system, prompt) => { calls.push({ role: "section", system, prompt }); return JSON.stringify({ text: "Checked" }); },
+        overview: async (system, prompt) => { calls.push({ role: "overview", system, prompt }); return summary("Checked"); },
+      }),
+      track: job => jobs.push(job),
+      writingInstructions: () => note, warnInstructionsOmitted: warn,
+    });
+    flow.request(refresh);
+    const outcome = await jobs[0];
+    return { calls, warn, outcome };
+  }
+  const sample = await draft("𝄞", "");
+  expect(sample.outcome).toMatchObject({ status: "published" });
+  const full = "𝄞" + "x".repeat(7900 - Buffer.byteLength(sample.calls[0].prompt));
+  const note = "n".repeat(512);
+  const result = await draft(full, note);
+  expect(result.outcome).toMatchObject({ status: "published" });
+  expect(result.calls.map(call => call.role)).toEqual(["section", "overview"]);
+  expect(Buffer.byteLength(result.calls[0].prompt)).toBe(7900);
+  expect(JSON.parse(result.calls[0].prompt).work.doneWhen).toBe(full);
+  expect(JSON.parse(result.calls[0].prompt)).not.toHaveProperty("writingInstructions");
+  expect(result.warn).toHaveBeenCalledOnce();
+  expect(result.warn).toHaveBeenCalledWith();
+  expect(JSON.parse(result.calls[1].prompt).writingInstructions).toBe(note);
 });
 
 it("does not wake dormant work on lifecycle, reads, immaterial checks or rollback", () => {

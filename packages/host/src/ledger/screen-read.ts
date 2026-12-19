@@ -1,4 +1,5 @@
 import type { Db } from "@spider/db-core";
+import { assertLedgerReady } from "@spider/db-core/roam/upgrade-state";
 import type { LedgerPage, LedgerWork } from "@spider/ui";
 import { createCursors, fitReply, type ToolReply, readPage, type Reader, type Work } from "@spider/ledger";
 import { pauseIsDue, readWorkCounts, workStates as states } from "./summary";
@@ -148,6 +149,9 @@ function read(selection: LedgerSelection, location: Location, cursor?: string, f
 export function readLedgerScreen(selection: LedgerSelection, location: Location, cursor?: string, focus?: string): LedgerPage {
   const { db, reader } = selection;
   if (reader.kind !== "human" || !reader.readerId || !reader.project || !reader.sessionId) throw new Error("No human selection");
-  const snapshot = () => read(selection, location, cursor, focus);
+  const snapshot = () => {
+    assertLedgerReady(db, reader.project, reader.sessionId);
+    return read(selection, location, cursor, focus);
+  };
   return db.raw.readonly ? db.raw.transaction(snapshot)() : db.transaction(snapshot)();
 }

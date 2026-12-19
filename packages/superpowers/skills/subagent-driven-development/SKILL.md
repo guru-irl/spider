@@ -25,6 +25,8 @@ Choose this skill for a plan with mostly independent tasks when per-task review 
 
 ## Setup and Recovery
 
+Read the saved plan and relevant spec, then use the plan to identify the next task before workspace setup. Recover the existing plan ledger rather than recreating the plan.
+
 1. Run `bash scripts/sdd-workspace PLAN_FILE` via `spider exec`. The script
    returns an absolute workspace under `<repo>/.superpowers/sdd/`, creates
    its self-ignoring `.gitignore`, and records the canonical plan path in
@@ -51,7 +53,7 @@ Choose this skill for a plan with mostly independent tasks when per-task review 
 
 ## Model Routing and Runtime
 
-Use the configured worker by default. For harder tasks, set `profile:"complex"` on the worker. Omit `model` and `thinking` unless the user requests an override. Set profiles and overrides on each parallel task, chain step or pipeline stage. Use `spider control models` to inspect the effective assignments. Do not copy model names from memory.
+For eligible workers with automatic routing enabled, omit `profile`, `model` and `thinking`, even for harder tasks. Explicit `profile:"complex"` or `profile:"regular"`, model and thinking overrides are deliberate bypasses; reserve complex for deliberate manual selection or legacy operation. Honor explicit user overrides. Set any intended profile or override on each parallel task, chain step or pipeline stage. Use `spider control models` to inspect assignments; do not copy model names from memory.
 
 `spider run` children start in the background and report via a
 `spider.subagent_done` message. **There is no blocking wait or polling.**
@@ -126,7 +128,7 @@ five rounds per task. Send the open findings verbatim, the original brief,
 report and diff paths, and the partial-tree state to the new worker. Name the
 covering tests, require it to append its fix command/output to the report,
 and capture `FIX_BASE` (the HEAD the previous reviewer saw) before the fix.
-Rounds 4 and 5 may use the complex worker profile. Do not assume the original worker can be resumed, even
+Rounds 4 and 5 may deliberately use the complex worker profile. Do not assume the original worker can be resumed, even
 in rounds 1 through 3. Check fix test evidence before review. Generate
 `bash scripts/review-package PLAN_FILE FIX_BASE HEAD`, then run a **fresh**
 read-only reviewer with [re-review-prompt.md](re-review-prompt.md). It marks

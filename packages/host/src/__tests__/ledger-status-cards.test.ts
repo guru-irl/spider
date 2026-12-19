@@ -7,7 +7,7 @@ import {
 } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished } from "vitest";
-import { assertOwner, commitChange } from "@spider/ledger";
+import { assertOwner, commitChange, fitReply, readReport } from "@spider/ledger";
 import type { LedgerGrant } from "../ledger/authority";
 import { createReportFlow, type ReportOutcome } from "../ledger/report-flow";
 import { makeStatusAction } from "../ledger/status-action";
@@ -27,7 +27,7 @@ function card(op: string, reply: unknown, expanded = true, width = 120) {
     { args: { action: "status", op }, iconStyle: "text", isError }).render(width);
 }
 
-function fixture(label = "Build log") {
+function fixture(label = "Build log", goal = "Ship cache") {
   const machine = "11111111-1111-4111-8111-111111111111";
   const tree = createReplica("worktree", machine);
   const jobs: Promise<ReportOutcome>[] = [];
@@ -52,7 +52,7 @@ function fixture(label = "Build log") {
   });
   const handle = makeStatusAction(grant, () => grant, flow);
   const call = (op: string, fields: Record<string, unknown> = {}, toolCallId = op) => handle({ action: "status", op, ...fields }, { sessionId: "parent", toolCallId });
-  let work = commitChange(db, owner, { op: "add", operationId: "add", goal: "Ship cache", doneWhen: "Verified", next: "Review logs",
+  let work = commitChange(db, owner, { op: "add", operationId: "add", goal, doneWhen: "Verified", next: "Review logs",
     references: [{ kind: "check", label, destination: "https://example.org/build" }] });
   const referenceIds = db.prepare("SELECT id FROM ledger_references WHERE work_id=?").pluck().all(work.id);
   async function publish(text: string) {
@@ -65,7 +65,7 @@ function fixture(label = "Build log") {
     expect(await jobs.at(-1)).toMatchObject({ status: "published" });
     return receipt;
   }
-  return { call, publish, grant, sectionId: work.id };
+  return { call, publish, grant, sectionId: work.id, jobs, referenceIds };
 }
 
 it("shows one dated publication, its overview, work, next action and linked evidence without JSON", async () => {
@@ -154,8 +154,9 @@ it("cleans decoded terminal controls, bidi overrides and line breaks at narrow w
 });
 
 it("labels only status operations and safe version numbers, never payloads or cursor values", () => {
-  for (const op of ["history", "refresh", "view", "set", "pr", "unknown"]) {
-    const component = renderSpiderCall({ action: "status", op, version: 7, sub: "private", cursor: "secret", reportId: "hidden" },
+  for (const op of ["history", "refresh", "view", "set", "pr", "preferences", "unknown"]) {
+    const component = renderSpiderCall({ action: "status", op, version: 7, sub: "private", cursor: "secret", reportId: "hidden",
+      instructions: "private writing request" },
       theme, { titleDetails: [{ text: "payload", agent: false }] });
     const label = plain(component.render(90));
     if (op !== "unknown") expect(label).toContain(op);
@@ -172,4 +173,83 @@ it("leaves earlier status text, PR receipts and decisions independent", () => {
   const decision = renderSpiderResult(toToolResult("Posted D1: Cache strategy"), { expanded: true }, theme,
     { args: { action: "ask", op: "post" } });
   expect(plain(decision.render(80))).toContain("D1 posted · Cache strategy");
+});
+
+it("draws published facts, including a pause and an absent next action, only in the expanded view", async () => {
+  const { call, grant, sectionId, jobs, referenceIds } = fixture();
+  const { db, owner, reader } = grant;
+  const add = (goal: string) => commitChange(db, owner, { op: "add", operationId: goal, goal, doneWhen: "Done", next: "Old action" });
+  const hold = add("界面\u001b[31m checks\u001b[0m\u202e");
+  const pause = commitChange(db, owner, { op: "pause", operationId: "hold", id: hold.id, expectedRevision: 1,
+    reason: "Not ready", resumeWhen: "After\nrelease" });
+  const old = add("Retire beta");
+  const end = commitChange(db, owner, { op: "abandon", operationId: "stop", id: old.id, expectedRevision: 1, reason: "Obsolete" });
+  call("set", { ownerRevision: end.ownerRevision, parts: [
+    { kind: "overview", text: "Plain overview", unresolvedReviewCount: 0 },
+    { kind: "section", id: sectionId, sourceRevision: 1, text: "Plain detail", referenceIds },
+    { kind: "section", id: pause.id, sourceRevision: pause.revision, text: "On hold", referenceIds: [] },
+    { kind: "section", id: end.id, sourceRevision: end.revision, text: "Stopped", referenceIds: [] },
+  ] });
+  expect(await jobs.at(-1)).toMatchObject({ status: "published" });
+  commitChange(db, owner, { op: "update", operationId: "edit", id: sectionId, expectedRevision: 1,
+    reason: "New plan", goal: "Live work", next: "Live action" });
+  const report = fitReply(readReport(db, reader, 1, undefined, true));
+  const wide = plain(card("view", report));
+  const lines = wide.split("\n").filter(line => line.trim());
+  expect(lines[0]).toContain("newer facts: yes");
+  expect(lines.slice(1, 8).map(line => line.trim().replace(/ +/gu, " "))).toEqual([
+    "Plain overview", "Workstream State Next action", "Ship cache Next Review logs",
+    "界面 checks Paused After release", "Retire beta Abandoned None recorded", "next · Ship cache", "Plain detail",
+  ]);
+  const [header, first, second, third] = lines.slice(2);
+  const column = (line: string, value: string) => visibleWidth(line.slice(0, line.indexOf(value)));
+  for (const [row, state, action] of [[first, "Next", "Review logs"], [second, "Paused", "After release"], [third, "Abandoned", "None recorded"]]) {
+    expect(column(row, state)).toBe(column(header, "State"));
+    expect(column(row, action)).toBe(column(header, "Next action"));
+  }
+  for (const width of [1, 8, 32, 62, 120]) {
+    const lines = card("view", report, true, width);
+    expect(lines.every(line => visibleWidth(line) <= width)).toBe(true);
+    expect(lines.join("")).not.toMatch(/Live work|Live action|\u001b\[31m|\u202e|\n/);
+    if (width === 32) expect(plain(lines)).toMatch(/Workstream: 界面 checks\s+State: Paused\s+Next action: After release/);
+  }
+  const normal = call("view", { version: 1 });
+  expect(plain(card("view", normal))).not.toContain("Workstream");
+  expect(card("view", report, false)).toEqual(card("view", normal, false));
+  expect(fitReply(readReport(db, reader, 1, undefined, false)).details).toEqual(normal.details);
+  expect(plain(card("history", call("history")))).not.toContain("Workstream");
+  expect(fitReply(readReport(db, { kind: "worker" }, 1, undefined, true)).isError).toBe(true);
+});
+
+it("counts bounded table fields once across byte and storage splits without losing publication text", async () => {
+  const goal = `Build ${"界".repeat(2200)} tail`;
+  const { call, grant: { db, reader }, publish, sectionId } = fixture("Last link", goal);
+  await publish("Plain overview");
+  const reportId = call("history").details.rows[0].id;
+  const selector = { reportId, sectionId };
+  let cursor: string | undefined;
+  let text = "";
+  for (let i = 0; i < 8; i++) {
+    const page = fitReply(readReport(db, reader, selector, cursor, true), 8192 - 1024);
+    expect(page.isError).toBeFalsy();
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192 - 1024);
+    const row = page.details.rows[0];
+    const rendered = plain(card("view", page));
+    if (!cursor) {
+      expect(rendered).toMatch(/Workstream +State +Next action\s+Build +.*Next +Review logs[\s\S]*Section fragment:/);
+      expect(row.text).not.toContain("Review logs");
+      expect(row.info?.workstream).toMatch(/^Build 界{1,160}…$/u);
+      expect(page.details.cursor).toBeTruthy();
+    } else {
+      expect(row.info).not.toHaveProperty("workstream");
+      expect(rendered).not.toContain("Workstream");
+    }
+    text += row.text;
+    cursor = page.details.cursor;
+    if (!cursor) break;
+    expect(rendered).toContain("More available");
+    expect(rendered.replace(/\s/gu, "")).not.toContain(cursor);
+  }
+  expect(cursor).toBeUndefined();
+  expect(JSON.parse(text)).toMatchObject({ goal, nextAction: "Review logs", references: [{ label: "Last link" }] });
 });

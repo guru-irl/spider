@@ -4,7 +4,8 @@ import { mkdirSync, rmSync, existsSync, statSync, writeFileSync, chmodSync, mkdt
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { openDb, openDbAt, openDbReadOnlyAt, openGlobal, bindSession, setGlobalDbPathForTests, SCHEMA_VERSION } from "@spider/db-core";
-import { V10 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
+import { V10, V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { registerHooks } from "../hooks";
 import spiderExtension from "../extension";
 import { controlConfig } from "../control";
@@ -12,6 +13,10 @@ import { addMemory, approvePending, getMemory, listActive, listPending, searchMe
 import { controlBind, controlUnbind } from "../control-bind";
 import * as organism from "@spider/organism";
 import * as routing from "../routing/index";
+
+// Upgrade diagnosis is covered by doctor-roam; these tests exercise memory
+// reporting before the other lane installs fresh store proofs.
+vi.mock("@spider/db-core/roam/upgrade-diagnostic", () => ({ upgradeDiagnostic: () => [] }));
 
 const scratch = join(process.cwd(), ".spider", "scratch");
 let root: string;
@@ -571,23 +576,26 @@ describe("production memory injection", () => {
     } finally { unchanged.close(); }
   });
 
-  it("the migrate tool reports its own explicit schema upgrade, not a context-opening side effect", async () => {
+  it("the migrate tool reports a v14 hold without upgrading the repo", async () => {
     const f = fixture("tool-migrate-schema");
-    const db = openDbAt(f.repoPath, "repo");
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+    mkdirSync(join(f.cwd, ".git", "spider"), { recursive: true });
+    const db = openDb(f.repoPath);
+    db.exec(V13.repo);
+    addRoamSchema(db, "repo", "11111111-1111-4111-8111-111111111111");
+    db.exec("PRAGMA user_version = 14");
     db.close();
     let tool: any;
     spiderExtension(withPiEvents({ registerTool(t: any) { if (t.name === "spider") tool = t; }, on() {}, registerCommand() {}, registerMessageRenderer() {} } as any), hostUnitPorts);
     const context = { cwd: f.cwd, sessionManager: { getSessionId: () => "migrate-session" } };
     const dry = await tool.execute("dry", { action: "control", command: "migrate" }, undefined, undefined, context);
-    expect(dry.details.message).toContain(`v${SCHEMA_VERSION - 1} to v${SCHEMA_VERSION}`);
+    expect(dry.details.message).toBe("repository: Collect and inspect the legacy store before migration. Use the offline migration CLI.");
     const ro = openDbReadOnlyAt(f.repoPath)!;
-    try { expect(ro.pragma("user_version")).toBe(SCHEMA_VERSION - 1); } finally { ro.close(); }
+    try { expect(ro.pragma("user_version")).toBe(14); } finally { ro.close(); }
     const applied = await tool.execute("apply", { action: "control", command: "migrate", apply: true }, undefined, undefined, context);
-    expect(applied.details.message).toContain(`v${SCHEMA_VERSION - 1} to v${SCHEMA_VERSION}`);
-    expect(applied.details.applied).toBe(true);
-    const migrated = openDbReadOnlyAt(f.repoPath)!;
-    try { expect(migrated.pragma("user_version")).toBe(SCHEMA_VERSION); } finally { migrated.close(); }
+    expect(applied.details.message).toMatch(/migration|required|inspect/i);
+    expect(applied.details.applied).toBe(false);
+    const held = openDbReadOnlyAt(f.repoPath)!;
+    try { expect(held.pragma("user_version")).toBe(14); } finally { held.close(); }
   });
 
   for (const entry of ["tool", "slash"] as const) {

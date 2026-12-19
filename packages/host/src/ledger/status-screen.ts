@@ -1,10 +1,12 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, type OverlayHandle } from "@earendil-works/pi-tui";
 import { coverTranscript, FULLSCREEN_READER_OVERLAY, type IconStyle, type StatusPullRequest } from "@spider/ui";
-import { fitReply, type Page, type ToolReply, readPage, readReport, readReportHistory } from "@spider/ledger";
-import { renderLedgerStatus } from "../../../ui/src/screens/ledger-status";
+import { fitReply, type Owner, type Page, type ToolReply, readPage, readReport, readReportHistory } from "@spider/ledger";
+import { renderLedgerStatus, type StatusPage } from "../../../ui/src/screens/ledger-status";
+import { reportTableRow } from "../../../ui/src/screens/report-table";
 import { piTheme } from "../agents/theme-adapter";
 import type { LedgerSelection } from "./screen-read";
+import { readOwned } from "./owner-read";
 
 export type StatusTarget = { reportId: string; workId: string } & (
   | { kind: "work" }
@@ -12,6 +14,8 @@ export type StatusTarget = { reportId: string; workId: string } & (
 );
 
 export interface StatusSelection extends Pick<LedgerSelection, "db" | "reader" | "ownerLabel"> {
+  owner: Owner;
+  table?: boolean;
   draft: "idle" | "pending" | "unavailable";
   /** Recheck access to the exact work or copied reference before opening. Never resolve via current PRs. */
   navigate?(target: StatusTarget): void;
@@ -38,7 +42,7 @@ type Location = { kind: "report"; reportId?: string } | { kind: "history" | "prs
 type Bookmark = { cursor?: string; selected?: string; fragment?: { id: string; text: string } };
 type Frame = Bookmark & { location: Location; previous: Bookmark[] };
 type Item = { id: string; lines: string[]; target?: StatusTarget; reportId?: string; evidence?: boolean };
-type View = { title: string; context: string[]; items: Item[]; next?: Bookmark };
+type View = Pick<StatusPage, "title" | "context" | "table"> & { items: Item[]; next?: Bookmark };
 type Row = ToolReply["details"]["rows"][number];
 type Grant = () => StatusSelection;
 const latest = (): Frame => ({ location: { kind: "report" }, previous: [] });
@@ -73,8 +77,8 @@ function reports(grant: Grant, frame: Frame): View {
   const history = location.kind === "history";
   const target = location.kind === "report" && location.reportId ? { reportId: location.reportId } : undefined;
   function read(at?: string) {
-    const { db, reader } = grant();
-    const page = history ? readReportHistory(db, reader, at) : readReport(db, reader, target, at);
+    const { db, reader, table } = grant();
+    const page = history ? readReportHistory(db, reader, at) : readReport(db, reader, target, at, table);
     if ("error" in page) throw new Error("Status unavailable");
     return { page, result: fitted(page) };
   }
@@ -82,13 +86,13 @@ function reports(grant: Grant, frame: Frame): View {
   // Refresh invalidates signed cursors. Seek directly before the selected ID in the new scope,
   // without following intervening pages or carrying old fragments into a different publication.
   if (!cursor && selected && result.rows.length && !result.rows.some(row => row.id === selected)) {
-    const { db, reader } = grant();
+    const { db, reader, owner } = grant();
     const query = history
       ? `SELECT version+1 AS anchor FROM ledger_publications WHERE project=? AND session_id=? AND publication_id=?`
       : `SELECT s.position-1 AS anchor FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
          WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=?`;
     const keys = history ? [selected] : [result.rows[0].info!.publicationId, selected];
-    const row = db.prepare(query).get(reader.project, reader.sessionId, ...keys) as { anchor: number } | undefined;
+    const row = readOwned(db, owner, () => db.prepare(query).get(reader.project, reader.sessionId, ...keys)) as { anchor: number } | undefined;
     if (row) {
       frame.previous.push({});
       frame.cursor = page.cursors.seal({ sortKey: String(row.anchor), id: selected, offset: 0 });
@@ -115,6 +119,11 @@ function reports(grant: Grant, frame: Frame): View {
       view.items.push({ id: row.id, reportId, lines: [stamp(row), row.text] });
       continue;
     }
+    const cells = reportTableRow(row.info);
+    if (cells) {
+      view.table ??= { afterOverview: first.id === "overview", rows: [] };
+      view.table.rows.push(cells);
+    }
     if (i === 0 && fragment && fragment.id !== row.id) throw new Error("Section changed");
     const text = (i === 0 && fragment ? fragment.text : "") + row.text;
     // The storage projection and the encoded reply can both split a single JSON section.
@@ -128,13 +137,13 @@ function reports(grant: Grant, frame: Frame): View {
 
 /** Page just the copied labels. Paths and destinations never enter the navigation callback. */
 function evidence(grant: Grant, location: Extract<Location, { kind: "evidence" }>, cursor?: string): View {
-  const { db, reader } = grant();
+  const { db, reader, owner } = grant();
   const { reportId, workId } = location;
   const start = Number(cursor ?? 0);
-  const rows = db.prepare(`SELECT r.value->>'id' AS id, substr(r.value->>'label',1,160) AS label
+  const rows = readOwned(db, owner, () => db.prepare(`SELECT r.value->>'id' AS id, substr(r.value->>'label',1,160) AS label
     FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id), json_each(s.payload,'$.references') r
     WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=?
-    ORDER BY r.key LIMIT 6 OFFSET ?`).all(reader.project, reader.sessionId, reportId, workId, start) as { id: string; label: string }[];
+    ORDER BY r.key LIMIT 6 OFFSET ?`).all(reader.project, reader.sessionId, reportId, workId, start)) as { id: string; label: string }[];
   return { title: "Published evidence", context: [], items: rows.slice(0, 5).map(({ id, label }) => ({
     id, lines: [label], target: { kind: "reference", reportId, workId, referenceId: id },
   })), next: rows.length > 5 ? { cursor: String(start + 5) } : undefined };
@@ -217,8 +226,9 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
       let index = 0, offset = 0, maxOffset = 0;
       let closed = false;
       let canNavigate = false, hasPRs = false, hasRetained = false;
-      const identity = ({ reader }: StatusSelection) => {
-        if (reader.kind !== "human" || !reader.project || !reader.sessionId || !reader.readerId) throw new Error("No human selection");
+      const identity = ({ reader, owner }: StatusSelection) => {
+        if (reader.kind !== "human" || !reader.project || !reader.sessionId || !reader.readerId ||
+            owner.project !== reader.project || owner.sessionId !== reader.sessionId) throw new Error("No human selection");
         return JSON.stringify([reader.project, reader.sessionId, reader.readerId]);
       };
       const epoch = ({ reader }: StatusSelection) => JSON.stringify([reader.indexRevision, !!reader.incomplete]);
@@ -329,9 +339,9 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
           if (view.next || frame.previous.length) hints.push("←→ page");
           if (view.items.length > 1) hints.push("↑↓ select");
           hints.push("PgUp/PgDn scroll");
-          const { title, context } = view;
+          const { title, context, table } = view;
           const items = view.items.map(({ lines }) => ({ lines }));
-          const result = renderLedgerStatus({ title, context, items, hints }, index, offset, width, tui.terminal.rows, colors);
+          const result = renderLedgerStatus({ title, context, table, items, hints }, index, offset, width, tui.terminal.rows, colors);
           maxOffset = result.maxOffset;
           offset = Math.min(offset, maxOffset);
           return result.lines;

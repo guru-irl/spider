@@ -16,6 +16,7 @@ import { exportBatch, exportScopedExchange } from "../roam/export";
 import { createReplicaEffects } from "../roam/effects";
 import { GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
 import { addRoamSchemaV15 } from "../roam/schema";
+import { installInitialUpgrade } from "../roam/upgrade-state";
 import { validateScopedFrame } from "../roam/scoped-codec";
 import { readScopedStoreIdentity } from "../roam/scoped-prefix";
 import { readScopedReceipt } from "../roam/scoped-receipts";
@@ -48,15 +49,18 @@ function directory() {
 function store(id = destination) {
   const db = openDb(join(directory(), "fixture.db"));
   onTestFinished(() => db.close());
-  db.exec(WORKTREE_SCHEMA_V15);
-  addRoamSchemaV15(db, "worktree", id);
-  installLedgerSchema(db);
-  installLedgerReviewSchema(db);
-  installLedgerSnapshotSchema(db);
-  installLedgerPublicationSchema(db);
-  for (const trigger of GENERATED_V15_TRIGGERS.worktree) db.exec(trigger.sql);
-  db.prepare("UPDATE roam_meta SET store_key=?,stream_id=?,capture_enabled=1").run(project, id === machine ? stream : receiverStream);
-  db.pragma("user_version=15");
+  db.transaction(() => {
+    db.exec(WORKTREE_SCHEMA_V15);
+    addRoamSchemaV15(db, "worktree", id);
+    installLedgerSchema(db);
+    installLedgerReviewSchema(db);
+    installLedgerSnapshotSchema(db);
+    installLedgerPublicationSchema(db);
+    for (const trigger of GENERATED_V15_TRIGGERS.worktree) db.exec(trigger.sql);
+    db.prepare("UPDATE roam_meta SET store_key=?,stream_id=?,capture_enabled=1").run(project, id === machine ? stream : receiverStream);
+    installInitialUpgrade(db, "worktree", "fresh");
+    db.pragma("user_version=15");
+  })();
   return db;
 }
 

@@ -4,7 +4,7 @@
 
 - Store keys as literal dotted JSON properties, not as nested objects.
 - Global config overrides the built-in defaults, and worktree-local config overrides both.
-- `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, `usage.footer`, `usage.counter.poll`, `usage.calibration`, `usage.monthlyBudget`, `usage.alerts.sessionCredits` and `usage.alerts.runCredits` are global-only. Spider ignores hand-written local usage values and reports them in diagnostics. They are not config failures. A local `herdr.config` or `herdr.enabled` is ignored too, and spider warns once for each key.
+- `models.workerRouting`, `models.workerPremiumLimit`, `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, `usage.footer`, `usage.counter.poll`, `usage.calibration`, `usage.monthlyBudget`, `usage.alerts.sessionCredits` and `usage.alerts.runCredits` are global-only. Spider ignores hand-written local usage values and reports them in diagnostics. They are not config failures. A local `herdr.config` or `herdr.enabled` is ignored too, and spider warns once for each key.
 - The global file is `~/.pi/agent/spider/config.json`, or `config.json` under `SPIDER_GLOBAL_ROOT`.
 - The local file is `<worktree>/.spider/config.json`.
 - For config writes, `scope:"repo"` means the local file, not the shared repository database. If you omit the scope, the write goes to the local file. `scope:"global"` selects the global file.
@@ -154,6 +154,43 @@ From the `spider control` action, the tool form is `command:"config" op:"set" ke
 
 The live footer shows corrected credits without basis markers, then the billing month as a whole percentage, then the cache hit rate. The month label names the UTC start month of the billing period. The month item divides by the budget if one is set, and by the account allowance otherwise. A valid counter reading from the current period supplies the used credits, even if it is stale. Without one, the worker supplies the corrected pi total for the billing month. If there is no usable used value or no denominator, the footer leaves the month item out.
 
+## Automatic worker routing
+
+Spider routes workers by default when the active session uses `github-copilot` and Pi reports that provider as configured. Leave `model`, `thinking` and `profile` out of the worker request, even for complex work. Other providers and sessions without configured Copilot access keep the usual role defaults.
+
+These are the defaults in `~/.pi/agent/spider/config.json` (or `config.json` under `SPIDER_GLOBAL_ROOT`). Edit these properties in the global file and keep your other settings. Spider warns about and ignores local values. The config tool cannot set or unset either key, even with global scope. Run arguments cannot change them.
+
+```json
+{
+  "models.workerRouting": true,
+  "models.workerPremiumLimit": 8
+}
+```
+
+**To stop automatic routing**, set `"models.workerRouting": false` in the global file. This affects new dispatches. Work already prepared keeps its assignments. Removing the property turns routing back on. A missing file uses the defaults. If Spider cannot read or parse the global file, it refuses automatic picks rather than assuming you opted in. Manual assignments still work.
+
+### What gets routed
+
+- An explicit `model`, `thinking` or worker `profile` (`regular` or `complex`) bypasses routing for that item. A different `models.defaults.worker` or `models.defaults.planner` also takes precedence for that role. The exact baseline values `github-copilot/gpt-6.1-terra:xhigh` for workers and `github-copilot/gpt-6.3-astra:medium` for planners still allow routing. `models.defaults.worker_complex` applies only to `profile:"complex"`.
+- For each automatic worker item, Spider can send Copilot Decision 1 the first 2,048 Unicode code points of the original task. It removes handoff placeholders without inserting their values. Text you put in the task, including paths and pasted content, can reach the classifier. Spider adds no files, history, skill text or previous results to the excerpt.
+- A fresh, standalone `agent:"planner"` request with `skill:"writing-plans"` uses the architecture assignment directly. Other planner calls and reviewers keep their usual assignments.
+
+Run `spider control command:"models"` to compare manual defaults with automatic assignments. Readiness checks the local registry for the exact model and thinking level. It does not contact Decision 1 or prove service access.
+
+| Work | Automatic assignment |
+| --- | --- |
+| Routine: a small edit or focused test | `github-copilot/gpt-6.1-terra:xhigh` |
+| Intensive: extensive work following a known pattern | `github-copilot/gpt-6.1-terra:max` |
+| Integration: a bounded feature or fix with known interfaces | `github-copilot/gpt-6.2-sol:high` |
+| Difficult: diagnosis or interacting constraints under an existing design | `github-copilot/gpt-6.2-sol:xhigh` |
+| Architecture: open-ended design with conflicting constraints | `github-copilot/gpt-6.3-astra:medium` |
+
+### Limits and fallback
+
+`models.workerPremiumLimit` must be a nonnegative safe integer. It counts automatic nonroutine worker launches per dispatch, including every copy. It does not count manual assignments, planners or classifier calls. It is not a credit or lifetime spending limit. **Zero still allows classification and routine workers.** Spider accepts at most eight nonempty automatic worker excerpts per dispatch, regardless of the limit. Copies share a decision.
+
+If an excerpt is empty or the classifier is unavailable, times out, fails or gives an invalid or uncertain answer, Spider reports the fallback and selects routine. If the selected model or exact thinking level is unavailable, or the group exceeds the limit, Spider refuses the whole dispatch before launch. It does not substitute a cheaper assignment.
+
 ## Reviewer and learner models
 
 - Sign in to the [default provider](../reference.md#requirements) with pi's `/login`, or use models from another provider you have signed in to.
@@ -272,11 +309,11 @@ spider control command:"models" op:"set" key:"worker_complex" value:"provider/mo
 ```
 
 - `set` writes a global default for an agent role or worker profile. It rejects `digest`, `self_name` and `upstream_watch` because those settings have no effect. `clear` removes only that role's current local override. It leaves the global value and other roles alone.
-- Spider resolves a model in this order: the explicit model, the local role override, the global role default, the shipped role default from the available catalog, and finally the parent model, for unknown roles or when no eligible catalog entry exists. Pipeline stages follow the same order.
+- [Automatic worker routing](#automatic-worker-routing) chooses an assignment for eligible workers and standalone planners. For all other tasks, including manual overrides, Spider checks the explicit model, local role override, global role default and shipped role default in that order. For unknown roles or when no eligible catalog entry exists, it uses the parent model. Pipeline stages follow the same rules.
 - Shipped roles: worker, planner, and researcher use `github-copilot/gpt-6.1-sol:high` (`gpt-6-sol` when 6.1 is not in the catalog). Scout and watcher use `github-copilot/gpt-6-luna:low`. Reviewer uses `github-copilot/claude-opus-5.5:high`, and oracle uses Opus at medium thinking. Catalogs without Copilot use fallbacks by tier.
 - `control models` shows effective agent and automation assignments, not the provider catalog. Expand the card to see provider references, sources and supported levels. Compaction appears only when `compaction.summaryModel` is set.
 - `worker_complex` configures the complex profile of `worker`, not a new agent. When unset, it follows the effective regular worker, including local overrides. Spider reports blank references and skips them when resolving each layer.
-- Shipped defaults have source `default`. Automatic tier selection skips Sonnet 5.5, GPT-5 models, GPT-6 Terra, and moving aliases (ids prefixed with `~` or ending in `-latest`). You can still pin these with an explicit model or a configured role.
+- Shipped defaults have source `default`. When choosing these defaults, Spider skips Sonnet 5.5, GPT-5 models, GPT-6 Terra, and moving aliases (ids prefixed with `~` or ending in `-latest`). This filter does not apply to automatic worker routing or to explicit models and configured roles.
 - `models.defaults` merges role by role. It is not replaced as one object. Config and models results show provenance as a source map per role.
 - When a local value shadows a global set, the result reports the local value and its file.
 - [Subagents](subagents.md#models-and-thinking) covers thinking suffixes and per-item overrides.

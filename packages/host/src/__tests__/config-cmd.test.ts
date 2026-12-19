@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { openDbAt, paths } from "@spider/db-core";
 import { readInjectionSnapshot } from "../injection-snapshot.js";
-import { applyConfigEdit } from "../control/config-cmd.js";
+import { applyConfigEdit, applyConfigUnset } from "../control/config-cmd.js";
 import { getField } from "@spider/ui";
 import { UI_CONFIG_SCHEMA } from "../ui-thinking";
 import { productionReaders } from "./config-reader-analysis.js";
@@ -24,6 +24,35 @@ function fixture(): string {
 afterEach(() => { for (const dir of fixtures.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe("applyConfigEdit round-trip", () => {
+  it("protects routing from local and tool overrides", () => {
+    const dir = mkdtempSync(join(scratch, "routing-"));
+    fixtures.push(dir);
+    const previous = paths.globalRoot;
+    paths.globalRoot = join(dir, "global");
+    const enabled = "models.workerRouting", cap = "models.workerPremiumLimit";
+    try {
+      expect(configValues(dir, dir).config).toMatchObject({ [enabled]: true, [cap]: 8 });
+      expect(getField(enabled, UI_CONFIG_SCHEMA)).toMatchObject({ type: "boolean", scope: "global", default: true });
+      expect(getField(cap, UI_CONFIG_SCHEMA)).toMatchObject({ type: "number", scope: "global", default: 8, integer: true, min: 0, max: Number.MAX_SAFE_INTEGER });
+      for (const key of [enabled, cap]) {
+        for (const scope of ["local", "global"] as const) {
+          expect(applyConfigEdit(dir, key, key === cap ? "9" : "true", scope)).toMatchObject({ ok: false, error: expect.stringContaining("protected") });
+          expect(applyConfigUnset(dir, key, scope)).toMatchObject({ ok: false, error: expect.stringContaining("protected") });
+        }
+        expect(() => controlConfig("set", dir, key, key === cap ? 9 : false)).toThrow(/global-only/);
+      }
+      expect(() => controlConfig("set", dir, enabled, "false", "global")).toThrow(/boolean/);
+      controlConfig("set", dir, enabled, false, "global");
+      controlConfig("set", dir, cap, 0, "global");
+      for (const value of [-1, 0.1, Number.MAX_SAFE_INTEGER + 1, null]) {
+        expect(() => controlConfig("set", dir, cap, value, "global")).toThrow(/nonnegative safe integer/);
+      }
+      writeFileSync(join(dir, "config.json"), JSON.stringify({ [enabled]: true, [cap]: 99 }), { flag: "wx" });
+      const settings = configValues(dir, dir);
+      expect(settings.config).toMatchObject({ [enabled]: false, [cap]: 0 });
+      for (const key of [enabled, cap]) expect(settings.warnings).toContainEqual(expect.stringContaining(`${key} in`));
+    } finally { paths.globalRoot = previous; }
+  });
   it("enables copy buttons by default and reads a persisted disable setting", () => {
     const dir = fixture();
     expect(controlConfig("get", dir, "copyButtons.enabled")).toBe(true);
@@ -191,7 +220,7 @@ describe("applyConfigEdit round-trip", () => {
         expect(declared.has(key), key).toBe(true);
         const field = getField(key, UI_CONFIG_SCHEMA)!;
         const raw = field.type === "model-ref" ? "fixture/model" : field.type === "model-map" ? "{}" : ["absolute-path-list", "tool-selector-list"].includes(field.type) ? "[]" : field.type === "number" ? String(field.exclusiveMin !== undefined ? field.exclusiveMin + 1 : field.min ?? field.default) : field.type === "enum" ? String(field.enum?.[0]) : field.type === "boolean" ? String(["routing.secret_scrub", "routing.injection_scan"].includes(key)) : typeof field.default === "string" && field.default ? field.default : "example";
-        if (["exec.enforce", "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled"].includes(key)) {
+        if (["exec.enforce", "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled", "models.workerRouting", "models.workerPremiumLimit"].includes(key)) {
           expect(applyConfigEdit(dir, key, raw).ok, key).toBe(false);
           expect(applyConfigEdit(dir, key, raw, "global").ok, key).toBe(false);
         } else if (field.scope === "global") {

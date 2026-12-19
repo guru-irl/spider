@@ -17,7 +17,11 @@ import * as storeApi from "../stores";
 import { sweepStoreArtifacts } from "../cleanup";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
-import { openDb, openDbReadOnly } from "@spider/db-core";
+import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
+import { applyBatch } from "@spider/db-core/roam/apply";
+import { validateBatch } from "@spider/db-core/roam/codec";
+import { createReplicaEffects } from "@spider/db-core/roam/effects";
+import { replicationHome } from "../stores";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { StoreCut } from "../move-store-cuts";
@@ -1071,14 +1075,28 @@ it.each(["pending", "split", "accept"] as const)("a pull resumes without lost or
   expect(peerState.loadPeerState(f.global.db, BOX, 4096).pending).toEqual({});
 }, 5000);
 it("a pending push resumes from a replaced peer store's cursor without duplicate changes", async () => {
-  const f = fixture(); f.seed(); await service(f).sync(); f.seed(BOX, "session-b", "second");
+  const f = fixture(); f.seed(); await service(f).sync();
   const remote = f.remotes.get(BOX)!, key = remote.worktree.storeKey;
+  const initial = await f.stores.export(key, 0, f.config.limits.targetBatchBytes, "replacement-seed");
+  onTestFinished(() => { if (existsSync(initial.file)) unlinkSync(initial.file); });
+  f.seed(BOX, "session-b", "second");
   let failed = false;
   f.hook((_peer, operation) => { if (operation.kind === "import" && operation.args.storeKey === key && !failed) { failed = true; throw new Error("import not delivered"); } });
   expect((await service(f).sync()).some(row => row.code === 3)).toBe(true);
   const replica = replicaPath(remote.global.db, key);
   mkdirSync(dirname(replica), { recursive: true, mode: 0o700 });
-  await remote.worktree.db.raw.backup(replica); chmodSync(replica, 0o600);
+  const replacement = openDb(replica);
+  try {
+    migrate(replacement, "worktree", { machineId: BOX, globalRoot: remote.global.root });
+    replacement.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+    const now = Date.now();
+    const batch = await validateBatch(initial, { storeKey: key, senderMachine: HUB, senderStream: initial.header.senderStream, now });
+    try {
+      applyBatch(replacement, batch, { hubMachine: HUB, now, effects: createReplicaEffects(() => {}),
+        sessionHome: id => replicationHome(() => remote.global.db, id) });
+    } finally { unlinkSync(batch.file); }
+    expect(replacement.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=?").pluck().get(HUB)).toBe(initial.header.through);
+  } finally { replacement.close(); }
   const checkout = join(remote.global.root, "replacement"); mkdirSync(checkout, { mode: 0o700 });
   await mapWorkspace(remote.global.db, { repoKey: "fixture-repo", workspaceId: "workspace-0", path: checkout });
   expect((await service(f).sync()).every(row => row.code === 0)).toBe(true);

@@ -22,6 +22,8 @@ Choose Inline when the user selected it, or when per-task subagents are not avai
 
 ## Setup and Recovery
 
+Read the saved plan and relevant spec, then use the plan to identify the next task before workspace setup. Recover the existing plan ledger rather than recreating the plan.
+
 1. Run `bash ../subagent-driven-development/scripts/sdd-workspace PLAN_FILE`
    through `spider exec`. Use its **returned absolute** directory under
    `.superpowers/sdd/` for every artifact. It records the normalized plan

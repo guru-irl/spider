@@ -402,7 +402,9 @@ export function buildChildSpawnSpec(input: BuildChildSpawnSpecInput): ChildSpawn
 		subagentOnlyExtensions,
 		intercomSessionName: input.intercomSessionName,
 		orchestratorIntercomTarget: childMode === "rpc" ? input.orchestratorTarget : undefined,
-		systemPrompt: composeChildSystemPrompt(input.supervise ? childMode : undefined),
+		systemPrompt: composeChildSystemPrompt(input.supervise ? childMode : undefined) + (input.agent === "planner"
+			? "\n\n## Planner role\n\nWork inline, with no delegation. Follow the supplied planning stage, write only requested planning artifacts, and do not implement or ask the user questions. Return decisions, risks and next checks to the parent, and stop."
+			: ""),
 	});
 
 	const argv = [spawnCommand.command, ...spawnCommand.args, ...args];

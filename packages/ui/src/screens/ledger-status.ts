@@ -2,10 +2,12 @@ import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi
 import type { ThemeAdapter } from "../agents/types.js";
 import { icon } from "../icons.js";
 import { sectionRule } from "../renderers/types.js";
+import { renderReportTable, type ReportTableRow } from "./report-table.js";
 
 export interface StatusPage {
   title: string;
   context: string[];
+  table?: { afterOverview: boolean; rows: ReportTableRow[] };
   items: { lines: string[] }[];
   hints: string[];
 }
@@ -23,15 +25,22 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
   const marker = theme.fg("accent", icon(theme.iconStyle, "select") + " ");
   const indent = " ".repeat(visibleWidth(marker));
   const body: string[] = [];
+  const contentWidth = Math.max(1, inner - indent.length);
+  // Scroll the table with the first item without creating another keyboard target.
+  const table = page.table ? renderReportTable(page.table.rows, contentWidth, text => theme.fg("muted", text))
+    .map(line => indent + line) : [];
   let start = 0, end = 0;
   for (const [i, item] of page.items.entries()) {
     if (i) body.push("");
     if (i === index) start = body.length;
+    if (!i && table.length && !page.table?.afterOverview) body.push(...table, "");
+    const firstLine = body.length;
     for (const line of item.lines) {
-      for (const part of wrapTextWithAnsi(plain(line), Math.max(1, inner - indent.length))) {
-        body.push(i === index && body.length === start ? marker + theme.bold(part) : indent + part);
+      for (const part of wrapTextWithAnsi(plain(line), contentWidth)) {
+        body.push(i === index && body.length === firstLine ? marker + theme.bold(part) : indent + part);
       }
     }
+    if (!i && page.table?.afterOverview) body.push("", ...table);
     if (i === index) end = body.length;
   }
   const room = height - lines.length;

@@ -3,7 +3,9 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
-import { openGlobal, openProject, openRepo, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
+import { openDb, openGlobal, openProject, openRepo, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
 import { controlDoctor } from "../control";
 
 let root = "";
@@ -20,6 +22,22 @@ function project() {
   setGlobalDbPathForTests(join(root, "global.db"));
   return resolveProject(root);
 }
+
+it("points a held legacy repo to roaming doctor without upgrading it", () => {
+  const info = project();
+  mkdirSync(join(info.gitCommonDir!, "spider"), { recursive: true });
+  const db = openDb(info.repoDbPath);
+  db.exec(V13.repo);
+  db.exec("DROP TABLE IF EXISTS memory_fts");
+  addRoamSchema(db, "repo", "11111111-1111-4111-8111-111111111111");
+  db.exec("PRAGMA user_version=14");
+  db.close();
+  const report = controlDoctor(root);
+  expect(report.ok).toBe(false);
+  expect(report.lines.join("\n")).toMatch(/Ledger.*spider roam doctor/i);
+  const old = openDb(info.repoDbPath);
+  try { expect(old.pragma("user_version")).toBe(14); } finally { old.close(); }
+});
 
 it.each(["global", "repo", "worktree"] as const)("doctor reports trigger drift in the %s store", scope => {
   const info = project();

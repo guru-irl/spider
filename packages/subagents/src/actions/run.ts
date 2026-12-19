@@ -1,10 +1,10 @@
-import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, type Db } from "@spider/db-core";
+import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, stripThinkingSuffix, thinkingFromModel, type Db } from "@spider/db-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { AssignmentRefused, isTerminalRunStatus, RunStore, warnAssignmentRefused, type BindRunLedger, type RunRow } from "../run-store";
 import { hasOwnership, isLocalRun } from "../roam-origin";
-import { runUsageSummary, sumUsage, safelyReportUsage } from "../usage";
+import { runUsageSummary, sumUsage, safelyReportUsage, type ModelUsage } from "../usage";
 import { RunEventTailer } from "../event-tailer";
 import { Runner, UNDELIVERED_RUN_QUERY, type Spawner } from "../runner";
 import { Value } from "typebox/value";
@@ -15,6 +15,9 @@ import { runChain } from "../chain";
 import { runParallel } from "../parallel";
 import { runSingle } from "../single";
 import { assignmentResolver, WORKER_PROFILES, type ModelRequest } from "../model-resolve";
+import { checkedLaunch, exactAssignment, type CheckedLaunch } from "../worker-policy";
+import { routeRun, type RouteItem } from "../route-run";
+import type { Decision } from "../worker-classifier";
 import { defaultSpawner } from "../spawn-default";
 import { latestRunOutput } from "../completion-output";
 import { adoptShared, adoptableFor, CHAIN_STEPS_QUERY, getShared, sharedRegistry, type AdoptResult } from "../child-registry";
@@ -158,6 +161,7 @@ interface RunDeps {
 /** The `run` action handler. Routes by args shape: pipeline > chain > tasks > single. */
 export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) => Promise<{ content: string; details: any }> {
   return async function runHandler(args: any, ctx: any) {
+    args = { ...args };
     const groups = [args.tasks, args.chain, args.pipeline].filter(Array.isArray);
     if (groups.length && args.ledger !== undefined) throw Error("Specify ledger on each assigned worker, not on the group.");
     if (groups.length && args.profile !== undefined) throw Error("Specify profile on each worker, not on the group.");
@@ -165,6 +169,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     const revisions = new Map<string, number>();
     const parallelSteps = new Set<string>();
     for (const item of groups.length ? groups.flat() : [args]) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw Error("Expected a run item.");
       if (item.ledger !== undefined) {
         if (!Value.Check(RunLedgerParams, item.ledger)) throw Error("Invalid ledger target. Supply only id, stepId and expectedRevision.");
         if (groups.length > 1) throw Error("Specify one dispatch mode for ledger assignments.");
@@ -184,6 +189,8 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
         throw Error('Only a worker accepts profile "regular" or "complex".');
       }
     }
+    // Reject an enclosing transaction before classification can outlive it.
+    if (assigned && ctx.db.raw.inTransaction) throw Error("Ledger dispatch requires its own transaction.");
     // Use pi's loaded catalog, including resources_discover contributions, rather
     // than guessing skill locations or independently repeating pi's discovery rules.
     const resolveSkill = (name: string | undefined): string | undefined => {
@@ -205,19 +212,53 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     const skill = resolveSkill(args.skill);
     // Preflight every pipeline stage, including future stages, before starting
     // any child. The stage's advertised skill overrides the dispatch default.
-    const stages = Array.isArray(args.pipeline)
-      ? args.pipeline.map((stage: any) => ({ ...stage, skill: stage.skill === undefined ? skill : resolveSkill(stage.skill) }))
-      : undefined;
-    const forkRequested = stages ? stages.some((stage: any) => stage.context === "fork")
-      : Array.isArray(args.chain) ? args.chain.some((step: any) => (step.context ?? args.context) === "fork")
-      : Array.isArray(args.tasks) ? args.tasks.some((task: any) => (task.context ?? args.context) === "fork")
-      : args.context === "fork";
+    const pipeline: PipelineStage[] | undefined = Array.isArray(args.pipeline) ? args.pipeline : undefined;
+    const stages = pipeline?.map(stage => ({ ...stage, agent: stage.agent ?? "worker",
+      skill: stage.skill === undefined ? skill : resolveSkill(stage.skill) }));
+    const steps = !stages && Array.isArray(args.chain)
+      ? (args.chain as Parameters<typeof runChain>[1]).map(step => ({ ...step })) : undefined;
+    const parallel = !stages && !steps && Array.isArray(args.tasks)
+      ? (args.tasks as Parameters<typeof runParallel>[1]).map(task => ({ ...task, agent: task.agent ?? "worker" })) : undefined;
+    const items: (RouteItem & { ledger?: RunLedgerTarget })[] = stages ?? steps ?? parallel ?? [args];
+    // Each item is now ours, but its validated target still belongs to the caller.
+    for (const item of items) {
+      if (item.ledger) item.ledger = { ...item.ledger };
+    }
+    const forkRequested = items.some(item => (item.context ?? (stages ? "fresh" : args.context)) === "fork");
     if (forkRequested && !ctx.parentSessionFile) throw new Error("Cannot fork: parent has no session file. Use context:\"fresh\" for an in-memory parent.");
+
+    // Snapshot the original assignments and static tasks before any classifier work.
+    // A later stage may interpolate its task, but it must never change its route.
+    const { modelRegistry, parentModel, signal } = ctx;
+    const parent = parentModel ?? ctx.model?.id;
+    const resolveAssignment = assignmentResolver(modelRegistry, ctx.modelDefaults, parent);
+    if (steps && args.task !== undefined && typeof args.task !== "string") throw Error("Expected a string base task.");
+    const original = items.map(item => {
+      if ((parallel || item.task !== undefined) && typeof item.task !== "string") throw Error("Expected a string task.");
+      if (item.agent !== undefined && typeof item.agent !== "string") throw Error("Expected a string agent.");
+      if (item.context !== undefined && item.context !== "fresh" && item.context !== "fork") throw Error("Expected fresh or fork context.");
+      return resolveAssignment(item);
+    });
+    // Authorize and pin before routing can disclose a task to the classifier.
+    // The returned binder still rechecks authority and revision at insertion.
+    const binder = assigned && overrides.ledger ? overrides.ledger.forDispatch(ctx.db, ctx.sessionId) : overrides.bindLedger;
+    const planning = items.map((_, i) => (pipeline?.[i].skill ?? args.skill) === "writing-plans");
+    let onUsage: ((entry: ModelUsage) => void) | undefined;
+    if (ctx.workerPolicy?.kind === "on") {
+      try { onUsage = ctx.usage?.("worker-routing"); } catch { /* Accounting is optional. */ }
+    }
+    const routing = routeRun({
+      shape: stages ? "pipeline" : steps ? "chain" : parallel ? "tasks" : "single",
+      items, baseTask: args.task, planning, policy: ctx.workerPolicy ?? { kind: "off" },
+      configuredModels: ctx.configuredModels, registry: modelRegistry, parentModel, signal, onUsage,
+    });
+    // An unrouted chain must report a launch failure before its owner can close the DB.
+    const choices = Array.isArray(routing) ? routing : await routing;
+    signal?.throwIfAborted();
     const scratchProject = ctx.runScratchProject ?? (ctx.runProject?.storage === "private" ? ctx.runProject : ctx.project?.storage === "private" ? ctx.project : ctx.cwd);
     if (typeof scratchProject !== "string" && scratchProject.storage === "private") {
       ensurePrivateWorktreeDirectory(scratchProject, "agent-tmp");
     }
-    const binder = assigned && overrides.ledger ? overrides.ledger.forDispatch(ctx.db, ctx.sessionId) : overrides.bindLedger;
     const deferred = assigned && (Array.isArray(args.chain) || Array.isArray(args.pipeline));
     const bindLedger = deferred && binder?.forDeferred ? binder.forDeferred()
       : parallelSteps.size > 0 && binder?.forParallel ? binder.forParallel() : binder;
@@ -251,9 +292,30 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     const childMode = ctx.childMode ?? "rpc";
     let warning: string | undefined;
     const thinkingDiagnostics: Array<{ model?: string; requested?: string; effective?: string; notice?: string; step?: number }> = [];
-    const withWarning = (details: any) => ({ ...details, ...(warning ? { warning } : {}), ...(thinkingDiagnostics.length ? { thinkingDiagnostics } : {}) });
+    const result = (content: string, details: object) => {
+      const routeDiagnostics: Array<{ item: number; slot: Decision["slot"]; reason: Decision["reason"] | "planner"; copies: number }> = [];
+      const fallbacks: string[] = [];
+      const automatic: string[] = [];
+      for (const [index, choice] of choices.entries()) {
+        if (choice.kind === "manual" || choice.kind === "legacy") continue;
+        const item = index + 1;
+        // Only parallel tasks fan out. One decision describes all copies of the original item.
+        const copies = parallel ? items[index].count ?? 1 : 1;
+        const { slot, reason } = choice.kind === "planner" ? { slot: "architecture", reason: "planner" } as const : choice.decision;
+        routeDiagnostics.push({ item, slot, reason, copies });
+        const count = copies > 1 ? ` · ${copies} copies` : "";
+        if (reason === "planner") automatic.push(`Planner: ${slot}`);
+        else if (reason === "classified") automatic.push(`Automatic: #${item} ${slot}${count}`);
+        else fallbacks.push(`Routing fallback: #${item} ${slot} (${reason})${count}`);
+      }
+      return {
+        content: [...fallbacks, ...automatic, content].join("\n"),
+        details: { ...details, ...(warning ? { warning } : {}), ...(thinkingDiagnostics.length ? { thinkingDiagnostics } : {}),
+          ...(routeDiagnostics.length ? { routeDiagnostics } : {}) },
+      };
+    };
     const orchestratorTarget = childMode === "rpc" ? process.env.PI_INTERCOM_SESSION_ID ?? ctx.sessionId : undefined;
-    const runnerDeps = { supervise: overrides.supervise ?? (!overrides.spawner && !overrides.makeRunner), supervisorHcBinary: ctx.supervisorHcBinary, environmentPolicy: ctx.environmentPolicy, parentSessionFile: ctx.parentSessionFile, modelRegistry: ctx.modelRegistry ?? {}, globalDb: ctx.globalDb, store, tailer, spawn: (spec: Parameters<Spawner>[0]) => {
+    const runnerDeps = { supervise: overrides.supervise ?? (!overrides.spawner && !overrides.makeRunner), supervisorHcBinary: ctx.supervisorHcBinary, environmentPolicy: ctx.environmentPolicy, parentSessionFile: ctx.parentSessionFile, modelRegistry: modelRegistry ?? {}, parentModel, globalDb: ctx.globalDb, store, tailer, spawn: (spec: Parameters<Spawner>[0]) => {
       if (spec.launchWarning) warning = [...new Set([warning, spec.launchWarning].filter(Boolean))].join("\n");
       return spawn(spec);
     }, scratchRoot, dbPath, onComplete, reportUsage: (run: import("../run-store").RunRow) => safelyReportUsage(ctx.db, run, row => ctx.reportUsage?.(ctx.db, row)), childMode, reviewerExcludeTools: ctx.reviewerExcludeTools, subagentOnlyExtensions: ctx.subagentOnlyExtensions, orchestratorTarget };
@@ -261,43 +323,53 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       ? overrides.makeRunner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps)
       : new Runner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps);
 
-    const resolveAssignment = assignmentResolver(ctx.modelRegistry, ctx.modelDefaults, ctx.parentModel ?? ctx.model?.id);
-    const prepare = <T extends ModelRequest & { ledger?: RunLedgerTarget }>(item: T, step?: number) => {
-      const { model, resolution, markers } = resolveAssignment(item);
+    const prepare = <T extends ModelRequest & CheckedLaunch>(item: T, index: number, step?: number): {
+      launch: T & CheckedLaunch; card: { thinking?: string; fallback?: boolean; override?: boolean };
+    } => {
+      const choice = choices[index];
+      if (choice.kind === "worker" || choice.kind === "planner") {
+        // routeRun already verified this exact ref. Never resolve it again as a role default.
+        const pick = Object.freeze({ model: stripThinkingSuffix(choice.ref)!, thinking: thinkingFromModel(choice.ref) });
+        return { launch: { ...item, ...pick, [exactAssignment]: pick }, card: { thinking: pick.thinking } };
+      }
+      const { model, resolution, markers } = original[index];
       if (resolution.notice) thinkingDiagnostics.push({ model, ...resolution, ...(step !== undefined ? { step } : {}) });
       // Runner needs the requested level to record adjustment notices in the run log.
-      // Deferred stages must keep the target that passed preflight, not a caller's mutable object.
       const launch = { ...item, model, thinking: resolution.requested };
-      if (item.ledger) launch.ledger = { ...item.ledger };
       return { launch, card: { ...markers, thinking: resolution.effective } };
     };
     // Ownership evidence is keyed by row identity and must survive DB shutdown.
     // Only pending steps need a predicted thinking level; started rows have their own.
     const markStarted = (row: RunRow, { fallback, override }: { fallback?: boolean; override?: boolean }) =>
       Object.assign(row, { ...(fallback && { fallback }), ...(override && { override }) });
+    signal?.throwIfAborted();
     if (stages) {
-      const prepared = (stages as PipelineStage[]).map(stage => prepare(stage));
+      const prepared = stages.map((stage, index) => prepare(stage, index));
       const pipeline = prepared.map(item => item.launch);
       const deps = { db: ctx.db, globalDb: ctx.globalDb, store, runner, pi: ctx.pi, sessionId: ctx.sessionId, onDispose: () => {
         const index = coords.pipelines.indexOf(coord);
         if (index >= 0) coords.pipelines.splice(index, 1);
       } };
       const coord: PipelineCoordinator = overrides.makePipeline ? overrides.makePipeline(deps) : new PipelineCoordinator(deps);
+      signal?.throwIfAborted();
       coords.pipelines.push(coord);
       const { pipelineId, firstRunId } = coord.start({ pipeline, handoff: args.handoff ?? "intercom" });
       const first = store.get(firstRunId);
+      if (pipeline[0]?.[exactAssignment] && first?.status === "failed") {
+        return result(`pipeline ${pipelineId} stopped: first run ${firstRunId} failed to launch`,
+          { pipelineId, firstRunId, runs: [markStarted(first, prepared[0].card)] });
+      }
       const runs = prepared.map(({ launch, card }, index) => index === 0 && first ? markStarted(first, card) : {
         agent: launch.agent, name: launch.name, model: launch.model, ...card,
         ...(index === 0 ? { id: firstRunId, status: "running" } : { status: "pending" }),
       });
-      return { content: `pipeline ${pipelineId} started (${pipeline.length} stages), first run ${firstRunId}`,
-        details: withWarning({ pipelineId, firstRunId, runs }) };
+      return result(`pipeline ${pipelineId} started (${pipeline.length} stages), first run ${firstRunId}`, { pipelineId, firstRunId, runs });
     }
-    if (Array.isArray(args.chain)) {
+    if (steps) {
       // Each foreground step reports on exit, including the final chain outcome when applicable.
-      const prepared = (args.chain as Parameters<typeof runChain>[1]).map((item, index) => prepare(item, index + 1));
+      const prepared = steps.map((item, index) => prepare(item, index, index + 1));
       const chain = prepared.map(item => item.launch);
-      if (!chain.length) return { content: "chain has no steps", details: withWarning({ chain: 0, runs: [] }) };
+      if (!chain.length) return result("chain has no steps", { chain: 0, runs: [] });
       const releaseChain = trackChain(ctx.sessionId);
       // Dispatch waits for the first row; the chain itself keeps its existing lifetime.
       let lastStarted: RunRow | undefined;
@@ -332,19 +404,19 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       const runs = [markStarted(first, prepared[0].card), ...pending];
       const list = runs.map(r => `  • ${r.name ?? r.agent}${"id" in r ? ` — ${r.id}` : ""} (${r.status})`).join("\n");
       const notStarted = stopped && chain.length > 1 ? [`later steps not started: ${chain.slice(1).map(step => step.name ?? step.agent ?? "worker").join(", ")}`] : [];
-      return { content: [`chain started: ${chain.length} step(s)`, list, ...notStarted, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), details: withWarning({ chain: chain.length, first: first.name ?? first.agent, runs }) };
+      return result([`chain started: ${chain.length} step(s)`, list, ...notStarted, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), { chain: chain.length, first: first.name ?? first.agent, runs });
     }
-    if (Array.isArray(args.tasks)) {
-      const prepared = (args.tasks as Parameters<typeof runParallel>[1]).map(task => prepare(task));
+    if (parallel) {
+      const prepared = parallel.map((task, index) => prepare(task, index));
       const tasks = prepared.map(item => item.launch);
       const rows = await runParallel(runner, tasks, { concurrency: args.concurrency, context: args.context ?? "fresh", skill, async: true });
       const cards = prepared.flatMap(({ launch, card }) => Array.from({ length: launch.count ?? 1 }, () => card));
       const list = rows.map((r: any) => `  • ${r.name ?? r.agent} — ${r.id} (${r.status})`).join("\n");
-      return { content: `parallel started: ${rows.length} run(s)\n${list}`, details: withWarning({ runs: rows.map((row, i) => markStarted(row, cards[i])) }) };
+      return result(`parallel started: ${rows.length} run(s)\n${list}`, { runs: rows.map((row, i) => markStarted(row, cards[i])) });
     }
-    const { launch, card } = prepare(args);
-    const row: any = await runSingle(runner, { ledger: launch.ledger, agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, context: args.context ?? "fresh", async: true });
-    return { content: `run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, details: withWarning({ run: markStarted(row, card) }) };
+    const { launch, card } = prepare(args, 0);
+    const row: any = await runSingle(runner, { ledger: launch.ledger, agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, ...checkedLaunch(launch), context: args.context ?? "fresh", async: true });
+    return result(`run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, { run: markStarted(row, card) });
   };
 }
 

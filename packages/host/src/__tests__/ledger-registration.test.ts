@@ -1,7 +1,8 @@
+import { convertNative, installHome } from "./fixtures/ledger-upgrade";
 import { dirname } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, it, onTestFinished, vi } from "vitest";
-import type { Db } from "@spider/db-core";
+import { openDbReadOnlyAt, type Db } from "@spider/db-core";
 import { openDecisionStore } from "../decisions/store";
 import { parsePullRequest } from "../decisions/pull-requests";
 import { emitStatus, RunStore } from "@spider/subagents";
@@ -10,6 +11,7 @@ import { commitChange, readWork } from "@spider/ledger";
 import { readNotifications } from "../notifications/store";
 import { getAction, type SpiderArgs } from "../dispatch";
 import { createLedgerAssignments } from "../ledger/assignments";
+import { readLedgerScreen } from "../ledger/screen-read";
 import { registerStructuredTools, type AdapterTool } from "../structured-results";
 import { fixture, sessionId, add, machine } from "./ledger-parent-fixture";
 
@@ -436,9 +438,73 @@ it("pages a long retained report without exposing other sessions or requesting a
   f.text(esc, esc);
 });
 
+it("checks readiness inside each screen snapshot before returning a held replica as empty", () => {
+  const f = fixture();
+  const home = installHome(f.db, f.globalDb, f.ctx.cwd);
+  home.release();
+  const selection = { db: f.db, ownerLabel: "Parent", staleReport: false,
+    reader: { kind: "human" as const, readerId: "human:parent", project: home.key, sessionId, indexRevision: 1 } };
+  const readonly = openDbReadOnlyAt(f.db.raw.name)!;
+  try {
+    for (const db of [f.db, readonly]) {
+      const observed: Db = { ...db, prepare(sql) {
+        if (!db.raw.inTransaction) throw Error("Read outside the screen snapshot");
+        return db.prepare(sql);
+      } };
+      expect(readLedgerScreen({ ...selection, db: observed }, { kind: "active" })).toMatchObject({ rows: [] });
+    }
+    selection.reader.sessionId = "sibling";
+    for (const db of [f.db, readonly]) {
+      expect(() => readLedgerScreen({ ...selection, db }, { kind: "active" })).toThrow(/Ledger migration required/i);
+    }
+    home.verifySibling();
+    for (const db of [f.db, readonly]) {
+      expect(readLedgerScreen({ ...selection, db }, { kind: "active" })).toMatchObject({ rows: [] });
+    }
+  } finally { readonly.close(); }
+});
+
+it("warns once for a held replica, answers the command, and clears on rebind", async () => {
+  const f = fixture(15, false, true);
+  const notices: string[] = [];
+  f.ctx.ui.notify = message => { notices.push(message); };
+  const home = installHome(f.db, f.globalDb, f.ctx.cwd, true);
+  f.gate.home = home.admission;
+  await f.start();
+  await f.beforeTurn();
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toMatch(/Ledger.*zero.*spider roam doctor/i);
+  expect(notices[0]).not.toMatch(/private todo|\/private\/path/);
+  await f.commands.get("ledger")!.handler("", f.ctx);
+  expect(notices).toHaveLength(2);
+  expect(notices[1]).toMatch(/zero.*spider roam doctor/i);
+  home.release();
+  await f.beforeTurn();
+  void f.commands.get("ledger")!.handler("", f.ctx);
+  expect(f.text()).toContain("Parent");
+  expect(f.text()).not.toContain("zero item receipt");
+  expect(notices).toHaveLength(2);
+  f.text("\u001b");
+});
+
+it("does not expose unproved native legacy work on restart", async () => {
+  const f = fixture(14, false, false, true);
+  f.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES (?,?,1,'Calibrate',1)").run("a".repeat(32), sessionId);
+  for (let turn = 0; turn < 2; turn++) {
+    await f.start();
+    const result = await f.execute({ action: "ledger", op: "list" });
+    expect(result).toMatchObject({ isError: true, details: { rows: [] } });
+    expect(JSON.stringify(result)).not.toContain("Calibrate");
+    expect(f.db.pragma("user_version")).toBe(14);
+    expect(f.db.prepare("SELECT text FROM todos").pluck().all()).toEqual(["Calibrate"]);
+  }
+});
+
 it("opens historical work for the normal parent and keeps both items on restart", async () => {
   const f = fixture(14, false, false, true);
   f.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES (?,?,1,'Calibrate',1)").run("a".repeat(32), sessionId);
+  f.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
+  convertNative(f.db, f.owner.project, sessionId, machine);
   await f.start();
   const list = async () => (await f.execute({ action: "ledger", op: "list" })).details.rows;
   expect(await list()).toMatchObject([{ text: "Calibrate" }]);

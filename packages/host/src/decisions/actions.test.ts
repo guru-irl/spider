@@ -5,23 +5,16 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import {
   bindSession,
-  GLOBAL_SCHEMA,
-  installLedgerSchema,
+  migrate,
   openDb,
   openDbAt,
   openGlobal,
   paths,
   resolveProjectReadOnlyIn,
-  WORKTREE_SCHEMA,
   type Db,
-  installLedgerPublicationSchema,
-  installLedgerReviewSchema,
-  installLedgerSnapshotSchema,
 } from "@spider/db-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stripVTControlCharacters } from "node:util";
-import { GENERATED_V15_TRIGGERS } from "@spider/db-core/roam/generated-v15";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
 import * as admission from "../roam/admission";
 import spiderExtension from "../extension";
 import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/pi-events";
@@ -63,20 +56,11 @@ describe("registered decision actions", () => {
     const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const globalDb = openDb(join(cwd, "catalog.db"));
     handles.push(globalDb);
-    globalDb.exec(GLOBAL_SCHEMA);
-    addRoamSchema(globalDb, "global", machine);
+    migrate(globalDb, "global", { machineId: machine, globalRoot: cwd });
     const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
     const db = openDb(project.dbPath);
     handles.push(db);
-    db.exec(WORKTREE_SCHEMA);
-    addRoamSchema(db, "worktree", machine);
-    db.exec("CREATE INDEX idx_run_events_run_id ON run_events(run_id,id)");
-    installLedgerSchema(db);
-    installLedgerReviewSchema(db);
-    installLedgerSnapshotSchema(db);
-    installLedgerPublicationSchema(db);
-    for (const { sql } of GENERATED_V15_TRIGGERS.worktree) db.exec(sql);
-    db.exec("PRAGMA user_version=15");
+    migrate(db, "worktree", { machineId: machine, globalRoot: cwd });
     db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
     const gate: admission.Admission = { kind: "ordinary", home: null, blockers: [] };
     vi.spyOn(admission, "registerAdmission").mockImplementation((pi, ports) => {
@@ -182,6 +166,16 @@ describe("registered decision actions", () => {
     }
     expect(onChange).not.toHaveBeenCalled();
     expect(store.viewStatus()).toBeNull();
+  });
+
+  it("revokes report reads when the Ledger binding becomes held", async () => {
+    const h = mounted("tui", true, true, ledgerFixture);
+    await h.start();
+    expect(await h.run(view)).toMatchObject({ isError: false, details: { rows: [] } });
+    h.ledger!.db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run('["store"]');
+    for (const args of [view, { ...view, op: "history" }, { ...view, op: "refresh" }]) {
+      expect(await h.run(args)).toMatchObject({ isError: true, details: { rows: [] } });
+    }
   });
 
   it.each(["tui", "rpc", "print"])("publishes and renders Ledger status independently of decisions in %s", async mode => {

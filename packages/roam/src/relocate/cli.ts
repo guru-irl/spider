@@ -1,3 +1,4 @@
+import { dispatchPeers } from "../peer-policy";
 import { createInterface } from "node:readline/promises";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@spider/db-core";
@@ -153,7 +154,8 @@ export async function runSessionAction(control: { kind: "stop"; session: string;
       })();
     }
   } catch { return refuse("home-unavailable"); }
-  if (!home) return refuse("home-unavailable");
+  if (!home || config.peerPolicySha256 !== undefined && home.machineId !== config.machineId &&
+      !dispatchPeers(config).some(peer => peer.machineId === home.machineId)) return refuse("home-unavailable");
   const operationId = randomUUID();
   const request = { operationId, sessionId: home.sessionId, machineId: home.machineId, homeEpoch: home.epoch };
   if (workspaceConfigHold) (json ? io.err : io.out)(workspaceConfigNotice(workspaceConfigHold));
@@ -245,6 +247,8 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   const sessionId = resolved.sessionId as SessionId;
   try {
     if (destinationMachine !== config.machineId && options.isForgotten?.(destinationMachine)) return refuse(forgottenDestinationRefusal);
+    if (destinationMachine !== config.machineId && !dispatchPeers(config).some(peer => peer.machineId === destinationMachine))
+      return refuse({ code: "machine-not-found", message: "The destination is not available for dispatch.", nextStep: "Choose an eligible machine." });
     if (control.kind === "relocate") return emit(await services.relocate({ sessionId, destinationMachine }));
     const cannotReplicate = setHomeReplicationRefusal(destinationMachine, config);
     if (cannotReplicate) return refuse(cannotReplicate);

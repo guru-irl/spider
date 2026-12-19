@@ -2,7 +2,7 @@ import type { Db } from "@spider/db-core";
 import { createCursors } from "../cursor";
 import { pageLimit, type Page } from "../pages";
 import type { Reader } from "../query";
-import { assertOwner } from "../store";
+import { assertLedgerAccess, assertOwner } from "../store";
 import type { Owner } from "../types";
 import type { PreviousReport } from "./snapshot";
 
@@ -37,16 +37,29 @@ export type ReportSelector = number | { reportId: string; sectionId?: string };
 type Row = {
   id: string; position: number; text: string; version: number; publicationId: string; publishedAt: string;
   coveredRevision: number; unresolvedReviewCount: number; pausedCount: number; corrects: string | null;
+  workstream?: string | null; state?: string | null; action?: string | null;
 };
 
+// Read one extra scalar to mark clipped cells. The original section still pages in full.
+const cellLimit = 120;
+const tableColumns = `substr(s.payload->>'goal',1,${cellLimit + 1}) AS workstream,
+  substr(s.payload->>'state',1,16) AS state,
+  substr(CASE WHEN s.payload->>'state'='paused' THEN s.payload->>'resumeWhen'
+    ELSE s.payload->>'nextAction' END,1,${cellLimit + 1}) AS action,`;
+
+function cell(value: string): string {
+  const scalars = Array.from(value);
+  return scalars.length > cellLimit ? scalars.slice(0, cellLimit).join("") + "…" : value;
+}
+
 /** Latest by default, or an exact version or historical search target. Fit at the host boundary. */
-export function readReport(db: Db, reader: Reader, version?: ReportSelector, cursor?: string): Page {
+export function readReport(db: Db, reader: Reader, version?: ReportSelector, cursor?: string, table = false): Page {
   if (version !== undefined && !(typeof version === "number" ? Number.isSafeInteger(version) && version > 0 :
       version && typeof version.reportId === "string" && version.reportId &&
       (version.sectionId === undefined || (typeof version.sectionId === "string" && version.sectionId)))) {
     return { error: "Invalid report selector." };
   }
-  return page(db, reader, version, cursor);
+  return page(db, reader, version, cursor, table);
 }
 
 /** Newest first, one headline per immutable version. */
@@ -54,14 +67,15 @@ export function readReportHistory(db: Db, reader: Reader, cursor?: string): Page
   return page(db, reader, "history", cursor);
 }
 
-function page(db: Db, reader: Reader, selector: ReportSelector | "history" | undefined, cursor?: string): Page {
+function page(db: Db, reader: Reader, selector: ReportSelector | "history" | undefined, cursor?: string, table = false): Page {
   const denied = { error: "Report access unavailable." };
   if (reader.kind !== "parent" && reader.kind !== "human") return denied;
   const { project, sessionId } = reader.kind === "parent" ? reader.owner : reader;
   const read = (): Page => {
-    if (reader.kind === "parent") {
-      try { assertOwner(db, reader.owner); } catch { return denied; }
-    }
+    try {
+      if (reader.kind === "parent") assertOwner(db, reader.owner);
+      else assertLedgerAccess(db, project, sessionId);
+    } catch { return denied; }
     const owner = db.prepare("SELECT revision FROM ledger_owners WHERE project=? AND session_id=?")
       .get(project, sessionId) as { revision: number } | undefined;
     const revision = owner?.revision ?? 0;
@@ -84,6 +98,7 @@ function page(db: Db, reader: Reader, selector: ReportSelector | "history" | und
     const results = db.prepare(`SELECT p.version, p.publication_id AS publicationId, p.published_at AS publishedAt,
       p.covered_revision AS coveredRevision, p.unresolved AS unresolvedReviewCount, p.paused_count AS pausedCount,
       p.corrects, ${key} AS position, ${history ? "p.publication_id" : "s.section_id"} AS id,
+      ${table && !history ? tableColumns : ""}
       substr(${history ? "p.headline" : "s.payload"}, CASE WHEN ${key}=@last THEN @start ELSE 1 END, @size) AS text
       FROM ledger_publications p ${history ? "" : "JOIN ledger_report_sections s USING(publication_id)"}
       WHERE p.project=@project AND p.session_id=@session ${after}
@@ -93,10 +108,15 @@ function page(db: Db, reader: Reader, selector: ReportSelector | "history" | und
       project, session: sessionId, last: position ? Number(position.sortKey) : null, start: offset + 1,
       size: chunk + 1, count: limit + 1, version, report: target?.reportId ?? null, section: target?.sectionId ?? null,
     }) as Row[];
-    return { cursors, limit, incomplete: reader.incomplete, rows: results.map(({ id, position: key, text, ...info }) => ({
-      id, sortKey: String(key), offset: id === position?.id ? offset : 0, ...fragment(text),
-      info: { ...info, newerFacts: revision > info.coveredRevision },
-    })) };
+    const rows = results.map(({ id, position: key, text, workstream, state, action, ...info }) => {
+      const start = id === position?.id ? offset : 0;
+      return { id, sortKey: String(key), offset: start, ...fragment(text), info: {
+        ...info, newerFacts: revision > info.coveredRevision,
+        ...(!start && id !== "overview" && workstream && state
+          ? { workstream: cell(workstream), state, action: action ? cell(action) : null } : {}),
+      } };
+    });
+    return { cursors, limit, incomplete: reader.incomplete, rows };
   };
   return db.raw.readonly ? db.raw.transaction(read)() : db.transaction(read)();
 }

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { expect, onTestFinished, vi } from "vitest";
-import { GLOBAL_SCHEMA, openDb, paths, resolveProjectReadOnlyIn, setGlobalDbPathForTests, WORKTREE_SCHEMA, type Db } from "@spider/db-core";
+import { openDb, paths, resolveProjectReadOnlyIn, setGlobalDbPathForTests, WORKTREE_SCHEMA, type Db } from "@spider/db-core";
 import { addRoamSchema } from "@spider/db-core/roam/schema";
 import * as core from "@spider/db-core";
 import * as native from "../../../db-core/src/native-paths";
@@ -88,8 +88,7 @@ export function fixture(version = 15, child = false, human = false, freshParent 
     return db;
   }
   const globalDb = open(join(root, "catalog.db"));
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   vi.spyOn(native, "discoverGit").mockReturnValue({ checkedAt: 0, fingerprint: "" });
   const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
   const db = open(project.dbPath);

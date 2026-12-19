@@ -2,10 +2,12 @@ import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { join, resolve } from "node:path";
-import { mkdtempSync, rmSync } from "node:fs";
-import { buildActionCtx, default as spiderExtension } from "../extension";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { buildActionCtx, SPIDER_PARAMETERS, default as spiderExtension } from "../extension";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { registryWith, result } from "../../../subagents/src/__tests__/helpers/decision-fixtures";
 import { assignedModels } from "../control/models-cmd";
-import { controlConfig, modelDefaultLayers } from "../control";
+import { configValues, controlConfig, modelDefaultLayers } from "../control";
 import { skillReviewOptions } from "../skill-reviewer";
 import { renderSpiderResult } from "../render-result";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
@@ -69,6 +71,181 @@ function captureLaunches(ctx: ReturnType<typeof buildActionCtx>, profile: string
   return { launches, run };
 }
 
+const baseline = { worker: "github-copilot/gpt-6.1-terra:xhigh", planner: "github-copilot/gpt-6.3-astra:medium" };
+function routingRegistry() {
+  const available = [...models, ...["gpt-6.1-terra", "gpt-6.2-sol"].map(id => ({
+    provider: "github-copilot", id, reasoning: true, input: ["text"], thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+  }))];
+  const classify = vi.fn<ModelRegistry["classify"]>(async () => result({ type: "choice", choice: "integration", confidence: .95,
+    probabilities: { routine: .01, intensive: .01, integration: .96, difficult: .01, architecture: .01 } }));
+  const catalog = {
+    ...registryWith(classify), getAvailable: () => available, getAll: () => available,
+    find: (provider: string, id: string) => available.find(m => m.provider === provider && m.id === id),
+    getProvider: () => ({}), getProviderAuthStatus: () => ({ configured: true }),
+  };
+  return { catalog, classify, lookup: vi.spyOn(catalog, "getAvailableOfType") };
+}
+
+// Exercise the real routing preflight and stop at the first write boundary, before any child can start.
+const preflight = makeRunHandler({ makeStore() { throw Error("reached run store"); } });
+function runContext(catalog: unknown, args: Record<string, unknown> = {}) {
+  const ctx = buildActionCtx({ registerTool() {}, on() {} }, { ...args, action: "run" }, "routing", cwd, undefined, catalog, undefined, "github-copilot/parent");
+  contexts.push(ctx);
+  return ctx;
+}
+
+describe("worker routing settings", () => {
+  // Break caught: the nonroutine limit is clipped in a narrow collapsed card.
+  it("keeps eligible routing readable in a narrow pane", async () => {
+    const { catalog } = routingRegistry();
+    const { tool } = toolFixture();
+    const args = { action: "control", command: "models" };
+    const show = (provider: string) => tool.execute("routing-card", args, undefined, undefined,
+      { cwd, sessionId: "routing-card", modelRegistry: catalog, model: { provider, id: "parent" } });
+    const response = await show("github-copilot");
+    const routing = response.details.routing;
+    expect(routing?.eligible).toBe(true);
+    const candidates: Array<{ slot: string; ref: string; ready: boolean }> = routing.candidates;
+    expect(candidates).toHaveLength(5);
+    expect(new Set(candidates.map(candidate => candidate.slot)).size).toBe(5);
+    for (const expanded of [false, true]) {
+      const lines = renderSpiderResult(response, { expanded }, {}, { args }).render(40).map(stripTerminalSequences);
+      expect(lines.filter(line => visibleWidth(line) > 40).map(line => [visibleWidth(line), line]), `expanded=${expanded}`).toEqual([]);
+      const text = lines.join("\n").replace(/\s+/g, " ");
+      expect(text).toMatch(/Automatic routing: on · eligible/i);
+      expect(text).toMatch(/nonroutine limit: 8 per dispatch/i);
+      const start = lines.findIndex(line => line.includes("LOCAL READINESS"));
+      expect(start).toBeGreaterThanOrEqual(0);
+      for (const [index, { slot, status, ref }] of candidates.map(candidate => ({
+        ...candidate, status: candidate.ready ? "ready" : "not ready",
+      })).entries()) {
+        const row = lines.findIndex((line, i) => i > start && new RegExp(`^\\s*${slot}\\s+${status}\\b`).test(line));
+        expect(row, `${slot} status`).toBeGreaterThan(start);
+        if (expanded) {
+          const next = index + 1 < candidates.length
+            ? lines.findIndex((line, i) => i > row && new RegExp(`^\\s*${candidates[index + 1].slot}\\s+`).test(line))
+            : lines.findIndex((line, i) => i > row && /Planner \(writing-plans\)/.test(line));
+          expect(next).toBeGreaterThan(row);
+          expect(lines.slice(row, next).join("").replace(/\s/g, "")).toContain(ref);
+          if (index === candidates.length - 1) {
+            expect(lines.slice(next).join("").replace(/\s/g, "")).toContain(`Planner(writing-plans):${routing.planner}`);
+          }
+        }
+      }
+    }
+    const ineligible = await show("other");
+    expect(renderSpiderResult(ineligible, { expanded: true }, {}, { args }).render(40).join("\n")).not.toMatch(/Automatic routing|LOCAL READINESS|Custom pins/);
+    controlConfig("set", cwd, "models.workerRouting", false, "global");
+    const off = await show("github-copilot");
+    expect(renderSpiderResult(off, { expanded: true }, {}, { args }).render(40).join("\n")).not.toMatch(/Automatic routing|LOCAL READINESS|Custom pins/);
+  });
+
+  // Break caught: the card implies that automatic choices override explicitly configured roles.
+  it("explains that custom worker and planner pins override routing", async () => {
+    const { catalog } = routingRegistry();
+    const { tool } = toolFixture();
+    controlConfig("set", cwd, "models.defaults", {
+      worker: "github-copilot/gpt-6.2-sol:high", planner: "github-copilot/gpt-6.1-terra:xhigh",
+    });
+    const args = { action: "control", command: "models" };
+    const response = await tool.execute("pinned-card", args, undefined, undefined,
+      { cwd, sessionId: "pinned-card", modelRegistry: catalog, model: { provider: "github-copilot", id: "parent" } });
+    expect(response.details.routing?.eligible).toBe(true);
+    expect(response.details.assignments.find((row: { role: string }) => row.role === "worker")).toMatchObject({ model: "github-copilot/gpt-6.2-sol", source: "local" });
+    expect(response.details.assignments.find((row: { role: string }) => row.role === "planner")).toMatchObject({ model: "github-copilot/gpt-6.1-terra", source: "local" });
+    const text = renderSpiderResult(response, { expanded: false }, {}, { args }).render(40).map(stripTerminalSequences).join("\n");
+    expect(text).toMatch(/custom pins (?:override|take precedence over) routing/i);
+    expect(text).toMatch(/worker and planner.*manual defaults/i);
+  });
+
+  it("shows readiness without calling Decision 1 and follows the active provider", async () => {
+    const { catalog, lookup, classify } = routingRegistry();
+    const { tool } = toolFixture();
+    const show = async (provider: string, modelRegistry: unknown) => (await tool.execute("models", {
+      action: "control", command: "models", model: "github-copilot/argument",
+    }, undefined, undefined, { cwd, sessionId: "models", modelRegistry, model: { provider, id: "parent" } })).details;
+    const active = await show("github-copilot", catalog);
+    expect(active.routing).toEqual({ enabled: true, eligible: true, premiumLimit: 8, planner: baseline.planner, candidates: [
+      { slot: "routine", ref: baseline.worker, ready: true },
+      { slot: "intensive", ref: "github-copilot/gpt-6.1-terra:max", ready: true },
+      { slot: "integration", ref: "github-copilot/gpt-6.2-sol:high", ready: true },
+      { slot: "difficult", ref: "github-copilot/gpt-6.2-sol:xhigh", ready: true },
+      { slot: "architecture", ref: baseline.planner, ready: false },
+    ] });
+    expect((await show("other", catalog)).routing?.eligible).not.toBe(true);
+    expect((await show("github-copilot", { ...catalog, getProviderAuthStatus: () => ({ configured: false }) })).routing?.eligible).not.toBe(true);
+    controlConfig("set", cwd, "models.workerRouting", false, "global");
+    const off = await show("github-copilot", catalog);
+    expect(off.assignments).toEqual(active.assignments);
+    expect(off.routing?.enabled).not.toBe(true);
+    await expect(preflight({ task: "implement" }, runContext(catalog))).rejects.toThrow("reached run store");
+    expect(lookup).not.toHaveBeenCalled();
+    expect(classify).not.toHaveBeenCalled();
+  });
+
+  it("routes shipped defaults and exact baseline roles, but not profiles or a target's custom pin", async () => {
+    const { catalog, lookup, classify } = routingRegistry();
+    const task = { task: "implement" };
+    await expect(preflight(task, runContext(catalog))).rejects.toThrow("reached run store");
+    expect(classify).toHaveBeenCalledTimes(1);
+    controlConfig("set", cwd, "models.defaults", baseline, "global");
+    controlConfig("set", cwd, "models.workerPremiumLimit", 0, "global");
+    const args = { ...task, "models.workerRouting": false, "models.workerPremiumLimit": 99, workerPolicy: { kind: "off" } };
+    const ctx = runContext(catalog, args);
+    await expect(preflight(args, ctx)).rejects.toThrow(/premium limit 0/);
+    expect(classify).toHaveBeenCalledTimes(2);
+    const skill = join(cwd, "SKILL.md");
+    writeFileSync(skill, "synthetic skill", { flag: "wx" });
+    await expect(preflight({ agent: "planner", task: "plan", skill: "writing-plans" }, { ...ctx,
+      pi: { getCommands: () => [{ source: "skill", name: "skill:writing-plans", sourceInfo: { path: skill } }] },
+    })).rejects.toThrow(/exact worker assignment/);
+    for (const override of [{ profile: "regular" }, { profile: "complex" }, { thinking: "medium" }, { model: "other/custom" }]) {
+      await expect(preflight({ ...task, ...override }, ctx)).rejects.toThrow("reached run store");
+    }
+    const target = mkdtempSync(join(cwd, "target-"));
+    controlConfig("set", target, "models.defaults", { worker: "other/custom" });
+    await expect(preflight(task, runContext(catalog, { cwd: target }))).rejects.toThrow("reached run store");
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks both scopes of the config tool and ignores a local opt-out", async () => {
+    const { tool } = toolFixture();
+    const { catalog, classify } = routingRegistry();
+    const local = join(cwd, ".spider");
+    mkdirSync(local, { recursive: true });
+    writeFileSync(join(local, "config.json"), JSON.stringify({ "models.workerRouting": false }), { flag: "wx" });
+    expect(configValues(cwd).warnings).toContainEqual(expect.stringMatching(/models.workerRouting.*ignored/));
+    for (const key of ["models.workerRouting", "models.workerPremiumLimit"]) {
+      for (const scope of ["repo", "global"]) for (const op of ["set", "unset"]) {
+        const response = await tool.execute("protect", { action: "control", command: "config", op, scope, key, value: key.endsWith("Limit") ? 99 : false },
+          undefined, undefined, { cwd, sessionId: "protect", modelRegistry: catalog });
+        expect(response.details).toMatchObject({ ok: false, error: expect.stringContaining("protected") });
+      }
+    }
+    await expect(preflight({ task: "implement" }, runContext(catalog))).rejects.toThrow("reached run store");
+    expect(classify).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["bad switch", '{"models.workerRouting":"false"}', /models.workerRouting/],
+    ["bad cap", '{"models.workerPremiumLimit":-1}', /models.workerPremiumLimit/],
+    ["broken JSON", '{"models.workerRouting":false,', /global config/i],
+    ["unreadable file", undefined, /global config/i],
+  ] satisfies [string, string | undefined, RegExp][])("refuses automatic picks only for %s", async (_, raw, reason) => {
+    const { catalog, lookup } = routingRegistry();
+    mkdirSync(paths.globalRoot, { recursive: true });
+    const file = join(paths.globalRoot, "config.json");
+    if (raw === undefined) mkdirSync(file); // EISDIR even for a privileged test process.
+    else writeFileSync(file, raw, { flag: "wx" });
+    const ctx = runContext(catalog);
+    await expect(preflight({ task: "implement" }, ctx)).rejects.toThrow(reason);
+    await expect(preflight({ task: "review", agent: "reviewer" }, ctx)).rejects.toThrow("reached run store");
+    await expect(preflight({ task: "implement", profile: "regular" }, ctx)).rejects.toThrow("reached run store");
+    expect(assignedModels(cwd, catalog, ctx.parentModel).errors.join(" ")).toMatch(/models.worker|config file/);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
 describe("host model policy", () => {
   // Break caught: control reports only persisted overrides, not the shipped routing defaults.
   it("reports all built-in role defaults and their default provenance", async () => {
@@ -81,6 +258,11 @@ describe("host model policy", () => {
     expect(rows[1]).toMatchObject({ fallback: true, model: rows[0].model, thinking: rows[0].thinking });
     expect(rows.slice(0, 8).every((r: any) => r.source === "default")).toBe(true);
     expect(JSON.stringify(r)).not.toMatch(/catalog|gpt-5\.4|digest|self_name|upstream_watch/);
+  });
+
+  it("advertises the configured planner", () => {
+    const description = SPIDER_PARAMETERS.properties.agent.description;
+    for (const word of [/planner/i, /fresh/i, /writing-plans/i]) expect(description).toMatch(word);
   });
 
   it("advertises profiles on workers in all four shapes", () => {

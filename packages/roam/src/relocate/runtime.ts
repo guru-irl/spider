@@ -1,4 +1,7 @@
+import { withPeerPolicy } from "../local-identity";
+import { assertDispatch, dispatchPeers } from "../peer-policy";
 import { createLinkDispatcher } from "./intercom";
+import { isDeepStrictEqual } from "node:util";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
@@ -33,7 +36,7 @@ import { createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent
   refusal, type RelocateAgentRequest } from "./remote";
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
-import { createRelocateJournal, parseCaptured, pendingRelocateCheckpoints } from "./journal";
+import { createRelocateJournal, parseCaptured, parseCheckpoint, pendingRelocateCheckpoints } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
 import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
@@ -99,7 +102,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       } catch { /* An invalid reread cannot authorize work. */ }
       return null;
     };
-    const config = {
+    const config = withPeerPolicy(core.config, {
       ...core.config,
       get enabled() { return currentConfig()?.enabled === true; },
       get shareRepoConversations() { return currentConfig()?.shareRepoConversations === true; },
@@ -107,7 +110,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         try { return (currentConfig()?.peers ?? []).filter(peer => !forgotten(peer.machineId)); }
         catch { return []; } // An unavailable revocation check cannot authorize a peer.
       },
-    };
+    });
     const stagingRoot = join(root, "roam", "staging");
     stores=createStorePort(config,core.db,{stagingRoot, blockedStores: core.cutover?.blockedStores});
     const homeStore=createHomeStore({db:core.db,hubMachineId:config.hubMachineId,localMachineId:config.machineId});
@@ -130,10 +133,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         });
       },
     };
-    const raw=guardV0PeerTransport(overrides.transport ?? createTransport({
-      ...localHerdrConnection(root), get enrolled() { return config.peers; },
-    }), machine => {
-      if (forgotten(machine)) throw new Error("V0 peer was forgotten");
+    const raw=guardV0PeerTransport(() => overrides.transport ?? createTransport({
+      ...localHerdrConnection(root), policy: config, get enrolled() { return dispatchPeers(config); },
+    }), peer => {
+      assertDispatch(config, peer);
+      if (forgotten(peer.machineId)) throw new Error("V0 peer was forgotten");
       if (config.role === "hub" && !config.enabled) throw new Error("Hub synchronization is disabled");
     });
     const transport=createV0ArtifactTransport(createV0SyncTransport(raw),config.machineId);
@@ -151,7 +155,29 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       }),
     });
     const git:GitPorts={run:overrides.gitRun ?? runGit,journal,limits:core.config.limits,scratch:join(root,"roam","staging"),worktreeCommand:null};
-    const options:RelocateAdapterOptions={root,config,cutover:core.cutover,globalDb:core.db,homes,journal,sync,transport:raw,clock:localClock,git,limits:core.config.limits,workspaceImport:{...git,
+    const localStores = stores;
+    const options:RelocateAdapterOptions={root,config,ledger:{
+      journal, syncGlobal: peer => sync.syncGlobal(peer),
+      movement(id) {
+        const saved = journal.read(id).findLast(row => row.action === "relocate-checkpoint");
+        const checkpoint = parseCheckpoint(saved?.result.checkpoint);
+        const { plan, captured, installed, destinationCuts } = checkpoint;
+        if (plan.moveId !== id || plan.version !== 1 || checkpoint.result !== null)
+          throw new Error("Ledger move does not match the journal");
+        const capture = captured && "sourceCuts" in captured ? captured.sourceCuts : undefined;
+        if (destinationCuts?.length && !isDeepStrictEqual(destinationCuts, capture))
+          throw new Error("Destination cuts differ from the frozen source");
+        return { source: plan.source, destination: plan.destinationPlacement.machineId,
+          startedAt: plan.startedAt, installed: installed !== null, capture };
+      },
+      open: key => localStores.openStore(key).db,
+      peer(machine) {
+        const peers = dispatchPeers(config).filter(peer => peer.machineId === machine);
+        if (!config.enabled || peers.length !== 1) throw new Error("Ledger peer unavailable");
+        return peers[0];
+      },
+      exchange: (peer, key, step) => sync.exchangeSeed(peer, key, step),
+    },cutover:core.cutover,globalDb:core.db,homes,journal,sync,transport:raw,clock:localClock,git,limits:core.config.limits,workspaceImport:{...git,
       async resolveCommonRepository({repoKey}) {
         const row=core.db.prepare("SELECT path,worktree_command_json FROM roam_repo_maps WHERE repo_key=?").get(repoKey) as {path:string;worktree_command_json:string|null}|undefined;
         return row?.worktree_command_json === null ? row.path : null;
@@ -170,6 +196,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       },
     }};
     const adapters=createRelocateAdapters(options);
+    homes.verifyLedger = adapters.ports.verifyLedger;
     const relocatePorts = {
       ...adapters.ports,
       queueSourceSync: sync.requestPeerSync,
@@ -251,7 +278,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       },
     } : undefined;
     reconciler = isHub ? createSessionReconciler({ ...stopPorts, machines: adapters.stop, localMachineId: config.machineId,
-      mayContact: machine => config.enabled && (machine === config.machineId || config.peers.some(peer => peer.machineId === machine)),
+      mayContact: machine => config.enabled && (machine === config.machineId || dispatchPeers(config).some(peer => peer.machineId === machine)),
       reconcileStart: start?.reconcile,
     }) : undefined;
     const stop = liveHub && reconciler ? createStopCommand({ ...stopPorts, enabled: () => config.enabled,
@@ -295,7 +322,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         if (!config.enabled) return syncRefusal(1, "roaming-disabled");
         if (machineId !== undefined) {
           if (forgotten(machineId)) return syncRefusal(1, "machine-revoked");
-          if (config.peers.filter(peer => peer.machineId === machineId).length !== 1) return syncRefusal(2, "machine-not-enrolled");
+          if (dispatchPeers(config).filter(peer => peer.machineId === machineId).length !== 1) return syncRefusal(2, "machine-not-enrolled");
         }
         return summarizeSync(await sync.syncBackground(machineId));
       },

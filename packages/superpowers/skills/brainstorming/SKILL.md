@@ -46,12 +46,12 @@ selected path's prerequisites:
 - Architectural: the human partner reviews and approves the written spec,
   then reviews the written implementation plan and selects its execution
   method. Conversational design approval only permits writing the spec;
-  written-spec approval only permits invoking writing-plans.
+  written-spec approval only permits planning. Before approval, limit discovery to bounded read-only work.
 
 A reply approves the stage actually presented. Approval of an idea or
 feature scope does not approve artifacts that do not exist yet. Resume
 at the earliest incomplete stage; do not turn one approval into permission
-to skip the rest of the selected path. Read-only project exploration is
+to skip the rest of the selected path. Bounded read-only project exploration is
 allowed while those prerequisites remain incomplete.
 </HARD-GATE>
 
@@ -135,7 +135,7 @@ your path and complete them in order.
 6. **Write design doc** — save to `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md` and commit
 7. **Spec self-review** — quick inline check for placeholders, contradictions, ambiguity, scope (see below)
 8. **User reviews written spec** — ask user to review the spec file before proceeding
-9. **Transition to implementation** — invoke writing-plans skill to create implementation plan
+9. **Transition to implementation** — delegate the approved spec to a fresh planner using writing-plans; if delegation is forbidden, use writing-plans inline
 
 ## Process Flow
 
@@ -156,7 +156,7 @@ digraph brainstorming {
     "Write design doc" [shape=box];
     "Spec self-review\n(fix inline)" [shape=box];
     "User reviews spec?" [shape=diamond];
-    "Invoke writing-plans skill" [shape=doublecircle];
+    "Delegate approved-spec planning (or plan inline if delegation is forbidden)" [shape=doublecircle];
     "Hidden complexity? Upgrade path" [shape=box];
 
     "Classify: spike / bounded / architectural" -> "Present question + probe (2-3 sentences)" [label="spike"];
@@ -177,13 +177,11 @@ digraph brainstorming {
     "Write design doc" -> "Spec self-review\n(fix inline)";
     "Spec self-review\n(fix inline)" -> "User reviews spec?";
     "User reviews spec?" -> "Write design doc" [label="changes requested"];
-    "User reviews spec?" -> "Invoke writing-plans skill" [label="approved"];
+    "User reviews spec?" -> "Delegate approved-spec planning (or plan inline if delegation is forbidden)" [label="approved"];
 }
 ```
 
-**Terminal states are path-bound.** Architectural: the ONLY skill you
-invoke after brainstorming is writing-plans — never frontend-design,
-mcp-builder, or any other implementation skill. Bounded: after
+**Terminal states are path-bound.** Architectural: after brainstorming, delegate the approved spec to a fresh planner with writing-plans, or use writing-plans inline if delegation is forbidden. Do not invoke frontend-design, mcp-builder, or another implementation skill before planning. Bounded: after
 approval, implementation proceeds directly through the normal
 development workflow; no plan document. Spike: the terminal state is a
 reported recommendation.
@@ -262,8 +260,8 @@ Wait for the user's response. If they request changes, make them and re-run the 
 
 **Implementation:**
 
-- Invoke the writing-plans skill to create a detailed implementation plan
-- Do NOT invoke any other skill. writing-plans is the next step.
+- Delegate the approved spec to a fresh planner with writing-plans; use it inline if delegation is forbidden.
+- The controller reads and checks the returned plan and owns the execution approval and choice. Do not invoke an implementation skill before that handoff.
 
 ## Visual Companion
 

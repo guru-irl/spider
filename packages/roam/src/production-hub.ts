@@ -1,3 +1,4 @@
+import { assertDispatch, dispatchOptions, dispatchPeers } from "./peer-policy";
 import { loadHerdrConfig } from "./host-config";
 export { loadHerdrConfig } from "./host-config";
 import { createProductionRecoveryPorts } from "./recovery-transport";
@@ -105,7 +106,7 @@ export async function startProductionHub(root: string, options: { intercomClock?
     console.error(`hub-core-selection: socket=${env.HC_SOCKET ? "explicit" : "resolved"}`);
     hc = createHcClient({ binary: herdr.core.binary, env });
     const client = hc;
-    const transport = createTransport({ binary: herdr.core.binary, env, enrolled: core.config.peers });
+    const transport = createTransport(dispatchOptions(core.config, herdr.core.binary, env));
     const local = { machineId: core.config.machineId, label: "local machine", peer: null };
     const processPorts = createLocalDiagnosticPorts(root, []);
     const probe = createHubProcessProbe(pid => processPorts.probeProcess(local, pid));
@@ -113,16 +114,17 @@ export async function startProductionHub(root: string, options: { intercomClock?
     if (self.kind !== "live") throw new Error("Cannot verify the hub process identity");
     const clock: Clock = { now: () => Date.now(), later(ms, fn) { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); } };
     const journalFile = join(root, "roam", "journal.db"), journal = openJournal(journalFile);
-    const direct = core.config.intercom.routes.filter(route => route.kind === "direct").map(route => route.peer);
+    const direct = dispatchPeers(core.config, core.config.intercom.routes.filter(route => route.kind === "direct").map(route => route.peer));
     const machineIntercom = core.config.intercom.enabled ? createMachineIntercom({ root, globalDb: core.db, config: core.config, roamingEnabled: () => readLocalIdentity(root).enabled,
       ...machineMoveEvidence({ db: core.db, config: core.config, journal: openFreezeJournal(journalFile), transport }),
-      agentDir: herdr.agentDirectory, clock: options.intercomClock ?? clock, env, directPeers: direct, transport: createTransport({ binary: herdr.core.binary, env, enrolled: direct }),
+      agentDir: herdr.agentDirectory, clock: options.intercomClock ?? clock, env, directPeers: direct, transport: createTransport(dispatchOptions(core.config, herdr.core.binary, env, direct)),
       ...createProductionIntercomMaintenance({ root, config: core.config, binary: herdr.core.binary, env }) }) : undefined;
     const intercom = pendingHandoffLifecycle(root, createPendingHandoffControl({ root: join(root, "herdr"), journal,
       authority: createRunningIntentAuthority(core.db), inventory: { leases: createSessionLeases(join(root, "herdr")), probe },
       identity: { pid: process.pid, startIdentity: self.startIdentity }, bootId: localBootId }), machineIntercom);
     const observe: StandaloneHubPorts["observe"] = async (peer, results) => {
       try {
+        assertDispatch(core.config, peer);
         const before = await client.identity();
         const value = await invokeCli(herdr.core.binary, ["machine", "ls", "--json"], env);
         const after = await client.identity();

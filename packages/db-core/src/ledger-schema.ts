@@ -106,5 +106,10 @@ export const LEDGER_CORE_SQL: string = [
 
 /** Opt in explicitly on a disposable worktree. Not part of startup or migrate(). */
 export function installLedgerSchema(db: Db): void {
-  db.transaction(() => db.exec(LEDGER_CORE_SQL))();
+  db.transaction(() => {
+    const standalone = Number(db.pragma("user_version")) === 0 &&
+      !db.prepare("SELECT 1 FROM sqlite_master WHERE name GLOB 'ledger_*'").get();
+    db.exec(LEDGER_CORE_SQL);
+    if (standalone) db.exec("CREATE TABLE ledger_standalone (id INTEGER PRIMARY KEY CHECK(id=1)); INSERT INTO ledger_standalone VALUES (1)");
+  })();
 }

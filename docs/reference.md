@@ -174,7 +174,7 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 | `import` | Import local pi session transcripts. |
 | `message` | Send text to a peer session, or steer an RPC child that this session owns. |
 | `ask` | Post, update, withdraw, or list decisions. Posting needs an interactive session with a Decisions screen. |
-| `status` | Read published reports with `view` or `history`, request one with `refresh`, or submit a structured draft with `set`. Use `op:"pr"` to manage pull requests separately. |
+| `status` | Read reports with `view` or `history`, request one with `refresh`, or submit a structured draft with `set`. Use `preferences` for writing instructions and tables, and `pr` for pull requests. |
 | `loop` | Define a named interval, zoned `cron`, or self-paced trigger. Cron has no immediate first prompt. Omit definition fields to list triggers. `stop:true` stops only the named loop and its re-arm, not an independent one-shot. |
 | `schedule` | Define a named one-shot with `delaySeconds` or offset-bearing `at`. Relative delays clamp to 60 through 3600 seconds. Replace or cancel only that name. Re-arm a self-paced loop with its exact name and prompt. |
 | `control` | Run the administrative commands below. |
@@ -186,6 +186,8 @@ A Ledger workstream belongs to its owning parent session. Active states are Next
 Reads default to five summaries and cap a page at 20. The combined encoded text and details are limited to 8 KiB. Use the returned cursor with the same operation and selectors for another page. Search kinds `ledger` and `status` find work and exact published reports within the caller's authorized scope. For dated search, select `ledger`, `status`, or both. `since` is inclusive and `until` is exclusive. Filters and IDs do not grant access.
 
 A status report is a dated publication based on a Ledger snapshot. `status op:"refresh"` requests an update; its receipt does not establish publication. `status op:"view"` reads the latest publication, and `op:"history"` lists earlier versions. A status read does not publish or notify. A later fact can make the latest report stale. Earlier reports and their evidence references remain unchanged. Older status reports are separate, authorized read-only history, not Ledger publications. Reports pruned by older versions are not reconstructed from conversations.
+
+`status op:"preferences"` reads the active parent session's settings. If the saved settings are unreadable, this call returns an error and reports use defaults. Include `instructions` for a writing note of up to 512 UTF-8 bytes after trimming, `table` for a boolean layout choice, or both. An empty note and `false` restore the defaults. A change applies to the next automatic draft and the next view, not to earlier result cards. It does not request a draft. The note goes to the section writers and the overview editor. If a call has no room for it, the reporter keeps the facts and omits the note for that call. The next successful `status view` warns the primary agent unless the session has reloaded or switched. The table uses the published fields independently of the note.
 
 ### Ledger database upgrade
 

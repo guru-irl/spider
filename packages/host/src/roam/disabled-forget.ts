@@ -1,3 +1,4 @@
+import { dispatchOptions } from "@spider/roam/peer-policy";
 import { join } from "node:path";
 import { paths } from "@spider/db-core";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
@@ -21,7 +22,7 @@ export async function runDisabledForget(input: { machine: string; confirmed: tru
       const core = openLocalCore(root);
       try {
         const machineId = config.peers.find(peer => peer.machineId === input.machine || peer.alias === input.machine)?.machineId ?? input.machine;
-        const transport = createTransport({ binary: loadHerdrConfig(root).core.binary, env: process.env, enrolled: config.peers });
+        const transport = createTransport(dispatchOptions(config, loadHerdrConfig(root).core.binary, process.env));
         return await forgetMachineForRuntime({ root, config, globalDb: core.db, journal: openFreezeJournal(join(root, "roam", "journal.db")), transport },
           createHostMoveBindings, { machine: input.machine, confirmation: `destroyed ${machineId}` });
       } finally { core.close(); }

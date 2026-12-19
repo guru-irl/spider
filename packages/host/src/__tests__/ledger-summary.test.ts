@@ -2,16 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Component, type TUI } from "@earendil-works/pi-tui";
-import {
-  installLedgerSchema,
-  openDb,
-  WORKTREE_SCHEMA,
-  type Db,
-  installLedgerPublicationSchema,
-  installLedgerReviewSchema,
-  installLedgerSnapshotSchema,
-} from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { openDb, type Db } from "@spider/db-core";
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { SessionId } from "../../../herdr/src/contracts";
@@ -40,14 +32,9 @@ function fixture() {
   vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   const db = handle = openDb(join(root, "summary.db"));
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", "local");
+  installLedgerDb(db, "local");
   db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
   db.exec(`INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,'local'),('other',1,'local')`);
-  installLedgerSchema(db);
-  installLedgerReviewSchema(db);
-  installLedgerSnapshotSchema(db);
-  installLedgerPublicationSchema(db);
   const changes = () => db.prepare("SELECT total_changes()").pluck().get() as number;
   let admitted = true;
   const current = (): LedgerGrant | undefined => admitted ? { db, owner,

@@ -2,9 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
-import { installLedgerSchema, openDb, openDbReadOnly, WORKTREE_SCHEMA, type Db } from "@spider/db-core";
+import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { expect, it, onTestFinished } from "vitest";
 import { bindAssignment, commitChange, commitReviewedAdd, readWork } from "@spider/ledger";
 import { mountLedgerScreen, type LedgerSelection } from "../ledger/screen";
@@ -20,11 +20,9 @@ function fixture() {
     try { handle?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
   });
   const db = handle = openDb(join(root, "panel.db"));
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", "local");
+  installLedgerDb(db, "local");
   db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
   db.exec(`INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,'local'), ('other',1,'local')`);
-  installLedgerSchema(db);
   const selection: LedgerSelection = { db, ownerLabel: "River", staleReport: true,
     reader: { kind: "human", readerId: "viewer", project: owner.project, sessionId: owner.sessionId, indexRevision: 1 } };
   return { db, selection };

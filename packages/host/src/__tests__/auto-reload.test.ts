@@ -4,7 +4,6 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync
 import { dirname, join } from "node:path";
 import { boxReloadFiles, publishBoxShim, publishFile } from "./fixtures/box-reload.js";
 import {
-  GLOBAL_SCHEMA,
   openDb,
   paths,
   preflightNativeReload,
@@ -13,7 +12,6 @@ import {
   type Db,
   type NativeReloadCheck,
 } from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { commitChange } from "@spider/ledger";
 import * as dbCore from "@spider/db-core";
 import { macNativeShim } from "./fixtures/mac-native-shim";
@@ -116,8 +114,7 @@ function ledgerHostForCommand(sessionId: string) {
   const open = (file: string) => { const db = openDb(file); handles.push(db); return db; };
   const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const globalDb = open(join(root, "catalog.db"));
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
   const db = open(project.dbPath);
   installLedgerDb(db, machine);

@@ -4,7 +4,7 @@ import { readManagedLinkObservation } from "@spider/intercom/broker/relay-observ
 import { qualifiedLinkSessionId, type LinkSessionPort } from "@spider/intercom/host-api";
 import { identifier, label, type LinkDelivery, type LinkOutcome, type LinkRefusal, type LinkSelector, type PinnedEndpoint, type RosterRow } from "@spider/intercom/roam-link";
 import type { LocalSessionInfo } from "@spider/intercom/types";
-import { delegatedLookupTarget, selectedTarget, submitLinkAsk, type LinkDispatchOperation } from "@spider/roam/relocate/intercom";
+import { delegatedLookupTarget, linkFailure, selectedTarget, submitLinkAsk, type LinkDispatchOperation } from "@spider/roam/relocate/intercom";
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation, submitHubLinkOperation } from "@spider/roam/relocate/intercom-relay-route";
 import { intercomPeerLabel, readV0Routes, sameIntercomRoute } from "@spider/roam/relocate/intercom-routes";
 import { readLocalIdentity } from "@spider/roam/runtime";
@@ -40,8 +40,11 @@ function readRoutes(root: string) {
       const reply = await requestLinkBroker(routes.agentDir, { kind: "ready" }, signal);
       return { kind: "refused", code: reply.kind === "refused" && reply.code === "unsupported" ? "upgrade-required" : "unreachable" };
     },
-    submit: (operation: LinkDispatchOperation, signal?: AbortSignal) => role === "hub"
-      ? submitHubLinkOperation(root, hubMachineId, operation, signal) : submitBoxLinkOperation(routes.agentDir, hubMachineId, operation, signal),
+    async submit(operation: LinkDispatchOperation, signal?: AbortSignal) {
+      if (role !== "hub") return submitBoxLinkOperation(routes.agentDir, hubMachineId, operation, signal);
+      if (!routes.sendTo.some(route => route.machineId === operation.toMachineId)) return linkFailure(hubMachineId, operation, "not-configured");
+      return submitHubLinkOperation(root, hubMachineId, operation, signal);
+    },
   };
 }
 

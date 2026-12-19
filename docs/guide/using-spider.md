@@ -124,6 +124,18 @@ spider status op:"history"
 
 `refresh` requests a report; the receipt does not mean one was published. `view` reads the latest published version and `history` reads earlier versions. `/status` opens the latest report without starting a reporter or sending a notice. A report can lag newer Ledger facts. The dated version and freshness indicator show that distinction. PR tracking and decisions remain separate from Ledger delivery.
 
+### Customize reports for one session
+
+Tell the primary agent, "Lead with release blockers and show a table in every report." It can save that preference once:
+
+```text
+spider status op:"preferences" instructions:"Lead with release blockers." table:true
+```
+
+The next automatic draft uses the writing instructions. Open `/status` or run `status view` and expand the new result to see the table, even for a previous report. Earlier result cards keep their original layout. The rows come from the published workstreams. Changing the layout does not rewrite the report or send a notice.
+
+Use `spider status op:"preferences"` to read the settings. Set `instructions:""` to clear the note or `table:false` to turn off tables. Unspecified settings stay as they are. The preferences survive compaction and resume in the same saved session. A new session or fork starts with the defaults.
+
 ## Change the accent color
 
 Open `/color` in an interactive Pi terminal. Press ↑ or ↓ to preview a color.

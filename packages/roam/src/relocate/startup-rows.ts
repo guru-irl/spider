@@ -1,3 +1,4 @@
+import { assertLedgerArrival } from "./ledger-gate";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -388,6 +389,7 @@ export function verifyStartupArrival(plan: ContextRelocatePlan, cuts: readonly S
         verifyScopedStoreReceipt(db, exchange, { receiver, sessionHome, hubMachine: options.config.hubMachineId,
           assertCurrent: () => assertPinnedMoveLinks(plan, "destination", options) });
         if (i === 0) {
+          if (committedHome) assertLedgerArrival(options.globalDb, db, options.config.hubMachineId, committedHome);
           assertForeignRuns(db, plan);
           if (db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(plan.source.sessionId) !== plan.destinationPlacement.historyMachine)
             throw new Error("Startup project has a different session origin");

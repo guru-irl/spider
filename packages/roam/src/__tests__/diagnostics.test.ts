@@ -4,6 +4,14 @@ import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { seedSession } from "@spider/db-core/roam/seed";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
+import { canonicalScopedJson, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { upgradeDiagnostic } from "@spider/db-core/roam/upgrade-diagnostic";
+import { describeSeed } from "@spider/db-core/roam/upgrade-readback";
+import { assertLedgerReady, putRoot, readUpgrade, saveAck, saveBinding, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import type { Sha } from "@spider/db-core/roam/upgrade-contracts";
+import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { mapRepository } from "@spider/db-core/roam/repo-map";
 import { readStoreLink } from "@spider/db-core/roam/store-links";
@@ -60,6 +68,73 @@ const roots: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+it.each(["old repo", "missing zero"] as const)("local doctor explains %s without modifying stores", async scenario => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("upgrade-doctor")), "upgrade-doctor-"));
+  roots.push(root);
+  vi.stubEnv("HOME", root);
+  const global = openDb(join(root, "spider.db"));
+  migrate(global, "global", { machineId: HUB, globalRoot: root });
+  const common = join(root, "git"), file = scenario === "old repo" ? join(common, "spider", "repo.db") : join(root, "project.db");
+  mkdirSync(dirname(file), { recursive: true });
+  const db = openDb(file);
+  if (scenario === "old repo") {
+    db.exec(V13.repo);
+    db.exec("DROP TABLE IF EXISTS memory_fts");
+    addRoamSchema(db, "repo", BOX);
+    db.exec("PRAGMA user_version=14");
+  } else {
+    migrate(db, "worktree", { machineId: BOX, globalRoot: root });
+    const key = "worktree:fixture:workspace", digest = "a".repeat(64) as Sha;
+    db.prepare("UPDATE roam_meta SET store_key=?, capture_enabled=1").run(key);
+    db.exec(`INSERT INTO sessions(id,started_at) VALUES ('released',1),('parent',1);
+      INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('released',1,'active');
+      INSERT INTO roam_ledger_upgrade VALUES ('["root","worktree:fixture:other","damaged"]','{}')`);
+    const initial = readUpgrade(db);
+    const home = { key, machine: BOX, instance: initial.instance, stream: initial.stream!, through: 0, digest } as const;
+    const origin = { project: key, root: "released", input: digest, home, epoch: 1, history: { count: 1, sha256: digest } };
+    const range = { after: 0, through: 0, ids: [] };
+    const value = describeSeed(db, { ...origin, kind: "home", rows: [] }, range);
+    const ready = { kind: "home", value, mapping: [] } as const;
+    const pending = { ...origin, root: "parent" };
+    const expected = describeSeed(db, { ...pending, kind: "home", rows: [] }, range);
+    const waiting = { kind: "waiting", origin: pending, expected: null } as const;
+    const roots = createHash("sha256").update(canonicalScopedJson([waiting, ready])).digest("hex");
+    db.raw.transaction(() => {
+      db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson({ ...initial, key,
+        kind: "upgrade", release: digest, manifest: digest, backup: digest, inventory: digest, roots,
+        cut: home, dispositions: [] }), '["store"]');
+      saveBinding(db, { generation: digest, hub: BOX });
+      putRoot(db, key, origin.root, ready);
+      saveRelease(db, key, { root: origin.root, result: value.result, generation: digest, tip: origin.history, receipts: digest });
+      putRoot(db, key, pending.root, { ...waiting, expected });
+    }).immediate();
+    const unverified = openDiagnosticSnapshot(file)!;
+    try { expect(upgradeDiagnostic(unverified, origin.root, file)).toMatchObject([{ code: "ledger-held" }]); }
+    finally { unverified.close(); }
+    db.raw.transaction(() => saveAck(db, { receiver: readScopedStoreIdentity(db), generation: digest, manifest: digest,
+      cuts: [home], entries: [{ kind: "verified", root: origin.root, result: value.result, rows: value.rows }] })).immediate();
+    expect(() => assertLedgerReady(db, key, origin.root)).not.toThrow();
+    const snapshot = openDiagnosticSnapshot(file)!;
+    try {
+      expect(upgradeDiagnostic(snapshot, origin.root, global.raw.name)).toMatchObject([{ code: "proof-unavailable" }]);
+      expect(upgradeDiagnostic(snapshot, origin.root, file)).toEqual([]);
+      expect(() => assertLedgerReady(snapshot, key, origin.root)).toThrow(/migration required/i);
+    } finally { snapshot.close(); }
+  }
+  global.prepare("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)")
+    .run("fixture", root, scenario === "old repo" ? join(root, "missing.db") : file, scenario === "old repo" ? common : null);
+  db.close(); global.close();
+  const before = readFileSync(file);
+  const result = await runLocalDoctor({ root });
+  const holds = result.diagnostics.filter(row => row.repairCommand === "spider roam doctor");
+  expect(holds.some(row => scenario === "old repo" ? /legacy|migration/i.test(row.reason)
+    : /parent/i.test(row.reason) && /zero/i.test(row.reason))).toBe(true);
+  if (scenario === "missing zero") expect(holds.some(row => /damaged.*proof/i.test(row.reason))).toBe(true);
+  expect(holds.some(row => /session released/.test(row.reason))).toBe(false);
+  expect(holds.map(row => row.reason).join(" ")).not.toMatch(/private todo text|unreadable private proof|\/private\/path|[\u0000-\u001f]/);
+  expect(readFileSync(file)).toEqual(before);
 });
 
 async function guard() {

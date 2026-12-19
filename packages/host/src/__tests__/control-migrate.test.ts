@@ -1,10 +1,14 @@
 // packages/host/src/__tests__/control-migrate.test.ts
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { describe, it, expect, afterEach, beforeEach, onTestFinished, vi } from "vitest";
+import { syncBuiltinESMExports } from "node:module";
+import nodeFs, { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { openDb, openDbAt, openDbReadOnlyAt, SCHEMA_VERSION, WORKTREE_SCHEMA } from "@spider/db-core";
+import { openDb, openDbAt, openDbReadOnlyAt, paths, SCHEMA_VERSION } from "@spider/db-core";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
 import { GENERATED_TRIGGERS } from "@spider/db-core/roam/generated";
 import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { setGlobalDbPathForTests } from "@spider/db-core";
@@ -25,7 +29,7 @@ afterEach(() => {
 });
 
 /** Create a git repo with worktrees simulating the old collapsed layout */
-function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
+function setupCollapsedRepo(heldSecond = false, secondName = "wt2"): { repoDir: string; worktrees: string[] } {
   const repoDir = join(scratch, "repo");
   mkdirSync(repoDir, { recursive: true });
   
@@ -39,7 +43,7 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
   
   // Create worktrees
   const wt1 = join(scratch, "wt1");
-  const wt2 = join(scratch, "wt2");
+  const wt2 = join(scratch, secondName);
   execFileSync("git", ["worktree", "add", wt1, "-b", "feat-a"], { cwd: repoDir });
   execFileSync("git", ["worktree", "add", wt2, "-b", "feat-b"], { cwd: repoDir });
   
@@ -50,8 +54,10 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
   for (const wt of [wt1, wt2]) {
     const spiderDir = join(wt, ".spider");
     mkdirSync(spiderDir, { recursive: true });
-    const db = openDb(join(spiderDir, "project.db"));
-    db.exec(WORKTREE_SCHEMA);
+    const file = join(spiderDir, "project.db");
+    const held = heldSecond && wt === wt2;
+    const db = held ? openDb(file) : openDbAt(file, "worktree");
+    if (held) db.exec(V13.worktree);
     
     // Old schema had everything in one DB
     db.exec(`
@@ -95,12 +101,6 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
         last_run_at INTEGER, paused INTEGER NOT NULL DEFAULT 0
       );
       
-      CREATE TABLE IF NOT EXISTS todos (
-        id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
-        text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL, updated_at INTEGER
-      );
-      
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL, parent_run_id TEXT,
         agent TEXT NOT NULL, role TEXT, name TEXT,
@@ -111,9 +111,11 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
       );
     `);
     
-    addRoamSchema(db, "worktree", "11111111-1111-4111-8111-111111111111");
-    for (const trigger of GENERATED_TRIGGERS.worktree) db.exec(trigger.sql);
-    db.exec("PRAGMA user_version=14");
+    if (held) {
+      addRoamSchema(db, "worktree", "11111111-1111-4111-8111-111111111111");
+      for (const trigger of GENERATED_TRIGGERS.worktree) db.exec(trigger.sql);
+      db.exec("PRAGMA user_version=14");
+    }
     const now = Date.now();
     const wtName = wt === wt1 ? "wt1" : "wt2";
     
@@ -141,10 +143,8 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
       `source-${wtName}`, `content from ${wtName}`, now
     );
     
-    db.prepare(`INSERT INTO todos (session_id, seq, text, created_at, updated_at) 
-                VALUES (?, ?, ?, ?, ?)`).run(
-      `sess-${wtName}`, 1, `todo in ${wtName}`, now, now
-    );
+    if (held) db.prepare(`INSERT INTO todos (session_id, seq, text, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)`).run(`sess-${wtName}`, 1, `todo in ${wtName}`, now, now);
     
     db.prepare(`INSERT INTO runs (id, session_id, agent, status, started_at) 
                 VALUES (?, ?, ?, ?, ?)`).run(
@@ -158,6 +158,121 @@ function setupCollapsedRepo(): { repoDir: string; worktrees: string[] } {
 }
 
 describe("control migrate", () => {
+  it("refuses the same held v14 source on dry run and apply without moving or changing data", () => {
+    const { repoDir, worktrees } = setupCollapsedRepo(true);
+    const files = worktrees.map(wt => join(wt, ".spider", "project.db"));
+    const before = files.map(file => readFileSync(file));
+    const dry = controlMigrate({ cwd: worktrees[0], dryRun: true });
+    const apply = controlMigrate({ cwd: worktrees[0], apply: true });
+    expect(apply.applied).toBe(false);
+    expect(apply.message).toMatch(/wt2.*offline migration CLI/i);
+    expect(dry).toMatchObject({ dryRun: true, applied: false, message: apply.message });
+    expect(dry.wouldMove).toBeUndefined();
+    expect(dry.backupDir).toBeUndefined();
+    expect(existsSync(join(paths.globalRoot, "backups"))).toBe(false);
+    expect(existsSync(join(repoDir, ".git", "spider", "repo.db"))).toBe(false);
+    files.forEach((file, index) => expect(readFileSync(file)).toEqual(before[index]));
+  });
+
+  it("holds all sources before backing up or splitting when the second source is v14", () => {
+    const { repoDir, worktrees } = setupCollapsedRepo(true);
+    const files = worktrees.map(wt => join(wt, ".spider", "project.db"));
+    const before = files.map(file => readFileSync(file));
+    const result = controlMigrate({ cwd: worktrees[0], apply: true });
+    expect(result.applied).toBe(false);
+    expect(result.message).toMatch(/migration|required|inspect/i);
+    expect(result.message).toContain("wt2");
+    expect(result.backupDir).toBeUndefined();
+    expect(existsSync(join(paths.globalRoot, "backups"))).toBe(false);
+    expect(existsSync(join(repoDir, ".git", "spider", "repo.db"))).toBe(false);
+    files.forEach((file, index) => expect(readFileSync(file)).toEqual(before[index]));
+  });
+
+  it.each(["second source", "destination", "foreign machine"])("refuses a v15 %s before a partial split", scenario => {
+    const { repoDir, worktrees } = setupCollapsedRepo();
+    const sources = worktrees.map(wt => join(wt, ".spider", "project.db"));
+    const destination = join(repoDir, ".git", "spider", "repo.db");
+    const db = scenario === "destination" ? openDbAt(destination, "repo") : openDbAt(sources[1], "worktree");
+    try {
+      const proof = readUpgrade(db);
+      if (scenario === "foreign machine") {
+        proof.machine = "11111111-1111-4111-8111-111111111111";
+        db.prepare("UPDATE roam_meta SET machine_id=?").run(proof.machine);
+      } else proof.scope = scenario === "destination" ? "worktree" : "repo";
+      db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson(proof), '["store"]');
+    } finally { db.close(); }
+    const files = scenario === "destination" ? [...sources, destination] : sources;
+    const before = files.map(file => readFileSync(file));
+    const result = controlMigrate({ cwd: worktrees[0], apply: true });
+    expect(result.applied).toBe(false);
+    expect(result.message).toContain(scenario === "destination" ? "repository" : "wt2");
+    expect(result.backupDir).toBeUndefined();
+    expect(existsSync(destination)).toBe(scenario === "destination");
+    files.forEach((file, index) => expect(readFileSync(file).equals(before[index])).toBe(true));
+  });
+
+  it.each(["destination appears", "second source changes stream"])("refuses a split when the %s during backup", scenario => {
+    const { repoDir, worktrees } = setupCollapsedRepo();
+    const first = join(worktrees[0], ".spider", "project.db");
+    const second = join(worktrees[1], ".spider", "project.db");
+    const destination = join(repoDir, ".git", "spider", "repo.db");
+    const before = readFileSync(first);
+    const copy = nodeFs.copyFileSync;
+    let changed = false;
+    const spy = vi.spyOn(nodeFs, "copyFileSync").mockImplementation((src, dst, mode) => {
+      copy(src, dst, mode);
+      if (src !== second || changed) return;
+      changed = true;
+      if (scenario === "destination appears") openDbAt(destination, "repo").close();
+      else {
+        const db = openDbAt(second, "worktree");
+        try {
+          const stream = "22222222-2222-4222-8222-222222222222";
+          db.prepare("UPDATE roam_meta SET stream_id=?").run(stream);
+          db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?")
+            .run(canonicalScopedJson({ ...readUpgrade(db), stream }), '["store"]');
+        } finally { db.close(); }
+      }
+    });
+    onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+    syncBuiltinESMExports();
+    const result = controlMigrate({ cwd: worktrees[0], apply: true });
+    expect(changed).toBe(true);
+    expect(result.applied).toBe(false);
+    expect(readFileSync(first).equals(before)).toBe(true);
+    if (scenario === "destination appears") {
+      const repo = openDbReadOnlyAt(destination)!;
+      try { expect(repo.prepare("SELECT count(*) FROM memory").pluck().get()).toBe(0); }
+      finally { repo.close(); }
+    } else expect(existsSync(destination)).toBe(false);
+  });
+
+  it("redacts terminal controls from the held store label", () => {
+    const { worktrees } = setupCollapsedRepo(true, "wt2\u001b[31m");
+    const result = controlMigrate({ cwd: worktrees[0], apply: true });
+    expect(result.applied).toBe(false);
+    expect(result.message).toContain("wt2");
+    expect(result.message).not.toMatch(/[\u0000-\u001f\u007f]/);
+  });
+
+  it("does not upgrade a schema only roaming v14 repo from the host", () => {
+    const cwd = join(scratch, "held-repo");
+    mkdirSync(cwd, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd });
+    const repoPath = join(cwd, ".git", "spider", "repo.db");
+    mkdirSync(dirname(repoPath), { recursive: true });
+    const db = openDb(repoPath);
+    db.exec(V13.repo);
+    addRoamSchema(db, "repo", "11111111-1111-4111-8111-111111111111");
+    db.exec("PRAGMA user_version=14");
+    db.close();
+    const before = readFileSync(repoPath);
+    const result = controlMigrate({ cwd, apply: true });
+    expect(result.applied).toBe(false);
+    expect(result.message).toMatch(/migration|required|inspect/i);
+    expect(result.backupDir).toBeUndefined();
+    expect(readFileSync(repoPath)).toEqual(before);
+  });
   it("rebuilds the legacy FTS index from active rows only", () => {
     const { repoDir, worktrees } = setupCollapsedRepo();
     const source = openDb(join(worktrees[0], ".spider", "project.db"));
@@ -176,26 +291,28 @@ describe("control migrate", () => {
     mkdirSync(cwd, { recursive: true });
     execFileSync("git", ["init", "-q"], { cwd });
     const repoPath = join(cwd, ".git", "spider", "repo.db");
-    const db = openDbAt(repoPath, "repo");
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+    mkdirSync(dirname(repoPath), { recursive: true });
+    const db = openDb(repoPath);
+    db.exec(V13.repo);
+    db.exec("PRAGMA user_version = 13");
     db.close();
     const version = () => {
       const ro = openDbReadOnlyAt(repoPath)!;
       try { return Number(ro.pragma("user_version")); } finally { ro.close(); }
     };
     const dry = controlMigrate({ cwd });
-    expect(dry.message).toContain(`v${SCHEMA_VERSION - 1} to v${SCHEMA_VERSION}`);
+    expect(dry.message).toContain(`v13 to v${SCHEMA_VERSION}`);
     expect(dry.applied).toBe(false);
-    expect(version()).toBe(SCHEMA_VERSION - 1);
+    expect(version()).toBe(13);
     const applied = controlMigrate({ cwd, apply: true });
-    expect(applied.message).toContain(`v${SCHEMA_VERSION - 1} to v${SCHEMA_VERSION}`);
+    expect(applied.message).toContain(`v13 to v${SCHEMA_VERSION}`);
     expect(applied.applied).toBe(true);
     expect(applied.backupDir).toBeDefined();
     const backupName = repoPath.replace(/\//g, "_").replace(/^_+/, "");
     const backupPath = join(applied.backupDir!, backupName);
     expect(existsSync(backupPath)).toBe(true);
     const backup = openDbReadOnlyAt(backupPath)!;
-    try { expect(backup.pragma("user_version")).toBe(SCHEMA_VERSION - 1); } finally { backup.close(); }
+    try { expect(backup.pragma("user_version")).toBe(13); } finally { backup.close(); }
     expect(version()).toBe(SCHEMA_VERSION);
     expect(controlMigrate({ cwd, apply: true }).message).toMatch(/no changes needed/i);
   });
@@ -239,13 +356,13 @@ describe("control migrate", () => {
     expect(existsSync(backupPath)).toBe(true);
     const backup = openDbReadOnlyAt(backupPath)!;
     try {
-      expect(backup.pragma("user_version")).toBe(14);
-      expect(backup.prepare("SELECT text FROM todos").pluck().all()).toEqual(["todo in wt1"]);
+      expect(backup.pragma("user_version")).toBe(SCHEMA_VERSION);
+      expect(backup.prepare("SELECT uuid FROM memory").pluck().all()).toEqual(["mem-wt1"]);
     } finally { backup.close(); }
     const migrated = openDbReadOnlyAt(wt1DbPath)!;
     try {
       expect(migrated.pragma("user_version")).toBe(SCHEMA_VERSION);
-      expect(migrated.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["todo in wt1"]);
+      expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory'").get()).toBeUndefined();
     } finally { migrated.close(); }
   });
   

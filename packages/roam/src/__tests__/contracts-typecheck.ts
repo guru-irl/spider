@@ -26,7 +26,7 @@ type _Limits = Assert<Equal<Limits, {
 type _RoamConfig = Assert<Equal<RoamConfig, {
   enabled: boolean; role: "hub" | "box"; machineId: MachineId; hubMachineId: MachineId; peers: readonly Peer[];
   discoveryRoots: readonly string[]; coreUnit: string; syncMs: number; limits: Limits; intercom: IntercomConfig;
-  shareRepoConversations?: boolean;
+  shareRepoConversations?: boolean; peerPolicySha256?: string;
 }>>;
 type _Operation = Assert<Equal<Operation, { id: string; machineId: MachineId; expectedEpoch: number | null; kind: string; args: JsonObject }>>;
 type _Outcome = Assert<Equal<Outcome<{ ok: boolean }>, {

@@ -1,3 +1,4 @@
+import { assertDispatch } from "./peer-policy";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, renameSync, unlinkSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -24,7 +25,10 @@ export function createProductionRecoveryPorts(input: { root: string; config: Roa
   const { root, config, globalDb, journal, transport } = input;
   const request = async <T>(peer: Peer, kind: "mirror-export" | "supervisor-retire", args: import("@spider/db-core/roam/types").JsonObject, epoch: number | null): Promise<T> => {
     const operation: Operation = { id: randomUUID(), machineId: peer.machineId, expectedEpoch: epoch, kind, args };
-    const bytes = await transport.exec(await transport.resolve(peer), ["roam", "agent", JSON.stringify(operation)], { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes });
+    assertDispatch(config, peer);
+    const handle = await transport.resolve(peer);
+    assertDispatch(config, handle);
+    const bytes = await transport.exec(handle, ["roam", "agent", JSON.stringify(operation)], { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes });
     const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new RecoveryResponseError("recovery-peer-invalid", 1, operation.id, kind);
     const reply = value as Partial<Outcome<T>>;

@@ -3,8 +3,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { homedir } from 'node:os';
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { paths, openDbAt, type Db } from "@spider/db-core";
+import { dirname, join } from "node:path";
+import { paths, openDb, migrate, type Db } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { catalogReplica, recordLocation, replicaPath } from "@spider/db-core/roam/catalog";
 import { mapLegacyRepositoryCheckout, mapWorkspace } from "@spider/db-core/roam/repo-map";
@@ -74,18 +74,22 @@ async function fixture(beforeMapping = true, bound = false, box = false, worktre
   writeFileSync(join(global.root, "herdr", "config.json"), JSON.stringify({ mode: "core-only", globalRoot: global.root,
     core: { binary: join(global.root, "hc"), config: join(global.root, "core.json") }, agentDirectory: join(global.root, "agent"),
     shellRc: join(global.root, "shell.rc"), machines: [] }), { mode: 0o600 });
+  const openStore = (file: string, scope: "repo" | "worktree") => {
+    mkdirSync(dirname(file), { recursive: true });
+    const db = openDb(file); dbs.push(db);
+    migrate(db, scope, { machineId, globalRoot: global.root });
+    return db;
+  };
   const cwd = join(global.root, "checkout"); mkdirSync(cwd);
   execFileSync("git", ["init", "-q", cwd]);
   expect(paths.projectRoot(cwd)).toBe(join(cwd, ".spider"));
   const mountRepository = async () => {
-    const repository = openDbAt(join(cwd, ".git", "spider", "repo.db"), "repo"); dbs.push(repository);
-    repository.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machineId);
+    const repository = openStore(join(cwd, ".git", "spider", "repo.db"), "repo");
     enableMemoryCapture(repository, `repo:${REPO}`);
     await mapLegacyRepositoryCheckout(global.db, { repoKey: REPO, path: cwd });
   };
   if (!box && !worktreeOnly) await mountRepository();
-  const worktree = openDbAt(join(cwd, ".spider", "project.db"), "worktree"); dbs.push(worktree);
-  worktree.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machineId);
+  const worktree = openStore(join(cwd, ".spider", "project.db"), "worktree");
   const sessionId = "ordinary-source", sessionsDir = join(global.root, "agent", "sessions");
   const sessionDirectory = join(sessionsDir, `--${cwd.replace(/^\//, "").replace(/\//g, "-")}--`);
   mkdirSync(sessionDirectory, { recursive: true });
@@ -102,11 +106,10 @@ async function fixture(beforeMapping = true, bound = false, box = false, worktre
     execFileSync("git", ["init", "-q", boundCwd]);
     // A separately bound repository must contribute its own memory barrier.
     const boundRepo = "bound-repo", boundKey: StoreKey = `worktree:${boundRepo}:bound-workspace`;
-    const repoDb = openDbAt(join(boundCwd, ".git", "spider", "repo.db"), "repo"); dbs.push(repoDb);
-    repoDb.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(HUB);
+    const repoDb = openStore(join(boundCwd, ".git", "spider", "repo.db"), "repo");
     enableMemoryCapture(repoDb, `repo:${boundRepo}`);
-    const db = openDbAt(join(boundCwd, ".spider", "project.db"), "worktree"); dbs.push(db);
-    db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(HUB); insert(db);
+    const db = openStore(join(boundCwd, ".spider", "project.db"), "worktree");
+    insert(db);
     await mapLegacyRepositoryCheckout(global.db, { repoKey: boundRepo, path: boundCwd });
     await mapWorkspace(global.db, { repoKey: boundRepo, workspaceId: "bound-workspace", path: boundCwd });
     catalogReplica(global.db, boundKey, db);

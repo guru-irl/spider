@@ -1,3 +1,4 @@
+import { assertLedgerArrival, LedgerRefusal } from "./ledger-gate";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
@@ -34,7 +35,7 @@ import { createLocalExactHc, resolveParticipantPi } from "../launcher";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
 import { createLocalStop, isAuxiliaryTerminalKind, queueStopMode, readinessDeadline, terminalMayOwnSession, type ReadinessDeadline } from "./local-stop";
 import { MoveRefusal } from "./logical-path";
-import { finalizeContextArrival, isBusyArrivalRead, verifyInstalledArrivalStores } from "./transfer";
+import { finalizeContextArrival, isBusyArrivalRead, readArrivalThrough, verifyInstalledArrivalStores } from "./transfer";
 import type { StopMode, StopObservation } from "./session-stop-types";
 import { relocateStopCheckFailed } from "../journal";
 import { requestSessionControl } from "../session-socket";
@@ -637,6 +638,7 @@ interface ContextStop {
 }
 
 export interface LocalRuntime extends SessionMachinePorts, ArrivalFinalizer {
+  activate(home: RunningHome, placement: SessionPlacement, options?: { afterAuthoritativeSync: true }): Promise<V0Result<void>>;
   start(home: RunningHome, placement: SessionPlacement, options?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>>;
   confirm(home: RunningHome, placement: SessionPlacement, exact?: true, admitted?: true): Promise<V0Result<{terminal:string}>>;
   owner(id: SessionId, placement?: SessionPlacement): Promise<SessionOwner>;
@@ -661,7 +663,8 @@ function arrivalRead<T>(read: () => T): T {
   catch (error) {
     if (isBusyArrivalRead(error)) throw new BusyArrivalRead("The linked project or repo is busy.");
     if (error instanceof MoveRefusal) throw error;
-    throw new MoveRefusal("destination-copy-missing", "The installed context could not be verified.");
+    const detail = error instanceof LedgerRefusal ? error.refusal.message : errorDiagnostic(error).message;
+    throw new MoveRefusal("destination-copy-missing", `The installed context could not be verified: ${detail}`);
   }
 }
 
@@ -743,6 +746,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           if (timeExpired(time)) break;
           return await attempt(time);
         } catch (error) {
+          if (error instanceof LedgerRefusal) return { ok: false, refusal: error.refusal };
           if (error instanceof MoveRefusal) return refusal(error.code as V0RefusalCode, error.message);
           if (error instanceof SessionNoteError && !error.retryable)
             return refusal("install-failed", `The committed arrival note could not be verified (${error.code}).`,
@@ -842,7 +846,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     if (known && !isDeepStrictEqual(known, placement)) throw new MoveRefusal("home-conflict", "The local launch differs from the saved context placement.");
     return readLocalArrival(options.journal, home, placement, convertedLegacyArrival(options.globalDb, home, placement));
   }
-  function proveContextStoreOrigin(placement: PlacementV1, pendingRow?: (file: string) => void, activeEpoch?: number): boolean {
+  function proveContextStoreOrigin(placement: PlacementV1, home: SettledHome, pendingRow?: (file: string) => void, activeEpoch?: number): boolean {
     const { sessionId, historyMachine } = placement;
     const { links } = contextStoreLinks(placement, options, 0);
     const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs: 0 }));
@@ -854,6 +858,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       }
       if (origin !== historyMachine) throw new MoveRefusal("home-conflict",
         `Session ${sessionId} has a different origin in the linked project: expected ${historyMachine}, found ${origin}.`);
+      assertLedgerArrival(options.globalDb, db, options.config.hubMachineId, home);
       return activeEpoch !== undefined && Boolean(db.prepare("SELECT 1 FROM roam_sessions WHERE session_id=? AND epoch=? AND state='active'")
         .get(sessionId, activeEpoch));
     } finally { db.close(); }
@@ -866,12 +871,31 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       if (arrival?.finalized === false)
         throw new MoveRefusal("start-pending", "The committed arrival note is pending. Finish it with spider roam start or relocate.");
       const firstRunningEpoch = arrival && arrival.installed.arrival.epoch + (arrival.plan.source.state === "stopped" ? 1 : 0);
+      if (stage && arrival && !arrival.installed.proof.startupRows && home.epoch === firstRunningEpoch) {
+        // Once this epoch is active, Pi can reopen through a remapped repo.
+        // Keep the project pinned and check its current origin and Ledger proof.
+        if (stage === "activate" && proveContextStoreOrigin(placement, home, pendingRow, home.epoch)) {
+          const { cursor: _cursor, ...project } = arrival.installed.proof.stores[0];
+          const { links } = contextStoreLinks(placement, options, 0);
+          if (!isDeepStrictEqual(links[0], project))
+            throw new MoveRefusal("home-conflict", "The installed project changed after activation.");
+          for (const [i, { cursor }] of arrival.installed.proof.stores.entries()) {
+            const db = openLinkedStore(options.globalDb, links[i], file => openDbReadOnly(file, { busyTimeoutMs: 0 }));
+            try {
+              if (readArrivalThrough(db, cursor) === undefined)
+                throw new MoveRefusal("home-conflict", "The installed cursor no longer covers the arrival.");
+            } finally { db.close(); }
+          }
+          return;
+        }
+        verifyInstalledArrivalStores(arrival.plan, arrival.installed, home, options);
+      }
       if (!stage || !arrival?.installed.proof.startupRows || home.epoch !== firstRunningEpoch) {
-        proveContextStoreOrigin(placement, pendingRow);
+        proveContextStoreOrigin(placement, home, pendingRow);
         return;
       }
       assertPinnedMoveLinks(arrival.plan, "destination", options);
-      const active = proveContextStoreOrigin(placement, pendingRow, stage === "activate" ? home.epoch : undefined);
+      const active = proveContextStoreOrigin(placement, home, pendingRow, stage === "activate" ? home.epoch : undefined);
       // Pi can repeat activation after the active epoch was granted. A later
       // spawn can also follow legitimate edits once the first guard ran.
       if (active || arrival.startupSpawnProved) return;
@@ -885,7 +909,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       return await withContextReadiness(home, async time => {
         const arrival = arrivalRead(() => contextArrival(home, placement));
         if (arrival) {
-          if (arrival.finalized) arrivalRead(() => proveContextStoreOrigin(placement));
+          if (arrival.finalized) arrivalRead(() => proveContextStoreOrigin(placement, home));
           else {
             try { await finalizeContextArrival(arrival.plan, arrival.installed, home, options, time); }
             catch (error) {
@@ -942,10 +966,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
 
     // Replication can commit the running home before the checkout's worktree row.
     // Never use a pending batch or an unmapped replica as startup evidence.
-    let row: {origin_machine:string}|undefined;
+    let row: {origin_machine:string;parent_session_id:string|null}|undefined;
     try {
       const db = openRoamPathReadOnly(file,path => openDbReadOnly(path,{busyTimeoutMs:pendingCheckout ? 0 : 1_000}));
-      try { row = db?.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(home.sessionId) as typeof row; }
+      try { row = db?.prepare("SELECT origin_machine, parent_session_id FROM sessions WHERE id=?").get(home.sessionId) as typeof row; }
       finally { db?.close(); }
     } catch (error) {
       const code = (error as {code?:unknown}|null)?.code;
@@ -959,6 +983,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       pendingCheckout?.(file);
       return refusal("start-pending","The session data has not arrived in the destination checkout yet.",retry);
     }
+    if (row.parent_session_id !== null) return refusal("home-conflict",
+      `Session ${home.sessionId} is not a root session in this checkout.`,doctor);
     if (row.origin_machine !== expected.historyMachine) return refusal("home-conflict",
       `Session ${home.sessionId} has a different origin in this checkout: expected ${expected.historyMachine}, found ${row.origin_machine}.`,
       "This checkout needs manual repair. Run spider roam doctor on the destination for diagnostics before retrying.");
@@ -1070,7 +1096,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     try { return machineId === options.config.machineId && exactHome(await options.homes.read(home.sessionId),home) ? {ok:true,value:undefined} : refusal("sync-failed","The exact home is not present on the local machine."); }
     catch {return refusal("sync-failed","The local home cannot be read back.");}
   }
-  async function activate(home: RunningHome,placement: SessionPlacement): Promise<V0Result<void>> {
+  async function activate(home: RunningHome, placement: SessionPlacement, activation?: { afterAuthoritativeSync: true }): Promise<V0Result<void>> {
     async function apply(time?: ReadinessDeadline): Promise<V0Result<void>> {
       return withSessionState(home.sessionId,async()=>{
         parsePlacement(placement);
@@ -1086,6 +1112,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         try { for(const key of placement.stores) if(key.startsWith("worktree:")) {
           await checkHome();
           const db=stores.openStore(key).db;
+          assertLedgerArrival(options.globalDb, db, options.config.hubMachineId, home,
+            placement.version === 1 || activation?.afterAuthoritativeSync ? "arrival" : "legacy-activation");
           const old=db.prepare("SELECT epoch FROM roam_sessions WHERE session_id=?").get(home.sessionId) as {epoch:number}|undefined;
           if(old && old.epoch>home.epoch) return refusal("home-conflict","The local membership has a newer epoch.");
           db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,'active') ON CONFLICT(session_id) DO UPDATE SET epoch=excluded.epoch,state='active'").run(home.sessionId,home.epoch);
@@ -1098,7 +1126,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       }, time?.signal, time?.remaining());
     }
     try { return await (placement.version === 1 ? withContextReadiness(home, apply) : apply()); }
-    catch (error) {return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("install-failed","Local capture membership could not be activated.");}
+    catch (error) {
+      if (error instanceof LedgerRefusal) return { ok: false, refusal: error.refusal };
+      return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("install-failed","Local capture membership could not be activated.");
+    }
   }
   async function freezeStoppedPlacement(home: StoppedHome, placement: SessionPlacement, moving?: MovingHome): Promise<V0Result<void>> {
     const conflict = () => refusal("home-conflict", "The local home does not authorize this stopped placement.");

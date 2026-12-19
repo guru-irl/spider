@@ -1,18 +1,8 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import {
-  GLOBAL_SCHEMA,
-  installLedgerSchema,
-  openDb,
-  resolveProjectReadOnlyIn,
-  WORKTREE_SCHEMA,
-  type Db,
-  installLedgerPublicationSchema,
-  installLedgerReviewSchema,
-  installLedgerSnapshotSchema,
-} from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { SessionId } from "../../../herdr/src/contracts.js";
 import { commitChange } from "@spider/ledger";
@@ -51,19 +41,13 @@ function fixture() {
   const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const globalDb = openDb(join(root, "catalog.db"));
   handles.push(globalDb);
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   const cwd = join(root, "selected");
   mkdirSync(cwd);
   const { dbPath } = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
   const db = openDb(dbPath);
   handles.push(db);
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", machine);
-  installLedgerSchema(db);
-  installLedgerReviewSchema(db);
-  installLedgerSnapshotSchema(db);
-  installLedgerPublicationSchema(db);
+  installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
   const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
     admission: { kind: "ordinary", home: null, blockers: [] } };

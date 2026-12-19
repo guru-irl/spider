@@ -11,14 +11,12 @@ import { dirname, join } from "node:path";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { afterAll, expect, it, onTestFinished, vi } from "vitest";
 import {
-  GLOBAL_SCHEMA,
   openDb,
   paths,
   resolveProjectReadOnlyIn,
   setGlobalDbPathForTests,
   type Db,
 } from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { LedgerArgs, ToolReply } from "@spider/ledger";
 import * as models from "@spider/models";
@@ -77,8 +75,7 @@ function fixture() {
     return db;
   }
   const globalDb = open(join(root, "catalog.db"));
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
   const db = open(project.dbPath);
   installLedgerDb(db, machine);

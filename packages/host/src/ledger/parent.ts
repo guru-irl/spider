@@ -1,5 +1,7 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SCHEMA_VERSION, openGlobal, type Db, type ProjectInfo } from "@spider/db-core";
+import { upgradeDiagnostic } from "@spider/db-core/roam/upgrade-diagnostic";
+import { LedgerUpgradeHold, type UpgradeHold } from "@spider/db-core/roam/upgrade-state";
 import { upsertSession } from "../hooks";
 import type { UsageSinkFactory } from "@spider/models";
 import { controlConfig } from "../control";
@@ -10,6 +12,7 @@ import { cwdOf, sessionIdOf } from "../session-context";
 import { openSessionHistoryDb, openSessionRunDb } from "../session-run-db";
 import { createLedgerAuthority, type LedgerGrant, type LedgerHostSession } from "./authority";
 import { createReportRuntime, type ReportRuntime } from "./report-runtime";
+import { createReportPreferences, type ReportPreferenceStore } from "./report-preferences";
 import { createLedgerRunRuntime, type LedgerRunRuntime } from "./run-runtime";
 
 interface Stores { db: Db; globalDb: Db; project: ProjectInfo }
@@ -19,19 +22,23 @@ interface Activation extends Stores {
   cwd: string;
   lifetime: AbortController;
   reports?: ReportRuntime;
+  preferences?: ReportPreferenceStore;
   owner?: LedgerGrant["owner"];
 }
 export interface ParentLedgerPorts {
   open?(cwd: string, sessionId: string): Stores | undefined;
   schedule?(task: () => void): void;
   usage?(sessionId: string): UsageSinkFactory;
+  appendEntry?: ExtensionAPI["appendEntry"];
 }
 
 export interface ParentLedger {
   current(): LedgerGrant | undefined;
   readonly runs: LedgerRunRuntime;
   readonly project: ProjectInfo | undefined;
+  readonly reportTable: boolean;
   matches(ctx: unknown): boolean;
+  hold(ctx: unknown): string | undefined;
   status(ctx: unknown, args: SpiderArgs, toolCallId: string): ReturnType<ReportRuntime["status"]> | undefined;
   refresh(): Promise<void>;
   recover(): void | Promise<void>;
@@ -71,6 +78,33 @@ export function createParentLedger(
   let startReason: string | null = null;
   let generation = 0;
   let draining: Promise<void> | undefined;
+  let bindingHold: UpgradeHold | undefined;
+  let held: { session: string; cwd: string; message: string; warned: boolean } | undefined;
+
+  function recordHold(ctx: ExtensionContext, source: UpgradeHold, db?: Db) {
+    const session = sessionIdOf(ctx), cwd = cwdOf(ctx);
+    if (!session || !cwd) return;
+    let detail: UpgradeHold | undefined;
+    try { detail = db && upgradeDiagnostic(db, session)[0]; } catch { /* Explain the unavailable evidence below. */ }
+    const safe = (value: string) => /^[a-z0-9_.:-]{1,256}$/i.test(value) ? value : "unknown";
+    const machine = safe(detail?.machine ?? source.machine), store = safe(detail?.store ?? source.store);
+    // Only the diagnostic's fixed descriptions are displayable; an arbitrary
+    // error or database record can contain a path or private work text.
+    const needs = detail?.needs ?? "Verify the local upgrade proof and required receipts.";
+    const message = `Ledger held for parent on ${machine} (${store}). ${needs} Run spider roam doctor.`;
+    const warned = held?.session === session && held.cwd === cwd && held.warned;
+    held = { session, cwd, message, warned };
+    if (ctx.hasUI && !warned) {
+      try { ctx.ui.notify(message, "warning"); held.warned = true; } catch { /* Retry when a UI is available. */ }
+    }
+  }
+  function hold(ctx: unknown): string | undefined {
+    try {
+      const live = context();
+      return held && live && sessionIdOf(ctx) === held.session && cwdOf(ctx) === held.cwd &&
+        sessionIdOf(live) === held.session && cwdOf(live) === held.cwd ? held.message : undefined;
+    } catch { return; }
+  }
 
   function matches(ctx: unknown): boolean {
     try {
@@ -83,14 +117,16 @@ export function createParentLedger(
     const { ctx, db, globalDb } = active;
     return { kind: "parent", ctx, admission, db, globalDb };
   }
-  const resolve = createLedgerAuthority(liveLedgerSession);
+  const resolve = createLedgerAuthority(liveLedgerSession, value => { bindingHold = value; });
   // The resolver can issue a new owner after a transient failure. Never let
   // writes resume on a pair whose milestone binding was already revoked.
   function current(): LedgerGrant | undefined {
     const pair = active;
+    bindingHold = undefined;
     const grant = resolve();
     if (!pair) return;
     if (!grant || (pair.owner && pair.owner !== grant.owner)) {
+      if (bindingHold) recordHold(pair.ctx, bindingHold, pair.db);
       pair.lifetime.abort();
       return;
     }
@@ -133,8 +169,16 @@ export function createParentLedger(
       active = { ...stores, ctx, sessionId, cwd, lifetime: new AbortController() };
       stores = undefined;
       if (!current()) { retire(); return; }
+      held = undefined;
       const { project, lifetime } = active;
+      if (ports.appendEntry) active.preferences = createReportPreferences({ appendEntry: ports.appendEntry }, ctx);
       active.reports = createReportRuntime(current, {
+        preferences: active.preferences,
+        warnInstructionsOmitted() {
+          if (ctx.hasUI && !lifetime.signal.aborted && matches(ctx)) {
+            ctx.ui.notify("Part of this report had no room for your writing instructions. All required facts were kept.", "warning");
+          }
+        },
         historyDbPath: historyPath(cwd, sessionId), signal: lifetime.signal,
         registry: () => ctx.modelRegistry, config: () => controlConfig("get", project),
         usage: ports.usage?.(sessionId), maxTurns: 64, timeoutMs: 120_000,
@@ -145,7 +189,10 @@ export function createParentLedger(
         lifetime.signal.addEventListener("abort", onBindingChange, { once: true });
         onBindingChange();
       }
-    } catch { await retire(); } // Unavailable storage must not stop ordinary work.
+    } catch (error) {
+      if (error instanceof LedgerUpgradeHold) recordHold(ctx, error.hold, stores?.db);
+      await retire(); // Unavailable storage must not stop ordinary work.
+    }
     finally { close(stores); }
   }
   function recover() {
@@ -153,14 +200,15 @@ export function createParentLedger(
     runs.recover();
   }
   return {
-    current, runs, matches, refresh, recover,
+    current, runs, matches, hold, refresh, recover,
     status(ctx, args, toolCallId) {
       if (!active || !matches(ctx)) return;
       return active.reports?.status(args, { sessionId: active.sessionId, toolCallId });
     },
     get project() { return active?.project; },
+    get reportTable() { return active?.preferences?.read().table ?? false; },
     pause() { paused = true; return retire(); },
     resume(reason) { if (reason !== undefined) startReason = reason; paused = false; return refresh(); },
-    dispose() { disposed = true; const pending = retire(); runs.dispose(); return pending; },
+    dispose() { disposed = true; held = undefined; const pending = retire(); runs.dispose(); return pending; },
   };
 }

@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { storeScope } from "@spider/db-core/roam/codec";
+import { assertBoundUpgrade, LedgerUpgradeHold, readBinding, type UpgradeHold } from "@spider/db-core/roam/upgrade-state";
 import { roamStorePath } from "@spider/db-core/roam/reads";
 import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import type { StoreKey } from "@spider/db-core/roam/types";
@@ -87,6 +88,7 @@ interface Binding {
   db: Db;
   globalDb: Db;
   owner: Owner;
+  generation: string | undefined;
   snapshot?: string;
   indexRevision: number;
 }
@@ -95,7 +97,8 @@ interface Binding {
 let nextRevision = 0;
 
 /** Keep one resolver for the host lifetime. Borrow existing handles only. */
-export function createLedgerAuthority(session: () => LedgerHostSession | undefined): () => LedgerGrant | undefined {
+export function createLedgerAuthority(session: () => LedgerHostSession | undefined,
+  onHold?: (hold: UpgradeHold) => void): () => LedgerGrant | undefined {
   let active: Binding | undefined;
   const files = new WeakMap<Db, string>();
   function stillBound(db: Db): boolean {
@@ -111,16 +114,29 @@ export function createLedgerAuthority(session: () => LedgerHostSession | undefin
     if (host?.kind !== "parent" || process.env.PI_SUBAGENT_CHILD === "1" || !ordinaryWorkAllowed(host.admission)) return;
     const { db, globalDb } = host;
     if (db.raw.readonly || globalDb.raw.inTransaction || !stillBound(db) || !stillBound(globalDb)) return;
-    const owner = globalDb.raw.transaction(() => resolveOwner(host)).deferred();
-    if (!owner) return;
-    assertOwner(db, owner);
-    if (active?.db === db && active.globalDb === globalDb && isDeepStrictEqual(active.owner, owner)) return active;
-    return { db, globalDb, owner: Object.freeze(owner), indexRevision: 0 };
+    const inspect = () => globalDb.raw.transaction(() => {
+      const sessionId = sessionIdOf(host.ctx);
+      if (!sessionId) return;
+      assertBoundUpgrade(globalDb, db, sessionId);
+      const owner = resolveOwner(host);
+      if (!owner) return;
+      assertOwner(db, owner);
+      // A matched pair can be replaced by another valid generation without
+      // changing the session, owner, or home epoch. Retire old prepared writes.
+      const generation = readBinding(db)?.generation;
+      if (active?.db === db && active.globalDb === globalDb && active.generation === generation &&
+          isDeepStrictEqual(active.owner, owner)) return active;
+      return { db, globalDb, owner: Object.freeze(owner), generation, indexRevision: 0 };
+    }).deferred();
+    return db.raw.inTransaction ? inspect() : db.raw.transaction(inspect).deferred();
   }
 
   function recheck(): Binding | undefined {
     try { active = verified(); }
-    catch { active = undefined; }
+    catch (error) {
+      active = undefined;
+      if (error instanceof LedgerUpgradeHold) onHold?.(error.hold);
+    }
     return active;
   }
 

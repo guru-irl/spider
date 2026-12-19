@@ -2,17 +2,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Component, type TUI } from "@earendil-works/pi-tui";
-import {
-  GLOBAL_SCHEMA,
-  installLedgerSchema,
-  openDb,
-  resolveProjectReadOnlyIn,
-  WORKTREE_SCHEMA,
-  type Db,
-  installLedgerPublicationSchema,
-  installLedgerReviewSchema,
-} from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { commitChange } from "@spider/ledger";
@@ -39,18 +30,13 @@ function fixture() {
   for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) vi.stubEnv(key, undefined);
   const open = (file: string) => { const db = openDb(file); handles.push(db); return db; };
   const globalDb = open(join(root, "catalog.db"));
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", machine);
+  installLedgerDb(globalDb, machine, "global");
   const cwd = join(root, "project");
   mkdirSync(cwd);
   const selected = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
   const db = open(selected.dbPath);
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", machine);
+  installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?),('other',1,?)").run(machine, machine);
-  installLedgerSchema(db);
-  installLedgerReviewSchema(db);
-  installLedgerPublicationSchema(db);
   let session = "parent";
   const host: LedgerHostSession = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => session } }, db, globalDb,
     admission: { kind: "ordinary", home: null, blockers: [] } };

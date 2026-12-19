@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { GLOBAL_SCHEMA, installLedgerReviewSchema, installLedgerSchema, openDb, resolveProjectReadOnlyIn, WORKTREE_SCHEMA, type Db } from "@spider/db-core";
-import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import {
   bindReportMilestones, commitPreparedAdd, makeLedger, prepareAdd,
@@ -41,18 +41,14 @@ it("delivers milestones from a real host grant through the workspace entry point
     return db;
   };
   const globalDb = open(join(root, "catalog.db"));
-  globalDb.exec(GLOBAL_SCHEMA);
-  addRoamSchema(globalDb, "global", "local");
+  installLedgerDb(globalDb, "local", "global");
   const cwd = join(root, "project");
   mkdirSync(cwd);
   const selected = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
   expect(selected.projectKey).toBe(cwd);
   expect(selected.dbPath).toBe(join(cwd, ".spider", "project.db"));
   const db = open(selected.dbPath);
-  db.exec(WORKTREE_SCHEMA);
-  addRoamSchema(db, "worktree", "local");
-  installLedgerSchema(db);
-  installLedgerReviewSchema(db);
+  installLedgerDb(db, "local");
   db.exec("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,'local')");
   const host: LedgerHostSession = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
     db, globalDb, admission: { kind: "ordinary", home: null, blockers: [] } };

@@ -11,6 +11,7 @@ import {
 import type { ActionCtx, SpiderArgs } from "../dispatch";
 import { reportIsStale } from "./summary";
 import type { LedgerGrant } from "./authority";
+import { parsePreferencePatch, type ReportPreferenceStore } from "./report-preferences";
 import type { ParentDraft, ReportFlow } from "./report-flow";
 
 type StatusHandler = (args: SpiderArgs, ctx: Pick<ActionCtx, "sessionId" | "toolCallId">) => Reply;
@@ -22,7 +23,7 @@ function failure(text: string): Reply {
 
 function render(page: Page): Reply {
   // Pi reads `text`, not details. Reserve room for dates and freshness on
-  // all five rows and the final toToolResult envelope. Keep fragments intact.
+  // all five rows, the optional omission warning and the tool envelope.
   const { details, content, isError } = fitReply(page, 8192 - 1024);
   if (isError) return failure(content[0].text);
   const lines = details.rows.map(({ id, text, info }) =>
@@ -91,7 +92,9 @@ function directDraft(args: SpiderArgs): ParentDraft {
 
 /** Bind once per parent activation with its original flow. Resolve a fresh
  * reader on every call so an index change invalidates outstanding cursors. */
-export function makeStatusAction(activation: LedgerGrant, current: () => LedgerGrant | undefined, flow: ReportFlow): StatusHandler {
+export function makeStatusAction(
+  activation: LedgerGrant, current: () => LedgerGrant | undefined, flow: ReportFlow, preferences?: ReportPreferenceStore,
+): StatusHandler {
   return (args, ctx) => {
     try {
       const grant = current();
@@ -101,9 +104,23 @@ export function makeStatusAction(activation: LedgerGrant, current: () => LedgerG
       const { db, reader, owner } = grant;
       const { op, cursor } = args;
       if (args.action !== "status" || (cursor !== undefined && !nonempty(cursor))) return failure("Invalid status request.");
+      if (op === "preferences") {
+        if (!preferences) return failure("Status preferences unavailable.");
+        const patch = parsePreferencePatch(args);
+        if (!patch) return failure("Invalid status preferences.");
+        if (patch.instructions === undefined && patch.table === undefined) {
+          const known = preferences.readKnown();
+          if (!known) return failure("Cannot read status preferences. Check session access and history.");
+          return { text: JSON.stringify(known), details: { rows: [] } };
+        }
+        if (!nonempty(ctx.toolCallId)) return failure("Missing call identity.");
+        activation.assertCanWrite();
+        preferences.update(patch);
+        return { text: "Status preferences saved for this session.", details: { rows: [] } };
+      }
       if (op === "history" && only(args, "action", "op", "cursor")) return render(readReportHistory(db, reader, cursor));
       if (op === "view" && only(args, "action", "op", "cursor", "version", "reportId", "sectionId")) {
-        return render(readReport(db, reader, selector(args), cursor));
+        return render(readReport(db, reader, selector(args), cursor, preferences?.read().table));
       }
       if (!nonempty(ctx.toolCallId) || !(op === "set" || (op === "refresh" && only(args, "action", "op")))) {
         return failure("Invalid status operation or missing call identity.");
@@ -120,6 +137,7 @@ export function makeStatusAction(activation: LedgerGrant, current: () => LedgerG
       return { text: requested ? "Report requested. Use status view to check the result." : "No new report requested.",
         details: { rows: [], requested } };
     } catch {
+      if (args.op === "preferences") return failure("Cannot confirm status preferences. Check session access and history.");
       return failure(args.op === "set" ? "Cannot request report. Check access, ownerRevision, overview and explicit evidence IDs in parts."
         : "Cannot access status. Check the request and current session.");
     }

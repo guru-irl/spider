@@ -1,3 +1,4 @@
+import { dispatchPeers } from "./peer-policy";
 import { hostingWarningDiagnostic, readHostingWarnings, validHostingWarnings } from "./hosting-warning";
 import { parseSourceCleanup } from "./move";
 import { verifiedHistoricalProvision } from "./journal";
@@ -85,7 +86,7 @@ function localMachine(config: RoamConfig): ConsumerMachine {
   return { machineId: config.machineId, label: "local machine", peer: null, role: config.role };
 }
 function enrolledMachines(config: RoamConfig): ConsumerMachine[] {
-  return [localMachine(config), ...config.peers.map((peer): ConsumerMachine => ({
+  return [localMachine(config), ...dispatchPeers(config).map((peer): ConsumerMachine => ({
     machineId: peer.machineId, label: peer.alias, peer, role: peer.machineId === config.hubMachineId ? "hub" : "box",
   }))];
 }

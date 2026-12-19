@@ -1,0 +1,531 @@
+import { createHash, randomUUID } from "node:crypto";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { join } from "node:path";
+import { revokeMachine } from "../revocation";
+import { openDb, type Db } from "@spider/db-core";
+import { putPlan, readAck, readBinding, readRelease, readRoot, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
+import { canonicalScopedJson, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
+import type { Completion, Cut, Pin, Plan, Sha } from "@spider/db-core/roam/upgrade-contracts";
+import type { JsonObject } from "@spider/db-core/roam/types";
+import { handleAgentOperation } from "../agent";
+import { homeHistory } from "@spider/db-core/roam/upgrade-history";
+import { ledgerMoveCut } from "../relocate/ledger-gate";
+import { assertReleased } from "../ledger-upgrade-sync";
+import type { Operation, Transport } from "../contracts";
+import type { ProofStep } from "../ledger-upgrade-contracts";
+import { loadPeerState } from "../peer-state";
+import { createHomeStore } from "../relocate/home";
+import { createV0SyncTransport, dispatchRelocateAgent, parseAgentRequest } from "../relocate/remote";
+import * as staging from "../staging";
+import { createSync } from "../sync";
+import { BOX, BOX2, HUB, network } from "./sync-fixture";
+
+// Corruptions and simulated histories are test data; keep admission, pin
+// checks and all persisted acknowledgement and release codecs real.
+function put(db: Db, parts: string[], value: unknown) {
+  const wrapped = ["root", "plan"].includes(parts[0]);
+  db.prepare("INSERT OR REPLACE INTO roam_ledger_upgrade VALUES (?,?)")
+    .run(canonicalScopedJson(parts), canonicalScopedJson(wrapped ? { version: 1, value } : value));
+  if (parts[0] === "root") {
+    const roots = db.prepare(`SELECT proof FROM roam_ledger_upgrade WHERE json_extract(k,'$[0]')='root' ORDER BY k`)
+      .pluck().all().map(encoded => JSON.parse(String(encoded)).value);
+    put(db, ["store"], { ...readUpgrade(db), roots: sha(canonicalScopedJson(roots)) });
+  }
+}
+const sha = (text: string) => createHash("sha256").update(text).digest("hex") as Sha;
+const manifest = sha("manifest"), generation = sha("generation");
+function pin(db: Db): Pin {
+  const { store, instance } = readScopedStoreIdentity(db);
+  return { machine: store.machineId, key: store.storeKey, stream: store.stream, instance };
+}
+function cut(holder: Pin): Cut { return { ...holder, through: 0, digest: sha(holder.stream) }; }
+function completion(home: Pin, root: string): Completion {
+  return { project: home.key, root, input: sha(root), home: cut(home), epoch: 1, history: { count: 1, sha256: sha("history") },
+    after: 0, through: 0, ids: [], count: 0, envelopes: [], rows: sha("[]"), result: sha(`result:${root}`) };
+}
+function install(db: Db, hub: Pin) {
+  const local = pin(db);
+  put(db, ["store"], { ...readUpgrade(db), ...local, kind: "upgrade", manifest, release: sha("release"), inventory: sha("inventory"),
+    backup: sha("backup"), dispositions: [], roots: sha("[]"), cut: cut(local) });
+  db.raw.transaction(() => saveBinding(db, { generation, hub: HUB, ...(local.machine !== HUB && { hubCut: cut(hub) }) })).immediate();
+}
+const globals = new WeakMap<Db, Db>();
+function fixture(machines = [BOX], deferUpgrade = false) {
+  const f = network(machines);
+  onTestFinished(() => { vi.restoreAllMocks(); f.close(); });
+  vi.spyOn(staging, "defaultStagingRoot").mockReturnValue(f.root);
+  const box = f.remotes.get(BOX)!, key = box.worktree.storeKey, db = box.worktree.db;
+  const globalDb = f.global.db, project = f.stores.openStore(key).db;
+  globals.set(project, globalDb); globals.set(db, globalDb);
+  const sender = pin(project), receiver = pin(db);
+  const plan: Plan = { hub: HUB, digest: generation, holders: [pin(globalDb), pin(box.global.db), sender, receiver] };
+  const upgrade = () => {
+    install(globalDb, pin(globalDb)); install(box.global.db, pin(globalDb)); install(db, sender); install(project, sender);
+    globalDb.raw.transaction(() => putPlan(globalDb, plan)).immediate();
+  };
+  if (!deferUpgrade) upgrade();
+  const step = (results: Completion[] = []): ProofStep => ({ kind: "expect", version: 1, operation: randomUUID(),
+    sender, receiver, manifest, generation, results });
+  const op = (request: ProofStep): Operation => ({ id: request.operation, machineId: BOX, kind: "ledger-proof", expectedEpoch: null,
+    args: { storeKey: key, step: request } as unknown as JsonObject });
+  const sync = (transport = f.transport) => createSync({ ...f, globalDb, stagingRoot: f.root, transport });
+  return { f, box, key, db, project, globalDb, plan, sender, receiver, step, op, sync, upgrade };
+}
+
+it("one exchange per store: v0 carries every home in one hub offer", async () => {
+  const { f, db, receiver, step, op, key } = fixture();
+  const homes = ["a", "b", "c"].map(root => completion(receiver, root));
+  for (const value of homes) put(db, ["root", key, value.root], { kind: "home", value, mapping: [] });
+  const bridge: Transport = { ...f.transport, async exec(peer, argv, options) {
+    expect(argv).toEqual(["roam", "agent", "--v0"]);
+    const request = JSON.parse(options.stdin!.toString());
+    expect(request.kind).toBe("data");
+    const bytes = await f.transport.exec(peer, ["roam", "agent", JSON.stringify(request.operation)], options);
+    return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, outcome: JSON.parse(bytes.toString()) } }));
+  } };
+  const transport = createV0SyncTransport(bridge), peer = await transport.resolve(f.peers[0]);
+  const request = op(step()), argv = ["roam", "agent", JSON.stringify(request)];
+  const options = { timeoutMs: 1000, maxBytes: f.config.limits.replyBytes };
+  const bytes = await transport.exec(peer, argv, options);
+  expect(JSON.parse(bytes.toString())).toMatchObject({ code: 0, value: { kind: "expect", homes } });
+  await expect(transport.exec(peer, argv, { ...options, move: {} as never })).rejects.toThrow();
+  expect(f.calls).toHaveLength(1);
+});
+
+it("requires the real v0 workspace map before dispatching a proof offer", async () => {
+  const { f, box, db, key, receiver, step, op, sync } = fixture();
+  const { config, journal } = box.ports, { limits } = config;
+  const globalDb = box.global.db, root = box.global.root;
+  const git = { journal, limits, scratch: root, worktreeCommand: null, async run(): Promise<never> { throw new Error("Unexpected git"); } };
+  const control = { root, globalDb, config, journal, limits, clock: f.clock, transport: f.transport, sync: sync(), git,
+    homes: createHomeStore({ db: globalDb, hubMachineId: HUB, localMachineId: BOX }),
+    workspaceImport: { ...git, resolveCommonRepository: async () => null, lastExportedSnapshot: async () => null,
+      verifiedArtifactPath: async () => null } };
+  const value = completion(receiver, "a"); home(db, value);
+  const operation = op(step());
+  const dispatch = () => dispatchRelocateAgent(parseAgentRequest({ version: 1, kind: "data", operation }), control);
+  expect(await dispatch()).toMatchObject({ ok: false, refusal: { code: "repo-unmapped" } });
+  const [, repo, workspace] = key.split(":");
+  globalDb.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run(repo, workspace, box.worktree.root);
+  expect(await dispatch()).toMatchObject({ ok: true, value: { version: 1, outcome: { code: 0, value: { kind: "expect", homes: [value] } } } });
+});
+
+it("does not send a proof when the enrolled route changes during the capability check", async () => {
+  const { f, key, step, sync } = fixture();
+  const service = sync();
+  const peer = f.peers[0];
+  f.hook(async (_peer, operation) => {
+    if (operation.kind === "inventory") f.peers[0] = { ...peer, alias: "replaced.invalid" };
+  });
+  await expect(service.exchangeSeed(peer, key, step())).rejects.toThrow();
+  expect(f.calls.map(c => c.operation.kind)).toEqual(["inventory"]);
+});
+
+it("negotiates the complete v0 proof frame in bytes before sending a mutation", async () => {
+  const { f, db, key, sender, box, step, op, sync } = fixture();
+  const value = completion(sender, "雪"); waiting(db, value);
+  const offer = step([value]);
+  const size = Buffer.byteLength(JSON.stringify({ version: 1, kind: "data", operation: op(offer) }));
+  const service = sync();
+  box.ports.config.limits = { ...box.ports.config.limits, replyBytes: size - 1 };
+  await expect(service.exchangeSeed(f.peers[0], key, offer)).rejects.toThrow(/size/i);
+  expect(f.calls.map(c => c.operation.kind)).toEqual(["inventory"]);
+  expect((await handleAgentOperation(op(offer), box.ports)).code).not.toBe(0);
+  expect(readRoot(db, key, value.root)).toMatchObject({ expected: null });
+  box.ports.config.limits.replyBytes = size;
+  await expect(service.exchangeSeed(f.peers[0], key, offer)).resolves.toMatchObject({ kind: "expect" });
+  expect(readRoot(db, key, value.root)).toMatchObject({ expected: value });
+});
+
+it("bounds the wrapped reply even when the expectation request is small", async () => {
+  const { db, receiver, box, step, op } = fixture();
+  home(db, completion(receiver, "home"));
+  const operation = op(step());
+  const result = await handleAgentOperation(operation, box.ports);
+  expect(result.code).toBe(0);
+  const size = Buffer.byteLength(JSON.stringify({ ok: true, value: { version: 1, outcome: result } }));
+  box.ports.config.limits = { ...box.ports.config.limits, replyBytes: size - 1 };
+  expect((await handleAgentOperation(operation, box.ports)).code).not.toBe(0);
+  box.ports.config.limits.replyBytes = size;
+  expect(await handleAgentOperation(operation, box.ports)).toEqual(result);
+});
+
+it("binds expectations to the hub, operation, file, stream, epoch and size before writing", async () => {
+  const { db, key, sender, receiver, box, step, op } = fixture();
+  const value = completion(sender, "a");
+  const { root, project, input, home, history, epoch } = value;
+  put(db, ["root", key, root], { kind: "waiting", origin: { root, project, input, home, history, epoch }, expected: null });
+  for (const patch of [{ sender: { ...sender, machine: BOX2 } }, { receiver: { ...receiver, stream: sender.stream } },
+    { receiver: { ...receiver, key: "global" } }, { receiver: { ...receiver, instance: sender.instance } },
+    { generation: sha("other") }, { version: 2 }, { results: [{ ...value, epoch: 2 }] }, { results: [{ ...value, text: "private" }] },
+    { results: [{ ...value, root: "a".repeat(box.ports.config.limits.replyBytes) }] }, { operation: randomUUID() }]) {
+    const request = op(step([value])); Object.assign(request.args.step as object, patch);
+    expect((await handleAgentOperation(request, box.ports)).code).not.toBe(0);
+  }
+  expect(readRoot(db, key, root)).toMatchObject({ expected: null });
+  expect((await handleAgentOperation(op(step([value])), box.ports)).code).toBe(0);
+  expect(readRoot(db, key, root)).toMatchObject({ expected: value });
+});
+
+it("omits unplanned peers before manual, automatic and inventory contacts", async () => {
+  const { f, sync } = fixture([BOX, BOX2]);
+  const service = sync();
+  expect(await service.sync(BOX2)).toMatchObject([{ code: 1 }]);
+  expect(f.calls).toEqual([]);
+  service.start(); service.requestPeerSync(BOX2);
+  for (const t of [...f.timers]) if (!t.cancelled) t.fn();
+  await service.drain(); service.stop();
+  expect(new Set(f.calls.map(call => call.machine))).toEqual(new Set([BOX]));
+});
+
+it("requires fresh capability and revocation checks before an offer", async () => {
+  const { f, globalDb, key, step } = fixture();
+  const revocationDb = openDb(join(f.global.root, "roam", "journal.db"));
+  onTestFinished(() => revocationDb.close());
+  const service = createSync({ ...f, globalDb, revocationDb, stagingRoot: f.root });
+  const exchange = () => service.exchangeSeed(f.peers[0], key, step());
+  expect(typeof service.exchangeSeed).toBe("function");
+  f.replyHook((_peer, op, bytes) => {
+    if (op.kind !== "inventory") return bytes;
+    const reply = JSON.parse(bytes.toString()); reply.value.ledgerProofV1 = 2;
+    return Buffer.from(JSON.stringify(reply));
+  });
+  await expect(exchange()).rejects.toThrow();
+  expect(f.calls.map(c => c.operation.kind)).toEqual(["inventory"]);
+  f.replyHook(null);
+  await expect(exchange()).resolves.toMatchObject({ kind: "expect", homes: [] });
+  revokeMachine(revocationDb, BOX);
+  await expect(exchange()).rejects.toThrow();
+  expect(f.calls.filter(c => c.operation.kind === "ledger-proof")).toHaveLength(1);
+});
+
+function waiting(db: Db, value: Completion) {
+  const { root, project, input, home, history, epoch } = value;
+  put(db, ["root", home.key, root], { kind: "waiting", origin: { root, project, input, home, history, epoch }, expected: null });
+}
+function home(db: Db, value: Completion) {
+  const globalDb = globals.get(db)!;
+  globalDb.prepare(`INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state)
+    VALUES (?,?,1,1,'running') ON CONFLICT(session_id) DO NOTHING`).run(value.root, value.home.machine);
+  value.history = homeHistory(globalDb, HUB, value.root);
+  const { result: _, ...body } = value;
+  value.result = sha(canonicalScopedJson(body));
+  const mapping = Array.from({ length: value.count }, (_, i) => ({ id: i + 1, session: value.root, uuid: `todo-${i}`,
+    digest: value.input, instance: value.home.instance, workId: `work-${i}`, number: i + 1 }));
+  put(db, ["root", value.home.key, value.root], { kind: "home", value, mapping });
+}
+function proof(op: Operation) { return op.kind === "ledger-proof" ? op.args.step as unknown as ProofStep : undefined; }
+function pair() {
+  const base = fixture([BOX, BOX2]);
+  const { f, key, globalDb, sender, plan } = base;
+  const second = f.remotes.get(BOX2)!;
+  second.worktree.db.prepare("UPDATE roam_meta SET store_key=?").run(key);
+  const other = second.worktree.db;
+  install(second.global.db, pin(globalDb)); install(other, sender);
+  put(globalDb, ["plan"], { ...plan, holders: [...plan.holders.slice(0, 2), pin(second.global.db), ...plan.holders.slice(2), pin(other)] });
+  return { ...base, other };
+}
+
+it("box home and second box: commits hub readback before forwarding and releases only the home", async () => {
+  const { f, db, project, other, globalDb, key, receiver, sync } = pair();
+  const value = completion(receiver, "box-home");
+  home(db, value); waiting(project, value); waiting(other, value);
+  const observations: string[] = [];
+  f.hook((peer, op) => {
+    const request = proof(op);
+    if (request?.kind === "expect" && peer.machineId === BOX2 && request.results.length && readAck(project, key, HUB))
+      observations.push("hub verified");
+    if (request?.kind === "release" && readRelease(globalDb, key, value.root)) observations.push("decision saved");
+  });
+  expect((await sync().sync()).filter(r => r.code)).toEqual([]);
+  expect(observations).toEqual(["hub verified", "decision saved"]);
+  for (const machine of [HUB, BOX, BOX2]) expect(readAck(globalDb, key, machine)!.entries)
+    .toEqual([{ root: value.root, result: value.result, kind: "verified", rows: sha("[]") }]);
+  const decision = assertReleased(globalDb, key, value.root);
+  expect(readRelease(db, key, value.root)).toEqual(decision);
+  expect(f.calls.filter(c => proof(c.operation)?.kind === "release").map(c => c.machine)).toEqual([BOX]);
+  expect(readRelease(other, key, value.root)).toBeUndefined();
+});
+
+it("missing holder blocks release even with an earlier successful inventory", async () => {
+  const { f, db, project, other, globalDb, key, receiver, sync } = pair();
+  const value = completion(receiver, "box-home");
+  home(db, value); waiting(project, value); waiting(other, value);
+  f.unavailable.add(BOX2);
+  const service = sync();
+  await service.sync();
+  expect(() => assertReleased(globalDb, key, value.root)).toThrow();
+  expect(f.calls.some(c => proof(c.operation)?.kind === "release")).toBe(false);
+  f.unavailable.clear();
+  await service.sync();
+  expect(readRelease(db, key, value.root)).toMatchObject({ result: value.result });
+});
+
+it("hub home counts once and releases a healthy sibling despite a held entry", async () => {
+  const { f, db, project, globalDb, key, sender, sync } = fixture();
+  for (const root of ["a", "b"]) {
+    const value = completion(sender, root); home(project, value); waiting(db, value);
+    if (root === "b") conflict(db, value);
+  }
+  await sync().sync();
+  expect(readRelease(project, key, "a")).toMatchObject({ root: "a", generation });
+  expect(() => assertReleased(globalDb, key, "b")).toThrow();
+  expect(f.calls.some(c => proof(c.operation)?.kind === "release")).toBe(false);
+  expect(f.calls.filter(c => proof(c.operation)?.kind === "verify")).toHaveLength(1);
+});
+
+it("rejects wrong directional cuts, forged receipts and stale journal identities", async () => {
+  const { f, db, sender, receiver, step, key, sync, project } = fixture();
+  const value = completion(receiver, "a"); home(db, value); waiting(project, value);
+  const service = sync();
+  const request: ProofStep = { ...step(), kind: "verify", results: [value], cuts: [cut(sender)] };
+  const verify = (s: ProofStep) => service.exchangeSeed(f.peers[0], key, s);
+  await expect(verify({ ...request, cuts: [cut(receiver)] })).rejects.toThrow();
+  await expect(verify(request)).resolves.toMatchObject({ kind: "verify", ack: { receiver: readScopedStoreIdentity(db) } });
+  f.replyHook((_peer, op, bytes) => {
+    if (proof(op)?.kind !== "verify") return bytes;
+    const reply = JSON.parse(bytes.toString()); reply.value.ack.entries[0].rows = sha("different");
+    return Buffer.from(JSON.stringify(reply));
+  });
+  await expect(verify({ ...request, operation: randomUUID() })).rejects.toThrow();
+  f.replyHook(null);
+  put(db, ["store"], { ...readUpgrade(db), binding: { ...readBinding(db), generation: sha("replacement") } });
+  await expect(verify(request)).rejects.toThrow();
+});
+
+it("lost reply and equal heads: returns the committed zero ack without exporting an empty batch", async () => {
+  const { f, db, project, key, receiver, sync, globalDb } = fixture();
+  const value = completion(receiver, "closed");
+  home(db, value); waiting(project, value);
+  f.seed(BOX, "ordinary");
+  const attempts: string[] = [];
+  f.replyHook((_peer, op, bytes) => {
+    if (proof(op)?.kind === "verify") {
+      attempts.push(op.id);
+      if (attempts.length === 1) return Buffer.from("lost");
+    }
+    return bytes;
+  });
+  const service = sync();
+  // Deliver the real assignment before measuring the equal-head replay.
+  await service.syncGlobal(f.peers[0]);
+  const first = await service.sync();
+  expect(first.some(r => r.code === 3)).toBe(true);
+  expect(project.prepare("SELECT name FROM sessions WHERE id='ordinary'").get()).toEqual({ name: "portable" });
+  expect(readRelease(globalDb, key, value.root)).toBeUndefined();
+  const committed = readAck(db, key, BOX)!;
+  expect(committed.entries).toEqual([{ root: value.root, result: value.result, kind: "verified", rows: sha("[]") }]);
+  const heads = () => [f.stores.head(key), f.remotes.get(BOX)!.stores.head(key)];
+  const before = heads(), offset = f.calls.length, exported = vi.spyOn(f.stores, "export");
+  expect((await service.sync()).filter(r => r.code)).toEqual([]);
+  expect(new Set(attempts).size).toBe(2);
+  expect(readAck(globalDb, key, BOX)).toEqual(committed);
+  expect(readRelease(db, key, value.root)).toMatchObject({ root: value.root });
+  expect(heads()).toEqual(before);
+  expect(f.calls.slice(offset).filter(c => ["import", "export"].includes(c.operation.kind))).toEqual([]);
+  expect(exported).not.toHaveBeenCalled();
+});
+
+it("accepts the seed writer's hex change IDs in order and rejects duplicates", async () => {
+  const { f, db, receiver, step, key, sync } = fixture();
+  const ids = [4, 1, 3, 2].map(n => String(n).padStart(32, "0"));
+  const value = { ...completion(receiver, "a"), count: 1, through: 4, ids, envelopes: ids.map(sha), rows: sha("one") };
+  home(db, value);
+  const service = sync();
+  await expect(service.exchangeSeed(f.peers[0], key, step())).resolves.toMatchObject({ homes: [{ ids }] });
+  home(db, { ...value, ids: [ids[0], ...ids.slice(0, 3)] });
+  await expect(service.exchangeSeed(f.peers[0], key, step())).rejects.toThrow();
+});
+
+it.each(["sealed", "first", "last", "empty"])("history-required: %s leaves the missing third slot and cursor untouched", async mode => {
+  const { f, db, project, key, receiver, sync, globalDb, upgrade } = fixture([BOX], true);
+  // Give the receiver a real two-slot receipt before freezing the third slot.
+  f.seed(BOX, "portable");
+  const service = sync();
+  expect((await service.sync()).filter(r => r.code)).toEqual([]);
+  expect(f.stores.cursor(key, BOX, receiver.stream)).toBe(2);
+  upgrade();
+  db.prepare("UPDATE sessions SET name=? WHERE id='portable'").run(mode);
+  db.prepare("UPDATE roam_changes SET schema_version=14 WHERE seq<=3").run();
+  const value = completion(receiver, "held");
+  value.home.through = value.after = value.through = 3;
+  if (mode !== "empty") {
+    value.count = 1; value.through = 7; value.ids = Array.from({ length: 4 }, () => randomUUID());
+    value.envelopes = value.ids.map(sha); value.rows = sha("one");
+    for (const id of value.ids) db.prepare("UPDATE sessions SET name=? WHERE id='portable'").run(id);
+  }
+  expect(f.remotes.get(BOX)!.stores.head(key).through).toBe(value.through);
+  put(db, ["store"], { ...readUpgrade(db), cut: value.home });
+  home(db, value); waiting(project, value);
+  const offset = f.calls.length;
+  expect(await service.sync()).toContainEqual(expect.objectContaining({ code: 1, reason: "history-required" }));
+  expect(f.calls.slice(offset).filter(c => c.operation.args.storeKey === key && c.operation.kind === "export")).toEqual([]);
+  expect(f.stores.cursor(key, BOX, receiver.stream)).toBe(2);
+  expect(readRelease(globalDb, key, value.root)).toBeUndefined();
+  expect(readAck(project, key, HUB)).toBeUndefined();
+});
+
+it("requires delivery receipts for a nonzero frozen prefix even when the cursor is current", async () => {
+  const { f, db, project, globalDb, key, receiver, sync } = fixture();
+  f.seed(BOX, "portable");
+  const service = sync();
+  expect((await service.sync()).filter(r => r.code)).toEqual([]);
+  const value = completion(receiver, "closed"); value.home.through = value.after = value.through = 2;
+  put(db, ["store"], { ...readUpgrade(db), cut: value.home });
+  home(db, value); waiting(project, value);
+  expect(f.stores.cursor(key, BOX, receiver.stream)).toBe(2);
+  project.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(BOX);
+  expect(await service.sync()).toContainEqual(expect.objectContaining({ reason: "history-required" }));
+  expect(readRelease(globalDb, key, value.root)).toBeUndefined();
+});
+
+it("refuses a missed downstream hub cut before zero clearance", async () => {
+  const { db, project, globalDb, key, sender, sync } = fixture();
+  const value = completion(sender, "closed"); value.home.through = value.after = value.through = 3;
+  put(db, ["store"], { ...readUpgrade(db), binding: { generation, hub: HUB, hubCut: value.home } });
+  put(project, ["store"], { ...readUpgrade(project), cut: value.home });
+  home(project, value); waiting(db, value);
+  expect(await sync().sync()).toContainEqual(expect.objectContaining({ reason: "history-required" }));
+  expect(readRelease(globalDb, key, value.root)).toBeUndefined();
+  expect(readAck(db, key, BOX)).toBeUndefined();
+});
+
+it("keeps ordinary peer observations and gathered evidence on a healthy planned pair", async () => {
+  const { f, globalDb, key, sync } = fixture();
+  expect((await sync().sync()).filter(r => r.code)).toEqual([]);
+  const state = loadPeerState(globalDb, BOX, f.config.limits.targetBatchBytes);
+  expect(state.pulled).toBe(true);
+  expect(state.gathered).toMatchObject({ global: true, [key]: true });
+  expect(state.observation?.lastSyncAt).toBe(f.clock.now());
+  expect(state.observation?.cursors.map(c => c.storeKey)).toEqual(["global", key]);
+});
+
+it("refuses a changed global pin before contacting the peer", async () => {
+  const { f, plan, globalDb, sync } = fixture();
+  put(globalDb, ["plan"], { ...plan, holders: plan.holders.map(p => p.machine === HUB && p.key === "global"
+    ? { ...p, instance: sha("old") } : p) });
+  expect(await sync().sync(BOX)).toMatchObject([{ code: 1 }]);
+  expect(f.calls).toEqual([]);
+});
+
+it("does not forward held hub results to another holder", async () => {
+  const { f, db, project, other, globalDb, key, receiver, sync } = pair();
+  const value = completion(receiver, "held");
+  home(db, value); waiting(project, value); waiting(other, value);
+  conflict(project, value);
+  await sync().sync();
+  expect(readAck(globalDb, key, HUB)).toMatchObject({ entries: [{ kind: "held" }] });
+  expect(f.calls.filter(c => c.machine === BOX2 && proof(c.operation)?.kind === "expect")).toEqual([]);
+  expect(readRelease(globalDb, key, value.root)).toBeUndefined();
+});
+
+it("rejects an unbound operation field and a changed global generation before journal replay", async () => {
+  const { box, op, step } = fixture();
+  const request = op(step());
+  expect((await handleAgentOperation({ ...request, move: {} } as Operation, box.ports)).code).not.toBe(0);
+  expect((await handleAgentOperation(request, box.ports)).code).toBe(0);
+  put(box.global.db, ["store"], { ...readUpgrade(box.global.db), binding: { ...readBinding(box.global.db), generation: sha("other") } });
+  expect((await handleAgentOperation(request, box.ports)).code).not.toBe(0);
+});
+
+function conflict(db: Db, value: Completion) {
+  const { key, machine: receiver, instance, stream } = pin(db);
+  db.prepare("INSERT INTO roam_ledger_upgrade VALUES (?,?)").run(
+    canonicalScopedJson(["conflict", key, receiver, value.root]), canonicalScopedJson({ version: 1, key, receiver,
+      instance, stream, generation, root: value.root, result: value.result, rows: value.rows,
+      presented: value.result, observed: sha("changed"), reason: "Changed rows" }));
+}
+
+it("rechecks a receiver conflict on a release replay even when the journal and receipt say verified", async () => {
+  const { f, db, project, key, receiver, step, sync, globalDb } = fixture();
+  const value = completion(receiver, "a"); home(db, value); waiting(project, value);
+  const service = sync();
+  expect((await service.sync()).filter(r => r.code)).toEqual([]);
+  const decision = assertReleased(globalDb, key, value.root);
+  const offer = step();
+  if (offer.kind !== "expect") throw new Error("Expected offer");
+  const { results: _results, ...context } = offer;
+  const request: ProofStep = { ...context, kind: "release", decisions: [decision] };
+  const release = () => service.exchangeSeed(f.peers[0], key, request);
+  await expect(release()).resolves.toMatchObject({ kind: "release", roots: [value.root] });
+  conflict(db, value);
+  await expect(release()).rejects.toThrow();
+  expect(readAck(db, key, BOX)!.entries[0].kind).toBe("verified");
+});
+
+it("reports a conflicting move observation without changing the saved receipt", async () => {
+  const { f, db, globalDb, project, box, key, sender, step, sync } = fixture();
+  const value = completion(sender, "a"); home(project, value); waiting(db, value);
+  const service = sync();
+  expect((await service.sync()).filter(r => r.code)).toEqual([]);
+  const original = readAck(db, key, BOX)!;
+  const fresh = ledgerMoveCut(globalDb, project, sender, value, value.history);
+  expect(ledgerMoveCut(box.global.db, db, sender, value, value.history).digest).toBe(fresh.digest);
+  const verify = () => service.exchangeSeed(f.peers[0], key, { ...step(), kind: "verify", results: [value], cuts: [fresh] });
+  await expect(verify()).resolves.toMatchObject({ kind: "verify", ack: { entries: [{ kind: "verified" }] } });
+  conflict(db, value);
+  await expect(verify()).resolves.toMatchObject({ kind: "verify", ack: { entries: [{ kind: "held", reason: "Changed rows" }] } });
+  expect(readAck(db, key, BOX)).toEqual(original);
+  conflict(project, value);
+  await expect(verify()).rejects.toThrow();
+});
+
+it("checks a fresh portable single-root cut without replacing the original store receipt", async () => {
+  const { f, box, globalDb, db, project, key, sender, step, sync } = fixture();
+  const value = completion(sender, "a");
+  for (const result of [value, completion(sender, "b")]) { home(project, result); waiting(db, result); }
+  const service = sync();
+  expect((await service.sync()).filter(r => r.code)).toEqual([]);
+  const original = readAck(db, key, BOX)!;
+  expect(original.entries).toHaveLength(2);
+  globalDb.exec("UPDATE session_homes SET state='stopped', epoch=2, updated_at=2 WHERE session_id='a'");
+  await service.syncGlobal(f.peers[0]);
+  const tip = homeHistory(globalDb, HUB, "a");
+  expect(tip.count).toBe(2);
+  for (let i = 0; i < 6; i++) f.seed(BOX, `unrelated-${i}`);
+  const fresh = ledgerMoveCut(globalDb, project, sender, value, tip);
+  const local = ledgerMoveCut(box.global.db, db, sender, value, tip);
+  expect([fresh.through, local.through]).toEqual([0, 12]);
+  expect(local.digest).toBe(fresh.digest);
+  const request: ProofStep = { ...step(), kind: "verify", results: [value], cuts: [fresh] };
+  const verify = () => service.exchangeSeed(f.peers[0], key, request);
+  await expect(verify()).resolves.toMatchObject({ kind: "verify", ack: { ...original, cuts: [fresh] } });
+  expect(readAck(db, key, BOX)).toEqual(original);
+  const tuple = JSON.stringify(["root", key, "a"]);
+  const saved = db.prepare("SELECT proof FROM roam_ledger_upgrade WHERE k=?").pluck().get(tuple);
+  db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(tuple);
+  await expect(verify()).rejects.toThrow();
+  db.prepare("INSERT INTO roam_ledger_upgrade VALUES (?,?)").run(tuple, saved);
+  db.exec("UPDATE roam_meta SET capture_enabled=0");
+  db.prepare("INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,'a',1,1)").run(key);
+  db.exec("UPDATE roam_meta SET capture_enabled=1");
+  await expect(verify()).rejects.toThrow();
+  expect(readAck(db, key, BOX)).toEqual(original);
+});
+
+it("rejects a foreign offer before recording a pending mutation", async () => {
+  const { box, step, op, sender } = fixture();
+  const request = op({ ...step(), sender: { ...sender, machine: BOX2 } });
+  expect((await handleAgentOperation(request, box.ports)).code).not.toBe(0);
+  expect(box.ports.journal.lookupOperation!(request.id)).toBeNull();
+  const valid = op(step());
+  expect((await handleAgentOperation(valid, box.ports)).code).toBe(0);
+  expect(box.ports.journal.lookupOperation!(valid.id)).toMatchObject({ state: "done" });
+});
+
+it("keeps omitted peers configured without failing a healthy automatic round", async () => {
+  const { f, sync } = fixture([BOX, BOX2]);
+  expect((await sync().syncBackground()).filter(r => r.code)).toEqual([]);
+  expect(f.config.peers.map(p => p.machineId)).toEqual([BOX, BOX2]);
+  expect(new Set(f.calls.map(c => c.machine))).toEqual(new Set([BOX]));
+});
+
+it("does not use an old peer inventory if the hub plan disappears", async () => {
+  const { f, globalDb, sync } = fixture();
+  const service = sync();
+  await service.sync();
+  const before = f.calls.length;
+  globalDb.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(JSON.stringify(["plan"]));
+  expect(await service.sync()).toContainEqual(expect.objectContaining({ code: 1 }));
+  expect(f.calls).toHaveLength(before);
+});

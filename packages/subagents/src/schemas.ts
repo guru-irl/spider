@@ -1,4 +1,6 @@
 import { Type, type Static, type TObject, type TString, type TOptional, type TInteger } from "typebox";
+import type { CheckedLaunch } from "./worker-policy";
+import type { ModelRequest } from "./model-resolve";
 
 export const MessageParams: TObject = Type.Object({
   to: Type.String({ description: "Target session name/id" }) as TString,
@@ -23,5 +25,5 @@ export const RunLedgerParams: TObject<{ id: TString; stepId: TString; expectedRe
 }, { additionalProperties: false });
 export type RunLedgerTarget = Static<typeof RunLedgerParams>;
 
-export interface PipelineStage { ledger?: RunLedgerTarget; agent: string; name?: string; role?: string; phase?: string; task?: string; as?: string; model?: string; thinking?: string; skill?: string; context?: "fresh" | "fork"; count?: number; wakeOn?: "done" | "accepted"; }
+export interface PipelineStage extends CheckedLaunch { ledger?: RunLedgerTarget; agent: string; profile?: ModelRequest["profile"]; name?: string; role?: string; phase?: string; task?: string; as?: string; model?: string; thinking?: string; skill?: string; context?: "fresh" | "fork"; count?: number; wakeOn?: "done" | "accepted"; }
 export interface RunPipelineArgs { pipeline: PipelineStage[]; handoff: "intercom" | "wait"; }

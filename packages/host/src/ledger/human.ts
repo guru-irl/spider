@@ -9,6 +9,7 @@ import { readPublishedStatus } from "../decisions/needs";
 import type { LedgerGrant } from "./authority";
 import { registerLedgerCommand, type LedgerCommand } from "./command";
 import { nextPauseDue } from "./summary";
+import { readOwned } from "./owner-read";
 import { mountLedgerStatusScreen, type StatusLifecycle, type StatusSelection, type StatusTarget } from "./status-screen";
 
 const bind = createCursors();
@@ -55,20 +56,20 @@ function retained(session: DecisionSession, grant: LedgerGrant, cursor?: string)
 }
 
 function publishedWork({ db, owner }: LedgerGrant, target: StatusTarget) {
-  return db.prepare(`SELECT 1 FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
+  return readOwned(db, owner, () => db.prepare(`SELECT 1 FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
     JOIN ledger_work w ON w.project=p.project AND w.session_id=p.session_id AND w.id=s.section_id
     WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=?`)
-    .get(owner.project, owner.sessionId, target.reportId, target.workId);
+    .get(owner.project, owner.sessionId, target.reportId, target.workId));
 }
 
 // Show a public destination only on explicit selection. Never launch a
 // process, look up today's reference, or use a label as a destination.
 function publishedLink({ db, owner }: LedgerGrant, target: Extract<StatusTarget, { kind: "reference" }>) {
-  const value = db.prepare(`SELECT r.value->>'destination' FROM ledger_publications p
+  const value = readOwned(db, owner, () => db.prepare(`SELECT r.value->>'destination' FROM ledger_publications p
     JOIN ledger_report_sections s USING(publication_id), json_each(s.payload,'$.references') r
     WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=? AND r.value->>'id'=?
       AND length(r.value->>'destination')<=512`).pluck()
-    .get(owner.project, owner.sessionId, target.reportId, target.workId, target.referenceId);
+    .get(owner.project, owner.sessionId, target.reportId, target.workId, target.referenceId));
   if (typeof value !== "string" || !/^https?:\/\/[^\s@\\\p{Cc}\p{Cf}]+$/iu.test(value)) return;
   try {
     const url = new URL(value);
@@ -78,11 +79,15 @@ function publishedLink({ db, owner }: LedgerGrant, target: Extract<StatusTarget,
 
 /** Same scoped publication for the Status dock and Herdr's notification list. */
 export function publicationPreview(grant: LedgerGrant | undefined): { at: number; headline: string } | undefined {
-  return grant && readPublishedStatus(grant.db, grant.owner);
+  if (!grant) return;
+  try { return readOwned(grant.db, grant.owner, () => readPublishedStatus(grant.db, grant.owner)); }
+  catch { return; }
 }
 
 export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
   current: (ctx: ExtensionContext) => LedgerGrant | undefined, active: () => DecisionSession | undefined, iconStyle: IconStyle,
+  hold?: (ctx: ExtensionContext) => string | undefined,
+  reportTable?: () => boolean,
 ): {
   command: LedgerCommand;
   status: NonNullable<DecisionScreenOptions["status"]>;
@@ -128,10 +133,10 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
       let next: string | null | undefined;
       if (grant) {
         try {
-          next = JSON.stringify(grant.db.prepare(`SELECT
+          next = JSON.stringify(readOwned(grant.db, grant.owner, () => grant.db.prepare(`SELECT
             (SELECT revision FROM ledger_owners WHERE project=@project AND session_id=@sessionId) AS revision,
             (SELECT max(version) FROM ledger_publications WHERE project=@project AND session_id=@sessionId) AS publication,
-            EXISTS(SELECT 1 FROM ledger_pending WHERE project=@project AND session_id=@sessionId) AS pending`).get(grant.owner));
+            EXISTS(SELECT 1 FROM ledger_pending WHERE project=@project AND session_id=@sessionId) AS pending`).get(grant.owner)));
         } catch { next = null; }
       }
       if (!initial && next !== stamp) refresh();
@@ -159,7 +164,7 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
       due = Infinity;
       if (grant) {
         try {
-          due = nextPauseDue(grant.db, grant.owner, Date.now()) ?? Infinity;
+          due = readOwned(grant.db, grant.owner, () => nextPauseDue(grant.db, grant.owner, Date.now())) ?? Infinity;
         } catch { due = 0; }
       }
       if (!initial) refresh();
@@ -168,7 +173,7 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
     const off = active()?.subscribe(change => { if (change.kind === "pull-requests" || change.kind === "status") check(); });
     return listen(check, refresh, off);
   }
-  const command = registerLedgerCommand(pi, { current, subscribe, iconStyle });
+  const command = registerLedgerCommand(pi, { current, hold, subscribe, iconStyle });
   function selected(ctx: ExtensionContext) {
     const grant = hasDecisionUi(ctx) && current(ctx);
     const session = active();
@@ -180,6 +185,7 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
     async open(ctx: ExtensionContext, signal: AbortSignal, lifecycle: StatusLifecycle) {
       const initial = selected(ctx);
       if (!initial) return;
+      const table = reportTable?.() ?? false;
       const panel = new AbortController();
       let work: StatusTarget | undefined;
       function authorize(): StatusSelection | undefined {
@@ -187,8 +193,9 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
         if (!live || signal.aborted || live.session !== initial?.session) return;
         const { grant, session } = live;
         const { owner, db, reader } = grant;
-        const pending = db.prepare("SELECT 1 FROM ledger_pending WHERE project=? AND session_id=?").get(owner.project, owner.sessionId);
-        return { db, ownerLabel: "Parent", draft: pending ? "pending" : "idle",
+        const pending = readOwned(db, owner, () => db.prepare("SELECT 1 FROM ledger_pending WHERE project=? AND session_id=?")
+          .get(owner.project, owner.sessionId));
+        return { db, owner, table, ownerLabel: "Parent", draft: pending ? "pending" : "idle",
           reader: { kind: "human", readerId: `human:${owner.sessionId}`, sessionId: owner.sessionId,
             project: owner.project, indexRevision: reader.indexRevision, incomplete: reader.incomplete },
           pullRequests: cursor => pullRequests(session, grant, cursor),
@@ -205,9 +212,10 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
         lifecycle, signal: AbortSignal.any([signal, panel.signal]) });
       if (!work || signal.aborted) return;
       const live = selected(ctx);
-      if (live?.session === initial.session && live.grant.db === initial.grant.db && publishedWork(live.grant, work)) {
-        await command.openWork(ctx, work.workId, signal);
-      }
+      if (!live || live.session !== initial.session || live.grant.db !== initial.grant.db) return;
+      try { if (!publishedWork(live.grant, work)) return; }
+      catch { return; }
+      await command.openWork(ctx, work.workId, signal);
     },
   };
   return { command, status, subscribeIntro, reconcile, dispose };

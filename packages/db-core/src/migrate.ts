@@ -1,3 +1,5 @@
+import { evidenceDigest, inspectNativeStart } from "./roam/upgrade-evidence";
+import { inspectLegacyFile } from "./roam/upgrade-input";
 import { backupBeforeMigration, BackupIdentityMismatch, type Db } from "./db";
 import { upgradeLedgerV15 } from "./ledger-v15-upgrade";
 import { paths } from "./paths";
@@ -7,6 +9,8 @@ import { loadMachineIdentity } from "./roam/machine";
 import { indexPresent, validateRoamLayout } from "./roam/layout";
 import { addRoamSchema, addRoamSchemaV15 } from "./roam/schema";
 import { migrateHomeV0 } from "./roam/home-v0-migration";
+import { confirmNativeReadback, resumeNativeReadback, installCheckedProof, saveBinding, assertCheckedTransaction, assertConvertibleInput, beginCheckedProof, assertStartupUpgradeSafe, installInitialUpgrade, readBinding, readUpgrade } from "./roam/upgrade-state";
+import type { CheckedFile, Sha } from "./roam/upgrade-contracts";
 import type { MachineId } from "./roam/types";
 
 import { SCHEMA_VERSION } from "./schema-version"; export { SCHEMA_VERSION };
@@ -225,13 +229,51 @@ export function migrate(
   db: Db,
   scope: "global" | "repo" | "worktree" | "project",
   options?: { machineId: MachineId; globalRoot: string; projectKey?: string },
-  behavior?: { abortOnIndexBusy?: boolean },
+  behavior?: { abortOnIndexBusy?: boolean; upgrade?: CheckedFile; installUpgrade?: (db: Db, backup: string) => void },
 ): void {
   // "project" is a deprecated alias for "worktree"
   const actualScope = scope === "project" ? "worktree" : scope;
 
   const observed = Number(db.pragma("user_version"));
+  const automatic = observed === 14 && !behavior?.upgrade;
   if (observed > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${observed}`);
+  if (automatic) {
+    const globalRoot = options?.globalRoot ?? paths.globalRoot;
+    let native: CheckedFile;
+    try {
+      native = inspectNativeStart(db, actualScope, globalRoot);
+      if (options && (options.machineId !== native.machine || options.projectKey && native.inventory.nativeProject !== options.projectKey)) {
+        throw new Error("Native store identity disagrees");
+      }
+    } catch (error) {
+      assertStartupUpgradeSafe(db, observed, options?.machineId, actualScope);
+      throw error;
+    }
+    options = { machineId: native.machine, globalRoot, projectKey: native.inventory.nativeProject ?? undefined };
+    behavior = { ...behavior, upgrade: native, installUpgrade(target, backup) {
+      const copy = inspectLegacyFile(backup, actualScope, { nativeProject: native.inventory.nativeProject ?? undefined });
+      if (copy.kind !== "present") throw new Error("Missing native backup");
+      const { digest: _, ...body } = copy.inventory;
+      if (evidenceDigest({ ...body, file: native.inventory.file }) !== native.inventory.digest) {
+        throw new Error("Native backup differs from the original cut");
+      }
+      installCheckedProof(target, native, copy.inventory.file.sha256 as Sha);
+      saveBinding(target, { generation: native.generation, hub: native.machine });
+    } };
+  }
+  const checked = behavior?.upgrade;
+  if (checked) {
+    if (observed < 1 || observed >= SCHEMA_VERSION || observed !== checked.inventory.version ||
+        actualScope !== checked.inventory.scope || options?.machineId !== checked.machine ||
+        options?.globalRoot !== checked.globalRoot || !behavior?.installUpgrade) {
+      throw new Error("Confirmed input does not match this migration");
+    }
+    assertConvertibleInput(checked);
+    db.withRetry(() => db.raw.transaction(() => assertCheckedTransaction(db, checked)).immediate());
+  } else {
+    if (observed === 15) resumeNativeReadback(db, actualScope, options?.machineId);
+    assertStartupUpgradeSafe(db, observed, options?.machineId, actualScope);
+  }
   const needsHomeV0 = () => actualScope === "global" &&
     !(db.prepare("PRAGMA table_info(session_homes)").all() as Array<{ name: string }>).some(column => column.name === "state");
   // An old table cannot have its named key index before the key column exists.
@@ -251,6 +293,7 @@ export function migrate(
       const current = Number(db.raw.pragma("user_version", { simple: true }));
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
       if (current !== SCHEMA_VERSION) throw new Error("Core schema changed before its backup");
+      assertStartupUpgradeSafe(db, current, options?.machineId, actualScope);
       homeMigration = needsHomeV0();
       if (homeMigration) return { needsWrite: true, missingIndex: false };
       const layout = validateRoamLayout(db, actualScope, "inspect");
@@ -267,14 +310,15 @@ export function migrate(
   }
   const globalRoot = options?.globalRoot ?? paths.globalRoot;
   const machineId = observed < SCHEMA_VERSION ? options?.machineId ?? loadMachineIdentity(globalRoot) : undefined;
+  const existing = observed > 0 || !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get();
+  let backupPath: string | undefined;
   if (observed < SCHEMA_VERSION || homeMigration) {
-    const existing = observed > 0 || !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get();
     if (existing) {
-      try { backupBeforeMigration(db, actualScope, globalRoot, observed); }
+      try { backupPath = backupBeforeMigration(db, actualScope, globalRoot, observed); }
       catch (error) {
         // Another opener may have finished while we waited for the backup
         // lock. Only the current schema needs no upgrade; recheck below.
-        if (!(error instanceof BackupIdentityMismatch) || observed === SCHEMA_VERSION ||
+        if (checked || !(error instanceof BackupIdentityMismatch) || observed === SCHEMA_VERSION ||
             db.raw.pragma("user_version", { simple: true }) !== SCHEMA_VERSION) throw error;
       }
     }
@@ -283,6 +327,13 @@ export function migrate(
     const run = db.raw.transaction(() => {
       const current = Number(db.raw.pragma("user_version", { simple: true }));
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
+      if (checked) {
+        if (current !== observed || current >= SCHEMA_VERSION) throw new Error("Confirmed migration needs recovery");
+        assertCheckedTransaction(db, checked);
+        if (automatic && inspectNativeStart(db, actualScope, globalRoot).manifest !== checked.manifest) {
+          throw new Error("Native selection changed before migration");
+        }
+      } else assertStartupUpgradeSafe(db, current, options?.machineId, actualScope);
       if (current === SCHEMA_VERSION) {
         if (needsHomeV0()) migrateHomeV0(db);
         if (needsDecisions()) ensureDecisionsSchema(db);
@@ -334,9 +385,10 @@ export function migrate(
           if (v === 15) {
             if (actualScope === "worktree") ensureDecisionsSchema(db);
             if (actualScope === "repo") db.exec(CONVERSATIONS_SCHEMA);
-            upgradeLedgerV15(db, actualScope, {
-              from: current === 14 || hadRoamSchema ? "v14" : "pre14", projectKey: options?.projectKey,
-            });
+            const upgradeOptions = { from: current === 14 || hadRoamSchema ? "v14" as const : "pre14" as const,
+              projectKey: options?.projectKey, ...(checked ? { upgrade: checked } : {}) };
+            if (checked) beginCheckedProof(db);
+            upgradeLedgerV15(db, actualScope, upgradeOptions);
           }
 
           // IMPORTANT 5: After creating memory_fts (v8), populate it from memory
@@ -358,8 +410,20 @@ export function migrate(
         upgradeLedgerV15(db, actualScope, { from: "fresh" });
       }
       ensureQueryIndexes(db, actualScope, behavior?.abortOnIndexBusy);
+      if (checked) {
+        if (!backupPath || !behavior?.installUpgrade) throw new Error("Confirmed migration requires a verified backup");
+        behavior.installUpgrade(db, backupPath);
+        const proof = readUpgrade(db), binding = readBinding(db);
+        if ((proof.kind !== "native" && proof.kind !== "upgrade") || proof.instance !== checked.inventory.file.instance ||
+            proof.machine !== checked.machine || proof.scope !== actualScope || proof.inventory !== checked.inventory.digest ||
+            proof.manifest !== checked.manifest || proof.release !== checked.release || !binding ||
+            binding.generation !== checked.generation || Number(db.pragma("user_version")) !== observed) {
+          throw new Error("Confirmed migration proof does not match its input");
+        }
+      } else installInitialUpgrade(db, actualScope, existing ? "noLegacy" : "fresh");
       db.raw.pragma(`user_version = ${SCHEMA_VERSION}`);
     });
     run.immediate();
   });
+  if (automatic) confirmNativeReadback(db);
 }

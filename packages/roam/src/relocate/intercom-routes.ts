@@ -1,3 +1,4 @@
+import { dispatchPeers } from "../peer-policy";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { RelayPeer } from "@spider/intercom/relay-protocol";
@@ -101,8 +102,17 @@ export function readV0Routes(root: string, config: RoamConfig): V0Routes {
   const agentDir = loadHerdrConfig(root).agentDirectory;
   if (!isAbsolute(agentDir) || process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agentDir)
     throw new Error("Intercom agent directory mismatch");
-  return { ...routes, sendTo: readPublishedDirectPeers(root, config, routes), agentDir,
-    relays: routes.version === 2 ? routes.relays ?? [] : [], linkTo: routes.version === 2 ? routes.linkTo ?? [] : [] };
+  const published = readPublishedDirectPeers(root, config, routes);
+  // A retained route may lose authority while lookup, pairing or delivery awaits I/O.
+  const current = () => dispatchPeers(config, published);
+  const links = (ids: readonly string[] = []) => {
+    if (config.peerPolicySha256 === undefined) return ids;
+    const peers = current();
+    return ids.filter(id => id === config.machineId || peers.some(peer => peer.machineId === id));
+  };
+  return { ...routes, agentDir, get sendTo() { return current(); },
+    get relays() { return routes.version === 2 ? links(routes.relays) : []; },
+    get linkTo() { return routes.version === 2 ? links(routes.linkTo) : []; } };
 }
 
 

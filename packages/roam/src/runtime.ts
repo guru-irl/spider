@@ -2,6 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { SCHEMA_VERSION, assertTestConfigPath, migrate, openDb, type Db } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { assertPlannedStore, assertStartupUpgradeSafe } from "@spider/db-core/roam/upgrade-state";
 import { sweepStoreArtifacts } from "./cleanup";
 import { createAgentPorts } from "./agent";
 import { ensureCutoverMachineRole, runContextCutover, type CutoverInventory } from "./relocate/context-cutover";
@@ -36,6 +37,8 @@ export function openLocalCore(root: string): LocalCore {
   try {
     if (db.pragma("user_version") === 14) migrate(db, "global", { machineId: config.machineId, globalRoot: root });
     if (Number(db.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported global store schema");
+    assertStartupUpgradeSafe(db, SCHEMA_VERSION, config.machineId, "global");
+    assertPlannedStore(db, "global", db);
     ensureCutoverMachineRole(root, db, config);
     const cutover = runContextCutover(root, db, config, true);
     return { root, config, db, cutover, close() { db.close(); } };

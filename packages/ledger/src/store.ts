@@ -1,8 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@spider/db-core";
+import { assertLedgerReady } from "@spider/db-core/roam/upgrade-state";
 import { applyTransition, initialWork, required } from "./transitions";
 import type { Add, AddReview, Change, Owner, Receipt, Reference, Step, Work } from "./types";
+
+/** Standalone is a local test opt-in, never a host or roaming authority. */
+export function assertLedgerAccess(db: Db, project: string, sessionId: string): void {
+  const standalone = Number(db.pragma("user_version")) === 0 &&
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_standalone'").get();
+  if (!standalone) assertLedgerReady(db, project, sessionId);
+}
 
 /** The host confirms the global home. Recheck this store's authority in the
  * transaction so a freeze between preparation and commit rejects even a retry. */
@@ -10,6 +18,7 @@ export function assertOwner(db: Db, owner: Owner): void {
   const { project, sessionId, home } = owner;
   required(project, "project");
   required(sessionId, "session");
+  assertLedgerAccess(db, project, sessionId);
   const row = db.prepare(`SELECT m.machine_id, m.store_key, m.capture_enabled, m.roamable, m.problem,
       s.origin_machine, r.state, r.epoch
     FROM sessions s JOIN roam_meta m ON m.id=1 LEFT JOIN roam_sessions r ON r.session_id=s.id

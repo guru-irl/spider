@@ -232,6 +232,28 @@ it("retains and inspects a journal beyond 100,000 rows without losing pending op
   expect(() => confirmedManifest(path, join(f.outside, "plan.json"))).toThrow("Inventory contains a held file or dependency");
 });
 
+it("does not load global rows after the catalog snapshot exceeds its safe size", () => {
+  const f = fixture(), path = join(f.global.root, "spider.db");
+  const db = openDb(path, { fileMustExist: true });
+  const proto = Object.getPrototypeOf(db.raw.prepare("SELECT 1")) as { all: (...args: unknown[]) => unknown };
+  const original = proto.all;
+  let loaded = 0;
+  const spy = vi.spyOn(proto, "all").mockImplementation(function (this: { source: string }, ...args) {
+    if (/SELECT \* FROM roam_meta/i.test(this.source)) loaded++;
+    return original.apply(this, args);
+  });
+  onTestFinished(() => spy.mockRestore());
+  db.close();
+  truncateSync(path, 256 * 1024 * 1024 + 4096);
+  const part = f.collect();
+  expect(part.catalog).toBeNull();
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "catalog-unavailable",
+    detail: expect.stringMatching(/catalog.*size.*limit/i) })]));
+  expect(part.files.find(file => file.path === path)).toMatchObject({ kind: "refused",
+    errors: expect.arrayContaining([expect.objectContaining({ code: "evidence-limit" })]) });
+  expect(loaded).toBe(0);
+});
+
 it.each(["rows", "bytes"] as const)("holds an oversized journal by %s before loading its rows", problem => {
   const f = fixture(), roam = join(f.global.root, "roam"), journal = join(roam, "journal.db");
   mkdirSync(roam);

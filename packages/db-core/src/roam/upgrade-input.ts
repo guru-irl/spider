@@ -1268,12 +1268,13 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
   }
   const allFiles = members.flatMap(member => [{ origin: member.origin, file: member.file }, { origin: member.origin, file: member.global },
     ...member.origin.content.files.filter(item => item.scope === "repo" && (item === member.linked || item.project === member.file.project)).map(item => ({ origin: member.origin, file: item }))]);
-  // Global memory and its receipts cross worktree boundaries. Do not make
-  // those senders members of this worktree or include their unrelated stores.
+  // Memory crosses worktree boundaries. Include shared streams for origin and receipt checks,
+  // but never add their machines to the worktree's membership or writer intervals.
+  const repoKey = `repo:${key.slice("worktree:".length, key.lastIndexOf(":"))}`;
   for (const peer of e.parts) {
     if (members.some(member => member.origin === peer)) continue;
-    for (const global of peer.content.files.filter(item => item.scope === "global")) {
-      allFiles.push({ origin: peer, file: global });
+    for (const file of peer.content.files) {
+      if (file.scope === "global" || file.scope === "repo" && file.inventory?.storeKey === repoKey) allFiles.push({ origin: peer, file });
     }
   }
   for (const { origin: owner, file: candidate } of allFiles) {

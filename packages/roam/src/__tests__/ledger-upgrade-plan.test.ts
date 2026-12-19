@@ -430,7 +430,7 @@ it("converts the first move after adoption at epoch seven", async () => {
   finally { db.close(); }
 });
 
-it.each(["epoch", "machine", "late unmanaged"] as const)("rejects adoption with %s mismatch", async problem => {
+it.each(["epoch", "machine", "initial move ID", "adoption move ID", "out of order", "clock order", "late unmanaged"] as const)("rejects adoption with %s mismatch", async problem => {
   const f = problem === "late unmanaged" ? await movedInput("moved", "initial-zero", true, 7) : roamingInput("first", true, 7);
   const { parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
   const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
@@ -440,8 +440,21 @@ it.each(["epoch", "machine", "late unmanaged"] as const)("rejects adoption with 
   const changed = structuredClone(chain);
   if (problem === "epoch") changed[1].body!.epoch = 8;
   else if (problem === "machine") changed[1].body!.machine_id = BOX;
+  else if (problem === "initial move ID") changed[0].body!.move_id = "move";
+  else if (problem === "adoption move ID") changed[1].body!.move_id = "move";
+  else if (problem === "out of order") changed[1].seq = changed[0].seq;
+  else if (problem === "clock order") changed[1].clock = { ...changed[0].clock };
   else changed[2].body!.state = null;
   expect(() => checkHomeChain(changed, HUB, global.stream!, "parent", live)).toThrow("Invalid original home history");
+});
+
+it("rejects a direct running home at epoch seven", () => {
+  const { parts } = fixture("first", roamingInput("first", true, 7), undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const chain = originalChanges(global).filter(row => row.entity === "session_homes");
+  expect(() => checkHomeChain(chain, HUB, global.stream!, "parent", chain[1].body!)).not.toThrow();
+  expect(() => checkHomeChain(chain.slice(1), HUB, global.stream!, "parent", chain[1].body!))
+    .toThrow("Invalid original home history");
 });
 
 it("rejects an unmanaged epoch seven without its adoption record", () => {

@@ -150,7 +150,7 @@ describe("v0 home supervisor", () => {
     const f = fixture(), close = vi.fn();
     const ports = { ...f.ports, machineId: machine, catalog: catalog.db };
     let notify = (_event: string, _name: string) => {};
-    const watch = vi.spyOn(nodeFs, "watch").mockImplementation(((dir: string, _options: unknown, listener: typeof notify) => {
+    const watch = vi.spyOn(nodeFs, "watch").mockImplementation(((_dir: string, _options: unknown, listener: typeof notify) => {
       notify = listener;
       return Object.assign(new EventEmitter(), { close });
     }) as unknown as typeof nodeFs.watch);
@@ -174,6 +174,7 @@ describe("v0 home supervisor", () => {
       expect(ports.stopStopped).toHaveBeenCalledExactlyOnceWith(home);
       expect(watch.mock.calls.map(([dir]) => dir)).toEqual([dirname(file)]);
       // Proof writes and unrelated catalog activity must not start a feedback loop.
+      await homes.initialize("another-session" as SessionId, machine);
       notify("change", basename(file));
       await vi.advanceTimersByTimeAsync(0);
       expect(ports.stopStopped).toHaveBeenCalledTimes(1);

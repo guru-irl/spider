@@ -521,7 +521,8 @@ async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Pr
 export async function startV0Supervisor(root: string, overrides: V0RuntimeOverrides = {}): Promise<{stop():Promise<void>}> {
   const runtime=createV0Runtime(root,overrides);
   try {
-    const supervisor=createHomeSupervisor(runtime.adapters.supervisor);supervisor.start();
+    const supervisor = createHomeSupervisor({ ...runtime.adapters.supervisor, catalog: runtime.options.globalDb });
+    supervisor.start();
     let stopping:Promise<void>|undefined;
     return {stop(){return stopping ??= (async()=>{try{await supervisor.stop();}finally{await runtime.close();}})();}};
   } catch(error) {await runtime.close();throw error;}

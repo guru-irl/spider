@@ -102,7 +102,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
 
-function retiredWorktree(f: ReturnType<typeof roamingInput>) {
+function retiredWorktree(f: ReturnType<typeof roamingInput>, association = true) {
   const local = f.sources[1], directory = join(local.globalRoot, "roam", "stores");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const global = openDb(join(local.globalRoot, "spider.db"), { fileMustExist: true });
@@ -130,9 +130,11 @@ function retiredWorktree(f: ReturnType<typeof roamingInput>) {
       local.additional.push({ path: target, scope });
       pairs.push({ source, target });
     }
-    const project = local.projects[0].project, stat = lstatSync(project, { bigint: true });
-    associateFolder(global, { path: project, dev: String(stat.dev), ino: String(stat.ino),
-      worktreeKey: WORK_KEY, repoKey: "repo:fixture-repo" });
+    if (association) {
+      const project = local.projects[0].project, stat = lstatSync(project, { bigint: true });
+      associateFolder(global, { path: project, dev: String(stat.dev), ino: String(stat.ino),
+        worktreeKey: WORK_KEY, repoKey: "repo:fixture-repo" });
+    }
   } finally { global.close(); }
   for (const pair of pairs) openDb(pair.target, { fileMustExist: true }).close();
   return { ...pairs[0], repo: pairs[1] };
@@ -155,6 +157,21 @@ it("retains a proved retired copy as context while confirming and applying its a
   const active = openDb(target, { fileMustExist: true });
   try { expect(active.pragma("user_version")).toBe(15); } finally { active.close(); }
   expect(apply(planned.out).code).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it("resumes a proved old cutover whose project binding predates folder associations", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f, false);
+  const { inspection, plan, apply, manifest, output } = fixture("first", f);
+  expect(inspection.impacts.find(item => item.file === source)).toMatchObject({ status: "context" });
+  expect(inspection.verdicts.find(item => item.file === target)).toMatchObject({ candidate: true });
+  const before = readFileSync(source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  upgradeLocal([files.find(file => file.inventory.file.path === target)!], HUB);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
   expect(readFileSync(source).equals(before)).toBe(true);
 });
 

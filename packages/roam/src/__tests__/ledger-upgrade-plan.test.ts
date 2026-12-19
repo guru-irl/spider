@@ -44,7 +44,7 @@ function temporaryRelease(control: string) {
 }
 
 function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
-  alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
+  alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>, third: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
   privateRegistration = false, skipVerdictAssertions = false) {
   const pkg = temporaryRelease(f.control);
   const cohort = "joined";
@@ -72,7 +72,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
     }
     return content;
   });
-  alter?.(contents[1], contents[0]);
+  alter?.(contents[1], contents[0], contents[2]);
   const parts = contents.map(content => ({ content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") }));
   const refs = parts.flatMap(part => part.content.files.map(file => ({ part: part.sha256, file: file.path })));
   const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key,
@@ -430,7 +430,7 @@ it("converts the first move after adoption at epoch seven", async () => {
   finally { db.close(); }
 });
 
-it.each(["epoch", "machine", "late unmanaged"] as const)("rejects adoption with %s mismatch", async problem => {
+it.each(["epoch", "machine", "initial move ID", "adoption move ID", "out of order", "clock order", "late unmanaged"] as const)("rejects adoption with %s mismatch", async problem => {
   const f = problem === "late unmanaged" ? await movedInput("moved", "initial-zero", true, 7) : roamingInput("first", true, 7);
   const { parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
   const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
@@ -440,8 +440,21 @@ it.each(["epoch", "machine", "late unmanaged"] as const)("rejects adoption with 
   const changed = structuredClone(chain);
   if (problem === "epoch") changed[1].body!.epoch = 8;
   else if (problem === "machine") changed[1].body!.machine_id = BOX;
+  else if (problem === "initial move ID") changed[0].body!.move_id = "move";
+  else if (problem === "adoption move ID") changed[1].body!.move_id = "move";
+  else if (problem === "out of order") changed[1].seq = changed[0].seq;
+  else if (problem === "clock order") changed[1].clock = { ...changed[0].clock };
   else changed[2].body!.state = null;
   expect(() => checkHomeChain(changed, HUB, global.stream!, "parent", live)).toThrow("Invalid original home history");
+});
+
+it("rejects a direct running home at epoch seven", () => {
+  const { parts } = fixture("first", roamingInput("first", true, 7), undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const chain = originalChanges(global).filter(row => row.entity === "session_homes");
+  expect(() => checkHomeChain(chain, HUB, global.stream!, "parent", chain[1].body!)).not.toThrow();
+  expect(() => checkHomeChain(chain.slice(1), HUB, global.stream!, "parent", chain[1].body!))
+    .toThrow("Invalid original home history");
 });
 
 it("rejects an unmanaged epoch seven without its adoption record", () => {
@@ -1259,6 +1272,32 @@ it.each(["missing upload receipt", "unproved partial download", "missing holder 
       expect(planned.code).not.toBe(0);
     }
   });
+
+it("says when the hub has not received a global-only peer's new rows", () => {
+  const f = roamingInput("globalOnlySynced"), third = f.sources[2];
+  const peer = openDb(join(third.globalRoot, "spider.db"), { fileMustExist: true });
+  try { peer.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','new peer row',1)").run("f".repeat(32)); }
+  finally { peer.close(); }
+  const { inspection, plan } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
+    candidate: false, unresolved: ["Hub has not received the global peer stream; sync before upgrade"],
+  });
+  expect(plan().code).not.toBe(0);
+});
+
+it("does not blame the hub stream when global-only peer history is broken", () => {
+  const f = roamingInput("globalOnlySynced");
+  const { inspection, plan } = fixture("first", f, undefined, 2, (_box, _hub, third) => {
+    const inventory = third.files.find(file => file.scope === "global")!.inventory!;
+    inventory.head! += 1;
+    const { digest: _, ...body } = inventory;
+    inventory.digest = evidenceDigest(body);
+  }, false, false, true);
+  for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
+    candidate: false, unresolved: ["Global peer delivery is unproved; sync before upgrade"],
+  });
+  expect(plan().code).not.toBe(0);
+});
 
 it("holds an undelivered global-only peer at inspection, planning and confirmation", () => {
   const f = roamingInput("globalOnly");

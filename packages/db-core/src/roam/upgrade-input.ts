@@ -1419,8 +1419,10 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
         peer.content.files.some(candidate => candidate.scope === "worktree")) continue;
     const gaps = checkDelivery(hubMember.global.inventory!, global.inventory!);
     const download = gaps.filter(gap => gap.sender === hubMachine);
+    if (gaps.some(gap => gap.reason === "stream")) throw new Error("Global peer delivery is unproved; sync before upgrade");
     if (download.some(gap => gap.reason === "tail")) throw new Error("Global peer has not received the hub stream; sync before upgrade");
     if (download.length) throw new Error("Global peer hub-stream delivery is unproved; sync before upgrade");
+    if (gaps.some(gap => gap.reason === "tail")) throw new Error("Hub has not received the global peer stream; sync before upgrade");
     if (gaps.length) throw new Error("Global peer upload delivery is unproved; sync before upgrade");
   }
   explainedTodos(members.map(member => ({ origin: member.origin, file: member.file })), key, authorized);

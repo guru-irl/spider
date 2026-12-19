@@ -290,6 +290,20 @@ it("refuses an oversized read and requests the transport byte cap", async () => 
   expect(requested).toBe(33);
 });
 
+it.each(["write", "read"] as const)("does not remove through a changed route after %s fails", async operation => {
+  let identity = machine, removals = 0;
+  const route = {
+    async resolve() { return identity; },
+    async put() { if (operation === "write") { identity = run; throw new Error("lost reply"); } },
+    async read(): Promise<Buffer> { identity = run; throw new Error("stale handle"); },
+    async remove() { removals++; return true; },
+  };
+  expect(await probeTransfer(route, peer, slot, scratchRoot)).toMatchObject({
+    ok: false, reason: operation === "write" ? "transfer-write" : "transfer-read", cleanup: { removed: false },
+  });
+  expect(removals).toBe(0);
+});
+
 it("times out an unknown route identity without writing", async () => {
   vi.useFakeTimers();
   let release!: () => void, writes = 0;

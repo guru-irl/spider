@@ -34,6 +34,11 @@ case "$plan_abs" in
   *) plan_id=$plan_abs ;;
 esac
 
+# The project may have its own policy for tracking progress files.
+ensure_ignore() {
+  [ -f "$base/.gitignore" ] || (set -C; printf '*\n' > "$base/.gitignore") || [ -f "$base/.gitignore" ]
+}
+
 # Canonicalize references from a ledger header relative to the git root.
 # Strip the common hand-written ./ prefix, trailing whitespace and CRLF.
 normalize_ref() {
@@ -80,7 +85,7 @@ owns_existing() {
   fi
   if [ "$lookup" -eq 0 ]; then
     printf '%s\n' "$plan_id" > "$1/plan-path"
-    printf '*\n' > "$base/.gitignore"
+    ensure_ignore || return 2
   fi
   CDPATH= cd -- "$1" && pwd -P
 }
@@ -128,7 +133,7 @@ if [ -f "$base/progress.md" ]; then
   fi
   if [ "$lookup" -eq 0 ]; then
     printf '%s\n' "$plan_id" > "$base/plan-path"
-    printf '*\n' > "$base/.gitignore"
+    ensure_ignore
   fi
   CDPATH= cd -- "$base" && pwd -P
   exit 0
@@ -152,5 +157,5 @@ if [ -z "${dir:-}" ] || [ -e "$dir" ]; then
 fi
 mkdir -p "$dir"
 printf '%s\n' "$plan_id" > "$dir/plan-path"
-printf '*\n' > "$base/.gitignore"
+ensure_ignore
 CDPATH= cd -- "$dir" && pwd -P

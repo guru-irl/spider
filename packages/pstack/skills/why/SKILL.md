@@ -1,6 +1,6 @@
 ---
 name: why
-description: "Use for 'why does X work this way', 'why we picked Y', design rationale, regressions, or postmortems. Queries each evidence category spider can reach (git history and the codebase, GitHub issues through gh, past sessions and memory through spider search, web pages through spider fetch) in parallel, then returns a cited read on decisions and tradeoffs. Use how for runtime behavior."
+description: "Use for 'why does X work this way', 'why we picked Y', design rationale, regressions, postmortems, or data-backed thresholds. Queries each evidence category spider can reach (git history and the codebase, GitHub issues through gh, past sessions and memory through spider search, web pages through spider fetch) in parallel, then returns a cited read on decisions and tradeoffs. Use how for runtime behavior."
 ---
 
 # Why
@@ -12,6 +12,8 @@ Use `spider run` with `agent: "researcher"` for investigators and the synthesize
 Tell every spawn not to edit files, commit, or change external state. Investigators still need `spider exec` (for `git`, `gh`, and `rg`), `spider search`, and `spider fetch`, and the synthesizer needs them for its citation spot-checks, so don't strip those tools.
 
 ## Operating Posture
+
+Start with the commits and PR discussions that introduced the decision and changed it later. Cite what the authors wrote. Separate inference from their stated reasons, and name questions the record cannot answer. Current code alone cannot establish intent.
 
 Operate as a **careful, cautious, and precise investigator**. Be honest about what you know vs what you're inferring. Read `references/epistemics.md` for the full confidence framework and phrasing guide. The synthesizer must follow it.
 

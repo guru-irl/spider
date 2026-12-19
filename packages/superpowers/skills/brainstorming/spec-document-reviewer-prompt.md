@@ -24,6 +24,8 @@ This is a spider run reviewer brief:
     | Scope | Focused enough for a single plan — not covering multiple independent subsystems |
     | YAGNI | Unrequested features, over-engineering |
 
+    Imagine you must plan from the document alone. Rank the questions whose answers would change the plan. For each one, explain the cost of guessing wrong. Skip choices the design explicitly leaves to the builder. Do not write the plan or edit files.
+
     ## Calibration
 
     **Only flag issues that would cause real problems during implementation planning.**

@@ -13,6 +13,8 @@ design, and get your human partner's approval.
 
 ## Establish Shared Understanding
 
+Read the request, existing design and relevant code before asking. Ask only about a choice that changes the result and that the available evidence cannot settle. Start with the biggest such choice, in the user's terms. If the request already answers it, state the constraint and move to the appropriate approval step. If the scope grows, reclassify before proceeding.
+
 The outcome of brainstorming is an understanding your human partner can
 recognize and correct, grounded in what they want to accomplish.
 

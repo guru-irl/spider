@@ -1,6 +1,6 @@
 # @spider/pstack
 
-This package vendors 33 pstack skills into spider, adapted to pi and the `spider` tool. Thirty-one come from [pstack-claude](https://github.com/michael-denyer/pstack-claude) at commit `046341e3aaf2405083973a37f860d0d2ea98e18a` (`plugins/pstack/skills/`). `ketchup` and `ketchup-video` come from Lauren Tan's official pstack plugin in [cursor/plugins](https://github.com/cursor/plugins) at commit `ca782ed8b3c2c521cead8e1720d55c3a5dbf2347` (`pstack/skills/`). The copies are edited in place, the same way `@spider/superpowers` keeps its skills.
+This package vendors 33 pstack skills into spider, adapted to pi and the `spider` tool. Thirty-one come from [pstack-claude](https://github.com/michael-denyer/pstack-claude) at commit `ef14a979d2c0769e98d11ec2d45ac0a41ceaea6c` (`plugins/pstack/skills/`). `ketchup` and `ketchup-video` come from Lauren Tan's official pstack plugin in [cursor/plugins](https://github.com/cursor/plugins) at commit `37a77f767cd0a409a746e00bff005f6a9166d218` (`pstack/skills/`). The copies are edited in place, the same way `@spider/superpowers` keeps its skills.
 
 ## The skills
 
@@ -9,7 +9,7 @@ The package includes Spider’s own `status-report` skill alongside the 33 upstr
 Nine upstream working skills:
 
 - `bro`: restate the last message in plain language.
-- `how`: explain how a subsystem works, with parallel explorer subagents and one explainer.
+- `how`: explain how a subsystem works, with one read-only researcher.
 - `ketchup`: catch up on this chat and the calls waiting on you. Run `/skill:ketchup`.
 - `ketchup-video`: give the same catch-up as a subtitled video. Run `/skill:ketchup-video`.
 - `show-me-your-work`: keep a TSV decision log under `.spider/scratch/` and audit it against the session transcript.
@@ -24,7 +24,7 @@ Twenty-four engineering principles. Each is a short skill that an agent applies 
 
 ## How the copies differ from upstream
 
-The copies keep upstream's wording, except where a term belongs to another host or to the rest of pstack:
+See [the source record](UPSTREAM.md) for per-file adaptations and retained references.
 
 - Skills dispatch subagents through `spider run` (a researcher, scout or reviewer role, `context: "fresh"`, told not to edit files). The skills run shell commands through `spider exec`, search through `spider search`, and read web pages through `spider fetch`.
 - Skills name agent roles. Spider resolves each model and thinking level from configuration.

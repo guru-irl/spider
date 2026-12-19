@@ -42,12 +42,30 @@ it("catalog caps at 150 with bundled, active, pi-loaded, then newest staged prio
 });
 it("catalog tolerates non-skill directories", () => {
   const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true }); root = mkdtempSync(join(scratch, "rubric-"));
-  mkdirSync(join(root, "writing-skills")); writeFileSync(join(root, "writing-skills", "SKILL.md"), candidate.body);
+  mkdirSync(join(root, "writing-skills", "references"), { recursive: true }); writeFileSync(join(root, "writing-skills", "SKILL.md"), candidate.body);
+  for (const file of ["discovery.md", "flowcharts.md", "bulletproofing.md"]) writeFileSync(join(root, "writing-skills", "references", file), `Guidance in ${file}`);
   mkdirSync(join(root, "not-a-skill")); vi.mocked(baselineSkillsDir).mockReturnValueOnce(root);
   const names = loadSkillReviewContext().skills.map(s => s.name);
   expect(names).toContain("writing-skills");
   expect(names).toContain("how");
   expect(names).not.toContain("not-a-skill");
+});
+it.each(["SKILL.md", "references/discovery.md", "references/flowcharts.md", "references/bulletproofing.md"])("fails closed when %s is missing or empty", async missing => {
+  const store = fixture();
+  const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true }); root = mkdtempSync(join(scratch, "rubric-parts-"));
+  const files = ["SKILL.md", "references/discovery.md", "references/flowcharts.md", "references/bulletproofing.md"];
+  for (const state of ["missing", "empty"]) {
+    const base = join(root, state); const skillDir = join(base, "writing-skills"); mkdirSync(join(skillDir, "references"), { recursive: true });
+    for (const file of files) {
+      if (file !== missing) writeFileSync(join(skillDir, file), `Guidance in ${file}`);
+      else if (state === "empty") writeFileSync(join(skillDir, file), "  \n");
+    }
+    vi.mocked(baselineSkillsDir).mockReturnValueOnce(base);
+    const reviewer = vi.fn(async () => '{"verdict":"new","reason":"reusable"}');
+    const result = await reviewedStageSkill(store, candidate, { reviewer });
+    expect(result.reviewSkipped).toBe("writing-skills rubric unavailable");
+    expect(store.list()).toHaveLength(0); expect(reviewer).not.toHaveBeenCalled();
+  }
 });
 it("rubric-load failure uses a fixed reason, with details only in diagnostics", async () => {
   const store = fixture(); const diagnostic = vi.fn();

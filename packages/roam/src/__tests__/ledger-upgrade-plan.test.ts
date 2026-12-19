@@ -230,7 +230,8 @@ it.each(["source-fence", "source-inode", "target-history", "target-inode", "thir
   },
 );
 
-it.each(["none", "source", "source-fence", "source-inode", "target", "target-proof", "target-inode", "target-unprojected", "backup", "third-stream"] as const)(
+it.each(["none", "source", "source-fence", "source-inode", "target", "target-proof", "target-inode", "target-unprojected",
+  "target-change-history", "target-cursor", "target-new-table", "backup", "third-stream"] as const)(
   "resumes a partially applied retired-copy plan and refuses %s changes", change => {
     const f = roamingInput("first");
     if (change === "target-unprojected") {
@@ -258,11 +259,14 @@ it.each(["none", "source", "source-fence", "source-inode", "target", "target-pro
       renameSync(path, `${path}.old`); writeFileSync(path, bytes);
     }
     if (change === "target") appendFileSync(target, "changed");
-    if (change === "target-proof" || change === "target-unprojected") {
+    if (["target-proof", "target-unprojected", "target-change-history", "target-cursor", "target-new-table"].includes(change)) {
       const db = openDb(target, { fileMustExist: true });
       try {
         if (change === "target-proof") db.prepare("UPDATE roam_ledger_upgrade SET proof='{}' WHERE k=?").run('["store"]');
-        else db.exec("UPDATE custom_history SET value='changed'");
+        if (change === "target-unprojected") db.exec("UPDATE custom_history SET value='changed'");
+        if (change === "target-change-history") expect(db.prepare("UPDATE roam_changes SET body_json='{}' WHERE seq=(SELECT min(seq) FROM roam_changes)").run().changes).toBe(1);
+        if (change === "target-cursor") expect(db.prepare("UPDATE roam_cursors SET last_seq=last_seq+1 WHERE peer_machine='' AND peer_stream LIKE 'spider-local:context-cutover-source:%'").run().changes).toBe(1);
+        if (change === "target-new-table") db.exec("CREATE TABLE unrelated_after_upgrade(value TEXT)");
       } finally { db.close(); }
     }
     if (change === "backup") {

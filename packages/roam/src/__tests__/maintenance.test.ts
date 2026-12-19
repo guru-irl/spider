@@ -194,12 +194,12 @@ it("holds without authorization when initialization exceeds the lock deadline", 
 
 it("times out while another process holds the maintenance lock", async () => {
   const root = fixture(), waiting = deferred(), proceed = deferred();
-  // Load the actual lock in a separate Node process without depending on built artifacts.
+  // Load the actual lock with Vite's compiler, without depending on built artifacts.
   const source = `
-    import { registerHooks } from 'node:module';
+    import { createRequire, registerHooks } from 'node:module';
     import { existsSync, readFileSync } from 'node:fs';
     import { pathToFileURL } from 'node:url';
-    import ts from 'typescript';
+    const { transformSync } = createRequire(import.meta.resolve('vite'))('rolldown/experimental');
     registerHooks({
       resolve(specifier, context, next) {
         if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
@@ -209,13 +209,13 @@ it("times out while another process holds the maintenance lock", async () => {
         return next(specifier, context);
       },
       load(url, context, next) {
-        if (url.endsWith('.ts')) return { format: 'module', shortCircuit: true, source: ts.transpileModule(readFileSync(new URL(url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext } }).outputText };
+        if (url.endsWith('.ts')) return { format: 'module', shortCircuit: true, source: transformSync(url, readFileSync(new URL(url), 'utf8')).code };
         return next(url, context);
       }
     });
     const { withProcessLock } = await import(pathToFileURL(process.argv[2]).href);
     await withProcessLock(process.argv[1], 'roam-maintenance', async () => {
-      process.stdout.write('locked\\n');
+      process.stdout.write('1');
       await new Promise(resolve => process.stdin.once('data', resolve));
     }, { identity: { pid: process.pid, startIdentity: 'fixture-start' }, probe: async () => ({ kind: 'live', startIdentity: 'fixture-start' }) });
   `;
@@ -231,18 +231,18 @@ it("times out while another process holds the maintenance lock", async () => {
   const releaseChild = () => { if (!child.stdin.writableEnded && !child.stdin.destroyed) child.stdin.end("release"); };
   onTestFinished(async () => { proceed.release(); releaseChild(); await exited; });
   const ready = new Promise<string>(resolve => child.stdout.once("data", chunk => resolve(String(chunk))));
-  expect(await Promise.race([ready, exited.then(result => { throw new Error(`Lock holder exited: ${JSON.stringify(result)} ${stderr}`); })])).toBe("locked\n");
+  expect(await Promise.race([ready, exited.then(result => { throw new Error(`Lock holder exited: ${JSON.stringify(result)} ${stderr}`); })])).toBe("1");
   vi.useFakeTimers({ toFake: ["Date"] });
   const delay = vi.spyOn(timers, "setTimeout").mockImplementation((() => { waiting.release(); return proceed.promise; }) as typeof timers.setTimeout);
   syncBuiltinESMExports();
+  const attempt = beginPause(root, runA).then(() => null, error => error);
   try {
-    const attempt = beginPause(root, runA).then(() => null, error => error);
     expect(await Promise.race([waiting.promise.then(() => ({ kind: "waiting" })), attempt.then(value => ({ kind: "settled", value }))])).toEqual({ kind: "waiting" });
     expect(readPause(root)).toBeNull();
     vi.setSystemTime(Date.now() + 5000); proceed.release();
     expect(await attempt).toMatchObject({ code: "lock-occupied", message: "The operation lock is busy" });
     expect(readPause(root)).toBeNull();
-  } finally { delay.mockRestore(); syncBuiltinESMExports(); vi.useRealTimers(); proceed.release(); releaseChild(); await exited; }
+  } finally { delay.mockRestore(); syncBuiltinESMExports(); vi.useRealTimers(); proceed.release(); releaseChild(); await Promise.all([exited, attempt]); }
   expect(await exited).toEqual({ code: 0, signal: null });
   await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
 });

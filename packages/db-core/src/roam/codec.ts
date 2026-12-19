@@ -121,6 +121,33 @@ export function parseRoamJson(text: string): unknown {
   return result;
 }
 
+/** Journal metadata may contain reals. Proof subtrees retain source-literal integer checks. */
+export function parseJournalJson(text: string, proofFields: readonly string[] = []): unknown {
+  const invalid = new WeakMap<object, Set<string>>();
+  const parse = JSON.parse as unknown as (input: string, reviver: (this: object, key: string, value: unknown, context?: { source?: string }) => unknown) => unknown;
+  const result = parse(text, function (key, value, context) {
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) throw new Error("Invalid journal number");
+      if (!context?.source || !safeIntegerLiteral(context.source)) {
+        const keys = invalid.get(this) ?? new Set<string>();
+        keys.add(key); invalid.set(this, keys);
+      }
+    }
+    return value;
+  });
+  assertUniqueJsonKeys(text);
+  const verify = (value: unknown, strict: boolean): void => {
+    if (value === null || typeof value !== "object") return;
+    for (const [key, child] of Object.entries(value)) {
+      const proof = strict || value === result && proofFields.includes(key);
+      if (proof && invalid.get(value)?.has(key)) throw new Error("Invalid roaming integer literal");
+      verify(child, proof);
+    }
+  };
+  if (proofFields.length) verify(result, false);
+  return result;
+}
+
 export function storeScope(key: unknown): Scope {
   if (!validUnicode(key)) throw new Error("Invalid roaming store key");
   if (key === "global") return "global";

@@ -1,21 +1,34 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import nodeUrl from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
+import { checkHomeChain } from "@spider/db-core/roam/upgrade-history";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
-import { checkedCut } from "@spider/db-core/roam/upgrade-evidence";
-import { openDb } from "@spider/db-core";
+import { checkedCut, evidenceDigest, originalChanges, proveMovedHistory, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
+import { openDb, writeRoamMachineRole } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
-import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
+import { readDepartures } from "../ledger-upgrade-moves";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
+import { checkedPlan } from "../ledger-upgrade-replay";
+import { checkDelivery as checkSyncDelivery, sealedThrough } from "../ledger-upgrade-sync";
+import type { InventoryBundle } from "../ledger-upgrade-contracts";
+import { openJournal } from "../journal";
+import { stageArtifact } from "../artifacts";
+import { DEFAULT_LIMITS } from "../contracts";
+import { arrivalNoteBytes, inspectSession } from "../session-file";
+import { associateFolder, linkVerifiedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { wireContextPlan } from "../relocate/context-placement";
+import { createRelocateJournal, incomingMoveAction, json, parseCheckpoint, parseContextCapture, parseContextInstall, parseContextPlan, parsePlacementV1,
+  recordFinalizedArrival, recordInstalledSession, recordStartupSpawn, sessionArtifactForMove, startupCaptureDigest, steps, transcriptReadyAction } from "../relocate/journal";
+import { writeLocal } from "@spider/db-core/roam/local-state";
 
 function temporaryRelease(control: string) {
   const pkg = join(control, "package"), entries = join(pkg, "dist", "roam");
@@ -30,25 +43,49 @@ function temporaryRelease(control: string) {
   return pkg;
 }
 
-function fixture() {
-  const f = roamingInput("first"), pkg = temporaryRelease(f.control);
+function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
+  alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
+  privateRegistration = false, skipVerdictAssertions = false) {
+  const pkg = temporaryRelease(f.control);
   const cohort = "joined";
-  const parts = f.sources.map(source => {
+  const contents = f.sources.map(source => {
     chmodSync(join(source.globalRoot, "roam"), 0o700);
-    const repo = openDb(source.repos[0].path, { fileMustExist: true });
-    try { repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1"); } finally { repo.close(); }
-    const content = collectOffline(source, { cohort, scratchRoot: f.control });
+    if (source.repos.length) {
+      const repo = openDb(source.repos[0].path, { fileMustExist: true });
+      try {
+        if (mode === "memory") repo.prepare("INSERT INTO memory(uuid,category,content,created_at,machine_id) VALUES (?,'insight','Local note',2,?)")
+          .run((source.machine === HUB ? "d" : "e").repeat(32), source.machine);
+        repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
+      } finally { repo.close(); }
+    }
+    // A private repo is declared without a project. Only the folder and links pair it to the worktree.
+    const listed = f.departures?.some(through => through !== undefined) && source.machine !== HUB ? { ...source, repos: [],
+      additional: [{ scope: "repo" as const, path: source.repos[0].path }] } : source;
+    const content = collectOffline(listed, { cohort, scratchRoot: f.control });
+    // Isolate the later replay path from the collector's own JSON check.
+    if (bypassJournalJsonErrors) content.errors = content.errors.filter(error => error.code !== "journal-invalid-json");
     expect(content.errors).toEqual([]);
     expect(content.files.flatMap(file => file.errors)).toEqual([]);
-    return { content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") };
+    if (listed !== source) {
+      expect(content.files.find(file => file.scope === "repo")?.project).toBeNull();
+      expect(content.catalog!.tables.projects!.rows).toHaveLength(privateRegistration ? 1 : 0);
+    }
+    return content;
   });
+  alter?.(contents[1], contents[0]);
+  const parts = contents.map(content => ({ content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") }));
   const refs = parts.flatMap(part => part.content.files.map(file => ({ part: part.sha256, file: file.path })));
-  const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key, parts: parts.map(p => p.sha256) }));
+  const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key,
+    parts: parts.filter(p => p.content.files.some(file => file.inventory?.storeKey === key)).map(p => p.sha256) }));
   const bundle = { version: 1, cohort, parts, writers: refs, stores: refs, holders, resolutions: [] };
   const manifest = join(f.control, "bundle.json"), output = join(f.control, "plan.json");
   writeFileSync(manifest, canonicalScopedJson(bundle), { mode: 0o600 });
   const inspection = inspectBundleFile(manifest);
-  expect(inspection.verdicts.filter(v => v.candidate)).toHaveLength(2);
+  if (!skipVerdictAssertions) {
+    if (hold) {
+      for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({ candidate: false, unresolved: [hold] });
+    } else expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(candidates);
+  }
   const local = f.sources[0], global = join(local.globalRoot, "spider.db");
   vi.stubEnv("SPIDER_GLOBAL_ROOT", local.globalRoot);
   const run = (...args: string[]) => {
@@ -60,6 +97,1274 @@ function fixture() {
   const apply = (digest: string) => run("apply", "--manifest", manifest, "--plan", output, "--cohort", cohort, "--confirm", digest);
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
+
+async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false, legacyEpoch = 1) {
+  const f = roamingInput(mode, adopted, legacyEpoch), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
+  if (problem?.startsWith("shared")) {
+    const source = f.sources[0], project = source.projects[0].project, common = join(project, ".git");
+    const repoFile = join(common, "spider", "repo.db");
+    mkdirSync(join(common, "spider"), { recursive: true });
+    renameSync(source.repos[0].path, repoFile);
+    source.repos[0].path = repoFile;
+    const sibling = join(f.root, HUB, "sibling"), siblingFile = join(sibling, ".spider", "project.db");
+    mkdirSync(join(sibling, ".spider"), { recursive: true });
+    const second = legacyReplica("worktree", HUB);
+    second.db.prepare("UPDATE roam_meta SET store_key='worktree:fixture-repo:sibling'").run();
+    second.db.close();
+    if (problem === "shared-reversed") {
+      const originalFile = source.projects[0].path;
+      renameSync(originalFile, siblingFile);
+      renameSync(join(second.root, "store.db"), originalFile);
+      source.projects[0] = { path: siblingFile, project: sibling };
+      source.projects.push({ path: originalFile, project });
+      f.workFiles[0] = siblingFile;
+    } else {
+      renameSync(join(second.root, "store.db"), siblingFile);
+      source.projects.push({ path: siblingFile, project: sibling });
+    }
+    const global = openDb(join(source.globalRoot, "spider.db"), { fileMustExist: true });
+    try {
+      global.prepare("UPDATE projects SET git_common_dir=?,repo_key=? WHERE project_key=?").run(common, "fixture-repo", project);
+      global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?,1,1)")
+        .run(sibling, sibling, problem === "shared-wrong-common" ? join(sibling, ".git") : common,
+          problem === "shared-wrong-pair" ? "other-repo" : "fixture-repo", siblingFile);
+    } finally { global.close(); }
+  }
+  const historyMachine = mode === "boxMove" ? BOX : HUB;
+  const placements = f.sources.map(({ machine, globalRoot, projects, repos }, index) => {
+    const project = projects[0].project;
+    const cwd = index && problem === "outside" ? join(project, "../project-other") :
+      mode === "returned" || index && problem === "nested" ? join(project, "subdir") : project;
+    mkdirSync(cwd, { recursive: true });
+    const dir = index ? join(f.root, machine, "agent", "sessions", "roaming") : join(f.root, "sessions", "project");
+    mkdirSync(dir, { recursive: true });
+    if (index) f.sources[index].transcriptRoots.push(dir);
+    const file = join(dir, index ? "parent.jsonl" : "2026-01-01T00-00-00-000Z_parent.jsonl");
+    writeFileSync(file, [JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp, cwd }),
+      JSON.stringify({ type: "message", id: "turn", parentId: null, timestamp, message: { role: "user", content: "work", timestamp: 1 } }), ""].join("\n"));
+    const stat = statSync(project, { bigint: true });
+    const folder = { path: project, dev: String(stat.dev), ino: String(stat.ino) };
+    const here = statSync(cwd, { bigint: true });
+    const nativeOrigin = index ? null : { machineId: machine, folder: { path: cwd, dev: String(here.dev), ino: String(here.ino) }, file };
+    const placement = parsePlacementV1({ version: 1, machineId: machine, sessionId, historyMachine, cwd, file,
+      logicalPath: ["project"], nativeOrigin, stores: [WORK_KEY, "repo:fixture-repo"] });
+    const global = openDb(join(globalRoot, "spider.db"), { fileMustExist: true });
+    try {
+      chmodSync(join(globalRoot, "roam"), 0o700);
+      writeRoamMachineRole(global, { version: 1, role: index ? "box" : "hub", machineId: machine, hubMachineId: HUB });
+      const replica = mode === "boxMove" && machine === HUB;
+      if (nativeOrigin && !replica) writeLocal(global, "relocate-native-origin", sessionId, nativeOrigin);
+      const saved = index && problem === "placement" ? { ...placement, logicalPath: ["elsewhere"] } : placement;
+      writeLocal(global, "relocate-managed", sessionId, replica ? undefined : saved);
+      if ((mode === "mixed" || mode === "mixed-runs") && !index) {
+        const other = file.replace("_parent.jsonl", "_other.jsonl");
+        writeFileSync(other, `${JSON.stringify({ type: "session", version: 3, id: "other", timestamp, cwd })}\n`);
+        writeLocal(global, "relocate-managed", "other", { ...placement, sessionId: "other", file: other, nativeOrigin: { machineId: machine, folder, file: other } });
+      }
+      const links = [projects[0], repos[0]].map(({ path }, i) => {
+        const db = openDb(path, { fileMustExist: true }), { dev, ino } = statSync(path, { bigint: true });
+        const key = placement.stores[i];
+        let streamId: string;
+        try {
+          if (i) db.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
+          streamId = String(db.prepare("SELECT stream_id FROM roam_meta").pluck().get());
+        } finally { db.close(); }
+        linkVerifiedStore(global, { key, machineId: machine, file: path, storage: index ? "private" : "native",
+          dev: String(dev), ino: String(ino), streamId });
+        return verifyStoreLink(global, key);
+      });
+      associateFolder(global, { ...folder, worktreeKey: WORK_KEY, repoKey: "repo:fixture-repo",
+        ...(!index && problem?.startsWith("shared") ? { gitCommonDir: dirname(dirname(repos[0].path)) } : {}) });
+      if (index && (problem?.startsWith("registered") || problem === "realistic")) {
+        // linkedProject strips the repo: prefix when writable resolution registers this row.
+        const common = problem === "registered-git" ? join(project, ".git") : null;
+        global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?,1,1)")
+          .run(project, project, common, "fixture-repo", projects[0].path);
+      }
+      // Close a final writer after read-only link verification to drain WAL sidecars.
+      for (const link of links) openDb(link.file, { fileMustExist: true }).close();
+      return { placement, links, journal: openJournal(join(globalRoot, "roam", "journal.db")) };
+    } finally { global.close(); }
+  });
+  const journal = createRelocateJournal(placements[0].journal, HUB);
+  const moves = ["v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "v0-cccccccc-cccc-4ccc-8ccc-cccccccccccc", "v0-dddddddd-dddd-4ddd-8ddd-dddddddddddd"];
+  const endpoints = mode === "boxMove" ? placements.slice(1) : placements;
+  for (const [index, through] of f.departures!.slice(mode === "boxMove" ? 1 : 0).entries()) {
+    if (through === undefined || !index && problem === "boundary") continue;
+    const from = endpoints[index % 2], to = endpoints[1 - index % 2], epoch = legacyEpoch + index * 2, startedAt = epoch + 1;
+    const source = { sessionId, state: "running", machineId: from.placement.machineId, epoch, destination: null,
+      updatedAt: (!index && (problem === "initial-zero" || problem === "realistic")) || (index && problem === "later-zero") ? 0 :
+        !index && problem === "initial-mismatch" ? 9 : index ? index * 2 : 1, moveId: moves[index - 1] ?? null };
+    const startup = (problem === "realistic" || problem?.startsWith("startup")) && from.placement.machineId === HUB;
+    const plan = parseContextPlan({ version: 1, moveId: moves[index], source, startedAt,
+      sourcePlacement: from.placement, destinationPlacement: to.placement, ...(startup ? { startupRows: 2 } : {}) });
+    const moveId = plan.moveId, artifactId = sessionArtifactForMove(moveId);
+    const sourceCuts = from.links.map(({ key, machineId, streamId }, i) => ({ key, sender: machineId, streamId, through: i ? 0 : through }));
+    if (problem === "beyond head") sourceCuts[0].through += 1000;
+    if (problem === "swapped stream") sourceCuts[0].streamId = to.links[0].streamId;
+    const session = await inspectSession(from.placement.file, sessionId);
+    const transcriptArtifact = await stageArtifact(session.file, "session", DEFAULT_LIMITS, { root: join(f.root, "stage"), artifactId });
+    const captured = parseContextCapture({ session: { ...session, artifactId }, transcriptArtifact, sourceCuts }, plan);
+    await journal.save(parseCheckpoint({ version: 1, plan, completed: steps.slice(0, 1), captured: null, installed: null,
+      terminal: null, result: null, destinationCuts: [] }), problem === "timing" || problem === "realistic" ?
+        { step: steps[0], startedAt: 1, endedAt: 2, elapsedMs: 1234.5678 } : undefined);
+    for (const endpoint of [from, to]) {
+      const localPlan = endpoint === placements[0] ? plan : wireContextPlan(plan);
+      endpoint.journal.begin({ id: moveId, machineId: HUB, expectedEpoch: epoch, kind: "relocate-v0", args: json({ plan: localPlan }) });
+      endpoint.journal.record(moveId, endpoint === from ? "relocate-context-source" : incomingMoveAction,
+        json({ plan: localPlan, links: endpoint.links }));
+    }
+    if ((mode === "undone" || mode === "undo-return" && index === 1) && problem === "early") {
+      const restored = { ...source, epoch: epoch + 2, moveId, updatedAt: startedAt };
+      await journal.save(parseCheckpoint({ version: 1, plan, completed: steps.slice(0, 2), captured: null, installed: null,
+        terminal: "fixture", result: { disposition: "undone", home: restored, moveId, placement: from.placement, terminal: "fixture" }, destinationCuts: [] }));
+      continue;
+    }
+    if (problem !== "capture") from.journal.record(moveId, "relocate-capture", json({ captured }));
+    if (mode === "undone" && problem === "captured-only") {
+      const restored = { ...source, epoch: epoch + 2, moveId, updatedAt: startedAt };
+      await journal.save(parseCheckpoint({ version: 1, plan, completed: steps.slice(0, 4), captured, installed: null,
+        terminal: "fixture", result: { disposition: "undone", home: restored, moveId, placement: from.placement, terminal: "fixture" }, destinationCuts: [] }));
+      continue;
+    }
+    if (problem === "metadata") from.journal.record(moveId, "diagnostic", json({ duration: 0.125 }));
+    if (problem === "role") to.journal.record(moveId, "relocate-context-source", json({ plan: wireContextPlan(plan), links: from.links }));
+    if (problem === "unmatched") {
+      const extra = { ...wireContextPlan(plan), moveId: moves[1] };
+      to.journal.begin({ id: extra.moveId, machineId: HUB, expectedEpoch: epoch, kind: "relocate-v0", args: json({ plan: extra }) });
+      to.journal.record(extra.moveId, incomingMoveAction, json({ plan: extra, links: to.links }));
+    }
+    const home = { ...source, machineId: to.placement.machineId, epoch: epoch + 2, moveId, updatedAt: startedAt };
+    const note = { timestamp, text: "Arrived", epoch: home.epoch };
+    const installed = { placement: to.placement, session: { ...await inspectSession(to.placement.file, sessionId), artifactId: moveId },
+      proof: { sessionId, originMachine: historyMachine, ...(startup ? { stores: to.links.map(link => ({ ...link })),
+        startupRows: { capture: startupCaptureDigest(captured), digests: ["a".repeat(64), "b".repeat(64)], cuts: sourceCuts } } :
+        { stores: to.links.map((link, i) => ({ ...link, cursor: sourceCuts[i] })) }) },
+      arrival: { ...note, bytes: arrivalNoteBytes({ ...note, sessionId, moveId, leaf: session.leaf }) } };
+    if (problem === "installed stream" || problem === "startup installed stream") installed.proof.stores[0].streamId = from.links[0].streamId;
+    const receipt = parseContextInstall(installed, plan, captured, captured.sourceCuts);
+    to.journal.record(moveId, transcriptReadyAction, json({ session: installed.session,
+      ...(startup ? { capture: startupCaptureDigest(captured), cuts: sourceCuts } : {}) }));
+    recordInstalledSession(to.journal, moveId, receipt);
+    if (problem === "retry" || problem === "retry-conflict") {
+      const retried = structuredClone(receipt);
+      if (problem === "retry-conflict") retried.session.sha256 = "f".repeat(64);
+      recordInstalledSession(to.journal, moveId, retried);
+    }
+    const undo = mode === "undone" || mode === "undo-return" && index === 1;
+    if (problem !== "finalize" && !undo || problem === "late install") recordFinalizedArrival(to.journal, plan, receipt);
+    if (problem === "startup spawn") recordStartupSpawn(to.journal, plan, receipt);
+    if (problem === "retry-after" || problem === "late install") recordInstalledSession(to.journal, moveId, receipt);
+    const result = { disposition: "relocated", home, moveId, placement: to.placement, terminal: "fixture" };
+    const destinationCuts = structuredClone(sourceCuts);
+    if (problem === "different cuts") destinationCuts[0].through--;
+    const undone = { ...result, disposition: "undone", home: { ...home, machineId: from.placement.machineId }, placement: from.placement };
+    await journal.save(parseCheckpoint({ version: 1, plan, completed: problem === "no commit" || undo ? steps.slice(0, 6) : steps,
+      captured, installed, terminal: "fixture", result: problem === "incomplete" ? null : problem === "undo" || undo ? undone : result, destinationCuts }));
+  }
+  if (problem === "metadata") {
+    placements[0].journal.begin({ id: "metrics", machineId: HUB, expectedEpoch: null, kind: "metrics", args: {} });
+    placements[0].journal.record("metrics", "done", { duration: 0.125 });
+  }
+  return f;
+}
+
+it("collects a checkpoint saved with fractional elapsed time", async () => {
+  const f = await movedInput("returned", "timing"), hub = f.sources[0];
+  const content = collectOffline(hub, { cohort: "joined", scratchRoot: f.control });
+  const row = content.journal!.tables.roam_operation_actions!.rows.find(action => action.action === "relocate-checkpoint")!;
+  expect(JSON.parse(row.result_json as string).timing).toEqual({ step: steps[0], startedAt: 1, endedAt: 2, elapsedMs: 1234.5678 });
+  expect(content.errors.filter(error => error.code === "journal-invalid-json")).toEqual([]);
+});
+
+it("inspects and confirms a move with fractional checkpoint timing", async () => {
+  const f = await movedInput("returned", "timing");
+  const { plan, apply } = fixture("first", f, undefined, f.sources.length, undefined, true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("converts a first hub-to-box move and return with deployed journal shapes", async () => {
+  const f = await movedInput("returned", "realistic");
+  const { plan, apply, parts } = fixture("first", f, undefined, f.sources.length, undefined, false, true);
+  const installed = (machine: string, id: string) => {
+    const row = parts.find(part => part.content.machine === machine)!.content.journal!.tables.roam_operation_actions!.rows
+      .find(row => row.operation_id === id && row.action === "relocate-installed")!;
+    return JSON.parse(row.result_json as string).installed.proof;
+  };
+  const outbound = installed(BOX, "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  const returning = installed(HUB, "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+  expect(outbound.startupRows).toMatchObject({ capture: expect.any(String), cuts: expect.any(Array) });
+  expect(outbound.stores.every((store: object) => !("cursor" in store))).toBe(true);
+  expect(returning.startupRows).toBeUndefined();
+  expect(returning.stores.every((store: object) => "cursor" in store)).toBe(true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const source of f.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+  }
+});
+
+it("accepts finite fractional metadata in journal actions and completed operations", async () => {
+  const f = await movedInput("returned", "metadata");
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it.each(["registered", "registered-git"])("accepts the %s private project produced by writable resolution", async problem => {
+  const f = await movedInput("returned", problem);
+  const { plan, apply } = fixture("first", f, undefined, f.sources.length, undefined, false, true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("collects a native linked worktree and registered sibling sharing one Git repo", async () => {
+  const f = await movedInput("returned", "shared"), source = f.sources[0];
+  const content = collectOffline(source, { cohort: "joined", scratchRoot: f.control });
+  const repos = content.files.filter(file => file.scope === "repo");
+  expect(content.catalog!.tables.projects!.rows).toHaveLength(2);
+  expect(content.catalog!.tables.roam_folder_associations!.rows).toHaveLength(1);
+  expect(content.files.filter(file => file.scope === "worktree")).toHaveLength(2);
+  expect(repos).toHaveLength(1);
+  expect(repos[0].path).toBe(source.repos[0].path);
+  expect(content.errors).toEqual([]);
+  expect(content.files.flatMap(file => file.errors)).toEqual([]);
+  const { inspection } = fixture("first", f);
+  expect(inspection.verdicts.filter(verdict => verdict.candidate)).toHaveLength(2);
+});
+
+it("inspects a linked sibling whose shared repo is declared by the other worktree", async () => {
+  const f = await movedInput("returned", "shared-reversed");
+  const { inspection, parts } = fixture("first", f);
+  const hub = parts.find(part => part.content.machine === HUB)!.content;
+  const repo = hub.files.find(file => file.scope === "repo")!;
+  expect(repo.project).not.toBe(f.sources[0].projects[0].project);
+  expect(inspection.verdicts.filter(verdict => verdict.root === "parent").every(verdict => verdict.candidate)).toBe(true);
+});
+
+it.each(["shared-wrong-common", "shared-wrong-pair"])("holds a sibling registration with %s", async problem => {
+  const f = await movedInput("returned", problem), source = f.sources[0];
+  const content = collectOffline(source, { cohort: "joined", scratchRoot: f.control });
+  expect(content.files.some(file => file.errors.length > 0)).toBe(true);
+});
+
+it("holds a registered path that is neither native nor linked", async () => {
+  const f = await movedInput("returned", "registered-git"), source = f.sources[1];
+  const unrelated = join(source.projects[0].project, "unknown.db");
+  const db = openDb(join(source.globalRoot, "spider.db"), { fileMustExist: true });
+  try { db.prepare("UPDATE projects SET db_path=?").run(unrelated); } finally { db.close(); }
+  const content = collectOffline({ ...source, repos: [], additional: [{ scope: "repo", path: source.repos[0].path }] },
+    { cohort: "joined", scratchRoot: f.control });
+  expect(content.files.find(file => file.path === unrelated)?.errors.map(error => error.code)).toContain("repo-location-unproved");
+  expect(content.files.some(file => file.path === join(source.projects[0].project, ".git", "spider", "repo.db"))).toBe(false);
+});
+
+it("converts an adopted legacy home that has not moved", () => {
+  const f = roamingInput("first", true);
+  const { inspection, plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  expect(originalChanges(global).filter(row => row.entity === "session_homes").map(row => [row.body?.state, row.body?.epoch]))
+    .toEqual([[null, 1], ["running", 1]]);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it("converts an adopted legacy home after its first move with a zero preflight timestamp", async () => {
+  const f = await movedInput("moved", "initial-zero", true);
+  const { inspection, plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  expect(originalChanges(global).filter(row => row.entity === "session_homes").map(row => [row.body?.state, row.body?.epoch]))
+    .toEqual([[null, 1], ["running", 1], ["moving", 2], ["running", 3]]);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it("converts a stationary legacy home adopted at epoch seven", () => {
+  const f = roamingInput("first", true, 7);
+  const { inspection, plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const chain = originalChanges(global).filter(row => row.entity === "session_homes");
+  expect(chain.map(row => [row.body?.state, row.body?.epoch])).toEqual([[null, 7], ["running", 7]]);
+  expect(checkHomeChain(chain, HUB, global.stream!, "parent", chain[1].body!).count).toBe(2);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("converts the first move after adoption at epoch seven", async () => {
+  const f = await movedInput("moved", "initial-zero", true, 7);
+  const { inspection, plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const chain = originalChanges(global).filter(row => row.entity === "session_homes");
+  expect(chain.map(row => [row.body?.state, row.body?.epoch])).toEqual([[null, 7], ["running", 7], ["moving", 8], ["running", 9]]);
+  expect(checkHomeChain(chain, HUB, global.stream!, "parent", chain[3].body!).count).toBe(4);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+  const db = openDb(f.workFiles[1], { fileMustExist: true });
+  try { expect(db.prepare("SELECT goal FROM ledger_work").all()).toEqual([{ goal: "From second home" }]); }
+  finally { db.close(); }
+});
+
+it.each(["epoch", "machine", "late unmanaged"] as const)("rejects adoption with %s mismatch", async problem => {
+  const f = problem === "late unmanaged" ? await movedInput("moved", "initial-zero", true, 7) : roamingInput("first", true, 7);
+  const { parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const chain = originalChanges(global).filter(row => row.entity === "session_homes");
+  const live = chain.at(-1)!.body!;
+  expect(() => checkHomeChain(chain, HUB, global.stream!, "parent", live)).not.toThrow();
+  const changed = structuredClone(chain);
+  if (problem === "epoch") changed[1].body!.epoch = 8;
+  else if (problem === "machine") changed[1].body!.machine_id = BOX;
+  else changed[2].body!.state = null;
+  expect(() => checkHomeChain(changed, HUB, global.stream!, "parent", live)).toThrow("Invalid original home history");
+});
+
+it("rejects an unmanaged epoch seven without its adoption record", () => {
+  const { parts } = fixture("first", roamingInput("first", true, 7), undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const first = originalChanges(global).filter(row => row.entity === "session_homes").slice(0, 1);
+  expect(() => checkHomeChain(first, HUB, global.stream!, "parent", first[0].body!)).toThrow("Invalid original home history");
+});
+
+it("holds an adopted move with a mismatched first-home timestamp", async () => {
+  const f = await movedInput("moved", "initial-mismatch", true);
+  expect(fixture("first", f, "Move cut disagrees with history").plan().code).not.toBe(0);
+});
+
+it("rejects a changed unmanaged prefix before proving an adopted move", async () => {
+  const { parts } = fixture("first", await movedInput("moved", "initial-zero", true));
+  const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
+  const stores = parts.map(part => part.content.files.find(file => file.scope === "worktree")!.inventory!);
+  chain[0].body!.machine_id = BOX;
+  expect(() => proveMovedHistory(HUB, "parent", WORK_KEY, chain, stores, readDepartures(parts.map(p => p.content), new Set())))
+    .toThrow("Invalid original home history");
+});
+
+it("accepts the zero timestamp saved by first-home preflight", async () => {
+  const f = await movedInput("returned", "initial-zero");
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it.each(["later-zero", "initial-mismatch"])("holds a %s home timestamp", async problem => {
+  expect(fixture("first", await movedInput("returned", problem), "Move cut disagrees with history").plan().code).not.toBe(0);
+});
+
+it("accepts an identical retried install before finalization", async () => {
+  const f = await movedInput("returned", "retry");
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it.each(["retry-conflict", "retry-after"])("holds an invalid install sequence: %s", async problem => {
+  expect(fixture("first", await movedInput("returned", problem), "Unproved move arrival").plan().code).not.toBe(0);
+});
+
+it.each(["moved", "returned", "mixed", "boxMove"] as const)("converts only at the current home after a %s session", async mode => {
+  const f = await movedInput(mode), index = mode === "returned" ? 0 : mode === "boxMove" ? 2 : 1;
+  const { plan, apply, parts } = fixture("first", f, undefined, mode === "mixed" ? 4 : f.sources.length);
+  const participant = parts.find(part => part.content.machine === BOX)!.content.journal!;
+  expect(participant.tables.roam_operations!.rows.map(row => row.result_json)).toEqual(mode === "returned" ? [null, null] : [null]);
+  if (mode === "boxMove") {
+    const replica = parts[0].content.files.find(file => file.scope === "worktree")!.inventory!;
+    expect(replica.tables.roam_sessions!.rows).toMatchObject([{ epoch: 1, state: "retired", move_id: null, freeze_seq: null }]);
+  }
+  const home = parts[index].content.files.find(file => file.scope === "worktree")!.inventory!;
+  expect(home.tables.roam_seed_progress!.rows.length).toBeGreaterThan(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[index].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const machine of [index, ...f.sources.map((_, i) => i).filter(i => i !== index)]) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[machine].globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+    const db = openDb(f.workFiles[machine], { fileMustExist: true });
+    try {
+      expect(db.pragma("user_version")).toBe(15);
+      const goals = db.prepare("SELECT session_id,goal,display_number FROM ledger_work").all();
+      expect(goals).toEqual(machine === index ? [{ session_id: "parent", goal: "From second home", display_number: 1 }] :
+        mode === "mixed" ? [{ session_id: "other", goal: "Separate task", display_number: 1 }] : []);
+    } finally { db.close(); }
+  }
+});
+
+it.each([
+  ["late", "Write outside frozen move interval"], ["lateSession", "Write outside frozen move interval"],
+  ["boundary", "Missing move checkpoint"], ["capture", "Missing or conflicting source capture"],
+  ["freeze", "Conflicting frozen membership"],
+  ["different cuts", "Conflicting move checkpoint"], ["beyond head", "Move cut disagrees with history"],
+  ["swapped stream", "Unbound participant store"], ["installed stream", "Unproved move arrival"],
+  ["no commit", "Conflicting move checkpoint"], ["undo", "Conflicting undo checkpoint"], ["placement", "Move placement disagrees"],
+  ["unmatched", "Hub move record missing or pruned"], ["role", "Conflicting move participant role"],
+  ["finalize", "Unproved move arrival"], ["outside", "Move placement disagrees"],
+  ["receipt", "Incomplete move delivery"], ["gap", "Missing legacy stream"],
+  ["clock", "Writer clock disagrees"], ["head clock", "Writer clock disagrees"],
+] as const)("holds a moved session with a %s problem", async (problem, reason) => {
+  const f = await movedInput(problem === "late" || problem === "lateSession" ? problem : problem === "boundary" ? "returned" : "moved", problem);
+  if (problem === "freeze") {
+    const db = openDb(f.workFiles[0], { fileMustExist: true });
+    try { db.exec("UPDATE roam_sessions SET freeze_seq=2 WHERE session_id='parent'"); } finally { db.close(); }
+  }
+  if (problem === "clock" || problem === "head clock") {
+    const db = openDb(f.workFiles[0], { fileMustExist: true });
+    try { db.exec(problem === "clock" ? "UPDATE roam_changes SET hlc_ms=0,hlc_count=0 WHERE seq=2" : "UPDATE roam_meta SET hlc_ms=0,hlc_count=0"); }
+    finally { db.close(); }
+  }
+  if (problem === "gap" || problem === "receipt") {
+    const db = openDb(f.workFiles[problem === "gap" ? 0 : 1], { fileMustExist: true });
+    try { expect(db.prepare(problem === "gap" ? "DELETE FROM roam_changes WHERE seq=2" : "DELETE FROM roam_receipts WHERE through_seq=3").run().changes).toBe(1); }
+    finally { db.close(); }
+  }
+  const input = fixture("first", f, reason);
+  if (problem === "unmatched") expect(input.inspection.verdicts.filter(v => v.root === "parent").every(v => v.reasons.length === 0)).toBe(true);
+  expect(input.plan().code).not.toBe(0);
+});
+
+it.each(["digest", "result"] as const)("rejects a hub %s inconsistent with the checkpoint", async problem => {
+  const f = await movedInput("moved");
+  const input = fixture("first", f, problem === "digest" ? "Unbound move operation" : "Incomplete move journal", 0, (_, hub) => {
+    const tables = hub.journal!.tables, operation = tables.roam_operations!.rows[0];
+    const actions = tables.roam_operation_actions!.rows;
+    if (problem === "digest") {
+      const { plan } = JSON.parse(String(actions.find(row => row.action === "relocate-context-source")!.result_json));
+      operation.digest = evidenceDigest({ machineId: HUB, kind: "relocate-v0", expectedEpoch: 1, args: { plan: { ...plan, startedAt: 99 } } });
+    } else {
+      const value = JSON.parse(String(operation.result_json));
+      value.result.terminal = "different";
+      operation.result_json = actions.find(row => row.action === "done")!.result_json = JSON.stringify(value);
+    }
+  });
+  expect(input.plan().code).not.toBe(0);
+});
+
+it.each(["mixed", "mixed-runs"] as const)("holds only the root whose hub move record was pruned: %s", async mode => {
+  const f = await movedInput(mode), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const { inspection, plan } = fixture("first", f, undefined, 0, (_box, hub) => {
+    for (const table of ["roam_operations", "roam_operation_actions"]) {
+      const rows = hub.journal!.tables[table]!.rows;
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
+    }
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  const other = inspection.verdicts.filter(v => v.root === "other");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => !v.candidate && v.unresolved.includes("Hub move record missing or pruned"))).toBe(true);
+  expect(other.length).toBeGreaterThan(0);
+  expect(other.every(v => v.candidate && !v.unresolved.includes("Unmatched participant operation")), JSON.stringify(other)).toBe(true);
+  expect(plan().code).not.toBe(0);
+});
+
+it("does not isolate a pruned root when its live row names another owner", async () => {
+  const f = await movedInput("mixed-runs"), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const { inspection } = fixture("first", f, undefined, 0, (_box, hub) => {
+    for (const table of ["roam_operations", "roam_operation_actions"]) {
+      const rows = hub.journal!.tables[table]!.rows;
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
+    }
+    const inventory = hub.files.find(file => file.path === f.workFiles[0])!.inventory!;
+    inventory.tables.run_events!.rows[0].session_id = "other";
+    const { digest: _digest, ...body } = inventory;
+    inventory.digest = evidenceDigest(body);
+  }, false, false, true);
+  const other = inspection.verdicts.filter(v => v.root === "other");
+  expect(other.length).toBeGreaterThan(0);
+  expect(other.every(v => !v.candidate)).toBe(true);
+});
+
+it("holds the cohort when a pruned participant cannot identify its root", async () => {
+  const f = await movedInput("mixed"), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const { inspection } = fixture("first", f, undefined, 0, (box, hub) => {
+    for (const table of ["roam_operations", "roam_operation_actions"]) {
+      const rows = hub.journal!.tables[table]!.rows;
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
+    }
+    box.journal!.tables.roam_operation_actions!.rows.find(row => row.operation_id === id && row.action === incomingMoveAction)!.result_json = '{"plan":null}';
+  }, false, false, true);
+  const other = inspection.verdicts.filter(v => v.root === "other");
+  expect(other.length).toBeGreaterThan(0);
+  expect(other.every(v => !v.candidate && v.unresolved.includes("Unidentified participant operation"))).toBe(true);
+});
+
+it("accepts a participant's own earlier arrival marker on a second visit", async () => {
+  const f = await movedInput("revisit"), box = openDb(f.workFiles[1], { fileMustExist: true });
+  try { expect(box.prepare("SELECT epoch,state,move_id FROM roam_sessions WHERE session_id='parent'").get()).toEqual({
+    epoch: 7, state: "active", move_id: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }); }
+  finally { box.close(); }
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const index of [1, 0]) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[index].globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+  }
+});
+
+it("accepts the earlier arrival marker after the revisited participant freezes again", async () => {
+  const f = await movedInput("revisit-return"), box = openDb(f.workFiles[1], { fileMustExist: true });
+  try { expect(box.prepare("SELECT epoch,state,move_id FROM roam_sessions WHERE session_id='parent'").get()).toEqual({
+    epoch: 7, state: "frozen", move_id: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }); }
+  finally { box.close(); }
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("rejects an earlier move that was not this participant's arrival", async () => {
+  const f = await movedInput("revisit"), box = openDb(f.workFiles[1], { fileMustExist: true });
+  try { box.prepare("UPDATE roam_sessions SET move_id=? WHERE session_id='parent'")
+    .run("v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"); }
+  finally { box.close(); }
+  expect(fixture("first", f, "Conflicting active membership").plan().code).not.toBe(0);
+});
+
+it("converts after an installed return to the hub is undone back to the box", async () => {
+  const f = await movedInput("undo-return"), id = "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const { plan, apply, parts } = fixture("first", f);
+  const hubActions = parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.operation_id === id);
+  expect(hubActions.map(row => row.action)).toEqual(expect.arrayContaining(["relocate-checkpoint", incomingMoveAction, "relocate-installed", "done"]));
+  const checkpoint = JSON.parse(String(hubActions.filter(row => row.action === "relocate-checkpoint").at(-1)!.result_json)).checkpoint;
+  expect(checkpoint).toMatchObject({ plan: { source: { machineId: BOX, epoch: 3 }, destinationPlacement: { machineId: HUB } },
+    captured: expect.any(Object), installed: expect.any(Object), result: { disposition: "undone", home: { machineId: BOX, epoch: 5 } } });
+  expect(checkpoint.completed).toContain("install-destination");
+  expect(checkpoint.completed).not.toContain("commit-home");
+  const pending = new Set([canonicalScopedJson([BOX, id])]);
+  const departure = readDepartures(parts.map(part => part.content), pending)(HUB, "parent", WORK_KEY, id);
+  expect(departure).toMatchObject({ disposition: "undone", destinationMachine: HUB, arrival: { machineId: BOX, epoch: 5 } });
+  expect(pending.size).toBe(0);
+  const unbound = structuredClone(parts.map(part => part.content));
+  const actions = unbound[0].journal!.tables.roam_operation_actions!.rows;
+  const incoming = actions.findIndex(row => row.operation_id === id && row.action === incomingMoveAction);
+  expect(incoming).toBeGreaterThanOrEqual(0);
+  actions.splice(incoming, 1);
+  expect(() => readDepartures(unbound, new Set())(HUB, "parent", WORK_KEY, id)).toThrow("Unbound participant plan");
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const index of [1, 0]) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[index].globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+    const db = openDb(f.workFiles[index], { fileMustExist: true });
+    try {
+      expect(db.prepare("SELECT session_id,goal FROM ledger_work").all()).toEqual(index === 1
+        ? [{ session_id: "parent", goal: "After undone return" }] : []);
+    } finally { db.close(); }
+  }
+});
+
+it("holds a return to the hub undone before capture", async () => {
+  const f = await movedInput("undo-return", "early"), id = "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const { inspection, plan, parts } = fixture("first", f, undefined, 0, undefined, false, false, true);
+  const actions = parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.operation_id === id);
+  const checkpoints = actions.filter(row => row.action === "relocate-checkpoint").map(row => JSON.parse(String(row.result_json)).checkpoint);
+  const checkpoint = checkpoints.find(value => value.result?.disposition === "undone");
+  expect(checkpoint).toMatchObject({ captured: null, installed: null, result: { disposition: "undone" } });
+  const departure = readDepartures(parts.map(part => part.content), new Set())(HUB, "parent", WORK_KEY, id);
+  expect(departure).toMatchObject({ disposition: "undone", destinationMachine: HUB, arrival: { machineId: BOX, epoch: 5 } });
+  expect(departure.cut).toBeUndefined();
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected).toHaveLength(2);
+  for (const verdict of affected) expect(verdict).toMatchObject({ candidate: false, unresolved: ["Missing undo boundary"] });
+  expect(plan().code).not.toBe(0);
+});
+
+it("accepts a proven undone move and keeps the original machine as home", async () => {
+  const f = await movedInput("undone");
+  const { plan, apply, parts } = fixture("first", f);
+  const box = parts.find(part => part.content.machine === BOX)!.content.journal!.tables.roam_operations!.rows;
+  expect(box).toEqual([expect.objectContaining({ result_json: null, completed_at: null })]);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const source of f.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+  }
+  const db = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(db.prepare("SELECT goal FROM ledger_work").all()).toEqual([{ goal: "After undo" }]); }
+  finally { db.close(); }
+});
+
+it("holds an undone move whose destination cuts differ from the captured cuts", async () => {
+  const f = await movedInput("undone", "different cuts");
+  const { inspection, plan, parts } = fixture("first", f, undefined, 0, undefined, false, false, true);
+  const hub = parts.find(part => part.content.machine === HUB)!.content;
+  const checkpoint = JSON.parse(hub.journal!.tables.roam_operation_actions!.rows
+    .filter(row => row.action === "relocate-checkpoint").at(-1)!.result_json as string).checkpoint;
+  expect(checkpoint.destinationCuts.length).toBeGreaterThan(0);
+  expect(checkpoint.destinationCuts).not.toEqual(checkpoint.captured.sourceCuts);
+  for (const [index, cut] of checkpoint.destinationCuts.entries()) {
+    const cursor = checkpoint.installed.proof.stores[index].cursor;
+    expect(cursor).toMatchObject({ key: cut.key, sender: cut.sender, streamId: cut.streamId });
+    expect(cursor.through).toBeGreaterThanOrEqual(cut.through);
+  }
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.map(v => v.candidate)).not.toContain(true);
+  for (const verdict of affected) expect(verdict.unresolved).toContain("Conflicting undo checkpoint");
+  expect(plan().code).not.toBe(0);
+});
+
+it.each([["cursor", "installed stream"], ["plain startup", "startup installed stream"]] as const)(
+  "holds an undone move whose %s installed stores differ from the authorized links", async (kind, problem) => {
+  const f = await movedInput("undone", problem);
+  const { inspection, plan, parts } = fixture("first", f, undefined, 0, undefined, false, false, true);
+  const hub = parts.find(part => part.content.machine === HUB)!.content;
+  const box = parts.find(part => part.content.machine === BOX)!.content;
+  const checkpoint = JSON.parse(hub.journal!.tables.roam_operation_actions!.rows
+    .filter(row => row.action === "relocate-checkpoint").at(-1)!.result_json as string).checkpoint;
+  const rows = box.journal!.tables.roam_operation_actions!.rows;
+  const installed = JSON.parse(rows.find(row => row.action === "relocate-installed")!.result_json as string).installed;
+  const links = JSON.parse(rows.find(row => row.action === incomingMoveAction)!.result_json as string).links;
+  expect(installed).toEqual(checkpoint.installed);
+  expect(installed.proof.stores.every((store: object) => "cursor" in store)).toBe(kind === "cursor");
+  expect(Boolean(installed.proof.startupRows)).toBe(kind === "plain startup");
+  expect(installed.proof.stores[0].streamId).not.toBe(links[0].streamId);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.map(v => v.candidate)).not.toContain(true);
+  for (const verdict of affected) expect(verdict.unresolved).toContain("Unproved move arrival");
+  expect(plan().code).not.toBe(0);
+});
+
+it("holds an undone move with a startup spawn but no finalized arrival", async () => {
+  const f = await movedInput("undone", "startup spawn");
+  const { inspection, plan, parts } = fixture("first", f, undefined, 0, undefined, false, false, true);
+  const box = parts.find(part => part.content.machine === BOX)!.content;
+  const rows = box.journal!.tables.roam_operation_actions!.rows;
+  expect(rows.filter(row => row.action === "relocate-startup-spawn")).toHaveLength(1);
+  expect(rows.filter(row => row.action === "relocate-arrival-finalized")).toHaveLength(0);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.map(v => v.candidate)).not.toContain(true);
+  for (const verdict of affected) expect(verdict.unresolved).toContain("Conflicting move participant role");
+  expect(plan().code).not.toBe(0);
+});
+
+it("accepts an undone startup move with matching plain install links", async () => {
+  const f = await movedInput("undone", "startup");
+  const { plan, apply, parts } = fixture("first", f);
+  const box = parts.find(part => part.content.machine === BOX)!.content;
+  const rows = box.journal!.tables.roam_operation_actions!.rows;
+  const installed = JSON.parse(rows.find(row => row.action === "relocate-installed")!.result_json as string).installed;
+  const links = JSON.parse(rows.find(row => row.action === incomingMoveAction)!.result_json as string).links;
+  expect(installed.proof.startupRows).toBeDefined();
+  expect(installed.proof.stores).toEqual(links);
+  expect(installed.proof.stores.every((store: object) => !("cursor" in store))).toBe(true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it("accepts a captured-only undo before destination cuts are pinned", async () => {
+  const f = await movedInput("undone", "captured-only");
+  const { plan, apply, parts } = fixture("first", f);
+  const hub = parts.find(part => part.content.machine === HUB)!.content;
+  const checkpoint = JSON.parse(hub.journal!.tables.roam_operation_actions!.rows
+    .filter(row => row.action === "relocate-checkpoint").at(-1)!.result_json as string).checkpoint;
+  expect(checkpoint.captured.sourceCuts).toHaveLength(2);
+  expect(checkpoint.destinationCuts).toEqual([]);
+  expect(checkpoint.installed).toBeNull();
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it.each([["retry-conflict", "Unproved move arrival"], ["late install", "Conflicting move participant role"]] as const)(
+  "holds an undone move with %s", async (problem, reason) => {
+  const f = await movedInput("undone", problem);
+  const { inspection, plan } = fixture("first", f, undefined, 0, undefined, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.map(v => v.candidate)).not.toContain(true);
+  for (const verdict of affected) expect(verdict.unresolved).toContain(reason);
+  expect(plan().code).not.toBe(0);
+});
+
+it("holds an undo without a recorded frozen boundary", async () => {
+  expect(fixture("first", await movedInput("undone", "early"), "Missing undo boundary").plan().code).not.toBe(0);
+});
+
+it("holds an undone move with an unbound participant operation", async () => {
+  const f = await movedInput("undone");
+  const { inspection, plan } = fixture("first", f, undefined, 0, box => {
+    box.journal!.tables.roam_operations!.rows[0].digest = "0".repeat(64);
+  }, false, false, true);
+  expect(inspection.verdicts.filter(v => v.root === "parent").every(v => !v.candidate)).toBe(true);
+  expect(plan().code).not.toBe(0);
+});
+
+it.each(["role", "missing authorization", "missing install", "missing participant", "finalized"] as const)("holds an undone move with %s evidence", async problem => {
+  const f = await movedInput("undone");
+  const { inspection, plan } = fixture("first", f, undefined, 0, box => {
+    const rows = box.journal!.tables.roam_operation_actions!.rows;
+    const incoming = rows.find(row => row.action === incomingMoveAction)!;
+    if (problem === "role") incoming.action = "relocate-context-source";
+    else if (problem === "missing authorization") rows.splice(rows.indexOf(incoming), 1);
+    else if (problem === "missing install") rows.splice(rows.findIndex(row => row.action === "relocate-installed"), 1);
+    else if (problem === "missing participant") { rows.length = 0; box.journal!.tables.roam_operations!.rows.length = 0; }
+    else rows.push({ operation_id: incoming.operation_id, seq: Math.max(...rows.map(row => Number(row.seq))) + 1,
+      action: "relocate-arrival-finalized", result_json: "{}" });
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => !v.candidate)).toBe(true);
+  expect(plan().code).not.toBe(0);
+});
+
+it.each(["receiver links", "completed push"] as const)(
+  "holds an undo with no destination participant after %s", async evidence => {
+    const f = await movedInput("undone", "captured-only");
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const boxRows = box.journal!.tables.roam_operation_actions!.rows;
+      const incoming = boxRows.find(row => row.action === incomingMoveAction)!;
+      const links = JSON.parse(String(incoming.result_json)).links;
+      boxRows.length = 0;
+      box.journal!.tables.roam_operations!.rows.length = 0;
+      const rows = hub.journal!.tables.roam_operation_actions!.rows;
+      const last = rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+      const record = JSON.parse(String(last.result_json));
+      if (evidence === "completed push") {
+        record.checkpoint.completed = steps.slice(0, 5);
+        record.checkpoint.destinationCuts = record.checkpoint.captured.sourceCuts;
+        last.result_json = JSON.stringify(record);
+      } else {
+        const done = rows.find(row => row.action === "done")!;
+        rows.push({ ...done, action: "relocate-receiver-links", result_json: JSON.stringify({ links }) });
+        done.seq = Number(done.seq) + 1;
+      }
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.map(v => v.candidate)).not.toContain(true);
+    for (const verdict of affected) expect(verdict.unresolved).toContain("Missing move participant");
+    expect(plan().code).not.toBe(0);
+  });
+
+it.each(["receiver links", "completed push"] as const)(
+  "holds an undo with an empty destination operation after %s", async evidence => {
+    const f = await movedInput("undone", "captured-only");
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const boxRows = box.journal!.tables.roam_operation_actions!.rows;
+      const incoming = boxRows.find(row => row.action === incomingMoveAction)!;
+      const links = JSON.parse(String(incoming.result_json)).links;
+      boxRows.length = 0;
+      const rows = hub.journal!.tables.roam_operation_actions!.rows;
+      const last = rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+      const record = JSON.parse(String(last.result_json));
+      if (evidence === "completed push") {
+        record.checkpoint.completed = steps.slice(0, 5);
+        record.checkpoint.destinationCuts = record.checkpoint.captured.sourceCuts;
+        last.result_json = JSON.stringify(record);
+      } else {
+        const done = rows.find(row => row.action === "done")!;
+        rows.push({ ...done, action: "relocate-receiver-links", result_json: JSON.stringify({ links }) });
+        done.seq = Number(done.seq) + 1;
+      }
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.map(v => v.candidate)).not.toContain(true);
+    for (const verdict of affected) expect(verdict.unresolved).toContain("Unbound participant plan");
+    expect(plan().code).not.toBe(0);
+  });
+
+it("accepts a captured-only undo before the destination participates", async () => {
+  const f = await movedInput("undone", "captured-only");
+  const { inspection, plan } = fixture("first", f, undefined, 0, box => {
+    box.journal!.tables.roam_operation_actions!.rows.length = 0;
+    box.journal!.tables.roam_operations!.rows.length = 0;
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => v.candidate)).toBe(true);
+  expect(plan().code).toBe(0);
+});
+
+it("accepts an empty destination operation before destination authorization", async () => {
+  const f = await movedInput("undone", "captured-only");
+  const { inspection, plan } = fixture("first", f, undefined, 0, box => {
+    box.journal!.tables.roam_operation_actions!.rows.length = 0;
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => v.candidate)).toBe(true);
+  expect(plan().code).toBe(0);
+});
+
+it("accepts an authorized transcript staged before the destination push completed", async () => {
+  const f = await movedInput("undone");
+  const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+    const rows = box.journal!.tables.roam_operation_actions!.rows;
+    rows.splice(rows.findIndex(row => row.action === "relocate-installed"), 1);
+    const last = hub.journal!.tables.roam_operation_actions!.rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+    const record = JSON.parse(String(last.result_json));
+    record.checkpoint.completed = steps.slice(0, 4);
+    record.checkpoint.installed = null;
+    last.result_json = JSON.stringify(record);
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => v.candidate)).toBe(true);
+  expect(plan().code).toBe(0);
+});
+
+it.each(["transcript", "other action"] as const)(
+  "holds an undo with destination %s but no incoming authorization", async action => {
+    const f = await movedInput("undone");
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const rows = box.journal!.tables.roam_operation_actions!.rows;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].action === incomingMoveAction || rows[i].action === "relocate-installed") rows.splice(i, 1);
+      }
+      if (action === "other action") rows.find(row => row.action === transcriptReadyAction)!.action = "diagnostic";
+      const last = hub.journal!.tables.roam_operation_actions!.rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+      const record = JSON.parse(String(last.result_json));
+      record.checkpoint.completed = steps.slice(0, 4);
+      record.checkpoint.installed = null;
+      record.checkpoint.destinationCuts = [];
+      last.result_json = JSON.stringify(record);
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.map(v => v.candidate)).not.toContain(true);
+    for (const verdict of affected) expect(verdict.unresolved).toContain("Unbound participant plan");
+    expect(plan().code).not.toBe(0);
+  });
+
+it.each(["undone", "moved"] as const)(
+  "holds a %s move when retained hub receiver links name a different stream", async mode => {
+    const f = await movedInput(mode);
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const incoming = box.journal!.tables.roam_operation_actions!.rows.find(row => row.action === incomingMoveAction)!;
+      const links = JSON.parse(String(incoming.result_json)).links;
+      const outgoing = hub.journal!.tables.roam_operation_actions!.rows.find(row => row.action === "relocate-context-source")!;
+      links[0].streamId = JSON.parse(String(outgoing.result_json)).links[0].streamId;
+      const rows = hub.journal!.tables.roam_operation_actions!.rows;
+      const done = rows.find(row => row.action === "done")!;
+      rows.push({ ...done, action: "relocate-receiver-links", result_json: JSON.stringify({ links }) });
+      done.seq = Number(done.seq) + 1;
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.map(v => v.candidate)).not.toContain(true);
+    for (const verdict of affected) expect(verdict.unresolved).toContain("Conflicting receiver links");
+    expect(plan().code).not.toBe(0);
+  });
+
+it.each(["undone", "moved"] as const)(
+  "accepts a %s move when retained receiver links match the destination authorization", async mode => {
+    const f = await movedInput(mode);
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const incoming = box.journal!.tables.roam_operation_actions!.rows.find(row => row.action === incomingMoveAction)!;
+      const links = JSON.parse(String(incoming.result_json)).links;
+      const rows = hub.journal!.tables.roam_operation_actions!.rows;
+      const done = rows.find(row => row.action === "done")!;
+      rows.push({ ...done, action: "relocate-receiver-links", result_json: JSON.stringify({ links }) });
+      done.seq = Number(done.seq) + 1;
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.every(v => v.candidate)).toBe(true);
+    expect(plan().code).toBe(0);
+  });
+
+it("holds an undo recorded after commit-home", async () => {
+  const f = await movedInput("undone");
+  const { inspection, plan } = fixture("first", f, undefined, 0, (_box, hub) => {
+    const last = hub.journal!.tables.roam_operation_actions!.rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+    const record = JSON.parse(String(last.result_json));
+    record.checkpoint.completed = steps.slice(0, 7);
+    last.result_json = JSON.stringify(record);
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.map(v => v.candidate)).not.toContain(true);
+  for (const verdict of affected) expect(verdict.unresolved).toContain("Conflicting undo checkpoint");
+  expect(plan().code).not.toBe(0);
+});
+
+it("names an undischarged participant when confirmation refuses an otherwise ready inventory", async () => {
+  const f = await movedInput("undone"), extraId = "v0-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const { inspection, plan, manifest, output } = fixture("first", f, undefined, 0, box => {
+    const operations = box.journal!.tables.roam_operations!.rows;
+    const actions = box.journal!.tables.roam_operation_actions!.rows;
+    const incoming = actions.find(row => row.action === incomingMoveAction)!;
+    const value = JSON.parse(String(incoming.result_json));
+    const extra = structuredClone(value.plan);
+    extra.moveId = extraId;
+    extra.source.sessionId = "absent";
+    extra.sourcePlacement.sessionId = "absent";
+    extra.destinationPlacement.sessionId = "absent";
+    actions.push({ ...incoming, operation_id: extraId, result_json: JSON.stringify({ ...value, plan: extra }) });
+    operations.push({ ...operations[0], operation_id: extraId,
+      digest: evidenceDigest({ machineId: HUB, expectedEpoch: extra.source.epoch, kind: "relocate-v0", args: { plan: extra } }) });
+  }, false, false, true);
+  const roots = inspection.verdicts.filter(v => v.scope === "worktree");
+  expect(roots.length).toBeGreaterThan(0);
+  expect(roots.every(v => v.candidate)).toBe(true);
+  expect(inspection.impacts.every(impact => impact.status === "candidate" || impact.status === "context")).toBe(true);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const selected = confirmedManifest(manifest, output);
+  expect(() => confirmedFiles(selected, selected.cohort, planned.out, [])).toThrow("Undischarged participant operation");
+});
+
+it("rejects a home chain that undoes the move instead of arriving", async () => {
+  const { parts } = fixture("first", await movedInput("moved"));
+  const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
+  const stores = parts.map(part => part.content.files.find(file => file.scope === "worktree")!.inventory!);
+  chain[2].body!.machine_id = HUB;
+  expect(() => proveMovedHistory(HUB, "parent", WORK_KEY, chain, stores, readDepartures(parts.map(p => p.content), new Set())))
+    .toThrow("Unproved move transition");
+});
+
+it.each(["running epoch", "session origin", "duplicate sequence"] as const)("rejects a changed %s in move evidence", async problem => {
+  const { parts } = fixture("first", await movedInput("returned"));
+  const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
+  const stores = parts.map(part => part.content.files.find(file => file.scope === "worktree")!.inventory!);
+  if (problem === "running epoch") chain[0].body!.epoch = 2;
+  if (problem === "session origin") stores[0].tables.sessions!.rows.find(row => row.id === "parent")!.origin_machine = BOX;
+  if (problem === "duplicate sequence") {
+    const rows = parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.operation_id === "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    rows[1].seq = rows[0].seq;
+  }
+  const reason = problem === "running epoch" ? "Unproved running epoch" : problem === "session origin" ? "Moved session origin disagrees" : "Invalid move journal";
+  expect(() => proveMovedHistory(HUB, "parent", WORK_KEY, chain, stores, readDepartures(parts.map(part => part.content), new Set()))).toThrow(reason);
+});
+
+// Exercise the apply proof independently: neither inspectBundleFile nor a pending-operation
+// check can make this assertion pass in place of checkedCut's own departure replay.
+it.each(["returned", "timing", "late", "lateSession", "missing reader"] as const)("replays the move interval at confirmation: %s", async mode => {
+  const stale = mode === "late" || mode === "lateSession";
+  const f = await movedInput(mode === "missing reader" || mode === "timing" ? "returned" : mode);
+  const { parts } = fixture("first", f, stale ? "Write outside frozen move interval" : undefined);
+  if (mode === "timing") {
+    for (const row of parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.action === "relocate-checkpoint")) {
+      row.result_json = JSON.stringify({ ...JSON.parse(row.result_json as string),
+        timing: { step: steps[0], startedAt: 1, endedAt: 2, elapsedMs: 1234.5678 } });
+    }
+  }
+  const files = parts.flatMap(({ content }) => content.files.map(file => ({ machine: content.machine,
+    globalRoot: content.sources.globalRoot, inventory: file.inventory! })));
+  const generation = evidenceDigest(parts.map(part => part.content.configuration)), writers = parts.map(part => part.content.machine);
+  const owners = files.filter(f => f.inventory.scope === "worktree").map(({ machine, inventory }) =>
+    ({ machine, project: WORK_KEY, instance: inventory.file.instance, session: "parent", root: "parent" }));
+  const facts: ReplayedCut = { hub: HUB, release: evidenceDigest("release"), generation, writers, observed: writers,
+    limit: 65536, owners, missing: [], operations: [], backup: files.map(f => f.inventory.file.sha256 as ReturnType<typeof evidenceDigest>),
+    placements: owners.map(({ machine, root, project }) => ({ machine, root, project, home: HUB, epoch: 5, generation })),
+    pins: files.map(({ machine, inventory }) => ({ machine, key: inventory.storeKey!, instance: inventory.file.instance, stream: inventory.stream! })),
+    readDeparture: mode === "missing reader" ? undefined : readDepartures(parts.map(p => p.content), new Set()) };
+  const confirm = () => checkedCut(files, facts, evidenceDigest(parts), []);
+  if (mode === "returned" || mode === "timing") expect(confirm().flatMap(file => file.roots.map(root => root.kind)).sort()).toEqual(["home", "waiting"]);
+  else expect(confirm).toThrow(stale ? "Write outside frozen move interval" : "Missing move checkpoint");
+});
+
+it.each(["rounded epoch", "rounded cut", "unsafe epoch", "duplicate key"] as const)(
+  "rejects %s in move journal proof", async problem => {
+    const { parts } = fixture("first", await movedInput("returned"));
+    const id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const rows = parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.operation_id === id && row.action === "relocate-checkpoint");
+    const row = problem === "rounded cut" ? rows.at(-1)! : rows[0];
+    const original = row.result_json as string;
+    const mutated = problem === "rounded cut" ? original.replace(/"through":(\d+)/, '"through":$1.00000000000000001') :
+      problem === "duplicate key" ? original.replace('"checkpoint":', '"checkpoint":null,"\\u0063heckpoint":') :
+      original.replace('"epoch":1', problem === "unsafe epoch" ? '"epoch":9007199254740991.1' : '"epoch":1.00000000000000001');
+    expect(mutated).not.toBe(original);
+    row.result_json = mutated;
+    const read = readDepartures(parts.map(part => part.content), new Set());
+    expect(() => read(HUB, "parent", WORK_KEY, id)).toThrow(problem === "duplicate key" ? "Duplicate roaming JSON key" : "Invalid roaming integer literal");
+  });
+
+it.each([
+  ["boxMove", 0, "epoch=2", "Conflicting replica membership"],
+  ["boxMove", 0, "epoch=5", "Conflicting replica membership"],
+  ["boxMove", 0, "freeze_seq=1", "Conflicting replica membership"],
+  ["returned", 1, "move_id='unrelated'", "Conflicting frozen membership"],
+  ["moved", 1, "move_id='unrelated'", "Conflicting active membership"],
+] as const)("holds %s member %i with %s", async (mode, member, change, reason) => {
+  const f = await movedInput(mode), db = openDb(f.workFiles[member], { fileMustExist: true });
+  try { expect(db.prepare(`UPDATE roam_sessions SET ${change} WHERE session_id='parent'`).run().changes).toBe(1); }
+  finally { db.close(); }
+  expect(fixture("first", f, reason).plan().code).not.toBe(0);
+});
+
+it("distinguishes malformed move history from missing journal evidence", async () => {
+  const { parts } = fixture("first", await movedInput("moved"));
+  const reader = readDepartures(parts.map(part => part.content), new Set());
+  const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
+  expect(() => proveMovedHistory(HUB, "parent", WORK_KEY, chain.slice(0, 2), [], reader)).toThrow("Invalid move history length");
+});
+
+it("reports an unsettled moved home without claiming it was an initial home", async () => {
+  const f = await movedInput("moved"), db = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  try { db.prepare("UPDATE session_homes SET state='moving',destination=?,epoch=4,move_id='return',updated_at=4").run(HUB); }
+  finally { db.close(); }
+  expect(fixture("first", f, "Home is not a settled running epoch").plan().code).not.toBe(0);
+});
+
+it("holds the hub until it has recorded its result", async () => {
+  const f = await movedInput("moved", "incomplete");
+  expect(collectOffline(f.sources[0], { cohort: "joined", scratchRoot: f.control }).errors).toEqual([
+    expect.objectContaining({ code: "pending-operation", detail: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }),
+  ]);
+});
+
+it("does not defer an unrelated unfinished box operation", async () => {
+  const f = await movedInput("moved"), box = f.sources[1];
+  openJournal(join(box.globalRoot, "roam", "journal.db")).begin({ id: "other", machineId: HUB, expectedEpoch: 1, kind: "export", args: {} });
+  expect(collectOffline(box, { cohort: "joined", scratchRoot: f.control }).errors).toEqual([
+    expect.objectContaining({ code: "pending-operation", detail: "other" }),
+  ]);
+});
+
+it("holds a hub result without its final done action", async () => {
+  const f = await movedInput("moved");
+  const journal = openDb(join(f.sources[0].globalRoot, "roam", "journal.db"), { fileMustExist: true });
+  try { expect(journal.prepare("DELETE FROM roam_operation_actions WHERE action='done'").run().changes).toBe(1); }
+  finally { journal.close(); }
+  expect(fixture("first", f, "Incomplete move journal").plan().code).not.toBe(0);
+});
+
+it.each([
+  ["operation", "Unbound move operation"], ["digest", "Unbound move operation"],
+  ["incoming", "Unbound participant plan"], ["full plan", "Unbound participant plan"], ["install", "Unproved move arrival"],
+  ["hub action", "Conflicting move participant role"],
+] as const)("holds a participant with missing or contradictory %s evidence", async (problem, reason) => {
+  const f = await movedInput("moved");
+  const input = fixture("first", f, reason, 0, (part, hub) => {
+    const tables = part.journal!.tables, operations = tables.roam_operations!.rows, actions = tables.roam_operation_actions!.rows;
+    switch (problem) {
+      case "operation": operations.length = 0; break;
+      case "digest": operations[0].digest = "0".repeat(64); break;
+      case "incoming": actions.splice(actions.findIndex(row => row.action === incomingMoveAction), 1); break;
+      case "full plan": {
+        const row = actions.find(row => row.action === incomingMoveAction)!;
+        const checkpoint = hub.journal!.tables.roam_operation_actions!.rows.find(row => row.action === "relocate-checkpoint")!;
+        row.result_json = JSON.stringify({ ...JSON.parse(row.result_json as string), plan: JSON.parse(checkpoint.result_json as string).checkpoint.plan });
+        break;
+      }
+      case "install": actions.splice(actions.findIndex(row => row.action === "relocate-installed"), 1); break;
+      case "hub action": actions.find(row => row.action === transcriptReadyAction)!.action = "done"; break;
+    }
+  });
+  expect(input.plan().code).not.toBe(0);
+});
+
+it.each(["machine", "identity", "stream", "pair", "missing", "folder", "key", "storage"] as const)(
+  "rejects a changed private %s proof during replay", async problem => {
+    const f = await movedInput("moved");
+    const input = fixture("first", f, "Unproved private store pair", 0, part => {
+      const tables = part.catalog!.tables, folder = tables.roam_folder_associations!.rows[0];
+      const links = tables.roam_store_links!.rows, repo = links.find(link => link.store_key === folder.repo_key)!;
+      switch (problem) {
+        case "machine": repo.machine_id = HUB; break;
+        case "identity": repo.ino = "0"; break;
+        case "stream": repo.stream_id = HUB; break;
+        case "pair": folder.repo_key = "repo:other"; break;
+        case "missing": tables.roam_folder_associations!.rows.length = 0; break;
+        case "folder": folder.ino = "0"; break;
+        case "key": repo.store_key = "repo:other"; break;
+        case "storage": repo.storage = "native"; break;
+      }
+    });
+    expect(input.plan().code).not.toBe(0);
+  });
+
+it("refuses a placement under a different, more specific folder association", async () => {
+  const f = await movedInput("moved", "nested");
+  const input = fixture("first", f, "Move placement disagrees", 0, part => {
+    const folders = part.catalog!.tables.roam_folder_associations!.rows;
+    folders.push({ ...folders[0], path: join(String(folders[0].path), "subdir"), worktree_key: "worktree:fixture-repo:other" });
+  });
+  expect(input.plan().code).not.toBe(0);
+});
+
+it("includes the private repo with no project label in the history proof", async () => {
+  const f = await movedInput("moved");
+  const input = fixture("first", f, "Incomplete holder evidence", 0, part => {
+    const inventory = part.files.find(file => file.scope === "repo")!.inventory!;
+    inventory.tables.roam_receipts = null;
+    const { digest: _, ...body } = inventory;
+    inventory.digest = evidenceDigest(body);
+  });
+  expect(input.plan().code).not.toBe(0);
+});
+
+it.each(["missing upload receipt", "unproved partial download", "missing holder receipt"] as const)(
+  "refuses global-only peer evidence with %s", problem => {
+    const f = roamingInput(problem === "unproved partial download" ? "globalOnly" : "globalOnlySynced"), third = f.sources[2].machine;
+    const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+    const hubStream = hub.prepare("SELECT stream_id FROM roam_meta").pluck().get();
+    if (problem === "missing upload receipt") {
+      expect(hub.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(third).changes).toBeGreaterThan(0);
+    }
+    hub.close();
+    if (problem !== "missing upload receipt") {
+      const target = openDb(join(f.sources[problem === "unproved partial download" ? 2 : 1].globalRoot, "spider.db"), { fileMustExist: true });
+      try {
+        if (problem === "unproved partial download") target.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,1)").run(HUB, hubStream);
+        else expect(target.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(HUB).changes).toBeGreaterThan(0);
+      } finally { target.close(); }
+    }
+    const { inspection, plan, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, true);
+    const planned = plan();
+    if (problem === "missing holder receipt") {
+      expect(planned.code, planned.err).toBe(0);
+      expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])).toThrow("Incomplete delivery");
+    } else {
+      const reason = problem === "missing upload receipt" ? "Global peer upload delivery is unproved; sync before upgrade" :
+        "Global peer hub-stream delivery is unproved; sync before upgrade";
+      for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({ candidate: false, unresolved: [reason] });
+      expect(planned.code).not.toBe(0);
+    }
+  });
+
+it("holds an undelivered global-only peer at inspection, planning and confirmation", () => {
+  const f = roamingInput("globalOnly");
+  const peer = openDb(join(f.sources[2].globalRoot, "spider.db"), { fileMustExist: true });
+  const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  try {
+    expect(hub.prepare("SELECT count(*) FROM session_homes WHERE session_id='parent'").pluck().get()).toBe(1);
+    expect(peer.prepare("SELECT count(*) FROM session_homes WHERE session_id='parent'").pluck().get()).toBe(0);
+    const memory = "SELECT uuid,category,content,created_at FROM global_memory ORDER BY uuid";
+    expect(peer.prepare(memory).all()).toEqual(hub.prepare(memory).all());
+    expect(peer.prepare(memory).all()).toHaveLength(1);
+  } finally { peer.close(); hub.close(); }
+  const { inspection, plan, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
+    candidate: false, unresolved: ["Global peer has not received the hub stream; sync before upgrade"],
+  });
+  expect(plan().code).not.toBe(0);
+  writeFileSync(output, "{}", { mode: 0o600 });
+  expect(() => confirmedManifest(manifest, output)).toThrow("Inventory contains a held file or dependency");
+});
+
+it("independently rejects undelivered global-only evidence at confirmation", () => {
+  const f = roamingInput("globalOnly");
+  const { inspection, manifest, pkg } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const bundle = JSON.parse(readFileSync(manifest, "utf8")) as InventoryBundle;
+  const plan = checkedPlan(bundle, releaseDigest(pkg), 65536, []);
+  // Model an erroneously permissive inspection to exercise the independent gate.
+  const verdicts = inspection.verdicts.map(v => v.scope === "worktree" && v.root ? {
+    ...v, classification: "roamed" as const, candidate: true, owner: { machine: HUB, epoch: 1 }, unresolved: [],
+  } : v);
+  const selected = { version: 1 as const, cohort: bundle.cohort, parts: bundle.parts.map(part => part.content),
+    writers: bundle.writers, stores: bundle.stores, holders: bundle.holders, resolutions: plan.resolutions,
+    evidence: { bundle, plan, verdicts } };
+  expect(() => confirmedFiles(selected, bundle.cohort, evidenceDigest(plan), [])).toThrow("Incomplete delivery");
+});
+
+it("holds when a global-only peer has the session home but misses hub memory", () => {
+  const f = roamingInput("globalOnlyMemory");
+  const peer = openDb(join(f.sources[2].globalRoot, "spider.db"), { fileMustExist: true });
+  const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  try {
+    const home = "SELECT * FROM session_homes WHERE session_id='parent'";
+    expect(hub.prepare(home).all()).toHaveLength(1);
+    expect(peer.prepare(home).all()).toEqual(hub.prepare(home).all());
+    expect(hub.prepare("SELECT count(*) FROM global_memory WHERE uuid=?").pluck().get("d".repeat(32))).toBe(1);
+    expect(peer.prepare("SELECT count(*) FROM global_memory WHERE uuid=?").pluck().get("d".repeat(32))).toBe(0);
+  } finally { peer.close(); hub.close(); }
+  const { inspection, plan } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
+    candidate: false, unresolved: ["Global peer has not received the hub stream; sync before upgrade"],
+  });
+  expect(plan().code).not.toBe(0);
+});
+
+it("applies a synced global-only peer and proves both sealed prefixes ready", () => {
+  const f = roamingInput("globalOnlySynced"), third = f.sources[2];
+  const { plan, apply, parts, manifest, output } = fixture("first", f);
+  const hubInventory = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const peerInventory = parts[2].content.files.find(file => file.scope === "global")!.inventory!;
+  const hubCut = { machine: HUB, stream: hubInventory.stream!, through: hubInventory.head! };
+  const peerCut = { machine: third.machine, stream: peerInventory.stream!, through: peerInventory.head! };
+  expect(hubCut.through).toBeGreaterThan(0);
+  expect(peerCut.through).toBeGreaterThan(0);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const confirmed = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  expect(confirmed.some(file => file.inventory.file.instance === peerInventory.file.instance)).toBe(true);
+  const hubApply = apply(planned.out);
+  expect(hubApply.code, hubApply.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", third.globalRoot);
+  const peerApply = apply(planned.out);
+  expect(peerApply.code, peerApply.err).toBe(0);
+  const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  const peer = openDb(join(third.globalRoot, "spider.db"), { fileMustExist: true });
+  try {
+    expect(hub.pragma("user_version")).toBe(15);
+    expect(peer.pragma("user_version")).toBe(15);
+    expect(sealedThrough(hub)).toBe(hubCut.through);
+    expect(sealedThrough(peer)).toBe(peerCut.through);
+    expect(() => checkSyncDelivery(peer, hubCut)).not.toThrow();
+    expect(() => checkSyncDelivery(hub, peerCut)).not.toThrow();
+  } finally { hub.close(); peer.close(); }
+});
+
+it("converts open work without changing peer memory, its history or local repo memory", () => {
+  const { plan, apply, global, local, f } = fixture("memory");
+  const snapshot = (schema: number) => {
+    const db = openDb(global, { fileMustExist: true }), repo = openDb(local.repos[0].path, { fileMustExist: true });
+    try {
+      expect([db.pragma("user_version"), repo.pragma("user_version")]).toEqual([schema, schema]);
+      return { global: db.prepare("SELECT * FROM global_memory").all(), repo: repo.prepare("SELECT * FROM memory").all(),
+        history: db.prepare("SELECT * FROM roam_changes WHERE entity='global_memory'").all(),
+        versions: db.prepare("SELECT * FROM roam_versions WHERE entity='global_memory'").all() };
+    } finally { db.close(); repo.close(); }
+  };
+  const before = snapshot(14);
+  expect(before).toMatchObject({ global: [{ content: "Shared note" }], repo: [{ content: "Local note", machine_id: HUB }],
+    history: [{ origin_machine: BOX }], versions: [{ origin_machine: BOX }] });
+  const result = plan();
+  expect(result.code, result.err).toBe(0);
+  const applied = apply(result.out);
+  expect(applied.code, applied.err).toBe(0);
+  expect(snapshot(15)).toEqual(before);
+  const work = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(work.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(1); } finally { work.close(); }
+});
 
 it("confirms the separate plan, never a bundle digest, and refuses stale fields before backups", () => {
   const { plan, apply, pkg, output, global, local, inspection, run, manifest } = fixture();

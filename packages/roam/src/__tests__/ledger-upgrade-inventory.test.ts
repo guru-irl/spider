@@ -786,6 +786,41 @@ it("inspects a native parent without an invented roaming membership", async () =
   expect(await inspectBundle(manifest)).toEqual(result);
 });
 
+it("inspects both native roots against their shared Git common repo", async () => {
+  const f = nativeInput(true), source = f.sources[0], project = source.projects[0].project;
+  const common = join(project, ".git"), repo = join(common, "spider", "repo.db");
+  mkdirSync(join(common, "spider"), { recursive: true });
+  renameSync(source.repos[0].path, repo);
+  source.repos[0].path = repo;
+  const sibling = join(f.root, "sibling"), work = join(sibling, ".spider", "project.db");
+  mkdirSync(join(sibling, ".spider"), { recursive: true });
+  const replica = createReplica("worktree", HUB);
+  replica.db.prepare("UPDATE roam_meta SET store_key=NULL").run();
+  replica.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('sibling',1,?)").run(HUB);
+  replica.db.prepare("INSERT INTO todos(id,uuid,session_id,seq,text,created_at,done) VALUES (1,?,'sibling',1,'sibling work',1,0)").run("b".repeat(32));
+  replica.db.close();
+  renameSync(join(replica.root, "store.db"), work);
+  source.projects.push({ path: work, project: sibling });
+  const catalog = openDb(join(source.globalRoot, "spider.db"), { fileMustExist: true });
+  try {
+    catalog.prepare("UPDATE projects SET git_common_dir=?,repo_key=? WHERE project_key=?").run(common, common, project);
+    catalog.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?,1,1)")
+      .run(sibling, sibling, common, common, work);
+  } finally { catalog.close(); }
+  const dir = join(f.root, "sessions", "sibling"); mkdirSync(dir);
+  writeFileSync(join(dir, "2026-01-01T00-00-00-000Z_sibling.jsonl"), `${JSON.stringify({ type: "session", version: 3,
+    id: "sibling", timestamp: "2026-01-01T00:00:00.000Z", cwd: sibling })}\n`);
+  const { manifest } = await collectedBundle(f);
+  const inspection = await inspectBundle(manifest);
+  expect(inspection.verdicts).toEqual(expect.arrayContaining([
+    expect.objectContaining({ file: f.workFiles[0], root: "parent", classification: "native", candidate: true }),
+    expect.objectContaining({ file: work, root: "sibling", classification: "native", candidate: true }),
+  ]));
+  expect(inspection.impacts.find(impact => impact.file === repo)!.dependentFiles).toEqual(expect.arrayContaining([
+    { machine: HUB, file: f.workFiles[0] }, { machine: HUB, file: work },
+  ]));
+});
+
 it.each(["root", "nested"] as const)("resolves a null parent child from a %s working directory", async location => {
   const f = nativeInput(true), project = f.sources[0].projects[0].project;
   const cwd = location === "nested" ? join(project, "nested") : project;
@@ -893,6 +928,45 @@ it("holds a native candidate when its discovered repo is omitted from the cohort
   const home = result.verdicts.find(item => item.file === f.workFiles[0] && item.root === "parent");
   expect(home).toMatchObject({ candidate: false });
   expect(home!.unresolved.length).toBeGreaterThan(0);
+});
+
+it.each([true, false])("checks a global memory writer outside the worktree holders (original present: %s)", async present => {
+  const f = roamingInput("globalOnlySynced");
+  if (!present) {
+    const writer = openDb(join(f.sources[2].globalRoot, "spider.db"), { fileMustExist: true });
+    try { expect(writer.prepare("DELETE FROM roam_changes WHERE entity='global_memory'").run().changes).toBe(1); }
+    finally { writer.close(); }
+  }
+  const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
+  for (const file of f.workFiles) expect(result.verdicts.find(item => item.file === file)).toMatchObject({
+    candidate: present, unresolved: present ? [] : ["Original change history disagrees"],
+  });
+});
+
+it.each([true, false])("checks repo memory from a different worktree of the same repo (original present: %s)", async present => {
+  const f = roamingInput("repoOnly");
+  if (!present) {
+    const writer = openDb(f.sources[2].repos[0].path, { fileMustExist: true });
+    try { expect(writer.prepare("DELETE FROM roam_changes WHERE entity='memory'").run().changes).toBe(1); }
+    finally { writer.close(); }
+  }
+  const { manifest, bundle } = await collectedBundle(f), result = await inspectBundle(manifest);
+  const peer = bundle.parts.find(part => part.content.machine === f.sources[2].machine)!;
+  expect(peer.content.files.find(file => file.scope === "worktree")?.inventory?.storeKey).toBe("worktree:fixture-repo:other");
+  expect(bundle.holders[0].parts).not.toContain(peer.sha256);
+  for (const file of f.workFiles.slice(0, 2)) expect(result.verdicts.find(item => item.file === file)).toMatchObject({
+    candidate: present, unresolved: present ? [] : ["Original change history disagrees"],
+  });
+});
+
+it("holds a peer memory relay when its original change is missing", async () => {
+  const f = roamingInput("memory"), peer = openDb(join(f.sources[1].globalRoot, "spider.db"), { fileMustExist: true });
+  try { expect(peer.prepare("DELETE FROM roam_changes WHERE entity='global_memory'").run().changes).toBe(1); }
+  finally { peer.close(); }
+  const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
+  expect(result.verdicts.find(item => item.file === f.workFiles[0])).toMatchObject({
+    candidate: false, unresolved: ["Original change history disagrees"],
+  });
 });
 
 it("holds a receipt whose named writer has lost an original history slot", async () => {

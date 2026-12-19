@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { onTestFinished } from "vitest";
 import { openDb } from "../../db";
+import { replicaPath } from "../../roam/catalog";
 import { writeLocal } from "../../roam/local-state";
 import { createReplica } from "../roam-v14-replica";
 import { openJournal } from "../../../../roam/src/journal";
@@ -17,8 +18,8 @@ const REPO_KEY = "repo:fixture-repo";
 const session = "parent";
 const fixtureScript = fileURLToPath(new URL("./ledger-v14-process.mjs", import.meta.url));
 
-type ArchiveFile = { mode: string; scope: string; machineId: string; file: string; version: number };
-export type FixtureInput = { control: string; sources: SourceList[]; workFiles: string[]; root: string };
+type ArchiveFile = { mode: string; scope: string; machineId: string; file: string; version: number; through?: number; throughs?: number[] };
+export type FixtureInput = { control: string; sources: SourceList[]; workFiles: string[]; root: string; departures?: (number | undefined)[] };
 
 function caseDirectory(): string {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "upgrade-plan-"));
@@ -42,11 +43,10 @@ function addRegistration(globalFile: string, project: string, work: string): voi
     .run(project, project, work);
   db.close();
 }
-function putRepo(project: string, machine: string): string {
+function putRepo(project: string, machine: string, path = join(project, ".spider", "repo.db")): string {
   const repo = createReplica("repo", machine);
   repo.db.prepare("UPDATE roam_meta SET store_key=NULL").run();
   repo.db.close();
-  const path = join(project, ".spider", "repo.db");
   renameSync(join(repo.root, "store.db"), path);
   return path;
 }
@@ -73,18 +73,19 @@ export function nativeInput(hasTodo: boolean): FixtureInput {
 }
 
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
-export function roamingInput(mode: "first" | "empty" | "unhomed"): FixtureInput {
+export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "globalOnlySynced" | "globalOnlyMemory" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false, legacyEpoch = 1): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
   if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
   const root = caseDirectory(), control = join(root, "control"), exchange = join(root, "exchange");
   mkdirSync(control); mkdirSync(exchange);
-  const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, "exchange", "presync"], { encoding: "utf8" });
+  const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, ["first", "empty", "unhomed"].includes(mode) ? "exchange" : mode, "presync", ...(adopted ? ["adopted", String(legacyEpoch)] : [])], { encoding: "utf8" });
   if (child.error) throw child.error;
   assert.equal(child.status, 0, child.stderr);
   const files = JSON.parse(child.stdout) as ArchiveFile[];
-  assert.equal(files.length, 10);
+  const moving = ["moved", "mixed-runs", "boxMove", "returned", "undo-return", "late", "lateSession", "mixed", "undone", "revisit", "revisit-return"].includes(mode);
+  assert.equal(files.length, mode === "repoOnly" ? 9 : mode === "boxMove" ? 6 : moving ? 4 : mode.startsWith("globalOnly") ? 11 : 10);
   const sources: SourceList[] = [], workFiles: string[] = [];
-  for (const machine of [HUB, BOX]) {
+  for (const { machineId: machine } of files.filter(entry => entry.scope === "global")) {
     const sourceFile = (kind: string) => {
       const entry = files.find(item => item.mode === kind && item.machineId === machine);
       assert(entry && entry.version === 14);
@@ -92,18 +93,27 @@ export function roamingInput(mode: "first" | "empty" | "unhomed"): FixtureInput 
     };
     const globalRoot = join(root, machine, "global"), project = join(root, machine, "project");
     mkdirSync(globalRoot, { recursive: true }); mkdirSync(join(project, ".spider"), { recursive: true });
-    const globalFile = join(globalRoot, "spider.db"), workFile = join(project, ".spider", "project.db");
+    const globalFile = join(globalRoot, "spider.db");
     copyFileSync(sourceFile("global"), globalFile);
-    copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
-    const repoFile = putRepo(project, machine);
-    addRegistration(globalFile, project, workFile);
     originalMachine(globalRoot, machine);
     const roam = join(globalRoot, "roam");
     writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: true, role: machine === HUB ? "hub" : "box",
       machineId: machine, hubMachineId: HUB, peers: [], coreUnit: "fixture" }), { mode: 0o600 });
     openJournal(join(roam, "journal.db"));
-    const header = machine === HUB ? writeSession(root, project) : join(root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
+    if (mode.startsWith("globalOnly") && machine !== HUB && machine !== BOX) {
+      sources.push({ version: 1, machine, globalRoot, projects: [], repos: [], transcriptRoots: [], additional: [] });
+      continue;
+    }
     const global = openDb(globalFile, { fileMustExist: true });
+    const privatePair = moving && machine !== HUB;
+    const workFile = privatePair ? replicaPath(global, WORK_KEY) : join(project, ".spider", "project.db");
+    if (privatePair) mkdirSync(join(roam, "stores"), { mode: 0o700 });
+    copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
+    const repoFile = mode === "repoOnly" ? join(project, ".spider", "repo.db")
+      : putRepo(project, machine, privatePair ? replicaPath(global, REPO_KEY) : undefined);
+    if (mode === "repoOnly") copyFileSync(sourceFile("repo"), repoFile);
+    if (!privatePair) addRegistration(globalFile, project, workFile);
+    const header = machine === HUB ? writeSession(root, project) : join(root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
     if (mode === "unhomed") {
       global.prepare("UPDATE roam_meta SET capture_enabled=0").run();
       global.prepare("DELETE FROM session_homes WHERE session_id=?").run(session);
@@ -111,7 +121,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed"): FixtureInput 
       global.prepare("DELETE FROM roam_versions WHERE entity='session_homes' AND row_key=?").run(session);
       global.prepare("UPDATE roam_meta SET capture_enabled=1").run();
     }
-    writeLocal(global, "relocate-managed", session, { sessionId: session, machineId: machine, historyMachine: HUB,
+    if (mode !== "repoOnly" || machine === HUB || machine === BOX) writeLocal(global, "relocate-managed", session, { sessionId: session, machineId: machine, historyMachine: HUB,
       repoKey: "fixture-repo", workspaceId: "fixture-workspace", repository: project, cwd: project, file: header,
       stores: ["global", REPO_KEY, WORK_KEY] });
     global.close();
@@ -119,5 +129,9 @@ export function roamingInput(mode: "first" | "empty" | "unhomed"): FixtureInput 
       transcriptRoots: machine === HUB ? [join(root, "sessions")] : [], additional: [] });
     workFiles.push(workFile);
   }
-  return { control, root, sources, workFiles };
+  const works = files.filter(f => f.mode === "first");
+  const departures = mode === "revisit" || mode === "revisit-return" ? [works.find(f => f.machineId === HUB)?.throughs?.[0],
+    works.find(f => f.machineId === BOX)?.throughs?.[0], works.find(f => f.machineId === HUB)?.throughs?.[1],
+    ...(mode === "revisit-return" ? [works.find(f => f.machineId === BOX)?.throughs?.[1]] : [])] : works.map(f => f.through);
+  return { control, root, sources, workFiles, departures };
 }

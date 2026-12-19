@@ -5,7 +5,8 @@ import type { HomeHistory, Sha } from "./upgrade-contracts";
 import type { JsonObject, MachineId, StoredRecord } from "./types";
 
 function follows(old: JsonObject | undefined, next: JsonObject): boolean {
-  if (!old) return next.epoch === 1 && next.move_id === null && next.state !== "moving";
+  if (!old) return next.move_id === null && next.state !== "moving" && (next.epoch === 1 ||
+    next.state === null && typeof next.epoch === "number" && Number.isSafeInteger(next.epoch) && next.epoch >= 1);
   const same = next.machine_id === old.machine_id;
   if (old.state === null) return same && old.move_id === null && next.move_id === null &&
     next.state === "running" && next.epoch === old.epoch;
@@ -32,6 +33,7 @@ export function checkHomeChain(records: readonly StoredRecord[], hub: MachineId,
     ids.add(record.changeId);
     prior = record;
   }
+  if (records.length === 1 && prior?.body?.state === null && prior.body.epoch !== 1) throw new Error("Invalid original home history");
   if (!prior || !live || canonicalScopedJson(prior.body) !== canonicalScopedJson(normalizeHomeProjection(live))) {
     throw new Error("Home history does not end at the live home");
   }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { expect, it } from 'vitest';
-import { readdir, readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import * as ts from 'typescript';
 import { commandName, normalizeSshHost, parseSshDestinations, shellCommands } from '../ssh/parse.js';
 
@@ -108,11 +108,43 @@ it.each([
   expect(scanTestSource('fixture.test.ts', text)).toEqual(expected);
 }, 5000);
 
+async function findTestFiles(root: string): Promise<string[]> {
+  const files: string[] = [];
+  const walk = async (folder: string): Promise<void> => {
+    for (const entry of await readdir(join(root, folder), { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) {
+        // Hidden folders hold per-process test folders that other workers delete mid-walk.
+        if (!entry.name.startsWith('.') && entry.name !== 'node_modules') await walk(path);
+      } else if (/\.(?:ts|mts|js|mjs)$/.test(path) && /(?:^|[\\/])__tests__[\\/]|\.(?:test|spec)\./.test(path)) {
+        files.push(path);
+      }
+    }
+  };
+  await walk('packages');
+  return files;
+}
+
+it('lists package tests without entering hidden or dependency folders', async () => {
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'reserved-scan-'));
+  try {
+    for (const file of [
+      'packages/a/src/__tests__/kept.test.ts',
+      'packages/a/.spider/work/1/__tests__/temporary.test.ts',
+      'packages/a/node_modules/b/__tests__/dependency.test.ts',
+    ]) {
+      await mkdir(dirname(join(root, file)), { recursive: true });
+      await writeFile(join(root, file), '');
+    }
+    expect(await findTestFiles(root)).toEqual([join('packages', 'a', 'src', '__tests__', 'kept.test.ts')]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 5000);
+
 let listedFiles: Promise<readonly string[]> | undefined;
 function listTestFiles(): Promise<readonly string[]> {
-  return listedFiles ??= readdir(resolve('packages'), { recursive: true }).then(entries => entries
-    .filter(entry => /\.(?:ts|mts|js|mjs)$/.test(entry) && /(?:^|[\\/])__tests__[\\/]|\.(?:test|spec)\./.test(entry))
-    .map(entry => join('packages', entry))
+  return listedFiles ??= findTestFiles(resolve('.')).then(files => files
     .filter(file => file !== 'packages/herdr/src/__tests__/reserved-machines.test.ts'));
 }
 

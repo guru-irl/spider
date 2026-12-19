@@ -4,11 +4,15 @@ import type { BigIntStats } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { openDbReadOnly, type Db } from "../db";
-import { isRoamUuid, parseRoamJson } from "./codec";
+import { isRoamUuid, parseRoamJson, storeScope } from "./codec";
+import { DESCRIPTORS } from "./descriptors";
+import { containsPath, matchesSavedInodeAtSamePath } from "./store-links";
 import { LedgerUpgradeHold } from "./upgrade-state";
 import { GENERATED_TRIGGERS } from "./generated";
 import { canonicalScopedJson, portableEnvelope, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
-import type { Scope } from "./types";
+import { checkHomeChain } from "./upgrade-history";
+import { checkDelivery, originalChanges, proveMovedHistory, type ReadDeparture } from "./upgrade-evidence";
+import type { Entity, JsonObject, Scope, StoredRecord } from "./types";
 
 export type LegacyInventory = {
   version: number;
@@ -43,6 +47,24 @@ export type StoreEvidence = {
     errors: HistoryIssue[];
   };
 };
+
+/** A repo's single display project can stand for several registrations of one Git common directory. */
+function registeredRepo(part: StoreEvidence["part"], registration: Record<string, unknown>, repo: StoreEvidence["part"]["files"][number]): boolean {
+  const { project_key: project, real_path: real, db_path: work, git_common_dir: common } = registration;
+  if (typeof project !== "string" || typeof real !== "string" || typeof work !== "string" ||
+      !isAbsolute(project) || resolve(project) !== project || !isAbsolute(real) || resolve(real) !== real ||
+      !containsPath(project, real) || work !== join(project, ".spider", "project.db") || repo.scope !== "repo") return false;
+  const path = common === null && real === project ? join(project, ".spider", "repo.db") :
+    typeof common === "string" && isAbsolute(common) && resolve(common) === common ? join(common, "spider", "repo.db") : null;
+  if (!path || repo.path !== path || !repo.project) return false;
+  if (repo.project === project) return true;
+  if (typeof common !== "string" || !Object.hasOwn(registration, "repo_key")) return false;
+  const owner = part.catalog?.tables.projects?.rows.filter(row => row.project_key === repo.project) ?? [];
+  return owner.length === 1 && owner[0].git_common_dir === common && Object.hasOwn(owner[0], "repo_key") &&
+    owner[0].repo_key === registration.repo_key && typeof owner[0].real_path === "string" &&
+    containsPath(repo.project, owner[0].real_path) && owner[0].db_path === join(repo.project, ".spider", "project.db") &&
+    repo.inventory?.nativeProject === repo.project;
+}
 
 const historyColumns: Record<string, string[]> = {
   roam_meta: ["id", "machine_id", "stream_id", "store_key", "capture_enabled", "importing", "roamable", "problem", "hlc_ms", "hlc_count"],
@@ -226,7 +248,7 @@ function classifyHistoryCore(e: StoreEvidence): "native" | "roamed" | "unknown" 
         ? join(project, ".spider", "repo.db")
         : typeof common === "string" && isAbsolute(common) && resolve(common) === common ? join(common, "spider", "repo.db") : null;
       if (!repo || part.files.filter(candidate => candidate.path === repo && candidate.scope === "repo" &&
-          candidate.project === project && candidate.inventory?.nativeProject === project).length !== 1) return "unknown";
+          candidate.inventory?.nativeProject === candidate.project && registeredRepo(part, registration, candidate)).length !== 1) return "unknown";
     }
     // Check every related store before returning either native or roamed. A
     // repo's memory origin is not recorded, so nonempty memory cannot prove absence.
@@ -900,6 +922,50 @@ function replayNativeFiles(part: ReplayPart, id: string) {
   }));
 }
 
+/** Replay the collector's folder and both store identities. A box has no native registration. */
+function associatedRepo(part: ReplayPart, work: ReplayFile): ReplayFile | undefined {
+  const directory = join(part.sources.globalRoot, "roam", "stores");
+  const storage = containsPath(directory, work.path) ? "private" : "native";
+  const folders = part.catalog?.tables.roam_folder_associations?.rows.filter(row => row.path === work.project) ?? [];
+  if (storage === "native" && !folders.length) return undefined;
+  const fail = (): never => { throw new Error(`Unproved ${storage} store pair`); };
+  const tables = part.catalog?.tables, key = work.inventory?.storeKey, project = work.projectIdentity;
+  const config = part.configuration.find(item => item.path === join(part.sources.globalRoot, "roam", "config.json"))?.facts;
+  if (!tables || !key || storeScope(key) !== "worktree" || !project || project.path !== work.project ||
+      !isRecord(config) || config.role !== (storage === "private" ? "box" : "hub") || config.machineId !== part.machine) return fail();
+  const repoKey = `repo:${key.slice("worktree:".length, key.lastIndexOf(":"))}`;
+  const matches = (row: Record<string, unknown>, file: { dev: string; ino: string }) =>
+    typeof row.dev === "string" && typeof row.ino === "string" && row.ino !== "0" &&
+    matchesSavedInodeAtSamePath({ dev: row.dev, ino: row.ino }, file);
+  if (folders.length !== 1 || folders[0].worktree_key !== key || folders[0].repo_key !== repoKey || !matches(folders[0], project)) return fail();
+  const linked = (store: string, scope: "worktree" | "repo") => {
+    const path = storage === "private" ? join(directory, `${createHash("sha256").update(store).digest("hex")}.db`)
+      : part.files.find(file => file.inventory?.storeKey === store)?.path;
+    if (!path || containsPath(directory, path) !== (storage === "private")) return fail();
+    const links = tables.roam_store_links?.rows.filter(row => row.store_key === store || row.file === path) ?? [];
+    const files = part.files.filter(file => file.path === path || file.inventory?.storeKey === store);
+    const link = links[0], file = files[0], inventory = file?.inventory;
+    if (links.length !== 1 || link.store_key !== store || link.file !== path || link.storage !== storage ||
+        link.machine_id !== part.machine || files.length !== 1 || file.path !== path || file.scope !== scope ||
+        file.kind !== "present" || file.errors.length || !inventory || inventory.storeKey !== store || inventory.file.path !== path ||
+        inventory.machine !== part.machine || !isRoamUuid(inventory.stream) || link.stream_id !== inventory.stream ||
+        !matches(link, inventory.file)) return fail();
+    return file;
+  };
+  if (linked(key, "worktree") !== work) return fail();
+  return linked(repoKey, "repo");
+}
+
+function placementCwd(part: ReplayPart, work: ReplayFile, repo: ReplayFile | undefined, placement: Record<string, unknown>): boolean {
+  if (!repo) return placement.cwd === work.project;
+  const cwd = placement.cwd, project = work.project;
+  if (!project || !validText(cwd) || resolve(cwd) !== cwd || !containsPath(project, cwd) ||
+      !same(placement.stores, [work.inventory!.storeKey, repo.inventory!.storeKey])) return false;
+  // Pi selects the nearest associated ancestor, not any prefix of the cwd.
+  return !part.catalog!.tables.roam_folder_associations!.rows.some(row => validText(row.path) && row.path !== project &&
+    containsPath(project, row.path) && containsPath(row.path, cwd));
+}
+
 function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { root: string; file: ReplayFile } {
   const worktrees = part.files.filter(file => file.scope === "worktree" && file.kind === "present" && file.inventory);
   const located = new Map<string, { store: string; row: SessionRow; file: ReplayFile }[]>();
@@ -988,19 +1054,20 @@ function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { ro
           placement && (placement.machineId !== part.machine || placement.historyMachine !== part.machine ||
             placement.file !== header.path || placement.cwd !== header.cwd || !Array.isArray(placement.stores) ||
             !placement.stores.includes(top.store))) throw new Error("Root header or placement disagrees");
-      const projects = part.catalog?.tables.projects?.rows ?? [];
-      const registrations = projects.filter(row => row.db_path === top.file.path && row.project_key === top.file.project &&
-        (row.real_path === header.cwd || row.project_key === header.cwd));
-      if (registrations.length !== 1 || !top.file.projectIdentity || top.file.projectIdentity.path !== top.file.project) {
-        throw new Error("Unproved effective project");
+      const project = top.file.project!, linked = associatedRepo(part, top.file);
+      if (linked && (!placement || !placementCwd(part, top.file, linked, placement))) throw new Error("Unproved effective project");
+      if (!linked || !containsPath(join(part.sources.globalRoot, "roam", "stores"), top.file.path)) {
+        const projects = part.catalog?.tables.projects?.rows ?? [];
+        const registrations = projects.filter(row => row.db_path === top.file.path && row.project_key === top.file.project &&
+          (linked || row.real_path === header.cwd || row.project_key === header.cwd));
+        if (registrations.length !== 1 || !top.file.projectIdentity || top.file.projectIdentity.path !== top.file.project) {
+          throw new Error("Unproved effective project");
+        }
+        const registration = registrations[0];
+        const repos = part.files.filter(file => file.kind === "present" && file.inventory && file.errors.length === 0 &&
+          registeredRepo(part, registration, file));
+        if (repos.length !== 1 || linked && linked !== repos[0]) throw new Error("Unproved effective repo");
       }
-      const registration = registrations[0], project = top.file.project!;
-      const common = registration.git_common_dir;
-      const repo = common === null && registration.real_path === project && top.file.path === join(project, ".spider", "project.db")
-        ? join(project, ".spider", "repo.db")
-        : typeof common === "string" && isAbsolute(common) && resolve(common) === common ? join(common, "spider", "repo.db") : null;
-      if (!repo || !part.files.some(file => file.path === repo && file.scope === "repo" && file.kind === "present" &&
-          file.project === project && file.inventory && file.errors.length === 0)) throw new Error("Unproved effective repo");
       const bindings = part.catalog?.tables.session_bindings?.rows ?? [];
       const matching = bindings.filter(row => row.session_id === current.row.id);
       if (matching.length > 1 || matching.some(row => row.worktree_root !== project)) throw new Error("Conflicting session binding");
@@ -1016,7 +1083,8 @@ function evidenceChange(row: Record<string, unknown>, key: string) {
   return portableEnvelope(record, key as import("./types").StoreKey);
 }
 
-function explainOriginals(e: CohortEvidence, files: { origin: ReplayOrigin; file: ReplayFile }[], home: string, hub: string): void {
+function explainOriginals(e: CohortEvidence, files: { origin: ReplayOrigin; file: ReplayFile }[], hub: string,
+  authorized: (change: StoredRecord) => boolean): void {
   const named = (origin: ReplayOrigin, file: ReplayFile) => e.writers.some(ref => ref.part === origin.sha256 && ref.file === file.path);
   for (const { file } of files) {
     const changes = replayRows(file, "roam_changes"), key = file.inventory?.storeKey;
@@ -1028,7 +1096,9 @@ function explainOriginals(e: CohortEvidence, files: { origin: ReplayOrigin; file
       if (originals.length !== 1) throw new Error("Original change writer is not named");
       const rows = replayRows(originals[0].file, "roam_changes").filter(item => item.change_id === row.change_id);
       if (rows.length !== 1 || scopedChangeDigest(evidenceChange(rows[0], key!)) !== digest) throw new Error("Original change history disagrees");
-      if (file.scope === "worktree" && change.clock.machine !== home || file.scope === "global" && change.clock.machine !== hub) {
+      // Memory has no session owner. A named peer can originate it, but must still prove the exact change above.
+      if (file.scope === "global" && change.entity === "global_memory" && change.writerSession === null && change.writerEpoch === null) continue;
+      if (file.scope === "worktree" && !authorized(change) || file.scope === "global" && change.clock.machine !== hub) {
         throw new Error("Foreign contribution needs reconciliation");
       }
     }
@@ -1089,7 +1159,8 @@ function liveTodoVersions(versions: Record<string, unknown>[], uuid: unknown) {
   return versions.filter(version => version.entity === "todos" && version.row_key === uuid && version.deleted === 0);
 }
 
-function explainedTodos(files: { origin: ReplayOrigin; file: ReplayFile }[], key: string, home: string, epoch: number): void {
+function explainedTodos(files: { origin: ReplayOrigin; file: ReplayFile }[], key: string,
+  authorized: (change: StoredRecord) => boolean): void {
   let baseline: string | undefined;
   for (const { file } of files) {
     const todos = replayRows(file, "todos"), versions = replayRows(file, "roam_versions"), changes = replayRows(file, "roam_changes");
@@ -1111,7 +1182,7 @@ function explainedTodos(files: { origin: ReplayOrigin; file: ReplayFile }[], key
     for (const row of changes.filter(item => item.entity === "todos")) {
       const change = evidenceChange(row, key);
       if (!rows.some(todo => todo.uuid === change.rowKey)) throw new Error("Unexplained deleted todo contribution");
-      if (change.clock.machine !== home || change.writerEpoch !== epoch || !change.body ||
+      if (!authorized(change) || !change.body ||
           change.writerSession !== change.body.session_id) throw new Error("Todo writer or epoch is not proved at home");
     }
     const encoded = canonicalScopedJson(rows);
@@ -1153,7 +1224,8 @@ function configuredMachines(part: ReplayPart): string[] {
   return [...result];
 }
 
-function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile, root: string): { machine: string; epoch: number } {
+function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile, root: string, readDeparture?: ReadDeparture,
+  isolatedHolds: ReadonlySet<string> = new Set()): { machine: string; epoch: number } {
   const key = file.inventory?.storeKey;
   if (!key || !key.startsWith("worktree:")) throw new Error("Worktree has no roaming key");
   const configurations = origin.content.configuration.filter(item => item.path === join(origin.content.sources.globalRoot, "roam", "config.json"));
@@ -1192,16 +1264,13 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
           catalog.tables[name] && global.inventory!.tables[name] && same(catalog.tables[name]!.rows, global.inventory!.tables[name]!.rows))) {
       throw new Error("Holder catalog disagrees with global evidence");
     }
+    const linked = associatedRepo(part, work);
+    if (linked && part.machine !== hub[0].content.machine) return { origin: matches[0], file: work, global, linked, repo: linked };
     const registrations = (catalog.tables.projects?.rows ?? []).filter(row => row.project_key === work.project && row.db_path === work.path);
     if (registrations.length !== 1 || !work.project) throw new Error("Holder project registration is unproved");
-    const registration = registrations[0], common = registration.git_common_dir;
-    const repoPath = common === null && registration.real_path === work.project && work.path === join(work.project, ".spider", "project.db")
-      ? join(work.project, ".spider", "repo.db")
-      : typeof common === "string" && isAbsolute(common) && resolve(common) === common ? join(common, "spider", "repo.db") : null;
-    if (!repoPath || part.files.filter(candidate => candidate.path === repoPath && candidate.scope === "repo" && candidate.project === work.project).length !== 1) {
-      throw new Error("Holder repository is unproved");
-    }
-    return { origin: matches[0], file: work, global };
+    const repos = part.files.filter(candidate => registeredRepo(part, registrations[0], candidate));
+    if (repos.length !== 1 || linked && linked !== repos[0]) throw new Error("Holder repository is unproved");
+    return { origin: matches[0], file: work, global, linked, repo: repos[0] };
   });
   for (const member of members) for (const machine of configuredMachines(member.origin.content)) {
     const peer = e.parts.find(candidate => candidate.content.machine === machine);
@@ -1210,55 +1279,152 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
           !e.stores.some(ref => ref.part === peer.sha256 && ref.file === candidate.path))) throw new Error("Configured peer evidence is incomplete");
   }
   const allFiles = members.flatMap(member => [{ origin: member.origin, file: member.file }, { origin: member.origin, file: member.global },
-    ...member.origin.content.files.filter(item => item.scope === "repo" && item.project === member.file.project).map(item => ({ origin: member.origin, file: item }))]);
+    { origin: member.origin, file: member.repo }]);
+  // Memory crosses worktree boundaries. Include shared streams for origin and receipt checks,
+  // but never add their machines to the worktree's membership or writer intervals.
+  const repoKey = `repo:${key.slice("worktree:".length, key.lastIndexOf(":"))}`;
+  for (const peer of e.parts) {
+    if (members.some(member => member.origin === peer)) continue;
+    for (const file of peer.content.files) {
+      if (file.scope === "global" || file.scope === "repo" && file.inventory?.storeKey === repoKey) allFiles.push({ origin: peer, file });
+    }
+  }
   for (const { origin: owner, file: candidate } of allFiles) {
     if (!e.stores.some(ref => ref.part === owner.sha256 && ref.file === candidate.path)) throw new Error("A holder store is not named in the cohort");
     if (owner.content.errors.length || candidate.kind !== "present" || candidate.errors.length || !candidate.inventory ||
         candidate.scope === "unknown" || !completeHistoryInventory(candidate.inventory, candidate.scope, owner.content.machine) ||
         candidate.inventory.file.path !== candidate.path) throw new Error("Incomplete holder evidence");
-    if (candidate.scope === "repo" && replayRows(candidate, "memory").length ||
-        candidate.scope === "global" && replayRows(candidate, "global_memory").length) throw new Error("Unproved memory origin");
   }
   const hubMember = members.find(member => member.origin.sha256 === hub[0].sha256);
   if (!hubMember) throw new Error("Hub is not a holder");
-  const hubHomes = replayRows(hubMember.global, "session_homes").filter(row => row.session_id === root);
-  if (hubHomes.length !== 1) throw new Error("No unique home");
-  const home = hubHomes[0];
-  if (!isRoamUuid(home.machine_id) || home.epoch !== 1 || home.move_id !== null || home.state !== "running" || home.destination !== null) {
-    throw new Error("Home is not a settled initial epoch");
-  }
-  const hubHistory = replayRows(hubMember.global, "roam_changes").filter(row => row.entity === "session_homes" && row.row_key === root);
-  if (hubHistory.length !== 1 || hubHistory[0].origin_machine !== hub[0].content.machine ||
-      hubHistory[0].origin_stream !== hubMember.global.inventory!.stream) throw new Error("Unproved ordered home history");
-  const hubChange = evidenceChange(hubHistory[0], "global");
-  if (hubChange.op !== "put" || !same(hubChange.body, home)) throw new Error("Home history and row disagree");
-  let active = 0;
-  for (const member of members) {
-    const localHome = replayRows(member.global, "session_homes").filter(row => row.session_id === root);
-    const localHistory = replayRows(member.global, "roam_changes").filter(row => row.entity === "session_homes" && row.row_key === root);
-    if (localHome.length !== 1 || !same(localHome[0], home) || localHistory.length !== 1 ||
-        scopedChangeDigest(evidenceChange(localHistory[0], "global")) !== scopedChangeDigest(hubChange)) throw new Error("Local home history disagrees");
-    const globalMeta = replayRows(member.global, "roam_meta");
-    if (globalMeta.length !== 1 || member.global.inventory?.storeKey !== "global" ||
-        globalMeta[0].capture_enabled !== 1 || globalMeta[0].importing !== 0) throw new Error("Global capture is unproved");
-    const meta = replayRows(member.file, "roam_meta"), membership = replayRows(member.file, "roam_sessions").filter(row => row.session_id === root);
-    if (meta.length !== 1 || meta[0].capture_enabled !== 1 || meta[0].importing !== 0 || membership.length !== 1 ||
-        membership[0].epoch !== home.epoch || membership[0].move_id !== null || membership[0].freeze_seq !== null ||
-        !["active", "retired"].includes(String(membership[0].state))) throw new Error("Unproved home membership");
-    if (membership[0].state === "active") {
-      active++;
-      if (member.origin.content.machine !== home.machine_id) throw new Error("Active membership is not at home");
+  const hubMachine = hub[0].content.machine, hubStream = hubMember.global.inventory!.stream!;
+  const proveOwner = (root: string) => {
+    const hubHomes = replayRows(hubMember.global, "session_homes").filter(row => row.session_id === root);
+    if (hubHomes.length !== 1) throw new Error("No unique home");
+    const home = hubHomes[0];
+    if (!isRoamUuid(home.machine_id) || typeof home.epoch !== "number" || !Number.isSafeInteger(home.epoch) || home.epoch < 1 ||
+        home.epoch === 1 && home.move_id !== null || home.state !== "running" || home.destination !== null) {
+      throw new Error("Home is not a settled running epoch");
+    }
+    const history = (global: ReplayFile) => originalChanges(global.inventory!).filter(r => r.entity === "session_homes" && r.rowKey === root);
+    const hubHistory = history(hubMember.global);
+    if (hubHistory.at(-1)?.op !== "put" || !same(hubHistory.at(-1)?.body, home)) throw new Error("Home history and row disagree");
+    const digest = checkHomeChain(hubHistory, hubMachine, hubStream, root, home as JsonObject);
+    const baseEpoch = Number(hubHistory[0].body!.epoch);
+    if (home.epoch === baseEpoch && (home.move_id !== null || hubHistory.length !== 1 &&
+        !(hubHistory.length === 2 && hubHistory[0].body?.state === null && hubHistory[1].body?.state === "running"))) {
+      throw new Error("Unproved ordered home history");
+    }
+    const moved = home.epoch > baseEpoch ? proveMovedHistory(hubMachine, root, key, hubHistory,
+      members.map(member => member.file.inventory!), readDeparture) : undefined;
+    let active = 0;
+    for (const member of members) {
+      const localHome = replayRows(member.global, "session_homes").filter(row => row.session_id === root);
+      if (localHome.length !== 1 || !same(localHome[0], home) ||
+          !same(checkHomeChain(history(member.global), hubMachine, hubStream, root, localHome[0] as JsonObject), digest)) {
+        throw new Error("Local home history disagrees");
+      }
+      const placement = moved?.placements.get(member.origin.content.machine);
+      if (placement) {
+        const saved = replayPlacement(member.origin.content, root);
+        if (!saved || !same(saved, placement) || !placementCwd(member.origin.content, member.file, member.linked, saved) || member.origin.content.headers.filter(header =>
+            header.id === root && header.path === saved.file && header.version === 3 && header.cwd === saved.cwd).length !== 1) {
+          throw new Error("Move placement disagrees");
+        }
+      }
+      const globalMeta = replayRows(member.global, "roam_meta");
+      if (globalMeta.length !== 1 || member.global.inventory?.storeKey !== "global" ||
+          globalMeta[0].capture_enabled !== 1 || globalMeta[0].importing !== 0) throw new Error("Global capture is unproved");
+      const meta = replayRows(member.file, "roam_meta"), membership = replayRows(member.file, "roam_sessions").filter(row => row.session_id === root);
+      if (meta.length !== 1 || meta[0].capture_enabled !== 1 || meta[0].importing !== 0 || membership.length !== 1 ||
+          !moved && (membership[0].epoch !== home.epoch || membership[0].move_id !== null || membership[0].freeze_seq !== null ||
+          !["active", "retired"].includes(String(membership[0].state)))) throw new Error("Unproved home membership");
+      if (membership[0].state === "active") {
+        active++;
+        if (member.origin.content.machine !== home.machine_id) throw new Error("Active membership is not at home");
+      }
+    }
+    if (active !== 1) throw new Error("Home membership is not unique");
+    const owner = members.find(member => member.origin.content.machine === home.machine_id);
+    if (!owner || !e.writers.some(ref => ref.part === owner.origin.sha256 && ref.file === owner.file.path)) throw new Error("Home writer is not named");
+    const original = moved ? members.find(member => member.origin.content.machine === moved.first)! : owner;
+    const resolved = replayRoot(original.origin.content, root);
+    if (resolved.root !== root || resolved.file.path !== original.file.path || !replayPlacement(owner.origin.content, root)) throw new Error("Home root placement is unproved");
+    return { machine: home.machine_id, epoch: home.epoch, moved };
+  };
+  // The same store can contain a moved session and a stationary one. Never
+  // borrow one root's former writers to explain changes for another root.
+  const owner = proveOwner(root), owners = new Map([[root, owner]]);
+  type IsolatedIdentity = { entity: StoredRecord["entity"]; rowKey: string; session: string | null; safe: boolean; seen: boolean };
+  const identities = new Map<string, IsolatedIdentity>();
+  if (isolatedHolds.size) {
+    for (const member of members) for (const change of originalChanges(member.file.inventory!)) {
+      const id = canonicalScopedJson([change.entity, change.rowKey]), prior = identities.get(id);
+      if (!prior) identities.set(id, { entity: change.entity, rowKey: change.rowKey, session: change.writerSession, safe: change.op === "put", seen: false });
+      else if (prior.session !== change.writerSession || change.op !== "put") prior.safe = false;
+    }
+    const byEntity = new Map<StoredRecord["entity"], Map<string, IsolatedIdentity>>();
+    for (const identity of identities.values()) {
+      let rows = byEntity.get(identity.entity);
+      if (!rows) { rows = new Map(); byEntity.set(identity.entity, rows); }
+      rows.set(identity.rowKey, identity);
+    }
+    for (const [entity, identitiesForEntity] of byEntity) {
+      if (!Object.hasOwn(DESCRIPTORS, entity)) {
+        for (const identity of identitiesForEntity.values()) identity.safe = false;
+        continue;
+      }
+      const descriptor = DESCRIPTORS[entity as Entity];
+      if (descriptor.scope !== "worktree" || !descriptor.sessionColumn) {
+        for (const identity of identitiesForEntity.values()) identity.safe = false;
+        continue;
+      }
+      for (const member of members) {
+        const table = member.file.inventory!.tables[descriptor.table];
+        if (!table) { for (const identity of identitiesForEntity.values()) identity.safe = false; continue; }
+        for (const row of table.rows) {
+          const key = row[descriptor.key];
+          const identity = typeof key === "string" ? identitiesForEntity.get(key) : undefined;
+          if (identity) {
+            identity.seen = true;
+            if (row[descriptor.sessionColumn] !== identity.session) identity.safe = false;
+          }
+        }
+      }
     }
   }
-  if (active !== 1) throw new Error("Home membership is not unique");
-  const owner = members.find(member => member.origin.content.machine === home.machine_id);
-  if (!owner || !e.writers.some(ref => ref.part === owner.origin.sha256 && ref.file === owner.file.path)) throw new Error("Home writer is not named");
-  const resolved = replayRoot(owner.origin.content, root);
-  if (resolved.root !== root || resolved.file.path !== owner.file.path || !replayPlacement(owner.origin.content, root)) throw new Error("Home root placement is unproved");
-  explainOriginals(e, allFiles, String(home.machine_id), hub[0].content.machine);
+  const authorized = (change: StoredRecord) => {
+    const session = change.writerSession;
+    if (!session) return false;
+    // A held root is independent only when every retained write and live row
+    // for the identity names that same session. Deletes have no body, so they
+    // and missing or conflicting identities continue to hold the store.
+    // This accepts the held session's writes without proving their owner. It is
+    // safe only for inspection: apply never reads a held session's writes.
+    const identity = identities.get(canonicalScopedJson([change.entity, change.rowKey]));
+    if (session !== root && change.op === "put" && identity?.safe && identity.seen &&
+        isolatedHolds.has(canonicalScopedJson([session, key]))) return true;
+    let proof = owners.get(session);
+    if (!proof) {
+      proof = proveOwner(session);
+      owners.set(session, proof);
+    }
+    if (proof.moved) return proof.moved.authorized.has(change.changeId);
+    return change.clock.machine === proof.machine && (change.entity !== "todos" || change.writerEpoch === proof.epoch);
+  };
+  explainOriginals(e, allFiles, hubMachine, authorized);
   explainReceipts(e, allFiles);
-  explainedTodos(members.map(member => ({ origin: member.origin, file: member.file })), key, String(home.machine_id), 1);
-  return { machine: String(home.machine_id), epoch: 1 };
+  for (const { origin: peer, file: global } of allFiles) {
+    if (global.scope !== "global" || peer.content.machine === hubMachine ||
+        peer.content.files.some(candidate => candidate.scope === "worktree")) continue;
+    const gaps = checkDelivery(hubMember.global.inventory!, global.inventory!);
+    const download = gaps.filter(gap => gap.sender === hubMachine);
+    if (download.some(gap => gap.reason === "tail")) throw new Error("Global peer has not received the hub stream; sync before upgrade");
+    if (download.length) throw new Error("Global peer hub-stream delivery is unproved; sync before upgrade");
+    if (gaps.length) throw new Error("Global peer upload delivery is unproved; sync before upgrade");
+  }
+  explainedTodos(members.map(member => ({ origin: member.origin, file: member.file })), key, authorized);
+  return { machine: owner.machine, epoch: owner.epoch };
 }
 
 function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile): FileVerdict["impact"] {
@@ -1309,8 +1475,9 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
   const related = (left: ReplayFile, right: ReplayFile) => [...keys(left)].some(key => keys(right).has(key));
   const worktrees = all.filter(item => item.file.scope === "worktree");
   const seeds = file.scope === "worktree" ? [{ origin, file }] : worktrees.filter(item => item.origin === origin &&
-    (file.scope === "global" && file.path === join(part.sources.globalRoot, "spider.db") ||
-      file.scope === "repo" && file.project !== null && file.project === item.file.project));
+    (file.scope === "global" && file.path === join(part.sources.globalRoot, "spider.db") || file.scope === "repo" &&
+      (file.project !== null && file.project === item.file.project || (part.catalog?.tables.projects?.rows ?? []).some(registration =>
+        registration.project_key === item.file.project && registration.db_path === item.file.path && registeredRepo(part, registration, file)))));
   const unknownDependency = file.kind !== "present" && ownKeys.size === 0;
   // Without a child binding its effective store could be any worktree on the
   // recorded origin. Follow only those stores and their known matching peers.
@@ -1335,7 +1502,7 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
 }
 
 /** Candidate findings only. Input explanation and delivery remain separate and unset. */
-export function verifyInputs(e: CohortEvidence): FileVerdict[] {
+export function verifyInputs(e: CohortEvidence, readDeparture?: ReadDeparture, isolatedHolds: ReadonlySet<string> = new Set()): FileVerdict[] {
   const verdicts: FileVerdict[] = [];
   for (const origin of e.parts) for (const file of origin.content.files) {
     const base: FileVerdict = { machine: origin.content.machine, file: file.path, scope: file.scope, classification: "unknown",
@@ -1385,7 +1552,7 @@ export function verifyInputs(e: CohortEvidence): FileVerdict[] {
             verdicts.push({ ...entry, classification: "native", owner: { machine: origin.content.machine, epoch: null },
               candidate: true, reasons: ["Proved native root"] });
           } else {
-            const owner = proveRoaming(e, origin, file, root);
+            const owner = proveRoaming(e, origin, file, root, readDeparture, isolatedHolds);
             verdicts.push({ ...entry, classification: "roamed", owner, candidate: true, reasons: ["Proved roaming root"] });
           }
         } catch (error) {

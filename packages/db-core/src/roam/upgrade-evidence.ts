@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import type { Db } from "../db";
 import { collectNativeEvidence } from "./upgrade-native";
-import { compareHlc } from "./hlc";
+import { assertHlc, compareHlc } from "./hlc";
 import { isRoamUuid, storeScope } from "./codec";
 import { sameMemoryVersion, MEMORY_REPLAY_PREFIX } from "./memory-replay";
 import { checkHomeChain } from "./upgrade-history";
-import type { JsonObject, Scope, StoredRecord, StoreKey } from "./types";
+import type { Home, JsonObject, Scope, StoredRecord, StoreKey } from "./types";
 import { canonicalScopedJson, portableEnvelope, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import type { CheckedFile, Cut, HomeCut, HomeProof, Pin, Disposition, Selected, Sha } from "./upgrade-contracts";
 import type { LegacyInventory } from "./upgrade-input";
@@ -179,6 +179,119 @@ export function checkDelivery(a: LegacyInventory, b: LegacyInventory): SlotGap[]
   } catch { return [{ sender: a.machine ?? "unknown", seq: 0, reason: "stream" }]; }
 }
 
+// Only the journal decoder can supply a departure. Never serialize these
+// bindings into the plan: inspect and apply both replay the collected bytes.
+type MoveCut = { key: string; sender: string; streamId: string; through: number };
+export type ReadDeparture = (hub: string, root: string, key: string, moveId: string) => {
+  source: Home; arrival: Home; historyMachine: string; sourcePlacement: unknown;
+} & ({ disposition?: "relocated"; destinationStream: string; cut: MoveCut; destinationPlacement: unknown } |
+  { disposition: "undone"; destinationMachine: string; cut?: MoveCut });
+
+export function proveMovedHistory(hub: string, root: string, key: string, chain: StoredRecord[],
+  stores: LegacyInventory[], readDeparture?: ReadDeparture): { authorized: Set<string>; placements: Map<string, unknown>; first: string } {
+  let baseEpoch = 1;
+  if (chain[0]?.body?.state === null) {
+    // Callers independently check the full chain against the hub stream and live row.
+    checkHomeChain(chain, hub, chain[0].clock.stream, root, chain.at(-1)?.body ?? undefined);
+    baseEpoch = Number(chain[0].body.epoch);
+    chain = chain.slice(1);
+  }
+  if (chain.length < 3 || chain.length % 2 !== 1) throw new Error("Invalid move history length");
+  if (!readDeparture) throw new Error("Missing move checkpoint");
+  const store = (machine: string) => unique(stores.filter(s => s.machine === machine && s.storeKey === key), "move store");
+  const placements = new Map<string, unknown>(), authorized = new Set<string>();
+  const intervals = new Map<number, { machine: string; after: number; through: number; arrival: string | null; departure: string | null }>();
+  const last = new Map<string, number>();
+  const arrivals = new Map<string, Map<string, number>>();
+  const running = (index: number): Home => {
+    const body = chain[index].body;
+    if (body?.state !== "running" || body.epoch !== baseEpoch + index || body.session_id !== root || !isRoamUuid(body.machine_id) ||
+        !integer(body.updated_at) || !(body.move_id === null || text(body.move_id))) throw new Error("Unproved running epoch");
+    return { sessionId: root, epoch: body.epoch, machineId: body.machine_id, updatedAt: body.updated_at, moveId: body.move_id };
+  };
+  const tip = running(chain.length - 1), first = running(0).machineId;
+  const matches = (a: Home, b: Home) => a.machineId === b.machineId && a.sessionId === b.sessionId && a.epoch === b.epoch &&
+    a.moveId === b.moveId && a.updatedAt === b.updatedAt;
+  for (let i = 0; i < chain.length; i += 2) {
+    const home = running(i), machine = home.machineId, source = store(machine);
+    const prior = last.get(machine), after = prior ? intervals.get(prior)!.through : 0;
+    let through = source.head!, move: string | null = null;
+    if (i + 1 < chain.length) {
+      const moving = chain[i + 1].body, next = running(i + 2);
+      if (moving?.state !== "moving" || moving.session_id !== root || moving.machine_id !== machine || moving.epoch !== home.epoch + 1 ||
+          !text(moving.move_id) || moving.updated_at !== next.updatedAt || next.moveId !== moving.move_id) {
+        throw new Error("Unproved move transition");
+      }
+      move = moving.move_id;
+      const departure = readDeparture(hub, root, key, move), { cut } = departure;
+      const undone = departure.disposition === "undone";
+      if (undone ? moving.destination !== departure.destinationMachine || next.machineId !== machine : moving.destination !== next.machineId) {
+        throw new Error("Unproved move transition");
+      }
+      // A new home is checked before its first row is inserted, so its saved plan has updatedAt=0.
+      const firstPreflight = i === 0 && home.moveId === null && home.updatedAt > 0 &&
+        departure.source.updatedAt === 0 && matches({ ...home, updatedAt: 0 }, departure.source);
+      if (undone && !cut) throw new Error("Missing undo boundary");
+      if (!(matches(home, departure.source) || firstPreflight) || !matches(next, departure.arrival) || departure.historyMachine !== first ||
+          !undone && departure.destinationStream !== store(next.machineId).stream || !cut || cut.sender !== machine || cut.streamId !== source.stream ||
+          cut.key !== key || !integer(cut.through) || cut.through < after || cut.through > source.head!) throw new Error("Move cut disagrees with history");
+      through = cut.through;
+      placements.set(machine, departure.sourcePlacement);
+      if (!undone) {
+        placements.set(next.machineId, departure.destinationPlacement);
+        const proven = arrivals.get(next.machineId) ?? new Map<string, number>();
+        proven.set(move, next.epoch); arrivals.set(next.machineId, proven);
+      }
+    }
+    intervals.set(home.epoch, { machine, after, through, arrival: home.moveId, departure: move });
+    last.set(machine, home.epoch);
+  }
+  const central = store(hub);
+  for (const file of stores) {
+    const machine = file.machine!, epoch = last.get(machine), interval = epoch && intervals.get(epoch);
+    const membership = unique(file.tables.roam_sessions?.rows.filter(r => r.session_id === root) ?? [], "membership");
+    const priorArrival = typeof membership.move_id === "string" ? arrivals.get(machine)?.get(membership.move_id) : undefined;
+    if (machine === tip.machineId) {
+      if (membership.state !== "active" || membership.epoch !== tip.epoch || membership.freeze_seq !== null ||
+          membership.move_id !== null && membership.move_id !== tip.moveId && !(priorArrival !== undefined && priorArrival < tip.epoch)) {
+        throw new Error("Conflicting active membership");
+      }
+    } else if (interval) {
+      // Participant activation pins the arrival ID. A v0 freeze changes only state.
+      if (!["frozen", "retired"].includes(String(membership.state)) || membership.epoch !== epoch ||
+          membership.move_id !== null && membership.move_id !== interval.arrival && membership.move_id !== interval.departure &&
+            !(priorArrival !== undefined && epoch !== undefined && priorArrival < epoch) ||
+          membership.freeze_seq !== null && membership.freeze_seq !== interval.through) throw new Error("Conflicting frozen membership");
+    } else if (membership.state !== "retired" || !integer(membership.epoch) || !intervals.has(membership.epoch) ||
+        membership.freeze_seq !== null || membership.move_id !== null) {
+      // v14 apply keeps the first received writer epoch. It never grants this replica a writing interval.
+      throw new Error("Conflicting replica membership");
+    }
+    const session = unique(file.tables.sessions?.rows.filter(r => r.id === root) ?? [], "moved session");
+    if (session.origin_machine !== first || session.parent_session_id !== null) throw new Error("Moved session origin disagrees");
+    const meta = unique(file.tables.roam_meta?.rows ?? [], "writer clock");
+    let previous: StoredRecord | undefined;
+    for (const record of originalChanges(file)) {
+      if (record.clock.machine !== machine) continue;
+      assertHlc(record.clock);
+      if (!integer(meta.hlc_ms) || !integer(meta.hlc_count) || record.clock.ms > meta.hlc_ms ||
+          record.clock.ms === meta.hlc_ms && record.clock.count > meta.hlc_count ||
+          previous && compareHlc(previous.clock, record.clock) >= 0) throw new Error("Writer clock disagrees");
+      previous = record;
+      if (record.writerSession !== root) continue;
+      const allowed = intervals.get(record.writerEpoch!);
+      if (!allowed || allowed.machine !== machine || record.seq <= allowed.after || record.seq > allowed.through) {
+        throw new Error("Write outside frozen move interval");
+      }
+      authorized.add(record.changeId);
+    }
+  }
+  // Every spoke must have delivered its full original stream to the hub,
+  // which must have delivered the same envelopes to the current home.
+  for (const file of stores) if (file !== central && checkDelivery(central, file).length) throw new Error("Incomplete move delivery");
+  return { authorized, placements, first };
+}
+
 function captured(file: LegacyInventory, root: string, authors: ReadonlyMap<number, string>) {
   const versions = file.tables.roam_versions?.rows.filter(r => r.entity === "todos");
   const todos = file.tables.todos?.rows.filter(r => r.session_id === root);
@@ -257,6 +370,7 @@ export function compareInputs(home: LegacyInventory, peer: LegacyInventory, root
 
 /** Internal output of F03/F04 replay, never decoded from the manifest as a verdict. */
 export type ReplayedCut = {
+  readDeparture?: ReadDeparture;
   release: Sha; generation: Sha; hub: string | null; limit: number;
   writers: readonly string[]; observed: readonly string[];
   pins: readonly { machine: string; key: string; instance: string; stream: string }[];
@@ -364,7 +478,8 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
   for (const record of records) if (record.body?.state === "running") authors.set(Number(record.body.epoch), String(record.body.machine_id));
   const historyAt = (file: LegacyInventory) => checkHomeChain(chain(file), hub, global.stream!, root,
     unique(file.tables.session_homes?.rows.filter(r => r.session_id === root) ?? [], "live home") as JsonObject);
-  const history = historyAt(global);
+  const history = historyAt(global), baseEpoch = Number(records[0].body!.epoch);
+  if (epoch > baseEpoch) proveMovedHistory(hub, root, project, records, holders.map(h => h.inventory), facts.readDeparture);
   const home = unique(holders.filter(f => f.machine === tip.machine_id), "home worktree");
   const pin = unique(pins.filter(p => p.instance === home.inventory.file.instance), "home pin");
   const cut: Cut = { ...pin, through: home.inventory.head!, digest: evidenceDigest(originalChanges(home.inventory)) };
@@ -378,7 +493,7 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
     const placement = unique(facts.placements.filter(p => p.project === project && p.root === root && p.machine === machine), "placement");
     if (placement.epoch !== epoch || placement.home !== home.machine || placement.generation !== facts.generation) throw new Error("Stale placement");
     const membership = unique(inventory.tables.roam_sessions?.rows.filter(r => r.session_id === root) ?? [], "membership");
-    if (membership.epoch !== epoch || membership.state !== (home === holder ? "active" : "retired")) throw new Error("Conflicting membership");
+    if (epoch === baseEpoch && (membership.epoch !== epoch || membership.state !== (home === holder ? "active" : "retired"))) throw new Error("Conflicting membership");
     const explained = explainInputs(home.inventory, inventory, root, authors);
     const dispositions = explained.filter(d => d.instance === inventory.file.instance);
     const own = groups.find(g => g.instance === inventory.file.instance && g.root === root);

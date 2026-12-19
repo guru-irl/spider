@@ -293,6 +293,89 @@ function atBackupPublication(effect: (path: string) => void) {
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
 }
 
+it("resumes the same CLI apply after a later backup fails following the first commit", () => {
+  const f = roamingInput("first"), { source, target, repo } = retiredWorktree(f, false);
+  const { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .filter(file => file.machine === BOX);
+  const targetIndex = files.findIndex(file => [target, repo.target].includes(file.inventory.file.path));
+  expect(targetIndex).toBeGreaterThanOrEqual(0);
+  expect(targetIndex).toBeLessThan(files.length - 1);
+  const before = readFileSync(source), publications: string[] = [];
+  const link = nodeFs.linkSync, open = nodeFs.openSync;
+  const links = vi.spyOn(nodeFs, "linkSync").mockImplementation((from, to) => {
+    link(from, to);
+    if (typeof to === "string" && to.includes("/backups/") && to.endsWith(".db.json")) publications.push(to);
+  });
+  let interrupted = false, finalPublicationValidated = false;
+  const opens = vi.spyOn(nodeFs, "openSync").mockImplementation((path, flags, mode) => {
+    if (publications.length === files.length && path === publications.at(-1) && !finalPublicationValidated) {
+      finalPublicationValidated = true;
+      return open(path, flags, mode);
+    }
+    if (!interrupted && finalPublicationValidated && path === publications[targetIndex + 1]) {
+      interrupted = true;
+      throw new Error("simulated interruption after first commit");
+    }
+    return open(path, flags, mode);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { links.mockRestore(); opens.mockRestore(); syncBuiltinESMExports(); });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(interrupted).toBe(true);
+  expect(files.map(file => readFileSync(file.inventory.file.path).readUInt32BE(60)))
+    .toEqual(files.map((_, index) => index <= targetIndex ? 15 : 14));
+  expect(readFileSync(source).equals(before)).toBe(true);
+  links.mockRestore(); opens.mockRestore(); syncBuiltinESMExports();
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(files.map(file => readFileSync(file.inventory.file.path).readUInt32BE(60))).toEqual([15, 15, 15]);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it("rechecks a newly committed target backup before committing the next file", () => {
+  const f = roamingInput("first"), pair = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .filter(file => file.machine === BOX);
+  const targetIndex = files.findIndex(file => [pair.target, pair.repo.target].includes(file.inventory.file.path));
+  expect(targetIndex).toBeGreaterThanOrEqual(0);
+  expect(targetIndex).toBeLessThan(files.length - 1);
+  const before = readFileSync(pair.source), publications: string[] = [];
+  const link = nodeFs.linkSync, open = nodeFs.openSync;
+  const links = vi.spyOn(nodeFs, "linkSync").mockImplementation((from, to) => {
+    link(from, to);
+    if (typeof to === "string" && to.includes("/backups/") && to.endsWith(".db.json")) publications.push(to);
+  });
+  let originalBackup: Buffer | undefined, backupPath = "", finalPublicationValidated = false;
+  const opens = vi.spyOn(nodeFs, "openSync").mockImplementation((path, flags, mode) => {
+    if (publications.length === files.length && path === publications.at(-1) && !finalPublicationValidated) {
+      finalPublicationValidated = true;
+      return open(path, flags, mode);
+    }
+    if (!originalBackup && finalPublicationValidated && path === publications[targetIndex + 1]) {
+      backupPath = publications[targetIndex].slice(0, -5);
+      originalBackup = readFileSync(backupPath);
+      appendFileSync(backupPath, "changed");
+    }
+    return open(path, flags, mode);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { links.mockRestore(); opens.mockRestore(); syncBuiltinESMExports(); });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(originalBackup).toBeDefined();
+  expect(files.map(file => readFileSync(file.inventory.file.path).readUInt32BE(60)))
+    .toEqual(files.map((_, index) => index <= targetIndex ? 15 : 14));
+  expect(readFileSync(pair.source).equals(before)).toBe(true);
+  links.mockRestore(); opens.mockRestore(); syncBuiltinESMExports();
+  writeFileSync(backupPath, originalBackup!);
+  expect(apply(planned.out).code).toBe(0);
+});
+
 it("refuses recovery if a completed target backup changes before remaining commits", () => {
   const f = roamingInput("first"), { source, target } = retiredWorktree(f);
   const { plan, apply, manifest, output } = fixture("first", f), planned = plan();

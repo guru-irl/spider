@@ -1298,15 +1298,17 @@ it.each(["worktree", "repo", "global"] as const)("holds every possible dependent
   expect(dependent.reasons.join(" ")).toContain(missing);
 });
 
-it.each([0, 1])("holds a dependent worktree for an unexplained repo todo with done=%i", async done => {
+it.each([0, 1])("reports a proven repo todo layout without holding its worktree, done=%i", async done => {
   const f = nativeInput(false), repoFile = f.sources[0].repos[0].path;
   const repo = openDb(repoFile, { fileMustExist: true });
   repo.exec("CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER)");
   repo.prepare("INSERT INTO todos VALUES (1,'parent',1,'repo work',?,1,NULL)").run(done); repo.close();
   const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
-  expect(result.impacts.find(item => item.file === repoFile)).toMatchObject({ scope: "repo", status: "hold", mustStayIntact: true,
+  const impact = result.impacts.find(item => item.file === repoFile)!;
+  expect(impact).toMatchObject({ scope: "repo", status: "context", mustStayIntact: true,
     affectedCount: done === 0 ? 1 : 0, dependentFiles: expect.arrayContaining([{ machine: HUB, file: f.workFiles[0] }]) });
-  expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "hold", mustStayIntact: true });
+  expect([...impact.reasons, ...impact.nextEvidence].join(" ")).toMatch(/home.*proof|proof.*home/i);
+  expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "candidate" });
 });
 
 it.each(["native", "roaming", "zero", "missing", "unhomed", "worker", "bound", "noPlacement", "shared"] as const)(

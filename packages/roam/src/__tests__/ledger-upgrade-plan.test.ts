@@ -1436,6 +1436,53 @@ it("converts open work without changing peer memory, its history or local repo m
   try { expect(work.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(1); } finally { work.close(); }
 });
 
+it("upgrades a repo todo only after its committed home proof", () => {
+  const input = roamingInput("first"), repoPath = input.sources[0].repos[0].path;
+  const repo = openDb(repoPath, { fileMustExist: true });
+  try {
+    repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+      uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER);
+      INSERT INTO todos VALUES (7,'parent',7,'${"c".repeat(32)}','Repo original',0,10,NULL);
+      INSERT INTO todos VALUES (8,'parent',8,'${"d".repeat(32)}','Repo done',1,11,12)`);
+  } finally { repo.close(); }
+  const original = openDb(repoPath, { fileMustExist: true });
+  const before = original.prepare("SELECT * FROM todos ORDER BY id").all();
+  original.close();
+  const { f, inspection, plan, apply, run, manifest, output } = fixture("first", input);
+  const impact = inspection.impacts.find(item => item.file === repoPath)!;
+  expect(impact).toMatchObject({ scope: "repo", status: "context" });
+  expect([...impact.reasons, ...impact.nextEvidence].join(" ")).toMatch(/home.*proof|proof.*home/i);
+  expect(inspection.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "candidate" });
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const refused = apply(planned.out);
+  expect(refused.code).not.toBe(0);
+  const unchanged = openDb(repoPath, { fileMustExist: true });
+  try {
+    expect(unchanged.pragma("user_version")).toBe(14);
+    expect(unchanged.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before);
+  } finally { unchanged.close(); }
+  const homeProof = join(f.control, "repo-home.json");
+  const exported = run("inspect", "--manifest", manifest, "--plan", output,
+    "--committed-home", f.workFiles[0], "--out", homeProof);
+  expect(exported.code, exported.err).toBe(0);
+  const withProof = () => run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined",
+    "--confirm", planned.out, "--home-proof", homeProof);
+  const applied = withProof();
+  expect(applied.code, applied.err).toBe(0);
+  const home = openDb(f.workFiles[0], { fileMustExist: true });
+  const upgraded = openDb(repoPath, { fileMustExist: true });
+  try {
+    expect(home.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]);
+    expect(upgraded.pragma("user_version")).toBe(15);
+    expect(upgraded.prepare("SELECT name FROM sqlite_schema WHERE name='todos'").get()).toBeUndefined();
+  } finally { home.close(); upgraded.close(); }
+  expect(withProof().code).toBe(0);
+  const retried = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(retried.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]); }
+  finally { retried.close(); }
+});
+
 it("confirms the separate plan, never a bundle digest, and refuses stale fields before backups", () => {
   const { plan, apply, pkg, output, global, local, inspection, run, manifest } = fixture();
   const before = readFileSync(global), result = plan();

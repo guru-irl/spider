@@ -57,6 +57,17 @@ it("does not traverse unrelated worktrees or node_modules under an agent temp ro
   expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
 });
 
+it("finds a child when an agent root contains over 10,000 unrelated files", () => {
+  const f = fixture(), dir = join(f.root, "subagent-sessions", RUN);
+  mkdirSync(dir, { recursive: true });
+  const child = join(dir, `${RUN}.jsonl`);
+  writeFileSync(child, `${f.header("child")}\n`);
+  for (let i = 0; i < 10001; i++) writeFileSync(join(f.root, `output-${i}.txt`), "");
+  const part = f.collect();
+  expect(part.headers).toEqual([expect.objectContaining({ path: child })]);
+  expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
+});
+
 it("does not duplicate a transcript when listed roots overlap", () => {
   const f = fixture(), dir = join(f.root, "subagent-sessions", RUN);
   mkdirSync(dir, { recursive: true });

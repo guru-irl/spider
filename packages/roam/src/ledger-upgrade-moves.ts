@@ -7,8 +7,16 @@ import type { ReplayPart } from "@spider/db-core/roam/upgrade-input";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { wireContextPlan } from "./relocate/context-placement";
 import { incomingMoveAction, parseCheckpoint, parseContextPlan, parseMoveStoreLinks, readLocalArrival, transcriptReadyAction } from "./relocate/journal";
+import type { ArrivalStoreProof } from "./relocate/types";
 
 const same = (a: unknown, b: unknown) => canonicalScopedJson(a) === canonicalScopedJson(b);
+function installedStoreLinks(proof: ArrivalStoreProof) {
+  return proof.stores.map(store => {
+    if (!("cursor" in store)) return store;
+    const { cursor: _, ...link } = store;
+    return link;
+  });
+}
 type Row = Record<string, unknown>;
 const proofFields: Readonly<Record<string, readonly string[]>> = {
   "relocate-checkpoint": ["checkpoint"],
@@ -103,6 +111,7 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
     const final = checkpoints.at(-1);
     if (!final) throw new Error("Missing move checkpoint");
     const { plan, captured, installed, destinationCuts, result: outcome } = final;
+    const cuts = captured && "sourceCuts" in captured ? captured.sourceCuts : undefined;
     if (plan.version === 1 && outcome?.disposition === "undone") {
       const source = plan.source.machineId, destination = plan.destinationPlacement.machineId;
       if (plan.moveId !== moveId || plan.source.sessionId !== root || plan.source.state !== "running" ||
@@ -110,10 +119,10 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
           outcome.home.sessionId !== root || outcome.home.epoch !== plan.source.epoch + 2 || outcome.home.moveId !== moveId ||
           outcome.home.updatedAt !== plan.startedAt || outcome.moveId !== moveId || !("placement" in outcome) ||
           !same(outcome.placement, plan.sourcePlacement) || !("terminal" in outcome) || final.terminal !== outcome.terminal || !final.completed.includes("check") ||
+          destinationCuts?.length && (!cuts || !same(destinationCuts, cuts)) ||
           checkpoints.some((c, i) => !same(c.plan, plan) || i > 0 && checkpoints[i - 1].completed.length > c.completed.length ||
             c !== final && c.result || c.installed && !same(c.installed, installed) || c.captured && !same(c.captured, captured) ||
             c.destinationCuts?.length && !same(c.destinationCuts, destinationCuts))) throw new Error("Conflicting undo checkpoint");
-      const cuts = captured && "sourceCuts" in captured ? captured.sourceCuts : undefined;
       const wire = wireContextPlan(plan);
       for (const machine of new Set([hub, source, destination])) {
         const localPlan = machine === hub ? plan : wire;
@@ -135,9 +144,9 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
         const outgoing = machine === source, incoming = machine === destination;
         const named = (name: string) => local.filter(row => row.action === name);
         const sources = named("relocate-context-source"), captures = named("relocate-capture"), arrivals = named(incomingMoveAction);
-        const installs = named("relocate-installed"), receipts = named("relocate-arrival-finalized");
+        const installs = named("relocate-installed"), receipts = named("relocate-arrival-finalized"), spawns = named("relocate-startup-spawn");
         if (!outgoing && (sources.length || captures.length) || !incoming &&
-            (arrivals.length || installs.length || receipts.length || named(transcriptReadyAction).length || named("relocate-startup-spawn").length) || receipts.length) {
+            (arrivals.length || installs.length || receipts.length || named(transcriptReadyAction).length) || receipts.length || spawns.length) {
           throw new Error("Conflicting move participant role");
         }
         if (!outgoing && !incoming) continue;
@@ -147,6 +156,7 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
         if (authorization.length) {
           const placement = outgoing ? plan.sourcePlacement : plan.destinationPlacement;
           const links = parseMoveStoreLinks(authorization[0].result.links, placement);
+          if (incoming && installed && (!installed.proof || !same(links, installedStoreLinks(installed.proof)))) throw new Error("Unproved move arrival");
           const files = parts.find(part => part.machine === machine)!.files;
           for (const [index, link] of links.entries()) {
             const file = files.find(file => file.path === link.file)?.inventory;
@@ -220,12 +230,7 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
           throw new Error("Unproved move arrival");
         }
         const arrival = readLocalArrival({ read: () => local }, outcome.home, plan.destinationPlacement);
-        const installedLinks = installed.proof.stores.map(store => {
-          if (!("cursor" in store)) return store;
-          const { cursor: _, ...link } = store;
-          return link;
-        });
-        if (!arrival?.finalized || !same(arrival.installed, installed) || !same(links, installedLinks)) throw new Error("Unproved move arrival");
+        if (!arrival?.finalized || !same(arrival.installed, installed) || !same(links, installedStoreLinks(installed.proof))) throw new Error("Unproved move arrival");
       }
     }
     for (const machine of [source, destination]) if (machine !== hub) pending.delete(canonicalScopedJson([machine, moveId]));

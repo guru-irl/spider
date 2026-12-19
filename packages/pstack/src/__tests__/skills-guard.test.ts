@@ -32,19 +32,19 @@ const SHIPPED_SKILLS = [...UPSTREAM_SKILLS, "status-report"];
 
 // pstack skills and agents at the vendored commit that spider does not ship.
 const UNSHIPPED_HYPHENATED = [
-  "automate-me", "benchmark-checklist", "blast-radius", "create-verification-skill", "figure-it-out", "fix-ci",
+  "automate-me", "benchmark-checklist", "blast-radius", "create-formal-verification-skill", "create-verification-skill", "figure-it-out", "fix-ci",
   "fix-merge-conflicts", "get-pr-comments", "in-your-own-words", "maintain-verification-skill",
-  "make-pr-easy-to-review", "no-comments", "poteto-help", "poteto-mode", "setup-pstack",
+  "maintain-formal-verification-skill", "make-bot-ui", "make-pr-easy-to-review", "no-prose", "no-comments", "poteto-help", "poteto-mode", "setup-pstack",
   "thermo-nuclear-code-quality-review", "thermo-nuclear-review", "typescript-best-practices", "what-did-i-get-done",
   "comment-sicko", "poteto-agent",
 ];
 // Single-word names are ordinary English too, so only flag them when written as a skill reference.
-const UNSHIPPED_WORDS = ["architect", "arena", "babysit", "correct", "deslop", "interrogate", "recall", "reflect", "sharpen", "swarm", "tdd", "thermos", "visualize"];
+const UNSHIPPED_WORDS = ["architect", "arena", "babysit", "correct", "deslop", "interrogate", "recall", "reflect", "reframe", "sharpen", "statechart", "swarm", "tdd", "thermos", "visualize"];
 
 type Rule = { name: string; pattern: RegExp };
 const RULES: Rule[] = [
   { name: "host-dispatch-tool", pattern: /\b(?:Task|Agent|Skill) tool\b|`(?:Task|Agent)`|\b(?:Task|Agent|Skill)\(/ },
-  { name: "host-dispatch-option", pattern: /\b(?:subagent_type|run_in_background|spawn_agent|wait_agent|send_input|close_agent|reasoning_effort)\b|\breadonly\s*:\s*(?:true|false)\b|["`]general-purpose["`]/ },
+  { name: "host-dispatch-option", pattern: /\b(?:generalPurpose|subagent_type|run_in_background|spawn_agent|wait_agent|send_input|close_agent|reasoning_effort)\b|\breadonly\s*:\s*(?:true|false)\b|["`]general-purpose["`]/ },
   { name: "host-control-tool", pattern: /\b(?:AskUserQuestion|TodoWrite|EnterPlanMode|ExitPlanMode|EnterWorktree|WebFetch|WebSearch|ScheduleWakeup|schedule_wakeup)\b/ },
   { name: "host-file-tool", pattern: /\b(?:Bash|Glob|Grep)\b|\b(?:Read|Write|Edit|Bash|Glob|Grep) tool\b|\bUse Read\b/ },
   { name: "host-slash-loop", pattern: /(?:^|[\s`(])\/loop\b/ },
@@ -56,18 +56,13 @@ const RULES: Rule[] = [
   { name: "system-temp", pattern: /(?:\/var\/tmp|\/tmp)(?:\/|\b)|\$\{?(?:TMPDIR|TMP|TEMP)\}?(?![A-Za-z0-9_])|\bTMPDIR\b|\bos\.tmpdir\b|%TEMP%|\bmktemp\b|tmpdir\(\)|\/var\/folders\// },
 ];
 
-// This exact sentence uses "cursor" as an editor position, not a vendor.
-const WHY_CURSOR_SENTENCE = 'If the target is vague ("why do we do it this way?" with no clear referent), make your best guess from conversation context (open files, recent edits, cursor location, what was just discussed). State your interpretation briefly so the user can redirect if you\'re off, then proceed.';
-
 function scan(root: string): string[] {
   const hits: string[] = [];
   for (const file of walk(root).sort()) {
     const rel = path.relative(root, file).split(path.sep).join("/");
     fs.readFileSync(file, "utf8").split(/\r?\n/).forEach((line, i) => {
       for (const rule of RULES) {
-        const checked = rule.name === "host-name-or-path" && rel === "why/SKILL.md" && line === WHY_CURSOR_SENTENCE
-          ? line.replace("cursor location", "caret location") : line;
-        if (rule.pattern.test(checked)) hits.push(`${rel}:${i + 1} [${rule.name}] ${line.trim().slice(0, 200)}`);
+        if (rule.pattern.test(line)) hits.push(`${rel}:${i + 1} [${rule.name}] ${line.trim().slice(0, 200)}`);
       }
     });
   }
@@ -94,6 +89,12 @@ describe("pstack skills: shipped set", () => {
     const dirs = fs.readdirSync(skillsDir).filter((n) => fs.statSync(path.join(skillsDir, n)).isDirectory()).sort();
     expect(dirs).toEqual([...SHIPPED_SKILLS].sort());
     for (const name of SHIPPED_SKILLS) expect(fs.existsSync(path.join(skillsDir, name, "SKILL.md")), name).toBe(true);
+  });
+
+  it("limits the decision audit to this Pi session, even within a shared workspace", () => {
+    const trail = fs.readFileSync(path.join(skillsDir, "show-me-your-work/SKILL.md"), "utf8");
+    expect(trail).toMatch(/only (?:this|the current) (?:run's |conversation's )?Pi session/i);
+    expect(trail).not.toMatch(/search` over sessions/);
   });
 
   it("reads status and decisions before gathering chat in Ketchup", () => {
@@ -158,32 +159,6 @@ describe("pstack skills: spider terms only", () => {
     }
   });
 
-  it("allows only the existing why skill cursor-location sentence", () => {
-    const root = testScratchPath(`pstack-guard-cursor-${process.pid}`);
-    const original = fs.readFileSync(path.join(skillsDir, "why/SKILL.md"), "utf8")
-      .split(/\r?\n/).find(line => line.includes("cursor location"))!;
-    expect(original).toBeTruthy();
-    fs.mkdirSync(path.join(root, "why"), { recursive: true });
-    const file = path.join(root, "why/SKILL.md");
-    try {
-      fs.writeFileSync(file, original);
-      expect(scan(root)).toEqual([]);
-      for (const altered of [
-        `${original} Ask claude.`,
-        original.replace("cursor location", "Cursor location"),
-        `${original}\nAsk cursor to do it.`,
-      ]) {
-        fs.writeFileSync(file, altered);
-        expect(scan(root).some(hit => hit.includes("[host-name-or-path]"))).toBe(true);
-      }
-      fs.unlinkSync(file);
-      fs.writeFileSync(path.join(root, "other.md"), original);
-      expect(scan(root).some(hit => hit.includes("[host-name-or-path]"))).toBe(true);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
   it("catches each forbidden term in a fixture", () => {
     const root = testScratchPath(`pstack-guard-${Date.now()}`);
     fs.mkdirSync(root, { recursive: true });
@@ -192,6 +167,7 @@ describe("pstack skills: spider terms only", () => {
         ["Spawn an `Agent` subagent.", "host-dispatch-tool"],
         ["Use the Task tool.", "host-dispatch-tool"],
         ["with subagent_type: \"x\"", "host-dispatch-option"],
+        ["Use a generalPurpose agent.", "host-dispatch-option"],
         ["Set readonly: true.", "host-dispatch-option"],
         ["Ask with AskUserQuestion.", "host-control-tool"],
         ["Track it in TodoWrite.", "host-control-tool"],
@@ -207,6 +183,8 @@ describe("pstack skills: spider terms only", () => {
         ["Run /setup-pstack.", "pstack-machinery"],
         ["See the poteto-mode skill.", "unshipped-skill"],
         ["Use the benchmark-checklist skill.", "unshipped-skill"],
+        ["Use the no-prose skill.", "unshipped-skill"],
+        ["See [statechart](../statechart/SKILL.md).", "unshipped-skill-ref"],
         ["Run the **sharpen** skill.", "unshipped-skill-ref"],
         ["See [x](../deslop/SKILL.md).", "unshipped-skill-ref"],
         ["Default model: `opus`.", "model-name"],
@@ -223,7 +201,7 @@ describe("pstack skills: spider terms only", () => {
         fs.unlinkSync(file);
       }
       fs.writeFileSync(path.join(root, "safe.md"), [
-        "Dispatch with `spider run` and track work with `spider ledger`.",
+        "Dispatch with `spider run` and track work with `spider todo`.",
         "Read the actual error. Correct the log. Recall the rule.",
         "Use the **show-me-your-work** skill and the `how` skill.",
         "Write it under .spider/scratch/decisions.tsv.",
@@ -238,21 +216,36 @@ describe("pstack skills: spider terms only", () => {
   });
 });
 
-describe("why: only sources spider can reach", () => {
-  const whyDir = path.join(skillsDir, "why");
-  it("keeps only the git, gh and codebase source guides", () => {
-    expect(fs.readdirSync(path.join(whyDir, "references", "sources")).sort()).toEqual(["code-archaeology.md", "incident-postmortem.md"]);
+describe("pstack explanations", () => {
+  it("gives one read-only researcher the how brief inline, without a separate template", () => {
+    const how = fs.readFileSync(path.join(skillsDir, "how/SKILL.md"), "utf8");
+    expect(how).toMatch(/one .*researcher/i);
+    expect(how).toContain("spider run");
+    expect(how).toContain('agent: "researcher"');
+    expect(how).toContain('context: "fresh"');
+    expect(how).toMatch(/read-only/i);
+    expect(how).toMatch(/senior engineer unfamiliar with this area/);
+    expect(how).not.toMatch(/references\/|## (?:Output format|Models)/);
   });
+
+  it("grounds why in the original and later decisions, separating evidence from inference", () => {
+    const why = fs.readFileSync(path.join(skillsDir, "why/SKILL.md"), "utf8");
+    expect(why).toMatch(/commits and PR discussions.*introduced.*later change/);
+    expect(why).toMatch(/cite .*authors.*inferences.*record does not answer/i);
+    expect(why).not.toMatch(/spider run|references\/|synthesizer|investigator/i);
+  });
+
+  it.each(["how", "why"])("ships %s without obsolete prompt or source guides", (name) => {
+    expect(walk(path.join(skillsDir, name))).toEqual([path.join(skillsDir, name, "SKILL.md")]);
+  });
+
   it("does not route to connectors spider cannot reach", () => {
+    const whyDir = path.join(skillsDir, "why");
     const connector = /\b(?:MCPs?|Slack|Datadog|Notion|Linear|Sentry|Databricks)\b/;
     const hits = walk(whyDir).flatMap((f) => fs.readFileSync(f, "utf8").split(/\r?\n/)
       .map((line, i) => [line, i] as const).filter(([line]) => connector.test(line))
       .map(([line, i]) => `${path.relative(whyDir, f)}:${i + 1} ${line.trim().slice(0, 160)}`));
     expect(hits).toEqual([]);
-  });
-  it("routes to spider search and spider fetch", () => {
-    const skill = fs.readFileSync(path.join(whyDir, "SKILL.md"), "utf8");
-    for (const verb of ["spider search", "spider fetch", "spider run", "gh "]) expect(skill.includes(verb), verb).toBe(true);
   });
 });
 

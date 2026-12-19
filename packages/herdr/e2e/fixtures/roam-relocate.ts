@@ -15,6 +15,7 @@ import { observe, readObserved, type ObservedEvent } from '../harness/pi.js';
 import { identityAlive, identityOf } from '../harness/resources.js';
 import type { InvokeResult, Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
+import { reopenDeadline } from './roam-stop-evidence.js';
 import { mark } from './child-scripts.js';
 import { shellQuote } from './payloads/index.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
@@ -249,8 +250,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
             return sessions.find(row => row.sessionId === sessionId);
           }, row => row?.status === wanted && row.homeEpoch === epoch, ready, { reconcileMs: 750 }).catch(error => {
             if (error instanceof HarnessError && error.code === 'wait-deadline') {
-              const { last } = error.details as { last?: SessionStatus };
-              throw new Error(`${error.message}. Last status: ${JSON.stringify(last ?? null)}`, { cause: error });
+              throw reopenDeadline(error);
             }
             throw error;
           });

@@ -44,7 +44,7 @@ function temporaryRelease(control: string) {
 }
 
 function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
-  alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
+  alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>, third: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
   privateRegistration = false, skipVerdictAssertions = false) {
   const pkg = temporaryRelease(f.control);
   const cohort = "joined";
@@ -72,7 +72,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
     }
     return content;
   });
-  alter?.(contents[1], contents[0]);
+  alter?.(contents[1], contents[0], contents[2]);
   const parts = contents.map(content => ({ content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") }));
   const refs = parts.flatMap(part => part.content.files.map(file => ({ part: part.sha256, file: file.path })));
   const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key,
@@ -1272,6 +1272,32 @@ it.each(["missing upload receipt", "unproved partial download", "missing holder 
       expect(planned.code).not.toBe(0);
     }
   });
+
+it("says when the hub has not received a global-only peer's new rows", () => {
+  const f = roamingInput("globalOnlySynced"), third = f.sources[2];
+  const peer = openDb(join(third.globalRoot, "spider.db"), { fileMustExist: true });
+  try { peer.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','new peer row',1)").run("f".repeat(32)); }
+  finally { peer.close(); }
+  const { inspection, plan } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
+    candidate: false, unresolved: ["Hub has not received the global peer stream; sync before upgrade"],
+  });
+  expect(plan().code).not.toBe(0);
+});
+
+it("does not blame the hub stream when global-only peer history is broken", () => {
+  const f = roamingInput("globalOnlySynced");
+  const { inspection, plan } = fixture("first", f, undefined, 2, (_box, _hub, third) => {
+    const inventory = third.files.find(file => file.scope === "global")!.inventory!;
+    inventory.head! += 1;
+    const { digest: _, ...body } = inventory;
+    inventory.digest = evidenceDigest(body);
+  }, false, false, true);
+  for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
+    candidate: false, unresolved: ["Global peer delivery is unproved; sync before upgrade"],
+  });
+  expect(plan().code).not.toBe(0);
+});
 
 it("holds an undelivered global-only peer at inspection, planning and confirmation", () => {
   const f = roamingInput("globalOnly");

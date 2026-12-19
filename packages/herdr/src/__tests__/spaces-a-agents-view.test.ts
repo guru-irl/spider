@@ -146,7 +146,11 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
     herdr: { ...(version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false }), notify: (notice: unknown) => notices.push(notice) },
     checking: () => options.checking ?? false,
     agents: () => nativeAgents, terminals: () => nativeTerminals, panes: () => [], machines: () => layouts, spaces: () => spaces,
-    focused: () => ({ space: 's1', tab: 'tab', agent: null }), theme: () => palette, props: () => props,
+    focused: () => {
+      const active = nativeAgents.find(a => a.focused);
+      return { space: 's1', tab: 'tab', pane: active?.pane ?? null, terminal: active?.address ?? null, agent: null };
+    },
+    theme: () => palette, props: () => props,
     layout: () => ({ id: 'sidebar', size: { px: 268 }, children: [] }), window: () => ({ active: true, platform: 'macos' }),
     shared: (key: string) => state.get(key) ?? null, setShared: (key: string, value: unknown) => state.set(key, value),
     setAgentOrder: () => {}, run: (name: string, args?: any) => { commands.push([name, args]); if (name.startsWith('spider-agents.')) deliver(name.slice('spider-agents.'.length)); },

@@ -15,6 +15,7 @@ import { observe, readObserved, type ObservedEvent } from '../harness/pi.js';
 import { identityOf } from '../harness/resources.js';
 import type { InvokeResult, Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
+import { stopReport, stopSample } from './roam-stop-evidence.js';
 import { mark } from './child-scripts.js';
 import { shellQuote } from './payloads/index.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
@@ -133,6 +134,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       try { return (db.prepare('SELECT session_id,machine_id,epoch,state,destination,move_id FROM session_homes WHERE session_id=?').get(sessionId) as HomeRow | undefined) ?? null; }
       finally { db.close(); }
     };
+    let oldPi: { pid: number; startIdentity: string } | undefined;
     let ownerCalls = 0;
     const owner: RelocateFixture['owner'] = async (machine, expectedTerminal, id, placement) => {
       const stop = ++ownerCalls;
@@ -172,6 +174,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       expect(alive).toEqual([lock.identity.pid]);
       const found = { pid: lock.identity.pid, terminal: expectedTerminal, sessionId: id, file: observedFile, cwd: observedCwd };
       await suite.evidence(`v0-owner-${stop}.json`, { owner: found, locks, native: native.json, home: home(), liveSessionPids: alive });
+      oldPi = lock.identity;
       return found;
     };
     let calls = 0;
@@ -193,7 +196,31 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       }
       return { terminal: value.terminal, file: placement.file, cwd: placement.cwd };
     };
-    const relocate: RelocateFixture['relocate'] = async (id, target) => launchReply((await control('relocate', id, target)).stdout, id);
+    // Start before the command: publication and even shutdown can finish before
+    // the first pending reply. Both moves stop their source under a moving home.
+    async function traceStop<T>(epoch: number | null, run: () => Promise<T>): Promise<T> {
+      const pi = oldPi;
+      if (!pi || suite.story !== 'R18') return run();
+      const samples: ReturnType<typeof stopSample>[] = [];
+      const sample = () => samples.push(stopSample(hub.root, box, sessionId,
+        () => processStartIdentity(pi.pid) === pi.startIdentity));
+      sample();
+      const timer = setInterval(sample, 250);
+      let failed = true;
+      try {
+        const result = await run();
+        failed = false;
+        return result;
+      } finally {
+        clearInterval(timer);
+        sample();
+        const events = await readObserved(suite.pi.observerDir, pi.pid).catch(() => []);
+        const shutdown = events.find(row => row.type === 'session_shutdown' && row.at >= samples[0].at);
+        console.info(stopReport(samples, epoch, shutdown?.at ?? null, failed));
+      }
+    }
+    const relocate: RelocateFixture['relocate'] = (id, target) => traceStop(null, async () =>
+      launchReply((await control('relocate', id, target)).stdout, id));
     const readPlacement = <T>(machine: Machine, use: (catalog: ReturnType<typeof openDb>, placement: PlacementV1) => T): T => {
       const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });
       try {
@@ -235,7 +262,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
         expect(home()).toMatchObject({ machine_id: machine.id, epoch, state: wanted });
         return ready;
       };
-      await confirm('stop', before.epoch + 1);
+      await traceStop(before.epoch + 1, () => confirm('stop', before.epoch + 1));
       const admission = await confirm('start', before.epoch + 2);
       const lock = await inspectIdLock(join(machine.root, 'herdr'), sessionId);
       if (!lock) throw new Error('Start did not confirm an ID-lock owner');

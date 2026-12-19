@@ -166,7 +166,8 @@ it("binds a box receipt to its installed hub cut, not the original home cut", ()
   const result = completion(fixture(), []);
   const destination = receiver();
   const identity = pin(destination, result);
-  const hubCut = { ...result.home, machine: "33333333-3333-4333-8333-333333333333", digest: "c".repeat(64) };
+  const hubMachine = "33333333-3333-4333-8333-333333333333";
+  const hubCut = { ...result.home, machine: hubMachine, digest: "c".repeat(64) };
   const bind = destination.db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?");
   bind.run(canonical({ generation: input, hub: hubCut.machine }), JSON.stringify(["binding"]));
   expect(() => acknowledgeStore(destination.db, [result], identity)).toThrow(/hub cut/i);

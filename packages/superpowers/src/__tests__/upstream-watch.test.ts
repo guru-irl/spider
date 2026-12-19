@@ -34,8 +34,7 @@ function execGit(
 
 const realGit: GitRunner = (repo, args, options) => execGit(repo, args, options);
 
-function tempRepo(): { dir: string; commit: (msg: string) => string; tag: (name: string) => void } {
-  const dir = testScratchPath(`uw-repo-${process.pid}-${Math.random().toString(36).slice(2)}`);
+function tempRepo(dir = testScratchPath(`uw-repo-${process.pid}-${Math.random().toString(36).slice(2)}`)) {
   fs.mkdirSync(dir, { recursive: true });
   const run = (...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" });
   run("init", "-q");
@@ -43,8 +42,9 @@ function tempRepo(): { dir: string; commit: (msg: string) => string; tag: (name:
   run("config", "user.email", "t@t"); run("config", "user.name", "t");
   return {
     dir,
-    commit(msg: string) {
-      fs.writeFileSync(path.join(dir, "f.txt"), msg);
+    commit(msg: string, file = "f.txt") {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), msg);
       run("add", "."); run("commit", "-q", "-m", msg);
       return run("rev-parse", "HEAD").trim();
     },
@@ -250,6 +250,93 @@ describe("own repository URL normalization", () => {
   });
 });
 
+describe("pstack upstream", () => {
+  const legacy = "https://github.com/michael-denyer/pstack-claude";
+  const official = "https://github.com/cursor/plugins";
+  const reviewed = "37a77f767cd0a409a746e00bff005f6a9166d218";
+  const expected = { upstream_repo: official, upstream_ref: "main", last_reviewed_commit: reviewed };
+
+  function fixture() {
+    const root = fs.mkdtempSync(testScratchPath("uw-pstack-"));
+    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+    const db = openDbAt(path.join(root, "global.db"), "global");
+    onTestFinished(() => db.close());
+    migrate(db, "global");
+    const read = () => db.prepare("SELECT * FROM upstream_refs WHERE package='pstack'").get();
+    function save(repo: string, ref: string, baseline: string | null) {
+      db.prepare(`INSERT OR REPLACE INTO upstream_refs VALUES ('pstack', ?, ?, ?, 123, 'previous head')`)
+        .run(repo, ref, baseline);
+    }
+    return { root, db, read, save };
+  }
+
+  it("seeds the reviewed Cursor revision on a fresh install", () => {
+    const { db, read } = fixture();
+    seedUpstreamRefs(db);
+    expect(db.prepare("SELECT package FROM upstream_refs").all()).toHaveLength(5);
+    expect(read()).toMatchObject(expected);
+  });
+
+  it.each(["046341e3aaf2405083973a37f860d0d2ea98e18a", "ef14a979d2c0769e98d11ec2d45ac0a41ceaea6c", null])(
+    "replaces the managed port baseline %s and clears its check result", baseline => {
+      const { db, read, save } = fixture();
+      save(legacy, "main", baseline);
+      seedUpstreamRefs(db);
+      expect(read()).toEqual({ package: "pstack", ...expected, last_checked_at: 0, notes: null });
+    },
+  );
+
+  it.each([[legacy, "release"], ["custom-source", "main"], ["custom-source", "custom-branch"], [official, "main"]])(
+    "preserves saved reviews on %s at %s", (repo, ref) => {
+      const { db, read, save } = fixture();
+      save(repo, ref, "a".repeat(40));
+      const saved = read();
+      seedUpstreamRefs(db);
+      seedUpstreamRefs(db);
+      expect(read()).toEqual(saved);
+    },
+  );
+
+  it("rejects port marks before watch, after migration and after fetching Cursor", async () => {
+    const { db, root, read, save } = fixture();
+    const port = tempRepo(path.join(root, "port"));
+    const stale = port.commit("port head");
+    execFileSync("git", ["clone", "--bare", "--quiet", port.dir, path.join(root, "pstack")]);
+    save(legacy, "main", "046341e3aaf2405083973a37f860d0d2ea98e18a");
+    const plugins = tempRepo(path.join(root, "plugins"));
+    const head = plugins.commit("official head");
+    // Rewrite only the transport. Git still stores the configured origin.
+    const git: GitRunner = (repo, args, options) => execGit(repo,
+      args[0] === "fetch" ? ["-c", `url.${plugins.dir}.insteadOf=${official}`, ...args] : args,
+      options, { GIT_ALLOW_PROTOCOL: "file" });
+    const deps = { git, mirrorRoot: root, packages: ["pstack"] };
+    await expect(markReviewed(db, "pstack", "main", deps)).rejects.toThrow(/upstream-watch/);
+    seedUpstreamRefs(db);
+    await expect(markReviewed(db, "pstack", "main", deps)).rejects.toThrow(/upstream-watch/);
+    expect(read()).toMatchObject(expected);
+    save(official, "main", head);
+    expect((await runUpstreamWatch(db, deps)).packages[0]).toMatchObject({ state: "up-to-date", head });
+    await expect(markReviewed(db, "pstack", stale, deps)).rejects.toThrow(/upstream-watch/);
+    expect(read()).toMatchObject({ last_reviewed_commit: head });
+    await expect(markReviewed(db, "pstack", "main", deps)).resolves.toBe(head);
+  });
+
+  it("reports only pstack/ changes from Cursor but keeps whole-repo history for custom sources", async () => {
+    const { root } = fixture();
+    const plugins = tempRepo(path.join(root, "plugins"));
+    const base = plugins.commit("reviewed");
+    const change = plugins.commit("plugin metadata", "pstack/plugin.json");
+    const head = plugins.commit("other plugin", "pstack-extra/plugin.json");
+    const check = { package: "pstack", upstreamRepo: official, lastReviewedCommit: base };
+    const result = await diffUpstream(check, plugins.dir, realGit);
+    expect(result.head).toBe(head);
+    expect(result.candidates.map(c => c.commit)).toEqual([change]);
+    expect((await diffUpstream({ ...check, lastReviewedCommit: change }, plugins.dir, realGit)).state).toBe("up-to-date");
+    const custom = await diffUpstream({ ...check, upstreamRepo: "custom-source" }, plugins.dir, realGit);
+    expect(custom.candidates.map(c => c.commit)).toEqual([change, head]);
+  });
+});
+
 describe("seedUpstreamRefs", () => {
   it("does not seed the retired todo package as a default upstream", () => {
     const root = fs.mkdtempSync(testScratchPath("uw-retired-"));
@@ -259,27 +346,6 @@ describe("seedUpstreamRefs", () => {
       migrate(db, "global");
       seedUpstreamRefs(db);
       expect(db.prepare("SELECT package, upstream_repo FROM upstream_refs WHERE package='todo'").get()).toBeUndefined();
-    } finally { db.close(); }
-  });
-
-  it("seeds pstack with its verified baseline and preserves saved upstream choices", () => {
-    const root = fs.mkdtempSync(testScratchPath("uw-pstack-"));
-    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
-    const db = openDbAt(path.join(root, "global.db"), "global");
-    try {
-      migrate(db, "global");
-      seedUpstreamRefs(db);
-      expect(db.prepare("SELECT package FROM upstream_refs").all()).toHaveLength(5);
-      expect(db.prepare("SELECT upstream_repo, upstream_ref, last_reviewed_commit FROM upstream_refs WHERE package='pstack'").get()).toEqual({
-        upstream_repo: "https://github.com/michael-denyer/pstack-claude",
-        upstream_ref: "main",
-        last_reviewed_commit: "046341e3aaf2405083973a37f860d0d2ea98e18a",
-      });
-      db.prepare("UPDATE upstream_refs SET upstream_repo='custom-source', upstream_ref='custom-branch', last_reviewed_commit='custom-review' WHERE package='pstack'").run();
-      seedUpstreamRefs(db);
-      expect(db.prepare("SELECT upstream_repo, upstream_ref, last_reviewed_commit FROM upstream_refs WHERE package='pstack'").get()).toEqual({
-        upstream_repo: "custom-source", upstream_ref: "custom-branch", last_reviewed_commit: "custom-review",
-      });
     } finally { db.close(); }
   });
 

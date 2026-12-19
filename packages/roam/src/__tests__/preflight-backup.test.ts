@@ -135,7 +135,7 @@ it("publishes the complete store set even if the caller changes its array", asyn
 it("rejects a sidecar also declared as a separate source before launching", async () => {
   const f = fixture();
   const db = new Database(f.file);
-  onTestFinished(() => db.close());
+  onTestFinished(() => { db.close(); });
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)");
   let calls = 0;
   await expect(backupStores([f.file, `${f.file}-wal`], f.scratch, { async run() { calls++; return []; } })).rejects.toThrow();

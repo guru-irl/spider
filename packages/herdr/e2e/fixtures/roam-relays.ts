@@ -16,8 +16,8 @@ import { seedSession } from '@spider/db-core/roam/seed';
 import { requestV0Broker } from '@spider/intercom/broker/roam-v0-client';
 import type { V0Reply } from '@spider/intercom/roam-v0';
 import { DEFAULT_LIMITS } from '@spider/roam/contracts';
-import { createHomeStore } from '@spider/roam/relocate/home';
-import type { RelocateHome, RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
+import { createHomeStore as currentHomeStore } from '@spider/roam/relocate/home';
+import type { HomeStore, HomeStoreOptions, RelocateHome, RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
 import { readLocalIdentity } from '@spider/roam/runtime';
 import { createStorePort } from '@spider/roam/stores';
 import { mark, text, tool } from './child-scripts.js';
@@ -134,15 +134,16 @@ export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId:
   return { machineId, alias, core, root, agent: staged.agent, cli: staged.cli, env, legacyPlacement: packed.root !== suite.packed.root };
 }
 
-const currentStores = { migrate, createStorePort, seedSession, exportBatch, mapWorkspace };
+const currentStores = { migrate, createStorePort, seedSession, exportBatch, mapWorkspace, createHomeStore: currentHomeStore };
+type FixtureWriters = Omit<typeof currentStores, 'createHomeStore'> & { createHomeStore(options: HomeStoreOptions): HomeStore };
 
 // The pinned Pi cannot open a current catalog. Its importer and workspace mapper
 // must also use its own schema, including for the synthetic source batch.
-async function fixtureStores(machine: V0FixtureMachine): Promise<typeof currentStores> {
+async function fixtureStores(machine: V0FixtureMachine): Promise<FixtureWriters> {
   if (!machine.legacyPlacement) return currentStores;
   const url = pathToFileURL(join(scratchRoot(), 'compat-intercom', 'stores.mjs'));
-  const pinned = await import(/* @vite-ignore */ url.href) as typeof currentStores & { SCHEMA_VERSION: number };
-  if (pinned.SCHEMA_VERSION !== 14) throw new HarnessError('missing-prerequisite', 'Expected the pinned schema 14 intercom fixture writers');
+  const pinned = await import(/* @vite-ignore */ url.href) as FixtureWriters & { SCHEMA_VERSION: number };
+  if (pinned.SCHEMA_VERSION !== 14 || typeof pinned.createHomeStore !== 'function') throw new HarnessError('missing-prerequisite', 'Expected the pinned schema 14 intercom fixture writers');
   return pinned;
 }
 
@@ -170,6 +171,7 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
   }> {
   const ids = sessionMachines.map(() => randomUUID() as SessionId);
   const homes: RunningHome[] = [];
+  const { createHomeStore } = await fixtureStores(hub);
   const hubDb = openDb(join(hub.root, 'spider.db'));
   try {
     const store = createHomeStore({ db: hubDb, hubMachineId: hub.machineId, localMachineId: hub.machineId });
@@ -250,6 +252,7 @@ export async function observeV0Homes(hub: V0FixtureMachine, machines: readonly V
   homes: readonly RunningHome[]): Promise<{ machine: string; alias: string; homes: (RelocateHome | null)[] }[]> {
   const homeObservations = [];
   for (const machine of machines) {
+    const { createHomeStore } = await fixtureStores(machine);
     const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });
     try {
       const store = createHomeStore({ db, hubMachineId: hub.machineId, localMachineId: machine.machineId });

@@ -34,6 +34,7 @@ writeFileSync(entry, `
   export { exportBatch } from '@spider/db-core/roam/export';
   export { mapWorkspace } from '@spider/db-core/roam/repo-map';
   export { seedSession } from '@spider/db-core/roam/seed';
+  export { createHomeStore } from '@spider/roam/relocate/home';
   export { createStorePort } from '@spider/roam/stores';
 `, { flag: 'wx' });
 try {

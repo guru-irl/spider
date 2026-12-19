@@ -6,6 +6,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { openDb } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { writeLocal } from "@spider/db-core/roam/local-state";
 import { collectOffline, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
 import { confirmedManifest } from "../ledger-upgrade";
 
@@ -118,6 +119,20 @@ it("collects and inspects more than 10,000 valid Pi sessions", () => {
   const path = join(f.outside, "bundle.json");
   writeFileSync(path, JSON.stringify(bundle), { mode: 0o600 });
   expect(inspectBundleFile(path).verdicts).toEqual([expect.objectContaining({ file: join(f.global.root, "spider.db") })]);
+});
+
+it("does not follow a foreign placement even if it names local history", () => {
+  const f = fixture(), directory = join(f.root, "worktree"), file = join(directory, "foreign.jsonl");
+  mkdirSync(directory);
+  writeFileSync(file, `${f.header("foreign")}\n`);
+  const db = openDb(join(f.global.root, "spider.db"), { fileMustExist: true });
+  writeLocal(db, "relocate-managed", "foreign", { version: 1, sessionId: "foreign",
+    machineId: "22222222-2222-4222-8222-222222222222", historyMachine: MACHINE, logicalPath: null,
+    cwd: f.global.root, file, stores: ["worktree:fixture:workspace", "repo:fixture"], nativeOrigin: null });
+  db.close();
+  const part = f.collect();
+  expect(part.headers.some(header => header.path === file)).toBe(false);
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "foreign-placement", detail: "foreign" })]));
 });
 
 it("does not duplicate a transcript when listed roots overlap", () => {

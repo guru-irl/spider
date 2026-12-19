@@ -1,7 +1,10 @@
+import { spawn } from "node:child_process";
 import fs, { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import timers from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as registry from "@spider/herdr/sessions/registry";
 import * as processIdentity from "../../../subagents/src/process-identity";
@@ -152,9 +155,9 @@ it("does not admit an unsafe roaming root or lock directory", async () => {
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
 });
 
-it("admits services when the global root is group-writable", async () => {
+it.each([["group", 0o770], ["other", 0o777]] as const)("admits services when the global root is %s-writable", async (_kind, mode) => {
   const root = fixture();
-  chmodSync(root, 0o770);
+  chmodSync(root, mode);
   expect(readPause(root)).toBeNull();
   await expect(withAdmission(root, async () => "ready")).resolves.toEqual({ admitted: true, value: "ready" });
   await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
@@ -186,6 +189,61 @@ it("holds without authorization when initialization exceeds the lock deadline", 
     await rejected;
     expect(readPause(root)).toBeNull();
   } finally { vi.useRealTimers(); finish.release(); await started.catch(() => {}); }
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
+});
+
+it("times out while another process holds the maintenance lock", async () => {
+  const root = fixture(), waiting = deferred(), proceed = deferred();
+  // Load the actual lock in a separate Node process without depending on built artifacts.
+  const source = `
+    import { registerHooks } from 'node:module';
+    import { existsSync, readFileSync } from 'node:fs';
+    import { pathToFileURL } from 'node:url';
+    import ts from 'typescript';
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+          const candidate = new URL(specifier.endsWith('.js') ? specifier.slice(0, -3) + '.ts' : specifier + '.ts', context.parentURL);
+          if (existsSync(candidate)) return next(candidate.href, context);
+        }
+        return next(specifier, context);
+      },
+      load(url, context, next) {
+        if (url.endsWith('.ts')) return { format: 'module', shortCircuit: true, source: ts.transpileModule(readFileSync(new URL(url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext } }).outputText };
+        return next(url, context);
+      }
+    });
+    const { withProcessLock } = await import(pathToFileURL(process.argv[2]).href);
+    await withProcessLock(process.argv[1], 'roam-maintenance', async () => {
+      process.stdout.write('locked\\n');
+      await new Promise(resolve => process.stdin.once('data', resolve));
+    }, { identity: { pid: process.pid, startIdentity: 'fixture-start' }, probe: async () => ({ kind: 'live', startIdentity: 'fixture-start' }) });
+  `;
+  const registryPath = fileURLToPath(new URL("../../../herdr/src/sessions/registry.ts", import.meta.url));
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", source, join(root, "roam"), registryPath], {
+    env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, SPIDER_GLOBAL_ROOT: root }, stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    child.once("error", reject); child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+  const releaseChild = () => { if (!child.stdin.writableEnded && !child.stdin.destroyed) child.stdin.end("release"); };
+  onTestFinished(async () => { proceed.release(); releaseChild(); await exited; });
+  const ready = new Promise<string>(resolve => child.stdout.once("data", chunk => resolve(String(chunk))));
+  expect(await Promise.race([ready, exited.then(result => { throw new Error(`Lock holder exited: ${JSON.stringify(result)} ${stderr}`); })])).toBe("locked\n");
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const delay = vi.spyOn(timers, "setTimeout").mockImplementation((() => { waiting.release(); return proceed.promise; }) as typeof timers.setTimeout);
+  syncBuiltinESMExports();
+  try {
+    const attempt = beginPause(root, runA).then(() => null, error => error);
+    expect(await Promise.race([waiting.promise.then(() => ({ kind: "waiting" })), attempt.then(value => ({ kind: "settled", value }))])).toEqual({ kind: "waiting" });
+    expect(readPause(root)).toBeNull();
+    vi.setSystemTime(Date.now() + 5000); proceed.release();
+    expect(await attempt).toMatchObject({ code: "lock-occupied", message: "The operation lock is busy" });
+    expect(readPause(root)).toBeNull();
+  } finally { delay.mockRestore(); syncBuiltinESMExports(); vi.useRealTimers(); proceed.release(); releaseChild(); await exited; }
+  expect(await exited).toEqual({ code: 0, signal: null });
   await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
 });
 

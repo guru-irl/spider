@@ -1,6 +1,6 @@
 import { isBoxParticipant, pendingMoveHolds, readDepartures } from "./ledger-upgrade-moves";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type Database from "better-sqlite3";
 import { openSqliteRaw, type Db } from "@spider/db-core";
@@ -15,11 +15,14 @@ import { parsePlacement } from "./relocate/journal";
 
 // Limits are refusals, not truncation. No source database is opened by SQLite.
 const JSON_LIMIT = 4 * 1024 * 1024;
-const DB_LIMIT = 256 * 1024 * 1024;
-const TOTAL_DB_LIMIT = 512 * 1024 * 1024;
+export const EVIDENCE_BUNDLE_LIMIT: number = 512 * 1024 * 1024;
+const DB_LIMIT = 4 * 1024 * 1024 * 1024;
+const CATALOG_LIMIT = 1024 * 1024 * 1024;
+const TOTAL_DB_LIMIT = 16 * 1024 * 1024 * 1024;
 const HEADER_LIMIT = 64 * 1024;
 const ENTRY_LIMIT = 10000;
-const ROW_LIMIT = 100000;
+const TRANSCRIPT_LIMIT = 250000;
+const ROW_LIMIT = 2000000;
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const inside = (root: string, path: string) => { const rel = relative(root, path); return rel === "" || !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
@@ -39,13 +42,14 @@ type FileEntry = { path: string; scope: Scope | "unknown"; project: string | nul
   kind: "present" | "missing" | "refused"; inventory?: LegacyInventory;
   projectIdentity?: { path: string; dev: string; ino: string };
   changeRefs?: { seq: number; changeId: string; row: number; sha256: string }[]; errors: Issue[] };
-type Header = { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string };
+type Header = { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string; contentSha256?: string };
 export type ManifestPart = { version: 1; cohort: string; machine: string; sources: SourceList; files: FileEntry[];
   catalog: { path: string; sha256: string; tables: Tables } | null;
   journal: { path: string; sha256: string; tables: Tables } | null;
   machineDirectory: { path: string; kind: "missing" | "present" | "refused"; entries?: string[]; sha256?: string };
   configuration: Array<{ path: string; kind: "missing" | "present" | "refused"; sha256?: string; facts?: unknown }>;
-  headers: Header[]; childBindings: ChildBinding[]; errors: Issue[] };
+  headers: Header[]; childBindings: ChildBinding[]; errors: Issue[];
+  transcriptDiscovery?: { skippedNonSessions: number } };
 type Tables = Record<string, { columns: string[]; rows: Record<string, unknown>[] } | null>;
 
 export function parseSourceList(value: unknown): SourceList {
@@ -70,7 +74,7 @@ export function parseSourceList(value: unknown): SourceList {
     return result.map(entry => entry.item);
   };
   return { version: 1, machine: value.machine, globalRoot: pathValue(value.globalRoot), projects: sorted(projects(value.projects)),
-    repos: sorted(projects(value.repos)), transcriptRoots: sorted(value.transcriptRoots.map(pathValue)), additional: sorted(additional) };
+    repos: sorted(projects(value.repos)), transcriptRoots: [...new Set(value.transcriptRoots.map(pathValue))].sort(order), additional: sorted(additional) };
 }
 
 function assertDirectory(path: string): void {
@@ -118,9 +122,47 @@ function sidecars(path: string): void {
 }
 function databaseBytes(path: string): Buffer {
   sidecars(path);
-  const bytes = readBounded(path, DB_LIMIT);
+  const bytes = readBounded(path, CATALOG_LIMIT);
   sidecars(path);
   return bytes;
+}
+type DatabaseSnapshot = { sha256: string; size: number; bytes?: Buffer; file?: string };
+
+// Keep source databases closed to SQLite. Copy and hash through a verified
+// descriptor; SQLite opens only the private snapshot under scratch.
+function copyDatabase(path: string, destination?: string): DatabaseSnapshot {
+  sidecars(path);
+  assertDirectory(dirname(path));
+  const initial = lstatSync(path);
+  if (!initial.isFile() || initial.nlink !== 1 || realpathSync(path) !== path ||
+      typeof process.getuid === "function" && initial.uid !== process.getuid()) throw new Error("Unsafe file");
+  if (!Number.isSafeInteger(initial.size) || initial.size < 0 || initial.size > DB_LIMIT) throw new Error("Oversized file");
+  const input = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let output: number | undefined;
+  try {
+    const before = fstatSync(input);
+    if (!sameStat(initial, before)) throw new Error("Changed file");
+    if (destination) output = openSync(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const digest = createHash("sha256"), buffer = Buffer.allocUnsafe(128 * 1024);
+    let position = 0;
+    while (position < before.size) {
+      const count = readSync(input, buffer, 0, Math.min(buffer.length, before.size - position), position);
+      if (!count) throw new Error("Changed file");
+      digest.update(buffer.subarray(0, count));
+      if (output !== undefined) {
+        let written = 0;
+        while (written < count) {
+          const n = writeSync(output, buffer, written, count - written, position + written);
+          if (!n) throw new Error("Short snapshot write");
+          written += n;
+        }
+      }
+      position += count;
+    }
+    if (!sameStat(before, fstatSync(input)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed file");
+    sidecars(path);
+    return { sha256: digest.digest("hex"), size: before.size, ...(destination ? { file: destination } : {}) };
+  } finally { if (output !== undefined) closeSync(output); closeSync(input); }
 }
 function value(v: unknown): unknown {
   if (typeof v === "bigint") { const n = Number(v); if (!Number.isSafeInteger(n)) throw new Error("Unsafe database integer"); return n; }
@@ -135,11 +177,14 @@ function tableSnapshot(db: Database.Database, names: readonly string[]): Tables 
     if (!available.has(name)) { tables[name] = null; continue; }
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) throw new Error("Invalid table name");
     const columns = (db.prepare(`PRAGMA table_info("${name}")`).all() as { name: string }[]).map(column => column.name);
-    const rows = (db.prepare(`SELECT * FROM "${name}" LIMIT ${ROW_LIMIT + 1}`).safeIntegers().all() as Record<string, unknown>[])
-      .map(row => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, value(v)])));
-    if (rows.length > ROW_LIMIT) throw new Error("Evidence table exceeds limit");
-    rows.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
-    tables[name] = { columns, rows };
+    const rows: { key: string; row: Record<string, unknown> }[] = [];
+    for (const raw of db.prepare(`SELECT * FROM "${name}" LIMIT ${ROW_LIMIT + 1}`).safeIntegers().iterate() as Iterable<Record<string, unknown>>) {
+      if (rows.length === ROW_LIMIT) throw new Error("Evidence table exceeds limit");
+      const row = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, value(v)]));
+      rows.push({ key: canonicalScopedJson(row), row });
+    }
+    rows.sort((a, b) => order(a.key, b.key));
+    tables[name] = { columns, rows: rows.map(item => item.row) };
   }
   return tables;
 }
@@ -153,8 +198,25 @@ function openMemorySnapshot(bytes: Buffer): Database.Database {
   else if (copy[18] !== 1 || copy[19] !== 1) throw new Error("Unsupported SQLite format");
   return openSqliteRaw(copy, { readonly: true });
 }
-function snapshotTables(bytes: Buffer, names?: readonly string[]): Tables {
-  const db = openMemorySnapshot(bytes);
+function openSnapshot(snapshot: DatabaseSnapshot): Database.Database {
+  if (snapshot.bytes) return openMemorySnapshot(snapshot.bytes);
+  if (!snapshot.file) throw new Error("Missing SQLite snapshot");
+  const initial = lstatSync(snapshot.file);
+  if (!initial.isFile() || initial.nlink !== 1 || realpathSync(snapshot.file) !== snapshot.file ||
+      typeof process.getuid === "function" && initial.uid !== process.getuid()) throw new Error("Unsafe SQLite snapshot");
+  const fd = openSync(snapshot.file, constants.O_RDWR | constants.O_NOFOLLOW);
+  try {
+    if (!sameStat(initial, fstatSync(fd))) throw new Error("Changed SQLite snapshot");
+    const bytes = Buffer.alloc(100), count = readSync(fd, bytes, 0, bytes.length, 0);
+    if (count < 100 || bytes.subarray(0, 16).toString("binary") !== "SQLite format 3\0") throw new Error("Invalid SQLite file");
+    if (bytes[18] === 2 && bytes[19] === 2) {
+      if (writeSync(fd, Buffer.from([1, 1]), 0, 2, 18) !== 2) throw new Error("Short snapshot write");
+    } else if (bytes[18] !== 1 || bytes[19] !== 1) throw new Error("Unsupported SQLite format");
+  } finally { closeSync(fd); }
+  return openSqliteRaw(snapshot.file, { readonly: true, fileMustExist: true });
+}
+function snapshotTables(snapshot: DatabaseSnapshot, names?: readonly string[]): Tables {
+  const db = openSnapshot(snapshot);
   try {
     if (db.pragma("quick_check", { simple: true }) !== "ok") throw new Error("Inconsistent SQLite snapshot");
     const tables = names ?? (db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[]).map(row => row.name);
@@ -188,44 +250,114 @@ function machineDirectory(path: string): ManifestPart["machineDirectory"] {
     return { path, kind: "present", entries: names, sha256: hash(canonicalScopedJson(names)) };
   } catch { return { path, kind: "refused" }; }
 }
-function header(path: string): Header {
-  assertDirectory(dirname(path));
-  const before = lstatSync(path);
-  if (!before.isFile() || before.nlink !== 1 || realpathSync(path) !== path) throw new Error("Unsafe transcript");
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+// A JSONL file is not necessarily a Pi transcript. Only apply the strict
+// evidence parser after identifying a session header; terminal captures contain
+// arbitrary numbers and other JSON objects.
+function header(path: string, expected: boolean): Header | null {
+  let fd: number | undefined, identified = false;
   try {
+    assertDirectory(dirname(path));
+    const before = lstatSync(path);
+    if (!before.isFile() || before.nlink !== 1 || realpathSync(path) !== path) throw new Error("Unsafe transcript");
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     if (!sameStat(before, fstatSync(fd))) throw new Error("Changed transcript");
-    const bytes = Buffer.alloc(HEADER_LIMIT); let used = 0, end = -1;
+    const bytes = Buffer.alloc(Math.min(HEADER_LIMIT, before.size)); let used = 0, end = -1;
     while (used < bytes.length && end < 0) { const n = readSync(fd, bytes, used, bytes.length - used, used); if (!n) break; used += n; end = bytes.indexOf(10); }
-    if (end < 0 || end >= used) throw new Error("Incomplete transcript header");
-    if (!sameStat(before, fstatSync(fd)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed transcript");
-    const line = bytes.subarray(0, end + 1), parsed = json(line.subarray(0, -1));
-    if (!record(parsed) || parsed.type !== "session" || !Number.isInteger(parsed.version) || !text(parsed.id) ||
-        !absolute(parsed.cwd) || !text(parsed.timestamp) || !Number.isFinite(Date.parse(parsed.timestamp))) throw new Error("Invalid transcript header");
-    return { path, id: parsed.id, cwd: parsed.cwd, version: parsed.version as number, timestamp: parsed.timestamp, sha256: hash(line) };
-  } finally { closeSync(fd); }
-}
-function transcriptHeaders(roots: string[], errors: Issue[]): Header[] {
-  const headers: Header[] = []; let count = 0;
-  function visit(dir: string): void {
-    assertDirectory(dir);
-    for (const name of entries(dir)) {
-      if (++count > ENTRY_LIMIT) throw new Error("Transcript discovery limit exceeded");
-      const path = join(dir, name), stat = lstatSync(path);
-      if (stat.isSymbolicLink()) { errors.push({ code: "unsafe-transcript", path }); continue; }
-      if (stat.isDirectory()) visit(path);
-      else if (name.endsWith(".jsonl")) {
-        try { headers.push(header(path)); } catch (error) { errors.push({ ...issue(path, error), code: "transcript-unreadable" }); }
+    if (end < 0 || end >= used) {
+      if (expected) throw new Error("Incomplete transcript header");
+      return null;
+    }
+    const line = bytes.subarray(0, end + 1);
+    let decoded: string, probe: unknown;
+    try { decoded = new TextDecoder("utf-8", { fatal: true }).decode(line.subarray(0, -1)); probe = JSON.parse(decoded); }
+    catch (error) { if (expected) throw error; return null; }
+    if (!record(probe) || probe.type !== "session") return null;
+    identified = true;
+    const parsed = parseJournalJson(decoded, ["version"]);
+    if (!record(parsed)) throw new Error("Invalid transcript header");
+    // Pi's original session format omitted version; its loader treats it as v1.
+    const version = parsed.version === undefined ? 1 : parsed.version;
+    if (!Number.isSafeInteger(version) || !text(parsed.id) || !absolute(parsed.cwd) ||
+        !text(parsed.timestamp) || !Number.isFinite(Date.parse(parsed.timestamp))) throw new Error("Invalid transcript header");
+
+    const digest = createHash("sha256").update(line), decoder = new TextDecoder("utf-8", { fatal: true });
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, before.size - end - 1)), ids = new Set<string>();
+    let position = end + 1, pending = "";
+    while (position < before.size) {
+      const count = readSync(fd, chunk, 0, Math.min(chunk.length, before.size - position), position);
+      if (!count) throw new Error("Changed transcript");
+      const part = chunk.subarray(0, count); digest.update(part); pending += decoder.decode(part, { stream: true });
+      let newline: number;
+      while ((newline = pending.indexOf("\n")) !== -1) {
+        const body = pending.slice(0, newline); pending = pending.slice(newline + 1);
+        if (!body.trim()) continue;
+        const entry: unknown = parseJournalJson(body);
+        if (!record(entry)) throw new Error("Invalid transcript entry");
+        if (Number(version) >= 2) {
+          if (!text(entry.type) || entry.type === "session" || !text(entry.id) || !text(entry.timestamp) ||
+              !Number.isFinite(Date.parse(entry.timestamp)) || !(entry.parentId === null || text(entry.parentId)) ||
+              ids.has(entry.id) || entry.parentId !== null && !ids.has(entry.parentId as string)) throw new Error("Invalid transcript ancestry");
+          ids.add(entry.id);
+        }
       }
+      position += count;
+    }
+    pending += decoder.decode();
+    if (pending.length) throw new Error("Incomplete transcript entry");
+    if (!sameStat(before, fstatSync(fd)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed transcript");
+    const contentSha256 = digest.digest("hex");
+    return { path, id: parsed.id, cwd: parsed.cwd, version: version as number, timestamp: parsed.timestamp,
+      sha256: hash(line), contentSha256 };
+  } catch (error) {
+    if (!expected && !identified) return null;
+    throw error;
+  } finally { if (fd !== undefined) closeSync(fd); }
+}
+
+function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue[]): { headers: Header[]; skippedNonSessions: number } {
+  const headers: Header[] = [], seen = new Set<string>(), placed = new Set(placedFiles);
+  let candidates = 0, skippedNonSessions = 0;
+  const plausible = (name: string) => /^(?:\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_.+|[0-9a-f]{8}-[0-9a-f-]{27,})\.jsonl$/i.test(name);
+  function file(path: string, expected: boolean): void {
+    if (seen.has(path)) return;
+    seen.add(path);
+    try {
+      const found = header(path, expected);
+      if (!found) { skippedNonSessions++; return; }
+      if (++candidates > TRANSCRIPT_LIMIT) throw new Error("Transcript discovery limit exceeded");
+      headers.push(found);
+    } catch (error) {
+      if (error instanceof Error && error.message === "Transcript discovery limit exceeded") throw error;
+      if (++candidates > TRANSCRIPT_LIMIT) throw new Error("Transcript discovery limit exceeded");
+      errors.push({ ...issue(path, error), code: "transcript-unreadable" });
+    }
+  }
+  function visit(dir: string, mode: "root" | "project" | "children" | "child"): void {
+    assertDirectory(dir);
+    const names = readdirSync(dir, { withFileTypes: true }).sort((a, b) => order(a.name, b.name));
+    for (const entry of names) {
+      const path = join(dir, entry.name);
+      const next = mode === "root" && entry.name === "subagent-sessions" ? "children" :
+        mode === "root" && basename(dir) === "sessions" ? "project" : mode === "children" ? "child" : null;
+      if (next && (entry.isDirectory() || entry.isSymbolicLink())) { visit(path, next); continue; }
+      if (mode === "children" || !entry.name.endsWith(".jsonl")) continue;
+      if (entry.isSymbolicLink()) {
+        if (plausible(entry.name) || placed.has(path)) errors.push({ code: "unsafe-transcript", path });
+      } else if (entry.isFile()) file(path, plausible(entry.name) || placed.has(path));
     }
   }
   for (const root of roots) {
-    try { visit(root); } catch (error) { errors.push({ ...issue(root, error), code: "transcript-root-unreadable" }); }
+    try { visit(root, "root"); } catch (error) { errors.push({ ...issue(root, error), code: "transcript-root-unreadable" }); }
   }
-  return headers.sort((a, b) => order(a.path, b.path));
+  for (const path of placedFiles) {
+    if (!roots.some(root => inside(root, path)) || seen.has(path)) continue;
+    try { file(path, true); } catch (error) { errors.push({ ...issue(path, error), code: "transcript-unreadable" }); }
+  }
+  headers.sort((a, b) => order(a.path, b.path));
+  return { headers, skippedNonSessions };
 }
-function sqliteWrapper(bytes: Buffer, path: string): Db {
-  const raw = openMemorySnapshot(bytes);
+function sqliteWrapper(snapshot: DatabaseSnapshot, path: string): Db {
+  const raw = openSnapshot(snapshot);
   // The buffer is the verified snapshot of this path. T03 uses name only to
   // bind an unnamed native store to its original source, not to open it.
   const named = new Proxy(raw, { get(target, key) { if (key === "name") return path; const v = Reflect.get(target, key, target); return typeof v === "function" ? v.bind(target) : v; } });
@@ -241,19 +373,23 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   const scratch = pathValue(options.scratchRoot); assertDirectory(scratch);
   const errors: Issue[] = [], files = new Map<string, FileEntry>();
   const repoProjects = new Map<string, Set<string>>();
-  const bytesByPath = new Map<string, Buffer>();
-  let totalBytes = 0;
-  const retain = (path: string): Buffer => {
-    const existing = bytesByPath.get(path);
+  const snapshots = new Map<string, DatabaseSnapshot>();
+  let totalBytes = 0, snapshotSequence = 0, snapshotDir: string | undefined;
+  const retain = (path: string): DatabaseSnapshot => {
+    const existing = snapshots.get(path);
     if (existing) return existing;
     sidecars(path);
     const stat = lstatSync(path);
     if (stat.size > DB_LIMIT) throw new Error("Oversized file");
     if (stat.size > TOTAL_DB_LIMIT - totalBytes) throw new Error("Source aggregate limit exceeded");
-    const bytes = databaseBytes(path);
-    if (bytes.length > TOTAL_DB_LIMIT - totalBytes) throw new Error("Source aggregate limit exceeded");
-    bytesByPath.set(path, bytes); totalBytes += bytes.length;
-    return bytes;
+    // The catalog must be decoded before its discovered paths can be checked
+    // against scratch. No temporary file is created until that check succeeds.
+    const snapshot = snapshotDir ? copyDatabase(path, join(snapshotDir, `${snapshotSequence++}.db`)) : (() => {
+      const bytes = databaseBytes(path); return { bytes, sha256: hash(bytes), size: bytes.length };
+    })();
+    if (snapshot.size > TOTAL_DB_LIMIT - totalBytes) throw new Error("Source aggregate limit exceeded");
+    snapshots.set(path, snapshot); totalBytes += snapshot.size;
+    return snapshot;
   };
   const add = (path: string, scope: Scope | "unknown", origin: string, project: string | null = null, key?: string) => {
     if (!absolute(path)) { errors.push({ code: "invalid-discovered-path", detail: origin }); return; }
@@ -279,8 +415,8 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   for (const row of sources.additional) add(row.path, row.scope, "declared", row.project ?? null);
   let catalog: ManifestPart["catalog"] = null;
   try {
-    const bytes = retain(global);
-    catalog = { path: global, sha256: hash(bytes), tables: snapshotTables(bytes, CATALOG_TABLES) };
+    const snapshot = retain(global);
+    catalog = { path: global, sha256: snapshot.sha256, tables: snapshotTables(snapshot, CATALOG_TABLES) };
     const rows = (name: string) => catalog!.tables[name]?.rows ?? [];
     for (const row of rows("projects")) {
       if (!absolute(row.real_path) || !absolute(row.project_key) || !absolute(row.db_path) || !inside(row.project_key, row.real_path)) {
@@ -368,16 +504,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   let privateNames: string[] = [], privateProblem: Issue | undefined;
   try {
     privateNames = entries(privateDir);
-    for (const name of privateNames.filter(name => name.endsWith(".db"))) {
-      const path = join(privateDir, name); let scope: Scope | "unknown" = "unknown", key: string | undefined, failure: Issue | undefined;
-      try {
-        const bytes = retain(path);
-        const meta = snapshotTables(bytes, ["roam_meta"]).roam_meta?.rows.find(row => row.id === 1);
-        if (typeof meta?.store_key === "string") { key = meta.store_key; if (key.startsWith("worktree:")) scope = "worktree"; else if (key.startsWith("repo:")) scope = "repo"; }
-      } catch (error) { failure = issue(path, error); }
-      add(path, scope, "private", null, key);
-      if (failure) files.get(path)!.errors.push(failure);
-    }
+    for (const name of privateNames.filter(name => name.endsWith(".db"))) add(join(privateDir, name), "unknown", "private");
   } catch (error) { privateProblem = issue(privateDir, error); errors.push({ ...privateProblem, code: "private-stores-unreadable" }); }
 
   // A shared native repo is named by every registration's same Git common directory.
@@ -395,6 +522,18 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   const sourceRoots = [sources.globalRoot, ...sources.transcriptRoots, ...sources.projects.map(p => p.project), ...sources.repos.map(p => p.project),
     ...sources.additional.flatMap(p => p.project ? [p.project] : []), ...[...files.values()].map(file => dirname(file.path))];
   if (sourceRoots.some(root => inside(root, scratch))) throw new Error("Scratch must be outside every source directory");
+  snapshotDir = mkdtempSync(join(scratch, "spider-collector-"));
+  try {
+  for (const name of privateNames.filter(name => name.endsWith(".db"))) {
+    const path = join(privateDir, name); let scope: Scope | "unknown" = "unknown", key: string | undefined, failure: Issue | undefined;
+    try {
+      const snapshot = retain(path);
+      const meta = snapshotTables(snapshot, ["roam_meta"]).roam_meta?.rows.find(row => row.id === 1);
+      if (typeof meta?.store_key === "string") { key = meta.store_key; if (key.startsWith("worktree:")) scope = "worktree"; else if (key.startsWith("repo:")) scope = "repo"; }
+    } catch (error) { failure = issue(path, error); }
+    add(path, scope, "private", null, key);
+    if (failure) files.get(path)!.errors.push(failure);
+  }
   const fileList = [...files.values()].sort((a, b) => order(a.path, b.path));
   const physicalPaths = new Map<string, FileEntry>();
   for (const file of fileList) {
@@ -414,10 +553,10 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     if (file.scope === "unknown") { file.errors.push({ code: "unknown-scope" }); continue; }
     try {
       if (missing(file.path)) { file.kind = "missing"; file.errors.push({ code: "missing" }); continue; }
-      const bytes = retain(file.path);
+      const snapshot = retain(file.path);
       const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
       if (inspected.kind === "missing") throw new Error("Changed source");
-      if (hash(bytes) !== inspected.inventory.file.sha256) throw new Error("Changed source");
+      if (snapshot.sha256 !== inspected.inventory.file.sha256) throw new Error("Changed source");
       file.kind = "present"; file.inventory = inspected.inventory;
       file.changeRefs = (file.inventory.tables.roam_changes?.rows ?? []).map((row, index) => {
         if (typeof row.seq !== "number" || typeof row.change_id !== "string") throw new Error("Invalid change identity");
@@ -559,7 +698,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   }
   const journalPath = join(sources.globalRoot, "roam", "journal.db");
   let journal: ManifestPart["journal"] = null, journalMissing = false;
-  try { const bytes = databaseBytes(journalPath); journal = { path: journalPath, sha256: hash(bytes), tables: snapshotTables(bytes) }; }
+  try { const snapshot = retain(journalPath); journal = { path: journalPath, sha256: snapshot.sha256, tables: snapshotTables(snapshot) }; }
   catch (error) { const problem = issue(journalPath, error); journalMissing = problem.code === "missing"; if (!journalMissing) errors.push({ ...problem, code: "journal-unavailable" }); }
   if (configuration.some(item => item.path.endsWith(`${sep}config.json`) && item.kind === "present")) {
     if (journalMissing) errors.push({ code: "journal-missing", path: journalPath });
@@ -587,8 +726,21 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       } catch { errors.push({ code: "journal-invalid-json", path: journalPath, detail: `${table}.${column}` }); }
     }
   }
+  // A saved local placement may be outside Pi's normal sessions layout.
+  const placedFiles: string[] = [];
+  for (const row of catalog?.tables.roam_cursors?.rows ?? []) {
+    const prefix = "spider-local:relocate-managed:";
+    if (row.peer_machine !== "" || typeof row.peer_stream !== "string" || !row.peer_stream.startsWith(prefix)) continue;
+    try {
+      const parsed = json(Buffer.from(row.peer_stream.slice(prefix.length), "utf8"));
+      if (!Array.isArray(parsed) || parsed.length !== 2) continue;
+      const placement = parsePlacement(parsed[1]);
+      if (placement.machineId === sources.machine && placement.historyMachine === sources.machine) placedFiles.push(placement.file);
+    } catch { /* The placement check below reports malformed evidence. */ }
+  }
   const headerErrors: Issue[] = [];
-  const headers = transcriptHeaders(sources.transcriptRoots, headerErrors);
+  const discovery = transcriptHeaders(sources.transcriptRoots, placedFiles, headerErrors);
+  const headers = discovery.headers;
   errors.push(...headerErrors);
   const managed = new Map<string, ReturnType<typeof parsePlacement>>();
   for (const row of catalog?.tables.roam_cursors?.rows ?? []) {
@@ -625,7 +777,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
 
   const childBindings: ChildBinding[] = [];
   const open = new Map<string, Db>();
-  const worktrees = fileList.filter(file => file.kind === "present" && file.scope === "worktree" && file.project && bytesByPath.has(file.path));
+  const worktrees = fileList.filter(file => file.kind === "present" && file.scope === "worktree" && file.project && snapshots.has(file.path));
   const dispatches = fileList.filter(file => file.kind === "present" && file.scope === "worktree" &&
     (!!file.inventory?.tables.runs?.rows.length || !!file.inventory?.tables.run_events?.rows.some(row => row.type === "child_transcript")));
   const incompleteStores = fileList.some(file => (file.scope === "worktree" || file.scope === "unknown") &&
@@ -633,7 +785,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       "key-mismatch", "machine-mismatch", "link-identity-mismatch", "private-name-mismatch", "alias-different-identity", "duplicate-instance"].includes(error.code))));
   try {
     const stores = (incompleteStores ? [] : worktrees).flatMap(file => {
-      const db = sqliteWrapper(bytesByPath.get(file.path)!, file.path); open.set(file.path, db);
+      const db = sqliteWrapper(snapshots.get(file.path)!, file.path); open.set(file.path, db);
       const cwds = new Set([file.project!]);
       for (const row of catalog?.tables.projects?.rows ?? []) {
         if (row.db_path !== file.path || row.project_key !== file.project || !absolute(row.real_path) || !inside(file.project!, row.real_path)) continue;
@@ -665,8 +817,8 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       if (String(stat.dev) !== file.projectIdentity.dev || String(stat.ino) !== file.projectIdentity.ino) throw new Error("Project identity changed during collection");
     }
   }
-  if (catalog && hash(databaseBytes(global)) !== catalog.sha256) throw new Error("Catalog changed during collection");
-  if (journal && hash(databaseBytes(journalPath)) !== journal.sha256) throw new Error("Journal changed during collection");
+  if (catalog && copyDatabase(global).sha256 !== catalog.sha256) throw new Error("Catalog changed during collection");
+  if (journal && copyDatabase(journalPath).sha256 !== journal.sha256) throw new Error("Journal changed during collection");
   if (journalMissing && !missing(journalPath)) throw new Error("Journal appeared during collection");
   try {
     const again = entries(privateDir);
@@ -682,13 +834,15 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     throw new Error("Machine directory changed during collection");
   }
   const recheckedHeaderErrors: Issue[] = [];
-  const recheckedHeaders = transcriptHeaders(sources.transcriptRoots, recheckedHeaderErrors);
-  if (canonicalScopedJson(headers) !== canonicalScopedJson(recheckedHeaders) ||
+  const rechecked = transcriptHeaders(sources.transcriptRoots, placedFiles, recheckedHeaderErrors);
+  if (canonicalScopedJson(headers) !== canonicalScopedJson(rechecked.headers) ||
       canonicalScopedJson(headerErrors) !== canonicalScopedJson(recheckedHeaderErrors)) throw new Error("Transcript tree changed during collection");
   for (const file of fileList) file.errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
   errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
   return { version: 1, cohort: options.cohort, machine: sources.machine, sources, files: fileList, catalog, journal,
-    machineDirectory: roamingDirectory, configuration, headers, childBindings, errors };
+    machineDirectory: roamingDirectory, configuration, headers, childBindings, errors,
+    transcriptDiscovery: { skippedNonSessions: discovery.skippedNonSessions } };
+  } finally { rmSync(snapshotDir, { recursive: true, force: true }); }
 }
 
 /** Parse and publish one private part. The output is an exclusive atomic link. */
@@ -812,7 +966,7 @@ function checkConfigFacts(value: unknown, file: "machine" | "config" | "route"):
 }
 function checkPart(value: unknown, cohort: string): asserts value is ManifestPart {
   shape(value, ["version", "cohort", "machine", "sources", "files", "catalog", "journal", "headers", "childBindings", "errors"],
-    ["machineDirectory", "configuration"]);
+    ["machineDirectory", "configuration", "transcriptDiscovery"]);
   if (value.version !== 1 || value.cohort !== cohort || !isRoamUuid(value.machine)) throw new Error("Invalid part identity");
   const sources = parseSourceList(value.sources);
   if (sources.machine !== value.machine || canonicalScopedJson(sources) !== canonicalScopedJson(value.sources)) throw new Error("Invalid part sources");
@@ -829,7 +983,7 @@ function checkPart(value: unknown, cohort: string): asserts value is ManifestPar
       checkInventory(file.inventory, file.path, String(file.scope));
       if (instances.has(file.inventory.file.instance)) throw new Error("Duplicate file instance");
       instances.add(file.inventory.file.instance);
-      list(file.changeRefs);
+      if (!Array.isArray(file.changeRefs) || file.changeRefs.length > ROW_LIMIT) throw new Error("Invalid change references");
       const changes = file.inventory.tables.roam_changes?.rows ?? [];
       if (file.changeRefs.length !== changes.length) throw new Error("Missing change references");
       const seen = new Set<number>();
@@ -882,12 +1036,19 @@ function checkPart(value: unknown, cohort: string): asserts value is ManifestPar
     }
     // A prior collector may lack the route observation. The verifier holds it.
   }
-  list(value.headers);
+  if (value.transcriptDiscovery !== undefined) {
+    shape(value.transcriptDiscovery, ["skippedNonSessions"]);
+    if (!Number.isSafeInteger(value.transcriptDiscovery.skippedNonSessions) || Number(value.transcriptDiscovery.skippedNonSessions) < 0) {
+      throw new Error("Invalid transcript discovery count");
+    }
+  }
+  if (!Array.isArray(value.headers) || value.headers.length > TRANSCRIPT_LIMIT) throw new Error("Invalid transcript evidence list");
   const headerPaths = new Set<string>();
   for (const header of value.headers) {
-    shape(header, ["path", "id", "cwd", "version", "timestamp", "sha256"]);
+    shape(header, ["path", "id", "cwd", "version", "timestamp", "sha256"], ["contentSha256"]);
     if (!absolute(header.path) || headerPaths.has(header.path) || !text(header.id) || !absolute(header.cwd) ||
         !Number.isSafeInteger(header.version) || !text(header.timestamp) || !Number.isFinite(Date.parse(header.timestamp)) || !digestText(header.sha256) ||
+        header.contentSha256 !== undefined && !digestText(header.contentSha256) ||
         !sources.transcriptRoots.some(root => inside(root, header.path as string))) throw new Error("Invalid transcript evidence");
     headerPaths.add(header.path);
   }
@@ -905,7 +1066,7 @@ function checkPart(value: unknown, cohort: string): asserts value is ManifestPar
 /** Read only the private bundle; all origin files were captured by collection. */
 export function inspectBundleFile(file: string): { sha256: string; verdicts: ReturnType<typeof verifyInputs>; impacts: ReturnType<typeof fileImpact> } {
   pathValue(file);
-  const raw = json(readBounded(file, JSON_LIMIT, true));
+  const raw = json(readBounded(file, EVIDENCE_BUNDLE_LIMIT, true));
   shape(raw, ["version", "cohort", "parts", "writers", "stores", "holders", "resolutions"]);
   if (raw.version !== 1 || !text(raw.cohort) || raw.cohort.length > 128) throw new Error("Invalid cohort bundle");
   list(raw.parts); list(raw.writers); list(raw.stores); list(raw.holders); list(raw.resolutions);
@@ -931,7 +1092,8 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
     rawParts.push({ sha256: entry.sha256, content: entry.content });
     // Older parts are retained but cannot prove a native or roaming candidate.
     const missingDirectory = { path: join(entry.content.sources.globalRoot, "roam"), kind: "refused" as const };
-    const complete = !!entry.content.machineDirectory && entry.content.configuration?.length === 3;
+    const complete = !!entry.content.machineDirectory && entry.content.configuration?.length === 3 &&
+      entry.content.headers.every(header => digestText(header.contentSha256));
     const content = { ...entry.content, machineDirectory: entry.content.machineDirectory ?? missingDirectory,
       configuration: entry.content.configuration ?? [],
       errors: complete ? entry.content.errors : [...entry.content.errors, { code: "legacy-part-incomplete" }] };

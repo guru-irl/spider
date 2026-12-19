@@ -14,7 +14,7 @@ import type { CheckedFile, Completion, HomeProof, Sha } from "@spider/db-core/ro
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { FileImpact, InventoryBundle, Manifest, ManifestPart, Resolution, UpgradePlan } from "./ledger-upgrade-contracts";
 import { confirmedFiles, verifyHomeEvidence } from "./ledger-upgrade-check";
-import { collectOffline, inspectBundleFile } from "./ledger-upgrade-inventory";
+import { collectOffline, EVIDENCE_BUNDLE_LIMIT, inspectBundleFile } from "./ledger-upgrade-inventory";
 import { checkedPlan, UnsupportedResolutions } from "./ledger-upgrade-replay";
 import { readLocalRoamIdentity } from "./local-identity";
 
@@ -350,11 +350,11 @@ export type UpgradeCliPorts = {
 
 type UpgradeCliIO = { out(text: string): void; err(text: string): void };
 
-function readPrivateJson(file: string): unknown {
+function readPrivateJson(file: string, limit = 16 * 1024 * 1024): unknown {
   if (!isAbsolute(file) || resolve(file) !== file) throw new Error("Expected an absolute evidence path");
   assertTestConfigPath(file);
   const link = lstatSync(file, { bigint: true });
-  if (!link.isFile() || link.nlink !== 1n || realpathSync(file) !== file || link.size > 16n * 1024n * 1024n ||
+  if (!link.isFile() || link.nlink !== 1n || realpathSync(file) !== file || link.size > BigInt(limit) ||
       typeof process.getuid === "function" && link.uid !== BigInt(process.getuid()) ||
       process.platform !== "win32" && (link.mode & 0o077n) !== 0n) throw new Error("Unsafe evidence file");
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -403,7 +403,7 @@ function writePrivateJson(file: string, value: unknown): string {
 /** Decode using the collector's strict parser, then bind its canonical ordering to these exact bytes. */
 function inventoryBundle(path: string) {
   const inspection = inspectBundleFile(path);
-  const bundle = readPrivateJson(path) as InventoryBundle;
+  const bundle = readPrivateJson(path, EVIDENCE_BUNDLE_LIMIT) as InventoryBundle;
   const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
   const refs = (a: unknown, b: unknown) => compare(canonicalScopedJson(a), canonicalScopedJson(b));
   bundle.parts.sort((a, b) => compare(a.sha256, b.sha256));
@@ -431,7 +431,8 @@ export function confirmedManifest(path: string, planPath: string): Manifest {
 }
 
 function compareSources(local: ManifestPart, current: ManifestPart): void {
-  if (canonicalScopedJson(current) === canonicalScopedJson(local)) return;
+  const evidence = ({ transcriptDiscovery: _, ...part }: ManifestPart) => part;
+  if (canonicalScopedJson(evidence(current)) === canonicalScopedJson(evidence(local))) return;
   // An earlier commit replaces a v14 file. Its original inventory, plan and
   // backup are verified separately before making any additional writes.
   const completed = new Set(local.files.filter(file => coldVersion(file.path) === 15).map(file => file.path));
@@ -441,8 +442,8 @@ function compareSources(local: ManifestPart, current: ManifestPart): void {
     const directory = current.machineDirectory;
     const entries = directory.entries?.filter(name => name !== "backups");
     if (directory.kind === "present" && entries && directory.entries?.includes("backups") &&
-        canonicalScopedJson({ ...current, machineDirectory: { ...directory, entries, sha256: evidenceDigest(entries) } }) ===
-        canonicalScopedJson(local)) return;
+        canonicalScopedJson(evidence({ ...current, machineDirectory: { ...directory, entries, sha256: evidenceDigest(entries) } })) ===
+        canonicalScopedJson(evidence(local))) return;
     throw new Error("Local sources changed");
   }
   const project = (part: ManifestPart) => ({

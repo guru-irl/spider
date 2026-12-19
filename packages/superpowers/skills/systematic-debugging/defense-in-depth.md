@@ -53,6 +53,8 @@ function initializeWorkspace(projectDir: string, sessionId: string) {
 **Purpose:** Prevent dangerous operations in specific contexts
 
 ```typescript
+import { normalize, resolve, sep } from 'node:path';
+
 async function gitInit(directory: string, projectRoot: string) {
   // In tests, refuse git init outside this project's scratch directory.
   if (process.env.NODE_ENV === 'test') {

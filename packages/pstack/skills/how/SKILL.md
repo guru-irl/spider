@@ -9,26 +9,9 @@ Explore the codebase to answer "how does X work?" questions. Produce architectur
 
 Use `spider run` with `agent: "researcher"` for explorers and explainers. Give every child `context: "fresh"` and instructions not to edit files.
 
-## 1. Assess complexity
-
 If the scope is ambiguous, state your interpretation and explore. The user can redirect.
 
-- **Simple** (a single module, a small utility, a narrow question such as "how does function X work"): no explorers. Spawn one explainer that explores and explains in one pass, built from `references/explainer-prompt.md` without the explorer-findings section. Go to step 4.
-- **Complex** (a subsystem spanning multiple files or services, a cross-cutting feature, a full architectural overview): go to step 2.
-
-When in doubt, take the simple path.
-
-## 2. Explore (complex only)
-
-Decompose the question into 2 to 4 angles, each a distinct slice of the subsystem. Spawn all explorers in one `spider run` call (`tasks: [...]`) so they run in parallel, each with `references/explorer-prompt.md` and its angle filled in.
-
-## 3. Synthesize (complex only)
-
-Once every explorer has reported back, spawn one explainer with `references/explainer-prompt.md` and every explorer's findings filled in.
-
-## 4. Present
-
-Present the explainer's output. Light edits for clarity or context from the conversation are fine. Do not substantially rewrite it.
+Give one researcher the question and [explainer brief](references/explainer-prompt.md). Have them trace the code and explain it in one pass. If delegation is unavailable or forbidden, use the same brief inline. Present the explanation with light edits for clarity and conversation context.
 
 ## Output format
 

@@ -95,12 +95,14 @@ owns the code, in that task's own step style.]
 
 ## Task Structure
 
+Use `Task` followed by a number and colon, even in translated plans. Use deeper headings for steps within the task. Put final checks under a separate plan-level heading so the parent runs them after the tasks.
+
 ````markdown
 ### Task N: [Component Name]
 
 **Files:**
 - Create: `exact/path/to/file.py`
-- Modify: `exact/path/to/existing.py:123-145`
+- Modify: `exact/path/to/existing.py`
 - Test: `tests/exact/path/to/test.py`
 
 **Interfaces:**
@@ -137,7 +139,7 @@ Expected: PASS
 
 ```bash
 git add tests/path/test.py src/path/file.py
-git commit -m "feat: add specific feature"
+git commit -m "add specific feature"
 ```
 ````
 

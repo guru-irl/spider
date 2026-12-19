@@ -43,6 +43,12 @@ This determines which menu to show and how cleanup works:
 | `GIT_DIR != GIT_COMMON`, named branch | Standard 3 options | Provenance-based (see Step 6) |
 | `GIT_DIR != GIT_COMMON`, detached HEAD | Reduced 2 options (no merge) | Externally managed — leave in place |
 
+### Check for work that exists only here
+
+For a linked worktree, run `git -C "$WORKTREE_PATH" status --porcelain -uall` and inspect ignored local artifacts too. Check `.superpowers/sdd/`, `.superpowers/brainstorm/`, `.spider/` and `.pi-subagents/` for plans, sessions, logs and mockups. A clean Git status does not cover ignored files. Follow the repository's archive and cleanup procedure. If a check fails, leave the worktree in place.
+
+A merge or discard decision does not authorize deleting these files. Show the list and ask about the specific files. Preserve them and the branch if there is no answer. Never clean, stash, restore, force-remove or delete files to make removal succeed. Do not commit local state.
+
 ## Step 3: Determine Base Branch
 
 The base branch is whatever this work forked from — usually named in the
@@ -104,7 +110,7 @@ place, and investigate — nothing has been pushed, so the merge is local
 and recoverable.
 
 Once the merged result is green: clean up the worktree (Step 6), then
-delete the branch:
+delete the branch only if cleanup succeeded:
 
 ```bash
 git branch -d <feature-branch>
@@ -117,6 +123,8 @@ git push -u origin <feature-branch>
 # From a detached HEAD, name the new branch on the remote:
 # git push origin HEAD:refs/heads/<new-branch>
 ```
+
+Carry deferred and parked findings into the PR description under "Deferred items".
 
 Then create the pull/merge request against <base-branch> with the forge's
 tooling — its CLI if one is available, or the creation URL most forges
@@ -150,7 +158,7 @@ MAIN_ROOT=$(git -C "$(git rev-parse --git-common-dir)/.." rev-parse --show-tople
 cd "$MAIN_ROOT"
 ```
 
-Then clean up the worktree (Step 6) and force-delete the branch:
+Then clean up the worktree (Step 6) and only if cleanup succeeded, force-delete the branch:
 
 ```bash
 git branch -D <feature-branch>
@@ -166,39 +174,9 @@ Step 2, from before that directory change.
 
 **If `GIT_DIR == GIT_COMMON`:** Normal repo, no worktree to clean up. Done.
 
-**If `WORKTREE_PATH` is under `.worktrees/` or `worktrees/`:** Superpowers
-created this worktree — we own cleanup:
+Repeat the Step 2 file checks from outside the worktree immediately before cleanup. Stop if any local files remain unresolved. A skipped question means keep them. If the user chooses permanent deletion, emit `ESCALATION[warning]` before acting.
 
-```bash
-git worktree remove "$WORKTREE_PATH"
-git worktree prune  # Self-healing: clean up any stale registrations
-```
-
-**If removal is refused** (`contains modified or untracked files`): the
-worktree holds files that exist nowhere else — uncommitted plans, notes,
-or scratch work. Never `--force` on your own initiative. Show your human
-partner what is at stake and ask:
-
-```bash
-git -C "$WORKTREE_PATH" status --porcelain -uall
-```
-
-```
-Worktree removal refused — these files were never committed:
-
-<file list>
-
-1. Commit them to <branch> before cleanup
-2. Move them into <main repo root>
-3. Delete them (unrecoverable)
-
-Which?
-```
-
-Before carrying out option 3, emit `ESCALATION[warning]` because deletion is unrecoverable. Carry out the authorized choice, then remove the worktree.
-
-**Otherwise:** The host environment owns this workspace — leave it in
-place. If your platform provides a workspace-exit tool, use it.
+Clean up only a worktree you created under `.worktrees/`, `worktrees/` or the project's designated directory. Leave host-managed worktrees in place. If the project requires an archive or cleanup helper, use that procedure instead of direct removal. Otherwise run `git worktree remove "$WORKTREE_PATH"` only after the checks pass. If removal fails, leave the worktree and branch intact and report the reason.
 
 ## Quick Reference
 
@@ -218,8 +196,8 @@ place. If your platform provides a workspace-exit tool, use it.
 | "They seem done with this feature — I'll offer to discard it" | The menu is complete as written. Discard happens only when your human partner asks for it in so many words. |
 | "'Yeah, get rid of it' counts as confirmation" | Only the typed word `discard` authorizes deletion. |
 | "The PR is up, so the worktree is clutter now" | PR feedback gets fixed in that worktree. It stays until the work lands. |
-| "This other worktree looks stale — I'll clean it too" | Clean up only worktrees under `.worktrees/` or `worktrees/`. Everything else belongs to the host. |
+| "This other worktree looks stale — I'll clean it too" | Follow Step 6 for the worktree you created. Leave other worktrees alone. |
 | "Removal refused — `--force` is just finishing the cleanup" | The refusal means files exist only in that worktree. `--force` destroys them permanently. Show your human partner and ask. |
 | "The merged-result failure is probably flaky" | A failing merged result stops everything. Branch and worktree stay put while you investigate. |
 | "The base branch is obviously main" | Confirm the fork point or ask. Merging into the wrong base is expensive to undo. |
-| "The push was rejected — force-push will fix it" | A rejected push means the remote moved. Investigate; force-push only on your human partner's explicit request. |
+| "The push was rejected — force-push will fix it" | A rejected push means the remote moved. Investigate without force-pushing. |

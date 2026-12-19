@@ -31,11 +31,16 @@ if [ "$rc" -ne 0 ]; then
   echo "task-done: test command exited $rc; Task $n NOT recorded (full output: $log)" >&2
   exit "$rc"
 fi
-last=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1 || :)
+last=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1 | tr -d '\r' || :)
+if [ -n "$last" ]; then
+  result="exit 0 — $last (log: task-${n}-tests.log)"
+else
+  result="exit 0 (no output), log: task-${n}-tests.log"
+fi
 if [ ! -f "$ledger" ]; then
   plan_id=$(< "$dir/plan-path")
   printf '# SDD ledger — plan: %s\n' "$plan_id" > "$ledger"
 fi
-line="Task $n: complete (commits $(git rev-parse --short=7 "$base")..$(git rev-parse --short=7 HEAD), tests: $cmd → $last)"
+line="Task $n: complete (commits $(git rev-parse --short=7 "$base")..$(git rev-parse --short=7 HEAD), tests: $cmd → $result)"
 printf '%s\n' "$line" >> "$ledger"
 echo "ledger: $line"

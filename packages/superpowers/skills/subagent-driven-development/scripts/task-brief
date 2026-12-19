@@ -13,15 +13,50 @@ case "$n" in *[!0-9]*|'') echo "invalid task number: $n" >&2; exit 2 ;; esac
 # Validate ownership even if the caller supplies OUTFILE.
 dir=$(bash "$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
 out=${3:-"$dir/task-${n}-brief.md"}
+# Publish only a complete brief. On failure leave the previous one intact.
+stage="${out}.$$.new"
+(set -C; : > "$stage")
+trap 'rm -f -- "$stage"' EXIT
 awk -v n="$n" '
-  /^```/ { infence = !infence }
-  !infence && /^#+[ \t]+Task[ \t]+[0-9]+/ {
-    intask = ($0 ~ ("^#+[ \t]+Task[ \t]+" n "([^0-9]|$)"))
+  { sub(/\r$/, "") }
+  /^ ? ? ?(```+|~~~+)/ {
+    token = $0
+    sub(/^ */, "", token)
+    match(token, /^`+|^~+/)
+    if (!fence) { fence = substr(token, 1, RLENGTH); hidden = 0 }
+    else if (index(token, fence) == 1 && token ~ /^(`+|~+)[ \t]*$/) fence = ""
   }
-  intask { print }
-' "$plan" > "$out"
-if [ ! -s "$out" ]; then
-  echo "task ${n} not found in ${plan} (no heading matching 'Task ${n}')" >&2
-  exit 3
-fi
+  fence && /^#+[ \t]+Task[ \t]+/ { hidden = 1 }
+  !fence && /^#+[ \t]+/ {
+    hidden = 0
+    match($0, /^#+/)
+    depth = RLENGTH
+    if (depth <= constraintDepth) constraintDepth = 0
+    if (depth <= taskDepth) taskDepth = 0
+    if (/^#+[ \t]+Task[ \t]+[0-9]+/) {
+      constraintDepth = 0
+      seen = 1
+      taskDepth = 0
+      if ($0 ~ ("^#+[ \t]+Task[ \t]+" n "([^[:alnum:].]|\\.([ \t]|$)|$)")) {
+        taskDepth = depth
+        found = 1
+        if (constraints != "") print constraints "\n---\n"
+      }
+    } else if (!seen && /^#+[ \t]+Global Constraints[ \t]*$/) constraintDepth = depth
+  }
+  constraintDepth { constraints = constraints $0 "\n" }
+  taskDepth { print }
+  END {
+    if (fence && hidden) exit 4
+    if (!found) exit 3
+  }
+' "$plan" > "$stage" || {
+  rc=$?
+  case "$rc" in
+    3) echo "task ${n} not found in ${plan} (expected Task ${n}: heading)" >&2 ;;
+    4) echo "unclosed code fence hides a task heading in ${plan}" >&2 ;;
+  esac
+  exit "$rc"
+}
+mv -- "$stage" "$out"
 echo "wrote ${out}: $(wc -l < "$out" | tr -d ' ') lines"

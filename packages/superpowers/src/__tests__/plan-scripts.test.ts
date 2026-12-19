@@ -55,6 +55,16 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(workspace(root, path.join(root, "plan-a.md"))).toBe(a);
   });
 
+  it("preserves project ignore rules on creation and recovery", () => {
+    const root = fixture();
+    const ignore = path.join(root, ".superpowers/sdd/.gitignore");
+    fs.mkdirSync(path.dirname(ignore), { recursive: true });
+    fs.writeFileSync(ignore, "*.log\n");
+    const dir = workspace(root, "plan-a.md");
+    expect(workspace(root, "plan-a.md")).toBe(dir);
+    expect(fs.readFileSync(ignore, "utf8")).toBe("*.log\n");
+  });
+
   it("disambiguates identical basenames, protects foreign ownership and keeps both briefs", () => {
     const root = fixture();
     for (const side of ["alpha", "beta"]) {
@@ -323,6 +333,27 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(reverse.stderr).toContain("not a descendant");
   });
 
+  it("includes constraints but not sibling tasks or plan closing instructions", () => {
+    const root = fixture();
+    const out = path.join(root, "brief.md");
+    fs.writeFileSync(path.join(root, "plan-a.md"), "# Plan\n## Global Constraints\nKeep APIs.\n### Task 1: Start\nFirst.\n### Task 2: Finish\nSecond.\n## Final verification\nRun everything.\n");
+    const result = script(root, sdd, "task-brief", "plan-a.md", "2", out);
+    expect(result.status, result.stderr).toBe(0);
+    const brief = fs.readFileSync(out, "utf8");
+    expect(brief).toContain("Keep APIs.");
+    expect(brief).toContain("Second.");
+    expect(brief).not.toMatch(/First\.|Run everything/);
+  });
+
+  it("keeps the previous brief when a broken fence hides another task", () => {
+    const root = fixture();
+    const out = path.join(root, "brief.md");
+    fs.writeFileSync(out, "previous");
+    fs.writeFileSync(path.join(root, "plan-a.md"), "## Task 1: Start\n~~~text\n## Task 2: Finish\n");
+    expect(script(root, sdd, "task-brief", "plan-a.md", "1", out).status).toBe(4);
+    expect(fs.readFileSync(out, "utf8")).toBe("previous");
+  });
+
   it("ignores fenced task headings and writes an explicit brief destination", () => {
     const root = fixture();
     fs.writeFileSync(path.join(root, "plan-a.md"), "```md\n## Task 1: Fake\n```\n## Task 1: Real\nActual work.\n");
@@ -409,6 +440,15 @@ describe("plan-scoped SDD workspace and artifacts", () => {
 });
 
 describe("inline task scripts", () => {
+  it("requires a base commit before writing a task brief", () => {
+    const root = fixture();
+    expect(run(root, "git", "checkout", "--orphan", "new-plan").status).toBe(0);
+    const result = script(root, inline, "task-start", "plan-a.md", "1");
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("base commit");
+    expect(fs.existsSync(path.join(root, ".superpowers/sdd"))).toBe(false);
+  });
+
   it("task-start extracts the correct brief and records the exact BASE", () => {
     const root = fixture();
     expect(script(root, inline, "task-start", "plan-a.md").status).toBe(2);
@@ -432,13 +472,14 @@ describe("inline task scripts", () => {
     expect(fs.readFileSync(path.join(dir, "task-1-tests.log"), "utf8")).toBe("first\nPASS\n");
     const ledger = path.join(dir, "progress.md");
     expect(fs.readFileSync(ledger, "utf8").split("\n")[0]).toBe("# SDD ledger — plan: plan-a.md");
-    expect(fs.readFileSync(ledger, "utf8")).toContain(`Task 1: complete (commits ${base.slice(0, 7)}..${head.slice(0, 7)}, tests: sh -c 'echo first; echo PASS' → PASS)`);
+    expect(fs.readFileSync(ledger, "utf8")).toContain(`Task 1: complete (commits ${base.slice(0, 7)}..${head.slice(0, 7)}, tests: sh -c 'echo first; echo PASS' → exit 0 — PASS (log: task-1-tests.log))`);
     const bad = script(root, inline, "task-done", "plan-a.md", "2", head, "--", "sh", "-c", "echo FAILED; exit 7");
     expect(bad.status).toBe(7);
     expect(bad.stdout).toContain("FAILED");
     expect(fs.readFileSync(ledger, "utf8")).not.toContain("Task 2: complete");
     expect(script(root, inline, "task-done", "plan-a.md", "2", "missing", "--", "true").status).toBe(2);
     expect(script(root, inline, "task-done", "plan-a.md", "2", head, "--", "true").status).toBe(0);
+    expect(fs.readFileSync(ledger, "utf8")).toContain("exit 0 (no output), log: task-2-tests.log");
     expect(run(root, "git", "checkout", "-qb", "divergent", base).status).toBe(0);
     const divergent = commit(root, "other branch");
     expect(run(root, "git", "checkout", "-q", "main").status).toBe(0);

@@ -314,7 +314,7 @@ function header(path: string, expected: boolean): Header | null {
   } finally { if (fd !== undefined) closeSync(fd); }
 }
 
-function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue[]): { headers: Header[]; skippedNonSessions: number } {
+function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue[], limit: number): { headers: Header[]; skippedNonSessions: number } {
   const headers: Header[] = [], seen = new Set<string>(), placed = new Set(placedFiles);
   let candidates = 0, skippedNonSessions = 0;
   const plausible = (name: string) => /^(?:\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_.+|[0-9a-f]{8}-[0-9a-f-]{27,})\.jsonl$/i.test(name);
@@ -324,11 +324,11 @@ function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue
     try {
       const found = header(path, expected);
       if (!found) { skippedNonSessions++; return; }
-      if (++candidates > TRANSCRIPT_LIMIT) throw new Error("Transcript discovery limit exceeded");
+      if (++candidates > limit) throw new Error("Transcript discovery limit exceeded");
       headers.push(found);
     } catch (error) {
       if (error instanceof Error && error.message === "Transcript discovery limit exceeded") throw error;
-      if (++candidates > TRANSCRIPT_LIMIT) throw new Error("Transcript discovery limit exceeded");
+      if (++candidates > limit) throw new Error("Transcript discovery limit exceeded");
       errors.push({ ...issue(path, error), code: "transcript-unreadable" });
     }
   }
@@ -367,9 +367,11 @@ function sqliteWrapper(snapshot: DatabaseSnapshot, path: string): Db {
 }
 
 /** Collect evidence only. A successful collection never grants migration authority. */
-export function collectOffline(sources: SourceList, options: { cohort: string; scratchRoot: string }): ManifestPart {
+export function collectOffline(sources: SourceList, options: { cohort: string; scratchRoot: string; transcriptLimit?: number }): ManifestPart {
   sources = parseSourceList(sources);
   if (!text(options.cohort) || options.cohort.length > 128) throw new Error("Invalid cohort");
+  const transcriptLimit = options.transcriptLimit ?? TRANSCRIPT_LIMIT;
+  if (!Number.isSafeInteger(transcriptLimit) || transcriptLimit < 1 || transcriptLimit > TRANSCRIPT_LIMIT) throw new Error("Invalid transcript limit");
   const scratch = pathValue(options.scratchRoot); assertDirectory(scratch);
   const errors: Issue[] = [], files = new Map<string, FileEntry>();
   const repoProjects = new Map<string, Set<string>>();
@@ -739,7 +741,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     } catch { /* The placement check below reports malformed evidence. */ }
   }
   const headerErrors: Issue[] = [];
-  const discovery = transcriptHeaders(sources.transcriptRoots, placedFiles, headerErrors);
+  const discovery = transcriptHeaders(sources.transcriptRoots, placedFiles, headerErrors, transcriptLimit);
   const headers = discovery.headers;
   errors.push(...headerErrors);
   const managed = new Map<string, ReturnType<typeof parsePlacement>>();
@@ -834,7 +836,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     throw new Error("Machine directory changed during collection");
   }
   const recheckedHeaderErrors: Issue[] = [];
-  const rechecked = transcriptHeaders(sources.transcriptRoots, placedFiles, recheckedHeaderErrors);
+  const rechecked = transcriptHeaders(sources.transcriptRoots, placedFiles, recheckedHeaderErrors, transcriptLimit);
   if (canonicalScopedJson(headers) !== canonicalScopedJson(rechecked.headers) ||
       canonicalScopedJson(headerErrors) !== canonicalScopedJson(recheckedHeaderErrors)) throw new Error("Transcript tree changed during collection");
   for (const file of fileList) file.errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));

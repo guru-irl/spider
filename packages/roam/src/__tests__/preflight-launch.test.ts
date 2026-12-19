@@ -1,10 +1,11 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync, type SpawnSyncOptions } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { probeLaunch, type DependencyDigest, type LaunchInput } from "../preflight-launch.js";
 const require = createRequire(import.meta.url);
 const moduleRoot = dirname(dirname(dirname(require.resolve("better-sqlite3"))));
@@ -49,6 +50,40 @@ function repack(input: LaunchInput): LaunchInput {
   cpSync(input.stageDir, source, { recursive: true });
   return { ...input, archiveSha256: pack(source, input.archivePath!) };
 }
+it("kills a help child that ignores SIGTERM and fails within the deadline", async () => {
+  const { root, input } = fixture(), marker = join(root, "ready");
+  writeFileSync(input.activeCli, `import {writeFileSync} from 'node:fs'; process.on('SIGTERM',()=>{}); writeFileSync(${JSON.stringify(marker)},'ready'); setTimeout(()=>process.exit(0),1800)`);
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) =>
+    spawn(command, args, args[0] === input.activeCli ? { ...options, timeout: 400 } : options)) as typeof spawn);
+  syncBuiltinESMExports();
+  const start = performance.now(), result = await probeLaunch(input), elapsed = performance.now() - start;
+  expect(readFileSync(marker, "utf8")).toBe("ready");
+  // test-lessons-allow T6: real elapsed time is the timeout contract; a fake clock cannot bound spawnSync.
+  expect.soft(elapsed).toBeLessThan(1200);
+  expect.soft(result).toEqual({ ok: false, reason: "cli" });
+});
+
+it.each([
+  ["runtime", "timeout", "runtime"], ["runtime", "error", "runtime"], ["runtime", "signal", "runtime"],
+  ["cli", "timeout", "cli"], ["cli", "error", "cli"], ["cli", "signal", "cli"],
+  ["native", "timeout", "native"], ["native", "error", "native"], ["native", "signal", "native"],
+] as const)("rejects a %s child reporting %s despite status zero", async (phase, fault, reason) => {
+  const { input } = fixture(), spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    const result = spawn(command, args, options);
+    const selected = phase === "cli" ? args[0] === input.activeCli :
+      args[0] === "-e" && args.length === (phase === "runtime" ? 2 : 4);
+    if (!selected) return result;
+    return fault === "signal" ? { ...result, signal: "SIGTERM" as const } :
+      { ...result, error: Object.assign(new Error("fixture failure"), { code: fault === "timeout" ? "ETIMEDOUT" : "EACCES" }) };
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  expect(await probeLaunch(input)).toEqual({ ok: false, reason });
+});
+
 it("rejects a service PATH that cannot find node even when the parent can", async () => {
   const { root, input } = fixture();
   expect(await probeLaunch({ ...input, path: join(root, "missing") })).toEqual({ ok: false, reason: "service-path" });

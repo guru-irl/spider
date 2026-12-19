@@ -7,6 +7,7 @@ import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { openDb } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { collectOffline, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
+import { confirmedManifest } from "../ledger-upgrade";
 
 const MACHINE = "11111111-1111-4111-8111-111111111111";
 const RUN = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -84,7 +85,7 @@ it("retains and inspects a journal beyond 100,000 rows without losing pending op
   const db = openDb(join(roam, "journal.db"));
   db.exec(`CREATE TABLE evidence(id INTEGER PRIMARY KEY, body_json TEXT NOT NULL);
     WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100001)
-    INSERT INTO evidence SELECT i, '{"padding":"abcdefghijklmnopqrstuvwxyz0123456789"}' FROM n;
+    INSERT INTO evidence SELECT i, '{"padding":"' || hex(zeroblob(90)) || '"}' FROM n;
     CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT);
     INSERT INTO roam_operations VALUES ('pending-operation', NULL)`);
   db.close();
@@ -93,11 +94,14 @@ it("retains and inspects a journal beyond 100,000 rows without losing pending op
   expect(part.journal?.tables.evidence?.rows).toHaveLength(100001);
   expect(part.journal?.tables.evidence?.rows).toEqual(expect.arrayContaining([expect.objectContaining({ id: 100001 })]));
   expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "pending-operation", detail: "pending-operation" })]));
+  part.files.find(file => file.path === join(f.global.root, "spider.db"))!.errors.push({ code: "fixture-hold" });
   const digest = createHash("sha256").update(`${canonicalScopedJson(part)}\n`).digest("hex");
   const bundle = { version: 1, cohort: "fixture", parts: [{ sha256: digest, content: part }], writers: [], stores: [], holders: [], resolutions: [] };
   const path = join(f.outside, "bundle.json");
   writeFileSync(path, JSON.stringify(bundle), { mode: 0o600 });
+  expect(statSync(path).size).toBeGreaterThan(16 * 1024 * 1024);
   expect(inspectBundleFile(path).verdicts).toEqual([expect.objectContaining({ file: join(f.global.root, "spider.db"), candidate: false })]);
+  expect(() => confirmedManifest(path, join(f.outside, "plan.json"))).toThrow("Inventory contains a held file or dependency");
 });
 
 it("holds a session whose entry refers to missing history", () => {

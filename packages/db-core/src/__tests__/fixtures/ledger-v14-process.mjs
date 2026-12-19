@@ -5,12 +5,15 @@ import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyV14Archive } from "./v14-archive.ts";
 
-const [archive, caseRoot, mode, delivery, adoption] = process.argv.slice(2);
+const [archive, caseRoot, mode, delivery, adoption, legacyEpoch] = process.argv.slice(2);
+const baseEpoch = adoption ? Number(legacyEpoch ?? 1) : 1;
+assert(Number.isSafeInteger(baseEpoch) && baseEpoch >= 1);
+if (baseEpoch !== 1 && mode !== "exchange" && mode !== "moved") throw new Error("Unsupported fixture epoch");
 verifyV14Archive(archive, "LEDGER_V14_SOURCE", 118, "6ed992e61792ff2b1f534ef02f0d069122d3db34e6d19ef95a9c9ff900f4d89c");
 const returning = ["returned", "undo-return", "revisit", "revisit-return", "late", "lateSession"].includes(mode);
 const betweenBoxes = mode === "boxMove";
 const moving = betweenBoxes || returning || mode === "moved" || mode === "mixed-runs" || mode === "mixed" || mode === "undone";
-const globalOnly = ["globalOnly", "globalOnlySynced", "globalOnlyMissing"].includes(mode);
+const globalOnly = ["globalOnly", "globalOnlySynced", "globalOnlyMemory"].includes(mode);
 if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && !globalOnly && mode !== "repoOnly") throw new Error(`Unknown fixture mode: ${mode}`);
 if (!caseRoot || !isAbsolute(caseRoot)) throw new Error("An absolute case root is required");
 if (mode === "probe") {
@@ -89,7 +92,7 @@ if (mode === "probe") {
           db.prepare("UPDATE roam_meta SET store_key='worktree:fixture-repo:other'").run();
         } else if (scope === "worktree" && !moving) {
           db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(hub);
-          db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('parent',1,?)").run(machineId === hub ? "active" : "retired");
+          db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('parent',?,?)").run(baseEpoch, machineId === hub ? "active" : "retired");
         }
         const stream = db.prepare("SELECT stream_id FROM roam_meta").pluck().get();
         files.push({ mode: kind, scope, machineId, file, stream, version: 14 });
@@ -117,7 +120,7 @@ if (mode === "probe") {
         const out = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", back = "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
           again = "v0-cccccccc-cccc-4ccc-8ccc-cccccccccccc", final = "v0-dddddddd-dddd-4ddd-8ddd-dddddddddddd";
         const sync = async (machineId, epoch, moveId) => {
-          const home = sessionId => ({ sessionId, epoch, machineId, moveId, updatedAt: Math.max(1, epoch - 1) });
+          const home = sessionId => ({ sessionId, epoch, machineId, moveId, updatedAt: moveId ? Math.max(1, epoch - 1) : 1 });
           for (const spoke of [target, extra].filter(Boolean)) await send(spoke, source, home);
           for (const spoke of [target, extra].filter(Boolean)) {
             await send(source, spoke, home);
@@ -125,7 +128,7 @@ if (mode === "probe") {
           }
         };
         if (scope === "global") {
-          source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,1,NULL,1,?,NULL)").run(first, adoption ? null : "running");
+          source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,?,NULL,1,?,NULL)").run(first, baseEpoch, adoption ? null : "running");
           if (adoption) source.prepare("UPDATE session_homes SET state='running',destination=NULL,updated_at=1 WHERE session_id='parent'").run();
           const move = (epoch, id, destination) => {
             source.prepare("UPDATE session_homes SET epoch=?, updated_at=?, state='moving',move_id=?, destination=?").run(epoch, epoch, id, destination);
@@ -134,7 +137,7 @@ if (mode === "probe") {
           if (mode === "undone") {
             source.prepare("UPDATE session_homes SET epoch=2,updated_at=2,state='moving',move_id=?,destination=?").run(out, second);
             source.prepare("UPDATE session_homes SET epoch=3,state='running',machine_id=?,destination=NULL").run(first);
-          } else move(2, out, second);
+          } else move(baseEpoch + 1, out, second);
           if (mode === "undo-return") {
             source.prepare("UPDATE session_homes SET epoch=4,updated_at=4,state='moving',move_id=?,destination=?").run(back, first);
             source.prepare("UPDATE session_homes SET epoch=5,state='running',machine_id=?,destination=NULL").run(second);
@@ -142,7 +145,7 @@ if (mode === "probe") {
           if (mode === "revisit" || mode === "revisit-return") move(6, again, second);
           if (mode === "revisit-return") move(8, final, first);
           if (mode === "mixed" || mode === "mixed-runs") source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES ('other',?,1,1,'running')").run(hub);
-          await sync(first, 1, null);
+          await sync(first, baseEpoch, null);
           continue;
         }
         // v14 activation seeds the destination. A participant restart pins the arrival move;
@@ -160,28 +163,28 @@ if (mode === "probe") {
           seed(db, epoch);
         };
         a.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(first);
-        seed(a, 1);
+        seed(a, baseEpoch);
         a.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,'parent',1,'A',1,0),(?,'parent',2,'B',2,0)")
           .run("a".repeat(32), "b".repeat(32));
         if (mode === "mixed-runs") {
           a.prepare("INSERT INTO run_events(uuid,session_id,ts,type) VALUES ('event-parent','parent',1,'progress')").run();
         }
         a.exec("INSERT INTO todos_fts(todos_fts) VALUES ('rebuild')");
-        await sync(first, 1, null);
+        await sync(first, baseEpoch, null);
         a.prepare("UPDATE todos SET done=1,updated_at=3 WHERE seq=1").run();
-        freeze(a, first, 1);
-        await sync(first, 1, null);
+        freeze(a, first, baseEpoch);
+        await sync(first, baseEpoch, null);
         if (mode === "undone") {
           activate(a, 3);
           a.prepare("UPDATE todos SET text='After undo',updated_at=5 WHERE seq=2").run();
           await sync(first, 3, out);
           continue;
         }
-        activate(b, 3);
-        b.prepare("UPDATE roam_sessions SET epoch=3,state='active',move_id=?,freeze_seq=NULL WHERE session_id='parent'").run(out);
+        activate(b, baseEpoch + 2);
+        b.prepare("UPDATE roam_sessions SET epoch=?,state='active',move_id=?,freeze_seq=NULL WHERE session_id='parent'").run(baseEpoch + 2, out);
         b.prepare("UPDATE todos SET text='From second home',updated_at=5 WHERE seq=2").run();
         b.exec("INSERT INTO todos_fts(todos_fts) VALUES ('rebuild')");
-        await sync(second, 3, out);
+        await sync(second, baseEpoch + 2, out);
         if (returning) {
           freeze(b, second, 3);
           if (mode === "undo-return") {
@@ -221,9 +224,8 @@ if (mode === "probe") {
         continue;
       }
       if (scope === "global") {
-        source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,1,NULL,1,?,NULL)").run(hub, adoption ? null : "running");
+        source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,?,NULL,1,?,NULL)").run(hub, baseEpoch, adoption ? null : "running");
         if (adoption) source.prepare("UPDATE session_homes SET state='running',destination=NULL,updated_at=1 WHERE session_id='parent'").run();
-        if (mode === "globalOnlyMissing") source.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','Hub note',3)").run("d".repeat(32));
         if (kind === "chain") {
           source.prepare(`UPDATE session_homes SET epoch=2, updated_at=2, state='moving',
             move_id='v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', destination=?`).run(box);
@@ -235,14 +237,14 @@ if (mode === "probe") {
       }
       const sourceStream = source.prepare("SELECT stream_id FROM roam_meta").pluck().get();
       const options = { hubMachine: hub, now: Date.now(), effects: createReplicaEffects(() => {}),
-        sessionHome: sessionId => sessionId === "parent" ? { sessionId, epoch: 1, machineId: hub, moveId: null, updatedAt: 1 } : null };
+        sessionHome: sessionId => sessionId === "parent" ? { sessionId, epoch: baseEpoch, machineId: hub, moveId: null, updatedAt: 1 } : null };
       const forward = async (after, phase, through) => {
         const batch = await exportBatch(source, { after, targetBytes: 65536, batchId: `${phase}-${kind}` }, { encode: (_, body) => body });
         const valid = await validateBatch(batch, { storeKey, senderMachine: hub, senderStream: sourceStream, now: Date.now() });
         assert.equal(applyBatch(target, valid, options).through, through);
         assert.equal(applyBatch(target, valid, options).applyMs, null);
       };
-      const globalHead = (kind === "chain" ? 3 : 1) + Number(Boolean(adoption)) + Number(mode === "globalOnlyMissing");
+      const globalHead = (kind === "chain" ? 3 : 1) + Number(Boolean(adoption));
       await forward(0, "initial", scope === "global" ? globalHead : 2);
       const select = scope === "global" ? "SELECT * FROM session_homes" : "SELECT uuid,seq,text,done,created_at,updated_at FROM todos ORDER BY seq";
       assert.deepEqual(target.prepare(select).all(), source.prepare(select).all());
@@ -281,13 +283,21 @@ if (mode === "probe") {
       if ((mode === "memory" || globalOnly) && kind === "global") {
         const senderMachine = mode === "memory" ? box : "33333333-3333-4333-8333-333333333333";
         if (senderMachine !== box) extra = make(senderMachine);
-        const writer = extra ?? target, after = head(writer);
-        const senderStream = writer.prepare("SELECT stream_id FROM roam_meta").pluck().get();
+        const writer = extra ?? target;
+        if (mode === "globalOnlyMemory") {
+          await send(source, writer, () => null);
+          await send(writer, source, () => null);
+        }
+        const after = head(writer), senderStream = writer.prepare("SELECT stream_id FROM roam_meta").pluck().get();
         writer.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','Shared note',4)").run("c".repeat(32));
         const upload = await exportBatch(writer, { after, targetBytes: 65536, batchId: "memory", relayRefs: true }, { encode: (_, body) => body });
         const changes = await validateBatch(upload, { storeKey, senderMachine, senderStream, now: Date.now(), peerToHub: true });
         assert.equal(applyBatch(source, changes, options).through, after + 1);
         await forward(expected, "memory", expected + 1);
+        if (mode === "globalOnlyMemory") {
+          source.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','Hub note',5)").run("d".repeat(32));
+          await send(source, target, () => null);
+        }
         if (globalOnly) await send(target, source, () => null);
         if (mode === "globalOnlySynced") {
           await send(source, extra, () => null);

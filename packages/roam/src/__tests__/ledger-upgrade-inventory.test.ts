@@ -931,7 +931,7 @@ it("holds a native candidate when its discovered repo is omitted from the cohort
 });
 
 it.each([true, false])("checks a global memory writer outside the worktree holders (original present: %s)", async present => {
-  const f = roamingInput("globalOnly");
+  const f = roamingInput("globalOnlySynced");
   if (!present) {
     const writer = openDb(join(f.sources[2].globalRoot, "spider.db"), { fileMustExist: true });
     try { expect(writer.prepare("DELETE FROM roam_changes WHERE entity='global_memory'").run().changes).toBe(1); }

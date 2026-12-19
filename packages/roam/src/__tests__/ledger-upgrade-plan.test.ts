@@ -6,6 +6,7 @@ import nodeUrl from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
+import { checkHomeChain } from "@spider/db-core/roam/upgrade-history";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkedCut, evidenceDigest, originalChanges, proveMovedHistory, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { openDb, writeRoamMachineRole } from "@spider/db-core";
@@ -97,8 +98,8 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
 
-async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false) {
-  const f = roamingInput(mode, adopted), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
+async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false, legacyEpoch = 1) {
+  const f = roamingInput(mode, adopted, legacyEpoch), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
   if (problem?.startsWith("shared")) {
     const source = f.sources[0], project = source.projects[0].project, common = join(project, ".git");
     const repoFile = join(common, "spider", "repo.db");
@@ -191,7 +192,7 @@ async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" 
   const endpoints = mode === "boxMove" ? placements.slice(1) : placements;
   for (const [index, through] of f.departures!.slice(mode === "boxMove" ? 1 : 0).entries()) {
     if (through === undefined || !index && problem === "boundary") continue;
-    const from = endpoints[index % 2], to = endpoints[1 - index % 2], epoch = 1 + index * 2, startedAt = epoch + 1;
+    const from = endpoints[index % 2], to = endpoints[1 - index % 2], epoch = legacyEpoch + index * 2, startedAt = epoch + 1;
     const source = { sessionId, state: "running", machineId: from.placement.machineId, epoch, destination: null,
       updatedAt: (!index && (problem === "initial-zero" || problem === "realistic")) || (index && problem === "later-zero") ? 0 :
         !index && problem === "initial-mismatch" ? 9 : index ? index * 2 : 1, moveId: moves[index - 1] ?? null };
@@ -214,7 +215,7 @@ async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" 
       endpoint.journal.record(moveId, endpoint === from ? "relocate-context-source" : incomingMoveAction,
         json({ plan: localPlan, links: endpoint.links }));
     }
-    if (mode === "undone" && problem === "early") {
+    if ((mode === "undone" || mode === "undo-return" && index === 1) && problem === "early") {
       const restored = { ...source, epoch: epoch + 2, moveId, updatedAt: startedAt };
       await journal.save(parseCheckpoint({ version: 1, plan, completed: steps.slice(0, 2), captured: null, installed: null,
         terminal: "fixture", result: { disposition: "undone", home: restored, moveId, placement: from.placement, terminal: "fixture" }, destinationCuts: [] }));
@@ -395,6 +396,52 @@ it("converts an adopted legacy home after its first move with a zero preflight t
   expect(planned.code, planned.err).toBe(0);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
   expect(apply(planned.out).code).toBe(0);
+});
+
+it("converts a stationary legacy home adopted at epoch seven", () => {
+  const f = roamingInput("first", true, 7);
+  const { inspection, plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const chain = originalChanges(global).filter(row => row.entity === "session_homes");
+  expect(chain.map(row => [row.body?.state, row.body?.epoch])).toEqual([[null, 7], ["running", 7]]);
+  expect(checkHomeChain(chain, HUB, global.stream!, "parent", chain[1].body!).count).toBe(2);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("converts the first move after adoption at epoch seven", async () => {
+  const f = await movedInput("moved", "initial-zero", true, 7);
+  const { inspection, plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const chain = originalChanges(global).filter(row => row.entity === "session_homes");
+  expect(chain.map(row => [row.body?.state, row.body?.epoch])).toEqual([[null, 7], ["running", 7], ["moving", 8], ["running", 9]]);
+  expect(checkHomeChain(chain, HUB, global.stream!, "parent", chain[3].body!).count).toBe(4);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+  const db = openDb(f.workFiles[1], { fileMustExist: true });
+  try { expect(db.prepare("SELECT goal FROM ledger_work").all()).toEqual([{ goal: "From second home" }]); }
+  finally { db.close(); }
+});
+
+it.each(["epoch", "machine", "late unmanaged"] as const)("rejects adoption with %s mismatch", async problem => {
+  const f = problem === "late unmanaged" ? await movedInput("moved", "initial-zero", true, 7) : roamingInput("first", true, 7);
+  const { parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const chain = originalChanges(global).filter(row => row.entity === "session_homes");
+  const live = chain.at(-1)!.body!;
+  expect(() => checkHomeChain(chain, HUB, global.stream!, "parent", live)).not.toThrow();
+  const changed = structuredClone(chain);
+  if (problem === "epoch") changed[1].body!.epoch = 8;
+  else if (problem === "machine") changed[1].body!.machine_id = BOX;
+  else changed[2].body!.state = null;
+  expect(() => checkHomeChain(changed, HUB, global.stream!, "parent", live)).toThrow("Invalid original home history");
 });
 
 it("holds an adopted move with a mismatched first-home timestamp", async () => {
@@ -633,6 +680,22 @@ it("converts after an installed return to the hub is undone back to the box", as
         ? [{ session_id: "parent", goal: "After undone return" }] : []);
     } finally { db.close(); }
   }
+});
+
+it("holds a return to the hub undone before capture", async () => {
+  const f = await movedInput("undo-return", "early"), id = "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const { inspection, plan, parts } = fixture("first", f, undefined, 0, undefined, false, false, true);
+  const actions = parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.operation_id === id);
+  const checkpoints = actions.filter(row => row.action === "relocate-checkpoint").map(row => JSON.parse(String(row.result_json)).checkpoint);
+  const checkpoint = checkpoints.find(value => value.result?.disposition === "undone");
+  expect(checkpoint).toMatchObject({ captured: null, installed: null, result: { disposition: "undone" } });
+  const departure = readDepartures(parts.map(part => part.content), new Set())(HUB, "parent", WORK_KEY, id);
+  expect(departure).toMatchObject({ disposition: "undone", destinationMachine: HUB, arrival: { machineId: BOX, epoch: 5 } });
+  expect(departure.cut).toBeUndefined();
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected).toHaveLength(2);
+  expect(affected.every(v => !v.candidate)).toBe(true);
+  expect(plan().code).not.toBe(0);
 });
 
 it("accepts a proven undone move and keeps the original machine as home", async () => {
@@ -1161,26 +1224,13 @@ it("includes the private repo with no project label in the history proof", async
   expect(input.plan().code).not.toBe(0);
 });
 
-it("plans and confirms a global-only peer that uploaded memory without downloading the hub stream", () => {
-  const f = roamingInput("globalOnly");
-  const { plan, apply, parts, manifest, output } = fixture("first", f);
-  const peer = parts[2].content.files.find(file => file.scope === "global")!.inventory!;
-  expect(originalChanges(peer).map(row => row.entity)).toEqual(["global_memory"]);
-  const planned = plan();
-  expect(planned.code, planned.err).toBe(0);
-  const confirmed = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
-  expect(confirmed.some(file => file.inventory.file.instance === peer.file.instance)).toBe(true);
-  const applied = apply(planned.out);
-  expect(applied.code, applied.err).toBe(0);
-});
-
 it.each(["missing upload receipt", "unproved partial download", "missing holder receipt"] as const)(
   "refuses global-only peer evidence with %s", problem => {
-    const f = roamingInput("globalOnly"), third = f.sources[2].machine;
+    const f = roamingInput(problem === "unproved partial download" ? "globalOnly" : "globalOnlySynced"), third = f.sources[2].machine;
     const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
     const hubStream = hub.prepare("SELECT stream_id FROM roam_meta").pluck().get();
     if (problem === "missing upload receipt") {
-      expect(hub.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(third).changes).toBe(1);
+      expect(hub.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(third).changes).toBeGreaterThan(0);
     }
     hub.close();
     if (problem !== "missing upload receipt") {
@@ -1190,14 +1240,30 @@ it.each(["missing upload receipt", "unproved partial download", "missing holder 
         else expect(target.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(HUB).changes).toBeGreaterThan(0);
       } finally { target.close(); }
     }
-    const { plan, manifest, output } = fixture("first", f);
+    const { inspection, plan, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, true);
     const planned = plan();
-    expect(planned.code, planned.err).toBe(0);
-    expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])).toThrow("Incomplete delivery");
+    if (problem === "missing holder receipt") {
+      expect(planned.code, planned.err).toBe(0);
+      expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])).toThrow("Incomplete delivery");
+    } else {
+      const reason = problem === "missing upload receipt" ? "Global peer upload delivery is unproved; sync before upgrade" :
+        "Global peer hub-stream delivery is unproved; sync before upgrade";
+      for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({ candidate: false, unresolved: [reason] });
+      expect(planned.code).not.toBe(0);
+    }
   });
 
 it("holds an undelivered global-only peer at inspection, planning and confirmation", () => {
   const f = roamingInput("globalOnly");
+  const peer = openDb(join(f.sources[2].globalRoot, "spider.db"), { fileMustExist: true });
+  const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  try {
+    expect(hub.prepare("SELECT count(*) FROM session_homes WHERE session_id='parent'").pluck().get()).toBe(1);
+    expect(peer.prepare("SELECT count(*) FROM session_homes WHERE session_id='parent'").pluck().get()).toBe(0);
+    const memory = "SELECT uuid,category,content,created_at FROM global_memory ORDER BY uuid";
+    expect(peer.prepare(memory).all()).toEqual(hub.prepare(memory).all());
+    expect(peer.prepare(memory).all()).toHaveLength(1);
+  } finally { peer.close(); hub.close(); }
   const { inspection, plan, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, true);
   for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
     candidate: false, unresolved: ["Global peer has not received the hub stream; sync before upgrade"],
@@ -1222,13 +1288,14 @@ it("independently rejects undelivered global-only evidence at confirmation", () 
   expect(() => confirmedFiles(selected, bundle.cohort, evidenceDigest(plan), [])).toThrow("Incomplete delivery");
 });
 
-it("holds when a global-only peer is missing hub memory and session homes", () => {
-  const f = roamingInput("globalOnlyMissing");
+it("holds when a global-only peer has the session home but misses hub memory", () => {
+  const f = roamingInput("globalOnlyMemory");
   const peer = openDb(join(f.sources[2].globalRoot, "spider.db"), { fileMustExist: true });
   const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
   try {
-    expect(hub.prepare("SELECT count(*) FROM session_homes WHERE session_id='parent'").pluck().get()).toBe(1);
-    expect(peer.prepare("SELECT count(*) FROM session_homes WHERE session_id='parent'").pluck().get()).toBe(0);
+    const home = "SELECT * FROM session_homes WHERE session_id='parent'";
+    expect(hub.prepare(home).all()).toHaveLength(1);
+    expect(peer.prepare(home).all()).toEqual(hub.prepare(home).all());
     expect(hub.prepare("SELECT count(*) FROM global_memory WHERE uuid=?").pluck().get("d".repeat(32))).toBe(1);
     expect(peer.prepare("SELECT count(*) FROM global_memory WHERE uuid=?").pluck().get("d".repeat(32))).toBe(0);
   } finally { peer.close(); hub.close(); }

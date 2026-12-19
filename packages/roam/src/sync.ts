@@ -13,7 +13,7 @@ import { CursorMismatchError, MissingRelayProofError } from "@spider/db-core/roa
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { assertBatchHeader, isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
-import type { ApplyReceipt, Home, JsonObject, StoreKey } from "@spider/db-core/roam/types";
+import type { ApplyReceipt, Home, JsonObject, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
 import { BULK_SLICE_PENDING, pullArtifact, readManifestPages, retryMoveArtifact, stageArtifact, transferArtifact } from "./artifacts";
 import { BULK_MANIFEST_BYTES, bulkOffer, bulkStagingCap, bulkWireLimit, parseBulkEncoding, storeArtifactKind, type BulkEncoding } from "./bulk-format";
 import { barrierWatermarks } from "./barriers";
@@ -144,6 +144,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   const syncRoot = () => ports.stagingRoot ?? defaultStagingRoot();
   let running = false;
   const inFlight = new Map<string, Promise<readonly Outcome<ApplyReceipt>[]>>();
+  // Only ordinary rounds that already sent global can miss a joining caller's commit.
+  const joinedGlobal = new Map<string, StoreBarrier | null>();
   const scopedInFlight = new Set<Promise<unknown>>();
   async function trackScopedSync<T>(task: Promise<T>): Promise<T> {
     scopedInFlight.add(task);
@@ -721,10 +723,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           if (cursor) observe(key, cursor.stream, cursor.through);
           continue;
         }
-        try { await push(peer, key, results, observe); }
-        catch (error) { results.push(failure(error, peer.machineId)); if (key === "global") break; }
+        try {
+          await push(peer, key, results, observe);
+          if (key === "global") joinedGlobal.set(peer.machineId, null);
+        } catch (error) { results.push(failure(error, peer.machineId)); if (key === "global") break; }
       }
       await mirrorHomes(peer);
+      // Stop can commit while this peer is still exchanging project rows.
+      // Deliver that new global cut before the caller reads back the home.
+      const target = joinedGlobal.get(peer.machineId);
+      if (target && cursors.some(row => row.storeKey === "global" && row.stream === target.stream && row.through < target.through)) {
+        await push(peer, "global", results, observe);
+      }
       completed = pulled && globalReady && inventoryUnchanged && ungathered.length === 0 && !keys.some(blocked) && results.every(result => result.code === 0);
     } catch (error) { results.push(failure(error, peer.machineId)); }
     const uncertain = results.some(result => result.code === 3);
@@ -883,6 +893,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       return results;
     }).finally(() => {
       inFlight.delete(peer.machineId);
+      joinedGlobal.delete(peer.machineId);
       if (!inFlight.size) { inventoryRound = undefined; plannedRound = undefined; }
       const refresh = requested.delete(peer.machineId);
       if (running && config.enabled && dispatchPeers(config).some(candidate => candidate.machineId === peer.machineId)) {
@@ -961,6 +972,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         } catch { return [outcome(1, "Ledger admission plan unavailable", "")]; }
       }
       if (machine && peers.length !== 1) return [outcome(2, "Machine is not enrolled", "")];
+      if (machine && joinedGlobal.has(machine)) joinedGlobal.set(machine, stores.head("global"));
       return (await Promise.all(peers.map(run))).flat();
     },
     async syncGlobal(peer) {

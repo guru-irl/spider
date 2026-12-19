@@ -196,9 +196,18 @@ it("times out while another process holds the maintenance lock", async () => {
   const root = fixture(), waiting = deferred(), proceed = deferred();
   // Load the actual lock with Vite's compiler, without depending on built artifacts.
   const source = `
-    import { createRequire, registerHooks } from 'node:module';
+    import { createRequire, registerHooks, syncBuiltinESMExports } from 'node:module';
     import { existsSync, readFileSync } from 'node:fs';
+    import fs from 'node:fs/promises';
+    import { sep } from 'node:path';
     import { pathToFileURL } from 'node:url';
+    const open = fs.open;
+    fs.open = async (...args) => {
+      const handle = await open(...args);
+      if (typeof args[0] === 'string' && args[0].startsWith(process.argv[1] + sep)) handle.sync = async () => {};
+      return handle;
+    };
+    syncBuiltinESMExports();
     const { transformSync } = createRequire(import.meta.resolve('vite'))('rolldown/experimental');
     registerHooks({
       resolve(specifier, context, next) {

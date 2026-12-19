@@ -10,7 +10,7 @@ verifyV14Archive(archive, "LEDGER_V14_SOURCE", 118, "6ed992e61792ff2b1f534ef02f0
 const returning = ["returned", "late", "lateSession"].includes(mode);
 const betweenBoxes = mode === "boxMove";
 const moving = betweenBoxes || returning || mode === "moved" || mode === "mixed";
-if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && mode !== "globalOnly") throw new Error(`Unknown fixture mode: ${mode}`);
+if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && mode !== "globalOnly" && mode !== "repoOnly") throw new Error(`Unknown fixture mode: ${mode}`);
 if (!caseRoot || !isAbsolute(caseRoot)) throw new Error("An absolute case root is required");
 if (mode === "probe") {
   const file = join(caseRoot, "probe.db");
@@ -70,9 +70,11 @@ if (mode === "probe") {
     assert.equal(applyBatch(receiver, valid, options).through, through);
   }
 
-  for (const kind of moving ? ["first", "global"] : mode === "history" ? ["global", "chain"] : ["sealed", "first", "last", "empty", "global"]) {
-    const scope = kind === "global" || kind === "chain" ? "global" : "worktree";
-    const storeKey = scope === "global" ? "global" : "worktree:fixture-repo:fixture-workspace";
+  const kinds = moving ? ["first", "global"] : mode === "history" ? ["global", "chain"] :
+    mode === "repoOnly" ? ["first", "global", "repo"] : ["sealed", "first", "last", "empty", "global"];
+  for (const kind of kinds) {
+    const scope = kind === "global" || kind === "chain" ? "global" : kind === "repo" ? "repo" : "worktree";
+    const storeKey = scope === "global" ? "global" : scope === "repo" ? "repo:fixture-repo" : "worktree:fixture-repo:fixture-workspace";
     const make = machineId => {
       const root = join(caseRoot, `${delivery}-${kind}-${machineId}`);
       mkdirSync(root);
@@ -82,7 +84,9 @@ if (mode === "probe") {
         migrate(db, scope, { machineId, globalRoot: root });
         assert.equal(db.pragma("user_version"), 14);
         db.prepare("UPDATE roam_meta SET store_key=?,capture_enabled=1").run(storeKey);
-        if (scope === "worktree" && !moving) {
+        if (scope === "worktree" && machineId === third && mode === "repoOnly") {
+          db.prepare("UPDATE roam_meta SET store_key='worktree:fixture-repo:other'").run();
+        } else if (scope === "worktree" && !moving) {
           db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(hub);
           db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('parent',1,?)").run(machineId === hub ? "active" : "retired");
         }
@@ -95,6 +99,16 @@ if (mode === "probe") {
     try {
       source = make(hub);
       target = make(box);
+      if (mode === "repoOnly") {
+        extra = make(third);
+        if (scope === "repo") {
+          extra.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES (?,'insight','Shared repo note',4)").run("d".repeat(32));
+          await send(extra, source, () => null);
+          await send(source, target, () => null);
+          assert.equal(target.prepare("SELECT content FROM memory").pluck().get(), "Shared repo note");
+          continue;
+        }
+      }
       if (moving) {
         if (betweenBoxes) extra = make(third);
         const first = betweenBoxes ? box : hub, second = betweenBoxes ? third : box;
@@ -219,7 +233,7 @@ if (mode === "probe") {
       assert.equal(applyBatch(source, valid, options).applyMs, null);
       assert.equal(cursor(source, box, targetStream), expected);
       assert.equal(head(source), sourceHead);
-      for (const entry of files.slice(-2)) entry.reverseBefore = reverseBefore;
+      for (const entry of files.filter(file => file.mode === kind && file.machineId !== third)) entry.reverseBefore = reverseBefore;
       if ((mode === "memory" || mode === "globalOnly") && kind === "global") {
         const senderMachine = mode === "memory" ? box : "33333333-3333-4333-8333-333333333333";
         if (senderMachine !== box) extra = make(senderMachine);

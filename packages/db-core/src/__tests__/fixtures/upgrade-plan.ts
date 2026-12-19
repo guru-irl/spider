@@ -73,7 +73,7 @@ export function nativeInput(hasTodo: boolean): FixtureInput {
 }
 
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
-export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "moved" | "boxMove" | "returned" | "late" | "lateSession" | "mixed"): FixtureInput {
+export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "repoOnly" | "moved" | "boxMove" | "returned" | "late" | "lateSession" | "mixed"): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
   if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
   const root = caseDirectory(), control = join(root, "control"), exchange = join(root, "exchange");
@@ -83,7 +83,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
   assert.equal(child.status, 0, child.stderr);
   const files = JSON.parse(child.stdout) as ArchiveFile[];
   const moving = ["moved", "boxMove", "returned", "late", "lateSession", "mixed"].includes(mode);
-  assert.equal(files.length, mode === "boxMove" ? 6 : moving ? 4 : mode === "globalOnly" ? 11 : 10);
+  assert.equal(files.length, mode === "repoOnly" ? 9 : mode === "boxMove" ? 6 : moving ? 4 : mode === "globalOnly" ? 11 : 10);
   const sources: SourceList[] = [], workFiles: string[] = [];
   for (const { machineId: machine } of files.filter(entry => entry.scope === "global")) {
     const sourceFile = (kind: string) => {
@@ -109,7 +109,9 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
     const workFile = privatePair ? replicaPath(global, WORK_KEY) : join(project, ".spider", "project.db");
     if (privatePair) mkdirSync(join(roam, "stores"), { mode: 0o700 });
     copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
-    const repoFile = putRepo(project, machine, privatePair ? replicaPath(global, REPO_KEY) : undefined);
+    const repoFile = mode === "repoOnly" ? join(project, ".spider", "repo.db")
+      : putRepo(project, machine, privatePair ? replicaPath(global, REPO_KEY) : undefined);
+    if (mode === "repoOnly") copyFileSync(sourceFile("repo"), repoFile);
     if (!privatePair) addRegistration(globalFile, project, workFile);
     const header = machine === HUB ? writeSession(root, project) : join(root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
     if (mode === "unhomed") {
@@ -119,7 +121,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
       global.prepare("DELETE FROM roam_versions WHERE entity='session_homes' AND row_key=?").run(session);
       global.prepare("UPDATE roam_meta SET capture_enabled=1").run();
     }
-    writeLocal(global, "relocate-managed", session, { sessionId: session, machineId: machine, historyMachine: HUB,
+    if (mode !== "repoOnly" || machine === HUB || machine === BOX) writeLocal(global, "relocate-managed", session, { sessionId: session, machineId: machine, historyMachine: HUB,
       repoKey: "fixture-repo", workspaceId: "fixture-workspace", repository: project, cwd: project, file: header,
       stores: ["global", REPO_KEY, WORK_KEY] });
     global.close();

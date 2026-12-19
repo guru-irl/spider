@@ -908,6 +908,22 @@ it.each([true, false])("checks a global memory writer outside the worktree holde
   });
 });
 
+it.each([true, false])("checks repo memory from a different worktree of the same repo (original present: %s)", async present => {
+  const f = roamingInput("repoOnly");
+  if (!present) {
+    const writer = openDb(f.sources[2].repos[0].path, { fileMustExist: true });
+    try { expect(writer.prepare("DELETE FROM roam_changes WHERE entity='memory'").run().changes).toBe(1); }
+    finally { writer.close(); }
+  }
+  const { manifest, bundle } = await collectedBundle(f), result = await inspectBundle(manifest);
+  const peer = bundle.parts.find(part => part.content.machine === f.sources[2].machine)!;
+  expect(peer.content.files.find(file => file.scope === "worktree")?.inventory?.storeKey).toBe("worktree:fixture-repo:other");
+  expect(bundle.holders[0].parts).not.toContain(peer.sha256);
+  for (const file of f.workFiles.slice(0, 2)) expect(result.verdicts.find(item => item.file === file)).toMatchObject({
+    candidate: present, unresolved: present ? [] : ["Original change history disagrees"],
+  });
+});
+
 it("holds a peer memory relay when its original change is missing", async () => {
   const f = roamingInput("memory"), peer = openDb(join(f.sources[1].globalRoot, "spider.db"), { fileMustExist: true });
   try { expect(peer.prepare("DELETE FROM roam_changes WHERE entity='global_memory'").run().changes).toBe(1); }

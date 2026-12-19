@@ -323,9 +323,20 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
   let substep = "inspect-lock";
   let target: { pid: number; startIdentity: string | null } | null = null;
   const trace: StopTrace = {};
+  function report(error: unknown) {
+    try {
+      onFailure?.({ substep, at: clock.now(), pid: target?.pid ?? null, startIdentity: target?.startIdentity ?? null,
+        ...errorDiagnostic(error), ...trace });
+    } catch { /* Diagnostics cannot replace the original refusal. */ }
+  }
+  function timedOut() {
+    const result = relocationStopTimeout();
+    report(Object.assign(new Error(result.refusal.message), { code: "ETIMEDOUT" }));
+    return result;
+  }
   try {
     const deadline = clock.now() + timeoutMs;
-    if (expired()) return relocationStopTimeout();
+    if (expired()) return timedOut();
     let observed = await io.inspect(sessionId);
     target = observed?.identity ?? null;
     substep = "probe-owner";
@@ -417,7 +428,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         if (member.kind !== "live" || member.startIdentity !== child.startIdentity) continue;
         if (time && !await stillOwned()) return busy([processName(root)]);
         if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
-        if (expired()) return relocationStopTimeout();
+        if (expired()) return timedOut();
         try {
           await io.signal(child.pid,"SIGTERM");
           if (moving && safePid(child.pid) && !member.pi && !isPiTitle(child.command)) canEscalate.push(child);
@@ -428,7 +439,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         substep = "shutdown";
         if (time && !await stillOwned()) return busy([processName(root)]);
         if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
-        if (expired()) return relocationStopTimeout();
+        if (expired()) return timedOut();
         const operation: Operation = {id:`${moving.moveId}-shutdown`,machineId:moving.machineId,expectedEpoch:moving.epoch,kind:"session-shutdown",args:{sessionId,moveId:moving.moveId,v0:true}};
         trace.shutdown = time ? await io.shutdown(operation, time.remaining()) : await io.shutdown(operation);
       }
@@ -436,7 +447,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       if (!trace.shutdown?.delivered && (await io.probe(pid)).kind !== "absent") {
         if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
         if (!await stillOwned()) return busy([processName(root)]);
-        if (expired()) return relocationStopTimeout();
+        if (expired()) return timedOut();
         try {
           await io.signal(pid,"SIGTERM");
           trace.fallback = "delivered";
@@ -452,7 +463,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       // Leave time to recheck a surviving tool's birth and verify its exit.
       const softDeadline = deadline - Math.min(1_000, Math.floor(timeoutMs / 4));
       for (;;) {
-        if (expired()) return relocationStopTimeout();
+        if (expired()) return timedOut();
         target = root;
         const held = await io.inspect(sessionId);
         if (held && !expectedLock(held)) return busy([`PID ${held.identity.pid} (pi)`]);
@@ -476,7 +487,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
             if (current && !expectedLock(current)) return busy([`PID ${current.identity.pid} (pi)`]);
             const state = await io.probe(child.pid);
             if (state.kind !== "live" || state.pi || state.startIdentity !== child.startIdentity) continue;
-            if (expired() || clock.now() >= deadline) return relocationStopTimeout();
+            if (expired() || clock.now() >= deadline) return timedOut();
             try { await io.signal(child.pid,"SIGKILL"); }
             catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
           }
@@ -499,7 +510,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     }
     substep = "wait-terminal";
     for (;;) {
-      if (expired()) return relocationStopTimeout();
+      if (expired()) return timedOut();
       const remaining = await liveTerminals();
       if (!remaining.length) break;
       // Only the terminal whose process we checked can be waiting for the
@@ -514,19 +525,16 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     target = null;
     substep = "writer-blockers";
     const blockers = await io.writerBlockers(sessionId, placement, moving !== null);
-    if (expired()) return relocationStopTimeout();
+    if (expired()) return timedOut();
     if (blockers.length) return busy(blockers, "relocate", placement ? "session" : "checkout");
     substep = "inspect-lock";
     const held = await io.inspect(sessionId);
-    if (expired()) return relocationStopTimeout();
+    if (expired()) return timedOut();
     if (held) return busy([`PID ${held.identity.pid} (pi)`]);
     return {ok:true,value:undefined};
   } catch (error) {
-    if (expired()) return relocationStopTimeout();
-    try {
-      onFailure?.({ substep, at: clock.now(), pid: target?.pid ?? null, startIdentity: target?.startIdentity ?? null,
-        ...errorDiagnostic(error), ...trace });
-    } catch { /* Diagnostics cannot replace the original refusal. */ }
+    if (expired()) return timedOut();
+    report(error);
     return unverifiedStop();
   }
 }

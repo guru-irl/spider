@@ -1017,6 +1017,21 @@ function associatedRepo(part: ReplayPart, work: ReplayFile): ReplayFile | undefi
   if (!tables || !key || storeScope(key) !== "worktree" || !project || project.path !== work.project ||
       !isRecord(config) || config.role !== (storage === "private" ? "box" : "hub") || config.machineId !== part.machine) return fail();
   const repoKey = `repo:${key.slice("worktree:".length, key.lastIndexOf(":"))}`;
+  if (storage === "private" && folders.length === 0) {
+    // Older cutovers predate folder associations. Bind both private targets to
+    // the same original registration, rather than inferring a pair from names.
+    const original = cutoverOriginal(part, work);
+    const registrations = (tables.projects?.rows ?? []).filter(row => row.project_key === work.project && row.db_path === original?.path);
+    if (!original || registrations.length !== 1) return fail();
+    const oldRepos = part.files.filter(file => file.inventory?.storeKey === repoKey &&
+      registeredRepo(part, registrations[0], file) && retiredNativeCopy(part, file));
+    if (oldRepos.length !== 1) return fail();
+    const links = tables.roam_store_links?.rows.filter(row => row.store_key === repoKey) ?? [];
+    const repos = part.files.filter(file => file.inventory?.storeKey === repoKey && !retiredNativeCopy(part, file));
+    if (links.length !== 1 || repos.length !== 1 || repos[0].path !== links[0].file ||
+        repos[0].scope !== "repo" || repos[0].kind !== "present" || repos[0].errors.length) return fail();
+    return repos[0];
+  }
   const matches = (row: Record<string, unknown>, file: { dev: string; ino: string }) =>
     typeof row.dev === "string" && typeof row.ino === "string" && row.ino !== "0" &&
     matchesSavedInodeAtSamePath({ dev: row.dev, ino: row.ino }, file);

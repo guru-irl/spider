@@ -10,6 +10,12 @@ import { checkNativeRows, nativeLedgerDigest } from "./ledger-seed";
 import { describeNativeEnrollment, unresolvedDependencies, verifySeedHistory } from "./upgrade-readback";
 import type { CheckedFile, Completion, Cut, Entry, Plan, Release, RootProof, Sha, StoreAck, StoreProof } from "./upgrade-contracts";
 import type { MachineId, Scope, StoreKey } from "./types";
+import type { LegacyInventory } from "./upgrade-input";
+
+/** Reproduce the initial conversation index identity from the confirmed source. */
+export function checkedConversationGeneration(file: Pick<CheckedFile, "manifest" | "inventory">): string {
+  return createHash("sha256").update(canonicalScopedJson(["v15-conversation", file.manifest, file.inventory.file.instance])).digest("hex").slice(0, 32);
+}
 
 export type UpgradeHold = {
   code: string;
@@ -898,13 +904,13 @@ function inventoryRows(db: Db, sql: string): Record<string, unknown>[] {
     Object.fromEntries(Object.entries(row).map(([key, value]) => [key, inventoryValue(value)])));
 }
 
-/** Recheck the complete recorded cut while the SQLite writer lock is held. */
-export function assertCheckedTransaction(db: Db, checked: CheckedFile): void {
+/** Recheck the recorded cut while the SQLite writer lock is held. */
+export function assertInventoryTransaction(db: Db, inventory: LegacyInventory, machine: string): void {
   if (!db.raw.inTransaction) throw new Error("Confirmed recheck requires a transaction");
-  const inventory = checked.inventory, { sha256: _sha256, ...identity } = inventory.file;
+  const { sha256: _sha256, ...identity } = inventory.file;
   if (Number(db.pragma("user_version")) !== inventory.version || fileInstance(db) !== identity.instance ||
       canonicalScopedJson(scopedFileIdentity(db.raw.name)) !== canonicalScopedJson(identity) ||
-      inventory.machine !== null && inventory.machine !== checked.machine ||
+      inventory.machine !== null && inventory.machine !== machine ||
       canonicalScopedJson(Object.keys(inventory.tables).sort()) !== canonicalScopedJson([...INVENTORY_TABLES].sort())) {
     throw new Error("Confirmed input changed before migration");
   }
@@ -929,6 +935,10 @@ export function assertCheckedTransaction(db: Db, checked: CheckedFile): void {
       throw new Error("Confirmed rows changed before migration");
     }
   }
+}
+
+export function assertCheckedTransaction(db: Db, checked: CheckedFile): void {
+  assertInventoryTransaction(db, checked.inventory, checked.machine);
 }
 
 /** Create storage before the converter pins roots in the version transaction. */

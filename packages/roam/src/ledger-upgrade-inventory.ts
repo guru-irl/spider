@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type Database from "better-sqlite3";
-import { openSqliteRaw, type Db } from "@spider/db-core";
+import { CONVERSATIONS_SCHEMA, openSqliteRaw, type Db } from "@spider/db-core";
 import { isRoamUuid, parseJournalJson, parseRoamJson } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { LEDGER_ENTITIES } from "@spider/db-core/roam/ledger-descriptors";
+import { GENERATED_LEDGER_LAYOUT } from "@spider/db-core/roam/generated-v15";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { validUnicode } from "@spider/db-core/roam/hlc";
@@ -124,10 +126,10 @@ function sidecars(path: string): void {
     throw new Error("Unaccounted SQLite sidecar");
   }
 }
-function databaseBytes(path: string): Buffer {
+export function databaseBytes(path: string, limit: number = DB_LIMIT): Buffer {
   sidecars(path);
-  if (lstatSync(path).size > CATALOG_LIMIT) throw new Error("Evidence catalog snapshot size exceeds limit");
-  const bytes = readBounded(path, CATALOG_LIMIT);
+  if (limit === CATALOG_LIMIT && lstatSync(path).size > limit) throw new Error("Evidence catalog snapshot size exceeds limit");
+  const bytes = readBounded(path, limit);
   sidecars(path);
   return bytes;
 }
@@ -232,8 +234,9 @@ function snapshotTables(snapshot: DatabaseSnapshot, names?: readonly string[], l
 // The normal inventory intentionally projects only migration-relevant tables.
 // A retired-copy proof also needs to account for every other table without
 // retaining their contents. The input is a verified private snapshot.
-function cutoverDigest(snapshot: DatabaseSnapshot, key: string): string {
-  const db = openSnapshot(snapshot), digest = createHash("sha256").update("spider-cutover-content-v1\n");
+export function cutoverDigest(snapshot: Buffer | DatabaseSnapshot, key: string): string {
+  const db = Buffer.isBuffer(snapshot) ? openMemorySnapshot(snapshot) : openSnapshot(snapshot);
+  const digest = createHash("sha256").update("spider-cutover-content-v1\n");
   try {
     const schema = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Record<string, unknown>[];
     digest.update(canonicalScopedJson(schema));
@@ -287,6 +290,218 @@ function cutoverDigest(snapshot: DatabaseSnapshot, key: string): string {
     return digest.digest("hex");
   } finally { db.close(); }
 }
+/** Inspect a cold backup using the collector's bounded, sidecar-free reader. */
+export function cutoverFileDigest(path: string, key: string): string {
+  return cutoverDigest(databaseBytes(path), key);
+}
+
+const retiredTodoTables = new Set(["todos", "todos_fts", "todos_fts_config", "todos_fts_content", "todos_fts_data", "todos_fts_docsize", "todos_fts_idx"]);
+const newLedgerTables = ["ledger_assignments", "ledger_draft_parts", "ledger_events", "ledger_notice_intents", "ledger_operations",
+  "ledger_owners", "ledger_pending", "ledger_publications", "ledger_references", "ledger_report_causes", "ledger_report_sections",
+  "ledger_reviews", "ledger_snapshot_leases", "ledger_snapshot_sources", "ledger_steps", "ledger_work"];
+const newSearchTables = ["ledger_event_fts", "ledger_reference_fts", "ledger_status_fts", "ledger_work_fts", "conversation_fts"]
+  .flatMap(name => [name, ...["config", "content", "data", "docsize", "idx"].map(suffix => `${name}_${suffix}`)]);
+const migratedTables = new Set(["roam_ledger_upgrade", "decisions", "status_reports", "status_pull_requests",
+  "conversation_meta", "conversation_sessions", "conversation_messages", "conversation_progress", "conversation_lease",
+  ...newLedgerTables, ...newSearchTables]);
+
+function sqliteAtom(value: unknown): unknown {
+  if (value === null) return ["null"];
+  if (typeof value === "bigint") return ["integer", String(value)];
+  if (typeof value === "number" && Number.isFinite(value)) return ["real", value];
+  if (typeof value === "string") return ["text", value];
+  if (Buffer.isBuffer(value)) return ["blob", value.toString("base64")];
+  throw new Error("Unsupported retained table value");
+}
+const encodedRow = (row: unknown[]) => canonicalScopedJson(row.map(sqliteAtom));
+const quotedName = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+/** Digest all rows, including implicit rowids, in one existing table. */
+function retainedTableDigest(db: Database.Database, name: string, projection: readonly string[]): string {
+  const quoted = quotedName(name);
+  const tables = (db.prepare("PRAGMA table_list").all() as { schema: string; name: string; wr: number }[])
+    .filter(table => table.schema === "main" && table.name === name);
+  const columns = db.prepare(`PRAGMA table_info(${quoted})`).all() as { name: string; pk: number }[];
+  const extended = db.prepare(`PRAGMA table_xinfo(${quoted})`).all() as { name: string }[];
+  if (tables.length !== 1 || (tables[0].wr !== 0 && tables[0].wr !== 1)) throw new Error("Unknown retained table layout");
+  const hasRowid = tables[0].wr === 0, names = new Set(extended.map(column => column.name.toLowerCase()));
+  const rowid = ["_rowid_", "rowid", "oid"].find(candidate => !names.has(candidate));
+  const primary = columns.filter(column => column.pk > 0).sort((a, b) => a.pk - b.pk);
+  if (hasRowid && !rowid || !hasRowid && !primary.length) throw new Error("Missing retained row identity");
+  const orderBy = hasRowid ? quotedName(rowid!) : primary.map(column => `${quotedName(column.name)} COLLATE BINARY`).join(",");
+  const digest = createHash("sha256").update(canonicalScopedJson({ projection, hasRowid }));
+  const sql = `SELECT ${hasRowid ? `${quotedName(rowid!)},` : ""}${projection.map(quotedName).join(",")} FROM ${quoted} ORDER BY ${orderBy}`;
+  for (const row of db.prepare(sql).safeIntegers().raw().iterate() as Iterable<unknown[]>) digest.update(`${encodedRow(row)}\n`);
+  return digest.digest("hex");
+}
+
+/** Compare a committed v15 target to its verified v14 backup, not to a self-reported target digest. */
+export function assertPreservedCutover(backup: Buffer, current: Buffer, windows: readonly { after: number; ids: readonly string[] }[],
+  conversationGeneration: string): void {
+  const old = openMemorySnapshot(backup), live = openMemorySnapshot(current);
+  try {
+    const schema = (db: Database.Database) => db.prepare("SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")
+      .all() as { name: string; sql: string | null }[];
+    const before = schema(old), after = schema(live), prior = new Map(before.map(table => [table.name, table.sql]));
+    const now = new Map(after.map(table => [table.name, table.sql]));
+    const template = openSqliteRaw(":memory:");
+    try {
+      template.exec(CONVERSATIONS_SCHEMA);
+      template.exec("CREATE TABLE main.roam_ledger_upgrade(k TEXT PRIMARY KEY, proof TEXT NOT NULL) WITHOUT ROWID");
+      const expected = new Map(schema(template).map(table => [table.name, table.sql]));
+      for (const table of after) if (!prior.has(table.name)) {
+        if (!migratedTables.has(table.name)) throw new Error("Unexpected table after cutover");
+        if ((table.name.startsWith("conversation_") || table.name === "roam_ledger_upgrade") &&
+            table.sql !== expected.get(table.name)) throw new Error("Changed new table schema");
+      }
+    } finally { template.close(); }
+    const indexes = (db: Database.Database) => db.prepare("SELECT name,tbl_name,sql FROM sqlite_schema WHERE type='index' ORDER BY name")
+      .all() as { name: string; tbl_name: string; sql: string | null }[];
+    const oldIndexes = indexes(old), liveIndexes = indexes(live), oldIndexByName = new Map(oldIndexes.map(index => [index.name, index]));
+    const liveIndexByName = new Map(liveIndexes.map(index => [index.name, index]));
+    for (const index of oldIndexes) if (!retiredTodoTables.has(index.tbl_name) &&
+        canonicalScopedJson(liveIndexByName.get(index.name) ?? null) !== canonicalScopedJson(index)) {
+      throw new Error("Retained index changed");
+    }
+    const addedIndexes = new Map([
+      ["idx_run_events_run_id", "CREATE INDEX idx_run_events_run_id ON run_events(run_id, id)"],
+      ["idx_vector_map_owner", "CREATE INDEX idx_vector_map_owner ON vector_map(owner_kind, owner_id)"],
+      ["idx_embed_queue_owner", "CREATE INDEX idx_embed_queue_owner ON embed_queue(owner_kind, owner_id)"],
+      ["idx_decisions_session_answer_seq", "CREATE UNIQUE INDEX idx_decisions_session_answer_seq\n  ON decisions (session_id, answer_seq) WHERE answer_seq IS NOT NULL"],
+      ...["decisions", "status_reports", "status_pull_requests"].map(table =>
+        [`idx_${table}_roam_key`, `CREATE UNIQUE INDEX idx_${table}_roam_key ON ${table}(roam_key)`] as [string, string]),
+      ["conversation_messages_by_session", "CREATE INDEX conversation_messages_by_session\n  ON conversation_messages (session_id, seq)"],
+    ]);
+    const ledgerIndexes = new Map(GENERATED_LEDGER_LAYOUT.filter(item => item.type === "index").map(item => [item.name, item.sql]));
+    for (const index of liveIndexes) if (!oldIndexByName.has(index.name)) {
+      if (prior.has(index.tbl_name) && addedIndexes.get(index.name) !== index.sql) throw new Error("Unexpected retained-table index");
+      if (!prior.has(index.tbl_name) && index.sql !== null && index.tbl_name.startsWith("ledger_") &&
+          ledgerIndexes.get(index.name) !== index.sql) throw new Error("Unexpected ledger index");
+      if (!prior.has(index.tbl_name) && index.sql !== null && index.tbl_name.startsWith("conversation_") &&
+          addedIndexes.get(index.name) !== index.sql) throw new Error("Unexpected conversation index");
+    }
+    for (const table of before) {
+      if (retiredTodoTables.has(table.name)) {
+        if (now.has(table.name)) throw new Error("Retired todo table remains");
+        continue;
+      }
+      const keyColumns: Record<string, string> = { decisions: "number", status_reports: "version", status_pull_requests: "key" };
+      let expectedSchema = table.sql;
+      const currentSchema = now.get(table.name);
+      if (table.sql && currentSchema && currentSchema !== table.sql && Object.hasOwn(keyColumns, table.name)) {
+        const addition = `, roam_key TEXT GENERATED ALWAYS AS (session_id || '/' || ${keyColumns[table.name]}) VIRTUAL NOT NULL`;
+        const pieces = currentSchema.split(addition);
+        if (pieces.length === 2 && pieces.join("") === table.sql) expectedSchema = currentSchema;
+      }
+      if (!now.has(table.name) || currentSchema !== expectedSchema) throw new Error("Retained table schema changed");
+      if (["roam_changes", "roam_versions", "roam_meta", "sqlite_sequence"].includes(table.name)) continue;
+      const info = old.prepare(`PRAGMA table_xinfo(${quotedName(table.name)})`).all() as { name: string; hidden: number }[];
+      const projection = info.filter(column => column.hidden !== 1).map(column => column.name);
+      if (!projection.length || retainedTableDigest(old, table.name, projection) !== retainedTableDigest(live, table.name, projection)) {
+        throw new Error("Retained table history changed");
+      }
+    }
+    const columns = (db: Database.Database, table: string) => (db.prepare(`PRAGMA table_info(${quotedName(table)})`).all() as { name: string }[]).map(row => row.name);
+    const changeColumns = columns(old, "roam_changes"), seqIndex = changeColumns.indexOf("seq"), idIndex = changeColumns.indexOf("change_id");
+    if (seqIndex < 0 || idIndex < 0 || canonicalScopedJson(changeColumns) !== canonicalScopedJson(columns(live, "roam_changes"))) {
+      throw new Error("Changed retained history columns");
+    }
+    const expected = new Map<number, string>(), ids = new Set<string>();
+    let lastSeed = 0;
+    for (const window of windows) for (const [index, id] of window.ids.entries()) {
+      const seq = window.after + index + 1;
+      if (!Number.isSafeInteger(seq) || expected.has(seq) || ids.has(id)) throw new Error("Invalid committed seed range");
+      expected.set(seq, id); ids.add(id); lastSeed = Math.max(lastSeed, seq);
+    }
+    const changes = (db: Database.Database) => db.prepare("SELECT * FROM roam_changes ORDER BY seq").safeIntegers().raw().iterate() as IterableIterator<unknown[]>;
+    const previous = changes(old), actual = changes(live);
+    for (const row of previous) {
+      const next = actual.next();
+      if (next.done || encodedRow(row) !== encodedRow(next.value)) throw new Error("Original change history differs");
+    }
+    const added = new Map<string, Record<string, unknown>>();
+    for (const row of actual) {
+      const seq = Number(row[seqIndex]), id = row[idIndex];
+      if (!Number.isSafeInteger(seq) || typeof id !== "string" || expected.get(seq) !== id || added.has(id)) throw new Error("Unproved new change");
+      added.set(id, Object.fromEntries(changeColumns.map((name, index) => [name, row[index]])));
+    }
+    if (added.size !== expected.size) throw new Error("Missing committed seed change");
+    for (const table of newLedgerTables) {
+      if (prior.has(table) || !now.has(table)) continue;
+      const expectedRows = LEDGER_ENTITIES.some(entity => entity === table)
+        ? [...added.values()].filter(change => change.entity === table && change.op === "put").length : 0;
+      if (Number(live.prepare(`SELECT count(*) FROM ${quotedName(table)}`).pluck().get()) !== expectedRows) {
+        throw new Error("Unproved post-upgrade ledger rows");
+      }
+    }
+    for (const table of ["ledger_status_fts", "conversation_sessions", "conversation_messages", "conversation_progress", "conversation_lease"]) {
+      if (!prior.has(table) && now.has(table) && Number(live.prepare(`SELECT count(*) FROM ${quotedName(table)}`).pluck().get()) !== 0) {
+        throw new Error("Unproved post-upgrade rows");
+      }
+    }
+    if (!prior.has("conversation_meta") && now.has("conversation_meta")) {
+      const meta = live.prepare("SELECT id,next_seq,generation FROM conversation_meta").all() as { id: number; next_seq: number; generation: string }[];
+      const next = live.prepare(`SELECT 1 + max(coalesce((SELECT max(seq) FROM conversation_messages),0),
+        coalesce((SELECT max(rev) FROM conversation_sessions),0))`).pluck().get();
+      if (meta.length !== 1 || meta[0].id !== 1 || meta[0].next_seq !== next || meta[0].generation !== conversationGeneration) {
+        throw new Error("Unproved conversation metadata");
+      }
+    }
+    for (const [table, index, fields] of [
+      ["ledger_work", "ledger_work_fts", ["goal", "state", "next", "reason", "waiting_for"]],
+      ["ledger_events", "ledger_event_fts", ["decision", "reason", "result", "step_facts"]],
+      ["ledger_references", "ledger_reference_fts", ["label"]],
+    ] as const) {
+      if (!now.has(index) || prior.has(index)) continue;
+      const columns = ["rowid", ...fields].map(quotedName).join(",");
+      const rows = `SELECT ${columns} FROM ${quotedName(table)}`, indexed = `SELECT ${columns} FROM ${quotedName(index)}`;
+      const mismatch = live.prepare(`SELECT EXISTS(SELECT * FROM (${rows} EXCEPT ${indexed})) OR EXISTS(SELECT * FROM (${indexed} EXCEPT ${rows}))`).pluck().get();
+      if (mismatch) throw new Error("Changed ledger search projection");
+    }
+    const versionColumns = columns(old, "roam_versions"), versionFields = ["entity", "row_key", "change_id", "hlc_ms", "hlc_count", "origin_machine", "origin_stream"];
+    if (canonicalScopedJson(versionColumns) !== canonicalScopedJson(columns(live, "roam_versions")) ||
+        ![...versionFields, "deleted"].every(name => versionColumns.includes(name))) throw new Error("Changed retained version columns");
+    const entityIndex = versionColumns.indexOf("entity"), keyIndex = versionColumns.indexOf("row_key"), changeIndex = versionColumns.indexOf("change_id");
+    const lookup = live.prepare("SELECT * FROM roam_versions WHERE entity=? AND row_key=?").safeIntegers().raw();
+    let count = 0;
+    for (const row of old.prepare("SELECT * FROM roam_versions").safeIntegers().raw().iterate() as Iterable<unknown[]>) {
+      const actualRow = lookup.get(row[entityIndex], row[keyIndex]) as unknown[] | undefined;
+      if (!actualRow || encodedRow(row) !== encodedRow(actualRow)) throw new Error("Original version history differs");
+      count++;
+    }
+    const allVersions = live.prepare("SELECT * FROM roam_versions").safeIntegers().raw().iterate() as Iterable<unknown[]>;
+    let extra = 0;
+    for (const row of allVersions) {
+      const id = row[changeIndex], change = typeof id === "string" ? added.get(id) : undefined;
+      if (!change) continue;
+      if (versionFields.some(name => encodedRow([row[versionColumns.indexOf(name)]]) !== encodedRow([change[name]])) ||
+          row[versionColumns.indexOf("deleted")] !== 0n) throw new Error("Unproved new version");
+      extra++;
+    }
+    const total = Number(live.prepare("SELECT count(*) FROM roam_versions").pluck().get());
+    if (extra !== expected.size || total !== count + extra) throw new Error("Unexpected new version");
+    const metaColumns = columns(old, "roam_meta"), oldMeta = old.prepare("SELECT * FROM roam_meta").safeIntegers().raw().all() as unknown[][];
+    const newMeta = live.prepare("SELECT * FROM roam_meta").safeIntegers().raw().all() as unknown[][];
+    if (oldMeta.length !== 1 || newMeta.length !== 1 || canonicalScopedJson(metaColumns) !== canonicalScopedJson(columns(live, "roam_meta"))) {
+      throw new Error("Changed retained metadata");
+    }
+    const last = expected.size ? added.get(expected.get(lastSeed)!) : undefined;
+    for (const [index, name] of metaColumns.entries()) {
+      const wanted = last && (name === "hlc_ms" || name === "hlc_count") ? last[name] : oldMeta[0][index];
+      if (encodedRow([wanted]) !== encodedRow([newMeta[0][index]])) throw new Error("Changed retained metadata");
+    }
+    if (prior.has("sqlite_sequence")) {
+      const rows = old.prepare("SELECT name,seq FROM sqlite_sequence").safeIntegers().all() as { name: string; seq: bigint }[];
+      const find = live.prepare("SELECT seq FROM sqlite_sequence WHERE name=?").safeIntegers().pluck();
+      for (const row of rows) {
+        if (retiredTodoTables.has(row.name)) continue;
+        const lastSeq = row.name === "roam_changes" && expected.size ? BigInt(lastSeed) : row.seq;
+        if (find.get(row.name) !== lastSeq) throw new Error("Changed retained sequence");
+      }
+    }
+  } finally { old.close(); live.close(); }
+}
+
 const CATALOG_TABLES = ["projects", "session_bindings", "roam_store_links", "roam_folder_associations", "roam_repo_maps", "roam_workspace_maps", "roam_locations", "session_homes", "roam_home_actions", "roam_cursors", "run_routes"];
 
 function issue(path: string, error: unknown): Issue {
@@ -438,8 +653,11 @@ function sqliteWrapper(snapshot: DatabaseSnapshot, path: string): Db {
     pragma: sql => raw.pragma(sql, { simple: true }), loadVec: readonly, withRetry: fn => fn(), close: () => raw.close() };
 }
 
-/** Collect evidence only. A successful collection never grants migration authority. */
-export function collectOffline(sources: SourceList, options: { cohort: string; scratchRoot: string; transcriptLimit?: number }): ManifestPart {
+type RecoverySource = { inventory: LegacyInventory; bytes: Buffer };
+
+/** Collect evidence only. Recovery entries must be verified against a committed target and its v14 backup. */
+export function collectOffline(sources: SourceList, options: { cohort: string; scratchRoot: string; transcriptLimit?: number;
+  recovery?: ReadonlyMap<string, RecoverySource> }): ManifestPart {
   sources = parseSourceList(sources);
   if (!text(options.cohort) || options.cohort.length > 128) throw new Error("Invalid cohort");
   const transcriptLimit = options.transcriptLimit ?? TRANSCRIPT_LIMIT;
@@ -447,7 +665,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   const scratch = pathValue(options.scratchRoot); assertDirectory(scratch);
   const errors: Issue[] = [], files = new Map<string, FileEntry>();
   const repoProjects = new Map<string, Set<string>>();
-  const snapshots = new Map<string, DatabaseSnapshot>();
+  const snapshots = new Map<string, DatabaseSnapshot>(), recoveredBytes = new Map<string, string>();
   let totalBytes = 0, evidenceBytes = 0, snapshotSequence = 0, snapshotDir: string | undefined;
   const retain = (path: string): DatabaseSnapshot => {
     const existing = snapshots.get(path);
@@ -458,10 +676,17 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     if (stat.size > TOTAL_DB_LIMIT - totalBytes) throw new Error("Source aggregate limit exceeded");
     // The catalog must be decoded before its discovered paths can be checked
     // against scratch. No temporary file is created until that check succeeds.
-    const snapshot = snapshotDir ? copyDatabase(path, join(snapshotDir, `${snapshotSequence++}.db`)) : (() => {
-      const bytes = databaseBytes(path); return { bytes, sha256: hash(bytes), size: bytes.length };
-    })();
-    if (snapshot.size > TOTAL_DB_LIMIT - totalBytes) throw new Error("Source aggregate limit exceeded");
+    const restored = options.recovery?.get(path);
+    let snapshot: DatabaseSnapshot;
+    if (restored) {
+      recoveredBytes.set(path, copyDatabase(path).sha256);
+      snapshot = { bytes: restored.bytes, sha256: hash(restored.bytes), size: restored.bytes.length };
+    } else {
+      snapshot = snapshotDir ? copyDatabase(path, join(snapshotDir, `${snapshotSequence++}.db`)) : (() => {
+        const bytes = databaseBytes(path, CATALOG_LIMIT); return { bytes, sha256: hash(bytes), size: bytes.length };
+      })();
+    }
+    if (snapshot.size > DB_LIMIT || snapshot.size > TOTAL_DB_LIMIT - totalBytes) throw new Error("Source aggregate limit exceeded");
     snapshots.set(path, snapshot); totalBytes += snapshot.size;
     return snapshot;
   };
@@ -636,11 +861,19 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       const snapshot = retain(file.path), db = openSnapshot(snapshot);
       let size: number;
       try { size = estimateEvidenceTables(db, legacyTables, EVIDENCE_PART_LIMIT - evidenceBytes); } finally { db.close(); }
-      const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
-      if (inspected.kind === "missing") throw new Error("Changed source");
-      if (snapshot.sha256 !== inspected.inventory.file.sha256) throw new Error("Changed source");
+      const restored = options.recovery?.get(file.path);
+      if (restored) {
+        if (restored.inventory.file.path !== file.path || restored.inventory.scope !== file.scope) throw new Error("Invalid recovered source");
+        const { digest: _digest, ...body } = restored.inventory;
+        const observed = { ...body, nativeProject: file.project };
+        file.inventory = { ...observed, digest: hash(canonicalScopedJson(observed)) };
+      } else {
+        const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
+        if (inspected.kind === "missing" || snapshot.sha256 !== inspected.inventory.file.sha256) throw new Error("Changed source");
+        file.inventory = inspected.inventory;
+      }
       evidenceBytes += size;
-      file.kind = "present"; file.inventory = inspected.inventory;
+      file.kind = "present";
       file.changeRefs = (file.inventory.tables.roam_changes?.rows ?? []).map((row, index) => {
         if (typeof row.seq !== "number" || typeof row.change_id !== "string") throw new Error("Invalid change identity");
         return { seq: row.seq, changeId: row.change_id, row: index, sha256: hash(canonicalScopedJson(row)) };
@@ -994,8 +1227,13 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   // Repeat the cold file observation after all other evidence has been gathered.
   for (const file of fileList) if (file.kind === "present" && file.inventory && file.scope !== "unknown") {
     try {
-      const again = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
-      if (again.kind !== "present" || canonicalScopedJson(again.inventory) !== canonicalScopedJson(file.inventory)) throw new Error("Changed source");
+      const recovered = recoveredBytes.get(file.path);
+      if (recovered !== undefined) {
+        if (copyDatabase(file.path).sha256 !== recovered) throw new Error("Changed recovered source");
+      } else {
+        const again = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
+        if (again.kind !== "present" || canonicalScopedJson(again.inventory) !== canonicalScopedJson(file.inventory)) throw new Error("Changed source");
+      }
     } catch { throw new Error(`Source changed during collection: ${file.path}`); }
   }
   for (const file of fileList) {

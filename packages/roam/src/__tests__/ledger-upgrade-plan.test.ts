@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import nodeUrl from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
+import { CONVERSATIONS_SCHEMA } from "../../../db-core/src/schema";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
 import { verifyRepoDisposition } from "../../../db-core/src/ledger-v15-upgrade";
 import { checkHomeChain } from "@spider/db-core/roam/upgrade-history";
@@ -33,6 +34,7 @@ import { createRelocateJournal, incomingMoveAction, json, parseCheckpoint, parse
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { fenceReplicaForMapping } from "@spider/db-core/roam/apply";
 import { ensureStoreLinkSchema } from "@spider/db-core/roam/schema";
+import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
 
 function temporaryRelease(control: string) {
   const pkg = join(control, "package"), entries = join(pkg, "dist", "roam");
@@ -64,7 +66,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
     }
     // A private repo is declared without a project. Only the folder and links pair it to the worktree.
     const listed = f.departures?.some(through => through !== undefined) && source.machine !== HUB ? { ...source, repos: [],
-      additional: [{ scope: "repo" as const, path: source.repos[0].path }] } : source;
+      additional: [...source.additional, ...source.repos.map(repo => ({ scope: "repo" as const, path: repo.path }))] } : source;
     const content = collectOffline(listed, { cohort, scratchRoot: f.control });
     // Isolate the later replay path from the collector's own JSON check.
     if (bypassJournalJsonErrors) content.errors = content.errors.filter(error => error.code !== "journal-invalid-json");
@@ -162,6 +164,26 @@ it("retains a proved retired copy as context while confirming and applying its a
   expect(readFileSync(source).equals(before)).toBe(true);
 });
 
+it("resumes a cutover after adding missing v14 session-row keys", () => {
+  const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try {
+    for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+    for (const table of ["decisions", "status_reports", "status_pull_requests"]) {
+      db.exec(`DROP INDEX IF EXISTS "idx_${table}_roam_key"; ALTER TABLE "${table}" DROP COLUMN roam_key`);
+    }
+  } finally { db.close(); }
+  const { source, target } = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === target)!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const before = readFileSync(source);
+  upgradeLocal([active], HUB);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
 it("resumes a proved old cutover whose project binding predates folder associations", () => {
   const f = roamingInput("first"), { source, target } = retiredWorktree(f, false);
   const { inspection, plan, apply, manifest, output } = fixture("first", f);
@@ -202,6 +224,20 @@ it.each(["work-fence", "repo-fence", "third-stream", "registration"] as const)(
   },
 );
 
+it("rejects a new transcript discovery error after a partial global commit", () => {
+  const f = roamingInput("first"), transcripts = join(f.root, "box-transcripts");
+  mkdirSync(transcripts); f.sources[1].transcriptRoots.push(transcripts);
+  const pair = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const global = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === join(f.sources[1].globalRoot, "spider.db"))!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB);
+  nodeFs.symlinkSync(join(transcripts, "missing"), join(transcripts, "unproved.jsonl"));
+  expect(apply(planned.out).code).not.toBe(0);
+  const active = openDb(pair.target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(14); } finally { active.close(); }
+});
+
 it.each(["source-fence", "source-inode", "target-history", "target-inode", "third-stream"] as const)(
   "does not start apply after %s changes the proved cutover", change => {
     const f = roamingInput("first"), { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f);
@@ -231,12 +267,13 @@ it.each(["source-fence", "source-inode", "target-history", "target-inode", "thir
 );
 
 it.each(["none", "source", "source-fence", "source-inode", "target", "target-proof", "target-inode", "target-unprojected",
-  "target-change-history", "target-cursor", "target-new-table", "backup", "third-stream"] as const)(
+  "target-change-history", "target-cursor", "target-new-table", "target-trigger", "target-index", "target-extra-proof", "target-fts", "target-ledger-schema", "target-ledger-index", "target-expected-index", "backup", "third-stream"] as const)(
   "resumes a partially applied retired-copy plan and refuses %s changes", change => {
     const f = roamingInput("first");
-    if (change === "target-unprojected") {
+    if (change === "target-unprojected" || change === "target-expected-index") {
       const db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
-      try { db.exec("CREATE TABLE custom_history(value TEXT); INSERT INTO custom_history VALUES ('original')"); }
+      try { db.exec(change === "target-unprojected" ? "CREATE TABLE custom_history(value TEXT); INSERT INTO custom_history VALUES ('original')"
+        : "DROP INDEX IF EXISTS idx_run_events_run_id"); }
       finally { db.close(); }
     }
     const { source, target } = retiredWorktree(f);
@@ -259,7 +296,7 @@ it.each(["none", "source", "source-fence", "source-inode", "target", "target-pro
       renameSync(path, `${path}.old`); writeFileSync(path, bytes);
     }
     if (change === "target") appendFileSync(target, "changed");
-    if (["target-proof", "target-unprojected", "target-change-history", "target-cursor", "target-new-table"].includes(change)) {
+    if (["target-proof", "target-unprojected", "target-change-history", "target-cursor", "target-new-table", "target-trigger", "target-index", "target-extra-proof", "target-fts", "target-ledger-schema", "target-ledger-index", "target-expected-index"].includes(change)) {
       const db = openDb(target, { fileMustExist: true });
       try {
         if (change === "target-proof") db.prepare("UPDATE roam_ledger_upgrade SET proof='{}' WHERE k=?").run('["store"]');
@@ -267,6 +304,13 @@ it.each(["none", "source", "source-fence", "source-inode", "target", "target-pro
         if (change === "target-change-history") expect(db.prepare("UPDATE roam_changes SET body_json='{}' WHERE seq=(SELECT min(seq) FROM roam_changes)").run().changes).toBe(1);
         if (change === "target-cursor") expect(db.prepare("UPDATE roam_cursors SET last_seq=last_seq+1 WHERE peer_machine='' AND peer_stream LIKE 'spider-local:context-cutover-source:%'").run().changes).toBe(1);
         if (change === "target-new-table") db.exec("CREATE TABLE unrelated_after_upgrade(value TEXT)");
+        if (change === "target-trigger") db.exec("CREATE TRIGGER unproved_trigger AFTER UPDATE ON sessions BEGIN SELECT 1; END");
+        if (change === "target-index") db.exec("CREATE INDEX unproved_index ON sessions(name)");
+        if (change === "target-extra-proof") db.prepare("INSERT INTO roam_ledger_upgrade(k,proof) VALUES (?,?)").run('["rogue"]', '{}');
+        if (change === "target-fts") db.exec("INSERT INTO ledger_status_fts(headline) VALUES ('unproved')");
+        if (change === "target-ledger-schema") db.exec("ALTER TABLE ledger_work ADD COLUMN unrelated TEXT");
+        if (change === "target-ledger-index") db.exec("CREATE UNIQUE INDEX unproved_ledger_index ON ledger_work(goal)");
+        if (change === "target-expected-index") db.exec("DROP INDEX idx_run_events_run_id; CREATE INDEX idx_run_events_run_id ON run_events(id,run_id)");
       } finally { db.close(); }
     }
     if (change === "backup") {
@@ -497,15 +541,41 @@ it("upgrades a cutover copy with gaps in unprojected row identities", () => {
   finally { db.close(); }
 });
 
-it.each(["repo", "both"] as const)("resumes after the %s retired-copy targets commit first", completed => {
-  const f = roamingInput("first"), pair = retiredWorktree(f);
+it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-conversation", "repo-counter", "repo-generation", "repo-schema"] as const)("resumes after the %s retired-copy targets commit first", completed => {
+  const f = roamingInput("first");
+  if (completed.startsWith("repo-")) {
+    const db = openDb(f.sources[1].repos[0].path, { fileMustExist: true });
+    try { db.exec(`DROP TABLE IF EXISTS conversation_fts; DROP TABLE IF EXISTS conversation_progress;
+      DROP TABLE IF EXISTS conversation_lease; DROP TABLE IF EXISTS conversation_messages;
+      DROP TABLE IF EXISTS conversation_sessions; DROP TABLE IF EXISTS conversation_meta`);
+      if (completed === "repo-old-content") db.exec(`${CONVERSATIONS_SCHEMA}
+        INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('old',3,'now');
+        INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,text)
+          VALUES (5,'key','old','now','entry',0,'user','old message');
+        DROP TABLE conversation_fts; DROP TABLE conversation_meta`);
+    } finally { db.close(); }
+  }
+  const pair = retiredWorktree(f);
   const { plan, apply, manifest, output } = fixture("first", f);
   const sourceBytes = [readFileSync(pair.source), readFileSync(pair.repo.source)], planned = plan();
   expect(planned.code, planned.err).toBe(0);
   const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
-  const paths = completed === "repo" ? [pair.repo.target] : [pair.target, pair.repo.target];
+  const paths = completed === "global" ? [join(f.sources[1].globalRoot, "spider.db")]
+    : completed.startsWith("repo") ? [pair.repo.target] : [pair.target, pair.repo.target];
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
   upgradeLocal(files.filter(file => paths.includes(file.inventory.file.path)), HUB);
+  if (completed === "repo-conversation" || completed === "repo-counter" || completed === "repo-generation" || completed === "repo-schema") {
+    const db = openDb(pair.repo.target, { fileMustExist: true });
+    try {
+      if (completed === "repo-conversation") db.exec("INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('unproved',1,'now')");
+      else if (completed === "repo-counter") db.exec("UPDATE conversation_meta SET next_seq=next_seq+1");
+      else if (completed === "repo-generation") db.exec("UPDATE conversation_meta SET generation='00000000000000000000000000000000'");
+      else db.exec("ALTER TABLE conversation_sessions ADD COLUMN unrelated TEXT");
+    } finally { db.close(); }
+    expect(apply(planned.out).code).not.toBe(0);
+    expect(readFileSync(pair.target).readUInt32BE(60)).toBe(14);
+    return;
+  }
   const result = apply(planned.out);
   expect(result.code, result.err).toBe(0);
   expect(readFileSync(pair.source).equals(sourceBytes[0])).toBe(true);
@@ -687,6 +757,60 @@ async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" 
   }
   return f;
 }
+
+it.each(["direct", "partial", "extra-ledger", "extra-fts"] as const)("applies a retired-copy target with a seeded moved home: %s", async mode => {
+  const f = await movedInput("moved"), local = f.sources[1], project = local.projects[0].project;
+  const global = openDb(join(local.globalRoot, "spider.db"), { fileMustExist: true });
+  const pairs: { source: string; target: string }[] = [];
+  try {
+    for (const [target, scope] of [[local.projects[0].path, "worktree"], [local.repos[0].path, "repo"]] as const) {
+      const source = join(project, ".spider", scope === "worktree" ? "project.db" : "repo.db");
+      copyFileSync(target, source);
+      const native = lstatSync(source, { bigint: true }), linked = lstatSync(target, { bigint: true });
+      const targetDb = openDb(target, { fileMustExist: true });
+      const { key, stream } = targetDb.prepare("SELECT store_key AS key,stream_id AS stream FROM roam_meta WHERE id=1").get() as { key: string; stream: string };
+      try { writeLocal(targetDb, "context-cutover-source", key, { source: { key, file: source, machineId: BOX, streamId: stream,
+        storage: "native", dev: String(native.dev), ino: String(native.ino) }, sha256: "a".repeat(64) }); }
+      finally { targetDb.close(); }
+      const sourceDb = openDb(source, { fileMustExist: true });
+      try { fenceReplicaForMapping(sourceDb, key, { file: target, device: String(linked.dev), inode: String(linked.ino), clearOnCancel: false }); }
+      finally { sourceDb.close(); }
+      writeLocal(global, "mapping-redirect", key, target);
+      if (scope === "worktree") local.additional.push({ path: source, scope, project });
+      else local.repos.push({ path: source, project });
+      pairs.push({ source, target });
+    }
+    global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,?,?,1,1)")
+      .run(project, project, "fixture-repo", pairs[0].source);
+  } finally { global.close(); }
+  for (const pair of pairs) openDb(pair.target, { fileMustExist: true }).close();
+  const { plan, apply, manifest, output } = fixture("first", f, undefined, 2, undefined, false, true);
+  const before = readFileSync(pairs[0].source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  const active = files.find(file => file.inventory.file.path === pairs[0].target)!;
+  expect(active.roots.some(root => root.kind === "home")).toBe(true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", local.globalRoot);
+  if (mode !== "direct") upgradeLocal([active], HUB);
+  if (mode === "extra-ledger" || mode === "extra-fts") {
+    const db = openDb(pairs[0].target, { fileMustExist: true });
+    try {
+      if (mode === "extra-ledger") db.prepare("INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,?,1,2)").run(WORK_KEY, "unrelated");
+      else db.exec("DELETE FROM ledger_work_fts WHERE rowid=(SELECT rowid FROM ledger_work LIMIT 1)");
+    } finally { db.close(); }
+  }
+  const result = apply(planned.out);
+  if (mode === "extra-ledger" || mode === "extra-fts") {
+    expect(result.code).not.toBe(0);
+    expect(readFileSync(pairs[0].source).equals(before)).toBe(true);
+    return;
+  }
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(pairs[0].source).equals(before)).toBe(true);
+  const db = openDb(pairs[0].target, { fileMustExist: true });
+  try { expect(db.prepare("SELECT goal FROM ledger_work").all()).toEqual([{ goal: "From second home" }]); }
+  finally { db.close(); }
+});
 
 it("collects a checkpoint saved with fractional elapsed time", async () => {
   const f = await movedInput("returned", "timing"), hub = f.sources[0];

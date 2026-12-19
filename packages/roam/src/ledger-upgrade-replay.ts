@@ -3,8 +3,11 @@ import { join } from "node:path";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { evidenceDigest, type Owner, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
+import { retiredNativeCopy } from "@spider/db-core/roam/upgrade-input";
 import type { Sha } from "@spider/db-core/roam/upgrade-contracts";
-import type { InventoryBundle, Manifest, UpgradePlan } from "./ledger-upgrade-contracts";
+import type { InventoryBundle, Manifest, ManifestPart, UpgradePlan } from "./ledger-upgrade-contracts";
+
+export type RetiredCopy = { machine: string; source: ManifestPart["files"][number]; target: ManifestPart["files"][number] };
 
 /** The generation commits to all machine, configuration and route observations.
  * Each machine verifies its own configuration bytes again before writing. */
@@ -37,7 +40,7 @@ export function checkedPlan(bundle: InventoryBundle, releaseDigest: Sha, limit: 
 }
 
 /** Replay the strict parser's findings, never a decision deserialized from a plan. */
-export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>): ReplayedCut {
+export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>): { facts: ReplayedCut; context: RetiredCopy[] } {
   if (!manifest.evidence) throw new Error("Missing verified inventory");
   const { bundle, plan, verdicts } = manifest.evidence;
   if (manifest.resolutions.length || plan.resolutions.length || bundle.resolutions.length) throw new UnsupportedResolutions();
@@ -49,6 +52,7 @@ export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>):
   const writers = bundle.parts.map(part => part.content.machine);
   const pins: ReplayedCut["pins"][number][] = [], placements: ReplayedCut["placements"][number][] = [];
   const owners: Owner[] = [], missing: Owner[] = [], backup: Sha[] = [];
+  const context: RetiredCopy[] = [];
   for (const { content: part, sha256 } of bundle.parts) {
     if (part.errors.length || part.machineDirectory.kind !== "present" || !part.catalog || !part.journal ||
         part.sources.machine !== part.machine) throw new Error("Incomplete collector evidence");
@@ -56,6 +60,15 @@ export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>):
     for (const file of part.files) {
       const input = file.inventory, project = input?.storeKey;
       const named = (ref: { part: string; file: string }) => ref.part === sha256 && ref.file === file.path;
+      if (retiredNativeCopy(part, file)) {
+        const link = part.catalog!.tables.roam_store_links!.rows.find(row => row.store_key === project)!;
+        const target = part.files.find(candidate => candidate.path === link.file)!;
+        if (!bundle.stores.some(named) || !bundle.holders.some(holder => holder.key === project && holder.parts.includes(sha256))) {
+          throw new Error("Unlisted retired source");
+        }
+        context.push({ machine, source: file, target });
+        continue;
+      }
       if (file.kind !== "present" || file.errors.length || !input || !project || !input.stream || input.version !== 14 ||
           !bundle.stores.some(named) || !bundle.writers.some(named) ||
           !bundle.holders.some(holder => holder.key === project && holder.parts.includes(sha256))) {
@@ -93,6 +106,6 @@ export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>):
       }
     }
   }
-  return { hub, release: plan.releaseDigest, limit: plan.limit, generation, writers, observed: writers, owners, missing,
-    pins, placements, backup, operations: [], readDeparture: readDepartures(bundle.parts.map(part => part.content), pending) };
+  return { facts: { hub, release: plan.releaseDigest, limit: plan.limit, generation, writers, observed: writers, owners, missing,
+    pins, placements, backup, operations: [], readDeparture: readDepartures(bundle.parts.map(part => part.content), pending) }, context };
 }

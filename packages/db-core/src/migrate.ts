@@ -9,7 +9,7 @@ import { loadMachineIdentity } from "./roam/machine";
 import { indexPresent, validateRoamLayout } from "./roam/layout";
 import { addRoamSchema, addRoamSchemaV15 } from "./roam/schema";
 import { migrateHomeV0 } from "./roam/home-v0-migration";
-import { confirmNativeReadback, resumeNativeReadback, installCheckedProof, saveBinding, assertCheckedTransaction, assertConvertibleInput, beginCheckedProof, assertStartupUpgradeSafe, installInitialUpgrade, readBinding, readUpgrade } from "./roam/upgrade-state";
+import { checkedConversationGeneration, confirmNativeReadback, resumeNativeReadback, installCheckedProof, saveBinding, assertCheckedTransaction, assertConvertibleInput, beginCheckedProof, assertStartupUpgradeSafe, installInitialUpgrade, readBinding, readUpgrade } from "./roam/upgrade-state";
 import type { CheckedFile, Sha } from "./roam/upgrade-contracts";
 import type { MachineId } from "./roam/types";
 
@@ -384,7 +384,12 @@ export function migrate(
           if (v === 14) addRoamSchema(db, actualScope, machineId);
           if (v === 15) {
             if (actualScope === "worktree") ensureDecisionsSchema(db);
-            if (actualScope === "repo") db.exec(CONVERSATIONS_SCHEMA);
+            if (actualScope === "repo") {
+              const hasMeta = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_meta'").get();
+              const hadGeneration = hasMeta && !!db.prepare("SELECT 1 FROM conversation_meta WHERE id=1").get();
+              db.exec(CONVERSATIONS_SCHEMA);
+              if (checked && !hadGeneration) db.prepare("UPDATE conversation_meta SET generation=? WHERE id=1").run(checkedConversationGeneration(checked));
+            }
             const upgradeOptions = { from: current === 14 || hadRoamSchema ? "v14" as const : "pre14" as const,
               projectKey: options?.projectKey, ...(checked ? { upgrade: checked } : {}) };
             if (checked) beginCheckedProof(db);

@@ -7,7 +7,7 @@ import { verifyV14Archive } from "./v14-archive.ts";
 
 const [archive, caseRoot, mode, delivery] = process.argv.slice(2);
 verifyV14Archive(archive, "LEDGER_V14_SOURCE", 118, "6ed992e61792ff2b1f534ef02f0d069122d3db34e6d19ef95a9c9ff900f4d89c");
-if (mode !== "probe" && mode !== "exchange" && mode !== "history") throw new Error(`Unknown fixture mode: ${mode}`);
+if (mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory") throw new Error(`Unknown fixture mode: ${mode}`);
 if (!caseRoot || !isAbsolute(caseRoot)) throw new Error("An absolute case root is required");
 if (mode === "probe") {
   const file = join(caseRoot, "probe.db");
@@ -132,6 +132,14 @@ if (mode === "probe") {
       assert.equal(applyBatch(source, valid, options).applyMs, null);
       assert.equal(cursor(source, box, targetStream), expected);
       assert.equal(head(source), sourceHead);
+      if (mode === "memory" && kind === "global") {
+        target.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','Shared note',4)").run("c".repeat(32));
+        const upload = await exportBatch(target, { after: expected, targetBytes: 65536, batchId: "memory", relayRefs: true }, { encode: (_, body) => body });
+        const changes = await validateBatch(upload, { storeKey, senderMachine: box, senderStream: targetStream, now: Date.now(), peerToHub: true });
+        assert.equal(applyBatch(source, changes, options).through, expected + 1);
+        await forward(expected, "memory", expected + 1);
+        assert.equal(source.prepare("SELECT content FROM global_memory").pluck().get(), "Shared note");
+      }
       for (const entry of files.slice(-2)) entry.reverseBefore = reverseBefore;
     } finally { source?.close(); target?.close(); }
   }

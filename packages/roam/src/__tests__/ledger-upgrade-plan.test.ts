@@ -30,13 +30,17 @@ function temporaryRelease(control: string) {
   return pkg;
 }
 
-function fixture() {
-  const f = roamingInput("first"), pkg = temporaryRelease(f.control);
+function fixture(mode: "first" | "memory" = "first") {
+  const f = roamingInput(mode), pkg = temporaryRelease(f.control);
   const cohort = "joined";
   const parts = f.sources.map(source => {
     chmodSync(join(source.globalRoot, "roam"), 0o700);
     const repo = openDb(source.repos[0].path, { fileMustExist: true });
-    try { repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1"); } finally { repo.close(); }
+    try {
+      if (mode === "memory") repo.prepare("INSERT INTO memory(uuid,category,content,created_at,machine_id) VALUES (?,'insight','Local note',2,?)")
+        .run((source.machine === HUB ? "d" : "e").repeat(32), source.machine);
+      repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
+    } finally { repo.close(); }
     const content = collectOffline(source, { cohort, scratchRoot: f.control });
     expect(content.errors).toEqual([]);
     expect(content.files.flatMap(file => file.errors)).toEqual([]);
@@ -48,7 +52,7 @@ function fixture() {
   const manifest = join(f.control, "bundle.json"), output = join(f.control, "plan.json");
   writeFileSync(manifest, canonicalScopedJson(bundle), { mode: 0o600 });
   const inspection = inspectBundleFile(manifest);
-  expect(inspection.verdicts.filter(v => v.candidate)).toHaveLength(2);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
   const local = f.sources[0], global = join(local.globalRoot, "spider.db");
   vi.stubEnv("SPIDER_GLOBAL_ROOT", local.globalRoot);
   const run = (...args: string[]) => {
@@ -60,6 +64,29 @@ function fixture() {
   const apply = (digest: string) => run("apply", "--manifest", manifest, "--plan", output, "--cohort", cohort, "--confirm", digest);
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
+
+it("converts open work without changing peer memory, its history or local repo memory", () => {
+  const { plan, apply, global, local, f } = fixture("memory");
+  const snapshot = (schema: number) => {
+    const db = openDb(global, { fileMustExist: true }), repo = openDb(local.repos[0].path, { fileMustExist: true });
+    try {
+      expect([db.pragma("user_version"), repo.pragma("user_version")]).toEqual([schema, schema]);
+      return { global: db.prepare("SELECT * FROM global_memory").all(), repo: repo.prepare("SELECT * FROM memory").all(),
+        history: db.prepare("SELECT * FROM roam_changes WHERE entity='global_memory'").all(),
+        versions: db.prepare("SELECT * FROM roam_versions WHERE entity='global_memory'").all() };
+    } finally { db.close(); repo.close(); }
+  };
+  const before = snapshot(14);
+  expect(before).toMatchObject({ global: [{ content: "Shared note" }], repo: [{ content: "Local note", machine_id: HUB }],
+    history: [{ origin_machine: BOX }], versions: [{ origin_machine: BOX }] });
+  const result = plan();
+  expect(result.code, result.err).toBe(0);
+  const applied = apply(result.out);
+  expect(applied.code, applied.err).toBe(0);
+  expect(snapshot(15)).toEqual(before);
+  const work = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(work.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(1); } finally { work.close(); }
+});
 
 it("confirms the separate plan, never a bundle digest, and refuses stale fields before backups", () => {
   const { plan, apply, pkg, output, global, local, inspection, run, manifest } = fixture();

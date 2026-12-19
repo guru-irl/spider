@@ -1028,6 +1028,8 @@ function explainOriginals(e: CohortEvidence, files: { origin: ReplayOrigin; file
       if (originals.length !== 1) throw new Error("Original change writer is not named");
       const rows = replayRows(originals[0].file, "roam_changes").filter(item => item.change_id === row.change_id);
       if (rows.length !== 1 || scopedChangeDigest(evidenceChange(rows[0], key!)) !== digest) throw new Error("Original change history disagrees");
+      // Memory has no session owner. A named peer can originate it, but must still prove the exact change above.
+      if (file.scope === "global" && change.entity === "global_memory" && change.writerSession === null && change.writerEpoch === null) continue;
       if (file.scope === "worktree" && change.clock.machine !== home || file.scope === "global" && change.clock.machine !== hub) {
         throw new Error("Foreign contribution needs reconciliation");
       }
@@ -1216,8 +1218,6 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
     if (owner.content.errors.length || candidate.kind !== "present" || candidate.errors.length || !candidate.inventory ||
         candidate.scope === "unknown" || !completeHistoryInventory(candidate.inventory, candidate.scope, owner.content.machine) ||
         candidate.inventory.file.path !== candidate.path) throw new Error("Incomplete holder evidence");
-    if (candidate.scope === "repo" && replayRows(candidate, "memory").length ||
-        candidate.scope === "global" && replayRows(candidate, "global_memory").length) throw new Error("Unproved memory origin");
   }
   const hubMember = members.find(member => member.origin.sha256 === hub[0].sha256);
   if (!hubMember) throw new Error("Hub is not a holder");

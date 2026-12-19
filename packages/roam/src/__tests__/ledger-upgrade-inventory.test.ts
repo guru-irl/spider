@@ -895,6 +895,16 @@ it("holds a native candidate when its discovered repo is omitted from the cohort
   expect(home!.unresolved.length).toBeGreaterThan(0);
 });
 
+it("holds a peer memory relay when its original change is missing", async () => {
+  const f = roamingInput("memory"), peer = openDb(join(f.sources[1].globalRoot, "spider.db"), { fileMustExist: true });
+  try { expect(peer.prepare("DELETE FROM roam_changes WHERE entity='global_memory'").run().changes).toBe(1); }
+  finally { peer.close(); }
+  const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
+  expect(result.verdicts.find(item => item.file === f.workFiles[0])).toMatchObject({
+    candidate: false, unresolved: ["Original change history disagrees"],
+  });
+});
+
 it("holds a receipt whose named writer has lost an original history slot", async () => {
   const f = roamingInput("first");
   const source = openDb(f.workFiles[1], { fileMustExist: true });

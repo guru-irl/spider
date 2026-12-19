@@ -6,7 +6,7 @@ import { openDbReadOnly, type Db } from '@spider/db-core';
 import { readLocal } from '@spider/db-core/roam/local-state';
 import { readManagedHome } from '../../../roam/src/relocate/home.js';
 import { readCachedSessionStatus } from '../../../roam/src/relocate/session-stop-store.js';
-import type { SessionId } from '../../../roam/src/relocate/types.js';
+import type { RelocateHome, SessionId } from '../../../roam/src/relocate/types.js';
 import type { ModeRecord, Proof } from '../../../roam/src/relocate/local-records.js';
 import type { PeerState } from '../../../roam/src/peer-state.js';
 import type { PeerObservation } from '../../../roam/src/diagnostics.js';
@@ -62,7 +62,14 @@ export function reopenDeadline(error: HarnessError, stop?: StopSources): Error {
   return new Error(`${message}. Stop evidence: ${JSON.stringify(snapshot)}`, { cause: error });
 }
 
-function describeProof(proof?: { home: { epoch: number } | null; observedAt: number | null; evidence: StopObservation['evidence'] }) {
+type ProofView = { epoch: number | undefined; observedAt: number | null; kind: string | null; reason?: string; blockers?: string[] };
+type HubView = { home: RelocateHome | null; status: unknown; reason: unknown; observedAt: unknown; observation: ProofView;
+  ledger: string | undefined | 'unavailable'; pending: string[];
+  sync: { observedAt: unknown; lastSyncAt: unknown; connected: unknown; failure: unknown } | undefined };
+type BoxView = { home: RelocateHome | null; modeEpoch: number | undefined; proof: ProofView };
+type SampleState = { alive: boolean | 'unavailable'; hub: HubView | 'unavailable'; box: BoxView | 'unavailable' };
+
+function describeProof(proof?: { home: { epoch: number } | null; observedAt: number | null; evidence: StopObservation['evidence'] }): ProofView {
   const evidence = proof?.evidence;
   return { epoch: proof?.home?.epoch, observedAt: proof?.observedAt ?? null, kind: evidence?.kind ?? null,
     ...(evidence?.kind === 'pending' && { reason: evidence.reason,
@@ -71,7 +78,7 @@ function describeProof(proof?: { home: { epoch: number } | null; observedAt: num
 
 // No CLI calls, sync requests or lock waits. The cached display collapses several
 // pending reasons, so retain the observation that produced it as well.
-function sampleState(hub: string, box: { root: string; id: string }, session: SessionId, alive: () => boolean, at: number) {
+function sampleState(hub: string, box: { root: string; id: string }, session: SessionId, alive: () => boolean, at: number): SampleState {
   return {
     alive: diagnostic(alive),
     hub: diagnostic(() => catalog(hub, db => db.raw.transaction(() => {
@@ -98,7 +105,7 @@ function sampleState(hub: string, box: { root: string; id: string }, session: Se
   };
 }
 
-type Sample = { at: number; state: ReturnType<typeof sampleState> };
+type Sample = { at: number; state: SampleState };
 export function stopSample(hub: string, box: { root: string; id: string }, id: string, alive: () => boolean): Sample {
   const at = Date.now();
   return { at, state: sampleState(hub, box, id as SessionId, alive, at) };

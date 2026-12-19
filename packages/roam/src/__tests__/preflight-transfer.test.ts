@@ -10,11 +10,13 @@ const peer: Peer = { machineId: machine, alias: "peer.invalid", node: "/bin/node
   cli: "/app/cli", core: "/app/core", globalRoot: "/app/root" };
 const scratchRoot = "/fixture/scratch";
 const slot: ProbeSlot = { machine, run, directory: "/fixture/scratch/reserved" };
+const verifiedRoute = { async resolve() { return machine; } };
 
 it("returns provisional evidence for an exact binary round trip", async () => {
   const files = new Map<string, Buffer>();
   const writes: { path: string; bytes: Buffer }[] = [];
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put(path, bytes) { writes.push({ path, bytes: Buffer.from(bytes) }); files.set(path, Buffer.from(bytes)); },
     async read(path) { const bytes = files.get(path); if (!bytes) throw new Error("missing"); return Buffer.from(bytes); },
     async remove(path) { return files.delete(path); },
@@ -33,6 +35,7 @@ it("returns provisional evidence for an exact binary round trip", async () => {
 it("rejects a file route that changes one byte", async () => {
   let stored = Buffer.alloc(0);
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put(_path, bytes) { stored = Buffer.from(bytes); },
     async read() { const changed = Buffer.from(stored); changed[0] ^= 0xff; return changed; },
     async remove() { return true; },
@@ -44,6 +47,7 @@ it("rejects a file route that changes one byte", async () => {
 it("rejects a reply longer than the nonce", async () => {
   let stored = Buffer.alloc(0);
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put(_path, bytes) { stored = Buffer.from(bytes); },
     async read() { return Buffer.concat([stored, Buffer.from([0])]); },
     async remove() { return true; },
@@ -55,6 +59,7 @@ it("retains the validated slot binding if the caller changes its object", async 
   let stored = Buffer.alloc(0);
   const mutable = { ...slot };
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put(_path, bytes) { stored = Buffer.from(bytes); mutable.run = machine; mutable.directory = "/outside"; },
     async read() { return stored; },
     async remove() { return true; },
@@ -66,6 +71,7 @@ it("retains the validated slot binding if the caller changes its object", async 
 it("rejects a truncated nonce and still attempts cleanup", async () => {
   let stored = Buffer.alloc(0), removals = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put(_path, bytes) { stored = Buffer.from(bytes); },
     async read() { return stored.subarray(0, stored.length - 1); },
     async remove() { removals++; return true; },
@@ -79,6 +85,7 @@ it("rejects a truncated nonce and still attempts cleanup", async () => {
 it("holds on a stale read handle without exposing its error", async () => {
   let writes = 0, removals = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put() { writes++; },
     async read() { throw new Error("/private/detail\nforged"); },
     async remove() { removals++; return true; },
@@ -92,6 +99,7 @@ it("holds on a stale read handle without exposing its error", async () => {
 it.each(["refused", "failed"] as const)("keeps cleanup pending when removal is %s", async failure => {
   let stored = Buffer.alloc(0), removals = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put(_path, bytes) { stored = Buffer.from(bytes); },
     async read() { return Buffer.from(stored); },
     async remove() { removals++; if (failure === "failed") throw new Error("/private/detail"); return false; },
@@ -104,6 +112,7 @@ it.each(["refused", "failed"] as const)("keeps cleanup pending when removal is %
 it("does not write when the reserved slot belongs to another machine", async () => {
   let writes = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put() { writes++; },
     async read() { return Buffer.alloc(0); },
     async remove() { return true; },
@@ -117,6 +126,7 @@ it("does not retry a write after delivery when its reply is lost", async () => {
   let writes = 0, reads = 0, removals = 0;
   let delivered = Buffer.alloc(0);
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put(_path, bytes) { writes++; delivered = Buffer.from(bytes); throw new Error("/private/detail"); },
     async read() { reads++; return delivered; },
     async remove() { removals++; return true; },
@@ -135,6 +145,7 @@ it("times out an unresolved write and leaves cleanup pending", async () => {
   const gate = new Promise<void>(resolve => { release = resolve; });
   let writes = 0, removals = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put() { writes++; await gate; },
     async read() { return Buffer.alloc(0); },
     async remove() { removals++; return true; },
@@ -154,6 +165,7 @@ it("returns pending cleanup if the removal reply never arrives", async () => {
   const gate = new Promise<boolean>(resolve => { release = () => resolve(true); });
   let stored = Buffer.alloc(0), removals = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put(_path, bytes) { stored = Buffer.from(bytes); },
     async read() { return Buffer.from(stored); },
     async remove() { removals++; return gate; },
@@ -173,6 +185,7 @@ it("holds without writing if secure nonce generation fails", async () => {
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   let writes = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put() { writes++; },
     async read() { return Buffer.alloc(0); },
     async remove() { return true; },
@@ -185,6 +198,7 @@ it("holds without writing if secure nonce generation fails", async () => {
 it("rejects malformed matching machine and run identifiers", async () => {
   let writes = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put() { writes++; },
     async read() { return Buffer.alloc(0); },
     async remove() { return true; },
@@ -210,11 +224,87 @@ it.each([
 ])("does not write to an unsafe reservation: %s", async directory => {
   let writes = 0;
   const route: ProbeFileRoute = {
+    ...verifiedRoute,
     async put() { writes++; },
     async read() { return Buffer.alloc(0); },
     async remove() { return true; },
   };
   expect(await probeTransfer(route, peer, { ...slot, directory }, scratchRoot))
     .toEqual({ ok: false, reason: "transfer-slot" });
+  expect(writes).toBe(0);
+});
+
+
+it("refuses a route resolved to another machine without writing", async () => {
+  let stored = Buffer.alloc(0), writes = 0, removals = 0;
+  const route = {
+    async resolve() { return run; },
+    async put(_path: string, bytes: Buffer) { writes++; stored = Buffer.from(bytes); },
+    async read() { return stored; },
+    async remove() { removals++; return true; },
+  };
+  expect(await probeTransfer(route, peer, slot, scratchRoot))
+    .toEqual({ ok: false, reason: "transfer-route" });
+  expect([writes, removals]).toEqual([0, 0]);
+});
+
+it.each(["unknown", "failed"] as const)("refuses an %s route identity before writing", async state => {
+  let writes = 0, removals = 0;
+  const route = {
+    async resolve() { if (state === "failed") throw new Error("/private/detail"); return null; },
+    async put() { writes++; },
+    async read() { return Buffer.alloc(0); },
+    async remove() { removals++; return true; },
+  };
+  expect(await probeTransfer(route, peer, slot, scratchRoot))
+    .toEqual({ ok: false, reason: "transfer-route" });
+  expect([writes, removals]).toEqual([0, 0]);
+});
+
+it.each(["changed", "unknown", "failed"] as const)("holds cleanup if the route identity is %s after reading", async state => {
+  let stored = Buffer.alloc(0), identity: string | null = machine, removals = 0;
+  let fail = false;
+  const route = {
+    async resolve() { if (fail) throw new Error("/private/detail"); return identity; },
+    async put(_path: string, bytes: Buffer) { stored = Buffer.from(bytes); },
+    async read() { identity = state === "changed" ? run : null; fail = state === "failed"; return stored; },
+    async remove() { removals++; return true; },
+  };
+  expect(await probeTransfer(route, peer, slot, scratchRoot)).toMatchObject({
+    ok: false, reason: "transfer-route", cleanup: { run, machine, removed: false },
+  });
+  expect(removals).toBe(0);
+});
+
+it("refuses an oversized read and requests the transport byte cap", async () => {
+  let stored = Buffer.alloc(0), requested: number | undefined;
+  const route = {
+    ...verifiedRoute,
+    async put(_path: string, bytes: Buffer) { stored = Buffer.from(bytes); },
+    async read(_path: string, maxBytes: number) { requested = maxBytes; return Buffer.concat([stored, Buffer.alloc(2)]); },
+    async remove() { return true; },
+  };
+  expect(await probeTransfer(route, peer, slot, scratchRoot)).toMatchObject({
+    ok: false, reason: "transfer-size", cleanup: { removed: true },
+  });
+  expect(requested).toBe(33);
+});
+
+it("times out an unknown route identity without writing", async () => {
+  vi.useFakeTimers();
+  let release!: () => void, writes = 0;
+  const gate = new Promise<string>(resolve => { release = () => resolve(machine); });
+  const route = {
+    async resolve() { return gate; },
+    async put() { writes++; },
+    async read() { return Buffer.alloc(0); },
+    async remove() { return true; },
+  };
+  const pending = probeTransfer(route, peer, slot, scratchRoot);
+  onTestFinished(async () => { release(); await pending; vi.useRealTimers(); });
+  let result: Awaited<typeof pending> | undefined;
+  void pending.then(value => { result = value; });
+  await vi.advanceTimersByTimeAsync(DEFAULT_LIMITS.fileMs);
+  expect(result).toEqual({ ok: false, reason: "transfer-route" });
   expect(writes).toBe(0);
 });

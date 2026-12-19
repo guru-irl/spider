@@ -73,7 +73,7 @@ export function nativeInput(hasTodo: boolean): FixtureInput {
 }
 
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
-export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false): FixtureInput {
+export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "globalOnlySynced" | "globalOnlyMissing" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
   if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
   const root = caseDirectory(), control = join(root, "control"), exchange = join(root, "exchange");
@@ -83,7 +83,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
   assert.equal(child.status, 0, child.stderr);
   const files = JSON.parse(child.stdout) as ArchiveFile[];
   const moving = ["moved", "mixed-runs", "boxMove", "returned", "undo-return", "late", "lateSession", "mixed", "undone", "revisit", "revisit-return"].includes(mode);
-  assert.equal(files.length, mode === "repoOnly" ? 9 : mode === "boxMove" ? 6 : moving ? 4 : mode === "globalOnly" ? 11 : 10);
+  assert.equal(files.length, mode === "repoOnly" ? 9 : mode === "boxMove" ? 6 : moving ? 4 : mode.startsWith("globalOnly") ? 11 : 10);
   const sources: SourceList[] = [], workFiles: string[] = [];
   for (const { machineId: machine } of files.filter(entry => entry.scope === "global")) {
     const sourceFile = (kind: string) => {
@@ -100,7 +100,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
     writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: true, role: machine === HUB ? "hub" : "box",
       machineId: machine, hubMachineId: HUB, peers: [], coreUnit: "fixture" }), { mode: 0o600 });
     openJournal(join(roam, "journal.db"));
-    if (mode === "globalOnly" && machine !== HUB && machine !== BOX) {
+    if (mode.startsWith("globalOnly") && machine !== HUB && machine !== BOX) {
       sources.push({ version: 1, machine, globalRoot, projects: [], repos: [], transcriptRoots: [], additional: [] });
       continue;
     }

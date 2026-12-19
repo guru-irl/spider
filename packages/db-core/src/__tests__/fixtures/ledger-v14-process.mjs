@@ -10,7 +10,8 @@ verifyV14Archive(archive, "LEDGER_V14_SOURCE", 118, "6ed992e61792ff2b1f534ef02f0
 const returning = ["returned", "undo-return", "revisit", "revisit-return", "late", "lateSession"].includes(mode);
 const betweenBoxes = mode === "boxMove";
 const moving = betweenBoxes || returning || mode === "moved" || mode === "mixed-runs" || mode === "mixed" || mode === "undone";
-if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && mode !== "globalOnly" && mode !== "repoOnly") throw new Error(`Unknown fixture mode: ${mode}`);
+const globalOnly = ["globalOnly", "globalOnlySynced", "globalOnlyMissing"].includes(mode);
+if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && !globalOnly && mode !== "repoOnly") throw new Error(`Unknown fixture mode: ${mode}`);
 if (!caseRoot || !isAbsolute(caseRoot)) throw new Error("An absolute case root is required");
 if (mode === "probe") {
   const file = join(caseRoot, "probe.db");
@@ -222,6 +223,7 @@ if (mode === "probe") {
       if (scope === "global") {
         source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,1,NULL,1,?,NULL)").run(hub, adoption ? null : "running");
         if (adoption) source.prepare("UPDATE session_homes SET state='running',destination=NULL,updated_at=1 WHERE session_id='parent'").run();
+        if (mode === "globalOnlyMissing") source.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','Hub note',3)").run("d".repeat(32));
         if (kind === "chain") {
           source.prepare(`UPDATE session_homes SET epoch=2, updated_at=2, state='moving',
             move_id='v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', destination=?`).run(box);
@@ -240,7 +242,7 @@ if (mode === "probe") {
         assert.equal(applyBatch(target, valid, options).through, through);
         assert.equal(applyBatch(target, valid, options).applyMs, null);
       };
-      const globalHead = (kind === "chain" ? 3 : 1) + Number(Boolean(adoption));
+      const globalHead = (kind === "chain" ? 3 : 1) + Number(Boolean(adoption)) + Number(mode === "globalOnlyMissing");
       await forward(0, "initial", scope === "global" ? globalHead : 2);
       const select = scope === "global" ? "SELECT * FROM session_homes" : "SELECT uuid,seq,text,done,created_at,updated_at FROM todos ORDER BY seq";
       assert.deepEqual(target.prepare(select).all(), source.prepare(select).all());
@@ -276,7 +278,7 @@ if (mode === "probe") {
       assert.equal(cursor(source, box, targetStream), expected);
       assert.equal(head(source), sourceHead);
       for (const entry of files.filter(file => file.mode === kind && file.machineId !== third)) entry.reverseBefore = reverseBefore;
-      if ((mode === "memory" || mode === "globalOnly") && kind === "global") {
+      if ((mode === "memory" || globalOnly) && kind === "global") {
         const senderMachine = mode === "memory" ? box : "33333333-3333-4333-8333-333333333333";
         if (senderMachine !== box) extra = make(senderMachine);
         const writer = extra ?? target, after = head(writer);
@@ -286,8 +288,12 @@ if (mode === "probe") {
         const changes = await validateBatch(upload, { storeKey, senderMachine, senderStream, now: Date.now(), peerToHub: true });
         assert.equal(applyBatch(source, changes, options).through, after + 1);
         await forward(expected, "memory", expected + 1);
-        if (mode === "globalOnly") await send(target, source, () => null);
-        assert.equal(source.prepare("SELECT content FROM global_memory").pluck().get(), "Shared note");
+        if (globalOnly) await send(target, source, () => null);
+        if (mode === "globalOnlySynced") {
+          await send(source, extra, () => null);
+          await send(extra, source, () => null);
+        }
+        assert.equal(source.prepare("SELECT content FROM global_memory WHERE uuid=?").pluck().get("c".repeat(32)), "Shared note");
       }
     } finally { source?.close(); target?.close(); extra?.close(); }
   }

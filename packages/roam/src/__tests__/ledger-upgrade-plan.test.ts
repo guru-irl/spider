@@ -16,6 +16,9 @@ import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
 import { readDepartures } from "../ledger-upgrade-moves";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
+import { checkedPlan } from "../ledger-upgrade-replay";
+import { checkDelivery as checkSyncDelivery, sealedThrough } from "../ledger-upgrade-sync";
+import type { InventoryBundle } from "../ledger-upgrade-contracts";
 import { openJournal } from "../journal";
 import { stageArtifact } from "../artifacts";
 import { DEFAULT_LIMITS } from "../contracts";
@@ -1192,6 +1195,79 @@ it.each(["missing upload receipt", "unproved partial download", "missing holder 
     expect(planned.code, planned.err).toBe(0);
     expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])).toThrow("Incomplete delivery");
   });
+
+it("holds an undelivered global-only peer at inspection, planning and confirmation", () => {
+  const f = roamingInput("globalOnly");
+  const { inspection, plan, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
+    candidate: false, unresolved: ["Global peer has not received the hub stream; sync before upgrade"],
+  });
+  expect(plan().code).not.toBe(0);
+  writeFileSync(output, "{}", { mode: 0o600 });
+  expect(() => confirmedManifest(manifest, output)).toThrow("Inventory contains a held file or dependency");
+});
+
+it("independently rejects undelivered global-only evidence at confirmation", () => {
+  const f = roamingInput("globalOnly");
+  const { inspection, manifest, pkg } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const bundle = JSON.parse(readFileSync(manifest, "utf8")) as InventoryBundle;
+  const plan = checkedPlan(bundle, releaseDigest(pkg), 65536, []);
+  // Model an erroneously permissive inspection to exercise the independent gate.
+  const verdicts = inspection.verdicts.map(v => v.scope === "worktree" && v.root ? {
+    ...v, classification: "roamed" as const, candidate: true, owner: { machine: HUB, epoch: 1 }, unresolved: [],
+  } : v);
+  const selected = { version: 1 as const, cohort: bundle.cohort, parts: bundle.parts.map(part => part.content),
+    writers: bundle.writers, stores: bundle.stores, holders: bundle.holders, resolutions: plan.resolutions,
+    evidence: { bundle, plan, verdicts } };
+  expect(() => confirmedFiles(selected, bundle.cohort, evidenceDigest(plan), [])).toThrow("Incomplete delivery");
+});
+
+it("holds when a global-only peer is missing hub memory and session homes", () => {
+  const f = roamingInput("globalOnlyMissing");
+  const peer = openDb(join(f.sources[2].globalRoot, "spider.db"), { fileMustExist: true });
+  const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  try {
+    expect(hub.prepare("SELECT count(*) FROM session_homes WHERE session_id='parent'").pluck().get()).toBe(1);
+    expect(peer.prepare("SELECT count(*) FROM session_homes WHERE session_id='parent'").pluck().get()).toBe(0);
+    expect(hub.prepare("SELECT count(*) FROM global_memory WHERE uuid=?").pluck().get("d".repeat(32))).toBe(1);
+    expect(peer.prepare("SELECT count(*) FROM global_memory WHERE uuid=?").pluck().get("d".repeat(32))).toBe(0);
+  } finally { peer.close(); hub.close(); }
+  const { inspection, plan } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({
+    candidate: false, unresolved: ["Global peer has not received the hub stream; sync before upgrade"],
+  });
+  expect(plan().code).not.toBe(0);
+});
+
+it("applies a synced global-only peer and proves both sealed prefixes ready", () => {
+  const f = roamingInput("globalOnlySynced"), third = f.sources[2];
+  const { plan, apply, parts, manifest, output } = fixture("first", f);
+  const hubInventory = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const peerInventory = parts[2].content.files.find(file => file.scope === "global")!.inventory!;
+  const hubCut = { machine: HUB, stream: hubInventory.stream!, through: hubInventory.head! };
+  const peerCut = { machine: third.machine, stream: peerInventory.stream!, through: peerInventory.head! };
+  expect(hubCut.through).toBeGreaterThan(0);
+  expect(peerCut.through).toBeGreaterThan(0);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const confirmed = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  expect(confirmed.some(file => file.inventory.file.instance === peerInventory.file.instance)).toBe(true);
+  const hubApply = apply(planned.out);
+  expect(hubApply.code, hubApply.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", third.globalRoot);
+  const peerApply = apply(planned.out);
+  expect(peerApply.code, peerApply.err).toBe(0);
+  const hub = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  const peer = openDb(join(third.globalRoot, "spider.db"), { fileMustExist: true });
+  try {
+    expect(hub.pragma("user_version")).toBe(15);
+    expect(peer.pragma("user_version")).toBe(15);
+    expect(sealedThrough(hub)).toBe(hubCut.through);
+    expect(sealedThrough(peer)).toBe(peerCut.through);
+    expect(() => checkSyncDelivery(peer, hubCut)).not.toThrow();
+    expect(() => checkSyncDelivery(hub, peerCut)).not.toThrow();
+  } finally { hub.close(); peer.close(); }
+});
 
 it("converts open work without changing peer memory, its history or local repo memory", () => {
   const { plan, apply, global, local, f } = fixture("memory");

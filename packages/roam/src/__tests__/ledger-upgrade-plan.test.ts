@@ -427,7 +427,7 @@ it.each([
   ["freeze", "Conflicting frozen membership"],
   ["different cuts", "Conflicting move checkpoint"], ["beyond head", "Move cut disagrees with history"],
   ["swapped stream", "Unbound participant store"], ["installed stream", "Unproved move arrival"],
-  ["no commit", "Conflicting move checkpoint"], ["undo", "Conflicting move participant role"], ["placement", "Move placement disagrees"],
+  ["no commit", "Conflicting move checkpoint"], ["undo", "Conflicting undo checkpoint"], ["placement", "Move placement disagrees"],
   ["unmatched", "Hub move record missing or pruned"], ["role", "Conflicting move participant role"],
   ["finalize", "Unproved move arrival"], ["outside", "Move placement disagrees"],
   ["receipt", "Incomplete move delivery"], ["gap", "Missing legacy stream"],
@@ -764,6 +764,34 @@ it("accepts a captured-only undo before the destination participates", async () 
   const { inspection, plan } = fixture("first", f, undefined, 0, box => {
     box.journal!.tables.roam_operation_actions!.rows.length = 0;
     box.journal!.tables.roam_operations!.rows.length = 0;
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => v.candidate)).toBe(true);
+  expect(plan().code).toBe(0);
+});
+
+it("accepts an empty destination operation before destination authorization", async () => {
+  const f = await movedInput("undone", "captured-only");
+  const { inspection, plan } = fixture("first", f, undefined, 0, box => {
+    box.journal!.tables.roam_operation_actions!.rows.length = 0;
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => v.candidate)).toBe(true);
+  expect(plan().code).toBe(0);
+});
+
+it("accepts an authorized transcript staged before the destination push completed", async () => {
+  const f = await movedInput("undone");
+  const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+    const rows = box.journal!.tables.roam_operation_actions!.rows;
+    rows.splice(rows.findIndex(row => row.action === "relocate-installed"), 1);
+    const last = hub.journal!.tables.roam_operation_actions!.rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+    const record = JSON.parse(String(last.result_json));
+    record.checkpoint.completed = steps.slice(0, 4);
+    record.checkpoint.installed = null;
+    last.result_json = JSON.stringify(record);
   }, false, false, true);
   const affected = inspection.verdicts.filter(v => v.root === "parent");
   expect(affected.length).toBeGreaterThan(0);

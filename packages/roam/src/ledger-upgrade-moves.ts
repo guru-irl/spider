@@ -106,6 +106,10 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
       });
     }
     const actions = ordered(hub);
+    const receiverLinks = actions.filter(row => row.action === "relocate-receiver-links");
+    const checkReceiverLinks = (links: unknown) => {
+      if (receiverLinks.some(row => !same(row.result.links, links))) throw new Error("Conflicting receiver links");
+    };
     const checkpoints = actions.filter(row => row.action === "relocate-checkpoint")
       .map(row => parseCheckpoint(row.result.checkpoint));
     const final = checkpoints.at(-1);
@@ -119,17 +123,18 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
           outcome.home.sessionId !== root || outcome.home.epoch !== plan.source.epoch + 2 || outcome.home.moveId !== moveId ||
           outcome.home.updatedAt !== plan.startedAt || outcome.moveId !== moveId || !("placement" in outcome) ||
           !same(outcome.placement, plan.sourcePlacement) || !("terminal" in outcome) || final.terminal !== outcome.terminal || !final.completed.includes("check") ||
-          destinationCuts?.length && (!cuts || !same(destinationCuts, cuts)) ||
+          final.completed.includes("commit-home") || destinationCuts?.length && (!cuts || !same(destinationCuts, cuts)) ||
           checkpoints.some((c, i) => !same(c.plan, plan) || i > 0 && checkpoints[i - 1].completed.length > c.completed.length ||
             c !== final && c.result || c.installed && !same(c.installed, installed) || c.captured && !same(c.captured, captured) ||
             c.destinationCuts?.length && !same(c.destinationCuts, destinationCuts))) throw new Error("Conflicting undo checkpoint");
       const wire = wireContextPlan(plan);
+      const destinationEngaged = receiverLinks.length > 0 || final.completed.includes("push-destination");
       for (const machine of new Set([hub, source, destination])) {
         const localPlan = machine === hub ? plan : wire;
         const expected = { machineId: hub, expectedEpoch: plan.source.epoch, kind: "relocate-v0", args: { plan: localPlan } };
         const operations = rows(machine, "roam_operations"), local = machine === hub ? actions : ordered(machine), op = operations[0];
         if (!operations.length && machine !== hub && !local.length) {
-          if (machine === source && captured || machine === destination && installed) throw new Error("Missing move participant");
+          if (machine === source && captured || machine === destination && (installed || destinationEngaged)) throw new Error("Missing move participant");
           continue;
         }
         if (operations.length !== 1 || op.kind !== expected.kind || op.machine_id !== hub || op.expected_epoch !== expected.expectedEpoch ||
@@ -152,10 +157,13 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
         if (!outgoing && !incoming) continue;
         const authorization = outgoing ? sources : arrivals;
         if (authorization.length > 1 || authorization.length && !same(authorization[0].result.plan, localPlan) ||
-            !authorization.length && (captures.length || installs.length)) throw new Error("Unbound participant plan");
+            !authorization.length && (captures.length || installs.length || incoming && (local.length || destinationEngaged))) {
+          throw new Error("Unbound participant plan");
+        }
         if (authorization.length) {
           const placement = outgoing ? plan.sourcePlacement : plan.destinationPlacement;
           const links = parseMoveStoreLinks(authorization[0].result.links, placement);
+          if (incoming) checkReceiverLinks(links);
           if (incoming && installed && (!installed.proof || !same(links, installedStoreLinks(installed.proof)))) throw new Error("Unproved move arrival");
           const files = parts.find(part => part.machine === machine)!.files;
           for (const [index, link] of links.entries()) {
@@ -212,6 +220,7 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
       if (authorization.length !== 1 || !same(authorization[0].result.plan, localPlan)) throw new Error("Unbound participant plan");
       const placement = outgoing ? plan.sourcePlacement : plan.destinationPlacement;
       const links = parseMoveStoreLinks(authorization[0].result.links, placement);
+      if (incoming) checkReceiverLinks(links);
       const files = parts.find(part => part.machine === machine)!.files;
       for (const [index, link] of links.entries()) {
         const file = files.find(file => file.path === link.file)?.inventory;

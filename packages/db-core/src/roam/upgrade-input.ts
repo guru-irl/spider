@@ -1396,6 +1396,8 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
     // A held root is independent only when every retained write and live row
     // for the identity names that same session. Deletes have no body, so they
     // and missing or conflicting identities continue to hold the store.
+    // This accepts the held session's writes without proving their owner. It is
+    // safe only for inspection: apply never reads a held session's writes.
     const identity = identities.get(canonicalScopedJson([change.entity, change.rowKey]));
     if (session !== root && change.op === "put" && identity?.safe && identity.seen &&
         isolatedHolds.has(canonicalScopedJson([session, key]))) return true;

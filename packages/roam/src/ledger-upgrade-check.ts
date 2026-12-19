@@ -101,7 +101,7 @@ export function confirmedFiles(bundle: Manifest, cohort: string, digest: string,
   const state = replay(bundle);
   const files = checkedCut(state.files, decisions(bundle, state), manifest, homes);
   // checkedCut replays every ordered departure before we accept any deferred box rows.
-  if (state.pending.size) throw new Error("Incomplete journal operation");
+  if (state.pending.size) throw new Error("Undischarged participant operation");
   verifyHomeEvidence(files, homes);
   return files;
 }

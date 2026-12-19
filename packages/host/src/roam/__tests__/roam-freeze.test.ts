@@ -2,6 +2,7 @@ import { fixtureIntercom } from "./intercom-move-fixture.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { readTranscript } from "@spider/context";
 import { inspectSession, stageSession } from "@spider/roam/session-file";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -122,6 +123,11 @@ it.each([
   const reopened = SessionManager.open(staged.file);
   expect(reopened.getLeafId()).toBe(staged.leaf);
   expect(reopened.buildContextEntries().map(entry => entry.id)).toEqual([...context, staged.leaf]);
+  // Transcript import reads full branch history, not Pi's compacted model context.
+  expect(readTranscript(staged.file).messages).toEqual([
+    { role: "user", text: "fixture" },
+    ...(later ? [{ role: "user", text: "Later message" }] : []),
+  ]);
   if (leaf !== "leaf-1") {
     expect(reopened.buildSessionContext().messages).toContainEqual(expect.objectContaining({ role: "compactionSummary", summary: "Saved summary" }));
   }
@@ -151,6 +157,8 @@ it.each([
   { name: "forward message boundary", tail: jsonLine(compact("compact", "leaf-1", "later")) + jsonLine(message("later", "compact")) },
   { name: "forward compaction boundary", tail: jsonLine(compact("compact", "leaf-1", "other")) + jsonLine(compact("other", "compact")) },
   { name: "null boundary", tail: jsonLine(compact("compact", "leaf-1", null)) },
+  { name: "numeric boundary", tail: jsonLine(compact("compact", "leaf-1", 42)) },
+  { name: "empty boundary", tail: jsonLine(compact("compact", "leaf-1", "")) },
   { name: "missing boundary", tail: jsonLine({ ...compact("compact", "leaf-1"), firstKeptEntryId: undefined }) },
   { name: "duplicate self-boundary ID", tail: jsonLine(compact("leaf-1", "leaf-1")) },
   { name: "invalid parent", tail: jsonLine(compact("compact", "missing")) },
@@ -162,6 +170,21 @@ it.each([
   await expect(freeze.freezeParticipant(f.operation, f.ports)).rejects.toThrow();
   expect(f.journal.read("freeze-1").some(row => row.action === "done")).toBe(false);
   expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["active", "active"]);
+}, 5000);
+
+it("retains an earlier compaction as a valid ancestor boundary", async () => {
+  const f = fixture();
+  appendFileSync(f.file, jsonLine(compact("first", "leaf-1", "leaf-1")) + jsonLine(compact("second", "first", "first")));
+  f.ports.inspect = async () => ({ blockers: [], file: f.file, cwd: f.first.root, leaf: "second", owner: null });
+  const ack = await freeze.freezeParticipant(f.operation, f.ports);
+  expect(await freeze.freezeParticipant(f.operation, f.ports)).toEqual(ack);
+  expect(await inspectSession(f.file, "session-1")).toMatchObject({ leaf: "second" });
+}, 5000);
+
+it("the transfer reader rejects a boundary on a different branch", async () => {
+  const f = fixture();
+  appendFileSync(f.file, jsonLine(compact("sibling", "leaf-1", "leaf-1")) + jsonLine(compact("other", "leaf-1", "sibling")));
+  await expect(inspectSession(f.file, "session-1")).rejects.toThrow(/invalid compaction boundary/i);
 }, 5000);
 
 it("refuses an incomplete discovered store roster without closing admission", async () => {

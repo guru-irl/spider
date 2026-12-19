@@ -91,8 +91,8 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
 
-async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string) {
-  const f = roamingInput(mode), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
+async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false) {
+  const f = roamingInput(mode, adopted), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
   if (problem?.startsWith("shared")) {
     const source = f.sources[0], project = source.projects[0].project, common = join(project, ".git");
     const repoFile = join(common, "spider", "repo.db");
@@ -363,6 +363,31 @@ it("holds a registered path that is neither native nor linked", async () => {
     { cohort: "joined", scratchRoot: f.control });
   expect(content.files.find(file => file.path === unrelated)?.errors.map(error => error.code)).toContain("repo-location-unproved");
   expect(content.files.some(file => file.path === join(source.projects[0].project, ".git", "spider", "repo.db"))).toBe(false);
+});
+
+it("converts an adopted legacy home that has not moved", () => {
+  const f = roamingInput("first", true);
+  const { inspection, plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  expect(originalChanges(global).filter(row => row.entity === "session_homes").map(row => [row.body?.state, row.body?.epoch]))
+    .toEqual([[null, 1], ["running", 1]]);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it("converts an adopted legacy home after its first move with a zero preflight timestamp", async () => {
+  const f = await movedInput("moved", "initial-zero", true);
+  const { inspection, plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  expect(originalChanges(global).filter(row => row.entity === "session_homes").map(row => [row.body?.state, row.body?.epoch]))
+    .toEqual([[null, 1], ["running", 1], ["moving", 2], ["running", 3]]);
+  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).toBe(0);
 });
 
 it("accepts the zero timestamp saved by first-home preflight", async () => {

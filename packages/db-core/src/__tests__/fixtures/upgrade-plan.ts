@@ -73,12 +73,12 @@ export function nativeInput(hasTodo: boolean): FixtureInput {
 }
 
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
-export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return"): FixtureInput {
+export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
   if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
   const root = caseDirectory(), control = join(root, "control"), exchange = join(root, "exchange");
   mkdirSync(control); mkdirSync(exchange);
-  const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, ["first", "empty", "unhomed"].includes(mode) ? "exchange" : mode, "presync"], { encoding: "utf8" });
+  const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, ["first", "empty", "unhomed"].includes(mode) ? "exchange" : mode, "presync", ...(adopted ? ["adopted"] : [])], { encoding: "utf8" });
   if (child.error) throw child.error;
   assert.equal(child.status, 0, child.stderr);
   const files = JSON.parse(child.stdout) as ArchiveFile[];

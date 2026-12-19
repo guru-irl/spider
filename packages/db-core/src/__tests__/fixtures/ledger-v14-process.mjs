@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyV14Archive } from "./v14-archive.ts";
 
-const [archive, caseRoot, mode, delivery] = process.argv.slice(2);
+const [archive, caseRoot, mode, delivery, adoption] = process.argv.slice(2);
 verifyV14Archive(archive, "LEDGER_V14_SOURCE", 118, "6ed992e61792ff2b1f534ef02f0d069122d3db34e6d19ef95a9c9ff900f4d89c");
 const returning = ["returned", "revisit", "revisit-return", "late", "lateSession"].includes(mode);
 const betweenBoxes = mode === "boxMove";
@@ -124,7 +124,8 @@ if (mode === "probe") {
           }
         };
         if (scope === "global") {
-          source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,1,NULL,1,'running',NULL)").run(first);
+          source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,1,NULL,1,?,NULL)").run(first, adoption ? null : "running");
+          if (adoption) source.prepare("UPDATE session_homes SET state='running',destination=NULL,updated_at=1 WHERE session_id='parent'").run();
           const move = (epoch, id, destination) => {
             source.prepare("UPDATE session_homes SET epoch=?, updated_at=?, state='moving',move_id=?, destination=?").run(epoch, epoch, id, destination);
             source.prepare("UPDATE session_homes SET epoch=?, state='running', machine_id=?, destination=NULL").run(epoch + 1, destination);
@@ -210,7 +211,8 @@ if (mode === "probe") {
         continue;
       }
       if (scope === "global") {
-        source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,1,NULL,1,'running',NULL)").run(hub);
+        source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,1,NULL,1,?,NULL)").run(hub, adoption ? null : "running");
+        if (adoption) source.prepare("UPDATE session_homes SET state='running',destination=NULL,updated_at=1 WHERE session_id='parent'").run();
         if (kind === "chain") {
           source.prepare(`UPDATE session_homes SET epoch=2, updated_at=2, state='moving',
             move_id='v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', destination=?`).run(box);
@@ -229,7 +231,7 @@ if (mode === "probe") {
         assert.equal(applyBatch(target, valid, options).through, through);
         assert.equal(applyBatch(target, valid, options).applyMs, null);
       };
-      const globalHead = kind === "chain" ? 3 : 1;
+      const globalHead = (kind === "chain" ? 3 : 1) + Number(Boolean(adoption));
       await forward(0, "initial", scope === "global" ? globalHead : 2);
       const select = scope === "global" ? "SELECT * FROM session_homes" : "SELECT uuid,seq,text,done,created_at,updated_at FROM todos ORDER BY seq";
       assert.deepEqual(target.prepare(select).all(), source.prepare(select).all());

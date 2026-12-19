@@ -1,0 +1,279 @@
+import { randomUUID } from "node:crypto";
+import type { Db } from "@spider/db-core";
+import { createCursors, type Cursors, type Position } from "../cursor";
+import { fitReply, pageLimit, type PageRow, type ToolReply } from "../pages";
+import { assertOwner } from "../store";
+import { required } from "../transitions";
+import type { Owner, Work } from "../types";
+import type { RequestId } from "./requests";
+
+export interface PreviousReport {
+  readonly version: number;
+  readonly coveredRevision: number;
+}
+
+/** Synchronous host and storage lookups. Never take these values from a tool call. */
+export interface SnapshotPorts {
+  isCurrentRun(owner: Owner, request: RequestId, runId: string): boolean;
+  unresolved(db: Db, owner: Owner): number;
+  previous(db: Db, owner: Owner): PreviousReport | null;
+  /** One immutable public row at a zero-based index and Unicode scalar offset, or null at end. */
+  previousRow(db: Db, owner: Owner, version: number, index: number, offset: number):
+    { text: string; moreText: boolean } | null;
+}
+
+/** Host-only handle. The reporter receives replies, never this object or the ports. */
+export interface Snapshot {
+  readonly leaseId: string;
+  readonly request: RequestId;
+  readonly runId: string;
+  readonly revision: number;
+  readonly previous: PreviousReport | null;
+  readonly unresolvedReviewCount: number;
+  readonly referenceCount: number;
+  readonly requiredWorkCount: number;
+  readonly unchangedEnded: number;
+}
+
+interface Binding {
+  db: Db;
+  owner: Owner;
+  ports: SnapshotPorts;
+  cursors: Cursors;
+}
+
+const bindings = new WeakMap<Snapshot, Binding>();
+const bind = createCursors();
+
+function binding(snapshot: Snapshot): Binding {
+  const value = bindings.get(snapshot);
+  if (!value) throw new Error("Unknown report snapshot");
+  return value;
+}
+
+function checkRun(db: Db, owner: Owner, request: RequestId, runId: string, ports: SnapshotPorts): void {
+  assertOwner(db, owner);
+  if (ports.isCurrentRun(owner, request, runId) !== true) throw new Error("Inactive report run");
+}
+
+// The read set is smaller than the publication manifest. A late worker fact
+// advances owner_revision even if the work was already delivered or abandoned.
+const reportWork = `(w.state NOT IN ('delivered','abandoned') OR w.owner_revision > @since)`;
+
+export function leaseSnapshot(db: Db, owner: Owner, request: RequestId, runId: string, ports: SnapshotPorts): Snapshot {
+  const home: Owner["home"] = owner.home === "native" ? owner.home : Object.freeze({ ...owner.home });
+  const who = Object.freeze<Owner>({ project: owner.project, sessionId: owner.sessionId, home });
+  return db.transaction(() => {
+    checkRun(db, who, request, required(runId, "report run"), ports);
+    const leaseId = randomUUID();
+    const pending = db.prepare(`UPDATE ledger_pending SET lease_id=? WHERE project=? AND session_id=? AND group_id=?
+      AND requested_revision=(SELECT revision FROM ledger_owners WHERE project=? AND session_id=?)
+      RETURNING requested_revision AS revision`)
+      .get(leaseId, who.project, who.sessionId, request, who.project, who.sessionId) as { revision: number } | undefined;
+    if (!pending) throw new Error("Report request is no longer current");
+    const { revision } = pending;
+    const last = ports.previous(db, who);
+    const previous = last && Object.freeze({ ...last });
+    const unresolvedReviewCount = ports.unresolved(db, who);
+    if (!Number.isSafeInteger(unresolvedReviewCount) || unresolvedReviewCount < 0) throw new Error("Invalid review count");
+    db.prepare(`INSERT INTO ledger_snapshot_leases(lease_id, group_id, run_id, home, covered_revision,
+        previous_version, previous_revision, unresolved) VALUES (?,?,?,?,?,?,?,?)`)
+      .run(leaseId, request, runId, JSON.stringify(home), revision, previous?.version ?? null,
+        previous?.coveredRevision ?? null, unresolvedReviewCount);
+    // Capture the complete owner manifest. Publication policy decides which IDs
+    // need individual sections, including pauses and intervening state changes.
+    db.prepare(`INSERT INTO ledger_snapshot_sources(lease_id, work_id, source_revision)
+      SELECT ?, id, revision FROM ledger_work WHERE project=? AND session_id=?`).run(leaseId, who.project, who.sessionId);
+    // Updates and deletes expire the lease via triggers. Pin the total as well so
+    // an unversioned insert cannot silently expand an "all" selection.
+    const referenceCount = db.prepare(`SELECT count(*) FROM ledger_snapshot_sources s
+      JOIN ledger_references r ON r.work_id=s.work_id WHERE s.lease_id=?`).pluck().get(leaseId) as number;
+    const counts = db.prepare(`SELECT count(*) FILTER (WHERE ${reportWork}) AS requiredWorkCount,
+        count(*) FILTER (WHERE NOT ${reportWork}) AS unchangedEnded
+      FROM ledger_snapshot_sources s JOIN ledger_work w ON w.id=s.work_id WHERE s.lease_id=@lease`)
+      .get({ lease: leaseId, since: previous?.coveredRevision ?? 0 }) as Pick<Snapshot, "requiredWorkCount" | "unchangedEnded">;
+    const snapshot = Object.freeze({ leaseId, request, runId, revision, previous, unresolvedReviewCount, referenceCount, ...counts });
+    const cursors = bind({ reader: runId, project: who.project, authority: JSON.stringify([who.sessionId, home]),
+      filters: JSON.stringify(["snapshot", request, leaseId]), revision });
+    bindings.set(snapshot, { db, owner: who, ports, cursors });
+    return snapshot;
+  })();
+}
+
+/** Call inside the publication transaction, before consuming any staged parts. */
+export function assertSnapshotCurrent(db: Db, target: Owner, snapshot: Snapshot): void {
+  const { owner, ports, db: store } = binding(snapshot);
+  if (db !== store || !db.raw.inTransaction) throw new Error("Expected the snapshot store transaction");
+  if (target.project !== owner.project || target.sessionId !== owner.sessionId) throw new Error("Wrong report owner");
+  if (target !== owner) assertOwner(db, target);
+  const { request, leaseId, runId, revision, previous, unresolvedReviewCount } = snapshot;
+  checkRun(db, owner, request, runId, ports);
+  const current = db.prepare(`SELECT 1 FROM ledger_pending p JOIN ledger_owners o USING(project, session_id)
+    JOIN ledger_snapshot_leases l USING(group_id, lease_id)
+    WHERE p.project=? AND p.session_id=? AND p.group_id=? AND p.lease_id=? AND l.run_id=? AND l.home=?
+      AND o.revision=? AND p.requested_revision=o.revision AND l.covered_revision=o.revision`)
+    .get(owner.project, owner.sessionId, request, leaseId, runId, JSON.stringify(owner.home), revision);
+  const latest = ports.previous(db, owner);
+  if (!current || latest?.version !== previous?.version || latest?.coveredRevision !== previous?.coveredRevision ||
+      ports.unresolved(db, owner) !== unresolvedReviewCount) throw new Error("Expired report snapshot");
+}
+
+/** An old cancellation must not clear a replacement run's lease. */
+export function cancelSnapshot(snapshot: Snapshot): void {
+  const { db, owner } = binding(snapshot);
+  db.transaction(() => {
+    assertOwner(db, owner);
+    db.prepare(`UPDATE ledger_pending SET lease_id=NULL WHERE project=? AND session_id=? AND group_id=? AND lease_id=?`)
+      .run(owner.project, owner.sessionId, snapshot.request, snapshot.leaseId);
+  })();
+}
+
+// Explicit public projections only: no command JSON, launch data or archive rows.
+const projections = [
+  ["work", "ledger_work", "t.id", `json_object('kind','work','goal',goal,'doneWhen',done_when,'state',state,'next',next,
+    'revision',revision,'checkpoint',checkpoint,'reason',reason,'waitingFor',waiting_for,'resumeWhen',resume_when,
+    'outcome',outcome,'warning',warning,
+    'recentWorker',json((SELECT json_object('stepId',e.step_id,'result',e.result,'late',e.late,'revision',e.revision)
+      FROM ledger_events e WHERE e.work_id=t.id AND e.owner_revision>@since AND e.phase IN ('result','blocker')
+      ORDER BY e.owner_revision DESC LIMIT 1)))`],
+  ["event", "ledger_events", "t.work_id", `json_object('kind','event','workId',t.work_id,'revision',revision,'ownerRevision',owner_revision,
+    'phase',phase,'stepId',step_id,'late',late,'time',time,'decision',decision,'reason',reason,'result',result,'stepFacts',step_facts)`],
+  ["step", "ledger_steps", "t.work_id", `json_object('kind','step','workId',t.work_id,'position',position,'requiredResult',required_result,
+    'disposition',disposition,'reason',reason,'result',result)`],
+  ["reference", "ledger_references", "t.work_id", `json_object('workId',t.work_id,'eventId',event_id,'role',role,'kind',kind,
+    'label',label,'destination',destination,'state',state,'dependencyOwner',dependency_owner,'requiredOutcome',required_outcome)`],
+] as const;
+
+function pageRows(snapshot: Snapshot, position?: Position): PageRow[] {
+  const { db, owner, ports } = binding(snapshot);
+  const since = snapshot.previous?.coveredRevision ?? 0;
+  const rows: PageRow[] = [];
+  const limit = pageLimit() + 1;
+  if (!position) {
+    const info = {
+      revision: snapshot.revision, unresolvedReviewCount: snapshot.unresolvedReviewCount,
+      requiredWorkCount: snapshot.requiredWorkCount, unchangedEnded: snapshot.unchangedEnded,
+      previousVersion: snapshot.previous?.version ?? null, previousRevision: snapshot.previous?.coveredRevision ?? null,
+    };
+    rows.push({ id: "report", sortKey: "report", text: JSON.stringify(info), info });
+  }
+  let resume = position && position.sortKey !== "report" ? position : undefined;
+  for (const [kind, table, workId, text] of projections) {
+    if (resume && resume.sortKey !== kind) continue;
+    const offset = resume?.offset ?? 0;
+    // 8193 scalars can never fit in an 8 KiB reply. fitReply will seal the
+    // exact partial offset, even when SQLite returned only a prefix.
+    const facts = db.prepare(`WITH needed AS (
+        SELECT s.work_id, s.source_revision, w.state AS work_state, w.owner_revision AS changed_at
+        FROM ledger_snapshot_sources s JOIN ledger_work w ON w.id=s.work_id
+        WHERE s.lease_id=@lease AND ${reportWork})
+      SELECT t.id, s.work_id, s.source_revision, s.work_state, s.changed_at,
+        substr(${text}, CASE WHEN t.id=@id THEN @start ELSE 1 END, 8193) AS text
+      FROM needed s JOIN ${table} t ON ${workId}=s.work_id
+      WHERE t.id ${offset ? ">=" : ">"} @id ${kind === "event" ? "AND t.owner_revision>@since" : ""}
+      ORDER BY t.id LIMIT @limit`)
+      .all({ lease: snapshot.leaseId, since, id: resume?.id ?? "", start: offset + 1, limit: limit - rows.length }) as
+      { id: string; work_id: string; source_revision: number; work_state: Work["state"]; changed_at: number; text: string }[];
+    for (const fact of facts) {
+      const info = { kind, workId: fact.work_id, sourceRevision: fact.source_revision };
+      rows.push({ id: fact.id, sortKey: kind, text: fact.text, offset: fact.id === resume?.id ? offset : 0,
+        info: kind === "work" ? { ...info, complete: false, state: fact.work_state,
+          changed: fact.changed_at > since } : info });
+    }
+    if (rows.length === limit) return rows;
+    resume = undefined;
+  }
+  if (snapshot.previous) {
+    let index = resume ? Number(resume.id.slice("previous:".length)) + (resume.offset ? 0 : 1) : 0;
+    let offset = resume?.offset ?? 0;
+    while (rows.length < limit) {
+      const row = ports.previousRow(db, owner, snapshot.previous.version, index, offset);
+      if (!row) break;
+      rows.push({ id: `previous:${index}`, sortKey: "previous", text: row.text, offset, moreText: row.moreText });
+      if (row.moreText) break;
+      index++;
+      offset = 0;
+    }
+  }
+  return rows;
+}
+
+export function readSnapshotPage(snapshot: Snapshot, cursor?: string): ToolReply {
+  try {
+    const { db, owner, cursors } = binding(snapshot);
+    return db.transaction(() => {
+      assertSnapshotCurrent(db, owner, snapshot);
+      const position = cursor === undefined ? undefined : cursors.open(cursor);
+      if (position && "error" in position) return fitReply(position);
+      const rows = pageRows(snapshot, position);
+      const reply = fitReply({ cursors, rows });
+      // A work ID alone is not a disclosure of its facts. The final fragment
+      // matches the whole remaining projection. true costs one byte less than false.
+      for (const [i, row] of reply.details.rows.entries()) {
+        if (row.info?.kind === "work" && row.text === rows[i].text) row.info = { ...row.info, complete: true };
+      }
+      return reply;
+    })();
+  } catch {
+    return fitReply({ error: "Report snapshot unavailable. Request a fresh snapshot." });
+  }
+}
+
+export type DraftPart =
+  | { kind: "overview"; text: string; unresolvedReviewCount: number }
+  | { kind: "section"; id: string; sourceRevision: number; text: string; referenceIds: "all" | readonly string[] }
+  | { kind: "paused"; id: string; sourceRevision: number };
+
+export interface DraftReceipt {
+  accepted: true;
+  id: string;
+}
+
+// Normalize field order for retries and reject extra tool fields rather than
+// persisting reporter claims about authoritative state.
+function normalizePart(part: DraftPart): DraftPart {
+  const keys = Object.keys(part);
+  if (part.kind === "overview") {
+    if (keys.length !== 3 || !Number.isSafeInteger(part.unresolvedReviewCount) || part.unresolvedReviewCount < 0) {
+      throw new Error("Invalid draft overview");
+    }
+    return { kind: part.kind, text: required(part.text, "draft text"), unresolvedReviewCount: part.unresolvedReviewCount };
+  }
+  const id = required(part.id, "work ID");
+  const { sourceRevision } = part;
+  if (!Number.isSafeInteger(sourceRevision) || sourceRevision < 1) throw new Error("Invalid source revision");
+  if (part.kind === "paused" && keys.length === 3) return { kind: part.kind, id, sourceRevision };
+  if (part.kind !== "section" || keys.length !== 5 ||
+      (part.referenceIds !== "all" && !Array.isArray(part.referenceIds))) {
+    throw new Error("Invalid draft section");
+  }
+  return { kind: part.kind, id, sourceRevision, text: required(part.text, "draft text"),
+    referenceIds: part.referenceIds === "all" ? "all" : part.referenceIds.map(ref => required(ref, "reference")) };
+}
+
+/** Staging does not publish or decide coverage. Links and work facts remain authoritative in storage. */
+export function submitDraft(snapshot: Snapshot, input: DraftPart): DraftReceipt {
+  const { db, owner } = binding(snapshot);
+  if (Buffer.byteLength(JSON.stringify(input)) > 8192) throw new Error("Draft part exceeds 8 KiB");
+  const part = normalizePart(input);
+  const json = JSON.stringify(part);
+  const id = part.kind === "overview" ? "overview" : part.id;
+  return db.transaction((): DraftReceipt => {
+    assertSnapshotCurrent(db, owner, snapshot);
+    const { leaseId } = snapshot;
+    if (part.kind !== "overview") {
+      if (!db.prepare(`SELECT 1 FROM ledger_snapshot_sources s JOIN ledger_work w ON w.id=s.work_id
+          WHERE s.lease_id=? AND s.work_id=? AND s.source_revision=? AND w.revision=s.source_revision`)
+        .get(leaseId, id, part.sourceRevision)) throw new Error("Unknown draft source");
+      if (part.kind === "section" && part.referenceIds !== "all") {
+        const link = db.prepare("SELECT 1 FROM ledger_references WHERE work_id=? AND id=?");
+        if (part.referenceIds.some(ref => !link.get(id, ref))) throw new Error("Unknown draft reference");
+      }
+    }
+    const prior = db.prepare("SELECT part_json FROM ledger_draft_parts WHERE lease_id=? AND part_id=?")
+      .get(leaseId, id) as { part_json: string } | undefined;
+    if (prior && prior.part_json !== json) throw new Error("Conflicting draft part");
+    if (!prior) db.prepare("INSERT INTO ledger_draft_parts(lease_id, part_id, part_json) VALUES (?,?,?)").run(leaseId, id, json);
+    return { accepted: true, id };
+  })();
+}

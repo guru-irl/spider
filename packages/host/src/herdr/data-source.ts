@@ -5,11 +5,12 @@ import { dirname, join, resolve } from 'node:path';
 import type { Db, RunEvent } from '@spider/db-core';
 import { RunStore, type RunRow } from '../../../subagents/src/run-store.js';
 import { childRegistryRevision, getReplyableChild } from '../../../subagents/src/coordinators.js';
-import { listTodos } from '../../../todo/src/store.js';
+import type { Owner as LedgerOwner } from '@spider/ledger';
+import { readLedgerFeed } from './ledger-feed.js';
 import { memoryOriginLabels } from '../pending-memory.js';
 import { listPending, memoryOrigin, scrubSecrets, type MemoryRecord, type MemoryScope } from '@spider/memory';
 import { isReplyableRunPhase } from '../../../herdr/src/contracts.js';
-import type { Owner, SessionDataSource, SessionFeed, SessionNeeds, HerdrConfig, PaceSummary } from '../../../herdr/src/contracts.js';
+import type { Owner, SessionDataSource, SessionFeed, SessionNeeds, HerdrConfig, PaceSummary, LedgerSummary } from '../../../herdr/src/contracts.js';
 import type { SessionScheduler } from '../loop/index.js';
 import { computePace } from '../usage/billing-pace.js';
 import { PANEL_USAGE_INTERVAL_MS, type PanelUsage } from '../usage/protocol.js';
@@ -19,15 +20,17 @@ import { decisionNoticeTitle } from '../decisions/notifications';
 import type { NeedsStamp } from '../decisions/store.js';
 import { readNotifications, type StoredNotification } from '../notifications/store.js';
 export interface HostDataSourceOptions {
-  /** Each opener transfers fresh handles for one synchronous read. */
-  resolveRunDb(owner: Owner): { db: Db; dbPath: string };
+  /** Each opener transfers fresh handles for one synchronous read. The host supplies
+   * the confirmed home for roaming sessions, or null if it cannot verify one.
+   * ledgerCurrent rechecks the same grant after async work and on cache hits. */
+  resolveRunDb(owner: Owner): { db: Db; dbPath: string; ledgerOwner?: LedgerOwner | null; ledgerCurrent?(): boolean };
   openApprovalDbs(owner: Owner): { global: Db; repo: { db: Db; repoKey: string } | null; repoPath?: string | null };
   runEvents: { on(listener: (event: RunEvent) => void): () => void };
   scheduler: Pick<SessionScheduler, 'listTriggers' | 'subscribe'>;
   needs?: {
-    read(sessionId: Owner['sessionId']): SessionNeeds | undefined;
+    read(sessionId: Owner['sessionId'], scope?: 'decisions'): SessionNeeds | undefined;
     /** Omit the stamp when the adapter cannot detect all changes to its input. */
-    stamp?(sessionId: Owner['sessionId']): NeedsStamp | undefined;
+    stamp?(sessionId: Owner['sessionId'], scope?: 'decisions'): NeedsStamp | undefined;
     subscribe(listener: () => void): () => void;
   };
   readUsage(now: number, owner: Owner): Promise<PanelUsage | (Omit<Parameters<typeof computePace>[0], 'now'> & { updatedAt: number | null; monthCost?: SessionMonthCost })>;
@@ -49,7 +52,7 @@ function cachedPreview(previous: PreviewCache, next: PreviewCache, key: string, 
   next.set(key, entry); return entry.value;
 }
 interface RunFacts { rows: RunRow[]; total: number; truncated: boolean; nextExpiry: number }
-interface RunData { runs: SessionFeed['runs']; steerable: number[]; childRevision: number; todos: SessionFeed['todos']; notifications: StoredNotification[]; nextChange: number; readAt: number; completedHours: number; completedRows: number }
+interface RunData { runs: SessionFeed['runs']; steerable: number[]; childRevision: number; ledger: SessionFeed['ledger']; publication?: SessionNeeds['status']; grantKey?: string; ledgerCurrent?(): boolean; notifications: StoredNotification[]; nextChange: number; readAt: number; completedHours: number; completedRows: number }
 interface ApprovalEntry { uuid: string; category: MemoryRecord['category']; sessionId: string | null; text: string; preview: string; origin: string; originKey: string }
 interface ApprovalData { rows: ApprovalEntry[]; entries: Map<string, ApprovalEntry> }
 interface DbSample { file: string; stamp?: { identity: string; writes: string } }
@@ -62,10 +65,10 @@ interface UsageCache { at: number; period?: ReturnType<typeof computePace>['peri
 interface OwnerCache {
   sessionId: string; cwd: string; revision: number; locationStamp?: string;
   runs?: CachedStore<RunData>; approvals?: ApprovalCache;
-  runPreviews: PreviewCache; todoPreviews: PreviewCache; needs?: { stamp: NeedsStamp; value: SessionNeeds };
+  runPreviews: PreviewCache; needs?: { stamp: NeedsStamp; value: SessionNeeds };
   notifications?: { notes: StoredNotification[]; key: string; value: SessionFeed['notifications'] };
   triggers?: { revision: number; at: number; nextChange: number; value: SessionFeed['triggers'] };
-  lastSnapshot?: SessionFeed; usage?: UsageCache;
+  lastSnapshot?: { feed: SessionFeed; ledgerCurrent?(): boolean }; lastReadyLedger?: LedgerSummary; usage?: UsageCache;
 }
 
 // An idle tick must not pin a SQLite file (legacy cutover needs it closed).
@@ -132,7 +135,7 @@ function locationStamp(cwd: string): string {
 
 /** Only snapshots from the same data source may reuse these row projections. */
 export function sameFeedContent(a: SessionFeed, b: SessionFeed): boolean {
-  if (a.runs !== b.runs || a.todos !== b.todos || a.triggers !== b.triggers || a.approvals !== b.approvals || a.notifications !== b.notifications) return false;
+  if (a.runs !== b.runs || a.ledger !== b.ledger || a.triggers !== b.triggers || a.approvals !== b.approvals || a.notifications !== b.notifications) return false;
   const fixed = (feed: SessionFeed) => [feed.version, feed.sessionId, feed.generation, feed.owner, feed.placement, feed.lifecycle, feed.closeReason,
     feed.status, feed.pace, feed.ipc, feed.errors, feed.monthCost, feed.needs];
   return JSON.stringify(fixed(a)) === JSON.stringify(fixed(b));
@@ -224,23 +227,25 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     });
     return { runs: { rows, total: facts.total, truncated: facts.truncated }, steerable, previews: next };
   };
-  const readRunData = (db: Db, owner: Owner, cache: OwnerCache, limits: Limits): RunData => {
-    const value = db.raw.transaction(() => {
+  const readRunData = (db: Db, owner: Owner, cache: OwnerCache, limits: Limits, grant?: LedgerOwner | null): RunData => {
+    const read = () => {
       const runAt = options.clock();
       const facts = readRunFacts(db, owner, runAt, limits), projected = projectRuns(owner, facts, cache.runPreviews);
-      const todoPreviews: PreviewCache = new Map();
-      const rows = listTodos(db, owner.sessionId).map(todo => ({ ...todo,
-        text: cachedPreview(cache.todoPreviews, todoPreviews, String(todo.seq), todo.text, 2000), sessionId: owner.sessionId }));
+      const { ledger, nextDue, publication } = readLedgerFeed(db, owner.sessionId, grant, runAt,
+        (key, text) => cachedPreview(cache.runPreviews, projected.previews, key, text, 4096));
       const noticeAt = options.clock(), notifications = readNotifications(db, owner.sessionId, noticeAt);
       const future = db.prepare("SELECT MIN(ts) FROM events WHERE session_id=? AND phase='after' AND tool='notify' AND ts>?").pluck().get(owner.sessionId, noticeAt) as number | null;
       // Notifications remain visible for seven days, including the boundary millisecond.
       const noticeExpiry = notifications.reduce((at, note) => Math.min(at, note.createdAt + 7 * 24 * 3600000 + 1), Infinity);
-      return { projected, todoPreviews, todos: { rows, total: rows.length, truncated: false }, notifications,
-        readAt: Math.max(runAt, noticeAt), nextChange: Math.min(facts.nextExpiry, noticeExpiry, future ?? Infinity) };
-    })();
-    cache.runPreviews = value.projected.previews; cache.todoPreviews = value.todoPreviews;
+      return { projected, ledger, publication, notifications, readAt: Math.max(runAt, noticeAt),
+        nextChange: Math.min(facts.nextExpiry, noticeExpiry, future ?? Infinity, nextDue) };
+    };
+    const value = db.raw.readonly ? db.raw.transaction(read)() : db.transaction(read)();
+    cache.runPreviews = value.projected.previews;
+    const previous = cache.runs?.data.ledger;
+    const ledger = previous && JSON.stringify(previous) === JSON.stringify(value.ledger) ? previous : value.ledger;
     return { runs: value.projected.runs, steerable: value.projected.steerable, childRevision: childRegistryRevision(owner.sessionId),
-      todos: value.todos, notifications: value.notifications, nextChange: value.nextChange, readAt: value.readAt,
+      ledger, publication: value.publication, grantKey: JSON.stringify(grant), notifications: value.notifications, nextChange: value.nextChange, readAt: value.readAt,
       completedHours: limits.completedHours, completedRows: limits.completedRows };
   };
   const refreshSteering = (owner: Owner, data: RunData, revision: number): RunData => {
@@ -293,10 +298,12 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     const runExpired = !data || runNow < data.readAt || runNow >= data.nextChange ||
       data.completedHours !== limits.completedHours || data.completedRows !== limits.completedRows;
     if (runExpired || !sameDb(run?.store, runSample) || globalChanged || moved || aliasChanged) {
-      const { db } = options.resolveRunDb(owner);
+      const { db, ledgerOwner, ledgerCurrent } = options.resolveRunDb(owner);
       try {
         const store = openedDbSample(db, runSample, fileClock);
-        if (runExpired || !sameDb(run?.store, store)) cache.runs = { store, data: readRunData(db, owner, cache, limits) };
+        if (runExpired || !sameDb(run?.store, store) || data?.grantKey !== JSON.stringify(ledgerOwner)) {
+          cache.runs = { store, data: { ...readRunData(db, owner, cache, limits, ledgerOwner), ledgerCurrent } };
+        }
       } finally { closeDb(db); }
     }
     const currentRun = cache.runs!;
@@ -335,10 +342,10 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
   const readNeeds = (owner: Owner, cache: OwnerCache): SessionNeeds | undefined => {
     if (!options.needs) return;
     let stamp: NeedsStamp | undefined;
-    try { stamp = options.needs.stamp?.(owner.sessionId); } catch { /* An unavailable stamp falls back to the real read. */ }
+    try { stamp = options.needs.stamp?.(owner.sessionId, 'decisions'); } catch { /* An unavailable stamp falls back to the real read. */ }
     const old = cache.needs;
     if (stamp && old && old.stamp.source === stamp.source && old.stamp.dataVersion === stamp.dataVersion && old.stamp.changes === stamp.changes) return old.value;
-    const value = options.needs.read(owner.sessionId);
+    const value = options.needs.read(owner.sessionId, 'decisions');
     cache.needs = stamp && value ? { stamp, value } : undefined;
     return value;
   };
@@ -379,17 +386,24 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       if (disposed) throw new Error('data-source-disposed');
       const now = options.clock(); const key = JSON.stringify([owner.sessionId, owner.generation]);
       let cache = caches.get(key);
-      if (!cache) { cache = { sessionId: owner.sessionId, cwd: owner.cwd, revision: 0, runPreviews: new Map(), todoPreviews: new Map() }; caches.set(key, cache); }
+      if (!cache) { cache = { sessionId: owner.sessionId, cwd: owner.cwd, revision: 0, runPreviews: new Map() }; caches.set(key, cache); }
       if (lifecycle === 'closed') {
         if (!cache.lastSnapshot) throw new Error('No live snapshot to close');
-        let runs = cache.lastSnapshot.runs;
+        const { feed, ledgerCurrent } = cache.lastSnapshot;
+        let runs = feed.runs;
         // Child teardown can commit after the last live update.
         try { runs = projectRuns(owner, readRunDb(owner, db => {
           const limits = options.readConfig(owner).limits;
           return readRunFacts(db, owner, options.clock(), limits);
         }), cache.runPreviews).runs; }
         catch { /* A failed run read must not leave the feed live. */ }
-        return { ...cache.lastSnapshot, runs, lifecycle, ipc: null, revision: ++cache.revision, updatedAt: now };
+        const ledger = cache.lastReadyLedger ?? feed.ledger;
+        const closed: SessionFeed = { ...feed, runs, ledger, lifecycle, ipc: null, revision: ++cache.revision, updatedAt: now };
+        if (closed.needs?.status && ledgerCurrent?.() === false) {
+          const { status: _status, ...decisions } = closed.needs;
+          closed.needs = decisions;
+        }
+        return closed;
       }
       refreshFacts(owner, cache, options.readConfig(owner).limits);
       const facts = cache.runs!.data;
@@ -399,16 +413,24 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       let live: Awaited<ReturnType<NonNullable<HostDataSourceOptions['readOwnerFacts']>>> | undefined;
       try { live = await options.readOwnerFacts?.(owner); } catch { errors.push({ source: 'placement', message: 'Observed owner placement is unavailable.' }); }
       if (disposed) throw new Error('data-source-disposed');
+      // The grant can expire while awaiting usage or placement, even on a cache hit.
+      const authorized = facts.ledgerCurrent?.() !== false;
+      if (!authorized && cache.runs?.data === facts) cache.runs = undefined;
       const needs = readNeeds(owner, cache);
       const notifications = readNotices(owner, cache, facts.notifications, needs);
-      const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: ++cache.revision, updatedAt: options.clock(),
+      const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: ++cache.revision, updatedAt: options.clock(),
         owner: { ...owner, terminal: { ...owner.terminal } },
         placement: live?.placement ? { ...live.placement } : null, lifecycle: 'live',
         status: live?.status ? { ...live.status } : { native: null, effective: null, message: null },
-        runs: facts.runs, todos: facts.todos, triggers: readTriggers(cache),
+        runs: facts.runs, ledger: authorized ? facts.ledger : { ready: false }, triggers: readTriggers(cache),
         pace: account, approvals: cache.approvals!.rows, notifications, ipc: live?.ipc ? { ...live.ipc } : null, errors, monthCost: { ...(usage.monthCost ?? UNAVAILABLE_COST) },
-        ...(needs ? { needs: { ...needs, ...(needs.decision ? { decision: { ...needs.decision } } : {}), ...(needs.status ? { status: { ...needs.status } } : {}) } } : {}) };
-      cache.lastSnapshot = feed; return feed;
+        ...(needs ? { needs: { openDecisions: needs.openDecisions, waiting: needs.waiting,
+          ...(needs.decision ? { decision: { ...needs.decision } } : {}),
+          ...(authorized && facts.publication ? { status: { ...facts.publication } } : {}) } } : {}) };
+      // A failed Ledger read must not roll back newer notifications on close.
+      if (feed.ledger.ready) cache.lastReadyLedger = feed.ledger;
+      cache.lastSnapshot = { feed, ledgerCurrent: facts.ledgerCurrent };
+      return feed;
     },
   };
 }

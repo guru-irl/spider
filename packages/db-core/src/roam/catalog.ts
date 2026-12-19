@@ -35,7 +35,7 @@ function homeFor(globalDb: Db, sessionId: string): Home | null {
 
 export function catalogReplica(globalDb: Db, key: StoreKey, replicaDb: Db): void {
   if (!key.startsWith("worktree:")) return;
-  const ids = new Set((replicaDb.prepare(`SELECT id AS session_id FROM sessions UNION SELECT session_id FROM todos
+  const ids = new Set((replicaDb.prepare(`SELECT id AS session_id FROM sessions UNION SELECT session_id FROM ledger_owners
     UNION SELECT session_id FROM runs UNION SELECT session_id FROM run_events`).all() as { session_id: string }[]).map(row => row.session_id));
   globalDb.raw.transaction(() => {
     const locations = globalDb.prepare("SELECT * FROM roam_locations").all() as LocationRow[];

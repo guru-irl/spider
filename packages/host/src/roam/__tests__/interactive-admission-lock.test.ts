@@ -44,13 +44,12 @@ function fixture(options: { configured?: boolean; noTranscript?: boolean; mode?:
   vi.stubEnv("SPIDER_HERDR_HANDOFF_FILE", undefined);
   setGlobalDbPathForTests(dbPath);
   if (options.configured) {
-    const db = openDbAt(dbPath, "global");
-    try { db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machine); }
-    finally { db.close(); }
     mkdirSync(join(root, "roam"), { recursive: true, mode: 0o700 });
     const config = { enabled: false, role: "hub", machineId: machine, hubMachineId: machine, peers: [], discoveryRoots: [], coreUnit: "core", syncMs: 10_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
     writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
     writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: machine }), { mode: 0o600 });
+    const db = openDbAt(dbPath, "global");
+    db.close();
   }
   const file = join(root, "session.jsonl");
   if (!options.noTranscript) writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: root }) + "\n", { mode: 0o600 });

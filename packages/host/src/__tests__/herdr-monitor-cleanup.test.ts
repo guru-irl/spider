@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { crashFakeCore } from '../../../herdr/src/__tests__/fake-core-crash.js';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
@@ -59,11 +59,14 @@ it.each(['new', 'resume', 'fork'].flatMap(reason => [{ reason, gated: false }, {
   const db = openDbAt(dbPath, 'worktree'), globalDb = openDbAt(globalPath, 'global');
   const ctx = { cwd, mode: 'rpc', hasUI: false, isIdle: () => true, ui: { notify(message: string) { warnings.push(message); } }, sessionManager: { getSessionId: () => 'cleanup-session', getSessionFile: () => undefined, getBranch: () => [], getEntries: () => [] } } as unknown as ExtensionContext;
   const mount = mountHerdr(pi, { packageRoot: resolve('.'), actionContext: () => ({ db, globalDb, sessionId: 'cleanup-session', pi }) as never,
-    views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+    views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} }, readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }) },
   });
   const emit = async (name: string, event: unknown = {}) => { for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx); };
   try {
+    installLedgerSchema(db); installLedgerReviewSchema(db);
+    db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+    db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run('cleanup-session', Date.now());
     await emit('session_start'); expect(mount.enabled()).toBe(true); fail = true;
     await f.stopCore(); await expect.poll(() => existsSync(h.localSocket), { timeout: 5000, interval: 10 }).toBe(false);
     const lost = mount.guard({ toolName: 'spider', input: {} });

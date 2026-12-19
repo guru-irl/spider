@@ -8,13 +8,13 @@ import { projectNotifications, projectMemoryReview, projectSessionFacts, notific
 const NOW = Date.UTC(2026, 10, 15, 12, 0, 0);
 function feed(id: string, patch: Partial<SessionFeed> = {}): SessionFeed {
   return {
-    version: 1, sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'], revision: 1, updatedAt: NOW - 1000,
+    version: 2, sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'], revision: 1, updatedAt: NOW - 1000,
     owner: { sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'],
       terminal: { coreId: 'core' as CoreId, terminalId: id as TerminalId, address: id as TerminalAddress, socket: '/fixture/socket', sessionNamespace: 'fixture' },
       cwd: '/fixture', sessionFile: null, name: id },
     placement: { spaceId: 'space-3' as SpaceId, spaceName: 'three', spaceOrder: 0, tabId: null },
     lifecycle: 'live', status: { native: 'idle', effective: 'idle', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'No counters' },
     approvals: [], notifications: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/capability' }, errors: [], ...patch,
   };
@@ -54,10 +54,11 @@ describe('notification wording', () => {
 });
 
 describe('session facts', () => {
-  test('live subagents and open todos are icon and count pairs, not words', () => {
+  test('live subagents and active work have separate icon and count pairs', () => {
     const s = feed('planner', { runs: { rows: [run('a', 'planner'), run('b', 'planner', { status: 'done', finishedAt: NOW })], total: 2, truncated: false },
-      todos: { rows: [{ seq: 1, sessionId: 'planner' as never, text: 'x', done: false }, { seq: 2, sessionId: 'planner' as never, text: 'y', done: false }], total: 2, truncated: false } });
-    expect(projectSessionFacts(s, NOW).facts).toEqual([{ kind: 'live', count: 1, label: '1 live subagent' }, { kind: 'todos', count: 2, label: '2 open todos' }]);
+      ledger: { ready: true, active: 2, paused: 0, ended: 0, due: 0, review: 1, total: 2, staleReport: false, truncated: false,
+        rows: ['x', 'y'].map(id => ({ id, sessionId: 'planner' as SessionFeed['sessionId'], state: 'Next' as const, goal: id, next: 'Start', latest: 'Planned' })) } });
+    expect(projectSessionFacts(s, NOW).facts).toEqual([{ kind: 'live', count: 1, label: '1 live subagent' }, { kind: 'ledger', count: 2, label: '2 active workstreams' }]);
   });
 });
 
@@ -107,7 +108,7 @@ describe('panel rendering', () => {
     const output = await runPanelScene<{ lead: unknown[]; tail: string[]; facts: unknown[]; text: string[] }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();
       a.status={native:'working',effective:'working',message:null};a.monthCost={credits:12,label:'12'};
       a.runs={rows:[{id:'r1',ownerSessionId:a.sessionId,name:'reviewer',status:'running',childMode:'rpc',canSteer:true,startedAt:Date.now(),finishedAt:null,viewer:null,result:null}],total:1,truncated:false};
-      a.todos={rows:[{seq:1,sessionId:a.sessionId,text:'x',done:false},{seq:2,sessionId:a.sessionId,text:'y',done:false}],total:2,truncated:false};
+      a.ledger={...a.ledger,active:2,total:2,review:3,rows:['x','y'].map(id=>({id,sessionId:a.sessionId,state:'Next',goal:id,next:'Start',latest:'Planned'}))};
       files[0]=JSON.stringify(a);initView(panel,cx);await tasks[0];const tree=panel.render(cx);const head=byId(tree,'session-head-'+a.sessionId);
       const icons=el=>el?.path?[el.path]:(el?.items||[]).flatMap(icons);
       const facts=byId(head,'facts-'+a.sessionId);
@@ -116,7 +117,7 @@ describe('panel rendering', () => {
     expect(output.lead).toEqual([['mods/spider-chrome/terminal.svg'], false]);
     // Right side: the fact icons, then the chevron; no terminal icon there.
     expect(output.tail).toEqual(['mods/spider-agents/bot.svg', 'mods/spider-chrome/square.svg', 'mods/spider-chrome/chevron-right.svg']);
-    expect(output.facts).toEqual([[['mods/spider-agents/bot.svg'], ['1'], '1 live subagent'], [['mods/spider-chrome/square.svg'], ['2'], '2 open todos']]);
+    expect(output.facts).toEqual([[['mods/spider-agents/bot.svg'], ['1'], '1 live subagent'], [['mods/spider-chrome/square.svg'], ['2'], '2 active workstreams']]);
     expect(output.text).toEqual(['planner', '1', '2', '12']);
   });
 });

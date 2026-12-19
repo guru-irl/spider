@@ -4,7 +4,9 @@ This package vendors 33 pstack skills into spider, adapted to pi and the `spider
 
 ## The skills
 
-Nine working skills:
+The package includes Spider’s own `status-report` skill alongside the 33 upstream skills. It drafts a report from a bounded Ledger snapshot. Spider checks the draft before publication.
+
+Nine upstream working skills:
 
 - `bro`: restate the last message in plain language.
 - `how`: explain how a subsystem works, with parallel explorer subagents and one explainer.
@@ -35,11 +37,11 @@ The copies keep upstream's wording, except where a term belongs to another host 
 
 ## Tests
 
-`src/__tests__/skills-guard.test.ts` checks the list of 33 skill names and each skill's frontmatter. It rejects terms from other hosts, names of pstack skills that spider does not ship, model names, and system temp paths. It also checks that every relative link in the package resolves. `src/__tests__/log-script.test.ts` runs `scripts/log.sh` under bash, zsh, and sh.
+`src/__tests__/skills-guard.test.ts` checks the 33 upstream names, the original `status-report` skill, and each skill's frontmatter. It rejects terms from other hosts, names of pstack skills that spider does not ship, model names, and system temp paths. It also checks that every relative link in the package resolves. `src/__tests__/log-script.test.ts` runs `scripts/log.sh` under bash, zsh, and sh.
 
 ## Upstream changes
 
-Review new pstack-claude commits with spider's upstream-watch (the `upstream-watch` skill and `spider control upstream-watch`). It diffs the port against the last reviewed commit and files one todo per commit. Review each change against [UPSTREAM.md](UPSTREAM.md), apply it by hand with the same adaptations, update the provenance table, and mark the new baseline. Nothing merges automatically. Check the official plugin separately for changes to `ketchup` and `ketchup-video`.
+Review new pstack-claude commits with spider's upstream-watch (the `upstream-watch` skill and `spider control upstream-watch`). It returns commits since the last reviewed baseline without creating Ledger work. Review each change against [UPSTREAM.md](UPSTREAM.md), apply it by hand with the same adaptations, update the provenance table, and mark the new baseline. Nothing merges automatically. Check the official plugin separately for changes to `ketchup` and `ketchup-video`.
 
 ## License
 

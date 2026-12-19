@@ -5,6 +5,7 @@ import { Box, parseColor, stripTerminalSequences, visibleWidth, type TUI } from 
 import { flushLeft, type IconStyle } from "@spider/ui";
 import { INTERCOM_EXTENSION_REGISTER_EVENT, INTERCOM_EXTENSION_REGISTRY_READY_EVENT, type IntercomExtensionChannel, type IntercomExtensionRegistration } from "@spider/intercom/extension-api";
 import type { SessionInfo } from "@spider/intercom/types";
+import type { ToolReply } from "@spider/ledger";
 import { installTranscriptBands } from "../input-band/transcript.js";
 import { withIntercomCards } from "../intercom-cards.js";
 import { registerIntercomSessionNames } from "../intercom-session-names.js";
@@ -184,11 +185,20 @@ for (const style of ["text", "nerd"] as const) {
       expect(rows.map(stripTerminalSequences)[0]).toContain(` ${target} · delivered`);
     });
 
-    it("aligns the todo markers and completion count", () => {
-      const rows = spiderCard({ action: "todo", op: "list" }, [{ seq: 1, text: "Check the manifest", done: true }], style, 50);
-      const row = rows.find(row => row.includes("Check the manifest"));
-      const marker = style === "nerd" ? "\u{F05E1}" : "✓";
-      expect([column(row, marker), column(row, "#1"), column(rows.find(row => row.includes("completed")), "1/1 completed")]).toEqual([2, 5, 5]);
+    it("aligns Ledger list rows and receipt markers with the title", () => {
+      const page = { rows: [{ id: "work-one", text: "Check the manifest", info: { displayNumber: 1, state: "ongoing", revision: 1, next: "Read the logs" } }] } satisfies ToolReply["details"];
+      const rows = spiderCard({ action: "ledger", op: "list", state: "active" }, page, style, 50);
+      const title = rows.find(row => row.includes("ledger"))!;
+      expect(titleColumns(title, "ledger", "◆", "dim")).toEqual(grid);
+      expect(stripTerminalSequences(title)).toContain("ledger  list · active");
+      expect([column(rows.find(row => row.includes("L1 · ongoing")), "L1"), column(rows.find(row => row.includes("Next:")), "Next:")]).toEqual([5, 5]);
+      expect(rows.join("\n")).toContain("Check the manifest");
+      expect(rows.join("\n")).toContain("Read the logs");
+
+      const receipt = { rows: [{ id: "work-one", text: "L1, revision 1", info: { displayNumber: 1, revision: 1, ownerRevision: 1 } }] } satisfies ToolReply["details"];
+      const receiptRows = spiderCard({ action: "ledger", op: "add", goal: "Check the manifest", doneWhen: "Manifest verified", next: "Read the logs" }, receipt, style, 50);
+      const receiptRow = receiptRows.find(row => row.includes("L1, revision 1"));
+      expect([column(receiptRow, success), column(receiptRow, "L1, revision 1")]).toEqual([2, 5]);
     });
 
     it("aligns doctor and generic errors with the title text", () => {
@@ -209,7 +219,7 @@ for (const style of ["text", "nerd"] as const) {
     });
 
     it("aligns the organism title, status and text", () => {
-      const rows = renderOrganismEntry({ data: { status: "completed", errors: [], memoryStaged: 0, skillsStaged: 0, todosAdded: 1 } }, {}, theme, style).render(50);
+      const rows = renderOrganismEntry({ data: { status: "completed", errors: [], memoryStaged: 0, skillsStaged: 0 } }, {}, theme, style).render(50);
       expect.soft(titleColumns(rows.find(row => row.includes("organism"))!, "organism", style === "nerd" ? "\u{F061A}" : "◆", "dim")).toEqual(grid);
       const status = rows.find(row => row.includes("completed"));
       expect.soft([column(status, success), column(status, "completed")]).toEqual([2, 5]);

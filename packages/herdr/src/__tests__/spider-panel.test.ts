@@ -14,12 +14,12 @@ import { FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
 
 function feed(id: string): SessionFeed {
   return {
-    version: 1, sessionId: id as SessionFeed['sessionId'], generation: 'generation' as SessionFeed['generation'], revision: 1, updatedAt: 1000,
+    version: 2, sessionId: id as SessionFeed['sessionId'], generation: 'generation' as SessionFeed['generation'], revision: 1, updatedAt: 1000,
     owner: { sessionId: id as SessionFeed['sessionId'], generation: 'generation' as SessionFeed['generation'],
       terminal: { coreId: 'core' as CoreId, terminalId: id as TerminalId, address: id as TerminalAddress, socket: '/fixture/socket', sessionNamespace: 'fixture' },
       cwd: '/fixture', sessionFile: null, name: id },
     placement: null, lifecycle: 'live', status: { native: 'idle', effective: 'idle', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'No counters' },
     approvals: [{ uuid: 'approval', scope: 'global', repoKey: null, ownerSessionId: null, category: 'insight', preview: 'Review this' }],
     notifications: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/capability' }, errors: [],
@@ -171,7 +171,7 @@ describe('Spider panel', () => {
   test('packaged run actions carry only canonical paths and owner generation', async () => {
     const output=await scene<{calls:string[][];commands:unknown[]}>(`const f=JSON.parse(files[0]);f.updatedAt=Date.now();f.runs={total:1,truncated:false,rows:[{id:'r1',ownerSessionId:'fixture',name:'Run',status:'done',childMode:'print',canSteer:false,startedAt:1,finishedAt:2,viewer:null,result:null}]};files[0]=JSON.stringify(f);const calls=[];
       api.exec=async(cmd,args)=>{if(args[1]==='ipc'){calls.push([cmd,...args]);const request=JSON.parse(args[5]);return {code:0,stdout:JSON.stringify(request.op==='ping'?{ok:true,op:'ping',status:{native:'idle',effective:'idle'}}:{ok:true,op:request.op,viewer:'viewer-t1'}),stderr:''};}return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
-      initView(panel,cx);await tasks[0];panel.expanded.add('fixture');byId(panel.render(cx),'view-fixture-todos').events.on_click({},cx);byId(panel.render(cx),'session-run-r1').events.on_click({},cx);await drain();console.log(JSON.stringify({calls,commands}));`);
+      initView(panel,cx);await tasks[0];panel.expanded.add('fixture');byId(panel.render(cx),'view-fixture-ledger').events.on_click({},cx);byId(panel.render(cx),'session-run-r1').events.on_click({},cx);await drain();console.log(JSON.stringify({calls,commands}));`);
     expect(output.calls.map(argv=>[argv[0],argv[1],argv[2],argv[3],JSON.parse(argv[4]),argv[5],JSON.parse(argv[6])])).toEqual([
       ['/fixture/node','/fixture/cli.mjs','ipc','--descriptor',{version:1,sessionId:'fixture',generation:'generation',address:'/fixture/ipc',capabilityFile:'/fixture/capability'},'--request',{op:'openRun',runId:'r1',generation:'generation'}],
     ]);
@@ -296,8 +296,8 @@ describe('Spider panel', () => {
   test('returns every live feed when newer stale feeds alone exhaust the reply budget', async () => {
     const output = await fileScene(`await fs.rm(path.dirname(file),{recursive:true});
       const base=JSON.parse(files[0]), now=Date.now();
-      for(let i=0;i<8;i++) {const f=structuredClone(base);f.sessionId=f.owner.sessionId='a-stale-'+i;f.updatedAt=1;f.lifecycle='closed';f.padding='x'.repeat(900000);
-        const dir=path.join(props.feedRoot,'sessions',f.sessionId);await fs.mkdir(dir,{recursive:true});const target=path.join(dir,'session.json');await fs.writeFile(target,JSON.stringify(f));await fs.utimes(target,new Date(now),new Date(now+i));}
+      for(let i=0;i<8;i++) {const f=structuredClone(base);f.sessionId=f.owner.sessionId='a-stale-'+i;f.updatedAt=1;f.lifecycle='closed';
+        const dir=path.join(props.feedRoot,'sessions',f.sessionId);await fs.mkdir(dir,{recursive:true});const target=path.join(dir,'session.json');await fs.writeFile(target,JSON.stringify(f)+' '.repeat(900000));await fs.utimes(target,new Date(now),new Date(now+i));}
       for(let i=0;i<2;i++) {const f=structuredClone(base);f.sessionId=f.owner.sessionId='z-live-'+i;f.updatedAt=now;
         const dir=path.join(props.feedRoot,'sessions',f.sessionId);await fs.mkdir(dir,{recursive:true});const target=path.join(dir,'session.json');await fs.writeFile(target,JSON.stringify(f));await fs.utimes(target,new Date(now-60000),new Date(now-60000+i));}`);
     expect(output.ids.slice(0,2)).toEqual(['z-live-1','z-live-0']);
@@ -313,11 +313,12 @@ describe('Spider panel', () => {
     expect(output.ids, JSON.stringify(output)).toEqual(['fixture']); expect(output.text.join(' ')).not.toContain('fixture');
   });
   test('missing usage says so, draws no bar, and shared memories need review', async () => {
-    const output = await scene(`const f = JSON.parse(files[0]); f.runs.total=14; f.runs.truncated=true; f.todos.total=9; f.todos.truncated=true;
+    const output = await scene(`const f = JSON.parse(files[0]); f.runs.total=14; f.runs.truncated=true; f.ledger={...f.ledger,active:9,total:9,truncated:true,rows:[1,2,3,4,5].map(n=>({sessionId:f.sessionId,id:'work-'+n,state:'Next',goal:'Goal '+n,next:'Start',latest:'Planned'}))};
       files[0]=JSON.stringify(f); initView(panel,cx); await tasks[0]; panel.expanded.add('fixture'); console.log(JSON.stringify(texts(panel.render(cx))));`);
     const text = output.join(' ');
     expect(output).toContain('Usage unavailable'); expect(text).not.toContain('0 credits');
-    expect(text).not.toMatch(/14 runs|9 todos|Showing/);
+    expect(output).toContain('+4 more active in /ledger');
+    expect(text).not.toMatch(/14 runs|9 active workstreams|Showing/);
     expect(output.filter(text => /memor|shared|Review/.test(text))).toEqual([]);
     // The reason sits in the bar's tooltip; no track is drawn.
     const bar = await scene<{tip: unknown; track: boolean}>(`initView(panel,cx);await tasks[0];const tree=panel.render(cx);
@@ -325,7 +326,7 @@ describe('Spider panel', () => {
     expect(bar).toEqual({ tip: 'No counters', track: false });
   });
   test('rejects malformed and unknown feed versions with a timestamped unavailable source', async () => {
-    const output = await scene(`files.splice(0, files.length, '{broken', JSON.stringify({...JSON.parse(files[0]),version:2}));
+    const output = await scene(`files.splice(0, files.length, '{broken', JSON.stringify({...JSON.parse(files[0]),version:3}));
       initView(panel,cx); await tasks[0]; console.log(JSON.stringify(texts(panel.render(cx))));`);
     expect(output.join(' ')).toContain("Spider skipped 2 session feeds it couldn't parse.");
     expect(output.join(' ')).toContain("Spider couldn't read any session feed.");

@@ -1,3 +1,4 @@
+import { dispatchOptions } from "@spider/roam/peer-policy";
 import { MoveSetupError, type MoveSetupStage } from "@spider/roam/setup-failure";
 import { publishOwnedMoveReadiness } from "./move-readiness";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -51,7 +52,7 @@ export async function createMoveActivation(input: MoveActivationInput): Promise<
     const core = openLocalCore(input.root);
     closeCore = () => core.close();
     const journal = openFreezeJournal(join(input.root, "roam", "journal.db"));
-    const herdr = loadHerdrConfig(input.root), transport = createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers });
+    const herdr = loadHerdrConfig(input.root), transport = createTransport(dispatchOptions(config, herdr.core.binary, process.env));
     stage = "live-freeze";
     const ctx = context();
     if (!ctx || ctx.sessionManager.getSessionId() !== input.sessionId || ctx.sessionManager.getSessionFile() !== input.file) throw new Error("participant-context-unavailable");

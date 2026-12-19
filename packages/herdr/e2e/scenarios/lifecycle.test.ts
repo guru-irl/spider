@@ -15,17 +15,17 @@ import { configureActiveHerdr, configureHerdr, connectOwnedShell, installScripts
 import { stagePayload, type PayloadHandle } from '../fixtures/payloads/index.js';
 import { forkInteractive, newInteractive, quitPi, reloadInteractive, replaceRpcSession, resumeInteractive, signalPi } from '../fixtures/lifecycle-driver.js';
 
-const todoMarker = 'first-session-only';
+const workMarker = 'first-session-only';
 function writeFailureScript(id: string): ScriptFile['scripts'][string] {
   return [
     { steps: [{ tool: { id: `${id}-exec`, name: 'spider', arguments: { action: 'exec', language: 'shell', code: "printf 'local-hook-ok\\n'" } } }] },
-    { steps: [{ tool: { id: `${id}-todo`, name: 'spider', arguments: { action: 'todo', op: 'add', text: `hook-${id}` } } }] },
+    { steps: [{ tool: { id: `${id}-ledger`, name: 'spider', arguments: { action: 'ledger', op: 'add', goal: `hook-${id}`, doneWhen: 'The hook is checked', next: 'Inspect the hook' } } }] },
     { steps: [{ text: `${id} completed` }] },
   ];
 }
 function listScript(id: string): ScriptFile['scripts'][string] {
   return [
-    { steps: [{ tool: { id: `${id}-todos`, name: 'spider', arguments: { action: 'todo', op: 'list' } } }] },
+    { steps: [{ tool: { id: `${id}-ledger`, name: 'spider', arguments: { action: 'ledger', op: 'list' } } }] },
     { steps: [{ tool: { id: `${id}-triggers`, name: 'spider', arguments: { action: 'loop' } } }] },
     { steps: [{ text: `${id} checked` }] },
   ];
@@ -420,7 +420,7 @@ export const scenarios: readonly ScenarioDefinition[] = [{
     await configureHerdr(suite, false, false);
     await installScripts(suite, {
       create: [
-        { steps: [{ tool: { id: 'todo-create', name: 'spider', arguments: { action: 'todo', op: 'add', text: todoMarker } } }] },
+        { steps: [{ tool: { id: 'ledger-create', name: 'spider', arguments: { action: 'ledger', op: 'add', goal: workMarker, doneWhen: 'The session data is checked', next: 'Inspect the session data' } } }] },
         { steps: [{ tool: { id: 'trigger-create', name: 'spider', arguments: { action: 'schedule', name: 'fixture-wakeup', delaySeconds: 3600, prompt: 'fixture future prompt' } } }] },
         { steps: [{ text: 'first session created' }] },
       ],
@@ -433,7 +433,7 @@ export const scenarios: readonly ScenarioDefinition[] = [{
     try {
       await pi.waitEvent('session_start', () => true, deadline(60_000));
       await pi.prompt(`${marker('create')} create session data`, deadline(90_000));
-      expect((await pi.toolResult('todo-create', deadline(10_000))).isError).toBe(false);
+      expect((await pi.toolResult('ledger-create', deadline(10_000))).isError).toBe(false);
       expect((await pi.toolResult('trigger-create', deadline(10_000))).isError).toBe(false);
       const firstState = (await pi.rpc({ type: 'get_state' })).data as { sessionId: string; sessionFile: string };
       expect(firstState.sessionId).toBeTruthy();
@@ -448,22 +448,26 @@ export const scenarios: readonly ScenarioDefinition[] = [{
       const freshId = ((await pi.rpc({ type: 'get_state' })).data as { sessionId: string }).sessionId;
       expect(freshId).not.toBe(firstState.sessionId);
       await pi.prompt(`${marker('fresh')} inspect fresh session`, deadline(90_000));
-      const freshTodos = await pi.toolResult('fresh-todos', deadline(10_000));
+      const freshLedger = await pi.toolResult('fresh-ledger', deadline(10_000));
       const freshTriggers = await pi.toolResult('fresh-triggers', deadline(10_000));
-      expect(freshTodos.isError).toBe(false); expect(freshTriggers.isError).toBe(false);
-      expect(JSON.stringify(freshTodos.result)).not.toContain(todoMarker);
+      expect(freshLedger.isError).toBe(false); expect(freshTriggers.isError).toBe(false);
+      expect(JSON.stringify(freshLedger.result)).not.toContain(workMarker);
       expect(JSON.stringify(freshTriggers.result)).not.toContain('fixture-wakeup');
 
       expect((await replaceRpcSession(pi, { kind: 'resume', sessionFile: firstState.sessionFile })).response.data).toMatchObject({ cancelled: false });
       expect(((await pi.rpc({ type: 'get_state' })).data as { sessionId: string }).sessionId).toBe(firstState.sessionId);
       await pi.prompt(`${marker('resumed')} inspect resumed session`, deadline(90_000));
-      expect(JSON.stringify((await pi.toolResult('resumed-todos', deadline(10_000))).result)).toContain(todoMarker);
+      const resumedLedger = await pi.toolResult('resumed-ledger', deadline(10_000));
+      expect(resumedLedger.isError).toBe(false);
+      expect(JSON.stringify(resumedLedger.result)).toContain(workMarker);
       expect(JSON.stringify((await pi.toolResult('resumed-triggers', deadline(10_000))).result)).toContain('fixture-wakeup');
       expect((await replaceRpcSession(pi, { kind: 'fork', entryId: forkEntry! })).response.data).toMatchObject({ cancelled: false });
       const forkId = ((await pi.rpc({ type: 'get_state' })).data as { sessionId: string }).sessionId;
       expect(forkId).not.toBe(firstState.sessionId); expect(forkId).not.toBe(freshId);
       await pi.prompt(`${marker('forked')} inspect fork`, deadline(90_000));
-      expect(JSON.stringify((await pi.toolResult('forked-todos', deadline(10_000))).result)).not.toContain(todoMarker);
+      const forkedLedger = await pi.toolResult('forked-ledger', deadline(10_000));
+      expect(forkedLedger.isError).toBe(false);
+      expect(JSON.stringify(forkedLedger.result)).not.toContain(workMarker);
       expect(JSON.stringify((await pi.toolResult('forked-triggers', deadline(10_000))).result)).not.toContain('fixture-wakeup');
       const herdr = join(suite.directories.SPIDER_GLOBAL_ROOT, 'herdr');
       await waitFor('one inactive process presence', async () => (await readdir(join(herdr, 'processes')).catch(() => [])).length, count => count === 1, deadline(20_000));
@@ -542,7 +546,7 @@ export const scenarios: readonly ScenarioDefinition[] = [{
         const firstTurn = Date.now();
         await active.prompt(`${marker('create')} original conversation`);
         await active.waitEvent('agent_settled', event => event.at >= firstTurn, deadline(90_000));
-        expect((await active.toolResult('todo-create', deadline(10_000))).isError).toBe(false);
+        expect((await active.toolResult('ledger-create', deadline(10_000))).isError).toBe(false);
         expect((await active.toolResult('trigger-create', deadline(10_000))).isError).toBe(false);
         await active.prompt('/name lifecycle-original');
         await waitFor('original session title', async () => (await suite.hc(['get', active.terminal, '--json'])).json as { title?: string } | null,
@@ -565,7 +569,9 @@ export const scenarios: readonly ScenarioDefinition[] = [{
         expect((await readFeed(firstFeedPath))?.lifecycle, 'new does not mark the old feed closed').toBe('live');
         const secondTurn = Date.now(); await active.prompt(`${marker('fresh')} second conversation`);
         await active.waitEvent('agent_settled', event => event.at >= secondTurn, deadline(90_000));
-        expect(JSON.stringify((await active.toolResult('fresh-todos', deadline(10_000))).result)).not.toContain(todoMarker);
+        const freshLedger = await active.toolResult('fresh-ledger', deadline(10_000));
+        expect(freshLedger.isError).toBe(false);
+        expect(JSON.stringify(freshLedger.result)).not.toContain(workMarker);
         expect(JSON.stringify((await active.toolResult('fresh-triggers', deadline(10_000))).result)).not.toContain('fixture-wakeup');
         await active.prompt('/name lifecycle-other');
         await waitFor('second session title', async () => (await suite.hc(['get', active.terminal, '--json'])).json as { title?: string } | null,
@@ -579,7 +585,9 @@ export const scenarios: readonly ScenarioDefinition[] = [{
         expect((await readFeed(secondFeedPath))?.lifecycle, 'resume does not mark the replaced feed closed').toBe('live');
         const resumedAt = Date.now(); await active.prompt(`${marker('resumed')} inspect the restored owner`);
         await active.waitEvent('agent_settled', event => event.at >= resumedAt, deadline(90_000));
-        expect(JSON.stringify((await active.toolResult('resumed-todos', deadline(10_000))).result)).toContain(todoMarker);
+        const resumedLedger = await active.toolResult('resumed-ledger', deadline(10_000));
+        expect(resumedLedger.isError).toBe(false);
+        expect(JSON.stringify(resumedLedger.result)).toContain(workMarker);
         expect(JSON.stringify((await active.toolResult('resumed-triggers', deadline(10_000))).result)).toContain('fixture-wakeup');
 
         const fork = await forkInteractive(active);
@@ -593,7 +601,9 @@ export const scenarios: readonly ScenarioDefinition[] = [{
         await waitFor('clear the fork draft', () => active.draft(), text => text === '', deadline(30_000));
         const forkTurn = Date.now(); await active.prompt(`${marker('forked')} inspect the fork`);
         await active.waitEvent('agent_settled', event => event.at >= forkTurn, deadline(90_000));
-        expect(JSON.stringify((await active.toolResult('forked-todos', deadline(10_000))).result)).not.toContain(todoMarker);
+        const forkedLedger = await active.toolResult('forked-ledger', deadline(10_000));
+        expect(forkedLedger.isError).toBe(false);
+        expect(JSON.stringify(forkedLedger.result)).not.toContain(workMarker);
         expect(JSON.stringify((await active.toolResult('forked-triggers', deadline(10_000))).result)).not.toContain('fixture-wakeup');
         await quitPi(active);
         const forkFeedPath = join(suite.directories.SPIDER_GLOBAL_ROOT, 'herdr', 'sessions', forkId, 'session.json');
@@ -649,7 +659,7 @@ export const scenarios: readonly ScenarioDefinition[] = [{
           await denied.waitEvent('agent_settled', event => event.at >= before, deadline(90_000));
           const exec = await denied.toolResult(`${label}-exec`, deadline(10_000));
           expect(exec.isError).toBe(false); expect(JSON.stringify(exec.result)).toContain('local-hook-ok');
-          expect((await denied.toolResult(`${label}-todo`, deadline(10_000))).isError).toBe(false);
+          expect((await denied.toolResult(`${label}-ledger`, deadline(10_000))).isError).toBe(false);
         };
         await check('denied-before');
         await reloadInteractive(denied, deadline(90_000));

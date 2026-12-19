@@ -82,8 +82,8 @@ async function prove(story: Story) {
     } };
     endpoints.push(result); return result;
   };
-  const feed = (o: Owner, ep: SessionEndpoint): SessionFeed => ({ version: 1, sessionId: o.sessionId, generation: o.generation, revision: 1, updatedAt: now, owner: o,
-    lifecycle: 'live', placement: null, status: { native: 'working', effective: 'working', message: null }, runs: { rows: [summary(o.sessionId)], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+  const feed = (o: Owner, ep: SessionEndpoint): SessionFeed => ({ version: 2, sessionId: o.sessionId, generation: o.generation, revision: 1, updatedAt: now, owner: o,
+    lifecycle: 'live', placement: null, status: { native: 'working', effective: 'working', message: null }, runs: { rows: [summary(o.sessionId)], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], errors: [],
     ipc: { address: ep.descriptor.address, capabilityFile: ep.descriptor.capabilityFile } });
   const oldOwner = owner(), oldEndpoint = await endpoint(oldOwner); let value: SessionFeed | null = feed(oldOwner, oldEndpoint);

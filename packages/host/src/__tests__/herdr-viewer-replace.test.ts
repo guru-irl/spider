@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { AgentSessionRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
 import { ProcessTerminal } from '@earendil-works/pi-tui';
-import { openGlobal, setGlobalDbPathForTests } from '@spider/db-core';
+import { installLedgerSchema, openGlobal, setGlobalDbPathForTests, installLedgerReviewSchema } from '@spider/db-core';
 import { cleanupScratch } from '@spider/db-core/testutil';
 import { registerChild, teardownAll } from '../../../subagents/src/coordinators.js';
 import { RunStore } from '../../../subagents/src/run-store.js';
@@ -52,6 +52,13 @@ async function fixture() {
   execFileSync('git', ['init', '-q', h.directories.local]);
   setGlobalDbPathForTests(join(h.directories.global, 'global.db')); const global = openGlobal();
   const opened = openSessionRunDb(h.directories.local, h.owner!.sessionId); const store = new RunStore(opened.db);
+  installLedgerSchema(opened.db); installLedgerReviewSchema(opened.db);
+  opened.db.prepare('UPDATE roam_meta SET store_key=coalesce(store_key, ?)').run('worktree:fixture:main');
+  const seedSession = (id: string) => {
+    opened.db.prepare('INSERT OR IGNORE INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(id, 1);
+    opened.db.prepare('UPDATE sessions SET origin_machine=(SELECT machine_id FROM roam_meta) WHERE id=? AND parent_session_id IS NULL').run(id);
+  };
+  seedSession(h.owner!.sessionId);
   const hooks = new Map<string, Set<Function>>();
   const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); },
     getSessionName() { return undefined; }, registerTool() {}, registerCommand() {}, registerShortcut() {}, sendMessage() {} };
@@ -64,7 +71,7 @@ async function fixture() {
   await emit('session_start');
   const feed = JSON.parse(await readFile(join(h.directories.global, 'herdr/sessions', h.owner!.sessionId, 'session.json'), 'utf8'));
   const ipc = createSessionIpcClient({ version: 1, sessionId: feed.sessionId, generation: feed.generation, ...feed.ipc });
-  return { h, manager, ctx, store, ipc, emit, feed, hooks, async close() { ipc.dispose(); await emit('session_shutdown', { reason: 'quit' }); opened.db.close(); global.close(); await h.close(); expect(await h.remainingOwnedResources()).toEqual([]); } };
+  return { h, manager, ctx, store, ipc, emit, feed, hooks, seedSession, async close() { ipc.dispose(); await emit('session_shutdown', { reason: 'quit' }); opened.db.close(); global.close(); await h.close(); expect(await h.remainingOwnedResources()).toEqual([]); } };
 }
 
 // Regression: full host registration kills children before its later Herdr shutdown hook.
@@ -109,8 +116,9 @@ async function replaceCase(reason: 'new' | 'resume' | 'fork') {
     const emit = async (event: { type: string }) => { for (const handler of [...hooks.get(event.type) ?? []]) await handler(event, ctx); };
     const activationErrors: unknown[] = [];
     const mount = realMount(api as never, { packageRoot: f.h.root, actionContext: () => ({}) as never, reportError: error => activationErrors.push(error),
-      views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } } });
+      views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } } });
     activations.push({ async close() { await emit({ type: 'session_shutdown', reason: 'quit' } as { type: string }); await mount.dispose(); } });
+    f.seedSession(manager.getSessionId());
     await emit(options.sessionStartEvent!);
     expect(activationErrors).toEqual([]); expect(mount.enabled(), notices.join('\n')).toBe(true);
     return { session: { sessionManager: manager, sessionFile: manager.getSessionFile(), abort: async () => {}, dispose() {},

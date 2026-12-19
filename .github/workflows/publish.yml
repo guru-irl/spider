@@ -32,6 +32,8 @@ jobs:
     name: Build and verify npm package
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      ROAM_V14_REQUIRED: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,6 +67,9 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck
+
+      - name: Prepare schema 14 compatibility source
+        run: bash scripts/ci/roam-v14-source.sh
 
       - name: Test
         run: npm test

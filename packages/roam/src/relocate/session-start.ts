@@ -106,6 +106,8 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
       if (home.machineId !== ports.localMachineId && home.moveId === null)
         return refuse("This stopped box home has no move ID. Use `spider roam relocate` to bring the confirmed stopped copy to the Mac, then use Start.");
     }
+    const entry = await homes.verifyLedger({ sessionId: home.sessionId, destinationMachine: home.machineId }, home, "enter");
+    if (!entry.ok) return refuse(entry.refusal.nextStep);
     const checked = await ports.checkStart(home);
     if (!checked.ok) return refuse(`${checked.refusal.message} ${checked.refusal.nextStep}`);
     const review = store.configReview?.(home, checked.value);
@@ -130,6 +132,8 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
     const earlier = store.operation(request.operationId);
     bindingChecked(earlier !== null);
     if (earlier) return replay(request, await homes.read(request.sessionId), earlier);
+    const gate = await homes.verifyLedger({ sessionId: home.sessionId, destinationMachine: home.machineId }, home, "commit");
+    if (!gate.ok) return refuse(gate.refusal.nextStep);
     const committed: RunningHome = home.state === "running" ? home : { ...home, state: "running", epoch: home.epoch + 1, updatedAt: clock.now() };
     const binding = { action: "start", request, committed } as const;
     const pending: StartRecord = { action: "start", operationId: request.operationId, expected: home, committed, observedAt: null, contactReason: null };
@@ -165,8 +169,19 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
         store.write({ ...pending, observedAt, contactReason });
     });
   }
+  async function mayLaunch(home: RunningHome): Promise<boolean> {
+    const checked = await underLock(home.sessionId, async () => {
+      if (!await stillPending(home)) return false;
+      const proof = await homes.verifyLedger({ sessionId: home.sessionId, destinationMachine: home.machineId }, home, "resume");
+      return proof.ok ? stillPending(home) : proof.refusal.nextStep;
+    });
+    if (typeof checked === "boolean") return checked;
+    await save(home, null, checked);
+    return false;
+  }
   async function complete(home: RunningHome, canLaunch: boolean, placement?: SessionPlacement): Promise<void> {
     if (!await stillPending(home)) return;
+    if (canLaunch && !await mayLaunch(home)) return;
     if (canLaunch && !(await ports.publishHome(home, home.machineId)).ok) {
       await save(home, null, "The exact running home has not reached its machine.");
       return;
@@ -183,9 +198,9 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
       if (!finished?.ok) { await save(home, null, finished?.refusal.message ?? "The committed arrival note is pending."); return; }
     }
     if (canLaunch && await stillPending(home) && await ports.ownerFree(home, placement)) {
-      if (!await stillPending(home)) return;
+      if (!await mayLaunch(home)) return;
       if (!(await ports.activate(home, placement)).ok) { await save(home, null, "The session membership has not been activated."); return; }
-      if (!await stillPending(home)) return;
+      if (!await mayLaunch(home)) return;
       // A lost launch reply says nothing about whether pi actually started.
       await ports.start(home, placement);
     }

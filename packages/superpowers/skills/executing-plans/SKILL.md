@@ -5,11 +5,7 @@ description: Use when implementing a written plan inline in this session, with a
 
 # Executing Plans
 
-Implement the plan yourself, task by task, in this session. No worker or
-reviewer per task; one fresh-context whole-branch review at the end. The
-plan's briefs are requirements, RED then GREEN is each task's test gate, and
-the shared ledger survives compaction. Announce that you are implementing the
-plan inline. Do not pause for permission between ordinary tasks.
+Implement the plan yourself, task by task, in this session. No worker or reviewer per task; one fresh-context whole-branch review at the end. The plan's briefs are requirements, RED then GREEN is each task's test gate, and the plan's progress file supports recovery after compaction. Announce that you are implementing the plan inline. Do not pause for permission between ordinary tasks.
 
 **Escalation takes priority over upstream's "rulings, not stalls" and "only
 four stops":** Ledger only local, reversible decisions that cannot change
@@ -22,14 +18,7 @@ ruling. Continue without an unnecessary check-in only when none applies.
 
 ## When to Use
 
-Choose Inline when the user selected it, or when per-task subagents are not
-available. For per-task independent review use
-[subagent-driven-development](../subagent-driven-development/SKILL.md).
-Both methods use **the same plan workspace and ledger format**, so either
-can recover the other's completed tasks. Verify an isolated worktree with
-using-git-worktrees first. Never start implementation on main without
-explicit consent. Load test-driven-development before Task 1, and use
-verification-before-completion for each completion claim.
+Choose Inline when the user selected it, or when per-task subagents are not available. For per-task independent review use [subagent-driven-development](../subagent-driven-development/SKILL.md). Both methods use **the same plan workspace and progress format**, so either can recover the other's completed tasks. The SDD ledger below means that plan's `progress.md`, not the Spider Ledger workstream. Verify an isolated worktree with using-git-worktrees first. Never start implementation on main without explicit consent. Load test-driven-development before Task 1, and use verification-before-completion for each completion claim.
 
 ## Setup and Recovery
 
@@ -56,25 +45,13 @@ Read the saved plan and relevant spec, then use the plan to identify the next ta
    `plan-path` and related task/review artifacts into it. Do not move or delete
    the entire `.superpowers/sdd/` directory. Adopted legacy workspaces are
    never eligible for cleanup.
-4. Read plan, Spec if named, Global Constraints and Review Focus. Add one
-   `spider todo` for each task. Scan shared interfaces for contradictions,
-   ledger the checked producer/consumer pairs, and escalate conflicts that
-   change the outcome. Note a missing/unreachable spec in the ledger; rulings
-   without a spec are provisional. Each task's internal consistency is checked when
-   reading its brief. If a workspace is lost to `git clean -fdx`, recover
-   from `git log`, not recollection.
+4. Read the plan, Spec if named, Global Constraints and Review Focus. With Spider, create one Ledger workstream per independently deliverable outcome, with `goal`, `doneWhen`, `next`, and the plan's required tasks as scoped steps. Record each stable work ID in `progress.md`. On resume, read the existing workstream for its current revision and next action rather than adding a replacement. If the ID is missing, search for existing work before deciding whether to add it. Use [pi-tools.md](../using-superpowers/references/pi-tools.md) for the add, revisions, dispositions, and non-Spider fallback. Scan shared interfaces for contradictions, record the checked producer/consumer pairs in `progress.md`, and escalate conflicts that change the outcome. Note a missing or unreachable spec there; rulings without a spec are provisional. Check each task's internal consistency when reading its brief. If a workspace is lost to `git clean -fdx`, recover from `git log`, not recollection.
 
 ## Per-Task Loop
 
 ### Take the task
 
-Via `spider exec`, run `bash scripts/task-start PLAN_FILE N`. It calls the
-shared `task-brief` using bash, prints the **absolute** brief path and the
-exact full BASE SHA (`git rev-parse HEAD`). Read the brief, even if you
-remember its task title. Keep its `spider todo` not done until completion; spider todos are binary,
-not an in-progress state. A brief is one
-task, not the entire plan. Redirect large outputs to files in the workspace
-and inspect the relevant tail, not a pasted transcript.
+Via `spider exec`, run `bash scripts/task-start PLAN_FILE N`. It calls the shared `task-brief` using bash, prints the **absolute** brief path and the exact full BASE SHA (`git rev-parse HEAD`). Read the brief, even if you remember its task title. With Spider, keep the corresponding workstream active and record the next action as work proceeds. A brief is one task, not the entire plan. Redirect large outputs to files in the workspace and inspect the relevant tail, not a pasted transcript.
 
 ### Follow and verify each step
 
@@ -99,13 +76,9 @@ Run through `spider exec`:
 
 `bash scripts/task-done PLAN_FILE N BASE -- TEST_COMMAND [ARGS...]`
 
-Use the task's full covering test command. The script preserves full output
-in `<workspace>/task-N-tests.log`, prints the last lines and returns the
-**real command exit code**. Only on success does it append
-`Task N: complete (commits <base7>..<head7>, tests: <command> → <last result>)`
-to the ledger, creating a plan-ID first line if this is a new ledger. A
-failed test adds no completion line. Read its output; then toggle the todo
-and take the next task. A legacy ledger keeps its original first line.
+Use the task's full covering test command. The script preserves full output in `<workspace>/task-N-tests.log`, prints the last lines and returns the **real command exit code**. Only on success does it append `Task N: complete (commits <base7>..<head7>, tests: <command> → <last result>)` to the ledger, creating a plan-ID first line if this is a new ledger. A failed test adds no completion line. Read its output. With Spider, record the verified task result and, when applicable, the completed step in the workstream using its current revision. Then take the next task. A legacy progress file keeps its original first line.
+
+Task completion does not mean delivery. Keep the workstream active through review, merge, rollout, and any remaining checks required by `doneWhen`. The parent alone verifies the promised outcome and records delivery with a verification reference and dispositions for every required step.
 
 ## Common Rationalizations
 

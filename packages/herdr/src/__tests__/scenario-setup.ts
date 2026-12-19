@@ -363,7 +363,7 @@ try {
     assert.equal(await access(config.machines[0].runtime.directory).then(() => true, () => false), false, 'Shared setup must start with an unseeded destination');
     const setup = await acceptanceSetup(h, { machines: config.machines, parts: productionSetup });
     mount = mountHerdr(pi, { packageRoot, readConfig: async () => config,
-      views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } }, actionContext: () => ({ db, sessionId: h.owner!.sessionId }),
+      views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } }, actionContext: () => ({ db, sessionId: h.owner!.sessionId }),
       dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }),
         openApprovalDbs: () => ({ global: openDbAt(join(h.root, 'shared-global.db'), 'global'), repo: null }),
         readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),

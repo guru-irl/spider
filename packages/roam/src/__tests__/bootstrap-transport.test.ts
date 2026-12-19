@@ -5,12 +5,12 @@ import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
 import { HerdrError } from "@spider/herdr/client/parse";
 import { createTransport, observeProvisionRoute } from "../transport";
-import type { Peer } from "../contracts";
+import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig } from "../contracts";
 import { bootstrapPeer, healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
-function fixture(peers: readonly Peer[] = [bootstrapPeer], enrolled: readonly Peer[] = peers) {
+function fixture(peers: readonly Peer[] = [bootstrapPeer], enrolled: readonly Peer[] = peers, policy?: RoamConfig) {
   const cores = new Map(peers.map((peer, index) => [peer.alias, `remote-core-${index + 1}`]));
   const calls: { argv: readonly string[]; maxBytes: number; stdin?: Buffer }[] = [], events: string[] = [];
   const state = { reply: Buffer.from(JSON.stringify(inventoryEnvelope())), pairReply: Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" })), pairFailure: null as HerdrError | null, changeIdentity: false, hang: false, failure: null as HerdrError | null, observationFailure: null as HerdrError | null,
@@ -47,7 +47,7 @@ function fixture(peers: readonly Peer[] = [bootstrapPeer], enrolled: readonly Pe
   const fixtureRoot = process.env.SPIDER_GLOBAL_ROOT;
   if (!fixtureRoot) throw new Error("Fixture global root is required");
   const env = { HC_SOCKET: resolve(fixtureRoot, "bootstrap-fixture.sock"), HC_SESSION: "fixture" };
-  const transport = createTransport({ binary: "/fixture/hc", env, enrolled });
+  const transport = createTransport({ binary: "/fixture/hc", env, enrolled, policy });
   return { transport, state, calls, events, env };
 }
 
@@ -60,6 +60,18 @@ it("inventories an unenrolled peer using only the before-and-after core fence", 
   expect(test.calls).toHaveLength(1);
   await expect(test.transport.resolve(bootstrapPeer)).rejects.toMatchObject({ code: "machine-not-enrolled" });
   await expect(test.transport.exec(bootstrapPeer, ["status"], { timeoutMs: 1000, maxBytes: 1024 })).rejects.toMatchObject({ code: "unresolved-peer" });
+}, 5000);
+
+it("refuses bootstrap under peer policy before contacting hc", async () => {
+  const policy: RoamConfig = {
+    enabled: true, role: "hub", machineId: "00000000-0000-4000-8000-000000000002", hubMachineId: "00000000-0000-4000-8000-000000000002",
+    peerPolicySha256: "1".repeat(64), peers: [bootstrapPeer], discoveryRoots: [], coreUnit: "fixture.service",
+    syncMs: 1000, limits: { ...DEFAULT_LIMITS }, intercom: disabledIntercom(),
+  };
+  const test = fixture([bootstrapPeer], [bootstrapPeer], policy);
+  await expect(test.transport.bootstrapProbe(bootstrapPeer, "inventory")).rejects.toMatchObject({ code: "machine-not-enrolled" });
+  expect(test.events).toEqual([]);
+  expect(test.calls).toEqual([]);
 }, 5000);
 
 it("refuses an unavailable or ambiguous hc alias before probing", async () => {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { scanHandlerArgs } from "./control-parameter-analysis";
+import type { LedgerArgs } from "@spider/ledger";
 import { SPIDER_PARAMETERS } from "../extension";
 
 const root = new URL("../../../../", import.meta.url);
@@ -19,7 +20,6 @@ const handlers: Array<[string, string, string]> = [
   ["run", "packages/subagents/src/actions/run.ts", "runHandler"],
   ["kill", "packages/subagents/src/actions/kill.ts", "killHandler"],
   ["message", "packages/subagents/src/actions/message.ts", "messageHandler"],
-  ["todo", "packages/todo/src/actions.ts", "makeTodo"],
   ["skill", "packages/organism/src/actions.ts", "skillAction"],
   ["loop", "packages/host/src/loop/index.ts", "loop"],
   ["schedule", "packages/host/src/loop/index.ts", "schedule"],
@@ -55,7 +55,7 @@ describe("model-facing control and run parameters", () => {
   it("declares reads from all action handlers and argument-receiving helpers", () => {
     const declared = new Set(Object.keys(SPIDER_PARAMETERS.properties));
     // context receives only Pi's live context, never an action argument object.
-    expect(["context", ...handlers.map(([action]) => action)].sort()).toEqual(SPIDER_PARAMETERS.properties.action.enum.filter(action => action !== "notify").sort());
+    expect(["context", "ledger", ...handlers.map(([action]) => action)].sort()).toEqual(SPIDER_PARAMETERS.properties.action.enum.filter(action => action !== "notify").sort());
     const missing: string[] = [];
     for (const [action, path, handler] of handlers) {
       const file = fileURLToPath(new URL(path, root));
@@ -104,19 +104,27 @@ describe("model-facing control and run parameters", () => {
     expect(() => scanHandlerArgs("function handle(args: any, key: string) { return args[key]; }", "handle")).toThrow(/dynamic args key/);
   });
 
-  it("declares and describes config unset and todo remove", () => {
+  it("declares every field in the Ledger wire contract", () => {
+    // parseLedger validates dynamic field maps, not direct args.foo reads.
+    type Keys<T> = T extends unknown ? keyof T : never;
+    const properties = SPIDER_PARAMETERS.properties satisfies Record<Keys<LedgerArgs>, unknown>;
+    const rules = SPIDER_PARAMETERS.allOf[0].then;
+    for (const key of rules.propertyNames.enum) expect(Object.hasOwn(properties, key), key).toBe(true);
+  });
+
+  it("declares and describes config unset and explicit Ledger transitions", () => {
     const { op } = SPIDER_PARAMETERS.properties;
-    for (const name of ["unset", "remove"]) {
+    for (const name of ["unset", "record", "deliver", "abandon"]) {
       expect(op.enum).toContain(name);
       expect(op.description).toMatch(new RegExp(`\\b${name}\\b`));
     }
   });
 
-  it("describes todo removal, safe clearing and cross-session selectors", () => {
+  it("describes scoped Ledger selectors without bulk removal", () => {
     const p = SPIDER_PARAMETERS.properties;
-    expect(p.op.enum).toContain("remove");
-    expect(p.force.description).toMatch(/todo.*clear.*all/i);
-    expect(p.session.description).toMatch(/toggle.*remove/i);
-    expect(p.session.description).toMatch(/all.*reject/i);
+    for (const retired of ["toggle", "clear", "remove"]) expect(p.op.enum).not.toContain(retired);
+    expect(p.id.description).toMatch(/Ledger.*stable.*L42/i);
+    expect(p.sessionId.description).toMatch(/narrow.*authorized session/i);
+    expect(p.cursor.description).toMatch(/never follow automatically/i);
   });
 });

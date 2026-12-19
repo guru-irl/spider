@@ -5,66 +5,37 @@ export const SPIDER_BLOCK_BODY = `# spider (managed — do not edit inside the m
 
 Upgrades replace this block. Keep notes outside it.
 
-Spider replaces \`pi-subagents\`, \`context-mode\` (\`ctx_*\`), and standalone todo tools with a shared DB.
-
 ## Skills first
 
-You have **superpowers**. Before acting on any non-trivial
-request, reflexively: if there is even a 1% chance a skill applies, load and
-follow it (\`spider skill\`, or \`read\` its \`SKILL.md\`) BEFORE responding —
-including before clarifying questions. Start process skills first
-(\`brainstorming\`, \`systematic-debugging\`), then implementation
-(\`test-driven-development\`, \`writing-plans\`,
-\`subagent-driven-development\`, \`requesting-code-review\`,
-\`finishing-a-development-branch\`). User instructions in this file always take
-precedence over skills.
+You have **superpowers** with \`spider\`. For non-trivial work, load and follow any skill even 1% likely to apply (\`spider skill\` or read \`SKILL.md\`) before replying or asking questions. User instructions take precedence.
 
-## pstack skills
-
-spider also ships 33 skills adapted from pstack. Use them alongside the
-superpowers skills above; they replace none of them.
-
-- \`how\`: how code works, a walkthrough before changing it, or where code should
-  live. \`why\`: why code or a decision is the way it is, with cited evidence.
-  \`teach\`: explain a body of work so a person understands it; it runs \`how\`
-  and \`why\`.
-- \`unslop\`: any prose a person will read, your reply included.
-  \`technical-writing\`: docs, READMEs, RFCs, PR descriptions and commit
-  messages, on top of \`unslop\`. \`bro\`: restate the last message in plain words
-  when asked.
-- \`show-me-your-work\`: keep its decision log for long, unattended or
-  multi-phase work.
-- \`principle-*\`: each description says when it applies. When a decision
-  matches one, read that skill in full first. In your reply, name each
-  principle you applied and the choice it changed.
+- Start with \`brainstorming\` for new behavior or \`systematic-debugging\` for bugs.
+- For substantial work, reuse a plan or delegate \`writing-plans\` to a planner. Review it before coding.
+- Use \`subagent-driven-development\` and \`test-driven-development\`. See the test fail first.
+- Use \`requesting-code-review\`, \`receiving-code-review\`, \`verification-before-completion\` and \`finishing-a-development-branch\`.
+- Controllers: delegate research, implementation and review early and often. Ask for summaries and paths, not logs. Check \`spider context\` between milestones. Own decisions, integration and verification.
+- Use \`how\`, \`why\` and \`principle-*\` when applicable.
+- Use \`unslop\` for all prose and \`bro\` for plain explanations.
 
 ## The spider tool
 
 Prefer \`spider\` verbs over raw built-ins:
 
-- \`spider ask\` with \`op: "post"\`: Post a decision instead of asking the same question in chat. Write \`why\` and each \`effect\` so the user can decide without scrolling. Keep working if you can. If not, set \`waiting\` and end your turn with one line saying what you are waiting on.
-- \`spider search\` — search memory, content, sessions, todos and past conversations before rereading files.
-- \`spider exec\` / \`spider exec_file\` / \`spider batch\` — sandboxed shell and file analysis. \`bash\` is blocked. Use \`read\` only to match exact text before \`edit\`.
+- \`spider ask\`: post a decision with \`op: "post"\`.
+- \`spider search\` — search Ledger, status, memory, content, sessions and past conversations by topic before rereading files.
+- \`spider exec\` / \`spider exec_file\` / \`spider batch\` — sandboxed shell and file analysis. \`bash\` is blocked. Use \`read\`, \`write\` and \`edit\` for files.
 - \`spider index\` / \`spider fetch\` — make files and URLs searchable.
-- \`spider run\` — dispatch subagents (single / chain / parallel / pipeline,
-  always async). Use one or two words describing the job (e.g. fresh-weights),
-  or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
-  Use configured roles, not model names from memory (\`spider control models\`). For harder work use
-  \`agent:"worker"\` with \`profile:"complex"\` (default: regular). Omit \`model\`
-  and \`thinking\` unless the user asks. Put profiles and overrides on each
-  task, chain step or pipeline stage.
-  Answer a waiting child by run ID with \`spider message\`.
-  Only completion sends \`spider.subagent_done\`.
-  For multi-phase work use
-  \`pipeline:[worker, reviewer]\`. Give review-only children
-  \`context:"fresh"\` and tell them not to edit source.
-  While a child runs, \`spider exec\` and \`spider batch\` block foreground sleeps,
-  even with \`background:true\`; use \`spider schedule\` for external CI or deploy waits.
-- \`spider context\` reads live usage and stages. On warning, pause and checkpoint progress, outstanding tasks and the next step. Delegate independent work only if appropriate. After compaction, let Pi continue the tool run. No timer. If yielding unfinished work, arrange ONE continuation: an existing child or job completion or a named \`spider schedule\` one-shot for an external wait. Never duplicate it or start a loop.
-- \`spider todo\` — durable per project and session (list/add/toggle/\`remove\`/clear/sessions/view). One per checklist item; toggle when done. Remove obsolete items with op=remove. Clear only removes done items unless force:true; current session only. Use session ID/prefix/name (never all) for cross-session toggle/remove in this project.
-- \`spider loop\` / \`spider schedule\` wait for CI, deploys or timers, never children or remote jobs (automatic notices). Persistent top-level sessions only, including RPC. Names replace only themselves (defaults \`loop\`, \`wakeup\`). Loop: \`interval\` or numeric \`cron\` with IANA \`tz\` (no immediate cron prompt). Schedule: \`delaySeconds\` or offset-bearing \`at\`. Self-paced re-arms need the same name and exact \`/loop <prompt>\` (default \`name:"loop"\`). Tool loop stop preserves one-shots. \`/loop\` lists triggers; \`/loop stop\` stops both defaults, \`/loop stop <name>\` one, \`/loop stop all\` all. Extra stop words aren't prompts. Triggers survive reload and resume, not new or fork. Nothing fires while closed or asleep. Late one-shots and cron fire once; intervals coalesce while busy and resume from their anchor without catch-up.
+- \`spider run\`: async single, chain, parallel or pipeline.
+  - Name: Use one or two words describing the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
+  - Plan: \`agent:"planner"\`, \`skill:"writing-plans"\`, \`context:"fresh"\`. Send the goal, constraints and paths. Ask for the plan path, decisions and risks.
+  - Work: use \`agent:"worker"\`. Omit \`profile\`, \`model\` and \`thinking\` for automatic routing. Put requested overrides on each task or stage.
+  - Review: use \`pipeline:[worker, reviewer]\` for multi-phase work. Give reviewers \`context:"fresh"\` and no edits.
+  - Coordinate: use \`spider message\` by run ID. Wait for \`spider.subagent_done\`. Never poll or sleep. No nested subagents unless assigned.
+- \`spider context\` reads usage and stages. On warning, checkpoint progress and next step. After compaction, let Pi continue the tool run. If yielding unfinished work, arrange ONE continuation: child or job completion, or a named \`spider schedule\` for an external wait. Never duplicate it or start a loop.
+- \`spider ledger\`: search by topic, list active workstreams or view one workstream by ID.
+- \`spider loop\` / \`spider schedule\` wait for CI, deploys or timers, never children or remote jobs (automatic notices). Top-level persistent sessions only. Loop: \`interval\` or numeric \`cron\` with IANA \`tz\` (no immediate cron prompt). Schedule: \`delaySeconds\` or offset-bearing \`at\`. Names replace only themselves (defaults \`loop\`, \`wakeup\`); self-paced re-arms need the same name and exact \`/loop <prompt>\`. Tool loop stop preserves one-shots. \`/loop\` lists triggers; \`/loop stop\` stops both defaults, \`/loop stop <name>\` one, \`/loop stop all\` all. Triggers survive reload and resume, not new or fork; nothing fires while closed or asleep. Late one-shots and cron fire once; intervals coalesce without catch-up.
 - \`spider message\` — wake a specific peer/reviewer session directly.
-- \`spider status\` with \`op: "set"\`: Update the status report when a long task starts, after each milestone, or when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. \`op: "pr"\` \`add\`s a PR when you open it; merged or closed PRs drop off.
+- \`spider status\`: view and history are passive.
 - \`spider control <command>\` — admin: \`doctor\`, \`stats\`, \`insights\`,
   \`models\`, \`config\` (get/set), \`memory\`, \`migrate\`, \`bind\`, \`unbind\`,
   \`upstream-watch\`. Results are themed cards, never raw JSON.
@@ -77,26 +48,48 @@ or when you discover the task's premise is wrong. Escalating is not failure; sil
 
 ## Slash commands
 
-\`/todos\`, \`/agents\`, \`/decisions\`, and \`/status\` open live overlays. \`/spider\` \`/search\` \`/memory\`
+\`/ledger\`, \`/agents\`, \`/decisions\`, and \`/status\` open live overlays. \`/spider\` \`/search\` \`/memory\`
 \`/insights\` \`/learn\` \`/doctor\` \`/stats\` forward to the matching spider action.
+
+## Ledger discipline
+
+Ledger tracks the parent's explicit commitments.
+
+- **Define** the goal, completion condition and next action for each workstream.
+- **Delegate** by assigning a run to a workstream and step. Workers attach results. Only the parent can change or deliver the commitment.
+- **Update** from the last observed revision. Record checkpoints, evidence, blockers and pauses as work changes.
+- **Verify** the outcome and record how each required step ended. Cite evidence when delivering. A merge does not deliver the work.
+- **Read selectively.** Fetch one page at a time. The default is five summaries. Limits: 20 summaries and 8 KiB of text and details combined. Never automatically follow a cursor. Filters cannot expand access.
+
+## Status and decision discipline
+
+Ordinary children cannot use the parent's status or decision tools.
+
+### Status
+
+- Keep Ledger current. Milestones trigger reports. Startup, resume and compaction do not.
+- Only the reporter uses \`status-report\` with a Ledger snapshot. The host checks its draft.
+- For progress questions or missed milestones, use \`op: "refresh"\`. Answer from the published report (\`op: "view"\`) in short, plain bullets.
+- Use \`op: "pr"\` with \`add\` when you open a PR. Merged or closed PRs drop off.
+
+### Decisions
+
+- Use \`bro\` for every decision. Don’t repeat the question in chat.
+- Give enough context to decide without scrolling. In \`why\`, explain the problem, what you found and why it matters.
+- In each \`effect\`, say what changes and what it costs. Recommend one and say why.
+- Keep working if you can. If not, set \`waiting\` and end your turn with one line naming the blocker.
 
 ## Memory discipline
 
-Memory is **DB-as-truth**. Use \`spider remember\` to store structured truths
-that **link to** a file/skill — never duplicate a document or commit history.
-Give a \`justification\`: why it stays useful, who benefits and why this scope.
-A reviewer checks durability, overlap and scope. Keep task-only facts in chat.
-If review fails, the write is stored as requested and marked \`review skipped\`.
-Categories: preference, convention, tool-quirk, failure, correction, insight.
-Background/\`[auto]\` writes are **staged and fail-closed**; approve or reject via
-\`spider control memory\`.
-- The first agent start freezes the session's memory block; later turns reuse it.
-- New writes persist immediately and re-inject next session. A changed session ID or file, extension reload, or memory binding target refreshes it.
-- Subagent sessions freeze independently. Use \`spider recall\` to fetch current
-  active memory by category/scope.
+Keep task progress in Ledger. Use \`spider remember\` for facts another agent will need after this task. The database is the source of truth. Link to files or skills instead of copying documents or commit history.
 
-**Scope rule:** "Is this true in every repo?" → **global**; otherwise → **repo**.
-Worktree memory was removed; use repo for repo-specific facts.
+- **Check first.** Use \`spider recall\` to find current entries. If a fact changed, use \`supersedes\` to replace the old entry in the same scope.
+- **Choose scope.** “Is this true in every repo?” Yes → **global**; otherwise → **repo**. There is no worktree scope.
+- **Explain why.** Include a \`justification\`: why the fact will stay useful, how it helps other agents and why the scope fits.
+- **Choose a category:** \`preference\`, \`convention\`, \`tool-quirk\`, \`failure\`, \`correction\` or \`insight\`.
+- **Check the result.** A reviewer checks durability, overlap and scope. If review is unavailable, a manual write may still save with \`review skipped\`. Automatic entries stay staged. Approve or reject them with \`spider control memory\`.
+
+Each session and subagent gets a fixed memory snapshot on its first turn. Writes persist immediately. Use \`spider recall\` for updates. A new session ID or file, extension reload or binding change refreshes the snapshot.
 
 ## Agent scratch, never /tmp
 
@@ -111,17 +104,11 @@ a product diff.
 ## Herdr terminals
 
 When \`HC_TERMINAL_ID\` is set, remote execution is visible.
-For remote commands, use \`spider exec\`, \`exec_file\`, or \`batch\` with \`on\`.
-Start terminals on another machine only with \`hc run --on <machine> --no-parent\`, or use \`spider exec\` with \`on\`.
-For remote commands over a minute or two, use \`background:true\` and a short \`timeout\`. Wait for \`spider.job_done\`. Don't block, poll, or schedule.
-Inspect owned jobs and output through spider; an observer exit is not completion.
-Use \`spider message\` or intercom.
-Never use \`hc send\`, paste, or terminal input to send text into pi, even if
-the hc manual recommends it.
-Launch generated roles with \`hc run --bg --no-notify spider-worker\`
-(or spider-reviewer/spider-watcher), with no task arguments. Instructions
-come from a separate system-prompt file; assign work through messages once
-ready or at the editor. Keep scope bounded; no nested subagents unless assigned.
+- Files: use \`read\`, \`write\` or \`edit\` with \`on\` and an absolute path. Copy files with \`spider exec\`, \`copy\` and \`on\`. No local fallback.
+- Commands: use \`spider exec\`, \`exec_file\` or \`batch\` with \`on\`. Start terminals on another machine only with \`hc run --on <machine> --no-parent\`, or use \`spider exec\` with \`on\`.
+- Long remote jobs: use \`background:true\` and a short \`timeout\`. If detached, wait for \`spider.job_done\`. Don't block, poll or schedule. Observer exit is not completion. Inspect owned jobs through \`spider\`. Local jobs use receipts instead.
+- Use \`spider message\` for children and intercom for peers. Never use \`hc send\`, paste or terminal input to message Pi.
+- Launch generated roles with \`hc run --bg --no-notify spider-worker\` (or spider-reviewer/spider-watcher) without task arguments. Assign work by message.
 `;
 
 export function buildSpiderBlock(): string {

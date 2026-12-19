@@ -37,8 +37,8 @@ async function fixture() {
     ownsJob: () => false, openJob: () => null, openView() {}, openRun: () => null,
   }, root);
   cleanups.push(() => endpoint.dispose());
-  const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, lifecycle: 'live', placement: null,
-    status: { native: null, effective: null, message: null }, runs: { rows: [run], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], approvals: [], notifications: [], errors: [],
+  const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, lifecycle: 'live', placement: null,
+    status: { native: null, effective: null, message: null }, runs: { rows: [run], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], approvals: [], notifications: [], errors: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     ipc: { address: endpoint.descriptor.address, capabilityFile: endpoint.descriptor.capabilityFile } };
   await publishSessionFeed(root, feed);

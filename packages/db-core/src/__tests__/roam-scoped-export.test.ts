@@ -168,7 +168,15 @@ it("refuses an unprovable cut without truncating the exchange", () => {
   expect(source.db.prepare("SELECT seq, wire_json FROM roam_changes ORDER BY seq").all()).toEqual(before);
   source.db.prepare("DELETE FROM roam_changes WHERE seq = ?").run(after);
   expect(() => exportScopedExchange(source.db, request, policy, cap)).toThrow(/gap/);
-  expect(() => exportScopedExchange(source.db, forCut(source, 0), policy, cap)).toThrow(/parent/);
+
+  // Keep the change sequence intact so the parent proof, not the gap check, refuses.
+  const missingParent = replica("worktree", B);
+  seedWorktree(missingParent, SESSION, "run");
+  addEvent(missingParent.db, "tail", SESSION, "run");
+  missingParent.db.prepare("DELETE FROM roam_versions WHERE entity='runs' AND row_key='run'").run();
+  const parentBefore = missingParent.db.prepare("SELECT seq, wire_json FROM roam_changes ORDER BY seq").all();
+  expect(() => exportScopedExchange(missingParent.db, forCut(missingParent, 0), policy, cap)).toThrow(/parent/);
+  expect(missingParent.db.prepare("SELECT seq, wire_json FROM roam_changes ORDER BY seq").all()).toEqual(parentBefore);
 
   const repo = replica("repo", A);
   enableMemoryCapture(repo.db, repo.storeKey);

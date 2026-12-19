@@ -1,3 +1,4 @@
+import { createLedgerGate, advanceInitialLineage, advanceLineage, checkHomeWrite, checkInitialization } from "./ledger-gate";
 import { dirname, join } from "node:path";
 import type { Db } from "@spider/db-core";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
@@ -11,6 +12,7 @@ import type { HomeCasResult, HomeStore, HomeStoreOptions, RelocateHome, Relocate
 
 type MacSourceCheck = (sessionId: SessionId) => Promise<V0Result<void>>;
 export interface HubHomeStore extends HomeStore {
+  verifyLedger: import("../ledger-upgrade-contracts").VerifyLedger;
   compareAndSwap(expected: RelocateHome, next: RelocateHome, checkMacSource?: MacSourceCheck,
     onApplied?: (home: RelocateHome) => undefined): ReturnType<HomeStore["compareAndSwap"]>;
 }
@@ -118,6 +120,7 @@ export function createHomeStore(options: HomeStoreOptions): HubHomeStore {
       throw new Error("Home database identity does not match the hub");
   }
   return {
+    verifyLedger: createLedgerGate(db),
     async read(id) { return readManagedHome(db, id); },
     async list() {
       const rows = db.prepare("SELECT * FROM session_homes ORDER BY session_id").all() as HomeRow[];
@@ -127,6 +130,7 @@ export function createHomeStore(options: HomeStoreOptions): HubHomeStore {
       sessionId(id); machineId(sourceMachine);
       return db.withRetry(() => db.raw.transaction(() => {
         requireHub();
+        checkInitialization(db, id, sourceMachine);
         const old = findHomeRow(db, id);
         if (old) {
           if (old.machine_id !== sourceMachine) throw new Error("Home owner does not match the source");
@@ -142,7 +146,9 @@ export function createHomeStore(options: HomeStoreOptions): HubHomeStore {
           db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?, ?, 1, NULL, ?, 'running', NULL)")
             .run(id, sourceMachine, Date.now());
         }
-        return readManagedHome(db, id) as RunningHome;
+        const initialized = readManagedHome(db, id) as RunningHome;
+        advanceInitialLineage(db, initialized);
+        return initialized;
       }).immediate());
     },
     async compareAndSwap(expected, next, checkMacSource, onApplied) {
@@ -152,7 +158,9 @@ export function createHomeStore(options: HomeStoreOptions): HubHomeStore {
       const apply = () => db.withRetry(() => db.raw.transaction(() => {
         requireHub();
         const current = readManagedHome(db, expected.sessionId);
-        if (sameManagedHome(current, next)) return {kind:"already-applied" as const,home:current!};
+        const replay = sameManagedHome(current, next);
+        checkHomeWrite(db, expected, next, replay);
+        if (replay) return {kind:"already-applied" as const,home:current!};
         const result = db.prepare(`UPDATE session_homes SET machine_id=?, epoch=?, move_id=?, updated_at=?, state=?, destination=?
           WHERE session_id=? AND machine_id=? AND epoch=? AND state=? AND destination IS ? AND move_id IS ? AND updated_at=?`)
           .run(next.machineId,next.epoch,next.moveId,next.updatedAt,next.state,next.destination,
@@ -160,6 +168,7 @@ export function createHomeStore(options: HomeStoreOptions): HubHomeStore {
         const home = readManagedHome(db, expected.sessionId);
         if (result.changes !== 1) return { kind: "conflict" as const, home };
         if (!home) throw new Error("Applied CAS did not leave a managed home");
+        advanceLineage(db, expected, home);
         onApplied?.(home);
         return { kind: "applied" as const, home };
       }).immediate());
@@ -182,7 +191,7 @@ export function createHomeStore(options: HomeStoreOptions): HubHomeStore {
       requireHub();
       return withAwayHomeFenceLock(root, sessionId, async () => {
         const current = readManagedHome(db, sessionId);
-        if (sameManagedHome(current, next)) return { kind: "already-applied", home: next };
+        if (sameManagedHome(current, next)) return apply();
         if (!sameManagedHome(current, expected)) return { kind: "conflict", home: current };
         const fence = await readAwayHomeFence(root, sessionId);
         if (fence && expected.epoch <= fence.epoch && !matchesFence(expected, fence) &&
@@ -199,6 +208,7 @@ export function createHomeStore(options: HomeStoreOptions): HubHomeStore {
         if (!moveId) throw new Error("An away home needs a move ID");
         return withMacReservation(async () => {
           // If the process dies or the CAS loses after publication, the fence stays fail-closed.
+          checkHomeWrite(db, expected, next);
           await publishAwayHomeFence(root, sessionId, { machineId, epoch, moveId });
           return apply();
         });

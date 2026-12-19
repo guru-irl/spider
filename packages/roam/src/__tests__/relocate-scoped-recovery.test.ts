@@ -5,8 +5,8 @@ import {
   type ComparisonSide, type ComparisonTier,
 } from "./fixtures/relocate-scoped";
 
-function todoText(side: ComparisonSide, uuid: string): unknown {
-  return side.worktree.prepare("SELECT text FROM todos WHERE uuid = ?").pluck().get(uuid);
+function taskText(side: ComparisonSide, uuid: string): unknown {
+  return side.worktree.prepare("SELECT task FROM runs WHERE id = ?").pluck().get(uuid);
 }
 function head(side: ComparisonSide, tier: ComparisonTier): number {
   return side[tier].prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
@@ -35,20 +35,20 @@ it("normal sync fills the unrelated gap after scoped apply and a lost reply", as
       const beforeDelivery = cursors();
       const reply = await c.deliver(dropped ? { tier: dropped, boundary: "reply" } : undefined);
       c.scoped.reopen();
-      expect(todoText(c.scoped, "unrelated-todo"), `before catch-up, lost ${dropped ?? "no"} reply`).toBeUndefined();
+      expect(taskText(c.scoped, "unrelated-task"), `before catch-up, lost ${dropped ?? "no"} reply`).toBeUndefined();
       expect(cursors()).toEqual(beforeDelivery);
       expect(reply.kind).toBe(dropped ? "uncertain" : "verified");
       if (dropped !== "global") {
-        expect(todoText(c.scoped, "new-todo")).toBe("moved delta");
-        expect(todoText(c.scoped, "old-todo")).toBeUndefined();
+        expect(taskText(c.scoped, "new-task")).toBe("moved delta");
+        expect(taskText(c.scoped, "old-task")).toBeUndefined();
       }
       await c.sync(c.full);
       await c.reconcile();
       c.scoped.reopen();
       c.full.reopen();
-      expect(todoText(c.scoped, "unrelated-todo"), "ordinary catch-up must fill the gap").toBe("unrelated delta");
+      expect(taskText(c.scoped, "unrelated-task"), "ordinary catch-up must fill the gap").toBe("unrelated delta");
       expect(c.scoped.worktree.prepare("SELECT summary FROM run_events WHERE uuid='unrelated-tail'").pluck().get()).toBe("final unrelated event");
-      expect(c.scoped.worktree.prepare("SELECT deleted FROM roam_versions WHERE entity = 'todos' AND row_key = 'old-todo'").pluck().get()).toBe(1);
+      expect(c.scoped.worktree.prepare("SELECT deleted FROM roam_versions WHERE entity = 'runs' AND row_key = 'old-task'").pluck().get()).toBe(1);
       expect(homeOf(c.scoped.global, id)).toEqual(c.moving);
       expect(homeHistory(c.scoped, id).map(row => row.body)).toEqual([
         { session_id: id, machine_id: c.plan.source.machineId, epoch: 1, move_id: null, updated_at: 10, state: "running", destination: null },
@@ -79,7 +79,7 @@ it("recovers on either side of every store commit", async () => {
       const committed = transferTiers.slice(0, transferTiers.indexOf(tier) + (boundary === "reply" ? 1 : 0));
       expect(transferTiers.filter(key => c.receipt(c.scoped, key) !== null)).toEqual(committed);
       expect(homeOf(c.scoped.global, id)).toEqual(committed.includes("global") ? c.moving : c.plan.source);
-      expect(todoText(c.scoped, "new-todo")).toBe(committed.includes("worktree") ? "moved delta" : undefined);
+      expect(taskText(c.scoped, "new-task")).toBe(committed.includes("worktree") ? "moved delta" : undefined);
       expect(c.scoped.repo.prepare("SELECT content FROM memory WHERE uuid='new-repo'").pluck().get())
         .toBe(committed.includes("repo") ? "New bound repo fact" : undefined);
       if (committed.length < transferTiers.length) expect(() => c.proveReadBack()).toThrow();
@@ -92,7 +92,7 @@ it("recovers on either side of every store commit", async () => {
       c.scoped.reopen();
       c.proveReadBack();
       if (boundary === "reply") expect(transferTiers.filter(key => c.receipt(c.scoped, key) !== null)).toEqual(committed);
-      expect(todoText(c.scoped, "unrelated-todo")).toBe("unrelated delta");
+      expect(taskText(c.scoped, "unrelated-task")).toBe("unrelated delta");
       compareMovedState(c.scoped, c.full, id);
     } finally { c.close(); }
   }
@@ -103,7 +103,7 @@ it("recovers on either side of every store commit", async () => {
     expect(await c.deliver({ tier: "worktree", boundary: "missing-receipt" })).toEqual({ kind: "uncertain", reason: "read-back" });
     c.scoped.reopen();
     expect(c.receipt(c.scoped, "worktree")).toBeNull();
-    expect(todoText(c.scoped, "new-todo")).toBe("moved delta");
+    expect(taskText(c.scoped, "new-task")).toBe("moved delta");
     expect((await c.deliver()).kind).toBe("verified");
   } finally { c.close(); }
 });

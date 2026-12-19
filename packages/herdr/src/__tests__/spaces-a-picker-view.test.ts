@@ -21,8 +21,8 @@ const terminal = (address = 't1') => ({ address, parent: null, labels: {}, state
 const agent = (address = 't1', pane = 'p1', title = 'Pi · Pi · Pi') => ({ address, pane, space: 's1', space_name: 'Work', tab: 'tb1', title, program: { name: 'pi' }, status: 'working', pinned: false, focused: false });
 function feed(generation = 'gen-1', name = 'Writer') {
   const owner = { sessionId: 'session', generation, terminal: { coreId: 'core', terminalId: 't1', address: 't1', socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name };
-  return { version: 1, sessionId: 'session', generation, revision: 1, updatedAt: Date.now(), owner, lifecycle: 'live', placement: null,
-    status: { native: 'working', effective: 'working', message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false },
+  return { version: 2, sessionId: 'session', generation, revision: 1, updatedAt: Date.now(), owner, lifecycle: 'live', placement: null,
+    status: { native: 'working', effective: 'working', message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false },
     triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' } };
 }

@@ -1,3 +1,4 @@
+import { dispatchOptions } from "./peer-policy";
 import { authorizedPairLine } from "./intercom-pair-files";
 import { createHash, randomUUID } from "node:crypto";
 import { join, posix } from "node:path";
@@ -252,7 +253,8 @@ export function createProductionIntercomMaintenance(input: { root: string; confi
         let delegate = input.transport;
         if (!delegate) {
           journal ??= openJournal(join(input.root, "roam", "journal.db"));
-          delegate = createProvisionTransport({ binary: input.binary, env: input.env, enrolled: [pair.source, pair.target].filter(peer => peer.machineId !== local).map(effective) }, journal);
+          delegate = createProvisionTransport(dispatchOptions(input.config, input.binary, input.env,
+            [pair.source, pair.target].filter(peer => peer.machineId !== local).map(effective)), journal);
         }
         const result = { ...delegate, pinIntercomPeer: (peer: Peer) => delegate.pinIntercomPeer(effective(peer)) }; transports.set(pair.pairId, result); return result;
       };

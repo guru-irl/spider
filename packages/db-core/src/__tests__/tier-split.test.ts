@@ -99,7 +99,7 @@ describe("tier split — repo tier", () => {
 
 describe("tier split — worktree tier", () => {
   // Mutation: move sessions to REPO_SCHEMA → this test fails
-  it("fresh worktree db contains EXACTLY worktree-tier tables (sessions, content, todos, runs, run_events, events, vector_map, embed_queue)", () => {
+  it("fresh worktree db contains worktree-tier tables including Ledger but not retired todos", () => {
     const db = openDb(scratchDbPath("worktree-fresh")); opened.push(db);
     migrate(db, "worktree");
     const t = tables(db);
@@ -107,7 +107,11 @@ describe("tier split — worktree tier", () => {
     // Must have worktree-tier tables
     expect(t).toContain("sessions");
     expect(t).toContain("content");
-    expect(t).toContain("todos");
+    expect(t).toContain("ledger_owners");
+    expect(t).toContain("ledger_work");
+    expect(t).toContain("ledger_events");
+    expect(t).not.toContain("todos");
+    expect(t).not.toContain("todos_fts");
     expect(t).toContain("runs");
     expect(t).toContain("run_events");
     expect(t).toContain("events");

@@ -1,4 +1,5 @@
-import { openDbReadOnly } from "@spider/db-core";
+import { checkPrefixReady, HistoryRequired, proofFrameBytes, receiveProof, sealedThrough } from "./ledger-upgrade-sync";
+import { SCHEMA_VERSION, openDbReadOnly } from "@spider/db-core";
 import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
 import { moveFailureCause, moveFailureDetail } from "./move-failure";
@@ -149,7 +150,7 @@ function parseRequest(operation: Operation, ports: AgentPorts): Request {
 }
 function openStore(ports: AgentPorts, key: StoreKey, allowUnassigned = false): Store {
   const store = ports.openStore(key);
-  if (Number(store.db.pragma("user_version")) !== 14) throw new Error("Unsupported store schema");
+  if (Number(store.db.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported store schema");
   const meta = store.db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id = 1")
     .get() as { machine_id: string; store_key: string | null } | undefined;
   if (!meta || meta.machine_id !== ports.config.machineId ||
@@ -163,9 +164,9 @@ function inventory(ports: AgentPorts, key: StoreKey): JsonObject {
   const through = (db.prepare("SELECT coalesce(max(seq), 0) AS seq FROM roam_changes").get() as { seq: number }).seq;
   if (!isMachineId(meta.stream_id) || !Number.isSafeInteger(through) || through < 0) throw new Error("Invalid store inventory");
   const cap = bulkStagingCap(ports.config.limits);
-  return { protocol: 1, schema: 14, machineId: meta.machine_id, storeKey: key, stream: meta.stream_id,
+  return { protocol: 1, schema: SCHEMA_VERSION, machineId: meta.machine_id, storeKey: key, stream: meta.stream_id,
     through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1, ...(cap > 0 && { bulkStoreV1: cap }),
-    ...(ports.config.role === "box" && { relayRefsV1: true, ...(storeScope(key) !== "worktree" && { memoryReplayV1: true }) }),
+    ...(ports.config.role === "box" && { ledgerProofV1: true, ledgerProofBytes: ports.config.limits.replyBytes, sealedThrough: sealedThrough(db), relayRefsV1: true, ...(storeScope(key) !== "worktree" && { memoryReplayV1: true }) }),
     ...(key.startsWith("worktree:") ? { sessions: (db.prepare("SELECT id FROM sessions ORDER BY id").all() as { id: string }[]).map(row => row.id) } : {}) };
 }
 function receiptRow(db: Store["db"], machine: string, batchId: string): ReceiptRow | undefined {
@@ -199,7 +200,7 @@ function successBound(operation: Operation, request: Request, ports: AgentPorts)
     through: request.header.through, sha256: request.sha256, applyMs: Number.MAX_VALUE };
   if (request.kind !== "export") return null;
   const max = Number.MAX_SAFE_INTEGER, digest = "f".repeat(64);
-  return { header: { protocol: 1, schema: 14, batchId: request.batchId, senderMachine: ports.config.machineId,
+  return { header: { protocol: 1, schema: SCHEMA_VERSION, batchId: request.batchId, senderMachine: ports.config.machineId,
     senderStream: ports.config.machineId, storeKey: request.key, after: request.after, through: max, count: max },
     artifact: { id: operation.id, kind: request.bulkBytes ? "bulk-batch" : "batch", byteLength: max, sha256: digest, manifestDigest: digest,
       head: digest, pageBytes: max, pageCount: max },
@@ -617,8 +618,16 @@ async function dispatchAgentOperation(operation: Operation, ports: AgentPorts): 
       const { handleSessionOperation } = await import("./participant-runtime");
       return await handleSessionOperation(operation, ports);
     }
+    if (operation.kind === "ledger-proof") {
+      if (proofFrameBytes(operation) > ports.config.limits.replyBytes) return outcome(2, "Invalid agent operation", id);
+      const result = outcome(0, "complete", id, receiveProof(ports, operation));
+      const frame = { ok: true, value: { version: 1, outcome: result } };
+      if (Buffer.byteLength(JSON.stringify(frame)) > ports.config.limits.replyBytes) return outcome(1, "Reply exceeds its limit", id);
+      return result;
+    }
     request = parseRequest(operation, ports);
   } catch (error) {
+    if (error instanceof HistoryRequired) return outcome(1, error.message, id);
     if (recoveryKind) return { ...outcome(1, "Agent operation failed", id), operationKind: recoveryKind, causeCode: causeCode(error, recoveryKind) };
     return outcome(2, error instanceof ReadinessParseError ? error.reason : "Invalid agent operation", id);
   }
@@ -691,7 +700,7 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
       const problems: JsonObject[] = [], ungathered: JsonObject[] = [];
       const stores = listStoreKeys(openStore(ports, "global", true).db, { onUngathered: store => { ungathered.push({ ...store }); },
         onProblem: entry => { problems.push({ entry, reason: "Unsafe or unreadable store skipped" }); } });
-      value = { protocol: 1, schema: 14, machineId: ports.config.machineId, stores, problems, ungathered };
+      value = { protocol: 1, schema: SCHEMA_VERSION, machineId: ports.config.machineId, stores, problems, ungathered };
     } else if (request.kind === "inventory") value = inventory(ports, request.key);
     else if (request.kind === "enable-capture") {
       enableMemoryCapture(openStore(ports, request.key, true).db, request.key);
@@ -699,8 +708,10 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
     } else if (request.kind === "recheck-store") {
       recheckWorktree(openStore(ports, request.key).db);
       value = { storeKey: request.key, valid: true };
-    } else if (request.kind === "export") value = await exportValue(operation, request, ports);
-    else if (request.kind === "split") value = splitValue(ports, request);
+    } else if (request.kind === "export") {
+      checkPrefixReady(request.after, sealedThrough(openStore(ports, request.key).db));
+      value = await exportValue(operation, request, ports);
+    } else if (request.kind === "split") value = splitValue(ports, request);
     else if (request.kind === "assemble") {
       const assembled = await assembleValue(ports, request);
       if (!assembled) return outcome(3, "Artifact transfer is waiting for a peer slot", id);
@@ -729,6 +740,7 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
     }
     return outcome(0, "complete", id, value);
   } catch (error) {
+    if (error instanceof HistoryRequired) return outcome(1, error.message, id);
     if (error instanceof PendingOperation) return outcome(3, error.message, id);
     if (error instanceof StagingFullError) return outcome(3, error.message, id);
     if (request.kind === "import" && request.bulk && (error instanceof InvalidBulkPayload || error instanceof MissingStagedArtifactError) ||
@@ -739,8 +751,7 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
       return outcome(1, "Roaming capture is unsafe for this store", id);
     }
     if (error instanceof Error && (
-      /^Roaming todo collision between [A-Za-z0-9._-]{1,128} and [A-Za-z0-9._-]{1,128}$/.test(error.message) ||
-      /^Roaming row (?:global_memory|memory|sessions|todos|runs|run_events|session_homes)\/[A-Za-z0-9._-]{1,128} exceeds the (?:hard wire|configured batch) limit$/.test(error.message)
+      /^Roaming row (?:global_memory|memory|sessions|runs|run_events|session_homes)\/[A-Za-z0-9._-]{1,128} exceeds the (?:hard wire|configured batch) limit$/.test(error.message)
     )) {
       const failure = outcome(1, error.message, id);
       if (Buffer.byteLength(JSON.stringify(failure)) <= ports.config.limits.replyBytes) return failure;

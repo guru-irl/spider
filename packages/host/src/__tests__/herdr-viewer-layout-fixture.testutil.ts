@@ -3,7 +3,7 @@ import { chmod, cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { expect, vi } from 'vitest';
-import { openGlobal, setGlobalDbPathForTests } from '@spider/db-core';
+import { installLedgerSchema, openGlobal, setGlobalDbPathForTests, installLedgerReviewSchema } from '@spider/db-core';
 import { createHostHerdrHarness } from './herdr-fixture-inventory.testutil.js';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
 import { setupHerdr, standardHerdrConfigPath, type SetupRequest } from '../../../herdr/src/setup/installer.js';
@@ -66,13 +66,23 @@ export async function mountedViewerFixture(mode: 'fake' | 'hc', existingRun = fa
     execFileSync('git', ['init', '-q', h.directories.local]);
     setGlobalDbPathForTests(join(h.directories.global, 'global.db')); const global = openGlobal();
     const opened = openSessionRunDb(h.directories.local, h.owner!.sessionId), store = new RunStore(opened.db);
+    installLedgerSchema(opened.db); installLedgerReviewSchema(opened.db);
+    opened.db.prepare('UPDATE roam_meta SET store_key=coalesce(store_key, ?)').run('worktree:fixture:main');
+    const seedSession = (id: string) => {
+      opened.db.prepare('INSERT OR IGNORE INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(id, 1);
+      opened.db.prepare('UPDATE sessions SET origin_machine=(SELECT machine_id FROM roam_meta) WHERE id=? AND parent_session_id IS NULL').run(id);
+    };
+    seedSession(h.owner!.sessionId);
     let activeRun: RunId | undefined;
     if (existingRun) { const { id } = store.create({ sessionId: h.owner!.sessionId, agent: 'worker' }); store.start(id); activeRun = id as RunId; }
     const hooks = new Map<string, Set<Function>>(), errors: unknown[] = [];
     const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, getSessionName() {}, registerTool() {}, registerShortcut() {}, sendMessage() {} };
     const ctx = { cwd: h.directories.local, mode: 'rpc', hasUI: false, isIdle: () => true, sessionManager: { getSessionId: () => h.owner!.sessionId, getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
-    const mount = mountHerdr(pi as never, { packageRoot: h.root, reportError: error => errors.push(error), views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } }, actionContext: () => ({ db: opened.db, globalDb: global, sessionId: h.owner!.sessionId, pi }) });
-    const emit = async (name: string, event: object = {}) => { for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx); };
+    const mount = mountHerdr(pi as never, { packageRoot: h.root, reportError: error => errors.push(error), views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } }, actionContext: () => ({ db: opened.db, globalDb: global, sessionId: h.owner!.sessionId, pi }) });
+    const emit = async (name: string, event: object = {}) => {
+      if (name === 'session_start') seedSession(ctx.sessionManager.getSessionId());
+      for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx);
+    };
     await emit('session_start');
     const feedRoot = join(h.directories.global, 'herdr'), sessionId = h.owner!.sessionId;
     const feed = JSON.parse(await readFile(join(feedRoot, 'sessions', sessionId, 'session.json'), 'utf8')) as SessionFeed;

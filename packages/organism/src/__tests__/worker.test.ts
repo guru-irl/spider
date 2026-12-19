@@ -17,7 +17,7 @@ const model: DigestModel = {
   complete: async (system) =>
     system.includes("summary") // consolidation prompt
       ? JSON.stringify({ summary: "did auth", selfName: "auth-refactor" })
-      : JSON.stringify({ memory: [{ category: "insight", content: "prefers small PRs", scope: "repo", justification: "Durable repo-specific practice useful to future agents.", evidence: "packages/organism/src/passes/learning.ts:1" }], todos: [], skills: [] }),
+      : JSON.stringify({ memory: [{ category: "insight", content: "prefers small PRs", scope: "repo", justification: "Durable repo-specific practice useful to future agents.", evidence: "packages/organism/src/passes/learning.ts:1" }], skills: [] }),
 };
 
 function seed(db: any): void {
@@ -41,9 +41,9 @@ describe("OrganismWorker.runDrain", () => {
       makeModel: () => ({ complete: async () => {
         calls++;
         if (calls === 1) { entered(); return new Promise(resolve => { release = resolve; }); }
-        return '{"memory":[],"skills":[],"todos":[]}';
+        return '{"memory":[],"skills":[]}';
       } }),
-      org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: false, todoMemory: false, learning: false,
+      org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: false, completedWorkMemory: false, learning: false,
         consolidation: true, reflection: false, insights: false } }, curator: CURATOR_DEFAULTS });
     const drain = worker.runDrain("s1", "shutdown", { transcript: [{ role: "user", content: "fixture" }] });
     await Promise.race([started, drain.then(() => { throw new Error(`drain ended before model: ${JSON.stringify(worker.getLastDrain())}`); })]);
@@ -52,7 +52,7 @@ describe("OrganismWorker.runDrain", () => {
     await Promise.resolve();
     expect(paused).toBe(false);
     await expect(worker.runCurate(undefined, { force: true })).rejects.toThrow(/paused/i);
-    release('{"memory":[],"skills":[],"todos":[]}');
+    release('{"memory":[],"skills":[]}');
     await drain; await pausing;
     const before = ctx.db.prepare("SELECT COUNT(*) n FROM run_events").get();
     await expect(worker.runDrain("s1", "shutdown")).rejects.toThrow(/paused/i);
@@ -70,7 +70,7 @@ describe("OrganismWorker.runDrain", () => {
     const worker = new OrganismWorker({ db: ctx.repoDb, worktreeDb: ctx.db, globalDb: ctx.db,
       project: {} as never, getEmbedder: () => new Promise(() => {}), makeModel: () => model,
       drainTimeoutMs: 120_000,
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: false,
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false,
         consolidation: false, reflection: true, insights: false } }, curator: CURATOR_DEFAULTS });
     let finished = false;
     const drain = worker.runDrain("s1", "shutdown").then(() => { finished = true; });
@@ -103,27 +103,27 @@ describe("OrganismWorker.runDrain", () => {
     expect(ctx.repoDb.prepare("SELECT COUNT(*) n FROM curator_state").get()).toEqual({ n: 0 });
   });
 
-  it("applies a configured per-pass cap to learning, run and todo, counting all truncated proposals", async () => {
+  it("applies a configured per-pass cap to learning, run and completed work, counting all truncated proposals", async () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
     ctx = makeOrgDb();
     seed(ctx.db);
-    ctx.db.prepare("INSERT INTO todos(session_id, seq, text, done, created_at) VALUES ('s1', 1, 'Completed checklist', 1, 1)").run();
     const org = { ...ORGANISM_DEFAULTS, autoWriteBudget: 20, maxMemoryProposals: 2,
       passes: { ...ORGANISM_DEFAULTS.passes, consolidation: false, reflection: false, insights: false } };
     const fake: DigestModel = { complete: async (system) => {
-      const pass = system.includes("completed todos") ? "todo" : system.includes("run activity") ? "run" : "learn";
+      const pass = system.includes("completed work") ? "completed" : system.includes("run activity") ? "run" : "learn";
       return JSON.stringify({ memory: Array.from({ length: 4 }, (_, i) => ({ category: "convention",
         content: `Stable ${pass} convention ${i}`, scope: "repo", justification: "Durable guidance for future agents in this repo",
-        evidence: "src/rules.ts:2" })), skills: [], todos: [] });
+        evidence: "src/rules.ts:2" })), skills: [] });
     } };
     const filename = join(paths.scratch("worktree", process.cwd()), `cap-global-${crypto.randomUUID()}.db`);
     const globalDb = openDbAt(filename, "global");
     try {
       const w = new OrganismWorker({ db: ctx.repoDb, worktreeDb: ctx.db, globalDb,
         project: { projectKey: "k" } as never, getEmbedder: async () => null, makeModel: () => fake,
-        org, curator: CURATOR_DEFAULTS });
+        readCompletedWork: () => ["Completed checklist"], org, curator: CURATOR_DEFAULTS });
       const summary = await w.runDrain("s1", "shutdown", { transcript: [{ role: "user", content: "Discuss a stable convention" }] });
       expect(w.getLastDrain()?.inputs.messages).toBe(1);
-      expect(w.getLastDrain()).toMatchObject({ modelCalls: 3, capDroppedByPass: { runMemoryTodo: 2, todoMemory: 2, learning: 2 } });
+      expect(w.getLastDrain()).toMatchObject({ modelCalls: 3, capDroppedByPass: { runMemory: 2, completedWorkMemory: 2, learning: 2 } });
       expect(summary).toMatchObject({ memoryStaged: 6, dropped: 6, rejected: 0 });
       expect(w.getLastDrain()).toMatchObject({ dropped: 6, status: "completed" });
       expect(listPending(ctx.repoDb, "repo")).toHaveLength(6);
@@ -151,7 +151,7 @@ describe("OrganismWorker.runDrain", () => {
           justification: "Durable synthesis for future sessions", evidence: "src/rules.ts:4",
         })) }) }),
         org: { ...ORGANISM_DEFAULTS, maxMemoryProposals: 1, passes: {
-          runMemoryTodo: false, todoMemory: false, learning: false, consolidation: false,
+          runMemory: false, completedWorkMemory: false, learning: false, consolidation: false,
           reflection: true, insights: false,
         } }, curator: CURATOR_DEFAULTS });
       const summary = await w.runDrain("s1", "shutdown");
@@ -176,8 +176,8 @@ describe("OrganismWorker.runDrain", () => {
       let learnerInput = "";
       const w = new OrganismWorker({ db: ctx.repoDb, globalDb, worktreeDb: ctx.db,
         project: { projectKey: "k" } as never, getEmbedder: async () => null,
-        makeModel: () => ({ complete: async (system) => { learnerInput = system; return '{"memory":[],"skills":[],"todos":[]}'; } }),
-        org: { ...ORGANISM_DEFAULTS, passes: { ...ORGANISM_DEFAULTS.passes, runMemoryTodo: false, todoMemory: false, consolidation: false, reflection: false, insights: false } },
+        makeModel: () => ({ complete: async (system) => { learnerInput = system; return '{"memory":[],"skills":[]}'; } }),
+        org: { ...ORGANISM_DEFAULTS, passes: { ...ORGANISM_DEFAULTS.passes, runMemory: false, completedWorkMemory: false, consolidation: false, reflection: false, insights: false } },
         curator: CURATOR_DEFAULTS });
       await w.runDrain("s1", "shutdown", { transcript: [{ role: "user", content: "hello" }] });
       expect(learnerInput).toContain("BEGIN ACTIVE MEMORY DATA");
@@ -229,7 +229,7 @@ describe("OrganismWorker.runDrain", () => {
   it("per-pass toggle off skips that pass (real attribution)", async () => {
     ctx = makeOrgDb();
     seed(ctx.db);
-    const org = { ...ORGANISM_DEFAULTS, passes: { ...ORGANISM_DEFAULTS.passes, runMemoryTodo: false } };
+    const org = { ...ORGANISM_DEFAULTS, passes: { ...ORGANISM_DEFAULTS.passes, runMemory: false } };
     const w = new OrganismWorker({
       db: ctx.repoDb,
       worktreeDb: ctx.db,
@@ -241,7 +241,7 @@ describe("OrganismWorker.runDrain", () => {
       curator: CURATOR_DEFAULTS,
     });
     const summary = await w.runDrain("s1", "shutdown");
-    // runMemoryTodo is the ONLY memory-producing pass in this seed (learning
+    // runMemory is the ONLY memory-producing pass in this seed (learning
     // short-circuits on empty transcript, reflection is empty with null
     // embedder, consolidation emits only summary/selfName). Disabling it →
     // zero staged memory.
@@ -264,7 +264,7 @@ describe("OrganismWorker.runDrain", () => {
         if (calls === 1) throw new Error("aux model boom on first pass");
         return system.includes("summary")
           ? JSON.stringify({ summary: "did auth", selfName: "auth-refactor" })
-          : JSON.stringify({ memory: [], todos: [], skills: [] });
+          : JSON.stringify({ memory: [], skills: [] });
       },
     };
     const w = new OrganismWorker({

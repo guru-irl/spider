@@ -10,7 +10,7 @@ Documentation for the spider pi extension.
 
 ## Guides
 
-- [Using spider](guide/using-spider.md): skills, execution, indexing, todos, and project setup.
+- [Using spider](guide/using-spider.md): skills, execution, indexing, Ledger work and status, and project setup.
 - [Configuration](guide/configuration.md): config layers, defaults, where each value comes from, how unset works, and role models.
 - [Upgrading legacy roaming to v0](guide/roaming-upgrade.md): how to check for unfinished work before replacing the old service.
 - [Usage dashboard](guide/usage.md): the Overview, Session, and Calibration & data pages. It covers the default credits view, the optional `usage.monthlyBudget`, the local ledger, the read-only counter and doctor diagnostics. The footer shows, separated by middle dots: context percentage and window size, session credits, the billing month as a whole percentage, cache-hit rate (`CH`), input and output tokens, and cache read and write tokens. The month item uses the budget when one is set, and otherwise the allowance. If neither is available, the footer leaves it out.

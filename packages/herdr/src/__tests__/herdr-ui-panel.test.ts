@@ -8,13 +8,13 @@ import { selectedSpace, projectPace, projectNotifications, projectMemoryReview, 
 const NOW = Date.UTC(2026, 10, 15, 12, 0, 0);
 function feed(id: string, space: string | null = 'space-3', patch: Partial<SessionFeed> = {}): SessionFeed {
   return {
-    version: 1, sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'], revision: 1, updatedAt: NOW - 1000,
+    version: 2, sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'], revision: 1, updatedAt: NOW - 1000,
     owner: { sessionId: id as SessionFeed['sessionId'], generation: 'g' as SessionFeed['generation'],
       terminal: { coreId: 'core' as CoreId, terminalId: id as TerminalId, address: id as TerminalAddress, socket: '/fixture/socket', sessionNamespace: 'fixture' },
       cwd: '/fixture', sessionFile: null, name: id },
     placement: space ? { spaceId: space as SpaceId, spaceName: space, spaceOrder: 0, tabId: null } : null,
     lifecycle: 'live', status: { native: 'idle', effective: 'idle', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'No counters' },
     approvals: [], notifications: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/capability' }, errors: [], ...patch,
   };
@@ -101,18 +101,20 @@ describe('pace', () => {
 });
 
 describe('session facts', () => {
-  test('live runs, open todos (five shown, then a count) and next trigger times', () => {
-    const todos = Array.from({ length: 8 }, (_, i) => ({ seq: i, sessionId: 's' as never, text: `todo ${i}`, done: i === 7 }));
+  test('live runs, five active workstreams with a remaining count and next trigger times', () => {
+    const rows = Array.from({ length: 5 }, (_, i) => ({ id: `work-${i}`, sessionId: 's' as SessionFeed['sessionId'], state: 'Next' as const, goal: `Goal ${i}`, next: 'Start', latest: 'Planned' }));
     const nextAt = new Date(NOW); nextAt.setHours(1, 30, 0, 0); nextAt.setDate(nextAt.getDate() + 1);
     const s = feed('s', 'space-3', { status: { native: 'working', effective: 'working', message: null },
       runs: { rows: [run('a', 's'), run('b', 's', { status: 'queued' }), run('c', 's', { status: 'done', finishedAt: NOW })], total: 3, truncated: false },
-      todos: { rows: todos, total: 8, truncated: false },
+      ledger: { ready: true, active: 7, paused: 0, ended: 1, due: 0, review: 0, total: 8, staleReport: false, rows, truncated: true },
       triggers: [{ name: 'ci-watch', kind: 'loop', nextAt: nextAt.getTime(), tz: null, state: 'armed', prompt: 'x' }, { name: 'idle', kind: 'schedule', nextAt: null, tz: null, state: 'stopped', prompt: 'y' }] });
     const facts = projectSessionFacts(s, NOW);
-    expect(facts).toMatchObject({ id: 's', name: 's', state: 'working', live: 2, openTodos: 7, facts: [{ kind: 'live', count: 2, label: '2 live subagents' }, { kind: 'todos', count: 7, label: '7 open todos' }], moreTodos: 2 });
-    expect(facts.todos.map(t => t.text)).toEqual(['todo 0', 'todo 1', 'todo 2', 'todo 3', 'todo 4']);
+    expect(facts).toMatchObject({ id: 's', name: 's', state: 'working', live: 2, ledger: { active: 7, ended: 1 }, facts: [{ kind: 'live', count: 2, label: '2 live subagents' }, { kind: 'ledger', count: 7, label: '7 active workstreams' }], moreActive: 2 });
+    expect(facts.ledger.ready && facts.ledger.rows.map(row => row.goal)).toEqual(['Goal 0', 'Goal 1', 'Goal 2', 'Goal 3', 'Goal 4']);
     expect(facts.triggers).toEqual([{ name: 'ci-watch', next: nextAt.getTime() - NOW < 86400000 ? 'next 01:30' : expect.stringMatching(/^next /) }, { name: 'idle', next: 'not scheduled' }]);
-    expect(projectSessionFacts(feed('one', 'space-3', { todos: { rows: [todos[0]], total: 1, truncated: false } }), NOW).facts).toEqual([{ kind: 'todos', count: 1, label: '1 open todo' }]);
+    const one = feed('one', 'space-3');
+    one.ledger = { ready: true, active: 1, paused: 0, ended: 0, due: 0, review: 0, total: 1, staleReport: false, rows: [{ ...rows[0], sessionId: one.sessionId }], truncated: false };
+    expect(projectSessionFacts(one, NOW).facts).toEqual([{ kind: 'ledger', count: 1, label: '1 active workstream' }]);
     expect(projectSessionFacts(feed('gone', 'space-3', { updatedAt: NOW - 60000 }), NOW).state).toBe('disconnected');
   });
 });
@@ -129,7 +131,8 @@ describe('panel demarcations (rendered by the strict mod API)', () => {
   test('a notification bell, matching dividers above and between session rows, and a rail along an expanded session', async () => {
     const two = feed('second', 'space-3');
     const output = await runPanelScene<{ bell: unknown[]; sessions: unknown[]; rows: unknown[]; rail: unknown; header: unknown[]; text: string[] }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();
-      a.status={native:'blocked',effective:'blocked',message:'Approve?'};a.todos={rows:[{seq:1,sessionId:a.sessionId,text:'Ship it',done:false}],total:1,truncated:false};
+      a.status={native:'blocked',effective:'blocked',message:'Approve?'};
+      a.ledger={...a.ledger,active:1,total:1,rows:[{id:'ship',sessionId:a.sessionId,state:'Blocked',goal:'Ship it',next:'Approve',latest:'Waiting'}]};
       const b=${JSON.stringify(two)};b.updatedAt=Date.now();files.splice(0,1,JSON.stringify(a),JSON.stringify(b));
       initView(panel,cx);await tasks[0];panel.expanded.add(a.sessionId);const tree=panel.render(cx);
       const style=(el,k)=>el?.styles?.[k]?.[0]??null;
@@ -142,7 +145,7 @@ describe('panel demarcations (rendered by the strict mod API)', () => {
     expect(output.text).not.toContain('Needs you');
     expect(output.sessions).toEqual([1, '#58585b', 12]);
     expect(output.rows).toEqual([1, '#58585b']);
-    expect(output.rail).toEqual([1.5, '#3a3a3d', expect.arrayContaining(['Ship it', 'All todos, runs and usage'])]);
+    expect(output.rail).toEqual([1.5, '#3a3a3d', expect.arrayContaining(['Blocked · Ship it', 'Ledger, runs and usage'])]);
     expect(output.header).toEqual([true, ['Sessions', 'AIC']]);
   });
   test('every session row shows its month cost as the dashboard formats it, right-aligned in monospace', async () => {

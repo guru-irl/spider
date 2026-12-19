@@ -50,7 +50,7 @@ describe("roaming derived-state work", () => {
     } finally { meter.stop(); }
     expect(root.db.prepare("SELECT count(*) AS n FROM vector_map").get()).toEqual({ n: 32 });
     expect(root.db.prepare("SELECT count(*) AS n FROM embed_queue").get()).toEqual({ n: 32 });
-    expect(root.db.pragma("user_version")).toBe(14);
+    expect(root.db.pragma("user_version")).toBe(15);
   });
 
   it.each([false, true])("memory apply scales with winners instead of rescanning owners, replacing=%s", async replacing => {

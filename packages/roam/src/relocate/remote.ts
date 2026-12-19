@@ -35,7 +35,7 @@ import type { ContextCapturedSession, ContextRelocatePlan, RelocateId, V0Refusal
 
 import { v0RefusalCodes } from "./types";
 
-export const dataKinds: ReadonlySet<string> = new Set(["stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
+export const dataKinds: ReadonlySet<string> = new Set(["ledger-proof", "stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
 export function refusal<T = never>(code: V0RefusalCode, message: string, nextStep = "Retry spider roam relocate with the same session and target."): Extract<V0Result<T>, { ok: false }> {
   return {ok:false,refusal:{code,message,nextStep}};
 }
@@ -434,7 +434,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         switch(r.kind){
           case "locate":return wrap(await local.locate(options.config.machineId,r.sessionId),"placement");
           case "owner":return {ok:true,value:{version:1,owner:await local.owner(r.sessionId)}};
-          case "activate":return wrap(await local.activate(r.home,r.placement));
+          case "activate":return wrap(await local.activate(r.home, r.placement, { afterAuthoritativeSync: true }));
           case "start":return wrap(await local.start(r.home, r.placement, { waitForSessionRow: true }));
           case "confirm":{
             const result = await local.confirm(r.home, r.placement, r.exact, r.admitted);
@@ -450,15 +450,19 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode,error.message) : refusal("invalid-arguments","The private v0 operation could not be completed safely.");
   } finally { stopTime?.close(); }
 }
-export function guardV0PeerTransport(transport: Transport, authorize: (machineId: string) => void): Transport {
-  const check = (peer: Peer) => authorize(peer.machineId);
+export function guardV0PeerTransport(create: () => Transport, authorize: (peer: Peer) => void): Transport {
+  let transport: Transport | undefined;
+  function checked(peer: Peer): Transport {
+    authorize(peer);
+    return transport ??= create();
+  }
   return {
-    ...transport,
-    async resolve(peer, options) { check(peer); return transport.resolve(peer, options); },
-    async exec(peer, argv, options) { check(peer); return transport.exec(peer, argv, options); },
-    async run(peer, argv, operationId) { check(peer); return transport.run(peer, argv, operationId); },
-    async read(peer, path, options) { check(peer); return transport.read(peer, path, options); },
-    async write(peer, path, bytes, timeoutMs) { check(peer); return transport.write(peer, path, bytes, timeoutMs); },
+    async bootstrapProbe() { throw new Error("V0 requires an enrolled peer"); },
+    async resolve(peer, options) { return checked(peer).resolve(peer, options); },
+    async exec(peer, argv, options) { return checked(peer).exec(peer, argv, options); },
+    async run(peer, argv, operationId) { return checked(peer).run(peer, argv, operationId); },
+    async read(peer, path, options) { return checked(peer).read(peer, path, options); },
+    async write(peer, path, bytes, timeoutMs) { return checked(peer).write(peer, path, bytes, timeoutMs); },
   };
 }
 
@@ -485,6 +489,7 @@ export function createV0SyncTransport(transport: Transport): Transport {
   return {...transport, async exec(peer,argv,options) {
     if (argv.length !== 3 || argv[0] !== "roam" || argv[1] !== "agent" || argv[2] === "--v0") return transport.exec(peer,argv,options);
     const operation = parseDataOperation(JSON.parse(argv[2]));
+    if (options.move && operation.kind === "ledger-proof") throw new Error("Ledger proof is not move scoped");
     const bytes = await transport.exec(peer,["roam","agent","--v0"],{...options,stdin:Buffer.from(JSON.stringify({version:1,kind:"data",operation,...(options.move && {move:options.move})}))});
     if (!Buffer.isBuffer(bytes) || bytes.length > options.maxBytes) throw new Error("Invalid v0 data reply size");
     const reply = object(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)));

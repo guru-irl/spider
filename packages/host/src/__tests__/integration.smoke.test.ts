@@ -1,13 +1,13 @@
 // packages/host/src/__tests__/integration.smoke.test.ts
 //
 // Phase 1 closing smoke test: threads the whole memory write -> approve ->
-// snapshot -> embed -> knn pipeline plus todo CRUD through a hermetic temp
+// snapshot -> embed -> knn pipeline plus Ledger add/list through a hermetic temp
 // project DB under the scratch root (NEVER /tmp).
 import { describe, it, expect, afterEach } from "vitest";
 import { join } from "node:path";
 import { rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { openDbAt, type Db } from "@spider/db-core";
+import { installLedgerSchema, openDbAt, type Db } from "@spider/db-core";
 import { testScratchPath } from "./testutil.js";
 import {
   stageWrite,
@@ -21,7 +21,9 @@ import {
   knn,
   type Embedder,
 } from "@spider/memory";
-import { addTodo, listTodos } from "@spider/todo";
+import {
+  commitPreparedAdd, makeLedger, prepareAdd, readWork, type Owner,
+} from "@spider/ledger";
 
 // A deterministic fake embedder matching the real Embedder interface:
 // char-code hashing into 8 nonzero buckets of a 384-dimensional vector, L2-normalized.
@@ -69,7 +71,7 @@ function makeProjectDb(): { db: Db; repoDb: Db; dbPath: string; repoPath: string
   };
 }
 
-describe("Phase 1 integration smoke: memory write->approve->snapshot->embed->knn + todo CRUD", () => {
+describe("Phase 1 integration smoke: memory write->approve->snapshot->embed->knn + Ledger add/list", () => {
   let project: { db: Db; repoDb: Db; dbPath: string; repoPath: string; cleanup(): void } | undefined;
 
   afterEach(() => {
@@ -127,11 +129,40 @@ describe("Phase 1 integration smoke: memory write->approve->snapshot->embed->knn
     const hits = knn(repoDb, queryVec, 5, "memory");
     expect(hits.some((h) => h.ownerId === uuid)).toBe(true);
 
-    // --- 6. Todo CRUD round-trip. ---
-    const added = addTodo(db, "smoke-sess", "write the smoke test");
-    expect(added.text).toBe("write the smoke test");
-    const todos = listTodos(db, "smoke-sess");
-    expect(todos.some((t) => t.text === "write the smoke test")).toBe(true);
+    // --- 6. Add and list a commitment in the same scratch worktree. ---
+    installLedgerSchema(db);
+    const owner: Owner = { project: "smoke-project", sessionId: "smoke-sess", home: "native" };
+    db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(owner.project);
+    db.prepare(`INSERT INTO sessions(id, started_at, origin_machine)
+      SELECT ?, 1, machine_id FROM roam_meta WHERE id=1`).run(owner.sessionId);
+    let granted = false;
+    const options = {
+      skipReason: "reviewer disabled" as const,
+      assertCanWrite() { if (!granted) throw new Error("No host grant"); },
+    };
+    const ledger = makeLedger({
+      db, reader: { kind: "parent", owner, indexRevision: 1 },
+      writes: {
+        assertCanWrite: options.assertCanWrite,
+        async reviewedAdd(store, authority, input) {
+          const prepared = await prepareAdd(store, authority, input, options);
+          return commitPreparedAdd(store, authority, prepared);
+        },
+      },
+    });
+    const goal = "write the smoke test";
+    const add = { op: "add", operationId: "smoke-add", goal, doneWhen: "Checks pass", next: "Run checks" };
+    expect((await ledger.execute(add)).isError).toBe(true);
+    granted = true;
+    expect((await ledger.execute({ op: "list" })).details.rows).toEqual([]);
+    const added = await ledger.execute(add);
+    expect(added.isError).toBeUndefined();
+    expect(added.content[0].text).toContain("Duplicate review skipped: reviewer disabled");
+    const id = added.details.rows[0].id;
+    expect(readWork(db, owner, id)).toMatchObject({ goal, state: "next" });
+    const listed = await ledger.execute({ op: "list" });
+    expect(listed.isError).toBeUndefined();
+    expect(listed.details.rows).toEqual([expect.objectContaining({ id, text: goal })]);
   });
 
   it("rejectPending marks a staged memory rejected and it never reaches the snapshot", () => {

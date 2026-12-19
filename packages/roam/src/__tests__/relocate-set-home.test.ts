@@ -25,6 +25,7 @@ function fake() {
   };
   const ports: SetHomePorts = {
     homes,
+    verifyLedger: async () => ok(undefined),
     newMoveId:vi.fn(()=>MOVE),
     withSession:vi.fn(async (_id,run)=> { calls.push("lock"); return run(); }),
     locate:vi.fn(async (machine,id)=> { calls.push("locate"); expect([machine,id]).toEqual([TARGET,ID]); return ok(COPY); }),
@@ -97,4 +98,30 @@ describe("forced v0 reassignment", () => {
     expect(f.current()).toEqual(winner);expect(f.calls).toEqual(["lock","locate","cas"]);
     expect(f.ports.activate).not.toHaveBeenCalled();expect(f.ports.publishHome).not.toHaveBeenCalled();
   });
+});
+
+it.each([true, false])("force cannot override a held Ledger after locating the copy (enabled=%s)", async enabled => {
+  const f = fake();
+  const destinationMachine = enabled ? TARGET : HUB;
+  const initial = enabled ? INITIAL : { ...INITIAL, machineId: TARGET };
+  f.winner(initial);
+  vi.mocked(f.homes.compareAndSwap).mockImplementation(async (_old, next) => {
+    f.winner(next);
+    return { kind: "applied", home: next };
+  });
+  vi.mocked(f.ports.activate).mockResolvedValue(ok(undefined));
+  vi.mocked(f.ports.publishHome).mockResolvedValue(ok(undefined));
+  const request = { ...REQUEST, destinationMachine, confirmation: `reassign ${ID} to ${destinationMachine}; source will not run` };
+  vi.mocked(f.ports.locate).mockImplementation(async () => {
+    f.calls.push("locate");
+    return ok({ ...COPY, machineId: destinationMachine });
+  });
+  const held = { ok: false, refusal: { code: "home-unavailable", message: "Missing zero receipt.", nextStep: "Run spider roam doctor." } } as const;
+  f.ports.verifyLedger = async (_request, _home, stage) => stage === "mark" ? held : ok(undefined);
+  expect(await setHome(request, f.ports, { enabled, machineId: HUB })).toEqual(held);
+  expect(f.calls).toEqual(["lock", "locate"]);
+  expect(f.current()).toEqual(initial);
+  expect(f.homes.compareAndSwap).not.toHaveBeenCalled();
+  f.ports.verifyLedger = async () => ok(undefined);
+  expect(await setHome(request, f.ports, { enabled, machineId: HUB })).toMatchObject({ ok: true, value: { machineId: destinationMachine } });
 });

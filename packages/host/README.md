@@ -30,10 +30,7 @@ closed or asleep. Missed one-shot and cron triggers fire once, late. Intervals r
 anchor without catch-up. See
 [Loops and scheduled wakeups](../../docs/guide/loop-and-schedule.md).
 
-Other actions live in sibling packages. Search, exec, memory, todos,
-subagents, and the organism live there, and those packages register their
-handlers through `registerAction`. Host resolves the databases and the model
-router once per dispatch, then hands control to those packages.
+Other actions live in sibling packages, including search, exec, memory, Ledger work, subagents, and the organism. Host resolves the databases and model router and supplies trusted Ledger authority for each call.
 
 ## Key modules
 
@@ -66,9 +63,9 @@ router once per dispatch, then hands control to those packages.
 | `legacy-removal.ts` | Tries to unregister the deprecated legacy tool names so that `spider` replaces them. Failures are ignored. |
 | `config-reload.ts` | A config reloader that re-reads the merged config and applies the live toggles again. |
 | `embeddings.ts` | Loads fastembed on first use, and holds the embedding config defaults. |
-| `herdr/data-source.ts` | `createHerdrDataSource` builds each session's Herdr feed rows from the run store, todos, triggers, usage pace, and pending approvals. `budgetNotifications` turns a pace summary into the 80 percent, 100 percent, and projected budget notices. |
+| `herdr/data-source.ts` | `createHerdrDataSource` builds each session's Herdr feed rows from the run store, bounded Ledger preview, triggers, usage pace, and pending approvals. `budgetNotifications` turns a pace summary into the 80 percent, 100 percent, and projected budget notices. |
 | `herdr/run-transcript.ts` | `createRunTranscriptSource` pages committed run events and child transcript files by cursor, from the owning session's run database, for subagent viewers. |
-| `herdr/views.ts` | `createHerdrViews` maps the five Herdr shortcuts to the existing agents, todos, usage, memory, and loop handlers. It refuses when no interactive owning session exists. |
+| `herdr/views.ts` | `createHerdrViews` maps the five Herdr shortcuts to agents, Ledger, usage, memory, and loop handlers. It refuses when no interactive owning session exists. |
 | `herdr/mount.ts` | `mountHerdr` reads `herdr.enabled` and the configuration file, checks for a live core and owner, and composes the `@spider/herdr` registrations with host's adapters for a top-level session. It also records process presence and reports once when the integration is off. |
 | `herdr/child.ts` | `mountChildHerdr` composes remote execution, agent consoles, and the SSH check for a subagent child. |
 | `herdr/ports.ts` | Production ports for the setup CLI, the viewer and observer programs, process inventory, and job journals. |
@@ -101,11 +98,7 @@ these fields: `db` (project DB), `globalDb`, `project`, `sessionId`, `cwd`,
 
 ## How it fits
 
-`@spider/host` sits at the top of the dependency graph. It depends on every
-other `@spider/*` package (`db-core`, `models`, `memory`, `todo`, `context`,
-`subagents`, `organism`, `superpowers`, `ui`, `herdr`) and on the pi peer packages
-(`@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`). Nothing in the
-monorepo depends on host. Pi loads it.
+`@spider/host` sits at the top of the dependency graph. It depends on the other `@spider/*` packages and on the pi peer packages `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui`. Nothing in the monorepo depends on host. Pi loads it.
 
 For the [Herdr integration](../../docs/guide/herdr.md), host supplies the pi
 lifecycle and database adapters, and `@spider/herdr` owns everything else.
@@ -122,10 +115,7 @@ A single tool call goes through these steps:
    reads the session id and cwd from `ctx`. It then calls
    `buildActionCtx` to open both databases, resolve the project, and attach the
    model router.
-3. `dispatch(args, ctx)` looks up the handler registered for `args.action` and
-   calls it. The handler does the work against the context DBs. It is in
-   `@spider/context`, `@spider/memory`, `@spider/subagents`, `@spider/todo` or
-   `@spider/organism`, or it is the `control` handler inside host.
+3. `dispatch(args, ctx)` looks up and calls the handler registered for `args.action`. The handler belongs to a feature package or host. Ledger access is bound to the authorized session, not a caller-selected store.
 4. `toToolResult` turns the handler's return into the text for the model and
    the structured `details`.
 5. Separately, `renderSpiderResult` maps `details` to a `@spider/ui` renderer

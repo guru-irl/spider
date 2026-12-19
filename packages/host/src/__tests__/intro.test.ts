@@ -5,7 +5,17 @@ import fsPromises from "node:fs/promises";
 import { join } from "node:path";
 import { SessionManager, Theme, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { parseColor, stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { openDb, paths, WORKTREE_SCHEMA } from "@spider/db-core";
+import {
+  installLedgerSchema,
+  openDb,
+  paths,
+  WORKTREE_SCHEMA,
+  type Db,
+  installLedgerReviewSchema,
+  installLedgerPublicationSchema,
+} from "@spider/db-core";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { commitChange, type Owner } from "@spider/ledger";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { coerce, getField, TabbedReader, type IntroTheme } from "@spider/ui";
 import { configValues } from "../control.js";
@@ -14,7 +24,7 @@ import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { 
 
 import { readIntroStats, registerIntro } from "../intro/index.js";
 import { resourcesDocument } from "../intro/resources.js";
-import { countVisitCompactions } from "../intro/stats.js";
+import { countVisitCompactions, readIntroLedger } from "../intro/stats.js";
 import * as introStats from "../intro/stats.js";
 import { readVisitUsage } from "../intro/visit-usage.js";
 import { billedAssistant, billingTime, windowedHistory } from "./fixtures/windowed-session.js";
@@ -36,7 +46,7 @@ function addTurn(session: SessionManager, content: string) {
   return session.appendMessage({ role: "user", content, timestamp: Date.now() });
 }
 
-it("counts the current branch and only this session's runs and open todos", () => {
+it("counts the current branch and only this session's runs", () => {
   const cwd = temporaryCwd(), session = SessionManager.inMemory(cwd);
   const first = addTurn(session, "First question");
   session.appendCompaction("First summary", first, 20);
@@ -53,10 +63,8 @@ it("counts the current branch and only this session's runs and open todos", () =
     const run = db.prepare("INSERT INTO runs (id, session_id, agent, status) VALUES (?, ?, 'worker', ?)");
     ["running", "queued", "paused", "done", "failed"].forEach((status, i) => run.run(`our-${i}`, id, status));
     run.run("other", other, "running");
-    const todo = db.prepare("INSERT INTO todos (session_id, seq, text, done, created_at) VALUES (?, ?, 'task', ?, ?)");
-    todo.run(id, 1, 0, now); todo.run(id, 2, 1, now); todo.run(id, 3, 0, now); todo.run(other, 1, 0, now);
     expect(readIntroStats(session, now, db)).toEqual({ compactions: 1, turns: 3, ageMs: 6_120_000,
-      runs: { total: 5, active: 3 }, todos: 2 });
+      runs: { total: 5, active: 3 }, ledger: undefined });
   } finally { db.close(); }
 });
 
@@ -64,9 +72,9 @@ it("shows zero for a fresh session and unknown DB counts for a resumed session w
   const session = SessionManager.inMemory(temporaryCwd());
   const now = Date.parse(session.getHeader()!.timestamp);
   expect(readIntroStats(session, now)).toEqual({ compactions: 0, turns: 0, ageMs: 0,
-    runs: { total: 0, active: 0 }, todos: 0 });
+    runs: { total: 0, active: 0 }, ledger: undefined });
   addTurn(session, "Previously started");
-  expect(readIntroStats(session, now)).toMatchObject({ turns: 1, runs: undefined, todos: undefined });
+  expect(readIntroStats(session, now)).toMatchObject({ turns: 1, runs: undefined, ledger: undefined });
 });
 
 function visitHistory() {
@@ -99,7 +107,7 @@ it.each(["stock", "windowed"] as const)("reads intro and visit stats at their or
   if (mode === "windowed") Object.assign(session, history, { iterateHistory });
   const now = Date.parse(session.getHeader()!.timestamp) + 5000;
   const since = Date.parse(billingTime);
-  expect(readIntroStats(session, now)).toEqual({ compactions: 1, turns: 2, ageMs: 5000, runs: undefined, todos: undefined });
+  expect(readIntroStats(session, now)).toEqual({ compactions: 1, turns: 2, ageMs: 5000, runs: undefined, ledger: undefined });
   expect(countVisitCompactions(session, since)).toBe(1);
   expect(readVisitUsage(session, since)).toMatchObject({ calls: 2, credits: 4, unpricedCalls: 1, input: 30_000, output: 0 });
   expect(getBranch).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
@@ -156,7 +164,8 @@ function introProject() {
   execFileSync("git", ["init", "-q", cwd]);
   return cwd;
 }
-function fixture(options: { cwd?: string; session?: SessionManager; mode?: ExtensionContext["mode"]; admitted?: boolean } = {}) {
+function fixture(options: { cwd?: string; session?: SessionManager; mode?: ExtensionContext["mode"]; admitted?: boolean;
+  ledgerGrant?: () => { db: Db; owner: Owner } | undefined; subscribeLedger?: (refresh: () => void) => () => void } = {}) {
   const cwd = options.cwd ?? introProject();
   const session = options.session ?? SessionManager.inMemory(cwd);
   const handlers = new Map<string, Handler>(), printed: string[] = [];
@@ -193,8 +202,10 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
     },
   } as unknown as ExtensionContext;
   const terminal = { restored: false, width: () => 120, isRestored: () => terminal.restored, write: (text: string) => printed.push(text) };
-  registerIntro(pi, { admitted: () => options.admitted ?? true, piVersion: "1.5.2", terminal });
-  const emit = (type: string, details: object) => handlers.get(type)?.({ type, ...details }, ctx);
+  registerIntro(pi, { admitted: () => options.admitted ?? true, piVersion: "1.5.2", terminal,
+    ledgerGrant: options.ledgerGrant, subscribeLedger: options.subscribeLedger });
+  const emitAs = (type: string, details: object, context: ExtensionContext) => handlers.get(type)?.({ type, ...details }, context);
+  const emit = (type: string, details: object) => emitAs(type, details, ctx);
   const start = (reason = "startup") => emit("session_start", { reason });
   const shutdown = (reason = "quit") => emit("session_shutdown", { reason });
   async function change(toolName: string, toolCallId: string, path: string, content: string, isError = false) {
@@ -203,7 +214,7 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
     if (!isError) writeFileSync(join(cwd, path), content);
     await emit("tool_result", { toolName, toolCallId, input, isError });
   }
-  return { cwd, session, terminal, printed, commands, shortcuts, emit,
+  return { cwd, session, ctx, terminal, printed, commands, shortcuts, emit, emitAs,
     get header() { return component; }, get overlay() { return overlay; }, start, shutdown, change,
     setPrompt(value: string) { prompt = value; },
     discoverSkill() { contributedSkills = true; prompt += "\nPlugin skill details."; },
@@ -212,6 +223,403 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
     pressResources: () => shortcuts.get("alt+o")?.(ctx),
   };
 }
+
+function ledgerFixture(withReviewSchema = true, subscribeLedger?: (refresh: () => void) => () => void, withPublicationSchema = true) {
+  const cwd = temporaryCwd(), session = SessionManager.inMemory(cwd);
+  mkdirSync(join(cwd, ".git"));
+  const exec = vi.spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
+    args.at(-1)(null, "", "");
+    return {} as never;
+  });
+  const execSync = vi.spyOn(childProcess, "execFileSync").mockImplementation((...args: any[]) => {
+    if (args[0] === "git" && args[1]?.[0] === "rev-parse") {
+      if (args[1][1] === "--show-toplevel") return cwd as never;
+      if (args[1][1] === "--git-common-dir") return join(cwd, ".git") as never;
+    }
+    throw new Error("Unexpected subprocess in Ledger fixture");
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { exec.mockRestore(); execSync.mockRestore(); syncBuiltinESMExports(); });
+  const projectRoot = vi.spyOn(paths, "projectRoot").mockReturnValue(join(cwd, "project-state"));
+  onTestFinished(() => projectRoot.mockRestore());
+  const db = openDb(join(cwd, "ledger.db"));
+  onTestFinished(() => { if (db.raw.open) db.close(); });
+  db.exec(WORKTREE_SCHEMA);
+  addRoamSchema(db, "worktree", "local");
+  const owner: Owner = { project: "example", sessionId: session.getSessionId(), home: "native" };
+  const other: Owner = { ...owner, sessionId: "another-session" };
+  db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
+  const insert = db.prepare("INSERT INTO sessions(id,parent_session_id,started_at,origin_machine) VALUES (?,NULL,1,'local')");
+  insert.run(owner.sessionId); insert.run(other.sessionId);
+  installLedgerSchema(db);
+  if (withReviewSchema) installLedgerReviewSchema(db);
+  if (withPublicationSchema) installLedgerPublicationSchema(db);
+  let grant: { db: Db; owner: Owner } | undefined = { db, owner };
+  const ledgerGrant = vi.fn(() => grant);
+  const f = fixture({ cwd, session, ledgerGrant, subscribeLedger });
+  onTestFinished(async () => { await f.shutdown("new"); f.header?.dispose?.(); });
+  const add = (who: Owner, goal: string) => commitChange(db, who, {
+    op: "add", operationId: `add-${goal}`, goal, doneWhen: "Verified", next: "Check",
+  });
+  const render = () => stripTerminalSequences(f.header!.render(160).join("\n"));
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  return { ...f, db, owner, other, add, render, settle, ledgerGrant,
+    grant(value: typeof grant) { grant = value; } };
+}
+
+function ledgerEvents() {
+  const active = new Set<() => void>(), captured: Array<() => void> = [];
+  return {
+    active, captured,
+    subscribe(refresh: () => void) {
+      active.add(refresh); captured.push(refresh);
+      return () => { active.delete(refresh); };
+    },
+    emit() { for (const refresh of active) refresh(); },
+  };
+}
+
+it("refreshes the visible Ledger after external changes without a turn or deadline", async () => {
+  const events = ledgerEvents(), f = ledgerFixture(true, events.subscribe);
+  f.add(f.owner, "first");
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  f.add(f.owner, "external change");
+  const reads = f.ledgerGrant.mock.calls.length;
+  events.emit(); events.emit(); events.emit();
+  await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+2 active/);
+  expect(f.ledgerGrant.mock.calls.length - reads).toBe(1);
+  expect(JSON.stringify(f.session.getEntries())).not.toContain("external change");
+});
+
+it("clears visible counts on a permission or session loss signaled by the source", async () => {
+  const events = ledgerEvents(), f = ledgerFixture(true, events.subscribe);
+  f.add(f.owner, "one");
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  f.db.prepare("UPDATE roam_meta SET importing=1").run();
+  events.emit();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  f.db.prepare("UPDATE roam_meta SET importing=0").run();
+  events.emit(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  f.grant(undefined);
+  events.emit(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  f.grant({ db: f.db, owner: f.owner });
+  events.emit(); await f.settle();
+  const id = vi.spyOn(f.session, "getSessionId").mockReturnValue(f.other.sessionId);
+  onTestFinished(() => id.mockRestore());
+  events.emit(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+});
+
+it("keeps counts unavailable after a different session context is observed", async () => {
+  const events = ledgerEvents(), f = ledgerFixture(true, events.subscribe);
+  f.add(f.owner, "one");
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  const otherSession = SessionManager.inMemory(f.cwd);
+  f.emitAs("turn_end", {}, { ...f.ctx, sessionManager: otherSession });
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  events.emit(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+});
+
+it("does not publish a grant invalidated during its own resolution", async () => {
+  const events = ledgerEvents(), f = ledgerFixture(true, events.subscribe);
+  f.add(f.owner, "one");
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  f.ledgerGrant.mockImplementationOnce(() => {
+    const stale = { db: f.db, owner: f.owner };
+    f.grant(undefined);
+    events.emit();
+    return stale;
+  });
+  events.emit(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+});
+
+it("does not leave a due timer when shutdown occurs during grant resolution", async () => {
+  const start = Date.parse("2026-01-01T12:00:00.000Z");
+  vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const events = ledgerEvents(), f = ledgerFixture(true, events.subscribe);
+  const item = f.add(f.owner, "timed");
+  commitChange(f.db, f.owner, { op: "pause", id: item.id, expectedRevision: 1,
+    operationId: "pause-timed", reason: "Waiting", resumeWhen: new Date(start + 1_000).toISOString() });
+  await f.start(); await f.settle();
+  expect(vi.getTimerCount()).toBe(1);
+  f.ledgerGrant.mockImplementationOnce(() => {
+    void f.shutdown("new");
+    return { db: f.db, owner: f.owner };
+  });
+  events.emit(); await f.settle();
+  expect(events.active.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("replaces the due timer when an external change adds an earlier pause", async () => {
+  const start = Date.parse("2026-01-01T12:00:00.000Z");
+  vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const events = ledgerEvents(), f = ledgerFixture(true, events.subscribe);
+  const pause = (name: string, offset: number) => {
+    const item = f.add(f.owner, name);
+    commitChange(f.db, f.owner, { op: "pause", id: item.id, expectedRevision: 1,
+      operationId: `pause-${name}`, reason: "Waiting", resumeWhen: new Date(start + offset).toISOString() });
+  };
+  pause("later", 1_000);
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Attention\s+0 due/);
+  expect(vi.getTimerCount()).toBe(1);
+  pause("earlier", 500);
+  events.emit(); await f.settle();
+  expect(vi.getTimerCount()).toBe(1);
+  vi.advanceTimersByTime(500); await f.settle();
+  expect(f.render()).toMatch(/Attention\s+1 due/);
+  vi.advanceTimersByTime(500); await f.settle();
+  expect(f.render()).toMatch(/Attention\s+2 due/);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("handles notifications during subscribe and unsubscribe without reviving a retired mount", async () => {
+  const events = ledgerEvents();
+  const subscribe = (refresh: () => void) => {
+    const unsubscribe = events.subscribe(refresh);
+    refresh();
+    return () => { refresh(); unsubscribe(); };
+  };
+  const f = ledgerFixture(true, subscribe);
+  f.add(f.owner, "one");
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  expect(f.ledgerGrant).toHaveBeenCalledTimes(1);
+  const reads = f.ledgerGrant.mock.calls.length;
+  await f.shutdown("new"); await f.settle();
+  expect(events.active.size).toBe(0);
+  expect(f.ledgerGrant).toHaveBeenCalledTimes(reads);
+});
+
+it("releases a subscription if shutdown happens before subscribe returns", async () => {
+  const events = ledgerEvents();
+  let shutdown = () => {};
+  const subscribe = (refresh: () => void) => {
+    const unsubscribe = events.subscribe(refresh);
+    shutdown();
+    return unsubscribe;
+  };
+  const f = ledgerFixture(true, subscribe);
+  shutdown = () => { void f.shutdown("new"); };
+  await f.start(); await f.settle();
+  expect(events.active.size).toBe(0);
+  expect(f.ledgerGrant).not.toHaveBeenCalled();
+});
+
+it("unsubscribes on session switch and shutdown and ignores late callbacks", async () => {
+  const events = ledgerEvents(), f = ledgerFixture(true, events.subscribe);
+  f.add(f.owner, "old owner");
+  f.add(f.other, "new owner");
+  await f.start(); await f.settle();
+  expect(events.active.size).toBe(1);
+  const oldCallback = events.captured[0]!;
+  events.emit(); // A pending refresh belongs to the old mount.
+  const id = vi.spyOn(f.session, "getSessionId").mockReturnValue(f.other.sessionId);
+  onTestFinished(() => id.mockRestore());
+  f.grant({ db: f.db, owner: f.other });
+  await f.start("resume"); await f.settle();
+  expect(events.active.size).toBe(1);
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  f.add(f.other, "second new owner item");
+  const reads = f.ledgerGrant.mock.calls.length;
+  oldCallback(); await f.settle();
+  expect(f.ledgerGrant).toHaveBeenCalledTimes(reads);
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  events.emit(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+2 active/);
+  const currentCallback = events.captured[1]!;
+  await f.shutdown("new");
+  expect(events.active.size).toBe(0);
+  const afterShutdown = f.ledgerGrant.mock.calls.length;
+  currentCallback(); await f.settle();
+  expect(f.ledgerGrant).toHaveBeenCalledTimes(afterShutdown);
+});
+
+it("shows owner-scoped Ledger totals beyond the first page without disclosing work text", async () => {
+  const f = ledgerFixture();
+  const active = Array.from({ length: 7 }, (_, i) => f.add(f.owner, `private goal ${i}`));
+  commitChange(f.db, f.owner, { op: "record", id: active[0]!.id, expectedRevision: 1,
+    operationId: "ongoing", checkpoint: "Started" });
+  commitChange(f.db, f.owner, { op: "record", id: active[1]!.id, expectedRevision: 1,
+    operationId: "start-blocked", checkpoint: "Started" });
+  commitChange(f.db, f.owner, { op: "block", id: active[1]!.id, expectedRevision: 2,
+    operationId: "blocked", reason: "Waiting", waitingFor: "Approval", next: "Follow up" });
+  const paused = ["2000-01-01", "2999-01-01", "after approval"];
+  for (const [i, when] of paused.entries()) {
+    const item = f.add(f.owner, `paused ${i}`);
+    commitChange(f.db, f.owner, { op: "pause", id: item.id, expectedRevision: 1,
+      operationId: `pause-${i}`, reason: "Waiting", resumeWhen: when });
+  }
+  const ended = f.add(f.owner, "ended");
+  commitChange(f.db, f.owner, { op: "abandon", id: ended.id, expectedRevision: 1,
+    operationId: "abandon", reason: "Replaced" });
+  const delivered = f.add(f.owner, "delivered");
+  commitChange(f.db, f.owner, { op: "record", id: delivered.id, expectedRevision: 1,
+    operationId: "start-delivery", checkpoint: "Done" });
+  commitChange(f.db, f.owner, { op: "deliver", id: delivered.id, expectedRevision: 2,
+    operationId: "deliver", outcome: "Verified", verification: { kind: "check", label: "Test", destination: "check" } });
+  f.add(f.other, "another owner's private goal");
+  await f.start(); await f.settle();
+  const text = f.render();
+  expect(text).toMatch(/Ledger\s+7 active · 3 paused · 2 ended/);
+  expect(text).toMatch(/Attention\s+1 due · report stale/);
+  expect(text).not.toMatch(/private goal|after approval|archive/u);
+  expect(JSON.stringify(f.session.getEntries())).not.toMatch(/private goal|1 due|report stale/u);
+  f.db.prepare("DELETE FROM ledger_pending WHERE project=? AND session_id=?").run(f.owner.project, f.owner.sessionId);
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Attention\s+1 due · report stale/);
+});
+
+it("clears stale attention only when this owner's latest report covers its work", async () => {
+  const f = ledgerFixture();
+  const work = f.add(f.owner, "One");
+  f.add(f.other, "Foreign one");
+  await f.start(); await f.settle();
+  f.db.prepare("DELETE FROM ledger_pending WHERE project=? AND session_id=?").run(f.owner.project, f.owner.sessionId);
+  const refresh = async () => { f.emit("turn_end", {}); await f.settle(); return f.render(); };
+  expect(await refresh()).toContain("report stale");
+  const publish = f.db.prepare(`INSERT INTO ledger_publications
+    (publication_id,project,session_id,version,group_id,covered_revision,published_at,headline,unresolved,paused_count)
+    VALUES (?,?,?,?,?,?,'2026-01-01T00:00:00Z','Published',0,0)`);
+  publish.run("foreign-1", f.other.project, f.other.sessionId, 1, "foreign-1", 1);
+  f.add(f.other, "Foreign two");
+  publish.run("foreign-2", f.other.project, f.other.sessionId, 2, "foreign-2", 2);
+  expect(await refresh()).toContain("report stale");
+  publish.run("own-1", f.owner.project, f.owner.sessionId, 1, "own-1", 1);
+  const firstCovered = await refresh();
+  expect(firstCovered).toMatch(/Ledger\s+1 active/);
+  expect(firstCovered).toMatch(/Attention\s+0 due/);
+  expect(firstCovered).not.toContain("report stale");
+  commitChange(f.db, f.owner, { op: "update", operationId: "revise", id: work.id, expectedRevision: 1, next: "Ship", reason: "Ready" });
+  expect(f.db.prepare("SELECT count(*) FROM ledger_pending WHERE project=? AND session_id=?")
+    .pluck().get(f.owner.project, f.owner.sessionId)).toBe(0);
+  expect(await refresh()).toContain("report stale");
+  publish.run("own-2", f.owner.project, f.owner.sessionId, 2, "own-2", 2);
+  const latestCovered = await refresh();
+  expect(latestCovered).toMatch(/Ledger\s+1 active/);
+  expect(latestCovered).toMatch(/Attention\s+0 due/);
+  expect(latestCovered).not.toContain("report stale");
+});
+
+it("refreshes due attention at the pause deadline and rechecks authorization", async () => {
+  const start = Date.parse("2026-01-01T12:00:00.000Z");
+  vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const f = ledgerFixture();
+  for (const [i, offset] of [1_000, 2_000].entries()) {
+    const item = f.add(f.owner, `timed ${i}`);
+    commitChange(f.db, f.owner, { op: "pause", id: item.id, expectedRevision: 1,
+      operationId: `timed-pause-${i}`, reason: "Waiting", resumeWhen: new Date(start + offset).toISOString() });
+  }
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Attention\s+0 due/);
+  vi.advanceTimersByTime(1_000); await f.settle();
+  expect(f.render()).toMatch(/Attention\s+1 due/);
+  f.grant(undefined);
+  vi.advanceTimersByTime(1_000); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+});
+
+it("cancels the pending due refresh when the header is retired", async () => {
+  const start = Date.parse("2026-01-01T12:00:00.000Z");
+  vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const f = ledgerFixture();
+  const item = f.add(f.owner, "timed pause");
+  commitChange(f.db, f.owner, { op: "pause", id: item.id, expectedRevision: 1,
+    operationId: "pending-pause", reason: "Waiting", resumeWhen: new Date(start + 1_000).toISOString() });
+  await f.start(); await f.settle();
+  expect(vi.getTimerCount()).toBe(1);
+  await f.shutdown("new");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("marks a dated pause due at its exact instant without resuming it", () => {
+  const f = ledgerFixture();
+  const item = f.add(f.owner, "timed pause");
+  const when = "2026-01-01T12:00:00.500Z";
+  commitChange(f.db, f.owner, { op: "pause", id: item.id, expectedRevision: 1,
+    operationId: "pause-timed", reason: "Waiting", resumeWhen: when });
+  const now = Date.parse(when), grant = { db: f.db, owner: f.owner };
+  expect(readIntroLedger(grant, f.owner.sessionId, now - 1)).toMatchObject({ counts: { active: 0, paused: 1, due: 0 }, nextDue: now });
+  expect(readIntroLedger(grant, f.owner.sessionId, now)).toMatchObject({ counts: { active: 0, paused: 1, due: 1 }, nextDue: null });
+  expect(f.db.prepare("SELECT state FROM ledger_work WHERE id=?").get(item.id)).toEqual({ state: "paused" });
+});
+
+it("shows authorized empty counts, then clears them when the grant is denied or mismatched", async () => {
+  const f = ledgerFixture();
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+0 active · 0 paused · 0 ended/);
+  expect(f.render()).toMatch(/Attention\s+0 due/);
+  f.grant(undefined);
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  expect(f.render()).not.toMatch(/Ledger\s+0 active/);
+  f.grant({ db: f.db, owner: f.other });
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  f.grant({ db: f.db, owner: { ...f.owner, project: "wrong-project" } });
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+});
+
+it("clears old Ledger counts if the displayed session changes before or after a deferred read", async () => {
+  const f = ledgerFixture();
+  f.add(f.owner, "one");
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  f.emit("turn_end", {});
+  const sessionId = vi.spyOn(f.session, "getSessionId").mockReturnValue(f.other.sessionId);
+  onTestFinished(() => sessionId.mockRestore());
+  await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  sessionId.mockRestore();
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+1 active/);
+  const changedSession = vi.spyOn(f.session, "getSessionId").mockReturnValue(f.other.sessionId);
+  onTestFinished(() => changedSession.mockRestore());
+  f.emit("turn_end", {});
+  expect(f.render()).toMatch(/Ledger\s+—/);
+});
+
+it("treats a missing publication schema as unavailable until the store is complete", async () => {
+  const f = ledgerFixture(true, undefined, false);
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  installLedgerPublicationSchema(f.db);
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+0 active/);
+});
+
+it("treats a missing Ledger review schema or lost store authority as unavailable", async () => {
+  const f = ledgerFixture(false);
+  await f.start(); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+  installLedgerReviewSchema(f.db);
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+0 active/);
+  f.db.prepare("UPDATE roam_meta SET importing=1").run();
+  f.emit("turn_end", {}); await f.settle();
+  expect(f.render()).toMatch(/Ledger\s+—/);
+});
 
 it("shows unavailable history in the intro without repeated errors or prices", async () => {
   const exec = vi.spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
@@ -378,8 +786,13 @@ describe("interactive intro lifecycle", () => {
 
   it.each(["print", "rpc", "json", "child", "unadmitted"] as const)("keeps the header and receipt quiet for %s", async kind => {
     if (kind === "child") vi.stubEnv("PI_SUBAGENT_CHILD", "1");
-    const f = fixture({ mode: kind === "child" || kind === "unadmitted" ? "tui" : kind, admitted: kind !== "unadmitted" });
+    const ledgerGrant = vi.fn(() => undefined);
+    const subscribeLedger = vi.fn(() => () => {});
+    const f = fixture({ mode: kind === "child" || kind === "unadmitted" ? "tui" : kind,
+      admitted: kind !== "unadmitted", ledgerGrant, subscribeLedger });
     await f.start(); f.terminal.restored = true; await f.shutdown();
+    expect(ledgerGrant).not.toHaveBeenCalled();
+    expect(subscribeLedger).not.toHaveBeenCalled();
     expect(f.header).toBeUndefined();
     await f.runResources(); await f.pressResources();
     expect(f.overlay).toBeUndefined();

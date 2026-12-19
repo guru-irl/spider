@@ -178,7 +178,7 @@ export function withoutWorkspaceLimit(input: unknown, warn = false): unknown {
 /** Parse untrusted configuration without including its values in diagnostics. */
 export function parseConfig(input: unknown): RoamConfig {
   const value = object(input, "expected an object");
-  keys(value, ["enabled", "role", "machineId", "hubMachineId", "peers", "discoveryRoots", "coreUnit", "syncMs", "limits", "intercom", "shareRepoConversations"], "config");
+  keys(value, ["enabled", "role", "machineId", "hubMachineId", "peers", "discoveryRoots", "coreUnit", "syncMs", "limits", "intercom", "shareRepoConversations", "peerPolicySha256"], "config");
   const enabled = value.enabled === undefined ? false : value.enabled;
   if (typeof enabled !== "boolean") throw new Error("Invalid roaming config: enabled");
   if (value.role !== "hub" && value.role !== "box") throw new Error("Invalid roaming config: role");
@@ -187,6 +187,9 @@ export function parseConfig(input: unknown): RoamConfig {
   const machineId = machineIdentity(value.machineId);
   const hubMachineId = machineIdentity(value.hubMachineId);
   if ((value.role === "hub") !== (machineId === hubMachineId)) throw new Error("Invalid roaming config: hub identity");
+  const digest = value.peerPolicySha256;
+  if (digest !== undefined && (value.role !== "hub" || typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)))
+    throw new Error("Invalid roaming config: peer policy");
   const peerInput = value.peers === undefined ? [] : value.peers;
   if (!Array.isArray(peerInput)) throw new Error("Invalid roaming config: peers");
   if (value.role === "box" && peerInput.length) throw new Error("Invalid roaming config: box cannot have outbound peers");
@@ -202,6 +205,7 @@ export function parseConfig(input: unknown): RoamConfig {
     machineId,
     hubMachineId,
     peers,
+    ...(digest !== undefined && { peerPolicySha256: digest }),
     discoveryRoots: rootInput.map(absolutePath),
     coreUnit: nonempty(value.coreUnit, "core unit"),
     syncMs: value.syncMs === undefined ? 120_000 : positiveInteger(value.syncMs, "sync period"),

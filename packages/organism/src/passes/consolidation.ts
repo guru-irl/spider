@@ -65,7 +65,7 @@ function slugify(name: string): string {
 
 /**
  * Pass 4: SESSION CONSOLIDATION. Produces a summary + self-name slug from the
- * transcript/runs; emits no memory/skill/todo candidates (the writer persists
+ * transcript/runs; emits no memory/skill candidates (the writer persists
  * summary/selfName directly, not via the staging pipeline). Pure aside from
  * the injected `model.complete` call. When there is neither a transcript nor
  * any runs, short-circuits to emptyResult() without a model call.

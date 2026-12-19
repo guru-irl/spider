@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from "../schema-version";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -6,17 +7,29 @@ import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import type { ValidatedScopedExchange } from "./scoped-codec";
-import { portableEnvelope, proveCommittedScopedClosure, proveScopedPrefix, readScopedCursor } from "./scoped-prefix";
+import {
+  portableEnvelope, proveCommittedScopedClosure,
+  proveScopedPrefix, readScopedCursor,
+} from "./scoped-prefix";
 import { readScopedReceipt, writeScopedReceipt, type ScopedReceipt } from "./scoped-receipts";
 import type { ScopedPresentReceiver } from "./scoped-types";
-import { assertBatchHeader, assertRecordChange, batchRecord, isRoamUuid, normalizeHomeProjection, openPrivateBatch } from "./codec";
+import { parseRoamJson, assertBatchHeader, batchRecord, isRoamUuid, normalizeHomeProjection, openPrivateBatch } from "./codec";
 import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, InvalidBulkPayload, readBulkWindow, scanBulkFile, type RawBulkFile } from "./bulk-codec";
 import { DESCRIPTORS } from "./descriptors";
 import { assertClockWithinSkew, compareHlc, FutureRoamingClockError, observeHlc } from "./hlc";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { isMemoryReplay, MEMORY_REPLAY_PREFIX, sameMemoryVersion } from "./memory-replay";
-import { hubMayPublishHome, isMemoryEntity, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip } from "./row-authority";
-import type { ApplyReceipt, BatchArtifact, BatchHeader, BatchRecord, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
+import { stableLedgerHome, frozenLedgerOwner, ledgerImportOwner, hubMayPublishHome, isMemoryEntity, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip } from "./row-authority";
+import type {
+  ApplyReceipt, BatchArtifact, BatchHeader, BatchRecord, Change, OrdinaryChange, ReplicaWriter, StoredRecord, Descriptor, Hlc, JsonObject,
+  LedgerChange, MachineId, RecordChange, ReplicaEffects, ReplicationHome, StoreKey, ValidatedBatch,
+} from "./types";
+import { applyLedgerWinner } from "./ledger-apply";
+import { isLedgerEntity } from "./ledger-codec";
+import { LEDGER_DESCRIPTORS } from "./ledger-descriptors";
+import { assertImportStore, assertLedgerLoser, isLedgerChange } from "./ledger-import";
+import { assertRecordedGap, assessSeedImport, includeGapDependency, recordUnresolved, unresolvedDependencies } from "./upgrade-readback";
+
 
 // Match the memory package's default without making replication enforce write limits.
 const DEFAULT_MEMORY_CHAR_CAP = 8000;
@@ -90,14 +103,15 @@ interface Meta {
 interface ClockRow { hlc_ms: number; hlc_count: number; origin_machine: string; origin_stream: string }
 interface Version extends ClockRow { change_id: string; deleted: number; writer_session: string | null }
 interface StoredChange extends ClockRow {
-  seq: number; change_id: string; entity: Entity; row_key: string; op: "put" | "delete"; writer_session: string | null;
-  writer_epoch: number | null; schema_version: 14; portable_json: string | null;
+  seq: number; change_id: string; entity: StoredRecord["entity"]; row_key: string; op: "put" | "delete"; writer_session: string | null;
+  writer_epoch: number | null; schema_version: StoredRecord["schema"]; portable_json: string | null;
 }
 type BaseRow = { rowid: number; body: JsonObject };
 type SessionHome = (sessionId: string) => ReplicationHome;
 
 /** Read the private snapshot again so replacement after validation cannot change the import. */
 function readChanges(batch: ValidatedBatch): BatchRecord[] {
+  assertBatchHeader(batch.header);
   const directory = lstatSync(dirname(batch.file));
   if (!directory.isDirectory() || (directory.mode & 0o7777) !== 0o700 ||
       (typeof process.getuid === "function" && directory.uid !== process.getuid())) throw new Error("Unsafe roaming batch directory");
@@ -115,7 +129,7 @@ function readChanges(batch: ValidatedBatch): BatchRecord[] {
   const lines = bytes.toString("utf8").slice(0, -1).split("\n");
   const header = JSON.parse(lines[0]) as unknown;
   if (!isDeepStrictEqual(header, batch.header)) throw new Error("Roaming batch header changed after validation");
-  return lines.slice(1).map(line => batchRecord(JSON.parse(line), batch.header.storeKey));
+  return lines.slice(1).map(line => batchRecord(parseRoamJson(line), batch.header.storeKey));
 }
 
 function asClock(row: ClockRow): Hlc {
@@ -125,12 +139,17 @@ function asClock(row: ClockRow): Hlc {
 type EnvelopeMatch = "exact" | "stored-staged" | "incoming-staged" | "different";
 
 function matchEnvelope(row: StoredChange, change: Change, hubMachine: MachineId): EnvelopeMatch {
-  const original: Change = {
+  const original = {
     changeId: row.change_id, entity: row.entity, rowKey: row.row_key, op: row.op,
     clock: asClock(row), writerSession: row.writer_session, writerEpoch: row.writer_epoch,
     schema: row.schema_version, body: row.portable_json === null ? null : JSON.parse(row.portable_json) as JsonObject,
   };
-  if (original.entity === "session_homes" && original.body !== null) original.body = normalizeHomeProjection(original.body);
+  if (original.schema === 14 && original.entity === "session_homes" && original.body !== null) original.body = normalizeHomeProjection(original.body);
+  // A replay carries the current schema under a new ID, even when the
+  // winning memory predates this upgrade. Compare its unchanged projection.
+  if (original.schema === 14 && isMemoryReplay(original.entity, change.changeId)) {
+    original.schema = SCHEMA_VERSION;
+  }
   const equal = () => isDeepStrictEqual(JSON.parse(JSON.stringify(original)), JSON.parse(JSON.stringify(change)));
   if (equal()) return "exact";
   // Older hubs rewrote active peer puts to staged under the original ID.
@@ -145,7 +164,7 @@ function matchEnvelope(row: StoredChange, change: Change, hubMachine: MachineId)
   return "different";
 }
 
-function baseRow(db: Db, descriptor: Descriptor, key: string): BaseRow | null {
+function baseRow(db: Db, descriptor: Pick<Descriptor, "columns" | "table" | "key">, key: string): BaseRow | null {
   const selected = db.prepare(`SELECT rowid AS __roam_rowid, ${descriptor.columns.join(", ")} FROM ${descriptor.table} WHERE ${descriptor.key} = ?`)
     .get(key) as (Record<string, unknown> & { __roam_rowid: number }) | undefined;
   if (!selected) return null;
@@ -154,7 +173,7 @@ function baseRow(db: Db, descriptor: Descriptor, key: string): BaseRow | null {
   return { rowid: selected.__roam_rowid, body };
 }
 
-function checkIdentity(db: Db, change: Change, old: Version | undefined): void {
+function checkIdentity(db: Db, change: OrdinaryChange, old: Version | undefined): void {
   if (!old || change.op !== "put" || change.body === null) return;
   const descriptor = DESCRIPTORS[change.entity];
   const columns = descriptor.immutable.filter(column => column !== descriptor.key);
@@ -176,7 +195,7 @@ function checkIdentity(db: Db, change: Change, old: Version | undefined): void {
   }
 }
 
-function authorizePeerChange(db: Db, change: Change, old: Version | undefined, sender: MachineId,
+function authorizePeerChange(db: Db, change: OrdinaryChange, old: Version | undefined, sender: MachineId,
   hub: MachineId, sessionHome: SessionHome, recordConflict: boolean): boolean {
   const descriptor = DESCRIPTORS[change.entity];
   const column = descriptor.sessionColumn;
@@ -210,7 +229,7 @@ function authorizePeerChange(db: Db, change: Change, old: Version | undefined, s
   return false;
 }
 
-function checkHome(db: Db, change: Change): void {
+function checkHome(db: Db, change: OrdinaryChange): void {
   if (change.op !== "put" || change.body === null) throw new Error("Roaming home cannot be deleted");
   const current = db.prepare("SELECT machine_id, epoch, move_id, state, destination FROM session_homes WHERE session_id = ?")
     .get(change.rowKey) as { machine_id: string; epoch: number; move_id: string | null; state: string | null; destination: string | null } | undefined;
@@ -227,28 +246,7 @@ function checkHome(db: Db, change: Change): void {
   }
 }
 
-function clearTodoCollision(
-  db: Db, change: Change, localMachine: MachineId, effects: ReplicaWriter,
-  sessionHome: SessionHome, peer: MachineId | null,
-): void {
-  if (change.entity !== "todos" || change.op !== "put" || change.body === null) return;
-  const sessionId = change.body.session_id as string;
-  const collision = db.prepare("SELECT uuid FROM todos WHERE session_id = ? AND seq = ? AND uuid <> ?")
-    .get(sessionId, change.body.seq, change.rowKey) as { uuid: string } | undefined;
-  if (!collision) return;
-  const tracked = db.prepare(`SELECT 1 FROM roam_changes WHERE entity = 'todos' AND row_key = ?
-    UNION ALL SELECT 1 FROM roam_versions WHERE entity = 'todos' AND row_key = ? LIMIT 1`).get(collision.uuid, collision.uuid);
-  const home = tracked ? null : sessionHome(sessionId);
-  const foreign = home !== null && typeof home === "object" && home.sessionId === sessionId &&
-    isRoamUuid(home.machineId) && home.machineId !== localMachine && (peer === null || home.machineId === peer);
-  if (tracked || !foreign) throw new Error(`Roaming todo collision between ${collision.uuid} and ${change.rowKey}`);
-  const before = baseRow(db, DESCRIPTORS.todos, collision.uuid);
-  if (!before) throw new Error("Roaming todo collision disappeared");
-  db.prepare("DELETE FROM todos WHERE uuid = ?").run(collision.uuid);
-  effects.winning(before, null, { ...change, rowKey: collision.uuid, op: "delete", body: null });
-}
-
-function clearDecisionCollision(db: Db, change: Change, localMachine: MachineId, sessionHome: SessionHome, peer: MachineId | null): void {
+function clearDecisionCollision(db: Db, change: OrdinaryChange, localMachine: MachineId, sessionHome: SessionHome, peer: MachineId | null): void {
   if (change.entity !== "decisions" || change.op !== "put" || !change.body || change.body.answer_seq === null) return;
   const sessionId = change.writerSession!;
   const collision = db.prepare("SELECT * FROM decisions WHERE session_id = ? AND answer_seq = ? AND roam_key <> ?")
@@ -268,7 +266,7 @@ function clearDecisionCollision(db: Db, change: Change, localMachine: MachineId,
   db.prepare("DELETE FROM decisions WHERE roam_key = ?").run(collision.roam_key);
 }
 
-function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter, sessionHome: SessionHome, peer: MachineId | null): void {
+function writeWinner(db: Db, change: OrdinaryChange, meta: Meta, effects: ReplicaWriter, sessionHome: SessionHome, peer: MachineId | null): void {
   const descriptor = DESCRIPTORS[change.entity];
   const before = baseRow(db, descriptor, change.rowKey);
   if (change.op === "delete") {
@@ -276,7 +274,6 @@ function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter,
     effects.winning(before, null, change);
     return;
   }
-  clearTodoCollision(db, change, meta.machine_id, effects, sessionHome, peer);
   clearDecisionCollision(db, change, meta.machine_id, sessionHome, peer);
   const body = change.body!;
   if (before) {
@@ -334,7 +331,7 @@ function prepareVersionLookup(db: Db) {
     FROM roam_versions v LEFT JOIN roam_changes c ON c.change_id = v.change_id WHERE v.entity = ? AND v.row_key = ?`);
 }
 
-function assertScopedOwner(db: Db, change: Change, old: Version | undefined): void {
+function assertScopedOwner(db: Db, change: OrdinaryChange, old: Version | undefined): void {
   const descriptor = DESCRIPTORS[change.entity];
   if (descriptor.sessionColumn === null) return;
   // In particular, a delete's incoming writer is not evidence about the target.
@@ -346,12 +343,22 @@ function assertScopedOwner(db: Db, change: Change, old: Version | undefined): vo
   }
 }
 
-type MergeMode = { kind: "normal"; skipped: RowSkipCounts } | { kind: "scoped" };
+type MergeMode = { kind: "normal"; mapping: boolean; skipped: RowSkipCounts; header: BatchHeader; held: ReadonlySet<number>;
+  dependencies: { all: boolean; roots: Set<string> } }
+  | { kind: "scoped"; moving?: ValidatedScopedExchange["header"]["intent"]["expectedHome"] };
 
 /** Shared row merger. The caller owns the transaction and its acknowledgment. */
 function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, options: ApplyOptions,
   sender: MachineId, peer: MachineId | null, mode: MergeMode): { changed: boolean; changedMemory: boolean } {
   db.prepare("UPDATE roam_meta SET importing = 1 WHERE id = 1").run();
+  // A first scoped handoff can consist wholly of already-synced rows. The
+  // receiver's old draft must not survive that handoff. Receipt replay never
+  // re-enters the merger and cannot invalidate a subsequently issued lease.
+  if (mode.kind === "scoped" && mode.moving) {
+    const owner = frozenLedgerOwner(options.sessionHome(mode.moving.sessionId), mode.moving);
+    db.prepare("UPDATE ledger_pending SET lease_id=NULL WHERE project=? AND session_id=? AND lease_id IS NOT NULL")
+      .run(meta.store_key, owner.sessionId);
+  }
   let local: Hlc = { ms: meta.hlc_ms, count: meta.hlc_count, machine: meta.machine_id, stream: meta.stream_id };
   let changed = false;
   let changedMemory = false;
@@ -365,12 +372,57 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     (entity, row_key, change_id, hlc_ms, hlc_count, origin_machine, origin_stream, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(entity, row_key) DO UPDATE SET change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
     hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine, origin_stream = excluded.origin_stream, deleted = excluded.deleted`);
+  // An exact replay already imported at handoff needs no new write authority.
+  let replayMembership: ReturnType<Db["prepare"]> | undefined;
+  function canReceiptPeerReplay(change: LedgerChange, home: ReplicationHome): boolean {
+    if (!home || typeof home !== "object" || home.sessionId !== change.writerSession || !isRoamUuid(home.machineId) ||
+        !Number.isSafeInteger(home.epoch) || home.epoch <= change.writerEpoch ||
+        sender !== change.clock.machine ||
+        !stableLedgerHome(home)) return false;
+    replayMembership ??= db.prepare(`SELECT 1 FROM roam_sessions s JOIN roam_changes c ON c.writer_session=s.session_id
+      WHERE c.change_id=? AND (c.wire_json IS NULL OR c.wire_json IS c.body_json) AND s.freeze_seq IS NULL
+        AND ((s.state='retired' AND s.epoch<=? AND s.move_id IS NULL)
+          OR (s.state='active' AND s.epoch=? AND ?=? AND (s.move_id IS NULL OR s.move_id IS ?)))`);
+    return !!replayMembership.get(change.changeId, home.epoch, home.epoch, home.machineId, meta.machine_id, home.moveId);
+  }
+  function rememberWriter(session: string, epoch: number | null): void {
+    db.prepare(`INSERT INTO roam_sessions(session_id, epoch, state) VALUES (?, ?, 'retired')
+      ON CONFLICT(session_id) DO NOTHING`).run(session, epoch);
+  }
   for (const record of records) {
     const { seq: _sequence, ...change } = record;
     if (mode.kind === "scoped") assertAuthorAndClock(change, sender, options);
     const seen = findChange.get(change.changeId) as StoredChange | undefined;
+    const match = seen && matchEnvelope(seen, change, options.hubMachine);
+    let owner: ReturnType<typeof ledgerImportOwner> | undefined;
+    let historyEpoch: number | undefined;
+    if (isLedgerChange(change)) {
+      const home = options.sessionHome(change.writerSession);
+      if (mode.kind === "normal" && peer !== null && match === "exact" && canReceiptPeerReplay(change, home)) continue;
+      const current = home && typeof home === "object" ? home : undefined;
+      // Undo can restore the source two epochs later before the hub pulls its last writes.
+      const restoredSource = peer !== null && current?.machineId === peer && change.clock.machine === peer &&
+        current.moveId && change.writerEpoch === current.epoch - 2;
+      const hubHistory = sender === options.hubMachine && (meta.machine_id !== sender || (mode.kind === "normal" && mode.mapping));
+      if (mode.kind === "normal" && (hubHistory || restoredSource) &&
+          current && stableLedgerHome(current) && current.sessionId === change.writerSession &&
+          isRoamUuid(current.machineId) && Number.isSafeInteger(current.epoch) && change.writerEpoch < current.epoch) {
+        // Only a loser may trail a newer epoch. Winners must prove their own epoch.
+        owner = { sessionId: change.writerSession, epoch: change.writerEpoch };
+        historyEpoch = current.epoch;
+      } else {
+        const moving = mode.kind === "scoped" ? mode.moving :
+          current?.state === "moving" && current.machineId === sender ? current : undefined;
+        owner = ledgerImportOwner(change, home, sender, options.hubMachine, moving);
+      }
+      if (mode.kind === "normal" && (mode.held.has(record.seq) || mode.dependencies.all ||
+          mode.dependencies.roots.has(change.writerSession))) {
+        recordUnresolved(db, mode.header, record, "pending-seed");
+        includeGapDependency(db, mode.dependencies, mode.header.storeKey, change.writerSession);
+        continue;
+      }
+    }
     if (seen) {
-      const match = matchEnvelope(seen, change, options.hubMachine);
       if (match === "exact" || (match === "incoming-staged" && sender === options.hubMachine)) continue;
       if (match !== "stored-staged" || change.changeId.startsWith(MEMORY_REPLAY_PREFIX))
         throw new Error(`Roaming change ID ${change.changeId} has a different envelope`);
@@ -385,6 +437,28 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
       }
     }
     const old = findVersion.get(change.entity, change.rowKey) as Version | undefined;
+    if (isLedgerChange(change)) {
+      if (!owner || !meta.store_key) throw new Error("Missing Ledger import authority");
+      const order = old ? compareHlc(change.clock, asClock(old)) : 1;
+      // A late loser can trail a winner from the new home, never the reverse.
+      const maxPriorEpoch = order < 0 && historyEpoch !== undefined ? historyEpoch : owner.epoch;
+      if (old) {
+        const prior = findChange.get(old.change_id) as StoredChange | undefined;
+        if (!prior || prior.entity !== change.entity || prior.row_key !== change.rowKey || prior.schema_version !== SCHEMA_VERSION ||
+            prior.writer_session !== owner.sessionId || !prior.writer_epoch || prior.writer_epoch < 1 || prior.writer_epoch > maxPriorEpoch ||
+            old.deleted !== (prior.op === "delete" ? 1 : 0) || compareHlc(asClock(old), asClock(prior)) !== 0) {
+          throw new Error("Unproved Ledger version owner or identity");
+        }
+      }
+      if (!order) throw new Error("Equal Ledger clocks conflict");
+      rememberWriter(owner.sessionId, owner.epoch);
+      local = observeHlc(local, change.clock, options.now);
+      // Neither the candidate nor its version may prove its own identity.
+      if (order > 0) applyLedgerWinner(db, change, meta.store_key, owner);
+      else assertLedgerLoser(db, change, meta.store_key, maxPriorEpoch);
+      appendChange(change, order > 0);
+      continue;
+    }
     if (mode.kind === "scoped") {
       if (peer !== null && peerRowSkip(peer, change.clock.machine, change.entity)) {
         throw new Error("Unproved relayed scoped row");
@@ -393,14 +467,13 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     }
     if (peer !== null && !authorizePeerChange(db, change, old, peer, options.hubMachine, options.sessionHome, mode.kind === "normal")) {
       if (mode.kind === "scoped") throw new Error("Scoped row lacks peer authority");
+      recordUnresolved(db, mode.header, record, "unauthorized");
+      includeGapDependency(db, mode.dependencies, mode.header.storeKey, change.writerSession);
       mode.skipped.unauthorized++;
       continue;
     }
     if (change.entity === "session_homes") checkHome(db, change);
-    if (change.writerSession !== null) {
-      db.prepare(`INSERT INTO roam_sessions(session_id, epoch, state) VALUES (?, ?, 'retired')
-        ON CONFLICT(session_id) DO NOTHING`).run(change.writerSession, change.writerEpoch);
-    }
+    if (change.writerSession !== null) rememberWriter(change.writerSession, change.writerEpoch);
     checkIdentity(db, change, old);
     const comparison = old ? compareHlc(change.clock, asClock(old)) : 1;
     let repair = false;
@@ -422,11 +495,14 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
       }
     }
     local = observeHlc(local, change.clock, options.now);
+    appendChange(change, comparison > 0 || repair);
+  }
+  function appendChange(change: Change, wins: boolean): void {
     append.run(change.changeId, change.entity, change.rowKey, change.op, change.clock.ms, change.clock.count,
       change.clock.machine, change.clock.stream, change.writerSession, change.writerEpoch, change.schema,
       change.body === null ? null : JSON.stringify(change.body));
-    if (comparison > 0 || repair) {
-      writeWinner(db, change, meta, writer, options.sessionHome, peer);
+    if (wins) {
+      if (!isLedgerChange(change)) writeWinner(db, change, meta, writer, options.sessionHome, peer);
       version.run(change.entity, change.rowKey, change.changeId, change.clock.ms, change.clock.count,
         change.clock.machine, change.clock.stream, change.op === "delete" ? 1 : 0);
       changed = true;
@@ -437,7 +513,11 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
   return { changed, changedMemory };
 }
 
-function assertScopedAdmission(db: Db, exchange: ValidatedScopedExchange, options: Pick<ApplyOptions, "hubMachine"> & ScopedAdmission): void {
+type ReadBackOptions = Pick<ApplyOptions, "hubMachine" | "sessionHome"> & ScopedAdmission;
+type ScopedInput = { exchange: ValidatedScopedExchange; options: ReadBackOptions };
+
+function assertScopedAdmission(db: Db, { exchange, options }: ScopedInput): void {
+  if (exchange.header.schema !== SCHEMA_VERSION) throw new Error("Unexpected scoped schema");
   const { hubMachine, cursor } = exchange.header.intent;
   const { sender, receiver } = cursor;
   const admitted = options.receiver;
@@ -445,6 +525,7 @@ function assertScopedAdmission(db: Db, exchange: ValidatedScopedExchange, option
     receiver.machineId !== admitted.store.machineId || receiver.storeKey !== admitted.store.storeKey)) {
     throw new Error("Scoped receiver identity does not match admission");
   }
+  assertImportStore(db, sender.storeKey);
   const current = readScopedCursor(db, sender, admitted);
   if (db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?").get(FENCE_MACHINE, FENCE_STREAM)) {
     throw new MappingFenceError(sender.storeKey);
@@ -454,15 +535,28 @@ function assertScopedAdmission(db: Db, exchange: ValidatedScopedExchange, option
 }
 
 /** Prove committed state after scoped apply or normal sync, without relying on a receipt. */
-export function assertScopedReadBack(db: Db, exchange: ValidatedScopedExchange, options: Pick<ApplyOptions, "hubMachine"> & ScopedAdmission): void {
+export function assertScopedReadBack(db: Db, exchange: ValidatedScopedExchange, options: ReadBackOptions): void {
+  readBack(db, { exchange, options });
+}
+
+function assertReadBackWriter(input: ScopedInput, change: LedgerChange): void {
+  const { cursor, expectedHome } = input.exchange.header.intent;
+  ledgerImportOwner(change, input.options.sessionHome(change.writerSession), cursor.sender.machineId, input.options.hubMachine, expectedHome);
+}
+
+function readBack(db: Db, input: ScopedInput): void {
+  const { exchange, options } = input;
   const read = () => {
-    assertScopedAdmission(db, exchange, options);
-    proveCommittedScopedClosure(db, exchange);
+    assertScopedAdmission(db, input);
+    proveCommittedScopedClosure(db, input.exchange);
     const findChange = prepareChangeLookup(db);
     const findVersion = prepareVersionLookup(db);
     const affected = new Map<string, RecordChange>();
     for (const record of exchange.records) {
       const { seq: _sequence, ...change } = record;
+      if (isLedgerChange(change)) {
+        assertReadBackWriter(input, change);
+      }
       const seen = findChange.get(change.changeId) as StoredChange | undefined;
       const match = seen && matchEnvelope(seen, change, options.hubMachine);
       if (match !== "exact" && match !== "incoming-staged") {
@@ -478,9 +572,9 @@ export function assertScopedReadBack(db: Db, exchange: ValidatedScopedExchange, 
     for (const record of affected.values()) {
       const version = findVersion.get(record.entity, record.rowKey) as Version | undefined;
       if (!version) throw new Error("Missing winning scoped row version");
-      assertScopedOwner(db, record, version);
+      if (!isLedgerEntity(record.entity)) assertScopedOwner(db, { ...record, entity: record.entity }, version);
       const row = findChange.get(version.change_id) as StoredChange | undefined;
-      const winner = row && portableEnvelope(row);
+      const winner = row && portableEnvelope(row, options.receiver.store.storeKey);
       const comparison = compareHlc(asClock(version), record.clock);
       if (!row || !winner || winner.entity !== record.entity || winner.rowKey !== record.rowKey ||
         version.deleted !== (winner.op === "delete" ? 1 : 0) || compareHlc(winner.clock, asClock(version)) !== 0 || comparison < 0) {
@@ -488,12 +582,18 @@ export function assertScopedReadBack(db: Db, exchange: ValidatedScopedExchange, 
       }
       if (comparison === 0 && winner.changeId !== record.changeId) {
         const { seq: _sequence, ...change } = record;
-        if (!sameMemoryVersion(record.entity, winner.changeId, record.changeId) ||
+        if (isLedgerEntity(record.entity) || !sameMemoryVersion(record.entity, winner.changeId, record.changeId) ||
             matchEnvelope({ ...row, change_id: record.changeId }, change, options.hubMachine) === "different") {
           throw new Error("Unproved winning scoped version");
         }
       }
-      assertRecordChange(winner, options.receiver.store.storeKey);
+      if (isLedgerEntity(record.entity)) {
+        if (winner.schema !== SCHEMA_VERSION || !isLedgerChange(winner) || winner.writerSession !== record.writerSession) throw new Error("Unproved Ledger scoped winner");
+        assertReadBackWriter(input, winner);
+        const current = baseRow(db, LEDGER_DESCRIPTORS[record.entity], record.rowKey)?.body ?? null;
+        if (!isDeepStrictEqual(current, winner.body)) throw new Error("Ledger scoped projection or tombstone is not durable");
+        continue;
+      }
       const current = baseRow(db, DESCRIPTORS[record.entity], record.rowKey)?.body ?? null;
       if (isDeepStrictEqual(current, winner.body)) continue;
       // A store can already hold its own local body when the frame relays its
@@ -512,25 +612,30 @@ export function assertScopedReadBack(db: Db, exchange: ValidatedScopedExchange, 
 }
 
 export function applyScopedExchange(db: Db, exchange: ValidatedScopedExchange, options: ApplyOptions & ScopedAdmission): ScopedReceipt {
+  return applyScoped(db, { exchange, options });
+}
+
+function applyScoped(db: Db, input: ScopedInput & { options: ApplyOptions & ScopedAdmission }): ScopedReceipt {
+  const { exchange, options } = input;
   assertApplyOptions(options);
   if (db.raw.inTransaction) throw new Error("Cannot apply a scoped exchange inside an open transaction");
   const { intent, cut } = exchange.header;
   const { sender } = intent.cursor;
   const receipt: ScopedReceipt = { intent, receiver: options.receiver, cut, sha256: exchange.sha256 };
   const committed = db.raw.transaction(() => {
-    assertScopedAdmission(db, exchange, options);
+    assertScopedAdmission(db, input);
     const before = readScopedReceipt(db, intent.operationId);
     if (before) {
       if (!isDeepStrictEqual(before, receipt)) throw new Error("Conflicting scoped receipt for this operation");
-      assertScopedReadBack(db, exchange, options);
+      readBack(db, input);
       return before;
     }
-    proveScopedPrefix(db, exchange);
+    proveScopedPrefix(db, input.exchange);
     const meta = db.prepare("SELECT machine_id, stream_id, store_key, hlc_ms, hlc_count, importing, roamable, problem FROM roam_meta WHERE id = 1")
       .get() as Meta;
     const peer = meta.machine_id === options.hubMachine && sender.machineId !== options.hubMachine ? sender.machineId : null;
-    mergeChanges(db, exchange.records, meta, options, sender.machineId, peer, { kind: "scoped" });
-    assertScopedReadBack(db, exchange, options);
+    mergeChanges(db, exchange.records, meta, options, sender.machineId, peer, { kind: "scoped", moving: intent.role === "worktree" ? intent.expectedHome : undefined });
+    readBack(db, input);
     writeScopedReceipt(db, receipt);
     return receipt;
   }).immediate();
@@ -591,7 +696,7 @@ function replayReceipt(db: Db, batch: IncomingBatch): boolean {
 }
 function relayLookup(db: Db) { return db.prepare("SELECT origin_machine, entity FROM roam_changes WHERE change_id = ?"); }
 function proveRelayedRecord(lookup: ReturnType<typeof relayLookup>, peer: MachineId, id: string): void {
-  const source = lookup.get(id) as { origin_machine: MachineId; entity: Entity } | undefined;
+  const source = lookup.get(id) as { origin_machine: MachineId; entity: StoredRecord["entity"] } | undefined;
   if (!source) throw new MissingRelayProofError();
   if (peerRowSkip(peer, source.origin_machine, source.entity) !== "relayed") throw new Error("Unproved relayed roaming row: change belongs to the sender");
 }
@@ -599,13 +704,39 @@ function applyReceipt({ header, sha256 }: IncomingBatch, applyMs: number | null)
   return { batchId: header.batchId, stream: header.senderStream, through: header.through, sha256, applyMs };
 }
 
+function replayEvidence(db: Db, header: BatchHeader, options: ApplyOptions): (row: BatchRecord) => void {
+  const changes = prepareChangeLookup(db);
+  const relays = relayLookup(db);
+  return row => {
+    if (assertRecordedGap(db, header, row)) return;
+    if ("relayedChangeId" in row) {
+      proveRelayedRecord(relays, header.senderMachine, row.relayedChangeId);
+      return;
+    }
+    const { seq: _seq, ...change } = row;
+    let found = changes.get(change.changeId) as StoredChange | undefined;
+    let candidate = change;
+    if (!found && isMemoryReplay(change.entity, change.changeId)) {
+      const originalId = change.changeId.slice(MEMORY_REPLAY_PREFIX.length);
+      found = changes.get(originalId) as StoredChange | undefined;
+      candidate = { ...change, changeId: originalId };
+    }
+    if (!found || matchEnvelope(found, candidate, options.hubMachine) === "different") {
+      throw new Error("Missing gap or applied evidence for replayed roaming row");
+    }
+  };
+}
+
 /** A retry validates the same file, then starts after the last committed merge transaction. */
-export async function applyBulkBatch(db: Db, batch: IncomingBatch, raw: RawBulkFile, options: ApplyBulkOptions): Promise<ApplyReceipt> {
+export async function applyBulkBatch(db: Db, artifact: Pick<BatchArtifact, "header" | "sha256">, raw: RawBulkFile, options: ApplyBulkOptions): Promise<ApplyReceipt> {
   const started = performance.now();
   assertApplyOptions(options);
   if (db.raw.inTransaction) throw new Error("Cannot apply a roaming batch inside an open transaction");
-  const header = batch.header;
-  assertBatchHeader(header);
+  // Bulk input is not a frozen ValidatedBatch. Keep the validated header
+  // private across the asynchronous scan and all window callbacks.
+  assertBatchHeader(artifact.header);
+  const header = { ...artifact.header };
+  const batch = { header, sha256: artifact.sha256 };
   if (header.count === 0 || header.count > HARD_BULK_ROWS || !Number.isSafeInteger(raw.byteLength) ||
       raw.byteLength < 1 || raw.byteLength > HARD_BULK_BYTES || !/^[a-f0-9]{64}$/.test(raw.sha256) ||
       !Number.isSafeInteger(options.maxRows) || options.maxRows < 1 || options.maxRows > HARD_BULK_APPLY_ROWS) {
@@ -630,19 +761,40 @@ export async function applyBulkBatch(db: Db, batch: IncomingBatch, raw: RawBulkF
         }
       }
     });
-    if (replayReceipt(db, batch)) return applyReceipt(batch, null);
-    const through = resumeThrough(db, batch, raw.sha256);
+    const readCheckpoint = db.raw.transaction(() => {
+      assertImportStore(db, header.storeKey);
+      const replay = replayReceipt(db, batch);
+      const through = replay ? header.through : resumeThrough(db, batch, raw.sha256);
+      if (through > header.after) {
+        const checkEvidence = replayEvidence(db, header, options);
+        for (const window of windows) {
+          for (const row of readBulkWindow(fd, window, header.storeKey)) {
+            if (row.seq <= through) checkEvidence(row);
+          }
+          if (window.through >= through) break;
+        }
+      }
+      return replay ? null : through;
+    });
+    const through = readCheckpoint();
+    if (through === null) return applyReceipt(batch, null);
     for (const window of windows) {
       if (window.through <= through) continue;
       const changes = readBulkWindow(fd, window, header.storeKey);
       await options.beforeApply?.();
       const merge = () => applyRecords(db, batch, changes, options, false, raw.sha256);
       const outcome = options.withWindow ? options.withWindow(merge) : merge();
-      if (outcome.kind === "replay") return applyReceipt(batch, null);
+      // The window can release the receiver after commit but before we
+      // acknowledge a replay or send the post-commit notification.
+      assertImportStore(db, header.storeKey);
+      if (outcome.kind === "replay") {
+        if (readCheckpoint() !== null) throw new Error("Roaming bulk receipt disappeared");
+        return applyReceipt(batch, null);
+      }
       notifyApply(outcome, header, options);
       if (window.through !== header.through) await setImmediate();
     }
-    if (!replayReceipt(db, batch)) throw new Error("Roaming bulk apply did not commit its receipt");
+    if (readCheckpoint() !== null) throw new Error("Roaming bulk apply did not commit its receipt");
     return applyReceipt(batch, performance.now() - started);
   } finally { closeSync(fd); }
 }
@@ -655,7 +807,16 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
       .get() as Meta | undefined;
     if (!meta || (meta.store_key !== header.storeKey && !(unassignedTarget && meta.store_key === null)))
       throw new Error("Roaming destination store does not match this batch");
-    if (replayReceipt(db, batch)) return { kind: "replay" as const };
+    if (!isRoamUuid(meta.machine_id) || !isRoamUuid(meta.stream_id)) {
+      throw new Error("Invalid Ledger receiver identity");
+    }
+    if (db.pragma("user_version") !== SCHEMA_VERSION) throw new Error(`Expected a schema ${SCHEMA_VERSION} store`);
+    if (replayReceipt(db, batch)) {
+      const checkEvidence = replayEvidence(db, header, options);
+      for (const row of changes) checkEvidence(row);
+      return { kind: "replay" as const };
+    }
+    assertImportStore(db, header.storeKey);
     if (db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?").get(FENCE_MACHINE, FENCE_STREAM)) {
       throw new MappingFenceError(header.storeKey);
     }
@@ -671,6 +832,7 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
     if (changes[0].seq > resume + 1 || through > header.through) throw new CursorMismatchError();
     const skipped: RowSkipCounts = { relayed: 0, home: 0, unauthorized: 0 };
     let relaySource: ReturnType<typeof relayLookup> | undefined;
+    let relayChanges: ReturnType<typeof prepareChangeLookup> | undefined;
     const applicable: RecordChange[] = [];
     for (const change of changes) {
       if (change.seq <= resume) continue;
@@ -681,10 +843,42 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
         continue;
       }
       const skip = checkBatchAuthor(change, header.senderMachine, options, receivingOnHub);
-      if (skip) { skipped[skip]++; continue; }
+      if (skip) {
+        const { seq: _seq, ...envelope } = change;
+        const local = (relayChanges ??= prepareChangeLookup(db)).get(change.changeId) as StoredChange | undefined;
+        const exact = !!local && matchEnvelope(local, envelope, options.hubMachine) === "exact";
+        if (isLedgerEntity(change.entity) && !exact) throw new Error("Unproved relayed Ledger change");
+        if (!exact) recordUnresolved(db, header, change, skip);
+        skipped[skip]++;
+        continue;
+      }
       applicable.push(change);
     }
-    const { changed, changedMemory } = mergeChanges(db, applicable, meta, options, header.senderMachine, peer, { kind: "normal", skipped });
+    // A mapping stages into an unassigned store. Bind its key only inside
+    // this transaction for the project guards; publication remains separate.
+    const staging = meta.store_key === null;
+    if (staging) {
+      db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(header.storeKey);
+      meta.store_key = header.storeKey;
+    }
+    // Read the file identity while importing is still zero, under this same
+    // write transaction. Exact stored replays keep the existing merger checks.
+    const held = new Set<number>(), verified = new Set<string>();
+    for (const record of applicable) {
+      if (isLedgerChange(record) && !verified.has(record.writerSession)) {
+        const local = (relayChanges ??= prepareChangeLookup(db)).get(record.changeId) as StoredChange | undefined;
+        const { seq: _seq, ...change } = record;
+        if (!local || matchEnvelope(local, change, options.hubMachine) !== "exact") {
+          const decision = assessSeedImport(db, record, header.senderMachine);
+          if (decision === "hold") held.add(record.seq);
+          else if (decision === "verified") verified.add(record.writerSession);
+        }
+      }
+    }
+    const dependencies = unresolvedDependencies(db, header.storeKey);
+    const { changed, changedMemory } = mergeChanges(db, applicable, meta, options, header.senderMachine, peer,
+      { kind: "normal", mapping: unassignedTarget, skipped, header, held, dependencies });
+    if (staging) db.prepare("UPDATE roam_meta SET store_key=NULL WHERE id=1").run();
     if (rawSha256 !== undefined && through < header.through) {
       writeLocal(db, bulkProgress, bulkKey(header), { ...bulkIdentity(batch, rawSha256), appliedThrough: through });
     } else {

@@ -3,7 +3,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import { observeFeedWriter } from '../../../herdr/src/feed/writer.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
@@ -22,8 +22,14 @@ const pi = { on(name: string, handler: Startup) {
 const ctx = { cwd: root, mode: 'rpc', hasUI: false, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined } } as unknown as ExtensionContext;
 const errors: unknown[] = [];
 const dbPath = join(root, 'runs.db'), approvalsPath = join(root, 'approvals.db');
+const db = openDbAt(dbPath, 'worktree');
+try {
+  installLedgerSchema(db); installLedgerReviewSchema(db);
+  db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+  db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(sessionId, Date.now());
+} finally { db.close(); }
 const mount = mountHerdr(pi, { packageRoot: root, actionContext: () => ({}), readConfig: async () => config, reportError: error => errors.push(error),
-  views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
+  views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
   dataSource: {
     resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }),
     openApprovalDbs: () => ({ global: openDbAt(approvalsPath, 'global'), repo: null }),

@@ -5,10 +5,7 @@ description: Use when executing implementation plans with independent tasks in t
 
 # Subagent-Driven Development
 
-Implement each task with a fresh `spider run` worker, review that task for both
-spec compliance and code quality with a fresh read-only reviewer, then review
-the whole branch. The controller owns the shared workspace and ledger; children
-receive brief, report and diff **paths**, not the entire plan or conversation.
+Implement each task with a fresh `spider run` worker, review that task for both spec compliance and code quality with a fresh read-only reviewer, then review the whole branch. The controller owns the plan workspace and `progress.md`; children receive brief, report and diff **paths**, not the entire plan or conversation. The Spider Ledger separately tracks the parent's promised outcomes.
 
 **Continuous execution:** Do not ask whether to continue between tasks. Work
 sequentially on a shared branch; do not run concurrent implementers there.
@@ -24,12 +21,7 @@ by yourself. Questions from a headless child are handled by dispatching a
 
 ## Choosing an Execution Method
 
-Choose this skill for a plan with mostly independent tasks when per-task
-review is wanted. If the user chose **Inline**, follow
-[executing-plans](../executing-plans/SKILL.md) instead. Both methods share
-one plan-scoped `.superpowers/sdd/` workspace and ledger. Verify or create
-an isolated worktree with using-git-worktrees before starting; never implement
-on main without explicit consent.
+Choose this skill for a plan with mostly independent tasks when per-task review is wanted. If the user chose **Inline**, follow [executing-plans](../executing-plans/SKILL.md) instead. Both methods share one plan-scoped `.superpowers/sdd/` workspace and progress file. The SDD ledger below means that `progress.md`, not the Spider Ledger workstream. Verify or create an isolated worktree with using-git-worktrees before starting; never implement on main without explicit consent.
 
 ## Setup and Recovery
 
@@ -43,12 +35,7 @@ Read the saved plan and relevant spec, then use the plan to identify the next ta
    guessed slug. The first line of a **new** `<workspace>/progress.md` is
    `# SDD ledger — plan: <canonical plan-path value>`. Append progress below
    it. Do not overwrite an existing ledger.
-2. Read the ledger **before dispatching**. A first-line plan ID must match the
-   selected plan. If it names another plan, stop; do not reset, reuse or delete it.
-   Tasks marked `Task N: complete` are done; do not re-run
-   them. A last line naming a fix round resumes at the next round after
-   verifying its commits. Check `git log` after compaction; todos are a view,
-   the ledger is the recovery record.
+2. Read the ledger **before dispatching**. A first-line plan ID must match the selected plan. If it names another plan, stop; do not reset, reuse or delete it. Tasks marked `Task N: complete` are done; do not re-run them. A last line naming a fix round resumes at the next round after verifying its commits. After compaction, check `progress.md` and `git log` for plan recovery, then read the current workstream for outstanding delivery.
 3. **Legacy rule:** Check the task titles and commit ranges against this plan
    before trusting any old ledger. An existing owned scoped workspace takes
    precedence over a flat ledger. For an old flat `.superpowers/sdd/progress.md`,
@@ -62,14 +49,7 @@ Read the saved plan and relevant spec, then use the plan to identify the next ta
    `progress.md`, `plan-path` and related task/review artifacts into it, not
    the entire `.superpowers/sdd/` directory. A markerless scoped ledger is
    readable but cannot be deleted by cleanup.
-4. Read plan, spec (if supplied), Global Constraints and Review Focus. Add one
-   `spider todo` per task. Scan shared files and producer/consumer interfaces
-   for contradictions, plus each task's internal test/code consistency.
-   Record the checks and any local reversible rulings in the ledger. If the
-   plan has no reachable spec, note that in the ledger; rulings without a
-   spec are provisional. Escalate outcome-changing conflicts before Task 1.
-   If the workspace is lost to
-   `git clean -fdx`, reconstruct from `git log`, not memory.
+4. Read the plan, spec (if supplied), Global Constraints and Review Focus. With Spider, create one Ledger workstream per independently deliverable outcome, with `goal`, `doneWhen`, `next`, and the plan's required tasks as scoped steps. Record each stable work ID in `progress.md`. On resume, read the existing workstream for its current revision and next action rather than adding a replacement. If the ID is missing, search for existing work before deciding whether to add it. Use [pi-tools.md](../using-superpowers/references/pi-tools.md) for the add, revisions, dispositions, and non-Spider fallback. Scan shared files and producer/consumer interfaces for contradictions, plus each task's internal test/code consistency. Record checks and local reversible rulings in `progress.md`. If the plan has no reachable spec, note that there; rulings without a spec are provisional. Escalate outcome-changing conflicts before Task 1. If the workspace is lost to `git clean -fdx`, reconstruct from `git log`, not memory.
 
 ## Model Routing and Runtime
 
@@ -106,9 +86,7 @@ Never paste the whole plan or past conversation. A genuinely small batch of
 independent same-shape edits may share one brief and review, but name every
 file explicitly. Implementers must not dispatch nested workers or reviewers.
 
-Dispatch `spider run` with `agent:"worker"`, `context:"fresh"` and a concrete task. Ask for TDD RED/GREEN evidence, covering tests, self-review and report
-status. No two workers edit this branch at once. After dispatch, continue
-local work; process its terminal message when it arrives.
+Dispatch `spider run` with `agent:"worker"`, `context:"fresh"` and a concrete task. For a required step, bind `ledger:{id,stepId,expectedRevision}` using the stable work ID, current revision, and step ID. The host appends the result or blocker and a run-event reference to history. The worker reports additional evidence for the parent to review and attach; it cannot change the promise or deliver it. Ask for TDD RED/GREEN evidence, covering tests, self-review and report status. No two workers edit this branch at once. After dispatch, continue local work; process its terminal message when it arrives.
 
 ### 2. Handle the report
 
@@ -159,15 +137,9 @@ breakage only. Out-of-scope observations become deferred minors, not new loop
 work. Append `Task N: fix round R/5 (X addressed, Y open; commits A..B)` to
 the ledger after each round. Do not repeat a broad review for every fix.
 
-Adjudicate only at the cap. Doing so early to end a loop pre-judges findings.
-At round five, stop dispatching and adjudicate **each** remaining finding.
-Only local reversible non-load-bearing choices can be parked with a ledgered
-`Ruling:` including cost if wrong. Escalate outcome-changing or load-bearing
-ambiguity, blocked work and irreversible actions using the severity above;
-do not mark an unresolved load-bearing task complete. For an approved task,
-append `Task N: complete (commits BASE..HEAD, review clean)` (or the number
-parked after the breaker) and toggle its `spider todo`. Never advance with
-open unruled Critical/Important findings.
+Adjudicate only at the cap. Doing so early to end a loop pre-judges findings. At round five, stop dispatching and adjudicate **each** remaining finding. Only local reversible non-load-bearing choices can be parked with a ledgered `Ruling:` including cost if wrong. Escalate outcome-changing or load-bearing ambiguity, blocked work and irreversible actions using the severity above; do not mark an unresolved load-bearing task complete. For an approved task, append `Task N: complete (commits BASE..HEAD, review clean)` (or the number parked after the breaker) to `progress.md`. Record the verified result and, when applicable, the completed step in the workstream using its current revision. Never advance with open unruled Critical/Important findings.
+
+Task completion does not mean delivery. Keep the workstream active through review, merge, rollout, and any remaining checks required by `doneWhen`. The parent alone verifies the promised outcome and records delivery with a verification reference and dispositions for every required step.
 
 ## Common Rationalizations
 

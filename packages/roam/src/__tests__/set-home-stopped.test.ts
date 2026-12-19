@@ -1,5 +1,6 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { afterEach, expect, it, vi } from "vitest";
 import { migrate, openDb, paths, writeRoamMachineRole } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
@@ -46,13 +47,64 @@ afterEach(async () => {
 
 function clockFixture() {
   let now = 100_000;
-  const timers = new Map<() => void, number>();
-  const clock: Clock = { now: () => now, later(ms, fn) { timers.set(fn, now + ms); return () => { timers.delete(fn); }; } };
+  const context = new AsyncLocalStorage<symbol>();
+  const timers = new Map<() => void, { at: number; cancel(): void }>();
+  const rounds = new Map<symbol, { deadlines: Set<() => void>; done: Promise<void>; finish(): void; hadDeadline: boolean }>();
+  const observations = new Map<string, (round: symbol) => void>();
+  const clock: Clock = { now: () => now, later(ms, fn) {
+    const round = context.getStore(), state = round && rounds.get(round);
+    if (state && ms > 10_000) { state.hadDeadline = true; state.deadlines.add(fn); }
+    const cancel = () => {
+      if (!timers.delete(fn)) return;
+      if (state?.deadlines.delete(fn) && state.deadlines.size === 0) state.finish();
+    };
+    timers.set(fn, { at: now + ms, cancel });
+    return cancel;
+  } };
   return { clock, tick() {
     now++;
-    for (const [run, at] of [...timers]) if (at <= now && timers.delete(run)) run();
-  }, hasRound: () => [...timers.values()].some(at => at - now > 10_000) };
+    for (const [run, timer] of [...timers]) {
+      if (timer.at > now || !timers.has(run)) continue;
+      timer.cancel();
+      const round = Symbol("round");
+      let finish!: () => void;
+      const done = new Promise<void>(resolve => { finish = resolve; });
+      rounds.set(round, { deadlines: new Set(), done, finish, hadDeadline: false });
+      context.run(round, run);
+    }
+  }, nextObservation(machine: string) {
+    return new Promise<symbol>(resolve => { observations.set(machine, resolve); });
+  }, observe(machine: string) {
+    const round = context.getStore();
+    const notify = observations.get(machine);
+    if (round && notify) { observations.delete(machine); notify(round); }
+  }, async completed(round: symbol) {
+    const state = rounds.get(round);
+    if (!state?.hadDeadline) throw new Error("Observation has no reconciliation deadline");
+    await state.done;
+  } };
 }
+
+it("waits for the observation round without waiting for another live deadline", async () => {
+  const time = clockFixture();
+  const cancelOther = time.clock.later(60_000, () => {});
+  let cancelRound = () => {};
+  const observed = time.nextObservation(aId);
+  time.clock.later(0, () => {
+    cancelRound = time.clock.later(60_000, () => {});
+    time.observe(aId);
+  });
+  time.tick();
+  const round = await observed;
+  let finished = false;
+  const completed = time.completed(round).then(() => { finished = true; });
+  await Promise.resolve();
+  expect(finished).toBe(false);
+  cancelRound();
+  await completed;
+  expect(finished).toBe(true);
+  cancelOther();
+});
 
 function useSyntheticTerminals() {
   vi.stubEnv("HC_SOCKET", join(paths.scratch("worktree", process.cwd()), "stopped-force-hc.sock"));
@@ -66,9 +118,10 @@ function useSyntheticTerminals() {
   return launched;
 }
 
-function fixture(initial: RelocateHome = running, enabled = true, nativeOrigin?: string) {
+function fixture(initial: RelocateHome = running, enabled = true, nativeOrigin?: string, hubRoot?: string) {
   const time = clockFixture();
-  const global = [macId, aId, bId, cId].map(machine => createReplica("global", machine));
+  const global = [macId, aId, bId, cId].map(machine => createReplica("global", machine,
+    machine === macId && hubRoot ? { root: hubRoot, file: "spider.db" } : {}));
   const worktrees = global.map(node => createReplica("worktree", node.machineId));
   cleanup.push(...[...global, ...worktrees].map(replica => replica.close));
   const [hub, from, to, next] = global;
@@ -120,6 +173,7 @@ function fixture(initial: RelocateHome = running, enabled = true, nativeOrigin?:
       const input = JSON.parse(options.stdin!.toString()) as RelocateAgentRequest;
       calls.push({ machine, input });
       if (input.kind === "session-observation") {
+        time.observe(machine);
         const reply = replies.get(machine);
         if (reply) return Buffer.from(JSON.stringify(await reply(input.home)));
         if (confirming.has(machine)) await agent.adapters.stop.enforceLocal(input.home);
@@ -147,10 +201,12 @@ function fixture(initial: RelocateHome = running, enabled = true, nativeOrigin?:
       offline.delete(machine);
       const observed = () => calls.filter(({ input, machine: from }) => from === machine && input.kind === "session-observation").length;
       const before = observed();
+      const observation = time.nextObservation(machine);
       const synced = await runtime.sync.sync(machine);
       expect(await agents.get(machine)!.homes.read(id)).toEqual(await runtime.homes.read(id));
       time.tick();
-      await vi.waitFor(() => { expect(observed()).toBe(before + 1); expect(time.hasRound()).toBe(false); });
+      await time.completed(await observation);
+      expect(observed()).toBe(before + 1);
       return synced;
     },
     get activationOrLaunch() { return [...launched, ...calls.filter(({ input }) => input.kind === "activate" || input.kind === "start")]; },
@@ -414,16 +470,14 @@ it.each(["ahead", "equal"] as const)("refuses repeated stopped force while a dur
 });
 
 it("recovers a moving home as stopped on the Mac without the disabled hub", async () => {
-  const f = fixture(moving, false, macId);
   // Production one-shot recovery opens spider.db and checks the private identity files.
   const runtimeRoot = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "sf-"));
   cleanup.push(() => rmSync(runtimeRoot, { force: true, recursive: true }));
+  const f = fixture(moving, false, macId, runtimeRoot);
   const roam = join(runtimeRoot, "roam");
-  mkdirSync(roam, { mode: 0o700 });
   writeFileSync(join(roam, "config.json"), JSON.stringify(f.config), { mode: 0o600 });
   writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: macId }), { mode: 0o600 });
   const sqlite = join(runtimeRoot, "spider.db");
-  f.hub.db.exec(`VACUUM INTO '${sqlite.replaceAll("'", "''")}'`);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", runtimeRoot);
   vi.stubEnv("HOME", f.hub.root);
   vi.spyOn(processes, "locklessPiInCheckout").mockResolvedValue([]);

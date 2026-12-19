@@ -168,7 +168,7 @@ it("attaches fallback usage only to the next spider result in its own session an
   const cwd = root(), f = setup(cwd, true); await f.emit("session_start");
   const result = await f.execute(remember);
   expect(result.usage).toEqual(usage); expect(entries(f.session)).toEqual([]);
-  expect((await f.execute({ action: "todo", op: "list" })).usage).toBeUndefined();
+  expect((await f.execute({ action: "recall" })).usage).toBeUndefined();
 });
 
 // Break: restoring a terminal row double reports, reports into a foreign session, or drops partial cancellation.
@@ -192,8 +192,8 @@ it("restores subagent usage through the tool-result fallback without duplicate r
   recordRunUsage(db, row.id, { provider: "fixture", model: "actual", usage }); store.finish(row.id, { status: "done" });
   await f.emit("session_start");
   expect(db.prepare("SELECT COUNT(*) n FROM run_events WHERE type='spider_usage_reported'").get()).toEqual({ n: 0 });
-  expect((await f.execute({ action: "todo", op: "list" })).usage).toEqual(usage);
-  expect((await f.execute({ action: "todo", op: "list" })).usage).toBeUndefined();
+  expect((await f.execute({ action: "recall" })).usage).toEqual(usage);
+  expect((await f.execute({ action: "recall" })).usage).toBeUndefined();
   expect(db.prepare("SELECT COUNT(*) n FROM run_events WHERE type='spider_usage_reported'").get()).toEqual({ n: 1 });
 });
 
@@ -219,8 +219,8 @@ it("does not scan post-result run usage inside a child", async () => {
   const cwd = root(); vi.stubEnv("PI_SUBAGENT_CHILD", "1");
   const f = setup(cwd); await f.emit("session_start");
   const scan = vi.spyOn(UsageAccounting.prototype, "takeFallback");
-  const result = await f.execute({ action: "todo", op: "list" });
-  expect(result.details).toBeDefined();
+  const result = await f.execute({ action: "recall" });
+  expect(result.details).toEqual([]);
   expect(scan).not.toHaveBeenCalled();
 });
 
@@ -538,24 +538,24 @@ it("uses per-run index lookups for classification and legacy marking", () => {
   expect(plan(insert, Date.now(), JSON.stringify([row.id]))).not.toContain("idx_run_events_run_id");
 });
 
-it.each(["todo", "run"])("resolves the project only once per %s call after session activation", async action => {
+it.each(["recall", "run"])("resolves the project only once per %s call after session activation", async action => {
   const cwd = root(), f = setup(cwd); await f.emit("session_start");
   let finish!: (result: { exitCode: number; result: string }) => void;
   if (action === "run") fixtureSpawner.mockImplementationOnce(() => ({ wait: () => new Promise(resolve => { finish = resolve; }), kill() {}, detach() {} }));
   projectResolutions.mockClear();
-  await f.execute(action === "todo" ? { action, op: "list" } : { action, agent: "worker", model: "fixture/requested", task: "fixture", context: "fresh" });
+  await f.execute(action === "recall" ? { action } : { action, agent: "worker", model: "fixture/requested", task: "fixture", context: "fresh" });
   expect(projectResolutions).toHaveBeenCalledTimes(1);
   if (finish) { finish({ exitCode: 0, result: "fixture" }); await new Promise<void>(resolve => setImmediate(resolve)); }
 });
 
 // Break: a prior call's project overrides a new session binding for explicit-cwd runs.
-it.each(["todo", "run"])("records an explicit-cwd run in the newly bound project after warming with %s", async warm => {
+it.each(["recall", "run"])("records an explicit-cwd run in the newly bound project after warming with %s", async warm => {
   const cwd = root(), f = setup(cwd); await f.emit("session_start");
   if (warm === "run") {
     fixtureSpawner.mockImplementationOnce(() => ({ wait: async () => ({ exitCode: 0, result: "fixture" }), kill() {}, detach() {} }));
     await f.execute({ action: "run", agent: "worker", model: "fixture/requested", task: "fixture", context: "fresh" });
     await new Promise<void>(resolve => setImmediate(resolve));
-  } else await f.execute({ action: "todo", op: "list" });
+  } else await f.execute({ action: "recall" });
   const target = join(cwd, "target"), bound = join(cwd, "bound"); mkdirSync(target); mkdirSync(bound);
   const global = openGlobal();
   try { bindSession(global, f.session.getSessionId(), bound); } finally { global.close(); }
@@ -582,13 +582,13 @@ it("attaches session usage on an explicit-cwd fallback exec without recreating t
   expect(result.usage).toEqual(usage);
   expect(existsSync(join(target, ".spider"))).toBe(false);
   expect(db.prepare("SELECT run_id FROM run_events WHERE type='spider_usage_reported'").all()).toEqual([{ run_id: id }]);
-  expect((await f.execute({ action: "todo", op: "list" })).usage).toBeUndefined();
+  expect((await f.execute({ action: "recall" })).usage).toBeUndefined();
 });
 
 // Break H5/H5b: session_start uses an earlier call's project instead of a fresh binding.
 it("restores from the bound DB on session_start after a non-explicit call", async () => {
   const cwd = root(), bound = join(cwd, "bound"); mkdirSync(bound);
-  const f = setup(cwd); await f.emit("session_start"); await f.execute({ action: "todo", op: "list" });
+  const f = setup(cwd); await f.emit("session_start"); await f.execute({ action: "recall" });
   const global = openGlobal();
   try { bindSession(global, f.session.getSessionId(), bound); } finally { global.close(); }
   const db = openDbAt(join(bound, ".spider", "project.db"), "project"); dbs.push(db);
@@ -605,7 +605,7 @@ it("restores from the bound DB on session_start after a non-explicit call", asyn
 it("rejects an explicit-cwd run after the warmed session cwd is deleted", async () => {
   const cwd = root(), gone = join(cwd, "gone"), target = join(cwd, "target"); mkdirSync(gone); mkdirSync(target);
   controlConfig("set", gone, "organism.enabled", false);
-  const f = setup(gone); await f.emit("session_start"); await f.execute({ action: "todo", op: "list" });
+  const f = setup(gone); await f.emit("session_start"); await f.execute({ action: "recall" });
   rmSync(gone, { recursive: true, force: true });
   // No real process can escape teardown even on the buggy dispatch path.
   fixtureSpawner.mockImplementationOnce(() => ({ wait: async () => ({ exitCode: 0, result: "fixture" }), kill() {}, detach() {} }));
@@ -617,10 +617,10 @@ it("rejects an explicit-cwd run after the warmed session cwd is deleted", async 
 it("does not recreate the deleted session cwd during an explicit-cwd post-result scan", async () => {
   const cwd = root(), gone = join(cwd, "gone"), target = join(cwd, "target"); mkdirSync(gone); mkdirSync(target);
   controlConfig("set", gone, "organism.enabled", false);
-  const f = setup(gone); await f.emit("session_start"); await f.execute({ action: "todo", op: "list" });
+  const f = setup(gone); await f.emit("session_start"); await f.execute({ action: "recall" });
   rmSync(gone, { recursive: true, force: true });
-  const result = await f.execute({ action: "todo", op: "list", cwd: target });
-  expect(result.details).toBeDefined();
+  const result = await f.execute({ action: "recall", cwd: target });
+  expect(result.details).toEqual([]);
   expect(existsSync(join(gone, ".spider"))).toBe(false);
 });
 

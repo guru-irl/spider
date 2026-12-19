@@ -1,3 +1,4 @@
+import { assignStoreKey, ledgerProjects } from "./ledger-seed";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Dirent } from "node:fs";
@@ -22,6 +23,8 @@ import { canonicalOrigin, repoIdentity } from "./identity";
 import { readRoamMachineRole } from "./machine-role";
 import { associateFolder, isPrivateStorePath, linkVerifiedStore, matchesSavedInodeAtSamePath, openLinkedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "./sqlite-file";
+import { canonicalScopedJson, scopedFileIdentity } from "./scoped-prefix";
+import { assertPlannedStore, assertStoreMayCreate, bindNewPrivateStore, readUpgrade } from "./upgrade-state";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
 
 interface Intent { kind: string; identity: string; target_path: string; store_key: StoreKey; command_json: string | null; attempt_id?: string }
@@ -40,7 +43,18 @@ function exists(file: string): boolean {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 
+function guardMappingFile(globalDb: Db, file: string, key: StoreKey): void {
+  if (!exists(file)) { assertStoreMayCreate(globalDb, key); return; }
+  const snapshot = openDbReadOnly(file);
+  if (!snapshot) throw new Error("Mapping destination disappeared");
+  try {
+    if (Number(snapshot.pragma("user_version")) === SCHEMA_VERSION) assertPlannedStore(globalDb, key, snapshot);
+    else assertStoreMayCreate(globalDb, key);
+  } finally { snapshot.close(); }
+}
+
 function openTarget(globalDb: Db, file: string, scope: Scope, key: StoreKey, assignKey = false): Db {
+  guardMappingFile(globalDb, file, key);
   const directory = dirname(file);
   assertTestDbPath(file);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -56,7 +70,8 @@ function openTarget(globalDb: Db, file: string, scope: Scope, key: StoreKey, ass
     migrate(db, scope, { machineId: machine, globalRoot: dirname(globalDb.raw.name) });
     const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id = 1").get() as { store_key: string | null };
     if (meta.store_key !== null && meta.store_key !== key) throw new Error("Mapping destination belongs to another store");
-    if (assignKey && meta.store_key === null) db.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(key);
+    if (assignKey && meta.store_key === null) assignStoreKey(db, key);
+    assertPlannedStore(globalDb, key, db);
     return db;
   } catch (error) { db.close(); throw error; }
 }
@@ -68,6 +83,9 @@ function validateTarget(db: Db, globalDb: Db, scope: Scope, key: StoreKey): void
   if (!meta || meta.machine_id !== machine || meta.roamable !== 1 || meta.problem !== null || meta.importing !== 0)
     throw new Error("Mapping destination store is not ready for roaming");
   if (meta.store_key !== null && meta.store_key !== key) throw new Error("Mapping destination belongs to another store");
+  // A resumed import may already contain the incoming project's rows.
+  if (scope === "worktree" && meta.store_key === null && ledgerProjects(db).some(project => project !== key))
+    throw new Error("Mapping destination contains native Ledger work; choose another checkout");
   const layout = validateRoamLayout(db, scope, "inspect");
   if (!layout.captureSafe) throw new Error(`Mapping destination is not roamable: ${layout.diagnostic ?? "invalid layout"}`);
 }
@@ -261,7 +279,7 @@ function stampTarget(globalDb: Db, intent: Intent, file: string, scope: Scope): 
     try {
       target.raw.transaction(() => {
         validateTarget(target, globalDb, scope, intent.store_key);
-        target.prepare("UPDATE roam_meta SET store_key=? WHERE id=1 AND store_key IS NULL").run(intent.store_key);
+        assignStoreKey(target, intent.store_key);
       }).immediate();
     } finally { target.close(); }
   }).immediate();
@@ -281,6 +299,7 @@ async function map(globalDb: Db, input: { kind: "repo" | "workspace"; identity: 
   const common = input.kind === "repo" ? gitCommonDir(path) : undefined;
   const targetFile = input.kind === "workspace" ? join(path, ".spider", "project.db")
     : join(common ? join(common, "spider") : join(path, ".spider"), "repo.db");
+  guardMappingFile(globalDb, targetFile, input.key);
   const requested: Intent = { kind: input.kind, identity: input.identity, target_path: path, store_key: input.key, command_json: input.command, attempt_id: randomUUID() };
   cleanupOrphanForKey(globalDb, input.key);
   const current = globalDb.raw.transaction(() => {
@@ -425,7 +444,7 @@ function publishStore(catalog: Db, file: string, key: StoreKey, storage: StoreLi
         const current = inspectStoreIdentity(db, storeScope(key), candidate.machineId);
         if (!sameFile(candidate, fileIdentity(file)) || current.streamId !== candidate.streamId || current.key !== null)
           throw new Error("Local store identity changed before publication");
-        db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+        assignStoreKey(db, key);
       }).immediate();
     } finally { db.close(); }
   }
@@ -503,10 +522,12 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
     const existing = readStoreLink(catalog, key);
     if (existing) {
       if (existing.storage !== "private") throw new Error(`Store link conflict: ${key} already has a different locator`);
+      guardMappingFile(catalog, existing.file, key);
       return verifyStoreLink(catalog, key);
     }
     const file = replicaPath(catalog, key);
     checkLegacyLocator(catalog, key, file);
+    if (!exists(file)) assertStoreMayCreate(catalog, key);
     const directory = privateStoreDirectory(catalog);
     if (!exists(file)) {
       const temp = join(directory, `.store-${randomUUID()}.db`);
@@ -515,14 +536,39 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
         const store = openDb(temp, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
         try {
           migrate(store, scope, { machineId, globalRoot: dirname(catalog.raw.name) });
+          // Commit the creation identity on the inode before either name
+          // can be observed at the public path. The catalog fence owns it.
+          writeLocal(store, "private-publication", key, scopedFileIdentity(temp));
           if (Number(store.pragma("wal_checkpoint(TRUNCATE)")) !== 0) throw new Error("Could not checkpoint private store");
         } finally { store.close(); }
         syncStorePath(temp);
         syncStorePath(directory, true);
         linkSync(temp, file);
       } finally { unlinkSync(temp); }
-      syncStorePath(directory, true);
     }
+    const checked = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
+    try {
+      const previous = readLocal<ReturnType<typeof scopedFileIdentity>>(checked, "private-publication", key);
+      if (previous) {
+        assertStoreMayCreate(catalog, key);
+        const proof = readUpgrade(checked), stat = lstatSync(file);
+        if (proof.kind !== "fresh" || proof.machine !== machineId || proof.scope !== scope || proof.instance !== previous.instance ||
+            !stat.isFile() || realpathSync(file) !== file) throw new Error("Invalid pending private publication");
+        // A crash immediately after linkSync can leave both names. Only
+        // finish the unlink of this exact temporary inode in this directory.
+        if (stat.nlink === 2 && dirname(previous.path) === directory && /^\.store-[0-9a-f-]+\.db$/.test(basename(previous.path)) &&
+            isDeepStrictEqual(scopedFileIdentity(previous.path), previous) && sameFile(fileIdentity(previous.path), fileIdentity(file))) {
+          unlinkSync(previous.path);
+        }
+        checked.raw.transaction(() => {
+          bindNewPrivateStore(checked, previous);
+          writeLocal(checked, "private-publication", key, undefined);
+        }).immediate();
+      }
+      assertPlannedStore(catalog, key, checked);
+    } finally { checked.close(); }
+    syncStorePath(file);
+    syncStorePath(directory, true);
     return publishStore(catalog, file, key, "private", nativeStoreCandidate(file, scope, machineId));
   });
 }
@@ -581,6 +627,48 @@ function proveOldReplica(file: string, key: StoreKey, source: StoreLink, checkou
 const cutoverSourceRecord = "context-cutover-source";
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
+// The path changes twice before publication. Pin the physical copy, not
+// the temporary name, so a second copy of the receipt cannot authorize it.
+function cutoverIdentity(file: string) {
+  const { dev, ino, birthtimeNs } = scopedFileIdentity(file);
+  return { dev, ino, birthtimeNs };
+}
+
+interface CutoverReceipt {
+  source: StoreLink;
+  sha256: string;
+  proof: ReturnType<typeof readUpgrade>;
+  copy: ReturnType<typeof cutoverIdentity>;
+}
+
+// A crash can leave the published inode with either proof, even if the
+// source fence or catalog transaction has not committed. Check the receipt
+// again under the final file's writer lock before changing its proof.
+function finishCutoverCopy(catalog: Db, file: string, receipt: CutoverReceipt): StoreLink {
+  const { source, copy, proof } = receipt;
+  checkExistingStore(file);
+  if (!isDeepStrictEqual(copy, cutoverIdentity(file)) || lstatSync(file).nlink !== 1)
+    throw new Error("Private cutover copy changed");
+  const db = openDb(file, { fileMustExist: true, busyTimeoutMs: 0, maxCoreSchemaVersion: SCHEMA_VERSION });
+  try {
+    db.raw.transaction(() => {
+      const identity = scopedFileIdentity(file);
+      if (!sameFile(copy, identity) || copy.birthtimeNs !== identity.birthtimeNs ||
+          !isDeepStrictEqual(receipt, readLocal(db, cutoverSourceRecord, source.key))) throw new Error("Private cutover copy changed");
+      const observed = inspectStoreIdentity(db, proof.scope, source.machineId);
+      if (observed.key !== source.key || observed.streamId !== source.streamId) throw new Error("Private copy identity differs");
+      const current = readUpgrade(db), installed = { ...proof, instance: identity.instance };
+      if (isDeepStrictEqual(current, proof)) {
+        db.prepare("UPDATE main.roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson(installed), '["store"]');
+      } else if (!isDeepStrictEqual(current, installed)) throw new Error("Changed private cutover proof");
+      assertPlannedStore(catalog, source.key, db);
+    }).immediate();
+  } finally { db.close(); }
+  syncStorePath(file);
+  syncStorePath(dirname(file), true);
+  return { ...source, dev: copy.dev, ino: copy.ino, storage: "private", file };
+}
+
 /** Convert a checkout locator under the catalog and SQLite writer fences. */
 export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" | "box", pending?: Intent,
   afterPrivateCopy?: (key: StoreKey) => void): StoreLink | undefined {
@@ -614,30 +702,35 @@ export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" |
         if (role === "hub" || sourcePath === destination) {
           if (fenced) throw new Error("The selected legacy store is fenced");
           if (sourcePath !== destination && exists(destination)) proveOldReplica(destination, key, source, old, !!pending);
-          if (meta.key === null) old.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+          if (meta.key === null) assignStoreKey(old, key);
           return source;
         }
+        assertStoreMayCreate(catalog, key);
+        const proof = readUpgrade(old);
+        if (proof.kind !== "fresh" && proof.kind !== "noLegacy") throw new Error("Cannot copy a converted store proof");
+        assertPlannedStore(catalog, key, old);
         const directory = privateStoreDirectory(catalog);
         const archived = join(directory, `.cutover-retired-${basename(destination)}`);
         const staged = join(directory, `.cutover-staged-${basename(destination)}`);
-        const knownCopy = (file: string): StoreLink | undefined => {
+        const knownCopy = (file: string): CutoverReceipt | undefined => {
           const copy = openRoamPathReadOnly(file);
           if (!copy) return undefined;
           try {
-            const previous = readLocal<{ source: StoreLink; sha256: string }>(copy, cutoverSourceRecord, key);
+            const previous = readLocal<CutoverReceipt>(copy, cutoverSourceRecord, key);
             if (!previous) return undefined;
-            const identity = fileIdentity(file);
-            if (!isDeepStrictEqual(previous.source, source) || (fenced
+            const identity = cutoverIdentity(file);
+            if (!isDeepStrictEqual(previous.source, source) || !isDeepStrictEqual(previous.proof, proof) ||
+                !isDeepStrictEqual(previous.copy, identity) || (fenced
               ? !previousFence || previousFence.file !== destination || previousFence.device !== identity.dev || previousFence.inode !== identity.ino
               : previous.sha256 !== digest(old.raw.serialize()))) throw new Error("The cutover copy no longer matches the checkout");
             const observed = inspectStoreIdentity(copy, scope, machineId);
             if (observed.key !== key || observed.streamId !== source.streamId) throw new Error("Private copy identity differs");
-            return { ...source, ...identity, storage: "private", file: destination };
+            return previous;
           } finally { copy.close(); }
         };
-        let copy = knownCopy(destination);
-        if (copy) {
-          if (exists(staged) && !sameFile(copy, fileIdentity(staged))) throw new Error("Conflicting staged cutover copy");
+        let receipt = knownCopy(destination);
+        if (receipt) {
+          if (exists(staged) && !sameFile(receipt.copy, fileIdentity(staged))) throw new Error("Conflicting staged cutover copy");
         } else {
           if (fenced) throw new Error("The cutover fence has no matching private copy");
           if (exists(archived)) proveOldReplica(archived, key, source, old, !!pending);
@@ -653,8 +746,8 @@ export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" |
             renameSync(destination, archived);
             syncStorePath(directory, true);
           }
-          copy = knownCopy(staged);
-          if (!copy) {
+          receipt = knownCopy(staged);
+          if (!receipt) {
             const bytes = old.raw.serialize();
             const temporary = join(directory, `.cutover-${randomUUID()}.db`);
             try {
@@ -662,27 +755,27 @@ export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" |
               const saved = openDb(temporary, { fileMustExist: true, busyTimeoutMs: 0 });
               try {
                 saved.raw.transaction(() => {
-                  if (meta.key === null) saved.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
-                  writeLocal(saved, cutoverSourceRecord, key, { source, sha256: digest(bytes) });
+                  if (meta.key === null) assignStoreKey(saved, key);
+                  writeLocal<CutoverReceipt>(saved, cutoverSourceRecord, key, { source, sha256: digest(bytes), proof, copy: cutoverIdentity(temporary) });
                 }).immediate();
               } finally { saved.close(); }
               syncStorePath(temporary);
               linkSync(temporary, staged);
               syncStorePath(directory, true);
             } finally { if (exists(temporary)) unlinkSync(temporary); }
-            copy = knownCopy(staged);
+            receipt = knownCopy(staged);
           }
-          if (!copy) throw new Error("Missing private cutover copy");
+          if (!receipt) throw new Error("Missing private cutover copy");
           afterPrivateCopy?.(key);
           linkSync(staged, destination);
           syncStorePath(directory, true);
         }
-        if (meta.key === null) old.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+        if (meta.key === null) assignStoreKey(old, key);
         if (!sameFile(source, fileIdentity(sourcePath))) throw new Error("The mapped store changed during cutover");
-        fenceReplicaForMapping(old, key, { file: destination, device: copy.dev, inode: copy.ino, clearOnCancel: false });
+        fenceReplicaForMapping(old, key, { file: destination, device: receipt.copy.dev, inode: receipt.copy.ino, clearOnCancel: false });
         if (exists(staged)) unlinkSync(staged);
         syncStorePath(directory, true);
-        return copy;
+        return finishCutoverCopy(catalog, destination, receipt);
       }).immediate();
     } finally { old.close(); }
     writeLocal(catalog, "mapping-redirect", key, link.file);
@@ -702,6 +795,7 @@ interface SnapshotIntent extends Intent {
   kind: "repo-file";
   attempt_id: string;
   source: SnapshotSource;
+  proof: ReturnType<typeof readUpgrade>;
   link: StoreLink;
 }
 
@@ -729,12 +823,35 @@ function finishSnapshot(catalog: Db, intent: SnapshotIntent): void {
       if (!sameFile(intent.link, fileIdentity(temp))) throw new Error("Private snapshot file changed");
       linkSync(temp, file);
     }
-    linkVerifiedStore(catalog, intent.link);
+    if (!sameFile(intent.link, fileIdentity(file))) throw new Error("Private snapshot file changed");
     if (exists(temp)) {
       if (!sameFile(intent.link, fileIdentity(temp))) throw new Error("Private snapshot file changed");
       unlinkSync(temp);
     }
+    // The durable intent pins both the verified source proof and the exact
+    // backup inode. A retry must not consult a possibly replaced source.
+    assertStoreMayCreate(catalog, key);
+    checkExistingStore(file);
+    const snapshot = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
+    try {
+      snapshot.raw.transaction(() => {
+        const proof = intent.proof, identity = scopedFileIdentity(file);
+        if (!proof || proof.scope !== "repo" || proof.kind !== "fresh" && proof.kind !== "noLegacy" ||
+            proof.machine !== intent.link.machineId || proof.stream !== intent.link.streamId || !sameFile(intent.link, identity)) {
+          throw new Error("Invalid private snapshot proof");
+        }
+        const installed = { ...proof, instance: identity.instance };
+        const current = readUpgrade(snapshot);
+        if (isDeepStrictEqual(current, proof)) {
+          snapshot.prepare("UPDATE main.roam_ledger_upgrade SET proof=? WHERE k=?")
+            .run(canonicalScopedJson(installed), '["store"]');
+        } else if (!isDeepStrictEqual(current, installed)) throw new Error("Changed private snapshot proof");
+        assertPlannedStore(catalog, key, snapshot);
+      }).immediate();
+    } finally { snapshot.close(); }
+    syncStorePath(file);
     syncStorePath(dirname(file), true);
+    linkVerifiedStore(catalog, intent.link);
     writeLocal(catalog, "store-link-snapshot", key, intent.source);
     writeLocal(catalog, "mapping-intent", stateKey, undefined);
     writeLocal(catalog, "mapping-failure", stateKey, undefined);
@@ -778,6 +895,10 @@ async function mapBoxSnapshot(catalog: Db, key: StoreKey, file: string, machineI
   let recorded = false;
   try {
     if (!sameFile(source, fileIdentity(file))) throw new Error("Approved repo store changed");
+    assertStoreMayCreate(catalog, key);
+    assertPlannedStore(catalog, key, input);
+    const proof = readUpgrade(input);
+    if (proof.kind !== "fresh" && proof.kind !== "noLegacy") throw new Error("Cannot copy a converted store proof");
     // Online backup includes committed WAL rows and preserves the stream and
     // row IDs. Only the private copy is opened for writes.
     await input.raw.backup(temp);
@@ -790,11 +911,14 @@ async function mapBoxSnapshot(catalog: Db, key: StoreKey, file: string, machineI
     if (candidate.streamId !== source.streamId || candidate.key !== sourceCandidate.key || candidate.captureEnabled)
       throw new Error("Invalid private repo snapshot identity");
     const copy = openDb(temp, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
-    try { copy.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key); }
+    try {
+      if (!isDeepStrictEqual(readUpgrade(copy), proof)) throw new Error("Snapshot source proof changed");
+      assignStoreKey(copy, key);
+    }
     finally { copy.close(); }
     syncStorePath(temp);
     syncStorePath(dirname(temp), true);
-    const intent: SnapshotIntent = { kind: "repo-file", identity, store_key: key, target_path: file, command_json: null, attempt_id: attempt, source,
+    const intent: SnapshotIntent = { kind: "repo-file", identity, store_key: key, target_path: file, command_json: null, attempt_id: attempt, source, proof,
       link: { key, file: destination, machineId, streamId: source.streamId, storage: "private", ...fileIdentity(temp) } };
     recorded = withStoreLinkFence(catalog, () => {
       if (existingSnapshot(catalog, key, source)) return false;

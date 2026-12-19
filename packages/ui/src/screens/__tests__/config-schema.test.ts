@@ -6,11 +6,8 @@ describe("config schema", () => {
 		const ids = CONFIG_SCHEMA.map((g) => g.id).sort();
 		expect(ids).toEqual(["auxiliary", "compaction", "conversations", "copyButtons", "curator", "decisions", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "tools", "ui", "usage"]);
 	});
-	it("accepts positive active minutes for status reminders", () => {
-		const field = getField("decisions.statusNudgeMinutes")!;
-		expect(field).toMatchObject({ type: "number", default: 20, exclusiveMin: 0 });
-		expect(coerce(field, "5.5")).toEqual({ ok: true, value: 5.5 });
-		for (const raw of ["0", "-1", "Infinity", "NaN"]) expect(coerce(field, raw).ok).toBe(false);
+	it("does not offer the retired status reminder interval", () => {
+		expect(getField("decisions.statusNudgeMinutes")).toBeUndefined();
 	});
 	it("coerces Herdr activation to booleans or auto and exposes its config path", () => {
 		const enabled = getField("herdr.enabled")!;

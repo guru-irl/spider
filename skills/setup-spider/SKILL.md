@@ -55,7 +55,7 @@ In the restarted pi session, call the spider tool with `action: "control"` and `
 
 ## First steps and undo
 
-Offer the README's [first five minutes](https://github.com/guru-irl/spider#first-five-minutes): check `/doctor`, index project docs and try `/search setup`, save a project convention and inspect `/memory`, then add a todo and inspect `/todos`.
+Offer the README's [first five minutes](https://github.com/guru-irl/spider#first-five-minutes): check `/doctor`, index project docs and try `/search setup`, save a project convention and inspect `/memory`. To track a real commitment, use `spider ledger` with `op:"add"`, `goal`, `doneWhen`, and `next`, then inspect `/ledger`. Create one workstream per independently deliverable outcome; use steps for required parts of the same outcome. The owning parent verifies the result before delivery.
 
 If the user asks to remove spider, quit pi and use `pi remove` with the exact source shown by `pi list`. For the latest-release source, the command is:
 

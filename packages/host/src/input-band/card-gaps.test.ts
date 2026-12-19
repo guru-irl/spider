@@ -30,7 +30,7 @@ const host = { AssistantMessageComponent, BranchSummaryMessageComponent, Compact
   Box, Markdown, Spacer, Text, TruncatedText };
 const width = 90;
 const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
-const report = { status: "completed", memoryStaged: 1, skillsQueued: 0, skillsStaged: 0, todosAdded: 4,
+const report = { status: "completed", memoryStaged: 1, skillsQueued: 0, skillsStaged: 0,
   errors: [], startedAt: 0, finishedAt: 1, modelCalls: 1, reason: "idle" };
 const response = { role: "assistant" as const, content: [{ type: "text" as const, text: "Assistant reply" }],
   api: "openai-completions" as const, provider: "test", model: "test", usage: { input: 0, output: 0, cacheRead: 0,
@@ -253,7 +253,7 @@ it("aligns the compaction icon, title and body with the tool card in both icon m
 it("puts the organism status and counts on the same row, with the review below", () => {
   const f = frame("text"); f.add("organism");
   const rows = plain(f.chat.render(width));
-  expect(rows).toContain("▌ ✓  completed · 1 memories · 0 skills queued · 4 todos");
+  expect(rows).toContain("▌ ✓  completed · 1 memories · 0 skills queued");
   expect(rows[rows.findIndex(row => row.includes("completed")) + 1]).toContain("Review:");
 });
 

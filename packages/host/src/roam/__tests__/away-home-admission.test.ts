@@ -54,7 +54,7 @@ function fixture() {
   function fenceContents() { return JSON.parse(readFileSync(fence, "utf8")); }
   function forcePorts(): SetHomePorts {
     const ok = <T>(value: T): V0Result<T> => ({ ok: true, value });
-    return { homes: store(), newMoveId: () => move, withSession: (_id, run) => run(),
+    return { homes: store(), newMoveId: () => move, withSession: (_id, run) => run(), verifyLedger: async () => ok(undefined),
       locate: async (machineId, sessionId) => ok({ machineId, sessionId, repoKey: "repo", workspaceId: "ws", repository: root, cwd: root, file: join(root, "fixture.jsonl"), stores: [], historyMachine: hub }),
       activate: async () => ok(undefined), publishHome: async () => ok(undefined),
       start: async () => { throw new Error("must not start"); }, confirm: async () => { throw new Error("must not confirm"); } };

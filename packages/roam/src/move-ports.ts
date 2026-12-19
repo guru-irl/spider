@@ -1,3 +1,4 @@
+import { dispatchPeers } from "./peer-policy";
 import { participantLaunchId, participantLaunchSuccessor } from "./participant-launch";
 import { withMoveStep, parseMoveFailure, type MoveFailureDetail } from "./move-failure";
 import { withPrivateTransferDiagnostic, type TransferDiagnosticPhase } from "./private-transfer-diagnostics";
@@ -268,7 +269,7 @@ export function createMovePorts(config: RoamConfig, transport: Transport, journa
       if (current && current !== "unknown" && value) op = { ...op, args: { ...op.args, hubEvidence: json({ home: current, kind: authorityKind, value }) } };
     }
     if (home.machineId === config.machineId) return await handleMoveParticipantOperation(op, journal, bindings) as unknown as Outcome<T>;
-    const peer = config.peers.find(row => row.machineId === home.machineId);
+    const peer = dispatchPeers(config).find(row => row.machineId === home.machineId);
     if (!peer || ![peer.node, peer.pi, peer.cli].every(isAbsolute)) throw new MoveAdapterError("participant-enrollment-unavailable");
     const pinned = await transport.resolve(peer);
     if (pinned.machineId !== peer.machineId) throw new MoveAdapterError("participant-identity-changed");
@@ -287,7 +288,7 @@ export function createMovePorts(config: RoamConfig, transport: Transport, journa
     const claims: MoveArtifactClaim[] = [];
     for (const artifact of [exported.workspaceArtifact, exported.sessionArtifact]) {
       if (check.source.machineId !== config.machineId) {
-        const peer = required(config.peers.find(row => row.machineId === check.source.machineId), "source-peer");
+        const peer = required(dispatchPeers(config).find(row => row.machineId === check.source.machineId), "source-peer");
         const pulled = await diagnose("pull", async () => successful(await pullArtifact(peer, artifact, { transport, journal, limits: config.limits, root, operationId: `${operation.id}-pull-${stage}-${artifact.kind}` })));
         if (check.destinationMachine !== config.machineId) {
           await diagnose("relay", async () => {
@@ -297,7 +298,7 @@ export function createMovePorts(config: RoamConfig, transport: Transport, journa
         }
       }
       if (check.destinationMachine !== config.machineId) {
-        const peer = required(config.peers.find(row => row.machineId === check.destinationMachine), "destination-peer");
+        const peer = required(dispatchPeers(config).find(row => row.machineId === check.destinationMachine), "destination-peer");
         await diagnose("send", async () => successful(await transferArtifact(peer, artifact, { transport, journal, limits: config.limits, root, operationId: `${operation.id}-send-${stage}-${artifact.kind}` })));
       }
       claims.push({ artifactId: artifact.id, peer: check.destinationMachine !== config.machineId ? config.machineId : check.source.machineId,

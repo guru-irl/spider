@@ -303,7 +303,7 @@ it.each([
   vi.spyOn(transportModule, "createTransport").mockReturnValue({ async resolve(peer: unknown) { return peer; }, async exec(_peer: unknown, argv: string[]) {
     const operation = JSON.parse(argv[2]);
     return Buffer.from(JSON.stringify({ operationId: operation.id, code: 0,
-      value: { protocol: 1, schema: 14, machineId: BOX, stores: ["global"], ungathered: [] } }));
+      value: { protocol: 1, schema: 15, machineId: BOX, stores: ["global"], ungathered: [] } }));
   } } as never);
   vi.spyOn(remoteObservations, "remoteDoctor").mockResolvedValue({ enabled: false, consumers: [], diagnostics: [
     { severity: "block", reason: `${reason}: Pair pair-old: closure is unconfirmed.`, repairCommand: "spider roam intercom revoke pair-old" },
@@ -322,7 +322,7 @@ it("enable points pair-unit blockers to the retirement guide", async () => {
   vi.spyOn(productionHub, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
   vi.spyOn(transportModule, "createTransport").mockReturnValue({ async resolve(peer: unknown) { return peer; }, async exec(_peer: unknown, argv: string[]) {
     const operation = JSON.parse(argv[2]);
-    return Buffer.from(JSON.stringify({ operationId: operation.id, code: 0, value: { protocol: 1, schema: 14, machineId: BOX, stores: ["global"], ungathered: [] } }));
+    return Buffer.from(JSON.stringify({ operationId: operation.id, code: 0, value: { protocol: 1, schema: 15, machineId: BOX, stores: ["global"], ungathered: [] } }));
   } } as never);
   vi.spyOn(remoteObservations, "remoteDoctor").mockResolvedValue({ enabled: false, consumers: [], diagnostics: [
     { severity: "block", reason: "intercom-pair-unit-unavailable: Verify the pair unit for pair-old.", repairCommand: null },
@@ -817,7 +817,7 @@ it("enabled doctor summarizes an absent move-binding inventory once", async () =
 it.each([
   ["healthy direct routes", null],
   ["pending move", /^move-pending: Move old-move /],
-  ["newer global schema", /^global: core schema 15 /],
+  ["newer global schema", /^global: core schema 16 /],
 ] as const)("enabled v0 doctor omits the upgrade verdict: %s", async (scenario, block) => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
   const config = JSON.parse(readFileSync(file, "utf8")); config.peers = []; writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
@@ -825,7 +825,7 @@ it.each([
   const global = openDb(join(f.root, "spider.db"));
   try {
     migrate(global, "global", { machineId: HUB, globalRoot: f.root });
-    if (scenario === "newer global schema") global.pragma("user_version = 15");
+    if (scenario === "newer global schema") global.pragma("user_version = 16");
   } finally { global.close(); }
   if (scenario === "pending move") openJournal(join(f.root, "roam/journal.db")).begin({ id: "old-move", kind: "move", machineId: HUB, expectedEpoch: 1, args: {} });
   // Use real inventory and DB reads, not system-wide launchctl or sqlite CLI probes.
@@ -1140,7 +1140,7 @@ it("enable reports every box precondition before changing capture or flags", asy
     if (argv[1] === "intercom") { starts.push(peer.machineId); return Buffer.from(JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: true, machineId: peer.machineId, doctor: { enabled: false, diagnostics: [], consumers: [] } })); }
     const op = JSON.parse(argv[2]); operations.push(op.kind);
     if (peer.machineId === other.machineId) throw new HerdrError("machine-not-found", "offline");
-    return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores" ? { protocol: 1, schema: 14, machineId: BOX, stores: ["global"] } : { complete: true } }));
+    return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores" ? { protocol: 1, schema: 15, machineId: BOX, stores: ["global"] } : { complete: true } }));
   } } as never);
   vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { async resolve(peer: unknown) { return peer; } }, async executeProvision(_peer: unknown, request: unknown) { flags.push(request); return { enabled: true }; } } as never);
   const doctor = vi.spyOn(remoteObservations, "remoteDoctor").mockImplementation(async (_transport, peer) => {
@@ -1180,7 +1180,7 @@ it("reports pending enable before flags or capture if a broker cannot start afte
   vi.spyOn(transportModule, "createTransport").mockReturnValue({ async resolve(peer: unknown) { return peer; }, async exec(_peer: unknown, argv: string[]) {
     if (argv[1] === "intercom") throw new Error("fixture spawn failure");
     const op = JSON.parse(argv[2]); operations.push(op.kind);
-    return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: { protocol: 1, schema: 14, machineId: BOX, stores: ["global"] } }));
+    return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: { protocol: 1, schema: 15, machineId: BOX, stores: ["global"] } }));
   } } as never);
   vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: {}, async executeProvision(_p: unknown, request: unknown) { flags.push(request); } } as never);
   vi.spyOn(remoteObservations, "remoteDoctor").mockResolvedValue({ enabled: false, diagnostics: [], consumers: [] });
@@ -1268,7 +1268,7 @@ it("explicit Mac enable requires box preflight before authorizing its flag", asy
   const starts: string[] = [];
   vi.spyOn(transportModule, "createTransport").mockReturnValue({ async resolve(peer: unknown) { return peer; }, async exec(_peer: unknown, argv: string[]) {
     if (argv[1] === "intercom") { starts.push(BOX); return Buffer.from(JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: true, machineId: BOX, doctor: { enabled: false, diagnostics: [], consumers: [] } })); }
-    const op = JSON.parse(argv[2]); return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores" ? { protocol: 1, schema: 14, machineId: BOX, stores: ["global"] } : { complete: true } }));
+    const op = JSON.parse(argv[2]); return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores" ? { protocol: 1, schema: 15, machineId: BOX, stores: ["global"] } : { complete: true } }));
   } } as never);
   vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { async resolve(peer: unknown) { return peer; } }, async executeProvision(_peer: unknown, request: Record<string, unknown>) { requests.push(request); return { enabled: request.enabled }; } } as never);
   const doctor = vi.spyOn(remoteObservations, "remoteDoctor").mockResolvedValue({ enabled: false, diagnostics: [{ severity: "block", reason: "fixture-preflight", repairCommand: null }], consumers: [] });
@@ -1311,7 +1311,7 @@ it.each(["ready", "unavailable", "startup-timeout", "transport-timeout", "wrong-
         ] : [] } }));
     }
     const op = JSON.parse(argv[2]); operations.push(op.kind);
-    return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores" ? { protocol: 1, schema: 14, machineId: BOX, stores: ["global"] } : { complete: true } }));
+    return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores" ? { protocol: 1, schema: 15, machineId: BOX, stores: ["global"] } : { complete: true } }));
   } } as never);
   vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { async resolve(peer: unknown) { return peer; } },
     async executeProvision(_peer: unknown, request: unknown) { flags.push(request); return { enabled: true }; } } as never);

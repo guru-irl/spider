@@ -46,8 +46,8 @@ import { enrollFixtureCore } from "./supervisor-core-fixture";
 const BOX = "00000000-0000-4000-8000-000000000002", HUB = "00000000-0000-4000-8000-000000000001";
 const fixtures: ReturnType<typeof createReplica>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); vi.restoreAllMocks(); });
-function fixture(enabled = true, homed = true, coreId = "fixture-core") {
-  const global = createReplica("global", BOX), worktree = createReplica("worktree", BOX); fixtures.push(global, worktree);
+function fixture(enabled = true, homed = true, coreId = "fixture-core", globalFile = "store.db") {
+  const global = createReplica("global", BOX, { file: globalFile }), worktree = createReplica("worktree", BOX); fixtures.push(global, worktree);
   const config = { enabled, role: "box" as const, machineId: BOX, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "fixture.service", syncMs: 120000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
   mkdirSync(join(global.root, "roam"), { mode: 0o700 });
   writeFileSync(join(global.root, "roam", "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });
@@ -673,11 +673,10 @@ it.each([
 
 it("resumes a stopped participant on a box with a different live legacy session", async () => {
   vi.spyOn(pairUpgrade, "inspectLegacyPairServices").mockReturnValue("legacy-upgrade-ready");
-  const f = fixture(false), root = f.global.root, authority = createRunningIntentAuthority(f.global.db);
+  const f = fixture(false, true, "fixture-core", "spider.db"), root = f.global.root, authority = createRunningIntentAuthority(f.global.db);
   const location = f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id='s-1'").get() as { file: string; cwd: string };
   await authority.set({ sessionId: "s-1", epoch: 2, desired: "stopped", suspended: null, ...location, moveId: "move-1" }, "stop-1",
     { kind: "box-participant", machineId: BOX, hubMachineId: HUB });
-  await f.global.db.raw.backup(join(root, "spider.db"));
 
   const liveId = "other-live-session", liveFile = join(root, "other.jsonl"), stateRoot = join(root, "herdr");
   writeFileSync(liveFile, JSON.stringify({ type: "session", version: 3, id: liveId, cwd: root }) + "\n", { mode: 0o600 });

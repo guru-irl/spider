@@ -2,6 +2,7 @@ import { inspectContextCutover, oldHoldsGuide, type CutoverCause } from "./reloc
 import { readMoveSetupDiagnostics } from "./setup-diagnostics";
 import { addRowSkips, readPeerRowSkips, type RowSkipCounts } from "@spider/db-core/roam/apply";
 import { localEntries } from "@spider/db-core/roam/local-state";
+import { upgradeDiagnostic } from "@spider/db-core/roam/upgrade-diagnostic";
 import type { V0Refusal } from "./relocate/types";
 import { parsePrivateTransferDiagnostic, type PrivateTransferDiagnostic } from "./private-transfer-diagnostics";
 import { corePinDiagnostics } from "./core-pin-diagnostics";
@@ -512,7 +513,7 @@ export function localStoreInventoryDiagnostics(root: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [], seen = new Set<string>();
   try {
     const path = join(root, "spider.db"); db = openOwned(path);
-    if (!db || Number(db.pragma("user_version")) !== 14) return diagnostics;
+    if (!db || Number(db.pragma("user_version")) !== SCHEMA_VERSION) return diagnostics;
     diagnostics.push(...stopRecordDiagnostics(db));
     const projects = db.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as DoctorProject[];
     const catalog = readDoctorCatalog(db, projects, path); db.close(); db = undefined;
@@ -642,7 +643,9 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: n
   const managed: Diagnostic[] = [], reported = new Set<string>();
   try {
     routes = readV0Routes(root, config);
-    if (config.role === "hub") for (const peer of routes.sendTo) {
+    // Quarantine limits outbound work, not access to already recorded observations.
+    const observedPeers = config.peerPolicySha256 === undefined ? routes.sendTo : config.peers;
+    if (config.role === "hub") for (const peer of observedPeers) {
       const state = readManagedLinkObservation(root, peer, atMs ?? Date.now());
       if (!state) continue;
       reported.add(peer.machineId);
@@ -767,6 +770,17 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
   };
   const peerSkips = new Map<string, RowSkipCounts>();
   const inspect = (store: DiagnosticStore): void => {
+    try {
+      for (const hold of upgradeDiagnostic(store.db, undefined, origins.get(store.db))) {
+        const label = hold.store !== "unregistered" ? hold.store
+          : /^[a-z0-9_.:-]{1,256}$/i.test(store.key) ? store.key : store.scope;
+        storeDiagnostics.push({ severity: "block", repairCommand: "spider roam doctor",
+          reason: `Ledger held: ${label} on ${hold.machine}${hold.root ? `, session ${hold.root}` : ""}. ${hold.needs}` });
+      }
+    } catch {
+      storeDiagnostics.push({ severity: "block", repairCommand: "spider roam doctor",
+        reason: "Ledger held: local upgrade evidence could not be inspected." });
+    }
     if (config.role === "hub" && config.peers.length) try {
       for (const [peer, counts] of readPeerRowSkips(store.db)) {
         const previous = peerSkips.get(peer);

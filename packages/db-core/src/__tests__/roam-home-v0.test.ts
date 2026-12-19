@@ -1,7 +1,9 @@
+import { createReplica } from "./roam-v14-replica";
 import { describe, expect, it } from "vitest";
 import { join } from "node:path";
-import { openDb } from "../db";
+import { openDb, type Db } from "../db";
 import { migrate } from "../migrate";
+import { upgradeLedgerV15 } from "../ledger-v15-upgrade";
 import { migrateHomeV0 } from "../roam/home-v0-migration";
 import { GENERATED_TRIGGERS } from "../roam/generated";
 import { exportBatch } from "../roam/export";
@@ -15,7 +17,7 @@ const LEGACY = {
 };
 
 function oldStore() {
-  const store = replica("global", A);
+  const store = createReplica("global", A);
   for (const trigger of GENERATED_TRIGGERS.global.filter(t => t.name.startsWith("roam_session_homes_")))
     store.db.exec(`DROP TRIGGER ${trigger.name}`);
   store.db.exec(`DROP TABLE session_homes;
@@ -26,6 +28,14 @@ function oldStore() {
   const deleted = GENERATED_TRIGGERS.global.find(t => t.name === "roam_session_homes_capture_ad")!;
   store.db.exec(identity.sql); store.db.exec(deleted.sql);
   return store;
+}
+
+// Exercise layout conversion only on the disposable, empty test store.
+function layoutOnly(db: Db) {
+  db.raw.transaction(() => {
+    upgradeLedgerV15(db, "global", { from: "v14" });
+    db.raw.pragma("user_version = 15");
+  })();
 }
 
 function moving(destination = B) {
@@ -39,11 +49,13 @@ describe("v0 home layout and replication", () => {
   it("fresh and migrated homes have the same projection", () => {
     const fresh = replica("global", A), old = oldStore();
     old.db.prepare("INSERT INTO session_homes VALUES (?, ?, ?, ?, ?)").run(SESSION, A, 7, "legacy-move", 91);
-    migrate(old.db, "global", { machineId: A, globalRoot: old.root });
+    expect(() => migrate(old.db, "global", { machineId: A, globalRoot: old.root })).toThrow(/Ledger migration required/);
+    expect(rows(old, "session_homes")).toEqual([{session_id: SESSION, machine_id: A, epoch: 7, move_id: "legacy-move", updated_at: 91}]);
+    migrateHomeV0(old.db);
     expect(old.db.prepare("PRAGMA table_info(session_homes)").all()).toEqual(fresh.db.prepare("PRAGMA table_info(session_homes)").all());
     expect(rows(old, "session_homes")).toEqual([{session_id: SESSION, machine_id: A, epoch: 7, move_id: "legacy-move", updated_at: 91, state: null, destination: null}]);
     const before = rows(old, "session_homes");
-    migrateHomeV0(old.db); migrate(old.db, "global", {machineId: A, globalRoot: old.root});
+    migrateHomeV0(old.db);
     expect(rows(old, "session_homes")).toEqual(before);
     const columns = old.db.prepare("PRAGMA table_info(session_homes)").all() as {name:string;notnull:number}[];
     expect(columns.filter(c => ["state", "destination"].includes(c.name)).map(c => c.notnull)).toEqual([0, 0]);
@@ -76,11 +88,9 @@ describe("v0 home layout and replication", () => {
     // Old queued rows remain exportable after the additive migration.
     const old = oldStore(); old.db.exec("UPDATE roam_meta SET capture_enabled=1");
     old.db.prepare("INSERT INTO session_homes VALUES (?, ?, 1, NULL, 1)").run(SESSION,A);
-    migrate(old.db,"global",{machineId:A,globalRoot:old.root});
-    const exported = await exportBatch(old.db,{after:0,targetBytes:100000,batchId:"legacy-export"},{encode:(_e,b)=>b});
-    const receiver = replica("global", B);
-    apply(receiver,await validate(exported, Date.now()+1000), undefined, undefined, Date.now()+1000);
-    expect(rows(receiver,"session_homes")).toEqual(rows(target,"session_homes"));
+    layoutOnly(old.db);
+    await expect(exportBatch(old.db,{after:0,targetBytes:100000,batchId:"legacy-export"},{encode:(_e,b)=>b})).rejects.toThrow(/pre-upgrade sync/);
+    expect(old.db.prepare("SELECT schema_version FROM roam_changes").pluck().get()).toBe(14);
   });
 
   it("same epoch with a different state or destination conflicts", async () => {
@@ -122,7 +132,8 @@ describe("v0 home layout and replication", () => {
 
   it("known legacy triggers upgrade but unknown drift refuses", () => {
     const old = oldStore(); old.db.exec("UPDATE roam_meta SET capture_enabled=1");
-    migrate(old.db,"global",{machineId:A,globalRoot:old.root});
+    expect(() => migrate(old.db,"global",{machineId:A,globalRoot:old.root})).toThrow(/Ledger migration required/);
+    layoutOnly(old.db);
     expect(old.db.prepare("SELECT capture_enabled,problem FROM roam_meta").get()).toEqual({capture_enabled:1,problem:null});
     old.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?, ?, 1, 1, 'running')").run(SESSION,A);
     expect(JSON.parse((old.db.prepare("SELECT body_json FROM roam_changes").get() as {body_json:string}).body_json)).toEqual({session_id:SESSION,machine_id:A,epoch:1,move_id:null,updated_at:1,state:"running",destination:null});
@@ -130,10 +141,9 @@ describe("v0 home layout and replication", () => {
     drift.db.exec("DROP TRIGGER roam_session_homes_capture_ai");
     const unknown = LEGACY.roam_session_homes_capture_ai.replace("capture_enabled = 1", "capture_enabled = 1 AND 1 = 1");
     drift.db.exec(unknown); drift.db.exec("UPDATE roam_meta SET capture_enabled=1");
-    migrate(drift.db,"global",{machineId:A,globalRoot:drift.root});
+    expect(() => migrate(drift.db,"global",{machineId:A,globalRoot:drift.root})).toThrow(/Ledger migration required/);
+    expect(() => layoutOnly(drift.db)).toThrow(/trigger layout drift/);
     expect((drift.db.prepare("SELECT sql FROM sqlite_master WHERE name='roam_session_homes_capture_ai'").get() as {sql:string}).sql).toBe(unknown.trim().replace(/;$/, ""));
-    expect(drift.db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({capture_enabled:0});
-    expect(()=>drift.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at) VALUES (?, ?, 1, 1)").run(SESSION,A)).not.toThrow();
-    expect(rows(drift,"roam_changes")).toEqual([]);
+    expect(drift.db.pragma("user_version")).toBe(14);
   });
 });

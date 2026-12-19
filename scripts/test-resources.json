@@ -469,6 +469,7 @@
       "packages/roam/src/__tests__/intercom-tool-delivery.test.ts",
       "packages/roam/src/__tests__/intercom-upgrade-hardening.test.ts",
       "packages/roam/src/__tests__/intercom-v2-helper.test.ts",
+      "packages/roam/src/__tests__/ledger-upgrade-restart.test.ts",
       "packages/roam/src/__tests__/linked-hc-pane.test.ts",
       "packages/roam/src/__tests__/peer-reservations.test.ts",
       "packages/roam/src/__tests__/provision-adapter.test.ts",
@@ -499,6 +500,7 @@
       "packages/subagents/src/__tests__/subagent-wait-story.test.ts",
       "packages/superpowers/src/__tests__/packaging.test.ts",
       "packages/superpowers/src/__tests__/skills-dir.test.ts",
+      "packages/ui/src/__tests__/intro-header.test.ts",
       "packages/ui/src/__tests__/runtime-boundary.test.ts"
     ],
     "reason": "Vite entry graphs provide source-to-output edges; listed runtime tests and helper importers consume those outputs."

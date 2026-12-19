@@ -4,6 +4,15 @@ import * as ui from "../index.js";
 import type { IntroTheme, StartupFacts } from "../components/intro-header.js";
 import { SPIN } from "../components/intro-web.js";
 
+// Keep Pi's real text shaping and colors, but do not load its terminal entry.
+vi.mock("@earendil-works/pi-tui", async () => {
+  const [text, colors] = await Promise.all([
+    import("@earendil-works/pi-tui/dist/utils.js"),
+    import("@earendil-works/pi-tui/dist/colors.js"),
+  ]);
+  return { ...text, ...colors };
+});
+
 const theme: IntroTheme = {
   fg: (_role, text) => text,
   bold: text => text,
@@ -12,7 +21,8 @@ const theme: IntroTheme = {
 };
 const facts: StartupFacts = {
   cwd: "~/src/spider", branch: "main", version: "1.5.2", model: "Claude Opus 5.5", thinking: "xhigh",
-  session: { compactions: 3, turns: 28, ageMs: 6_120_000, runs: { total: 4, active: 1 }, todos: 2 },
+  session: { compactions: 3, turns: 28, ageMs: 6_120_000, runs: { total: 4, active: 1 },
+    ledger: { active: 27, paused: 3, ended: 2, due: 1, review: 4, staleReport: true } },
   resources: { context: 1, skills: 60, extensions: 2, prompts: 0, promptTokens: 8_890 },
 };
 const intros = ["spin", "counterweight", "weave"] as const;
@@ -43,7 +53,7 @@ describe("Hinge startup header", () => {
     expect(identity).toBe(width === 120 ? 3 : 1);
     expect(lines[identity + 1]).toContain("~/src/spider · main");
     expect(lines[identity + 2]).toContain("Claude Opus 5.5 · xhigh");
-    for (const command of ["/spider", "/agents", "/todos"]) expect(lines.join("\n")).toContain(command);
+    for (const command of ["/spider", "/agents", "/ledger"]) expect(lines.join("\n")).toContain(command);
     const resourceRows = lines.filter(line => line.includes("Loaded resources"));
     expect(resourceRows).toHaveLength(1);
     if (width === 120) expect(resourceRows[0]).toContain("Context 1 · Skills 60 · Extensions ≥2 · Prompts 0 · System prompt ~8.9k tokens");
@@ -170,11 +180,11 @@ describe("Startup layout", () => {
       expect(rows.join("\n")).not.toContain("Session stats");
       expect(rows[ruleRow]!.indexOf("─")).toBe(left);
       const stats = rows.slice(ruleRow + 1, ruleRow + 6).map(row => row.slice(left, limit).trimEnd());
-      expect(stats[0]).toMatch(/^Compactions\s+3$/);
-      expect(stats[1]).toMatch(/^Turns\s+28$/);
-      expect(stats[2]).toMatch(/^Age\s+1h 42m$/);
-      expect(stats[3]).toMatch(/^Subagent runs\s+4 · 1 active$/);
-      expect(stats[4]).toMatch(/^Open todos\s+2$/);
+      expect(stats[0]).toMatch(/^Compactions \/ turns\s+3 \/ 28$/);
+      expect(stats[1]).toMatch(/^Age\s+1h 42m$/);
+      expect(stats[2]).toMatch(/^Subagent runs\s+4 · 1 active$/);
+      expect(stats[3]).toMatch(/^Ledger\s+/);
+      expect(stats[4]).toMatch(/^Attention\s+/);
       expect(new Set(stats.map(line => line.length)).size).toBe(1);
       expect(rows[ruleRow]!.slice(left, left + stats[0]!.length)).toBe("─".repeat(stats[0]!.length));
     });
@@ -188,7 +198,7 @@ describe("Startup layout", () => {
       expect(rendered.every(row => visibleWidth(row) <= width), `${width} columns`).toBe(true);
       expect(rows, `${width} columns`).toHaveLength(height + (width >= 12 ? 3 : 0));
       if (width >= 12) {
-        expect(rows[height - 1]).toContain("/todos");
+        expect(rows[height - 1]).toContain("/ledger");
         expect(rows.slice(height)).toEqual(["▄".repeat(width), expect.any(String), "▀".repeat(width)]);
       }
       expect(rows.some(row => braille.test(row)), `${width} columns`).toBe(width >= 58);
@@ -205,11 +215,50 @@ describe("Startup layout", () => {
     }
   });
 
+  it.each([58, 60, 74, 80, 108, 120, 160])("keeps every Ledger count and one stale report marker at %i columns", width => {
+    const { view } = makeHeader();
+    const rendered = view.render(width), text = plain(rendered).join("\n");
+    expect(rendered.every(row => visibleWidth(row) <= width)).toBe(true);
+    expect(text).toMatch(/Ledger\s+27\s*(active|act).*3\s*pause(?:d)?.*2\s*end/u);
+    expect(text).toMatch(/Attention\s+1\s*due.*(report stale|report!|rpt!)/u);
+    expect(text.match(/report stale|report!|rpt!/gu)).toHaveLength(1);
+    view.update({ ...facts, session: { ...facts.session, ledger: { ...facts.session.ledger!, staleReport: false } } });
+    expect(plain(view.render(width)).join("\n")).not.toMatch(/report stale|report!|rpt!/u);
+  });
+
+  it("keeps compaction, turn and subagent labels legible at 108 columns", () => {
+    const text = plain(makeHeader().view.render(108)).join("\n");
+    expect(text).toMatch(/Compacts \/ turns\s+3 \/ 28/u);
+    expect(text).toMatch(/Subagents\s+4 · 1 active/u);
+  });
+
+  it("uses an ellipsis instead of rounding or clipping large Ledger counts", () => {
+    const { view } = makeHeader();
+    view.update({ ...facts, session: { ...facts.session,
+      ledger: { active: 12345, paused: 1234, ended: 4567, due: 12, review: 34, staleReport: true } } });
+    expect(plain(view.render(160)).join("\n")).toMatch(/Ledger\s+12345 active · 1234 paused · 4567 ended/);
+    const narrow = plain(view.render(108)).join("\n");
+    expect(narrow).toMatch(/Ledger\s+…/);
+    expect(narrow).not.toContain("12.3k");
+  });
+
+  it("shows all owner counts and report attention without exposing rows, and uses unknown for unavailable data", () => {
+    const { view } = makeHeader();
+    const text = plain(view.render(160)).join("\n");
+    expect(text).toMatch(/Ledger\s+27 active · 3 paused · 2 ended/);
+    expect(text).toMatch(/Attention\s+1 due · report stale/);
+    expect(text).not.toMatch(/Open todos|\/todos/u);
+    view.update({ ...facts, session: { ...facts.session, ledger: undefined } });
+    const unavailable = plain(view.render(160)).join("\n");
+    expect(unavailable).toMatch(/Ledger\s+—/);
+    expect(unavailable).not.toContain("0 active");
+  });
+
   it.each([58, 74, 108, 120])("lifts the web from row 2 to row 0 without clipping its lower edge at %i columns", width => {
     const { view } = makeHeader();
     const rows = plain(view.render(width));
     const webRows = rows.flatMap((row, i) => braille.test(row) ? [i] : []);
-    const lastCommand = rows.findIndex(row => row.includes("/todos"));
+    const lastCommand = rows.findIndex(row => row.includes("/ledger"));
     expect.soft(webRows[0]).toBe(0);
     expect.soft(webRows.at(-1)).toBe(11);
     expect.soft(webRows.at(-1)).toBeLessThanOrEqual(lastCommand);
@@ -342,5 +391,122 @@ describe("Exit receipt", () => {
     expect(web(exit)).toContain(`${purpleSprite}⡵`);
     expect(web(exit)).toContain(`${purpleSprite}⢮`);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+
+describe("Counts-only startup presentation", () => {
+  it.each(intros)("shows identity, counts and %s art without producing controls at every width", intro => {
+    const painted: string[] = [];
+    const observingTheme: IntroTheme = { ...theme, fg: (role, text) => { painted.push(text); return theme.fg(role, text); } };
+    const view = new ui.StartupHeader<"counts">(observingTheme, { ...facts, cwd: "~/work/example" }, {
+      presentation: "counts", intro, reducedMotion: true, requestRender() {},
+    });
+    view.showUpdateNotice({ kind: "release", version: "2.0.0" });
+    view.showUpdateNotice({ kind: "packages", names: ["example"] });
+    for (let width = 0; width <= 160; width++) {
+      const rendered = view.render(width), lines = plain(rendered), text = lines.join("\n");
+      expect(rendered.every(line => visibleWidth(line) <= width), `${width} columns`).toBe(true);
+      expect(text, `${width} columns`).not.toMatch(/\/spider|\/agents|\/ledger|Loaded resources|Alt\+O|pi 2\.0\.0|package update/u);
+      if (width >= 58) {
+        expect(text).toContain("spider  pi v1.5.2");
+        expect(text).toMatch(/Ledger\s+27\s*(active|act).*3\s*pause(?:d)?.*2\s*end/u);
+        expect(text).toMatch(/Attention\s+1\s*due/u);
+      }
+      if ([1, 11, 12, 26, 27, 57, 58, 73, 74, 107, 108, 160].includes(width)) {
+        for (let y = 0; y < lines.length; y++) expect(view.handleMouse(click(0, y))).toBeUndefined();
+      }
+    }
+    expect(painted.join("\n")).not.toMatch(/\/spider|\/agents|\/ledger|Loaded resources|Alt\+O|pi 2\.0\.0|package update/u);
+    view.dispose();
+  });
+
+  it.each(intros)("preserves the visible %s artwork across layout boundaries", intro => {
+    const counts = new ui.StartupHeader<"counts">(theme, facts, {
+      presentation: "counts", intro, reducedMotion: true, requestRender() {},
+    });
+    const ordinary = makeHeader({ intro }).view;
+    for (const width of [27, 57, 58, 73, 74, 107, 108, 160]) {
+      const compact = plain(counts.render(width));
+      const full = plain(ordinary.render(width)).slice(0, -3);
+      if (width >= 58) {
+        const rigLeft = width - (width >= 108 ? 4 : 2) - (width >= 108 ? 40 : width >= 74 ? 30 : 25);
+        expect(compact.map(row => row.slice(rigLeft)), `${width} columns`).toEqual(full.map(row => row.slice(rigLeft)));
+      } else if (intro === "counterweight") {
+        expect(compact.slice(11), `${width} columns`).toEqual(full.slice(14));
+      } else {
+        expect(compact.some(row => braille.test(row))).toBe(false);
+      }
+    }
+    counts.dispose(); ordinary.dispose();
+  });
+
+  it("never consults resource getters or registers update and mouse actions", () => {
+    const noResources = Object.defineProperty({ ...facts }, "resources", { get() { throw new Error("resource read"); } });
+    const options = Object.defineProperty({ presentation: "counts" as const, reducedMotion: true, requestRender: vi.fn() },
+      "readResources", { get() { throw new Error("resource reader lookup"); } });
+    const view = new ui.StartupHeader<"counts">(theme, noResources, options);
+    view.showUpdateNotice({ kind: "release", version: "2.0.0" });
+    view.showUpdateNotice({ kind: "packages", names: ["example"] });
+    for (const width of [11, 12, 57, 58, 107, 108, 160]) {
+      expect(() => view.render(width)).not.toThrow();
+      expect(view.handleMouse(click(1, 1))).toBeUndefined();
+    }
+    expect(options.requestRender).not.toHaveBeenCalled();
+    view.dispose();
+    expect(() => view.render(120)).not.toThrow();
+  });
+
+  it("refreshes the displayed counts without requiring resource facts", () => {
+    const requestRender = vi.fn();
+    const initial = { version: facts.version, cwd: "", session: facts.session };
+    const view = new ui.StartupHeader<"counts">(theme, initial, { presentation: "counts", reducedMotion: true, requestRender });
+    expect(plain(view.render(160)).join("\n")).toMatch(/Ledger\s+27 active/);
+    view.update({ ...initial, session: { ...initial.session, runs: { total: 9, active: 2 },
+      ledger: { ...initial.session.ledger!, active: 31 } } });
+    const updated = plain(view.render(160)).join("\n");
+    expect(updated).toMatch(/Ledger\s+31 active/);
+    expect(updated).toMatch(/Subagent runs\s+9 · 2 active/);
+    expect(updated).not.toContain("Loaded resources");
+    expect(requestRender).toHaveBeenCalledOnce();
+    view.dispose();
+  });
+
+  it.each(intros)("honors reduced motion and disposes %s animation", intro => {
+    vi.useFakeTimers();
+    const initial = { version: facts.version, cwd: "", session: facts.session };
+    const reduced = new ui.StartupHeader<"counts">(theme, initial, {
+      presentation: "counts", intro, reducedMotion: true, requestRender() {},
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    const rest = reduced.render(120);
+    const requestRender = vi.fn();
+    const animated = new ui.StartupHeader<"counts">(theme, initial, {
+      presentation: "counts", intro, requestRender,
+    });
+    const first = animated.render(120);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    vi.runAllTimers();
+    expect(requestRender).toHaveBeenCalled();
+    expect(animated.render(120)).toEqual(rest);
+    expect(first).not.toEqual(rest);
+    animated.dispose(); reduced.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps ordinary resource reads, update notices and mouse controls", () => {
+    const openResources = vi.fn(), readResources = vi.fn(() => ({ ...facts.resources, skills: 61 }));
+    const view = new ui.StartupHeader(theme, facts, { requestRender() {}, openResources, readResources, reducedMotion: true });
+    view.showUpdateNotice({ kind: "release", version: "2.0.0" });
+    view.showUpdateNotice({ kind: "packages", names: ["example"] });
+    const lines = plain(view.render(120)), text = lines.join("\n");
+    expect(text).toContain("/spider");
+    expect(text).toContain("Skills 61");
+    expect(text).toContain("pi 2.0.0");
+    expect(text).toContain("1 package update");
+    expect(readResources).toHaveBeenCalled();
+    expect(view.handleMouse(click(1, lines.findIndex(line => line.includes("Loaded resources"))))).toEqual({ handled: true });
+    expect(openResources).toHaveBeenCalledOnce();
+    view.dispose();
   });
 });

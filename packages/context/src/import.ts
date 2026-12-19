@@ -5,7 +5,7 @@ import { defaultDigest, type SessionDigest } from "./digest";
 import { ContentStore } from "./content-store";
 
 export interface ImportCtx {
-  db: Db;         // worktree DB: sessions, todos, content
+  db: Db;         // worktree DB: sessions, content
   repoDb: Db;     // repo DB: memory, skills
   cwd: string;
   sessionId: string;
@@ -72,35 +72,23 @@ export async function importSessions(
 
     const t = readTranscript(fp);
     const d = await digest(t, { auxModel: ctx.auxModel });
+    // Older digest implementations may still return retired task candidates.
+    const candidates = d.candidates.filter((c) => c.kind === "memory" || c.kind === "skill");
 
-    for (const c of d.candidates) {
-      if (c.kind === "memory" || c.kind === "skill") {
-        const cat = (c.kind === "skill" ? "convention" : (c.category ?? "insight")) as MemoryCategory;
-        const r = stageWrite(ctx.repoDb, "repo", {
-          category: cat,
-          content: c.content,
-          link: c.link ?? null,
-          source: "import",
-        });
-        if (r.status === "staged") {
-          summary.staged++;
-          if (opts.commit && r.uuid) {
-            approvePending(ctx.repoDb, "repo", r.uuid);
-            summary.committed++;
-          }
+    for (const c of candidates) {
+      const cat = (c.kind === "skill" ? "convention" : (c.category ?? "insight")) as MemoryCategory;
+      const r = stageWrite(ctx.repoDb, "repo", {
+        category: cat,
+        content: c.content,
+        link: c.link ?? null,
+        source: "import",
+      });
+      if (r.status === "staged") {
+        summary.staged++;
+        if (opts.commit && r.uuid) {
+          approvePending(ctx.repoDb, "repo", r.uuid);
+          summary.committed++;
         }
-      } else if (c.kind === "todo") {
-        const row = ctx.db
-          .prepare("SELECT MAX(seq) AS m FROM todos WHERE session_id = ?")
-          .get(t.sessionId) as { m: number | null } | undefined;
-        const seq = (row?.m ?? 0) + 1;
-        const now = Date.now();
-        const info = ctx.db
-          .prepare("INSERT INTO todos (session_id, seq, text, done, created_at) VALUES (?,?,?,0,?)")
-          .run(t.sessionId, seq, c.content, now);
-        ctx.db
-          .prepare("INSERT INTO todos_fts(rowid, text) VALUES (?,?)")
-          .run(info.lastInsertRowid, c.content);
       }
     }
 
@@ -123,7 +111,7 @@ export async function importSessions(
     summary.perSession.push({
       sessionId: t.sessionId,
       status: "imported",
-      candidates: d.candidates.length,
+      candidates: candidates.length,
       chunks: res.chunkCount,
     });
   }

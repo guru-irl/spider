@@ -50,27 +50,6 @@ it.each([0, 1])("A3 composes baseline writers, import and CLI fences (recursive=
   db.prepare(BASELINE_SQL.sessionUpsert).run(SESSION, "first", "open", 1);
   expect(seedSession(db, SESSION, 1, source.storeKey, 4 * 1024 * 1024).complete).toBe(true);
   db.prepare(BASELINE_SQL.sessionUpsert).run(SESSION, "second", "resume", 2);
-  const add = (text: string) => {
-    const next = db.prepare(BASELINE_SQL.todoNext).get(SESSION) as { maxSeq: number };
-    const id = Number(db.prepare(BASELINE_SQL.todoInsert).run(SESSION, next.maxSeq + 1, text, 1, 1).lastInsertRowid);
-    db.prepare(BASELINE_SQL.todoFtsInsert).run(id, text);
-    return id;
-  };
-  const first = add("first todo");
-  db.prepare(BASELINE_SQL.todoToggle).run(1, 2, first);
-  const second = add("second todo");
-  const selected = db.prepare(BASELINE_SQL.todoFind).get(SESSION, 1) as { id: number; text: string };
-  db.raw.transaction(() => {
-    db.prepare(BASELINE_SQL.todoFtsDelete).run(selected.id, selected.text);
-    db.prepare(BASELINE_SQL.todoRemove).run(selected.id);
-  }).immediate();
-  db.prepare(BASELINE_SQL.todoToggle).run(1, 3, second);
-  db.raw.transaction(() => {
-    const rows = db.prepare(BASELINE_SQL.todoClearRows).all(SESSION, 0) as Array<{ id: number; text: string }>;
-    for (const row of rows) db.prepare(BASELINE_SQL.todoFtsDelete).run(row.id, row.text);
-    db.prepare(BASELINE_SQL.todoClear).run(SESSION, 0);
-  }).immediate();
-  add("surviving todo");
   db.prepare(BASELINE_SQL.runInsert).run({ id: "run-a", session_id: SESSION, parent_run_id: null, agent: "worker", role: null, name: "run", status: "queued", phase: null, model: null, task: null, thinking: null, host_pid: 123 });
   db.prepare(BASELINE_SQL.runStart).run({ id: "run-a", now: 2 });
   db.prepare(BASELINE_SQL.runProgress).run({ id: "run-a", stepCount: 1, tokenCount: null, phase: null, model: null, thinking: null });
@@ -80,24 +59,24 @@ it.each([0, 1])("A3 composes baseline writers, import and CLI fences (recursive=
   await transfer(source, dest);
   const replicaState = {
     session: dest.db.prepare("SELECT name, reason, origin_machine FROM sessions WHERE id=?").get(SESSION),
-    todos: dest.db.prepare("SELECT seq, text, done FROM todos ORDER BY seq").all(),
+    events: dest.db.prepare("SELECT type FROM run_events").all(),
     run: dest.db.prepare("SELECT status, pid, host_pid, origin_machine FROM runs WHERE id='run-a'").get(),
     state: dest.db.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(SESSION),
   };
-  const expectedState = { session: { name: "second", reason: "resume", origin_machine: A }, todos: [{ seq: 1, text: "surviving todo", done: 0 }], run: { status: "done", pid: null, host_pid: null, origin_machine: A }, state: { state: "retired" } };
+  const expectedState = { session: { name: "second", reason: "resume", origin_machine: A }, events: [{ type: "done" }], run: { status: "done", pid: null, host_pid: null, origin_machine: A }, state: { state: "retired" } };
   expect(replicaState).toEqual(expectedState);
   const before = dest.db.prepare("SELECT * FROM roam_changes ORDER BY seq").all();
   for (const statement of [
-    "INSERT INTO todos(session_id,seq,text,created_at) VALUES ('session-a',2,'bad',1);",
-    "INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('explicit','session-a',2,'bad',1);",
-    "UPDATE todos SET text='bad' WHERE session_id='session-a';",
-    "DELETE FROM todos WHERE session_id='session-a';",
+    "INSERT INTO run_events(session_id,ts,type,tool) VALUES ('session-a',2,'bad',1);",
+    "INSERT INTO run_events(uuid,session_id,ts,type,tool) VALUES ('explicit','session-a',2,'bad',1);",
+    "UPDATE run_events SET type='bad' WHERE session_id='session-a';",
+    "DELETE FROM run_events WHERE session_id='session-a';",
   ]) {
     const result = cli(dest, recursive, statement);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/session is frozen/);
   }
-  expect(dest.db.prepare("SELECT seq,text,done FROM todos").all()).toEqual(expectedState.todos);
+  expect(dest.db.prepare("SELECT type FROM run_events").all()).toEqual(expectedState.events);
   expect(dest.db.prepare("SELECT * FROM roam_changes ORDER BY seq").all()).toEqual(before);
 }, 5000);
 
@@ -114,7 +93,7 @@ it("A2 composes equivalent repository identities with migrated stores", async ()
   for (const [index, root] of [source, dest].entries()) {
     root.db.prepare("UPDATE roam_meta SET store_key=?").run(`repo:${keys[index]}`);
     root.storeKey = `repo:${keys[index]}`;
-    expect(root.db.pragma("user_version")).toBe(14);
+    expect(root.db.pragma("user_version")).toBe(15);
   }
   enableMemoryCapture(source.db, source.storeKey);
   source.db.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('m1','insight','portable','active','user',1)").run();
@@ -176,7 +155,7 @@ it("A6 resolves imported session data read-only without a checkout", async () =>
   const source = replica(A), global = replica(B, "global");
   seedSession(source.db, SESSION, 1, source.storeKey, 4096);
   source.db.prepare("INSERT INTO sessions(id,name,started_at) VALUES (?, 'remote title', 1)").run(SESSION);
-  source.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-a',?,1,'remote todo',1)").run(SESSION);
+  source.db.prepare("INSERT INTO runs(id,session_id,agent,status,task) VALUES ('task-a',?,'worker','running','remote task')").run(SESSION);
   const run = new RunStore(source.db).create({ sessionId: SESSION, agent: "worker", task: "remote history" });
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
   const db = openDbAt(replicaPath(global.db, source.storeKey), "worktree");
@@ -189,7 +168,7 @@ it("A6 resolves imported session data read-only without a checkout", async () =>
     expect(resolved).not.toBeNull();
     try {
       expect(resolved!.db.raw.readonly).toBe(true);
-      expect(resolved!.db.prepare("SELECT text FROM todos WHERE session_id=?").all(SESSION)).toEqual([{ text: "remote todo" }]);
+      expect(resolved!.db.prepare("SELECT task FROM runs WHERE id='task-a' AND session_id=?").all(SESSION)).toEqual([{ task: "remote task" }]);
       expect(new RunStore(resolved!.db).get(run.id)?.task).toBe("remote history");
       expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(projects);
     } finally { resolved?.db.close(); }

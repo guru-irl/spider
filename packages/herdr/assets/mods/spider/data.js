@@ -166,13 +166,26 @@ export function projectMemoryReview(feeds) {
     scopeLabel: approval.scope === 'global' ? 'Global' : approval.repoKey ? repoName(approval.repoKey) : 'Repo' }));
 }
 
-/** A session's own view: open todos, the done count, runs newest first, and usage. */
+/** Recheck the rendered owner after refreshing the feed, before opening its read-only view. */
+export function ledgerOpenRequest(rendered, current, liveOwners, now) {
+  if (!rendered.ledger.ready || !current?.ledger.ready || !current.ipc || !liveOwners.has(current.sessionId)
+    || current.sessionId !== rendered.sessionId || current.generation !== rendered.generation
+    || panelSessionState(current, now) !== 'live') return null;
+  const a = rendered.owner.terminal, b = current.owner.terminal;
+  return a.coreId === b.coreId && a.terminalId === b.terminalId && a.address === b.address
+    ? { op: 'openView', view: 'ledger' } : null;
+}
+
+function projectLedger({ ledger }) {
+  return { ledger, moreActive: ledger.ready ? ledger.active - ledger.rows.length : null };
+}
+
+/** A session's own view: the active Ledger page, runs newest first, and usage. */
 export function projectSessionView(feed, now) {
-  const open = feed.todos.rows.filter(todo => !todo.done);
   const runs = [...feed.runs.rows].sort((a, b) => b.startedAt - a.startedAt || (a.id < b.id ? -1 : 1))
     .map(run => ({ id: run.id, name: run.name || run.id, status: run.status, viewer: run.viewer, when: relativeAge(now - run.startedAt) }));
   const credits = feed.monthCost && feed.monthCost.credits !== null && feed.monthCost.label !== 'unavailable' ? feed.monthCost.label : 'Unavailable';
-  return { id: feed.sessionId, name: nameOf(feed), state: panelSessionState(feed, now), todos: open, done: feed.todos.rows.length - open.length,
+  return { id: feed.sessionId, name: nameOf(feed), state: panelSessionState(feed, now), ...projectLedger(feed),
     moreRuns: Math.max(0, feed.runs.total - feed.runs.rows.length), runs, usage: [{ label: 'Credits this month', value: credits }] };
 }
 
@@ -181,15 +194,15 @@ export function projectSessionFacts(feed, now) {
   const lifecycle = panelSessionState(feed, now);
   const state = lifecycle === 'live' ? feed.status.effective ?? 'idle' : lifecycle;
   const live = feed.runs.rows.filter(run => ['running', 'queued', 'paused', 'waiting'].includes(run.status)).length;
-  const open = feed.todos.rows.filter(todo => !todo.done);
+  const { ledger } = feed;
   // Icon and count pairs in the row; the label is the tooltip.
   const facts = [live ? { kind: 'live', count: live, label: `${plural(live, 'live subagent')}` } : null,
-    open.length ? { kind: 'todos', count: open.length, label: plural(open.length, 'open todo') } : null].filter(Boolean);
+    ledger.ready && ledger.active ? { kind: 'ledger', count: ledger.active, label: plural(ledger.active, 'active workstream') } : null].filter(Boolean);
   return {
-    id: feed.sessionId, name: nameOf(feed), state, live, openTodos: open.length, facts,
+    id: feed.sessionId, name: nameOf(feed), state, live, facts,
     // The dashboard's label for this session's credits this month; absent in older feeds.
     cost: feed.monthCost ? feed.monthCost.label : null,
-    todos: open.slice(0, 5), moreTodos: Math.max(0, open.length - 5),
+    ...projectLedger(feed),
     triggers: feed.triggers.map(trigger => ({ name: trigger.name, next: nextLabel(trigger.nextAt, now) })),
   };
 }

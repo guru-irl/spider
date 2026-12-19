@@ -25,9 +25,9 @@ async function stop(child: ChildProcess): Promise<void> {
 }
 export async function closedOwner(f: SetupFixture, stale: boolean): Promise<{ path: string; record: string }> {
   const owner: Owner = { ...f.h.owner!, sessionId: randomUUID() as SessionId, generation: randomUUID() as Generation };
-  const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: stale ? 0 : Date.now(), owner,
+  const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: stale ? 0 : Date.now(), owner,
     placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
   const root = join(f.request.config.globalRoot, 'herdr'), cli = await closedOwnerProgram(f.h.root);
   const child = spawn(process.execPath, [cli, root, JSON.stringify(feed), f.request.config.agentDirectory], { env: f.h.localEnv, stdio: ['ignore', 'pipe', 'pipe'] });

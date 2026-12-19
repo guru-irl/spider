@@ -54,10 +54,10 @@ Edit a UI file. Vite rebuilds, and terminal 1 shows `built in NNms`. Type `/relo
 - [ ] Run `spider remember` (to stage a memory), `recall`, and `search`. Each tool result renders as a
       themed **Panel** (a title and a body), not as raw JSON.
 
-### F. Interactive /todos
-- [ ] Type `/todos`. The overlay lists this session's todos.
-- [ ] Press `a`. It toggles the **all-sessions** view, which adds todos from other sessions.
-- [ ] Press `q` or `Esc` to close it.
+### F. Interactive /ledger
+- [ ] Type `/ledger`. The overlay lists the authorized session's active work.
+- [ ] Open a workstream and inspect its next action, steps, and evidence.
+- [ ] Press `Esc` to return or close the overlay.
 
 ### G. Realtime reload proof
 - [ ] Edit a visible string, for example the spinner frames or a label in

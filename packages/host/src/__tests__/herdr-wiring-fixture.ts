@@ -1,9 +1,27 @@
+import { installLedgerSchema, openDbAt, type Db, installLedgerReviewSchema, installLedgerPublicationSchema } from '@spider/db-core';
 import { buildRuntimeArtifact } from '../../../herdr/src/__tests__/runtime-artifact.js';
 import { expect, vi } from 'vitest';
 import { resolve, join } from 'node:path';
 import { configFixtureCwd } from './herdr-config-fixture.js';
 import { writeWiringArtifacts } from './herdr-wiring-artifact.testutil.js';
 import { shellQuote, writeRecordedHc } from './herdr-recorded-hc.testutil.js';
+
+export function seedFeedLedger(store: Db | string, sessionId: string, ...others: string[]): {
+  readonly project: 'worktree:fixture:owner'; readonly sessionId: string; readonly home: 'native';
+} {
+  const db = typeof store === 'string' ? openDbAt(store, 'worktree') : store;
+  const owner = { project: 'worktree:fixture:owner', sessionId, home: 'native' } as const;
+  try {
+    installLedgerSchema(db);
+    installLedgerReviewSchema(db);
+    installLedgerPublicationSchema(db);
+    db.prepare('UPDATE roam_meta SET store_key=?').run(owner.project);
+    for (const id of [sessionId, ...others]) {
+      db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(id, Date.now());
+    }
+    return owner;
+  } finally { if (typeof store === 'string') db.close(); }
+}
 
 function waitForGateFile(path: string): string {
   // Keep the real shell payload and gate, but don't fork sleep at every poll.
@@ -111,8 +129,6 @@ export async function mountedFixture(mode: 'fake' | 'hc' = 'fake', sessionMode =
   const { installFixtureWarningFooter } = await import('./fixtures/warning-log.js');
   const { createProcessPresence } = await import('../../../herdr/src/sessions/presence.js');
   const { ProcessTerminal } = await import('@earendil-works/pi-tui');
-  const { openDbAt, bus } = await import('@spider/db-core');
-  const { scratchDbPath } = await import('@spider/db-core/testutil');
   const { RunStore } = await import('../../../subagents/src/run-store.js');
   const { mkdir, writeFile, readFile } = await import('node:fs/promises');
   const { join } = await import('node:path');
@@ -144,7 +160,7 @@ export async function mountedFixture(mode: 'fake' | 'hc' = 'fake', sessionMode =
   vi.stubEnv('SPIDER_GLOBAL_ROOT', h.directories.global);
   if (!hcOwner) vi.stubEnv('HC_TERMINAL_ID', '');
   if (deadSocket) vi.stubEnv('HC_TERMINAL_SOCKET', join(h.root, 'dead.sock'));
-  const dbPath = scratchDbPath('wiring-runs'), globalPath = scratchDbPath('wiring-global');
+  const dbPath = join(h.root, 'wiring-runs.db'), globalPath = join(h.root, 'wiring-global.db');
   const db = openDbAt(dbPath, 'worktree'), globalDb = openDbAt(globalPath, 'global'), store = new RunStore(db);
   const hooks = new Map<string, Set<Function>>(); const notices: unknown[] = [], opened: string[] = [], captured: string[] = [], errors: unknown[] = [];
   const terminal = Object.create(ProcessTerminal.prototype); Reflect.set(terminal, 'programStatusSupported', false); terminal.setProgramStatus({ state: 'done' });
@@ -183,9 +199,10 @@ for (const signal of ['SIGINT','SIGTERM','SIGHUP']) process.once(signal, () => c
       else await writeFile(join(h.root, 'dist/herdr/viewer.mjs'), await readFile(join(h.root, 'dist/herdr/viewer-main.mjs')));
     }
   }
+  const ledgerOwner = seedFeedLedger(db, ctx.sessionManager.getSessionId());
   const mount = mountHerdr(pi as never, { packageRoot: h.root, admitted, stopRequested, ...(killAction ? { killAction } : {}), readConfig: async () => config as never, actionContext: () => ({ db, globalDb, sessionId: h.owner!.sessionId, pi }), reportError: error => errors.push(error),
-    views: { agents: { open: async () => { opened.push('agents'); } }, todos: { handler: async () => { opened.push('todos'); } }, usage: { handler: async () => { opened.push('usage'); } }, memory: async () => { opened.push('memory'); }, loop: { handler: async () => { opened.push('triggers'); } } },
-    dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
+    views: { agents: { open: async () => { opened.push('agents'); } }, ledger: { handler: async () => { opened.push('ledger'); } }, usage: { handler: async () => { opened.push('usage'); } }, memory: async () => { opened.push('memory'); }, loop: { handler: async () => { opened.push('triggers'); } } },
+    dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath, ledgerOwner }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
   });
   const emit = async (name: string, event: unknown = {}) => { let result: unknown; for (const handler of [...hooks.get(name) ?? []]) { const next = await handler(event, ctx); if (next !== undefined) result = next; } return result; };
   await beforeStart?.(h);

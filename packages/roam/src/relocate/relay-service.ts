@@ -41,8 +41,11 @@ export async function startV0Relay(root: string): Promise<{ stop(): Promise<void
       alias = name;
     }
     const relay: RelayPeer = { machineId: config.machineId, alias };
-    const transport = createTransport({ ...connection, enrolled: routes.sendTo });
-    const forward = createV0RelayForwarder(root, { transport: peers => createTransport({ ...connection, enrolled: peers }) });
+    const transport = createTransport({ ...connection, policy: config, get enrolled() { return routes.sendTo; } });
+    const forward = createV0RelayForwarder(root, { transport: peers => createTransport({
+      ...connection, policy: config,
+      get enrolled() { return routes.sendTo.filter(route => peers.some(peer => sameIntercomRoute(peer, route))); },
+    }) });
     async function readReach(): Promise<readonly RelayPeer[]> {
       try {
         const states = await observeV0HerdrRoutes(connection, routes.sendTo, signal);
@@ -334,12 +337,22 @@ export function startManagedIntercomLinks(root: string, hubId: string, localCloc
     if (config.role !== "hub" || config.machineId !== hubId || config.hubMachineId !== hubId) throw new Error("Hub identity changed");
     return config;
   };
-  readConfig();
-  const readPeers = () => readManagedIntercomRoutes(root, readConfig());
+  const initial = readConfig();
+  const readPeers = () => {
+    const config = readConfig();
+    return initial.peerPolicySha256 === config.peerPolicySha256 ? readManagedIntercomRoutes(root, config) : [];
+  };
   const connection = localHerdrConnection(root);
-  const ports = createIntercomLinkTransport({ ...connection, get enrolled() { return readPeers(); } });
+  let ports: ReturnType<typeof createIntercomLinkTransport> | undefined;
+  function checked(peer: Peer) {
+    if (!readPeers().some(current => sameIntercomRoute(current, peer))) throw new Error("Intercom route changed");
+    return ports ??= createIntercomLinkTransport({ ...connection, policy: initial, get enrolled() { return readPeers(); } });
+  }
   const service = createManagedIntercomLinks({ hubId, now: () => performance.now(), readPeers,
-    readHubCoreIds: signal => readIntercomHubCoreIds(connection, signal), pin: ports.pin, checkPin: ports.checkPin, readBoxMachines: ports.readBoxMachines,
+    readHubCoreIds: signal => readIntercomHubCoreIds(connection, signal),
+    pin: async (peer, signal) => checked(peer).pin(peer, signal),
+    checkPin: async (pin, signal) => checked(pin.handle).checkPin(pin, signal),
+    readBoxMachines: async (pin, signal) => checked(pin.handle).readBoxMachines(pin, signal),
     async localBroker(signal) {
       const { agentDir } = readV0Routes(root, readConfig());
       const ready = await requestLinkBroker(agentDir, { kind: "ready" }, signal);
@@ -347,9 +360,9 @@ export function startManagedIntercomLinks(root: string, hubId: string, localCloc
       if (ready.kind === "refused" && ready.code === "unsupported") return { kind: "unsupported" };
       return { kind: "unreachable" };
     },
-    probe: (pin, generation, signal) => probeLink(ports.transport, pin.handle, hubId, generation, signal),
+    probe: (pin, generation, signal) => probeLink(checked(pin.handle).transport, pin.handle, hubId, generation, signal),
     poll: (link, hooks) => runNegotiatedRelayPoll({ context: { machineId: link.peer.machineId, generation: link.generation },
-      hubId, brokerInstanceId: link.brokerInstanceId, peer: link.pin.handle, transport: ports.transport, ...hooks,
+      hubId, brokerInstanceId: link.brokerInstanceId, peer: link.pin.handle, transport: checked(link.peer).transport, ...hooks,
       async forward(origin, operation, signal) {
         if (dispatch) return dispatch(origin, operation, signal);
         // Forwarding is added by the receiving hub. Do not select the legacy dispatcher.
@@ -367,5 +380,8 @@ export function startManagedIntercomLinks(root: string, hubId: string, localCloc
     cancel = localClock.later(1000, tick);
   };
   tick();
-  return { ...service, exec: ports.transport.exec, stop() { stopped = true; cancel(); return service.stop(); } };
+  return { ...service,
+    exec: async (peer, argv, options) => checked(peer).transport.exec(peer, argv, options),
+    stop() { stopped = true; cancel(); return service.stop(); },
+  };
 }

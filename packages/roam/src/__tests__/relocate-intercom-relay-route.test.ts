@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { openDbAt } from "@spider/db-core";
+import { migrate, openDb, openDbAt } from "@spider/db-core";
 import * as hc from "@spider/herdr/client/hc";
 import { HerdrError } from "@spider/herdr/client/parse";
 import { IntercomClient } from "@spider/intercom/broker/client";
@@ -60,9 +60,10 @@ function machine(identity: RelayPeer) {
   write("roam/machine.json", { machineId });
   write("herdr/config.json", { mode: "core-only", core: { binary: "/usr/bin/env", config: join(root, "core.toml") },
     globalRoot: root, agentDirectory: agentDir, shellRc: join(root, "shell.rc"), machines: [] });
-  const db = openDbAt(join(root, "spider.db"), "global");
+  const db = openDb(join(root, "spider.db"));
   try {
-    db.prepare("UPDATE roam_meta SET machine_id=?,store_key='global' WHERE id=1").run(machineId);
+    migrate(db, "global", { machineId, globalRoot: root });
+    db.prepare("UPDATE roam_meta SET store_key='global' WHERE id=1").run();
     const home = db.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,updated_at,state) VALUES (?,?,?,1,'running')");
     home.run("source", ORIGIN, 1);
     home.run("local-recipient", ORIGIN, 2);

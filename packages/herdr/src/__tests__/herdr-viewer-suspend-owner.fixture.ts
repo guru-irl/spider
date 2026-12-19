@@ -46,9 +46,9 @@ const endpoint = await startSessionEndpoint(owner, {
   openRun: () => null, openView() {}, ownsJob: () => false, openJob: () => null,
 }, root);
 const publish = () => publishSessionFeed(root, {
-  version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: ++revision, updatedAt: Date.now(), owner,
+  version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: ++revision, updatedAt: Date.now(), owner,
   lifecycle: 'live', placement: null, status: { native: 'working', effective: 'working', message: null },
-  runs: { rows: [run], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+  runs: { rows: [run], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
   pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
   approvals: [], notifications: [], errors: [], ipc: { address: endpoint.descriptor.address, capabilityFile: endpoint.descriptor.capabilityFile },
 } satisfies SessionFeed);

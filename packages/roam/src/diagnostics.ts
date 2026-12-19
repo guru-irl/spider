@@ -1,3 +1,4 @@
+import { dispatchPeers } from "./peer-policy";
 import { hostingWarningDiagnostic, readHostingWarnings, validHostingWarnings } from "./hosting-warning";
 import { parseSourceCleanup } from "./move";
 import { verifiedHistoricalProvision } from "./journal";
@@ -50,9 +51,7 @@ export function inspectStore(store: DiagnosticStore, enabled: boolean): Diagnost
   const layout = validateRoamLayout(db, scope, "inspect");
   const result: Diagnostic[] = [];
   if (meta.roamable !== 1) {
-    const duplicate = /^Duplicate todo sequence for row IDs ([0-9,]+)(?:;|$)/.exec(meta.problem ?? "");
-    const why = duplicate ? `Duplicate todo sequence for row IDs ${duplicate[1]}`
-      : /^replica identity requires review(?:;|$)/i.test(meta.problem ?? "") ? "replica identity requires review"
+    const why = /^replica identity requires review(?:;|$)/i.test(meta.problem ?? "") ? "replica identity requires review"
       : /^Roaming trigger layout drift:/.test(meta.problem ?? "") ? "capture trigger layout drift"
       : meta.problem ? "the recorded store problem needs private review" : "no reason was recorded";
     result.push({ severity, reason: `${enabled ? "Store" : "Information: store"} ${label} is not roamable: ${why}${enabled ? "" : " (roaming is disabled)"}.`, repairCommand: null });
@@ -87,7 +86,7 @@ function localMachine(config: RoamConfig): ConsumerMachine {
   return { machineId: config.machineId, label: "local machine", peer: null, role: config.role };
 }
 function enrolledMachines(config: RoamConfig): ConsumerMachine[] {
-  return [localMachine(config), ...config.peers.map((peer): ConsumerMachine => ({
+  return [localMachine(config), ...dispatchPeers(config).map((peer): ConsumerMachine => ({
     machineId: peer.machineId, label: peer.alias, peer, role: peer.machineId === config.hubMachineId ? "hub" : "box",
   }))];
 }

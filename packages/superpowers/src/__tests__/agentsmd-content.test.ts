@@ -19,28 +19,21 @@ describe("spider AGENTS.md block content", () => {
     expect(section).toMatch(/os\.tmpdir\(\)/);
     expect(section).toMatch(/No `\.spider` path may appear in a product diff/);
   });
-  it("includes the approved pstack guidance immediately after Skills first", () => {
-    const expected = `## pstack skills
+  it("includes the approved combined skills guidance before the tools", () => {
+    const expected = `## Skills first
 
-spider also ships 33 skills adapted from pstack. Use them alongside the
-superpowers skills above; they replace none of them.
+You have **superpowers** with \`spider\`. For non-trivial work, load and follow any skill even 1% likely to apply (\`spider skill\` or read \`SKILL.md\`) before replying or asking questions. User instructions take precedence.
 
-- \`how\`: how code works, a walkthrough before changing it, or where code should
-  live. \`why\`: why code or a decision is the way it is, with cited evidence.
-  \`teach\`: explain a body of work so a person understands it; it runs \`how\`
-  and \`why\`.
-- \`unslop\`: any prose a person will read, your reply included.
-  \`technical-writing\`: docs, READMEs, RFCs, PR descriptions and commit
-  messages, on top of \`unslop\`. \`bro\`: restate the last message in plain words
-  when asked.
-- \`show-me-your-work\`: keep its decision log for long, unattended or
-  multi-phase work.
-- \`principle-*\`: each description says when it applies. When a decision
-  matches one, read that skill in full first. In your reply, name each
-  principle you applied and the choice it changed.`;
+- Start with \`brainstorming\` for new behavior or \`systematic-debugging\` for bugs.
+- For substantial work, reuse a plan or delegate \`writing-plans\` to a planner. Review it before coding.
+- Use \`subagent-driven-development\` and \`test-driven-development\`. See the test fail first.
+- Use \`requesting-code-review\`, \`receiving-code-review\`, \`verification-before-completion\` and \`finishing-a-development-branch\`.
+- Controllers: delegate research, implementation and review early and often. Ask for summaries and paths, not logs. Check \`spider context\` between milestones. Own decisions, integration and verification.
+- Use \`how\`, \`why\` and \`principle-*\` when applicable.
+- Use \`unslop\` for all prose and \`bro\` for plain explanations.`;
     expect(buildSpiderBlock()).toContain(expected);
-    expect(SPIDER_BLOCK_BODY.match(/^## .+$/gm)?.slice(0, 3)).toEqual([
-      "## Skills first", "## pstack skills", "## The spider tool",
+    expect(SPIDER_BLOCK_BODY.match(/^## .+$/gm)?.slice(0, 2)).toEqual([
+      "## Skills first", "## The spider tool",
     ]);
   });
   it("stays within the token budget (≤ 8500 chars, markers included)", () => {
@@ -61,30 +54,48 @@ superpowers skills above; they replace none of them.
   });
 
   it("guides subagent names in the managed run instructions", () => {
-    const runBullet = buildSpiderBlock().split("- `spider run`")[1].split("- `spider todo`")[0].replace(/\s+/g, " ");
+    const runBullet = buildSpiderBlock().split("- `spider run`")[1].split("- `spider context`")[0].replace(/\s+/g, " ");
     expect(runBullet).toContain("Use one or two words describing the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).");
   });
 
-  it("guides asynchronous decisions in the tool section", () => {
-    const tools = buildSpiderBlock().split("## The spider tool")[1]?.split("## Escalation")[0]?.replace(/\s+/g, " ");
-    expect(tools).toContain("Post a decision instead of asking the same question in chat.");
-    expect(tools).toMatch(/Write .*why.* and each .*effect.* so the user can decide without scrolling/u);
-    expect(tools).toMatch(/Keep working if you can\. If not, set .*waiting.* and end your turn with one line/u);
+  it("guides asynchronous decisions in the decisions section", () => {
+    const decisions = buildSpiderBlock().split("### Decisions")[1]?.split("## Memory discipline")[0]?.replace(/\s+/g, " ");
+    expect(decisions).toContain("Use `bro` for every decision. Don’t repeat the question in chat.");
+    expect(decisions).toContain("In `why`, explain the problem, what you found and why it matters.");
+    expect(decisions).toContain("In each `effect`, say what changes and what it costs.");
+    expect(decisions).toMatch(/Keep working if you can\. If not, set .*waiting.* and end your turn with one line/u);
   });
 
-  it("directs agents to update status after milestones instead of calling notify", () => {
+  it("teaches explicit work, assignment, evidence, and verified delivery", () => {
     const instructions = buildSpiderBlock().replace(/\s+/g, " ");
-    expect(instructions).toMatch(/update the status report when a long task starts.*after each milestone.*asked for progress/i);
-    expect(instructions).toMatch(/answer progress questions from the report/i);
+    expect(instructions).toMatch(/ledger.*explicit.*(commitment|workstream)/i);
+    expect(instructions).toMatch(/assign.*(run|worker).*(step|workstream)/i);
+    expect(instructions).toMatch(/record.*(evidence|checkpoint)/i);
+    expect(instructions).toMatch(/parent.*verif.*deliver/i);
+    expect(instructions).toMatch(/merge.*(not|never|does not).*deliver/i);
+    expect(instructions).not.toContain("`spider todo`");
+    expect(instructions).not.toContain("`/todos`");
+    expect(instructions).not.toMatch(/todo.{0,60}(first|before adding)/i);
+    expect(instructions).not.toMatch(/\btodos?\b/i);
+  });
+
+  it("teaches scoped, bounded reads without following pages automatically", () => {
+    const instructions = buildSpiderBlock().replace(/\s+/g, " ");
+    expect(instructions).toMatch(/search.*(topic|target)/i);
+    expect(instructions).toMatch(/view.*(one|single).*(id|workstream)/i);
+    expect(instructions).toMatch(/(five|5).*20.*8\s*KiB/i);
+    expect(instructions).toMatch(/never.*(automatically|automatic).*(cursor|page)/i);
+  });
+
+  it("explains passive reads, explicit refresh, and the bounded reporter", () => {
+    const instructions = buildSpiderBlock().replace(/\s+/g, " ");
+    expect(instructions).toMatch(/status.*(view|history).*(passive|do not|never)/i);
+    expect(instructions).toMatch(/For progress questions or missed milestones, use `op: "refresh"`/i);
+    expect(instructions).toMatch(/reporter.*(read.only|snapshot)/i);
+    expect(instructions).toMatch(/ordinary children.*cannot.*status.*decision/i);
+    expect(instructions).toMatch(/Milestones trigger reports\. Startup, resume and compaction do not\./i);
     expect(instructions).toMatch(/status.*op: "pr".*add.*when you open.*merged or closed.*drop/i);
-    expect(instructions).toContain("Use plain words and short bullets, without hashes or jargon.");
     expect(instructions).not.toContain("`spider notify`");
     expect(Buffer.byteLength(buildSpiderBlock())).toBeLessThanOrEqual(8500);
-  });
-
-  it("documents removal of obsolete items and safe clear defaults", () => {
-    expect(SPIDER_BLOCK_BODY).toContain("`remove`");
-    expect(SPIDER_BLOCK_BODY).toMatch(/remove obsolete items with op=remove/i);
-    expect(SPIDER_BLOCK_BODY).toMatch(/clear only removes done items unless force:true/i);
   });
 });

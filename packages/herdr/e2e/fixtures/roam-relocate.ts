@@ -3,7 +3,7 @@
 import { readFile, readlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
-import { openDb, paths, resolveProjectReadOnlyIn } from '@spider/db-core';
+import { openDb, openDbReadOnly, paths, resolveProjectReadOnlyIn } from '@spider/db-core';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
 import { inspectIdLock } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
@@ -12,9 +12,10 @@ import type { PlacementV1 } from '@spider/roam/relocate/types';
 import type { SessionOutcome, SessionStatus } from '../../../roam/src/relocate/session-stop-types.js';
 import { HarnessError } from '../harness/environment.js';
 import { observe, readObserved, type ObservedEvent } from '../harness/pi.js';
-import { identityOf } from '../harness/resources.js';
+import { identityAlive, identityOf } from '../harness/resources.js';
 import type { InvokeResult, Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
+import { reopenDeadline, stopSources } from './roam-stop-evidence.js';
 import { mark } from './child-scripts.js';
 import { shellQuote } from './payloads/index.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
@@ -53,6 +54,17 @@ fi
 exec ${shellQuote(suite.cores.wrapper)} "$@"
 `, { mode: 0o700, flag: 'wx' });
   return wrapper;
+}
+
+function sourceStopCheck(root: string, moveId: string) {
+  const journal = openDbReadOnly(join(root, 'roam', 'journal.db'), { busyTimeoutMs: 0 });
+  try {
+    return journal?.prepare(`SELECT json_extract(result_json, '$.substep') AS substep,
+      json_extract(result_json, '$.shutdown.delivered') AS delivered,
+      json_extract(result_json, '$.shutdown.transport.code') AS transport,
+      json_extract(result_json, '$.fallback') AS fallback FROM roam_operation_actions
+      WHERE operation_id=? AND action='relocate-stop-check-failed' ORDER BY seq DESC LIMIT 1`).get(moveId) ?? null;
+  } finally { journal?.close(); }
 }
 
 const SOURCE = ['src', 'relocate-source'] as const;
@@ -179,6 +191,19 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       const result = await suite.invoke(hub.node, [hub.cli, 'roam', command, ...args, '--json'], hub.env);
       // Keep evidence writes off the first-return path.
       receipts.push({ name: `v0-${command}-${++calls}.json`, result });
+      // The CI archive retains Vitest output, not the source catalog or observer log.
+      if (command === 'relocate' && calls === 1 && result.exitCode !== 0) {
+        try {
+          const { step, moveId } = JSON.parse(result.stdout);
+          if (step === 'stop-source') {
+            const events = await readObserved(suite.pi.observerDir, original.pid);
+            const lock = await inspectIdLock(join(hub.root, 'herdr'), sessionId);
+            console.info(`${suite.story} source stop: ${JSON.stringify({ check: sourceStopCheck(hub.root, moveId),
+              sourceAlive: identityAlive(sourceIdentity), lockPid: lock?.identity.pid ?? null,
+              shutdownAt: events.find(row => row.type === 'session_shutdown')?.at ?? null })}`);
+          }
+        } catch { console.info(`${suite.story} source stop: diagnostics unavailable`); }
+      }
       if (command === 'start' || command === 'stop') expect([0, 3], result.stderr + result.stdout).toContain(result.exitCode);
       else expect(result.exitCode, result.stderr + result.stdout).toBe(0);
       return result;
@@ -225,8 +250,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
             return sessions.find(row => row.sessionId === sessionId);
           }, row => row?.status === wanted && row.homeEpoch === epoch, ready, { reconcileMs: 750 }).catch(error => {
             if (error instanceof HarnessError && error.code === 'wait-deadline') {
-              const { last } = error.details as { last?: SessionStatus };
-              throw new Error(`${error.message}. Last status: ${JSON.stringify(last ?? null)}`, { cause: error });
+              throw reopenDeadline(error, action === 'stop' ? stopSources(hub.root, machine, reply) : undefined);
             }
             throw error;
           });

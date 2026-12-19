@@ -12,10 +12,10 @@ import type { SessionFeed, SessionNeeds } from '../contracts.js';
 const now = 60_000;
 function feed(id: string, needs?: SessionNeeds): SessionFeed {
   const sessionId = id as SessionFeed['sessionId'], generation = 'g' as SessionFeed['generation'];
-  return { version: 1, sessionId, generation, revision: 1, updatedAt: now, lifecycle: 'live',
+  return { version: 2, sessionId, generation, revision: 1, updatedAt: now, lifecycle: 'live',
     owner: { sessionId, generation, terminal: { coreId: 'core' as never, terminalId: id as never, address: id as never, socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: id },
     placement: { spaceId: 'work' as never, tabId: 't1' as never, spaceName: 'Work', spaceOrder: 0 }, status: { native: 'idle', effective: 'idle', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null },
     approvals: [], notifications: [], ipc: null, errors: [], ...(needs ? { needs } : {}) };
 }

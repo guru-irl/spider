@@ -64,6 +64,7 @@ jobs:
     timeout-minutes: 30
     env:
       SELECTION_WORK: ${{ github.workspace }}/.spider/scratch/selection
+      ROAM_V14_REQUIRED: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -94,6 +95,9 @@ jobs:
           sudo rm -rf "$rundir"
           test ! -e "$rundir"
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
+
+      - name: Prepare schema 14 compatibility source
+        run: bash scripts/ci/roam-v14-source.sh
 
       - name: Test recorder and list the full Vitest inventory
         if: matrix.shard == 1

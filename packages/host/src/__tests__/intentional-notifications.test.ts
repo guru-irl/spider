@@ -1,10 +1,20 @@
+import { installLedgerDb } from "./fixtures/ledger-db";
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { appendEvent, bus, openDbAt, paths, setGlobalDbPathForTests } from '@spider/db-core';
+import {
+  appendEvent,
+  bus,
+  openDb,
+  openDbAt,
+  paths,
+  resolveProjectReadOnlyIn,
+  setGlobalDbPathForTests,
+} from '@spider/db-core';
+import * as admission from '../roam/admission.js';
 import * as mountModule from '../herdr/mount.js';
 import { RunStore } from '../../../subagents/src/run-store.js';
 import type { RunId, SessionId } from '../../../herdr/src/contracts.js';
@@ -20,7 +30,7 @@ afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllEnvs(); setGlobalDbPathForTests(null);
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-function fixture(child = false) {
+function fixture(child = false, stores?: typeof publicationStores) {
   const scratch = join(paths.scratch('worktree', process.cwd()), 'intentional-notices'); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, 'case-')); roots.push(root); execFileSync('git', ['init', '-q', root]);
   setGlobalDbPathForTests(join(root, 'global.db'));
@@ -31,8 +41,9 @@ function fixture(child = false) {
   const tools: any[] = [], hooks = new Map<string, Function[]>();
   const pi = { on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; },
     registerTool: (tool: any) => tools.push(tool), registerCommand() {}, sendMessage: appLaunches, getSessionName: () => 'spiderman' };
-  const ctx = { cwd: root, mode: 'rpc', hasUI: false, ui: { notify: appLaunches }, sessionManager: { getSessionId: () => 'parent-session', getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
-  spiderExtension(withPiEvents(pi as never), { ...hostUnitPorts, decisions: { canPost: () => true } });
+  const ctx = { cwd: root, mode: 'rpc', hasUI: false, ui: { notify: appLaunches }, sessionManager: { getSessionId: () => 'parent-session', getHeader: () => ({ type: 'session', id: 'parent-session', timestamp: '2026-01-01T00:00:00.000Z' }), getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
+  const ledger = stores?.(root, ctx.sessionManager.getSessionId());
+  spiderExtension(withPiEvents(pi as never), { ...hostUnitPorts, ledger, decisions: { canPost: () => true } });
   const tool = tools.find(item => item.name === 'spider')!;
   const call = (id: string, args: Record<string, unknown>, context = ctx) => tool.execute(id, { action: 'notify', ...args }, undefined, undefined, context);
   const db = () => openDbAt(join(root, '.spider', 'project.db'), 'worktree');
@@ -42,7 +53,7 @@ function fixture(child = false) {
       { cwd: context.cwd, sessionId: context.sessionManager.getSessionId(), toolCallId } as ActionCtx, queue);
     return { details };
   };
-  return { root, tool, call, internal, ctx, db, hooks, appLaunches, queue };
+  return { root, tool, call, internal, ctx, db, hooks, appLaunches, queue, ledger };
 }
 
 const decision = {
@@ -78,20 +89,75 @@ it('publishes one session-level decision notice per post and coalesces the feed'
   }
 });
 
-it('publishes the status headline once, never the report bullets or a read', async () => {
-  const f = fixture();
-  const result = await f.call('status-set', { action: 'status', op: 'set', headline: 'Cache writes are ready', done: ['Add the guard'], now: ['Test writes'], next: ['Review results'] });
-  expect(result.details).toMatchObject({ version: 1 });
-  const db = f.db();
+// Only admission and Ledger run against this isolated, pre-switch layout.
+function publicationStores(cwd: string, sessionId: string) {
+  const machine = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const catalog = join(cwd, 'catalog.db');
+  const globalDb = openDb(catalog);
   try {
-    expect(readNotifications(db, 'parent-session' as SessionId, Date.now())).toMatchObject([
-      { source: 'status', title: 'spiderman posted a status update', message: 'Cache writes are ready', urgency: 'low' },
+    installLedgerDb(globalDb, machine, 'global');
+    const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
+    const db = openDb(project.dbPath);
+    try {
+      installLedgerDb(db, machine);
+      db.prepare('INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)').run(sessionId, machine);
+    } finally { db.close(); }
+    const gate: admission.Admission = { kind: 'ordinary', home: null, blockers: [] };
+    vi.spyOn(admission, 'registerAdmission').mockImplementation((pi, ports) => {
+      pi.on('session_start', (_, ctx) => ports.setContext?.(ctx));
+      pi.on('session_shutdown', () => ports.setContext?.(undefined));
+      return { inspect: () => gate, whenSettled: async () => gate, refreshInitialHome: async () => gate,
+        close: async () => {}, freeze: async () => {}, unfreeze: async () => {} };
+    });
+    return {
+      dbPath: project.dbPath,
+      open(root: string, id: string) {
+        if (root !== cwd || id !== sessionId) throw Error('Unexpected project');
+        return { db: openDb(project.dbPath), project, globalDb: openDb(catalog) };
+      },
+      schedule() {},
+    };
+  } finally { globalDb.close(); }
+}
+
+it('notifies once for the published overview, never for a section, replay, rejection or read', async () => {
+  const f = fixture(false, publicationStores);
+  const sessionId = f.ctx.sessionManager.getSessionId() as SessionId;
+  const lifecycle = async (type: string, reason: string) => {
+    // Admission, compaction delivery, then Ledger. Other producers use different stores.
+    for (const hook of f.hooks.get(type)!.slice(0, 3)) await hook({ type, reason }, f.ctx);
+  };
+  const observed: string[] = [];
+  const off = bus.on(event => { if (event.tool === 'notify') observed.push(event.sessionId); });
+  const db = openDb(f.ledger!.dbPath);
+  try {
+    await lifecycle('session_start', 'startup');
+    await f.call('work', { action: 'ledger', op: 'add', goal: 'Cache writes', doneWhen: 'Verified', next: 'Review results' });
+    const id = db.prepare('SELECT id FROM ledger_work').pluck().get();
+    expect(id).toEqual(expect.any(String));
+    const draft = { action: 'status', op: 'set', ownerRevision: 1, parts: [
+      { kind: 'overview', text: 'Cache writes are ready', unresolvedReviewCount: 0 },
+      { kind: 'section', id, sourceRevision: 1, text: 'Check private results', referenceIds: [] },
+    ] };
+    expect(await f.call('legacy-status', { action: 'status', op: 'set', headline: 'Not published', done: [], now: ['Check'], next: ['Review'] }))
+      .toMatchObject({ isError: true });
+    expect(await f.call('invalid-status', { ...draft, parts: [] })).toMatchObject({ isError: true });
+    expect(readNotifications(db, sessionId, Date.now())).toEqual([]);
+    expect(await f.call('status-set', draft)).toMatchObject({ details: { requested: true } });
+    const view = await f.call('status-view', { action: 'status', op: 'view' });
+    expect(view.content[0].text).toContain('Check private results');
+    expect(await f.call('status-set', draft)).toMatchObject({ details: { requested: false } });
+    const publication = db.prepare('SELECT publication_id FROM ledger_publications').pluck().get();
+    expect(readNotifications(db, sessionId, Date.now())).toMatchObject([
+      { id: `status:${publication}`, source: 'status', title: 'Spider posted a status update', message: 'Cache writes are ready', urgency: 'low' },
     ]);
-    await f.call('status-view', { action: 'status', op: 'view' });
-    await f.call('invalid-status', { action: 'status', op: 'set', headline: 'Invalid', done: [], now: [], next: [] });
-    expect(f.queue.mock.calls).toEqual([['parent-session']]);
+    expect(observed).toEqual([sessionId]);
+    expect(f.queue).not.toHaveBeenCalled();
     expect(f.appLaunches).not.toHaveBeenCalled();
-  } finally { db.close(); }
+  } finally {
+    off(); db.close();
+    await lifecycle('session_shutdown', 'quit');
+  }
 });
 
 it.each([false, true])('refuses arbitrary notifications and points to ask/status (child: %s)', async child => {

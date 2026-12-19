@@ -1,15 +1,28 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
-import { bindSession, openDbAt, openRepo, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import {
+  bindSession,
+  installLedgerSchema,
+  openDbAt,
+  openRepo,
+  resolveProject,
+  resolveProjectReadOnlyIn,
+  setGlobalDbPathForTests,
+  type Db,
+  installLedgerPublicationSchema,
+  installLedgerReviewSchema,
+  installLedgerSnapshotSchema,
+} from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { catalogReplica, recordLocation, replicaPath } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import { registerLinkedFolder, repoKey, storeFixture, worktreeKey } from "../../../db-core/src/__tests__/fixtures/store-links";
 import { addMemory } from "@spider/memory";
-import { addTodo } from "@spider/todo";
+import { commitChange, leaseSnapshot, previous, previousRow, publishReport, requestReport, submitDraft, unresolved } from "@spider/ledger";
+import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { RunStore } from "../../../subagents/src/run-store";
 import { emitLog } from "../../../subagents/src/run-events";
 import { Value } from "typebox/value";
@@ -37,7 +50,6 @@ it("session search finds the caller's unroamed history without registration writ
   try {
     db.prepare("INSERT INTO sessions(id,name,summary,started_at) VALUES ('caller','needle caller','needle summary',1)").run();
     db.prepare("INSERT INTO sessions_fts(id,name,summary,content) VALUES ('caller','needle caller','needle summary','needle transcript')").run();
-    addTodo(db, "caller", "needle caller todo");
     const run = new RunStore(db).create({ sessionId: "caller", agent: "worker", task: "needle caller run" });
     emitLog(db, { runId: run.id, sessionId: "caller", summary: "needle caller history" });
     const eventId = db.prepare("SELECT uuid FROM run_events WHERE run_id=? AND type='log'").pluck().get(run.id);
@@ -49,7 +61,7 @@ it("session search finds the caller's unroamed history without registration writ
     const ctx = { cwd: local, sessionManager: { getSessionId: () => "caller" } };
     const result = await tools.get("spider").execute("test", { action: "search", query: "needle", session: "caller" }, undefined, undefined, ctx);
     const text = JSON.stringify(result);
-    expect(text).toContain("needle transcript"); expect(text).toContain("needle caller todo");
+    expect(text).toContain("needle transcript");
     expect(text).toContain("needle caller run"); expect(text).toContain("needle caller history");
     expect(text).not.toContain("unrelated"); expect(text).not.toContain("needle private");
     expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(before);
@@ -76,10 +88,10 @@ it("session search finds the caller's unroamed history without registration writ
     expect(unidentified.content[0].text).toMatch(/explicit session/i);
 
     const overrideDb = openDbAt(join(elsewhere, ".spider", "project.db"), "worktree");
-    try { addTodo(overrideDb, "other", "needle override todo"); } finally { overrideDb.close(); }
-    const mixed = await tools.get("spider").execute("test", { action: "search", query: "needle", kinds: ["run", "todo"], cwd: elsewhere }, undefined, undefined, { ...ctx, cwd: elsewhere });
+    try { overrideDb.exec("INSERT INTO sessions_fts(id,summary) VALUES ('other','needle override session')"); } finally { overrideDb.close(); }
+    const mixed = await tools.get("spider").execute("test", { action: "search", query: "needle", kinds: ["run", "session"], cwd: elsewhere }, undefined, undefined, { ...ctx, cwd: elsewhere });
     expect(mixed.details.map((hit: { snippet: string }) => hit.snippet).sort()).toEqual([
-      "needle caller history", "needle caller run", "needle override todo",
+      "needle caller history", "needle caller run", "needle override session",
     ]);
     expect(global.db.prepare("SELECT project_key FROM projects").pluck().all()).toEqual([elsewhere]);
     expect(db.prepare("SELECT count(*) FROM run_events WHERE type='spider_usage_reported'").pluck().get()).toBe(0);
@@ -98,7 +110,6 @@ it("finds exact caller run and event hits on the linked store through both tools
   const source = openDbAt(link.file, "worktree", { allowRoamStoreCreation: true });
   try {
     source.exec("INSERT INTO sessions(id,name,started_at) VALUES ('remote-session','remote',1)");
-    addTodo(source, "remote-session", "remote todo");
     const run = new RunStore(source).create({ sessionId: "remote-session", agent: "worker", task: "orchid task" });
     emitLog(source, { runId: run.id, sessionId: "remote-session", summary: "orchid history" });
     const eventId = source.prepare("SELECT uuid FROM run_events WHERE run_id=? AND type='log'").pluck().get(run.id);
@@ -126,8 +137,6 @@ it("finds exact caller run and event hits on the linked store through both tools
     const explicit = await structured.execute("test", { query: "orchid", session: "other-session", kinds: ["run"] }, undefined, undefined, ctx);
     expect(explicit.structuredContent).toMatchObject({ outcome: "ok", hits: [{ kind: "run", snippet: "orchid other run" }] });
     expect(Value.Check(structured.outputSchema, output.structuredContent)).toBe(true);
-    const todo = await tools.get("spider").execute("test", { action: "todo", op: "view", session: "remote-session" }, undefined, undefined, { cwd: local });
-    expect(JSON.stringify(todo)).toContain("remote todo");
     expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(before);
     expect(existsSync(join(local, ".spider"))).toBe(false);
   } finally { source.close(); }
@@ -149,21 +158,21 @@ it("keeps cwd-scoped hits but never substitutes local history for a missing link
   const cwd = join(global.root, "override");
   mkdirSync(cwd);
   local = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
-  addTodo(local, "unrelated", "orchid local todo");
+  local.exec("INSERT INTO sessions_fts(id,summary) VALUES ('unrelated','orchid local session')");
   new RunStore(local).create({ sessionId: "linked", agent: "worker", task: "orchid stale run" });
   new RunStore(local).create({ sessionId: "unrelated", agent: "worker", task: "orchid unrelated run" });
   const tools = new Map<string, any>();
   spiderExtension(withPiEvents({ registerTool: (tool: any) => tools.set(tool.name, tool), on() {} } as never), hostUnitPorts);
   const ctx = { cwd, sessionManager: { getSessionId: () => "linked" } };
-  const search = { action: "search", query: "orchid", kinds: ["todo", "run"], cwd };
+  const search = { action: "search", query: "orchid", kinds: ["session", "run"], cwd };
   recordLocation(global.db, { sessionId: "linked", stores: [worktreeKey, "worktree:fixture-repo:second"], home: null });
   const mixed = await tools.get("spider").execute("test", search, undefined, undefined, ctx);
-  expect(mixed.details.map((hit: { snippet: string }) => hit.snippet).sort()).toEqual(["orchid linked run", "orchid local todo"]);
+  expect(mixed.details.map((hit: { snippet: string }) => hit.snippet).sort()).toEqual(["orchid linked run", "orchid local session"]);
   expect.soft(mixed.content[0].text).toMatch(/only the first worktree store was searched/i);
 
   renameSync(link.file, `${link.file}.missing`);
   const missing = await tools.get("spider").execute("test", search, undefined, undefined, ctx);
-  expect(missing.details).toMatchObject([{ kind: "todo", snippet: "orchid local todo" }]);
+  expect(missing.details).toMatchObject([{ kind: "session", snippet: "orchid local session" }]);
   expect(missing.content[0].text).toMatch(/history unavailable/i);
 }, 5000);
 
@@ -221,3 +230,249 @@ it("prefers the linked relocate placement to the first catalog store for caller 
   expect(result.details).toMatchObject([{ kind: "run", snippet: "orchid placement run" }]);
   expect(result.content[0].text).not.toMatch(/only the first worktree store was searched/i);
 }, 5000);
+
+function ledgerTools(registered = false, reserveFirst = false, missingBeforeFirst = 0) {
+  const fixture = createReplica("global", machine);
+  const handles: Db[] = [];
+  onTestFinished(() => {
+    try { for (const db of handles) db.close(); } finally { fixture.close(); }
+  });
+  const globalDb = openDbAt(join(fixture.root, "catalog.db"), "global");
+  handles.push(globalDb);
+  setGlobalDbPathForTests(globalDb.raw.name);
+  const cwd = join(fixture.root, "selected");
+  mkdirSync(cwd);
+  const db = openDbAt(resolveProjectReadOnlyIn(globalDb, cwd, "parent").dbPath, "worktree");
+  handles.push(db);
+  installLedgerSchema(db);
+  installLedgerReviewSchema(db);
+  installLedgerSnapshotSchema(db);
+  installLedgerPublicationSchema(db);
+  const ctx = { cwd, sessionManager: { getSessionId: () => "parent" } };
+  const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx, admission: { kind: "ordinary", home: null, blockers: [] } };
+  const current = createLedgerAuthority(() => host);
+  const project = registered ? "worktree:example:main" : cwd;
+  if (registered) {
+    db.prepare("UPDATE roam_meta SET store_key=?").run(project);
+    globalDb.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('example','main',?)").run(cwd);
+  }
+  for (const sessionId of ["parent", "other"]) {
+    db.prepare("INSERT INTO sessions(id,started_at,origin_machine) SELECT ?,1,machine_id FROM roam_meta").run(sessionId);
+    const owner = { sessionId, project, home: "native" } as const;
+    if (reserveFirst && sessionId === "parent") requestReport(db, owner, { eventId: "before-work", ready: false });
+    if (missingBeforeFirst && sessionId === "parent") {
+      db.prepare(`INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,?,?,1)
+        ON CONFLICT(project,session_id) DO UPDATE SET revision=revision+excluded.revision`)
+        .run(project, sessionId, missingBeforeFirst);
+    }
+    commitChange(db, owner, { op: "add", operationId: "add",
+      goal: `needle ${sessionId}`, doneWhen: "Verified", next: "Check" });
+  }
+  const publish = (version: number, text = "needle report") => db.transaction(() => {
+    const id = `report-${version}`;
+    db.prepare(`INSERT INTO ledger_publications(publication_id,project,session_id,version,group_id,covered_revision,
+      published_at,headline,unresolved,paused_count) VALUES (?,?,'parent',?,?,1,?,'',0,0)`)
+      .run(id, project, version, `group-${version}`, `2026-02-${String(version).padStart(2, "0")}T12:30:00.123Z`);
+    db.prepare(`INSERT INTO ledger_report_sections(publication_id,position,section_id,payload)
+      VALUES (?,0,'overview',?), (?,1,'progress',?)`).run(id, JSON.stringify({ kind: "overview", text: "" }), id,
+        JSON.stringify({ kind: "section", text, references: [] }));
+    db.prepare("INSERT INTO ledger_notice_intents(publication_id) VALUES (?)").run(id);
+  })();
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  const tools = new Map<string, any>();
+  const pi = { registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand() {}, on() {} };
+  spiderExtension(withPiEvents(pi as never), { ...hostUnitPorts, ledgerCurrent: () => {
+    const grant = current();
+    if (registered) return grant;
+    return grant && { ...grant, reader: { ...grant.reader, incomplete: true } };
+  } });
+  registerStructuredTools(pi, tools.get("spider"), () => ({ secretScrub: true, injectionScan: true }));
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  expect(current()?.owner.sessionId).toBe("parent");
+  async function search(args: Record<string, unknown>, structured = false) {
+    const tool = tools.get(structured ? "spider_search" : "spider");
+    const result = await tool.execute("test", { action: "search", query: "needle", ...args }, undefined, undefined, ctx);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+    if (structured) expect(Value.Check(tool.outputSchema, result.structuredContent)).toBe(true);
+    return result;
+  }
+  return { host, publish, search };
+}
+
+it("keeps the host owner for repository, default and explicit session search", async () => {
+  const { search, host } = ledgerTools();
+  const elsewhere = join(host.ctx.cwd, "override");
+  mkdirSync(elsewhere);
+  const work = await search({ kinds: ["ledger"], cwd: elsewhere });
+  expect(work.details).toMatchObject({ incomplete: true, rows: [
+    { kind: "ledger", snippet: "needle parent", info: { source: "event", sessionId: "parent", eventId: expect.any(String) } },
+    { kind: "ledger", snippet: "needle parent", info: { source: "work", sessionId: "parent", time: expect.any(String) } },
+  ] });
+  const [event, item] = work.details.rows;
+  expect(event.info.eventId).toBe(event.id);
+  expect(event.info.workId).toBe(item.id);
+  expect(item.info.workId).toBe(item.id);
+  expect(work.content[0].text).toContain(work.details.rows[0].info.time);
+  expect((await search({ session: "parent" })).details).toMatchObject(work.details);
+  expect((await search({})).details).toMatchObject(work.details);
+  const hidden = await search({ kinds: ["ledger"], session: "other" }, true);
+  expect(hidden.structuredContent).toMatchObject({ outcome: "ok", hits: [], incomplete: true });
+  expect(JSON.stringify(hidden)).not.toContain("needle other");
+  host.kind = "worker";
+  expect(await search({ kinds: ["ledger"], session: "parent" })).toMatchObject({ isError: true, details: { rows: [] } });
+  expect(Array.isArray((await search({ session: "parent" })).details)).toBe(true);
+});
+
+it("retains exact dated status targets and reauthorizes session continuations", async () => {
+  const { search, publish, host } = ledgerTools();
+  for (let version = 1; version <= 4; version++) publish(version);
+  const args = { kinds: ["status"], session: "parent", since: "2026-02-02T12:30:00.123Z", until: "2026-02-04", limit: 1 };
+  const first = await search(args, true);
+  expect(first.structuredContent).toMatchObject({ incomplete: true, cursor: expect.any(String), hits: [{ kind: "status",
+    info: { sessionId: "parent", reportId: "report-2", sectionId: "progress", time: args.since, version: 2, coveredRevision: 1 } }] });
+  const next = { ...args, cursor: first.structuredContent.cursor };
+  expect((await search({ ...next, until: "2026-02-05" })).isError).toBe(true);
+  const last = await search(next);
+  expect(last.details.rows).toMatchObject([{ info: { reportId: "report-3" } }]);
+  expect(last.details.cursor).toBeUndefined();
+  host.kind = "reporter";
+  expect(await search(next, true)).toMatchObject({ isError: true, structuredContent: { hits: [], outcome: "error" } });
+});
+
+it("continues a bounded mixed repository page without repeating the caller's run", async () => {
+  const { search, publish, host } = ledgerTools();
+  new RunStore(host.db).create({ sessionId: "parent", agent: "worker", task: "needle run" });
+  for (let version = 1; version <= 9; version++) publish(version, 'needle ' + '😀"\\'.repeat(70));
+  const args = { kinds: ["status", "run"], limit: 20 };
+  const first = await search(args);
+  expect(first.details).toMatchObject({ incomplete: true, cursor: expect.any(String) });
+  expect(first.content[0].text).toContain(first.details.cursor);
+  expect(first.details.rows.at(-1)).toMatchObject({ kind: "run", snippet: "needle run" });
+  const versions = first.details.rows.slice(0, -1).map((hit: { info: { version: number } }) => hit.info.version);
+  let cursor = first.details.cursor;
+  expect((await search({ ...args, cursor, kinds: ["status"] })).isError).toBe(true);
+  for (let page = 1; cursor && page <= 9; page++) {
+    const next = await search({ ...args, cursor }, true);
+    expect(next.structuredContent.outcome).toBe("ok");
+    for (const hit of next.structuredContent.hits) {
+      expect(hit.kind).toBe("status");
+      versions.push(hit.info.version);
+    }
+    cursor = next.structuredContent.cursor;
+  }
+  expect(cursor).toBeUndefined();
+  expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  publish(10);
+  expect((await search({ ...args, cursor: first.details.cursor })).isError).toBe(true);
+});
+
+it("marks a registered store incomplete when its owner history has a gap", async () => {
+  const { search, host } = ledgerTools(true);
+  const args = { kinds: ["ledger"], session: "parent" };
+  const complete = await search(args);
+  expect(complete.details.rows).toHaveLength(2);
+  expect(complete.details.incomplete).toBeFalsy();
+  host.db.exec("UPDATE ledger_owners SET revision=revision+1 WHERE session_id='parent'");
+  const partial = await search(args, true);
+  expect(partial.structuredContent.hits).toHaveLength(2);
+  expect(partial.structuredContent.incomplete).toBe(true);
+  expect(partial.content[0].text).toContain("Incomplete results");
+  commitChange(host.db, { project: "worktree:example:main", sessionId: "parent", home: "native" },
+    { op: "add", operationId: "after-gap", goal: "needle after gap", doneWhen: "Verified", next: "Check" });
+  const internalGap = await search(args, true);
+  expect(internalGap.structuredContent.hits).toHaveLength(4);
+  expect(internalGap.structuredContent.incomplete).toBe(true);
+});
+
+it.each([
+  { reserved: false, missing: 1 },
+  { reserved: false, missing: 2 },
+  { reserved: true, missing: 1 },
+])("marks a leading history gap incomplete (reserved: $reserved, missing: $missing)", async ({ reserved, missing }) => {
+  const { search } = ledgerTools(true, reserved, missing);
+  const result = await search({ kinds: ["ledger"], session: "parent" }, true);
+  expect(result.structuredContent.hits).toHaveLength(2);
+  expect(result.structuredContent.incomplete).toBe(true);
+  expect(result.content[0].text).toContain("Incomplete results");
+});
+
+it("accepts a report reservation before work but still detects later gaps", async () => {
+  const { search, host } = ledgerTools(true, true);
+  const args = { kinds: ["ledger"], session: "parent" };
+  const complete = await search(args, true);
+  expect(complete.structuredContent.hits).toHaveLength(2);
+  expect(complete.structuredContent.incomplete).toBeFalsy();
+  host.db.exec("UPDATE ledger_owners SET revision=revision+1 WHERE session_id='parent'");
+  const partial = await search(args, true);
+  expect(partial.structuredContent.hits).toHaveLength(2);
+  expect(partial.structuredContent.incomplete).toBe(true);
+});
+
+it("does not report a gap after publishing a reserved first revision with later work", async () => {
+  const { search, host } = ledgerTools(true, true);
+  const owner = { project: "worktree:example:main", sessionId: "parent", home: "native" } as const;
+  const request = requestReport(host.db, owner, { eventId: "before-work", ready: false });
+  const work = host.db.prepare("SELECT id, revision FROM ledger_work WHERE session_id='parent'").get() as { id: string; revision: number };
+  const snapshot = leaseSnapshot(host.db, owner, request, "reporter", { previous, previousRow, unresolved, isCurrentRun: () => true });
+  submitDraft(snapshot, { kind: "overview", text: "Progress", unresolvedReviewCount: 0 });
+  submitDraft(snapshot, { kind: "section", id: work.id, sourceRevision: work.revision, text: "Check", referenceIds: [] });
+  expect(publishReport(host.db, owner, { snapshot }).coveredRevision).toBe(2);
+  expect(host.db.prepare("SELECT count(*) FROM ledger_pending WHERE session_id='parent'").pluck().get()).toBe(0);
+  expect(host.db.prepare("SELECT capture_enabled FROM roam_meta").pluck().get()).toBe(0);
+  const args = { kinds: ["ledger"], session: "parent" };
+  const result = await search(args, true);
+  expect(result.structuredContent.hits).toHaveLength(2);
+  expect(result.structuredContent.incomplete).toBeFalsy();
+  expect(result.structuredContent.unverified).toBeUndefined();
+  expect(result.content[0].text).not.toMatch(/incomplete|unverified/i);
+  host.db.exec("UPDATE ledger_owners SET revision=revision+1 WHERE session_id='parent'");
+  const gap = await search(args, true);
+  expect(gap.structuredContent.hits).toHaveLength(2);
+  expect(gap.structuredContent.incomplete).toBe(true);
+});
+
+it("does not report a missing revision when two events have the same revision", async () => {
+  const { search, host } = ledgerTools(true);
+  host.db.exec(`INSERT INTO ledger_events(id,project,session_id,work_id,revision,owner_revision,actor,source_event_id,
+      time,phase,decision,reason,evidence,result,step_facts,change_json)
+    SELECT 'duplicate-event',project,session_id,work_id,revision,owner_revision,actor,'duplicate-source',
+      time,phase,decision,reason,evidence,result,step_facts,change_json
+    FROM ledger_events WHERE session_id='parent'`);
+  const result = await search({ kinds: ["ledger"], session: "parent" }, true);
+  expect(result.structuredContent.hits).toHaveLength(3);
+  expect(result.structuredContent.incomplete).toBeFalsy();
+  expect(result.content[0].text).not.toContain("Incomplete results");
+});
+
+it("distinguishes a bounded history check from an observed gap", async () => {
+  const { search, host } = ledgerTools(true);
+  const owner = { project: "worktree:example:main", sessionId: "parent", home: "native" } as const;
+  const id = host.db.prepare("SELECT id FROM ledger_work WHERE session_id='parent'").pluck().get() as string;
+  let revision = 1;
+  const update = () => {
+    const receipt = commitChange(host.db, owner, { op: "update", id, expectedRevision: revision,
+      operationId: `update-${revision}`, next: `Check ${revision}`, reason: "Record progress" });
+    revision = receipt.revision;
+  };
+  host.db.transaction(() => { for (let i = 0; i < 255; i++) update(); })();
+  const args = { kinds: ["ledger"], session: "parent" };
+  const complete = await search(args, true);
+  expect(complete.structuredContent.hits.length).toBeGreaterThan(0);
+  expect(complete.structuredContent.incomplete).toBeFalsy();
+  expect(complete.structuredContent.unverified).toBeUndefined();
+  update();
+  const bounded = await search(args, true);
+  expect(bounded.structuredContent.hits.length).toBeGreaterThan(0);
+  expect(bounded.structuredContent.incomplete).toBeFalsy();
+  expect(bounded.structuredContent.unverified).toBe(true);
+  expect(bounded.content[0].text).toContain("unverified");
+});
+
+it("rejects a retired search selector before registering the requested project", async () => {
+  const { host, search } = ledgerTools();
+  const before = host.globalDb.prepare("SELECT * FROM projects").all();
+  const stale = await search({ kinds: ["todo"] });
+  expect(stale.isError).toBe(true);
+  expect(stale.content[0].text).toMatch(/ledger/i);
+  expect(host.globalDb.prepare("SELECT * FROM projects").all()).toEqual(before);
+});

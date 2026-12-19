@@ -7,6 +7,7 @@ import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
 import manifest from '../../../../package.json';
+import { commitChange } from '@spider/ledger';
 import { migrate, openDb } from '@spider/db-core';
 import { recordLocation } from '@spider/db-core/roam/catalog';
 import { writeLocal } from '@spider/db-core/roam/local-state';
@@ -26,7 +27,7 @@ import { deadline, waitFor } from '../harness/wait.js';
 
 const HUB = '00000000-0000-4000-8000-000000000001';
 const BOX = '00000000-0000-4000-8000-000000000002';
-export const HOSTING_TODO = 'Read the staged project store';
+export const HOSTING_GOAL = 'Read the staged project store';
 
 export interface V0SupervisorCommand { command: string; args: string[]; env: Record<string, string> }
 
@@ -285,7 +286,10 @@ else {
       try {
         worktree.prepare('INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)').run(sessionId, HUB);
         worktree.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,'active')").run(sessionId, epoch);
-        worktree.prepare('INSERT INTO todos(session_id,seq,text,done,created_at,updated_at) VALUES (?,1,?,0,1,1)').run(sessionId, HOSTING_TODO);
+        worktree.exec('UPDATE roam_meta SET capture_enabled=1');
+        commitChange(worktree, { project: store, sessionId, home: { machineId: BOX, generation: epoch } }, {
+          op: 'add', operationId: 'hosting-probe', goal: HOSTING_GOAL, doneWhen: 'Verified', next: 'Read the store',
+        });
       } finally { worktree.close(); }
       db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,1,'running',NULL)")
         .run(sessionId, BOX, epoch, moveId);

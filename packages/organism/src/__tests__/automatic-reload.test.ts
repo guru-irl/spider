@@ -35,8 +35,8 @@ function deps(): WorkerDeps {
     project: { projectKey: root, realPath: root, cwd: root, worktreeRoot: root,
       dbPath: databases.db.raw.name, repoDbPath: databases.repoDb.raw.name, stateRoot: join(root, ".spider"), storage: "native" },
     getEmbedder: async () => null,
-    makeModel: () => ({ complete: async () => '{"memory":[],"skills":[],"todos":[]}' }),
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+    makeModel: () => ({ complete: async () => '{"memory":[],"skills":[]}' }),
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
     curator: CURATOR_DEFAULTS,
   };
 }
@@ -54,7 +54,7 @@ it("skips an automatic shutdown drain and resumes the durable review queue in th
   const candidate = { name: "durable-review", body: finalSkillBody("durable-review") };
   expect(enqueueSkillReview(databases.repoDb, candidate)).toBe(true);
   const reviewStarted = vi.fn();
-  const learner = vi.fn(async () => '{"memory":[],"skills":[],"todos":[]}');
+  const learner = vi.fn(async () => '{"memory":[],"skills":[]}');
   const first = new OrganismWorker({ ...deps(), makeModel: () => ({ complete: learner }), skillReview: {
     reviewer: async () => { reviewStarted(); return new Promise(() => {}); },
     loadContext: () => ({ rubric: "Review reusable skills.", skills: [] }),
@@ -88,14 +88,14 @@ it("reports serialized organism work as active until the drain settles", async (
     await vi.waitFor(() => expect(modelCall).toHaveBeenCalledOnce());
     expect((worker as unknown as { blocksReload?: () => boolean }).blocksReload?.()).toBe(true);
   } finally {
-    release?.('{"memory":[],"skills":[],"todos":[]}');
+    release?.('{"memory":[],"skills":[]}');
     await drain;
   }
   expect((worker as unknown as { blocksReload?: () => boolean }).blocksReload?.()).toBe(false);
 });
 
 it("keeps the existing shutdown drain on a manual reload", async () => {
-  const learner = vi.fn(async () => '{"memory":[],"skills":[],"todos":[]}');
+  const learner = vi.fn(async () => '{"memory":[],"skills":[]}');
   const worker = new OrganismWorker({ ...deps(), makeModel: () => ({ complete: learner }) });
   workers.push(worker);
   const manual = activation(worker, () => false);

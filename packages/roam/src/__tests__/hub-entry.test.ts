@@ -686,7 +686,7 @@ it("the packaged hub preserves pending readiness and suspension when those obser
   const peer = { machineId: BOX, alias, node: process.execPath, pi: process.execPath, cli: f.cli, core: join(f.root, "hc"), globalRoot: f.root };
   writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: HUB,
     hubMachineId: HUB, peers: [peer], discoveryRoots: [], coreUnit: "fixture" }), { mode: 0o600 });
-  writeFileSync(join(f.root, "hc"), `#!${process.execPath}\nimport {appendFileSync} from 'node:fs';\nconst a=process.argv.slice(2); appendFileSync(${JSON.stringify(calls)},JSON.stringify(a)+'\\n');\nif(a[0]==='server') console.log(JSON.stringify({core:{id:'local-core'},version:'0.1.16'}));\nelse if(a[0]==='machine') console.log(JSON.stringify({machines:[{name:${JSON.stringify(alias)},id:'remote-core',state:'connected'}]}));\nelse if(a[0]==='exec') { const cmd=a.slice(a.indexOf('--')+1); if(cmd[0]==='cat') console.log(JSON.stringify({machineId:${JSON.stringify(BOX)}})); else { const op=JSON.parse(cmd.at(-1)); console.log(JSON.stringify(op.kind==='stores'?{code:0,operationId:op.id,value:{protocol:1,schema:14,machineId:${JSON.stringify(BOX)},stores:['global']}}:{code:1,operationId:op.id,reason:'fixture refusal'})); if(op.kind!=='stores')process.exitCode=1; } }\nelse process.exitCode=1;\n`, { mode: 0o700 });
+  writeFileSync(join(f.root, "hc"), `#!${process.execPath}\nimport {appendFileSync} from 'node:fs';\nconst a=process.argv.slice(2); appendFileSync(${JSON.stringify(calls)},JSON.stringify(a)+'\\n');\nif(a[0]==='server') console.log(JSON.stringify({core:{id:'local-core'},version:'0.1.16'}));\nelse if(a[0]==='machine') console.log(JSON.stringify({machines:[{name:${JSON.stringify(alias)},id:'remote-core',state:'connected'}]}));\nelse if(a[0]==='exec') { const cmd=a.slice(a.indexOf('--')+1); if(cmd[0]==='cat') console.log(JSON.stringify({machineId:${JSON.stringify(BOX)}})); else { const op=JSON.parse(cmd.at(-1)); console.log(JSON.stringify(op.kind==='stores'?{code:0,operationId:op.id,value:{protocol:1,schema:15,machineId:${JSON.stringify(BOX)},stores:['global']}}:{code:1,operationId:op.id,reason:'fixture refusal'})); if(op.kind!=='stores')process.exitCode=1; } }\nelse process.exitCode=1;\n`, { mode: 0o700 });
   const db = openDb(join(f.root, "spider.db"));
   db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES ('session-a',?,1,NULL,1)").run(BOX);
   const alert = { id: "notice-1", delivered: true, clearing: false, sessionId: "session-a", epoch: 1 };
@@ -737,7 +737,7 @@ if [ "$1" = exec ]; then
   kind=\${op#*'"kind":"'}; kind=\${kind%%'"'*}
   case "$id" in ''|*[!0-9a-f-]*) exit 2 ;; esac
   if [ "$kind" = stores ]; then
-    printf '{"code":0,"operationId":"%s","value":{"protocol":1,"schema":14,"machineId":"${BOX}","stores":["global"]}}\\n' "$id"
+    printf '{"code":0,"operationId":"%s","value":{"protocol":1,"schema":15,"machineId":"${BOX}","stores":["global"]}}\\n' "$id"
     exit 0
   fi
   printf '{"code":1,"operationId":"%s","reason":"fixture refusal"}\\n' "$id"

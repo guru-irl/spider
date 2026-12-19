@@ -4,7 +4,7 @@
 // the interface + a no-model-call default so `import` plumbing is testable and complete.
 
 export interface DigestCandidate {
-  kind: "memory" | "skill" | "todo";
+  kind: "memory" | "skill";
   category?: string; // memory category
   content: string;
   link?: string;

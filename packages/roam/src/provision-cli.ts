@@ -448,6 +448,8 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     if (paths) assertEnrollmentAlias(input.target);
     const initial = readLocalIdentity(input.root);
     if (initial.role !== "hub") throw new Error("provision-requires-hub");
+    // Enrollment probes unpinned aliases. An upgrade also replaces the pinned CLI.
+    if (initial.peerPolicySha256 !== undefined && !input.abandon) throw new Error("provision-peer-policy");
     if (input.abandon) {
       operationId = await abandonEnrollment(input.root, input.target);
       await cleanAbandonedSource(operationId);
@@ -568,6 +570,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
   async function runLocked(paths: EnrollmentPaths | undefined, hubMachineId: string, alias: string): Promise<Outcome<ProvisionResult>> {
     const config = readLocalIdentity(input.root);
     if (config.role !== "hub" || config.machineId !== hubMachineId) throw new Error("provision-requires-hub");
+    if (config.peerPolicySha256 !== undefined) throw new Error("provision-peer-policy");
     if (paths && !config.enabled) {
       const replay = await replayWhileDisabled(paths, config);
       if (replay) return replay;

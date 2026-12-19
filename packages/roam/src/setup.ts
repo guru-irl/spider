@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { assertTestConfigPath, migrate, openDb, validateRoamLayout, type Db } from "@spider/db-core";
+import { SCHEMA_VERSION, assertTestConfigPath, migrate, openDb, validateRoamLayout, type Db } from "@spider/db-core";
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from "../../../scripts/extension-shim.mjs";
 import { loadMachineIdentity } from "@spider/db-core/roam/machine";
@@ -35,7 +35,7 @@ const pendingCodes = new Set(["lock-occupied", "lock-owner-uncertain", "process-
 const setupNextSteps = {
   "setup-hc-required": "Pass --hc with the absolute path to the Herdr CLI.",
   "setup-file-unsafe": "Check file ownership, permissions, and links before retrying.",
-  "setup-db-incompatible": "Use a database compatible with Spider roaming schema 14.",
+  "setup-db-incompatible": `Use a database compatible with Spider roaming schema ${SCHEMA_VERSION}.`,
   "setup-herdr-config-mismatch": "Select the Herdr config for this Spider root and Pi agent.",
   "setup-published-state-missing": "Restore the missing setup files before retrying.",
   "setup-state-conflict": "Check the local roaming state and retry setup.",
@@ -143,7 +143,7 @@ function localState(root: string): Prepared {
 function dbLayout(db: Db, identity: MachineId | null): "fresh" | "prepared" {
   const version = Number(db.pragma("user_version"));
   if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) return "fresh";
-  if (version !== 14) throw refusal("setup-db-incompatible");
+  if (version !== SCHEMA_VERSION) throw refusal("setup-db-incompatible");
   if (identity === null) throw refusal();
   const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id?: unknown } | undefined;
   if (meta?.machine_id !== identity) throw refusal();
@@ -170,7 +170,7 @@ async function initDatabase(file: string, root: string, machineId: MachineId, ab
     try { fsyncSync(fd); } finally { closeSync(fd); }
     await syncStateDirectory(root);
   }
-  const db = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: 14 });
+  const db = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
   try {
     db.raw.transaction(() => {
       if (dbLayout(db, machineId) === "fresh") migrate(db, "global", { globalRoot: root, machineId });

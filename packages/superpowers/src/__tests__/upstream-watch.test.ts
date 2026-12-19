@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, onTestFinished } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
@@ -84,12 +84,6 @@ beforeAll(() => {
 });
 afterAll(() => { setGlobalDbPathForTests(null); });
 
-function scratchProject(): { cwd: string; sessionId: string } {
-  const cwd = testScratchPath(`uw-proj-${process.pid}-${Math.random().toString(36).slice(2)}`);
-  fs.mkdirSync(cwd, { recursive: true });
-  return { cwd, sessionId: "s-uw" };
-}
-
 function configureUpstream(
   upstreamRepo: string,
   lastReviewedCommit: string | null,
@@ -107,13 +101,6 @@ function configureUpstream(
   return gdb;
 }
 
-function watchProject(): { projectDb: ReturnType<typeof openDbAt>; sessionId: string } {
-  const { cwd, sessionId } = scratchProject();
-  const projectDb = openDbAt(path.join(cwd, "project.db"), "project");
-  migrate(projectDb, "project");
-  return { projectDb, sessionId };
-}
-
 function mirrorRoot(name: string): string {
   return testScratchPath(`uw-mirrors-${name}-${process.pid}-${Math.random().toString(36).slice(2)}`);
 }
@@ -126,9 +113,8 @@ describe("real upstream resolution", () => {
     const consumer = tempRepo();
     const consumerHead = consumer.commit("consumer main");
     const gdb = configureUpstream(upstream.dir, baseline);
-    const { projectDb, sessionId } = watchProject();
 
-    const report = await runUpstreamWatch(gdb, projectDb, sessionId, {
+    const report = await runUpstreamWatch(gdb, {
       git: realGit,
       // This reproduces the old host wiring: resolving `main` here returns the
       // consumer's own head. Correct code ignores it and resolves in the mirror.
@@ -148,9 +134,8 @@ describe("real upstream resolution", () => {
     const upstream = tempRepo();
     upstream.commit("initial");
     const gdb = configureUpstream(upstream.dir, null);
-    const { projectDb, sessionId } = watchProject();
 
-    const report = await runUpstreamWatch(gdb, projectDb, sessionId, {
+    const report = await runUpstreamWatch(gdb, {
       git: realGit,
       mirrorRoot: mirrorRoot("no-baseline"),
       packages: ["superpowers"],
@@ -165,9 +150,8 @@ describe("real upstream resolution", () => {
   it("reports fetch-failed with a reason and does not throw", async () => {
     const missing = testScratchPath(`uw-missing-${process.pid}-${Math.random().toString(36).slice(2)}`);
     const gdb = configureUpstream(missing, null);
-    const { projectDb, sessionId } = watchProject();
 
-    const report = await runUpstreamWatch(gdb, projectDb, sessionId, {
+    const report = await runUpstreamWatch(gdb, {
       git: realGit,
       mirrorRoot: mirrorRoot("fetch-failed"),
       packages: ["superpowers"],
@@ -185,8 +169,7 @@ describe("real upstream resolution", () => {
     upstream.tag("v1.0.0");
     const root = mirrorRoot("mark-tag");
     const gdb = configureUpstream(upstream.dir, null);
-    const { projectDb, sessionId } = watchProject();
-    await runUpstreamWatch(gdb, projectDb, sessionId, { git: realGit, mirrorRoot: root, packages: ["superpowers"] } as never);
+    await runUpstreamWatch(gdb, { git: realGit, mirrorRoot: root, packages: ["superpowers"] } as never);
 
     const resolved = await markReviewed(gdb, "superpowers", "v1.0.0", { git: realGit, mirrorRoot: root } as never);
 
@@ -200,8 +183,7 @@ describe("real upstream resolution", () => {
     const head = upstream.commit("release");
     const root = mirrorRoot("mark-unknown");
     const gdb = configureUpstream(upstream.dir, head);
-    const { projectDb, sessionId } = watchProject();
-    await runUpstreamWatch(gdb, projectDb, sessionId, { git: realGit, mirrorRoot: root, packages: ["superpowers"] } as never);
+    await runUpstreamWatch(gdb, { git: realGit, mirrorRoot: root, packages: ["superpowers"] } as never);
 
     await expect(markReviewed(gdb, "superpowers", "not-a-ref", { git: realGit, mirrorRoot: root } as never)).rejects.toThrow(/not-a-ref/);
     const row = gdb.prepare("SELECT last_reviewed_commit FROM upstream_refs WHERE package='superpowers'").get() as { last_reviewed_commit: string };
@@ -212,9 +194,8 @@ describe("real upstream resolution", () => {
     const upstream = tempRepo();
     const head = upstream.commit("release");
     const gdb = configureUpstream(upstream.dir, head);
-    const { projectDb, sessionId } = watchProject();
 
-    const report = await runUpstreamWatch(gdb, projectDb, sessionId, {
+    const report = await runUpstreamWatch(gdb, {
       git: realGit,
       mirrorRoot: mirrorRoot("up-to-date"),
       packages: ["superpowers"],
@@ -270,12 +251,25 @@ describe("own repository URL normalization", () => {
 });
 
 describe("seedUpstreamRefs", () => {
-  it("seeds pstack with its verified baseline and preserves saved upstream choices", () => {
-    const db = openDbAt(testScratchPath(`uw-pstack-${crypto.randomUUID()}.db`), "global");
+  it("does not seed the retired todo package as a default upstream", () => {
+    const root = fs.mkdtempSync(testScratchPath("uw-retired-"));
+    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+    const db = openDbAt(path.join(root, "global.db"), "global");
     try {
       migrate(db, "global");
       seedUpstreamRefs(db);
-      expect(db.prepare("SELECT package FROM upstream_refs").all()).toHaveLength(6);
+      expect(db.prepare("SELECT package, upstream_repo FROM upstream_refs WHERE package='todo'").get()).toBeUndefined();
+    } finally { db.close(); }
+  });
+
+  it("seeds pstack with its verified baseline and preserves saved upstream choices", () => {
+    const root = fs.mkdtempSync(testScratchPath("uw-pstack-"));
+    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+    const db = openDbAt(path.join(root, "global.db"), "global");
+    try {
+      migrate(db, "global");
+      seedUpstreamRefs(db);
+      expect(db.prepare("SELECT package FROM upstream_refs").all()).toHaveLength(5);
       expect(db.prepare("SELECT upstream_repo, upstream_ref, last_reviewed_commit FROM upstream_refs WHERE package='pstack'").get()).toEqual({
         upstream_repo: "https://github.com/michael-denyer/pstack-claude",
         upstream_ref: "main",
@@ -303,11 +297,14 @@ describe("seedUpstreamRefs", () => {
     }
   });
 
-  it("repairs only todo's legacy main ref, preserves changed refs and remains idempotent", () => {
-    const dbPath = testScratchPath(`uw-seed-${process.pid}-${Math.random().toString(36).slice(2)}.db`);
-    const db = openDbAt(dbPath, "global");
+  it("ignores retired todo refs without rewriting them or polling the mirror", async () => {
+    const root = fs.mkdtempSync(testScratchPath("uw-seed-"));
+    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+    const db = openDbAt(path.join(root, "global.db"), "global");
     try {
       migrate(db, "global");
+      db.prepare(`INSERT INTO upstream_refs (package, upstream_repo, upstream_ref, last_checked_at)
+        VALUES ('todo', 'legacy-source', 'master', 0)`).run();
       seedUpstreamRefs(db);
       const ref = (pkg: string) => (db.prepare("SELECT upstream_ref FROM upstream_refs WHERE package=?").get(pkg) as { upstream_ref: string }).upstream_ref;
       expect(ref("todo")).toBe("master");
@@ -315,7 +312,12 @@ describe("seedUpstreamRefs", () => {
       db.prepare("UPDATE upstream_refs SET upstream_ref='custom' WHERE package='memory'").run();
       seedUpstreamRefs(db);
       seedUpstreamRefs(db);
-      expect(ref("todo")).toBe("master");
+      expect(ref("todo")).toBe("main");
+      const result = await runUpstreamWatch(db, {
+        git: async () => { throw new Error("Unexpected retired mirror lookup"); },
+        mirrorRoot: root, packages: ["todo"],
+      });
+      expect(result.packages).toEqual([]);
       expect(db.prepare("SELECT upstream_repo, last_reviewed_commit FROM upstream_refs WHERE package='todo'").get()).toEqual({ upstream_repo: "local-source", last_reviewed_commit: "reviewed" });
       expect(ref("memory")).toBe("custom");
       db.prepare("UPDATE upstream_refs SET upstream_ref='release' WHERE package='todo'").run();
@@ -352,20 +354,18 @@ describe("markReviewed first-party exclusion", () => {
 describe("runUpstreamWatch", () => {
   it("ignores an existing first-party db-core row without deleting its saved state", async () => {
     const gdb = openDbAt(testScratchPath(`uw-legacy-self-${process.pid}-${Math.random().toString(36).slice(2)}.db`), "global");
-    const { projectDb, sessionId } = watchProject();
     const root = mirrorRoot("legacy-self");
     try {
       migrate(gdb, "global");
       gdb.prepare(`INSERT INTO upstream_refs (package, upstream_repo, upstream_ref, last_reviewed_commit, last_checked_at)
         VALUES ('db-core', ?, 'main', 'saved-review', 123)`).run(ownRepository());
-      const report = await runUpstreamWatch(gdb, projectDb, sessionId, {
+      const report = await runUpstreamWatch(gdb, {
         git: async () => { throw new Error("The consumer repository must never be fetched"); },
         mirrorRoot: root,
         packages: ["db-core"],
       });
       expect(report.packages).toEqual([]);
-      expect(report.todosAdded).toBe(0);
-      const unfilteredReport = await runUpstreamWatch(gdb, projectDb, sessionId, {
+      const unfilteredReport = await runUpstreamWatch(gdb, {
         git: async () => { throw new Error("Fixture upstreams are offline"); },
         mirrorRoot: root,
       });
@@ -375,42 +375,28 @@ describe("runUpstreamWatch", () => {
       expect(gdb.prepare("SELECT last_reviewed_commit, last_checked_at FROM upstream_refs WHERE package='db-core'").get())
         .toEqual({ last_reviewed_commit: "saved-review", last_checked_at: 123 });
     } finally {
-      projectDb.close();
       gdb.close();
     }
   });
 
-  it("seeds refs, records candidates as todos, updates last_checked_at, and de-dupes on re-run", async () => {
+  it("returns findings on every check without creating work", async () => {
     const r = tempRepo();
     const base = r.commit("base");
     r.commit("feat: alpha");
     r.commit("fix: beta");
 
     const gdb = configureUpstream(r.dir, base);
-    const { cwd, sessionId } = scratchProject();
-    const pdb = openDbAt(path.join(cwd, "project.db"), "project");
-    migrate(pdb, "project");
-
-    const deps = { git: realGit, mirrorRoot: mirrorRoot("todos"), packages: ["superpowers"] };
-    const rep1 = await runUpstreamWatch(gdb, pdb, sessionId, deps);
+    const deps = { git: realGit, mirrorRoot: mirrorRoot("findings"), packages: ["superpowers"] };
+    const rep1 = await runUpstreamWatch(gdb, deps);
     const sp = rep1.packages.find((p) => p.package === "superpowers")!;
     expect(sp.candidates.map((c) => c.subject)).toEqual(["feat: alpha", "fix: beta"]);
-    expect(rep1.todosAdded).toBe(2);
-
-    const todoCount = (): number =>
-      (pdb.prepare("SELECT COUNT(*) AS c FROM todos WHERE text LIKE 'upstream-watch(superpowers):%'").get() as { c: number }).c;
-    expect(todoCount()).toBe(2);
-
-    // FTS was synced too (upstream-watch todos are searchable).
-    const ftsCount = (pdb.prepare("SELECT COUNT(*) AS c FROM todos_fts WHERE text LIKE 'upstream-watch(superpowers):%'").get() as { c: number }).c;
-    expect(ftsCount).toBe(2);
+    expect(rep1).not.toHaveProperty("todosAdded");
 
     const checked = (gdb.prepare("SELECT last_checked_at FROM upstream_refs WHERE package='superpowers'").get() as { last_checked_at: number }).last_checked_at;
     expect(checked).toBeGreaterThan(0);
 
-    const rep2 = await runUpstreamWatch(gdb, pdb, sessionId, deps);
-    expect(rep2.todosAdded).toBe(0);
-    expect(todoCount()).toBe(2);
+    const rep2 = await runUpstreamWatch(gdb, deps);
+    expect(rep2.packages).toEqual(rep1.packages);
   });
 });
 
@@ -424,7 +410,6 @@ describe("runUpstreamWatch concurrency", () => {
     const input = [...DEFAULT_UPSTREAM_REFS.map((ref) => ref.package), "fixture-extra"];
     // Exercise a different SQLite scan plan instead of mirroring the production query.
     gdb.pragma("reverse_unordered_selects = ON");
-    const { projectDb, sessionId } = watchProject();
     const gates = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
     const started: string[] = [];
     let active = 0;
@@ -446,7 +431,7 @@ describe("runUpstreamWatch concurrency", () => {
       if (args[0] === "log") return `${pkg}-commit\x1ffeat: ${pkg}`;
       return "";
     };
-    const pending = runUpstreamWatch(gdb, projectDb, sessionId, { git, mirrorRoot: mirrorRoot("barriers") });
+    const pending = runUpstreamWatch(gdb, { git, mirrorRoot: mirrorRoot("barriers") });
     try {
       // One event-loop turn drains setup promises. No gate can finish until released.
       await setImmediate();
@@ -468,9 +453,7 @@ describe("runUpstreamWatch concurrency", () => {
       expect(report.packages[3].state).toBe("fetch-failed");
       expect(report.packages[3].reason).toContain("60000ms");
       expect(report.packages.filter((result) => result.state === "candidates")).toHaveLength(input.length - 1);
-      expect(report.todosAdded).toBe(input.length - 1);
-      const todos = projectDb.prepare("SELECT text FROM todos ORDER BY seq").all() as Array<{ text: string }>;
-      expect(todos.map((todo) => todo.text.match(/^upstream-watch\(([^)]+)\)/)![1])).toEqual(input.filter((_, index) => index !== 3));
+      expect(report.packages.flatMap(p => p.candidates.map(c => c.package))).toEqual(input.filter((_, index) => index !== 3));
     } finally {
       releasing = true;
       for (const gate of gates.values()) gate.resolve();
@@ -486,9 +469,8 @@ describe("runUpstreamWatch resilience", () => {
     const upstream = tempRepo();
     upstream.commit("head");
     const gdb = configureUpstream(upstream.dir, "deadbeef");
-    const { projectDb, sessionId } = watchProject();
 
-    const report = await runUpstreamWatch(gdb, projectDb, sessionId, {
+    const report = await runUpstreamWatch(gdb, {
       git: realGit,
       mirrorRoot: mirrorRoot("unreachable-baseline"),
       packages: ["superpowers"],
@@ -497,7 +479,6 @@ describe("runUpstreamWatch resilience", () => {
     expect(result.state).toBe("unreachable");
     expect(result.reason).toBeTruthy();
     expect(result.candidates).toEqual([]);
-    expect(report.todosAdded).toBe(0);
   });
 
   it("supplies bounded non-interactive options when a local remote requests credentials", async () => {
@@ -522,10 +503,9 @@ describe("runUpstreamWatch resilience", () => {
       });
     };
     const gdb = configureUpstream("credentialfixture::credential-required", null);
-    const { projectDb, sessionId } = watchProject();
 
     const started = Date.now();
-    const report = await runUpstreamWatch(gdb, projectDb, sessionId, {
+    const report = await runUpstreamWatch(gdb, {
       git,
       mirrorRoot: mirrorRoot("credential-failure"),
       packages: ["superpowers"],
@@ -554,7 +534,6 @@ describe("runUpstreamWatch resilience", () => {
            last_checked_at=0, notes=NULL
        WHERE package='memory'`,
     ).run({ repo: memory.dir });
-    const { projectDb, sessionId } = watchProject();
     const git: GitRunner = async (repo, args, options) => {
       if (repo.endsWith(encodeURIComponent("superpowers")) && args[0] === "fetch") {
         throw Object.assign(new Error("git process was terminated"), { code: "ETIMEDOUT", killed: true });
@@ -562,7 +541,7 @@ describe("runUpstreamWatch resilience", () => {
       return realGit(repo, args, options);
     };
 
-    const report = await runUpstreamWatch(gdb, projectDb, sessionId, {
+    const report = await runUpstreamWatch(gdb, {
       git,
       mirrorRoot: mirrorRoot("timeout-continues"),
       packages: ["superpowers", "memory"],

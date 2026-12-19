@@ -3,7 +3,7 @@ import { expect, test, vi } from 'vitest';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdir, writeFile, readFile, copyFile, access, cp } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { setupHerdr, standardHerdrConfigPath } from '../../../herdr/src/setup/installer.js';
 import { SSH_DESCRIPTOR_ENV } from '../../../herdr/src/ssh/shim.js';
@@ -73,12 +73,16 @@ async function twoSessions(mode: 'fake' | 'hc') {
       execFileSync('git', ['init', '-q', join(h.root, index ? 'second-repo' : 'first-repo')]);
       const cwd = join(h.root, index ? 'second-repo' : 'first-repo');
       const dbPath = join(h.root, `runs-${index}.db`), globalPath = join(h.root, `global-${index}.db`);
-      openDbAt(dbPath, 'worktree').close(); openDbAt(globalPath, 'global').close();
+      const fixtureRunDb = openDbAt(dbPath, 'worktree');
+      installLedgerSchema(fixtureRunDb); installLedgerReviewSchema(fixtureRunDb);
+      fixtureRunDb.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+      for (const id of [`ssh-session-${index}`]) fixtureRunDb.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(id, 1);
+      fixtureRunDb.close(); openDbAt(globalPath, 'global').close();
       const hooks = new Map<string, Function[]>(), errors: unknown[] = [];
       const pi = { on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; }, registerTool() {}, sendMessage() {} };
       const ctx = { cwd, mode: 'rpc', hasUI: false, ui: { notify() {} }, sessionManager: { getSessionId: () => `ssh-session-${index}`, getSessionFile: () => undefined } };
       const mount = mountHerdr(pi as never, { packageRoot: h.root, actionContext: () => ({}), reportError: error => errors.push(error),
-        views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+        views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
         dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
           readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
       mounts.push(mount);

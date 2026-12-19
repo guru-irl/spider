@@ -10,6 +10,7 @@ import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
 import { writeLocal } from "../roam/local-state";
 import { verifyStoreLink } from "../roam/store-links";
+import { LedgerUpgradeHold } from "../roam/upgrade-state";
 import { registerLinkedFolder, repoKey, worktreeKey } from "./fixtures/store-links";
 import { SCHEMA_VERSION } from "../migrate";
 import { scratchDbPath, cleanupScratch } from "../testutil";
@@ -79,18 +80,16 @@ describe("projects registry", () => {
     } finally { snapshot.close(); }
   });
 
-  it("writes to the registry replaced by rename and keeps the old holder readable", () => {
+  it("writes to a new registry at the same path and keeps the old holder readable", () => {
     const old = openGlobal();
     const file = old.raw.name;
     insertBinding(old, "old");
-    const source = scratchDbPath("registry-replacement-source");
-    const replacement = scratchDbPath("registry-replacement");
-    const fresh = openDbAt(source, "global");
+    old.pragma("wal_checkpoint(TRUNCATE)");
+    for (const suffix of ["-wal", "-shm"]) rmSync(file + suffix, { force: true });
+    renameSync(file, `${file}.original`);
+    const fresh = openDbAt(file, "global");
     insertBinding(fresh, "replacement");
     fresh.close();
-    copyFileSync(source, replacement);
-    for (const suffix of ["-wal", "-shm"]) rmSync(file + suffix, { force: true });
-    renameSync(replacement, file);
     const current = openGlobal();
     insertBinding(current, "new");
     const snapshot = openGlobalReadOnly()!;
@@ -915,7 +914,8 @@ it("keeps native paths usable when strict store proof fails after a replacement"
   const after = resolveProject(cwd);
   expect(after).toMatchObject({ storage: "native", dbPath: before.dbPath, repoDbPath: before.repoDbPath, repoKey: join(cwd, ".git") });
   expect(after.storeKeys).toBeUndefined();
-  const handle = openRepo(after);
+  expect(() => openRepo(after)).toThrow(LedgerUpgradeHold);
+  const handle = openRepoReadOnly(after)!;
   try { expect(handle.raw.name).toBe(repo.file); } finally { handle.close(); }
 });
 

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "sessionId": "planner",
   "generation": "fixture-generation",
   "revision": 1,
@@ -16,7 +16,7 @@
     "rows": [{ "id": "empty-run", "ownerSessionId": "planner", "name": "", "status": "running", "childMode": "print", "canSteer": false, "startedAt": 1000, "finishedAt": null, "viewer": null, "result": null }],
     "total": 1, "truncated": false
   },
-  "todos": { "rows": [], "total": 0, "truncated": false },
+  "ledger": { "ready": true, "active": 0, "paused": 0, "ended": 0, "due": 0, "review": 0, "total": 0, "staleReport": false, "rows": [], "truncated": false },
   "triggers": [],
   "pace": { "scope": "shared", "used": null, "budget": null, "projected": null, "remaining": null, "periodStart": null, "periodEnd": null, "updatedAt": null, "unavailableReason": "fixture" },
   "approvals": [],

@@ -120,7 +120,7 @@ it("keeps an active attempt and its artifact proof unchanged when normalizing th
   const active = {
     id: "batch-1", key: "global" as const, after: 12, targetBytes: 1,
     batch: { file: "fixture-batch", byteLength: 80, sha256: "a".repeat(64),
-      header: { protocol: 1 as const, schema: 14 as const, batchId: "batch-1", senderMachine: machine,
+      header: { protocol: 1 as const, schema: 15 as const, batchId: "batch-1", senderMachine: machine,
         senderStream: "stream-1", storeKey: "global" as const, after: 12, through: 13, count: 1 } },
     exported: { batchId: "batch-1", digest: "b".repeat(64) },
   };

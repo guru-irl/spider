@@ -309,13 +309,13 @@ export async function prepareRoamingFixture(suite: Suite, input: { hubCoreWrappe
         const db = openDbReadOnly(join(boxRoot, 'spider.db'));
         if (!db) throw new Error('box database was not initialized');
         try {
-          expect(db.pragma('user_version')).toBe(14);
+          expect(db.pragma('user_version')).toBe(15);
           expect(db.prepare('SELECT machine_id, store_key, capture_enabled FROM roam_meta WHERE id=1').get()).toEqual({ machine_id: boxId, store_key: null, capture_enabled: 0 });
           expect(db.prepare('SELECT state FROM session_homes').all()).toEqual([]);
         } finally { db.close(); }
         const generation = await hubGeneration();
         expect(generation).toEqual(previous);
-        await suite.evidence('roam-setup-after-provision.json', { generation, hubConfig, boxConfig, hubRoutes, boxRoutes, databaseVersion: 14 });
+        await suite.evidence('roam-setup-after-provision.json', { generation, hubConfig, boxConfig, hubRoutes, boxRoutes, databaseVersion: 15 });
         // Ordinary Pi settings disable network consumers. Do not copy roaming or Herdr settings.
         const ordinary = JSON.parse(await readFile(join(hubRoot, 'config.json'), 'utf8'));
         const keys = ['organism.enabled', 'subagents.keepCacheWarm', 'usage.counter.poll', 'memory.reviewer.enabled',

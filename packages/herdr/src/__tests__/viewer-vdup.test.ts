@@ -10,10 +10,10 @@ const sessionId = 'viewer-owner' as SessionFeed['sessionId'];
 const generation = 'viewer-generation' as SessionFeed['generation'];
 function feed(): SessionFeed {
   return {
-    version: 1, sessionId, generation, revision: 1, updatedAt: Date.now(), lifecycle: 'live', placement: null,
+    version: 2, sessionId, generation, revision: 1, updatedAt: Date.now(), lifecycle: 'live', placement: null,
     owner: { sessionId, generation, terminal: { coreId: 'fixture' as CoreId, terminalId: 'owner' as TerminalId, address: 'owner' as TerminalAddress, socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: null },
     status: { native: 'working', effective: 'working', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     approvals: [], notifications: [], errors: [],
     ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' },

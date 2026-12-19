@@ -4,12 +4,19 @@ import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { seedSession } from "@spider/db-core/roam/seed";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
+import { canonicalScopedJson, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { upgradeDiagnostic } from "@spider/db-core/roam/upgrade-diagnostic";
+import { describeSeed } from "@spider/db-core/roam/upgrade-readback";
+import { assertLedgerReady, putRoot, readUpgrade, saveAck, saveBinding, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import type { Sha } from "@spider/db-core/roam/upgrade-contracts";
+import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { mapRepository } from "@spider/db-core/roam/repo-map";
 import { readStoreLink } from "@spider/db-core/roam/store-links";
 import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
 import { openJournal } from "../journal";
-import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
 import type { DiagnosticStore, LoadedConsumer } from "../diagnostics";
 import type { PresenceBuild, PresenceRecord } from "@spider/herdr/sessions/presence";
 import type { ProcessProbe } from "@spider/herdr/sessions/lease";
@@ -29,7 +36,7 @@ const config = (changes: Partial<RoamConfig> = {}): RoamConfig => ({ enabled: fa
   hubMachineId: HUB, peers: [peer], discoveryRoots: [], coreUnit: "core", syncMs: 120_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom(), ...changes });
 function presence(changes: Partial<PresenceRecord> = {}): PresenceRecord {
   return { version: 1, pid: 101, startIdentity: "start-101", sessionFile: null, sessionId: "session-1" as PresenceRecord["sessionId"], sessionName: null,
-    kind: "top-level", mode: "interactive", hcAddress: null, extensionArguments: [], build: target, capabilities: { roamSchema: 14 }, ...changes };
+    kind: "top-level", mode: "interactive", hcAddress: null, extensionArguments: [], build: target, capabilities: { roamSchema: 15 }, ...changes };
 }
 function ports() {
   const records = new Map<string, PresenceRecord[]>([[HUB, []], [BOX, []]]);
@@ -61,6 +68,73 @@ const roots: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+it.each(["old repo", "missing zero"] as const)("local doctor explains %s without modifying stores", async scenario => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("upgrade-doctor")), "upgrade-doctor-"));
+  roots.push(root);
+  vi.stubEnv("HOME", root);
+  const global = openDb(join(root, "spider.db"));
+  migrate(global, "global", { machineId: HUB, globalRoot: root });
+  const common = join(root, "git"), file = scenario === "old repo" ? join(common, "spider", "repo.db") : join(root, "project.db");
+  mkdirSync(dirname(file), { recursive: true });
+  const db = openDb(file);
+  if (scenario === "old repo") {
+    db.exec(V13.repo);
+    db.exec("DROP TABLE IF EXISTS memory_fts");
+    addRoamSchema(db, "repo", BOX);
+    db.exec("PRAGMA user_version=14");
+  } else {
+    migrate(db, "worktree", { machineId: BOX, globalRoot: root });
+    const key = "worktree:fixture:workspace", digest = "a".repeat(64) as Sha;
+    db.prepare("UPDATE roam_meta SET store_key=?, capture_enabled=1").run(key);
+    db.exec(`INSERT INTO sessions(id,started_at) VALUES ('released',1),('parent',1);
+      INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('released',1,'active');
+      INSERT INTO roam_ledger_upgrade VALUES ('["root","worktree:fixture:other","damaged"]','{}')`);
+    const initial = readUpgrade(db);
+    const home = { key, machine: BOX, instance: initial.instance, stream: initial.stream!, through: 0, digest } as const;
+    const origin = { project: key, root: "released", input: digest, home, epoch: 1, history: { count: 1, sha256: digest } };
+    const range = { after: 0, through: 0, ids: [] };
+    const value = describeSeed(db, { ...origin, kind: "home", rows: [] }, range);
+    const ready = { kind: "home", value, mapping: [] } as const;
+    const pending = { ...origin, root: "parent" };
+    const expected = describeSeed(db, { ...pending, kind: "home", rows: [] }, range);
+    const waiting = { kind: "waiting", origin: pending, expected: null } as const;
+    const roots = createHash("sha256").update(canonicalScopedJson([waiting, ready])).digest("hex");
+    db.raw.transaction(() => {
+      db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson({ ...initial, key,
+        kind: "upgrade", release: digest, manifest: digest, backup: digest, inventory: digest, roots,
+        cut: home, dispositions: [] }), '["store"]');
+      saveBinding(db, { generation: digest, hub: BOX });
+      putRoot(db, key, origin.root, ready);
+      saveRelease(db, key, { root: origin.root, result: value.result, generation: digest, tip: origin.history, receipts: digest });
+      putRoot(db, key, pending.root, { ...waiting, expected });
+    }).immediate();
+    const unverified = openDiagnosticSnapshot(file)!;
+    try { expect(upgradeDiagnostic(unverified, origin.root, file)).toMatchObject([{ code: "ledger-held" }]); }
+    finally { unverified.close(); }
+    db.raw.transaction(() => saveAck(db, { receiver: readScopedStoreIdentity(db), generation: digest, manifest: digest,
+      cuts: [home], entries: [{ kind: "verified", root: origin.root, result: value.result, rows: value.rows }] })).immediate();
+    expect(() => assertLedgerReady(db, key, origin.root)).not.toThrow();
+    const snapshot = openDiagnosticSnapshot(file)!;
+    try {
+      expect(upgradeDiagnostic(snapshot, origin.root, global.raw.name)).toMatchObject([{ code: "proof-unavailable" }]);
+      expect(upgradeDiagnostic(snapshot, origin.root, file)).toEqual([]);
+      expect(() => assertLedgerReady(snapshot, key, origin.root)).toThrow(/migration required/i);
+    } finally { snapshot.close(); }
+  }
+  global.prepare("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)")
+    .run("fixture", root, scenario === "old repo" ? join(root, "missing.db") : file, scenario === "old repo" ? common : null);
+  db.close(); global.close();
+  const before = readFileSync(file);
+  const result = await runLocalDoctor({ root });
+  const holds = result.diagnostics.filter(row => row.repairCommand === "spider roam doctor");
+  expect(holds.some(row => scenario === "old repo" ? /legacy|migration/i.test(row.reason)
+    : /parent/i.test(row.reason) && /zero/i.test(row.reason))).toBe(true);
+  if (scenario === "missing zero") expect(holds.some(row => /damaged.*proof/i.test(row.reason))).toBe(true);
+  expect(holds.some(row => /session released/.test(row.reason))).toBe(false);
+  expect(holds.map(row => row.reason).join(" ")).not.toMatch(/private todo text|unreadable private proof|\/private\/path|[\u0000-\u001f]/);
+  expect(readFileSync(file)).toEqual(before);
 });
 
 async function guard() {
@@ -141,7 +215,7 @@ it("reports the actual loaded build for compatible live pi and usage consumers",
   const consumers: LoadedConsumer[] = [];
   const rows = await diagnostics.doctorLocal(config(), p, consumers);
   expect(consumers).toEqual([expect.objectContaining({ kind: "pi", pid: 101,
-    build: `${target.sha}@${target.builtAt} v${target.version}`, roamSchema: 14 }),
+    build: `${target.sha}@${target.builtAt} v${target.version}`, roamSchema: 15 }),
     expect.objectContaining({ kind: "usage", pid: 201, build: `${target.sha}@${target.builtAt}`, roamSchema: null })]);
   expect(rows.some(row => row.severity === "block")).toBe(false);
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
@@ -262,10 +336,8 @@ it("a non-roamable store is informational while roaming is disabled", async () =
   roots.push(root);
   const db = openDb(join(root, "project.db"));
   try {
-    db.exec(V13.worktree);
-    db.raw.pragma("user_version = 13");
-    db.exec("INSERT INTO todos(id,session_id,seq,text,created_at) VALUES (17,'session-a',1,'first',1), (29,'session-a',1,'second',1)");
     migrate(db, "worktree", { machineId: HUB, globalRoot: root });
+    db.exec("UPDATE roam_meta SET roamable=0,problem='replica identity requires review'");
     const p = ports();
     p.storeFixtures.push({ key: "worktree:fixture:workspace", scope: "worktree", db });
     const before = db.prepare("SELECT roamable, problem, capture_enabled FROM roam_meta").get();
@@ -273,10 +345,8 @@ it("a non-roamable store is informational while roaming is disabled", async () =
     const issue = rows.find(row => /not roamable/i.test(row.reason));
     expect(issue?.severity).toBe("warning");
     expect(issue?.reason).toMatch(/information|disabled/i);
-    expect(issue?.reason).toContain("17");
-    expect(issue?.reason).toContain("29");
+    expect(issue?.reason).toContain("replica identity requires review");
     expect(db.prepare("SELECT roamable, problem, capture_enabled FROM roam_meta").get()).toEqual(before);
-    expect(db.prepare("SELECT id, seq, text FROM todos ORDER BY id").all()).toEqual([{ id: 17, seq: 1, text: "first" }, { id: 29, seq: 1, text: "second" }]);
     const enabled = await (await doctor())(config({ enabled: true }), p);
     expect(enabled.some(row => row.severity === "block" && /not roamable/i.test(row.reason))).toBe(true);
   } finally { db.close(); }
@@ -395,7 +465,7 @@ it("status reports unknown observations and backlog instead of inventing a healt
   } finally { global.close(); worktree.close(); }
 }, 5000);
 
-it("local doctor reports a registered duplicate store when enabled without touching data", async () => {
+it("local doctor reports a registered blocked store when enabled without touching data", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-cli-duplicate")), "roam-cli-duplicate-"));
   roots.push(root);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
@@ -404,10 +474,8 @@ it("local doctor reports a registered duplicate store when enabled without touch
   const global = openDb(join(root, "spider.db")), project = openDb(join(root, "project.db"));
   try {
     migrate(global, "global", { machineId: HUB, globalRoot: root });
-    project.exec(V13.worktree);
-    project.raw.pragma("user_version = 13");
-    project.exec("INSERT INTO todos(id,session_id,seq,text,created_at) VALUES (17,'session-a',1,'first',1), (29,'session-a',1,'second',1)");
     migrate(project, "worktree", { machineId: HUB, globalRoot: root });
+    project.exec("UPDATE roam_meta SET roamable=0,problem='replica identity requires review'");
     global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
       .run("fixture-project", root, project.raw.name);
     const files = [global.raw.name, `${global.raw.name}-wal`, `${global.raw.name}-shm`, project.raw.name, `${project.raw.name}-wal`, `${project.raw.name}-shm`];
@@ -417,7 +485,7 @@ it("local doctor reports a registered duplicate store when enabled without touch
     const exit = await main(["roam", "doctor"], { out: text => out.push(text), err: text => err.push(text) });
     expect(exit).toBe(1);
     expect(out.join("")).toMatch(/store.*not roamable/i);
-    expect(out.join("")).toContain("17,29");
+    expect(out.join("")).toContain("replica identity requires review");
     expect(out.join("")).not.toContain("first");
     expect(err).toEqual([]);
     expect(hashes()).toEqual(before);

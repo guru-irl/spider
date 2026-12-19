@@ -7,7 +7,7 @@ import { mkdir, cp, writeFile, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { execFileSync } from 'node:child_process';
-import { openGlobal, setGlobalDbPathForTests, type Db } from '@spider/db-core';
+import { installLedgerSchema, openGlobal, setGlobalDbPathForTests, type Db, installLedgerReviewSchema } from '@spider/db-core';
 import { cleanupScratch } from '@spider/db-core/testutil';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { createMemoryViewerHarness } from '../../../herdr/src/__tests__/viewer-memory-hc.fixture.js';
@@ -87,19 +87,26 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', endingOwner = false, inProc
   execFileSync('git', ['init', '-q', h.directories.local]);
   setGlobalDbPathForTests(join(h.directories.global, 'global.db')); const global = openGlobal();
   const opened = openSessionRunDb(h.directories.local, h.owner!.sessionId); const store = new RunStore(opened.db);
+  installLedgerSchema(opened.db); installLedgerReviewSchema(opened.db);
+  opened.db.prepare('UPDATE roam_meta SET store_key=coalesce(store_key, ?)').run('worktree:fixture:main');
+  const seedSession = (id: string) => {
+    opened.db.prepare('INSERT OR IGNORE INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(id, 1);
+    opened.db.prepare('UPDATE sessions SET origin_machine=(SELECT machine_id FROM roam_meta) WHERE id=? AND parent_session_id IS NULL').run(id);
+  };
+  seedSession(h.owner!.sessionId);
   const hooks = new Map<string, Set<Function>>(); const errors: unknown[] = [];
   const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); },
     getSessionName() { return undefined; }, registerTool() {}, registerShortcut() {}, sendMessage() {} };
   const ctx = { cwd: h.directories.local, mode: 'rpc', hasUI: false, isIdle: () => true,
     sessionManager: { getSessionId: () => h.owner!.sessionId, getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
   const mount = mountHerdr(pi as never, { packageRoot: h.root, reportError: error => errors.push(error),
-    views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+    views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
     actionContext: () => ({ db: opened.db, globalDb: global, sessionId: h.owner!.sessionId, pi }) });
   const emit = async (name: string, event = {}) => { for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx); };
   await emit('session_start');
   const feed = JSON.parse(await readFile(join(h.directories.global, 'herdr/sessions', h.owner!.sessionId, 'session.json'), 'utf8'));
   const ipc = createSessionIpcClient({ version: 1, sessionId: feed.sessionId, generation: feed.generation, ...feed.ipc });
-  return { h, mount, store, ipc, errors, emit, feed, endOwner, async close() { ipc.dispose(); await emit('session_shutdown', { reason: 'quit' }); await mount.dispose(); opened.db.close(); global.close(); await cli.dispose(); await h.close(); expect(await h.remainingOwnedResources()).toEqual([]); } };
+  return { h, mount, store, ipc, errors, emit, feed, endOwner, seedSession, async close() { ipc.dispose(); await emit('session_shutdown', { reason: 'quit' }); await mount.dispose(); opened.db.close(); global.close(); await cli.dispose(); await h.close(); expect(await h.remainingOwnedResources()).toEqual([]); } };
 }
 
 test('production subscriptions close both read-only binding handles at unsubscribe and owner shutdown', async () => {
@@ -159,7 +166,8 @@ test.each(['new', 'resume', 'fork'] as const)('a viewer of an owner replaced by 
   try {
     await expect.poll(() => text, { timeout: 3000 }).toContain('[running');
     await f.emit('session_shutdown', { reason });
-    f.h.owner = { ...f.h.owner!, sessionId: randomUUID() as typeof oldSession }; await f.emit('session_start');
+    f.h.owner = { ...f.h.owner!, sessionId: randomUUID() as typeof oldSession };
+    f.seedSession(f.h.owner.sessionId); await f.emit('session_start');
     expect(await feeds.read()).toMatchObject({ lifecycle: 'closed', closeReason: 'replaced' });
     changed();
     await expect.poll(() => text, { timeout: 3000 }).toContain('Owning session changed. Saved log is read-only.');

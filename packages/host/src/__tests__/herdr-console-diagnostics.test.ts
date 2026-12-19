@@ -31,7 +31,7 @@ it('logs a remote connectivity warning once and keeps the original diagnostic', 
   const hooks = new Map<string, Function[]>(), recorded: unknown[] = [], warnings: unknown[] = [];
   const pi = { on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; }, registerTool() {}, registerShortcut() {}, sendMessage() {} };
   const mount = mountHerdr(pi as never, { packageRoot: process.cwd(), admitted: () => false, reportError: (error: unknown) => recorded.push(error),
-    views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } } as never);
+    views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } } as never);
   const context = { cwd: process.cwd(), hasUI: true, mode: 'tui', ui: { notify: (...args: unknown[]) => warnings.push(args) },
     sessionManager: { getSessionId: () => 'session' } };
   installFixtureWarningFooter(context);
@@ -54,7 +54,7 @@ it('writes cleanup diagnostics to stderr in print mode', async () => {
   const hooks = new Map<string, Function[]>();
   const pi = { on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; }, registerTool() {}, registerShortcut() {}, sendMessage() {} };
   const mount = mountHerdr(pi as never, { packageRoot: process.cwd(), admitted: () => false,
-    views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } } as never);
+    views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } } as never);
   const context = { cwd: process.cwd(), hasUI: false, mode: 'print', ui: { notify: vi.fn() }, sessionManager: { getSessionId: () => 'print-session' } };
   try {
     await hooks.get('session_start')![0]({ reason: 'startup' }, context);
@@ -72,7 +72,7 @@ it.each(['tui', 'rpc'] as const)('routes console diagnostics in %s mode', async 
   await f.emit('session_shutdown', { reason: 'reload' }); await f.mount.dispose();
   const mount = mountHerdr(f.pi as never, { packageRoot: f.h.root, readConfig: async () => f.config as never,
     actionContext: () => ({}),
-    views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
+    views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(f.db.raw.name, 'worktree'), dbPath: f.db.raw.name }),
       openApprovalDbs: () => ({ global: openDbAt(f.globalDb.raw.name, 'global'), repo: null }),
       readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),

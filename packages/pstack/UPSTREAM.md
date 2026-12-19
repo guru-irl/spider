@@ -67,4 +67,10 @@ Status: **kept** means byte-identical to upstream, **changed** means adapted in 
 | `ketchup/SKILL.md` | changed | Pi command names; charts rendered with a script instead of an unshipped command; file paths when chat cannot show media. |
 | `ketchup-video/SKILL.md` | changed | Pi command names; video written under git-ignored `.spider/scratch/`; file path when chat cannot show video. |
 
-Files added by spider, with no upstream counterpart: `package.json`, `README.md`, `UPSTREAM.md`, `src/__tests__/*`. `LICENSE` is upstream's, verbatim.
+## Spider originals
+
+| Skill file | Status | Purpose |
+|---|---|---|
+| `status-report/SKILL.md` | original | Draft a report from the parent’s Ledger snapshot. |
+
+Other files added by spider, with no upstream counterpart: `package.json`, `README.md`, `UPSTREAM.md`, `src/__tests__/*`. `LICENSE` is upstream's, verbatim.

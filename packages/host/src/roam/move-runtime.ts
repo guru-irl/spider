@@ -1,3 +1,4 @@
+import { dispatchPeers } from "@spider/roam/peer-policy";
 import { MoveCompositionError, parseMoveFailure } from "@spider/roam/move-failure";
 import { checkoutName, resolveMoveCheckout, type MoveCheckout } from "@spider/roam/move-checkout";
 import { readHostingWarnings } from "@spider/roam/hosting-warning";
@@ -230,7 +231,7 @@ export async function createHostMoveBindings(input: HostMoveInput): Promise<Host
   const evidenceCall = async <T>(kind: string, operation: Operation): Promise<T | null> => {
     const observed = kind === "move-workspace-map" || kind === "move-owner-observation" || kind === "move-ready-target";
     const targetMachine = observed ? String(operation.args.destinationMachine) : config.hubMachineId;
-    const hub = config.peers.find(peer => peer.machineId === targetMachine);
+    const hub = dispatchPeers(config).find(peer => peer.machineId === targetMachine);
     if (!hub) throw new Error("hub-authority-unavailable");
     const request = { ...operation, machineId: targetMachine, kind, args: { ...operation.args, sourceMachine: config.hubMachineId, requesterMachine: config.machineId, ...(observed ? {} : { authorityOperation: operation as unknown as JsonObject }) } };
     const bytes = await transport.exec(await transport.resolve(hub), ["roam", "agent", JSON.stringify(request)], { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes });

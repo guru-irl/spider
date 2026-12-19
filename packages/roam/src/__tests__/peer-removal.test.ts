@@ -324,7 +324,7 @@ it("returns remove-pending for unreadable evidence and for a busy configuration 
   f.db.pragma("user_version = 13");
   expect((await remove(peer)).result).toMatchObject({ code: 3, reason: "remove-pending", operationId: REMOVE });
   expect(state(f)).toEqual(before);
-  f.db.pragma("user_version = 14");
+  f.db.pragma("user_version = 15");
   await withProvisionConfiguration(f.root, async () => {
     expect((await remove(peer)).result).toMatchObject({ code: 3, reason: "remove-pending", operationId: REMOVE });
   });

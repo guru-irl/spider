@@ -1,7 +1,11 @@
+import { SCHEMA_VERSION } from "../schema-version";
 import type { Db } from "../db";
 import { isSessionRowEntity, SESSION_ROW_ENTITIES, SESSION_ROW_KEYS, sessionRowKeyIndex } from "../session-row-keys";
-import { DESCRIPTORS } from "./descriptors";
-import { GENERATED_SESSION_ROW_TRIGGERS, GENERATED_TRIGGERS, type GeneratedTrigger } from "./generated";
+import { DESCRIPTORS, ordinaryDescriptors } from "./descriptors";
+import type { GeneratedTrigger } from "./generated";
+import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "./generated-v15";
+import { worktreeTriggers, checkLedger } from "./ledger-layout";
+import { hasRetiredStorageV15 } from "./ledger-retired";
 import { isRoamUuid, storeScope } from "./codec";
 import { FENCE_MACHINE, FENCE_STREAM } from "./apply";
 import type { MachineId, Scope, StoreKey } from "./types";
@@ -118,7 +122,7 @@ function requireIndex(db: Db, table: string, name: string, expected: readonly st
 function triggerSql(trigger: GeneratedTrigger): readonly [string, string] {
   return [trigger.name, trigger.sql.trim().replace(/;$/, "")];
 }
-const OPTIONAL_SESSION_ROW_SQL = new Map(GENERATED_SESSION_ROW_TRIGGERS.map(triggerSql));
+const OPTIONAL_SESSION_ROW_SQL = new Map(GENERATED_V15_SESSION_ROW_TRIGGERS.map(triggerSql));
 
 /** The exact installed group is the activation marker, not a separate flag. */
 export function sessionRowsActive(db: Db): boolean {
@@ -129,13 +133,18 @@ export function sessionRowsActive(db: Db): boolean {
 
 type LayoutStatus = { captureSafe: boolean; diagnostic: string | null };
 
-/** Validate replicated data on open without repairing indexes or triggers. */
-export function validateRoamLayout(db: Db, scope: Scope): LayoutStatus;
-export function validateRoamLayout(db: Db, scope: Scope, mode: "inspect"): LayoutStatus & { needsWrite: boolean; triggerDrift: readonly string[] };
-export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): LayoutStatus & { needsWrite?: boolean; triggerDrift?: readonly string[] } {
+/** Shared structural checks. Only the version-specific caller chooses a trigger set and handles drift. */
+export function checkRoamStructure(db: Db, scope: Scope, triggers: readonly GeneratedTrigger[],
+  optional: readonly GeneratedTrigger[], schema: 14 | 15 = SCHEMA_VERSION): {
+  meta: Meta; actual: Trigger[]; drift: Set<string>; hasSessionRows: boolean;
+} {
   for (const [table, required] of Object.entries(COMMON_COLUMNS)) columns(db, table, required);
-  for (const [table, required] of Object.entries(LOCAL_COLUMNS[scope])) columns(db, table, required);
-  for (const descriptor of Object.values(DESCRIPTORS)) {
+  const descriptors = ordinaryDescriptors(schema);
+  for (const [table, required] of Object.entries(LOCAL_COLUMNS[scope])) {
+    if (Object.hasOwn(DESCRIPTORS, table) && !Object.hasOwn(descriptors, table)) continue;
+    columns(db, table, required);
+  }
+  for (const descriptor of Object.values(descriptors)) {
     if (descriptor.scope === scope && !isSessionRowEntity(descriptor.table)) columns(db, descriptor.table, descriptor.columns);
   }
   for (const [table, key] of [...COMMON_UNIQUE, ...LOCAL_UNIQUE[scope]]) requireUnique(db, table, key);
@@ -151,19 +160,20 @@ export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): Layo
     throw new Error("Invalid core roaming metadata");
   }
   if (scope === "worktree") {
-    requireIndex(db, "todos", "idx_todos_uuid", ["uuid"]);
+    if (schema === 14) requireIndex(db, "todos", "idx_todos_uuid", ["uuid"]);
     requireIndex(db, "run_events", "idx_run_events_uuid", ["uuid"]);
-    if (!indexPresent(db, "todos", "idx_todos_session_seq", ["session_id", "seq"]) &&
+    if (schema === 14 && !indexPresent(db, "todos", "idx_todos_session_seq", ["session_id", "seq"]) &&
         !(meta.roamable === 0 && meta.problem?.startsWith(DUPLICATE))) {
       throw new Error("Missing core index idx_todos_session_seq");
     }
   }
 
   const actual = db.prepare("SELECT name, sql, tbl_name FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as Trigger[];
-  const expected = new Map(GENERATED_TRIGGERS[scope].map(triggerSql));
+  const expected = new Map(triggers.map(triggerSql));
+  const optionalSql = new Map(optional.map(triggerSql));
   const found = new Map(actual.map(trigger => [trigger.name, trigger.sql]));
-  const hasSessionRows = scope === "worktree" && [...OPTIONAL_SESSION_ROW_SQL.keys()].some(name => found.has(name));
-  if (hasSessionRows) for (const [name, sql] of OPTIONAL_SESSION_ROW_SQL) expected.set(name, sql);
+  const hasSessionRows = scope === "worktree" && [...optionalSql.keys()].some(name => found.has(name));
+  if (hasSessionRows) for (const [name, sql] of optionalSql) expected.set(name, sql);
   const drift = new Set<string>();
   for (const [name, sql] of expected) if (found.get(name) !== sql) drift.add(name);
   for (const { name } of actual) if (!expected.has(name)) drift.add(name);
@@ -175,6 +185,17 @@ export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): Layo
       requireIndex(db, entity, sessionRowKeyIndex(entity), [descriptor.key]);
     }
   }
+  return { meta, actual, drift, hasSessionRows };
+}
+
+/** Validate replicated data on open without repairing indexes or triggers. */
+export function validateRoamLayout(db: Db, scope: Scope): LayoutStatus;
+export function validateRoamLayout(db: Db, scope: Scope, mode: "inspect"): LayoutStatus & { needsWrite: boolean; triggerDrift: readonly string[] };
+export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): LayoutStatus & { needsWrite?: boolean; triggerDrift?: readonly string[] } {
+  if (hasRetiredStorageV15(db.raw)) throw new Error("Retired todo storage in schema 15 layout");
+  if (scope === "worktree") checkLedger(db);
+  const triggers = scope === "worktree" ? worktreeTriggers : GENERATED_V15_TRIGGERS[scope];
+  const { meta, actual, drift } = checkRoamStructure(db, scope, triggers, GENERATED_V15_SESSION_ROW_TRIGGERS);
   let diagnostic = meta.problem;
   let needsWrite = false;
   if (drift.size > 0) {
@@ -206,26 +227,6 @@ export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): Layo
   }
   const status = { captureSafe: meta.roamable === 1 && !diagnostic, diagnostic };
   return mode === "inspect" ? { ...status, needsWrite, triggerDrift: [...drift].sort() } : status;
-}
-
-/** Called explicitly after duplicate todo sequences have been repaired. */
-export function repairTodoSequenceIndex(db: Db): void {
-  db.raw.transaction(() => {
-    const meta = db.prepare("SELECT capture_enabled, roamable, problem FROM roam_meta WHERE id = 1").get() as Pick<Meta, "capture_enabled" | "roamable" | "problem"> | undefined;
-    if (!meta) throw new Error("Missing core roaming metadata row");
-    const exists = indexPresent(db, "todos", "idx_todos_session_seq", ["session_id", "seq"]);
-    if (!exists) {
-      if (meta.roamable !== 0 || !meta.problem?.startsWith(DUPLICATE)) {
-        throw new Error("Missing core index idx_todos_session_seq without a duplicate diagnosis");
-      }
-      db.exec("CREATE UNIQUE INDEX idx_todos_session_seq ON todos(session_id, seq)");
-    }
-    if (meta.problem?.startsWith(DUPLICATE)) {
-      const separator = meta.problem.indexOf("; ");
-      const remaining = separator === -1 ? null : meta.problem.slice(separator + 2);
-      db.prepare("UPDATE roam_meta SET roamable = 1, problem = ? WHERE id = 1").run(remaining);
-    }
-  }).immediate();
 }
 
 /** Read a ready local store's identity without migrating or repairing it. */

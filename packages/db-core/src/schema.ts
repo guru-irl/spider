@@ -1,6 +1,6 @@
 // Canonical three-tier schema — column/table names are canonical (plans/README.md).
 // This v13 base includes repo skill review, global run routes, and worktree child columns.
-// Fresh stores and existing stores both receive the schema 14 additions in roam/schema.ts.
+// WORKTREE_SCHEMA is the historical input. New worktrees use WORKTREE_SCHEMA_V15.
 // Do not rename. `vectors` (vec0) is created at runtime by Db.loadVec(), not here.
 
 import { sessionRowKeyColumn } from "./session-row-keys";
@@ -231,7 +231,7 @@ CREATE TABLE IF NOT EXISTS status_pull_requests (
 );
 `;
 
-export const WORKTREE_SCHEMA: string = `
+const WORKTREE_CONTENT = `
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   parent_session_id TEXT,
@@ -248,14 +248,18 @@ CREATE TABLE IF NOT EXISTS content (
   created_at INTEGER NOT NULL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(source, heading, chunk);
+`;
 
+const V14_TODOS = `
 CREATE TABLE IF NOT EXISTS todos (
   id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
   text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, updated_at INTEGER
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS todos_fts USING fts5(text, content=todos, content_rowid=id);
+`;
 
+const WORKTREE_ACTIVITY = `
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY, session_id TEXT NOT NULL, parent_run_id TEXT,
   agent TEXT NOT NULL, role TEXT, name TEXT,
@@ -293,3 +297,7 @@ CREATE TABLE IF NOT EXISTS embed_queue (
 );
 
 ${DECISIONS_SCHEMA}`;
+
+// Keep the historical byte sequence and creation order for v14 readers and fixtures.
+export const WORKTREE_SCHEMA: string = WORKTREE_CONTENT + V14_TODOS + WORKTREE_ACTIVITY;
+export const WORKTREE_SCHEMA_V15: string = WORKTREE_CONTENT + WORKTREE_ACTIVITY;

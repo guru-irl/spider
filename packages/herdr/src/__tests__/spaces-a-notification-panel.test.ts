@@ -21,10 +21,10 @@ import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 const now = Date.UTC(2026, 10, 15, 12), day = 86400000;
 function feed(session: string, space = 'space-a'): SessionFeed {
   const sessionId = session as SessionFeed['sessionId'], generation = 'g' as SessionFeed['generation'];
-  return { version: 1, sessionId, generation, revision: 1, updatedAt: now, lifecycle: 'live',
+  return { version: 2, sessionId, generation, revision: 1, updatedAt: now, lifecycle: 'live',
     owner: { sessionId, generation, terminal: { coreId: 'core' as never, terminalId: session as never, address: session as never, socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: session },
     placement: { spaceId: space as never, spaceName: space, spaceOrder: 0, tabId: null }, status: { native: 'idle', effective: 'idle', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null },
     approvals: [], notifications: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/cap' }, errors: [] };
 }

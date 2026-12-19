@@ -1,6 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Db } from "@spider/db-core";
 import type { StartupSessionStats } from "@spider/ui";
+import { assertOwner, type Owner } from "@spider/ledger";
+import { readLedgerSummary } from "../ledger/summary.js";
 import { sessionHistory } from "../session-history.js";
 
 type Session = ExtensionContext["sessionManager"];
@@ -28,16 +30,33 @@ export function readIntroStats(session: Session, now: number, db?: Db): StartupS
   }
   const timestamp = Date.parse(session.getHeader()?.timestamp ?? "");
   const ageMs = Number.isFinite(timestamp) ? Math.max(0, now - timestamp) : undefined;
-  return { compactions, turns, ageMs, ...readSpiderStats(session.getSessionId(), compactions === 0 && turns === 0, db) };
+  return { compactions, turns, ageMs, ...readSpiderStats(session.getSessionId(), compactions === 0 && turns === 0, db), ledger: undefined };
 }
 
-export function readSpiderStats(sessionId: string, fresh: boolean, db?: Db): Pick<StartupSessionStats, "runs" | "todos"> {
-  if (!db) return fresh ? { runs: { total: 0, active: 0 }, todos: 0 } : { runs: undefined, todos: undefined };
+export function readSpiderStats(sessionId: string, fresh: boolean, db?: Db): Pick<StartupSessionStats, "runs"> {
+  if (!db) return { runs: fresh ? { total: 0, active: 0 } : undefined };
   const row = db.prepare(`SELECT COUNT(*) AS total,
-    COALESCE(SUM(status IN ('queued', 'running', 'paused', 'waiting')), 0) AS active,
-    (SELECT COUNT(*) FROM todos WHERE session_id = @id AND done = 0) AS todos
-    FROM runs WHERE session_id = @id`).get({ id: sessionId }) as { total: number; active: number; todos: number };
-  return { runs: { total: row.total, active: row.active }, todos: row.todos };
+    COALESCE(SUM(status IN ('queued', 'running', 'paused', 'waiting')), 0) AS active
+    FROM runs WHERE session_id = @id`).get({ id: sessionId }) as { total: number; active: number };
+  return { runs: { total: row.total, active: row.active } };
+}
+
+/** A host-issued parent grant, never a selector from a tool or a replica. */
+export interface IntroLedgerGrant { db: Db; owner: Owner }
+
+export function readIntroLedger(grant: IntroLedgerGrant | undefined, sessionId: string, now: number):
+  { counts: NonNullable<StartupSessionStats["ledger"]>; nextDue: number | null } | undefined {
+  if (!grant || grant.owner.sessionId !== sessionId) return undefined;
+  const { db, owner } = grant;
+  try {
+    return db.transaction(() => {
+      assertOwner(db, owner);
+      return readLedgerSummary(db, owner, now);
+    })();
+  } catch {
+    // Missing schema, failed reads and lost local authority are unavailable, not empty.
+    return undefined;
+  }
 }
 
 export function countVisitCompactions(session: Session, since: number): number {

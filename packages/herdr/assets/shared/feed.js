@@ -60,7 +60,6 @@ const owner = v => shape(v, { sessionId: str, generation: str, terminal: identit
 const placement = v => shape(v, { spaceId: str, spaceName: nullable(string), spaceOrder: nullable(count), tabId: nullable(str) });
 const rows = check => v => shape(v, { rows: array(check), total: count, truncated: bool }) && v.total >= v.rows.length;
 const run = v => shape(v, { id: str, ownerSessionId: str, name: nullable(string), status: one(['queued', 'running', 'paused', 'waiting', 'done', 'failed', 'cancelled']), childMode: one(['rpc', 'print']), canSteer: bool, startedAt: nullable(count), finishedAt: nullable(count), viewer: nullable(str), result: nullable(string) });
-const todo = v => shape(v, { seq: count, sessionId: str, text: string, done: bool });
 const trigger = v => shape(v, { name: str, kind: one(['loop', 'schedule']), nextAt: nullable(count), tz: nullable(string), state: str, prompt: string });
 const paceLabels = v => shape(v, { month: nullable(string), usedCompact: string, used: string, projected: string, budget: string, remaining: string, updatedAt: nullable(string) });
 const pace = v => shape(v, { scope: one(['shared', 'session']), used: nullable(num), budget: nullable(num), projected: nullable(num), remaining: nullable(num), periodStart: nullable(count), periodEnd: nullable(count), updatedAt: nullable(count), unavailableReason: nullable(string) })
@@ -155,27 +154,62 @@ function runFromFeedWire(run) {
   return { ...row, status: 'waiting' };
 }
 
-export function parseFeed(text) {
+export const LEDGER_ROWS = 5;
+export const LEDGER_BYTES = 8192;
+export const LEDGER_FIELD_BYTES = 320;
+const previewLine = boundedLine(LEDGER_FIELD_BYTES + 3); // A trailing ellipsis takes three bytes.
+const ledgerRow = v => exactShape(v, {
+  sessionId: str, id: boundedLine(256), state: one(['Next', 'Ongoing', 'Blocked']),
+  goal: previewLine, next: previewLine, latest: previewLine, skippedReview: optional(bool),
+});
+const ledger = v => exactShape(v, { ready: value => value === false }) || (exactShape(v, {
+  ready: value => value === true, active: count, paused: count, ended: count, due: count, review: count,
+  total: count, staleReport: bool, truncated: bool, rows: value => Array.isArray(value) && value.length <= LEDGER_ROWS && value.every(ledgerRow),
+}) && v.total === v.active + v.paused + v.ended && v.due <= v.paused && v.active >= v.rows.length
+  && v.truncated === (v.active > v.rows.length) && new Set(v.rows.map(row => row.id)).size === v.rows.length
+  && utf8Size(JSON.stringify(v)) <= LEDGER_BYTES);
+
+// Decode historical runs, usage and notices without treating an old checklist as Ledger data.
+const retainedRows = rows(v => shape(v, { seq: count, sessionId: str, text: string, done: bool }));
+function decodeFeed(feed, allowRetained) {
+  const retained = allowRetained && feed?.version === 1;
+  if (!exactShape(feed, { version: v => v === 2 || retained, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
+    placement: nullable(placement), lifecycle: one(['live', 'closed']), closeReason: optional(one(['quit', 'handoff', 'replaced'])),
+    status: v => shape(v, { native: state, effective: state, message: nullable(string) }),
+    runs: rows(v => run(v) && (v.waiting === undefined || (v.waiting === true && v.status === 'running'))),
+    ...(retained ? { todos: retainedRows } : { ledger }), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
+    ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs })) return null;
+  if (Object.hasOwn(feed, 'closeReason') && feed.lifecycle !== 'closed') return null;
+  if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
+  if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId)) return null;
+  if (retained) {
+    if (feed.todos.rows.some(row => row.sessionId !== feed.sessionId)) return null;
+    delete feed.todos;
+    feed.version = 2;
+    feed.ledger = { ready: false };
+  } else if (feed.ledger.ready && feed.ledger.rows.some(row => row.sessionId !== feed.sessionId)) return null;
+  if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;
+  if (feed.owner.name !== null) feed.owner.name = cleanDisplayName(feed.owner.name);
+  feed.runs.rows = feed.runs.rows.map(row => {
+    const run = runFromFeedWire(row);
+    if (run.name !== null) run.name = cleanDisplayName(run.name);
+    return run;
+  });
+  return feed;
+}
+
+function parseFeedText(text, allowRetained) {
   if (typeof text !== 'string' || utf8Size(text) > 1024 * 1024) return null;
-  try {
-    const feed = JSON.parse(text);
-    if (!shape(feed, { version: v => v === 1, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
-      placement: nullable(placement), lifecycle: one(['live', 'closed']), status: v => shape(v, { native: state, effective: state, message: nullable(string) }),
-      runs: rows(v => run(v) && (v.waiting === undefined || (v.waiting === true && v.status === 'running'))),
-      todos: rows(todo), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
-      ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs })) return null;
-    if (Object.hasOwn(feed, 'closeReason') && (feed.lifecycle !== 'closed' || !one(['quit', 'handoff', 'replaced'])(feed.closeReason))) return null;
-    if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
-    if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId) || feed.todos.rows.some(t => t.sessionId !== feed.sessionId)) return null;
-    if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;
-    if (feed.owner.name !== null) feed.owner.name = cleanDisplayName(feed.owner.name);
-    feed.runs.rows = feed.runs.rows.map(row => {
-      const run = runFromFeedWire(row);
-      if (run.name !== null) run.name = cleanDisplayName(run.name);
-      return run;
-    });
-    return feed;
-  } catch { return null; }
+  try { return decodeFeed(JSON.parse(text), allowRetained); } catch { return null; }
+}
+
+export function parseFeed(text) {
+  return parseFeedText(text, true);
+}
+
+/** Check the wire version before normalization. A current writer can lack Ledger access. */
+export function parseCurrentFeed(text) {
+  return parseFeedText(text, false);
 }
 
 /** Older writers have no sidecar. Bad or stale-generation data cannot renew them. */
@@ -252,9 +286,8 @@ export function createFeedReader(config, ports) {
         if (snapshot?.version !== 1 || !Array.isArray(snapshot.entries) || snapshot.entries.length > 4096 || !Array.isArray(snapshot.changes) || snapshot.changes.length > 4096 || !Array.isArray(snapshot.errors) || snapshot.errors.length > 256) throw new Error('Invalid feed snapshot');
         const values = new Map(cache), next = new Map(), feeds = [], liveOwners = new Set();
         for (const change of snapshot.changes) {
-          if (typeof change?.source !== 'string' || typeof change.stamp !== 'string' || change.feed?.version !== 1 || change.feed.sessionId !== change.source) throw new Error('Invalid feed snapshot');
-          const feed = change.feed;
-          if (Array.isArray(feed.runs?.rows)) feed.runs.rows = feed.runs.rows.map(runFromFeedWire);
+          const feed = decodeFeed(change?.feed, false);
+          if (!feed || typeof change.stamp !== 'string' || feed.sessionId !== change.source) throw new Error('Invalid feed snapshot');
           values.set(change.source, { stamp: change.stamp, feed });
         }
         for (const entry of snapshot.entries) {
@@ -313,7 +346,7 @@ function ipcRequest(value) {
     case 'openStatus':
     case 'openDecisions':
     case 'killSession': return Object.keys(value).every(key => key === 'op' || key === 'generation');
-    case 'openView': return ipcOne(value.view, ['agents', 'todos', 'usage', 'memory', 'triggers']);
+    case 'openView': return ipcOne(value.view, ['agents', 'ledger', 'usage', 'memory', 'triggers']);
     case 'cancelOpen': return Object.keys(value).every(key => ['op', 'generation', 'requestId'].includes(key)) && ipcRequestId(value.requestId);
     case 'openSession': return Object.keys(value).every(key => ['op', 'generation', 'destination', 'requestId', 'returnFocus', 'backgroundKeep'].includes(key))
       && (value.requestId === undefined || ipcRequestId(value.requestId))

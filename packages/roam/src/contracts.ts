@@ -84,6 +84,8 @@ export function disabledIntercom(): IntercomConfig {
 }
 export interface RoamConfig {
   enabled: boolean; role: "hub" | "box"; machineId: MachineId; hubMachineId: MachineId;
+  /** SHA256 of the required local peer-policy.json, absent outside quarantine. */
+  peerPolicySha256?: string;
   peers: readonly Peer[]; discoveryRoots: readonly string[]; coreUnit: string; syncMs: number; limits: Limits;
   intercom: IntercomConfig;
   /** Hub only. When absent, share only the conversation of a moved session. */
@@ -133,6 +135,7 @@ export interface AgentPorts {
   move?(operation: Operation): Promise<Outcome<JsonObject>>;
 }
 export interface StorePort {
+  head(key: StoreKey): StoreBarrier;
   list(peer: MachineId): readonly StoreKey[];
   cursor(key: StoreKey, machine: MachineId, stream: string): number;
   accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;

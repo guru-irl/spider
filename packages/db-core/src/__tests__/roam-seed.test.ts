@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createReplica } from "../testutil";
+import { createReplica } from "./roam-fixture";
 import { enableMemoryCapture, seedSession } from "../roam/seed";
 import { readSessionState } from "../roam/state";
 import { Runner, type ChildHandle } from "../../../subagents/src/runner";
@@ -29,7 +29,6 @@ describe("roaming seeding", () => {
     try {
       db.exec("UPDATE roam_meta SET store_key = NULL");
       db.prepare("INSERT INTO sessions (id, started_at) VALUES (?, 1)").run(SESSION);
-      db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES ('todo-a', ?, 1, 'first', 1)").run(SESSION);
       const addRun = db.prepare("INSERT INTO runs (id, session_id, agent, status) VALUES (?, ?, 'worker', ?)");
       addRun.run("queued", SESSION, "queued");
       addRun.run("running", SESSION, "running");
@@ -58,7 +57,6 @@ describe("roaming seeding", () => {
         { row_key: "paused" }, { row_key: "queued" }, { row_key: "running" }, { row_key: "waiting" },
       ]);
       expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'run_events' AND row_key = 'waiting-event'").all()).toEqual([{ row_key: "waiting-event" }]);
-      expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'todos'").all()).toEqual([{ row_key: "todo-a" }]);
       addEvent.run("new", "running", SESSION, 6);
       expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'run_events' AND json_extract(body_json, '$.run_id') = 'running' ORDER BY seq").all())
         .toEqual([{ row_key: "old-z" }, { row_key: "old-a" }, { row_key: "new" }]);
@@ -133,8 +131,7 @@ describe("roaming seeding", () => {
     try {
       db.exec("UPDATE roam_meta SET store_key = NULL");
       db.prepare("INSERT INTO sessions (id, started_at) VALUES (?, 1)").run(SESSION);
-      db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES ('large', ?, 1, ?, 1)")
-        .run(SESSION, "x".repeat(16 * 1024 * 1024));
+      db.prepare("UPDATE sessions SET summary=? WHERE id=?").run("x".repeat(16 * 1024 * 1024), SESSION);
       const before = db.prepare("SELECT store_key, capture_enabled, hlc_ms, hlc_count FROM roam_meta").get();
       expect(seedSession(db, SESSION, 1, storeKey, 4 * 1024 * 1024)).toMatchObject({
         complete: false, through: 0, retryable: true, reason: "session too busy to seed",
@@ -144,7 +141,7 @@ describe("roaming seeding", () => {
       for (const table of ["roam_changes", "roam_versions", "roam_seed_progress"]) {
         expect(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
       }
-      db.prepare("UPDATE todos SET text = 'smaller' WHERE uuid = 'large'").run();
+      db.prepare("UPDATE sessions SET summary='smaller' WHERE id=?").run(SESSION);
       expect(seedSession(db, SESSION, 1, storeKey, 4 * 1024 * 1024).complete).toBe(true);
       expect(readSessionState(db, SESSION)).toMatchObject({ state: "active", epoch: 1 });
     } finally { close(); }
@@ -156,8 +153,7 @@ describe("roaming seeding", () => {
       db.prepare("INSERT INTO sessions (id, started_at) VALUES ('already', 1), ('busy', 1)").run();
       const existing = seedSession(db, "already", 1, storeKey, 1024);
       expect(existing.complete).toBe(true);
-      db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES ('large-busy', 'busy', 1, ?, 1)")
-        .run("x".repeat(16 * 1024 * 1024));
+      db.prepare("UPDATE sessions SET summary=? WHERE id='busy'").run("x".repeat(16 * 1024 * 1024));
       expect(seedSession(db, "busy", 1, storeKey, 1024)).toMatchObject({
         complete: false, through: existing.through, retryable: true, reason: "session too busy to seed",
       });
@@ -176,14 +172,12 @@ describe("roaming seeding", () => {
     try {
       db.prepare("INSERT INTO sessions (id, started_at) VALUES (?, 1)").run(SESSION);
       const sessionBody = { id: SESSION, parent_session_id: null, name: null, reason: null,
-        started_at: 1, ended_at: null, summary: null, origin_machine: MACHINE };
-      const todoBody = { uuid: "edge", session_id: SESSION, seq: 1, text: "", done: 0, created_at: 1, updated_at: null };
-      const fill = hard - Buffer.byteLength(JSON.stringify(sessionBody)) - Buffer.byteLength(JSON.stringify(todoBody));
-      db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES ('edge', ?, 1, ?, 1)")
-        .run(SESSION, "x".repeat(fill + 1));
+        started_at: 1, ended_at: null, summary: "", origin_machine: MACHINE };
+      const fill = hard - Buffer.byteLength(JSON.stringify(sessionBody));
+      db.prepare("UPDATE sessions SET summary=? WHERE id=?").run("x".repeat(fill + 1), SESSION);
       expect(seedSession(db, SESSION, 1, storeKey, hard)).toMatchObject({ complete: false, retryable: true });
       expect(readSessionState(db, SESSION)).toBeNull();
-      db.prepare("UPDATE todos SET text = ? WHERE uuid = 'edge'").run("x".repeat(fill));
+      db.prepare("UPDATE sessions SET summary=? WHERE id=?").run("x".repeat(fill), SESSION);
       expect(seedSession(db, SESSION, 1, storeKey, hard).complete).toBe(true);
       expect(db.prepare("SELECT sum(length(CAST(body_json AS BLOB))) AS bytes FROM roam_changes").get()).toEqual({ bytes: hard });
     } finally { close(); }
@@ -429,23 +423,23 @@ describe("roaming seeding", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
     try {
       db.prepare("INSERT INTO sessions (id, started_at) VALUES (?, 1)").run(SESSION);
-      const insert = db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES (?, ?, ?, ?, 1)");
+      const insert = db.prepare("INSERT INTO runs (id, session_id, started_at, task, agent, status) VALUES (?, ?, ?, ?, 'worker', 'running')");
       insert.run("a", SESSION, 1, "first");
       insert.run("b", SESSION, 2, "second");
       insert.run("c", SESSION, 3, "third");
       db.prepare("INSERT INTO runs (id, session_id, agent, status) VALUES ('finished', ?, 'worker', 'done')").run(SESSION);
       expect(seedSession(db, SESSION, 1, storeKey, 1).complete).toBe(false);
-      db.prepare("UPDATE todos SET text = 'changed' WHERE uuid = 'b'").run();
-      db.prepare("DELETE FROM todos WHERE uuid = 'c'").run();
+      db.prepare("UPDATE runs SET task = 'changed' WHERE id = 'b'").run();
+      db.prepare("DELETE FROM runs WHERE id = 'c'").run();
       let result = seedSession(db, SESSION, 1, storeKey, 1);
       for (let i = 0; !result.complete && i < 10; i++) result = seedSession(db, SESSION, 1, storeKey, 1);
       expect(result.complete).toBe(true);
-      expect(db.prepare("SELECT row_key, op FROM roam_changes WHERE entity = 'todos' ORDER BY seq").all()).toEqual([
+      expect(db.prepare("SELECT row_key, op FROM roam_changes WHERE entity = 'runs' AND row_key <> 'finished' ORDER BY seq").all()).toEqual([
         { row_key: "a", op: "put" }, { row_key: "b", op: "put" }, { row_key: "c", op: "put" },
         { row_key: "b", op: "put" }, { row_key: "c", op: "delete" },
       ]);
-      expect(db.prepare("SELECT json_extract(body_json, '$.text') AS text FROM roam_changes WHERE entity = 'todos' AND row_key = 'b' ORDER BY seq DESC LIMIT 1").get()).toEqual({ text: "changed" });
-      expect(db.prepare("SELECT row_key, deleted FROM roam_versions WHERE entity = 'todos' ORDER BY row_key").all()).toEqual([
+      expect(db.prepare("SELECT json_extract(body_json, '$.task') AS text FROM roam_changes WHERE entity = 'runs' AND row_key = 'b' ORDER BY seq DESC LIMIT 1").get()).toEqual({ text: "changed" });
+      expect(db.prepare("SELECT row_key, deleted FROM roam_versions WHERE entity = 'runs' AND row_key <> 'finished' ORDER BY row_key").all()).toEqual([
         { row_key: "a", deleted: 0 }, { row_key: "b", deleted: 0 }, { row_key: "c", deleted: 1 },
       ]);
       expect(seedSession(db, SESSION, 1, storeKey, 1)).toEqual(result);
@@ -458,7 +452,7 @@ describe("roaming seeding", () => {
       db.prepare("INSERT INTO sessions (id, started_at) VALUES (?, 1)").run(SESSION);
       db.exec("UPDATE roam_meta SET hlc_ms = 9007199254740990, hlc_count = 7");
       expect(seedSession(db, SESSION, 1, storeKey, 1024).complete).toBe(true);
-      db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES ('live', ?, 1, 'text', 1)").run(SESSION);
+      db.prepare("INSERT INTO run_events(uuid,session_id,ts,type) VALUES ('live',?,1,'note')").run(SESSION);
       expect(db.prepare("SELECT hlc_ms, hlc_count FROM roam_changes ORDER BY seq").all()).toEqual([
         { hlc_ms: 9007199254740990, hlc_count: 8 }, { hlc_ms: 9007199254740990, hlc_count: 9 },
       ]);
@@ -471,7 +465,7 @@ describe("roaming seeding", () => {
       db.prepare("INSERT INTO sessions (id, started_at) VALUES (?, 1)").run(SESSION);
       db.exec(`INSERT INTO roam_changes
         (seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream, schema_version, body_json)
-        SELECT 9007199254740991, 'existing', 'sessions', 'earlier', 'put', 1, 0, machine_id, stream_id, 14, '{}'
+        SELECT 9007199254740991, 'existing', 'sessions', 'earlier', 'put', 1, 0, machine_id, stream_id, 15, '{}'
         FROM roam_meta WHERE id = 1`);
       expect(() => seedSession(db, SESSION, 1, storeKey, 1024)).toThrow(/sequence.*range/i);
       expect(readSessionState(db, SESSION)).toBeNull();
@@ -525,8 +519,8 @@ describe("roaming seeding", () => {
       seedSession(db, SESSION, 1, storeKey, 1);
       expect(() => seedSession(db, SESSION, 1, "worktree:other:other", 1)).toThrow(/store key/i);
       expect(readSessionState(db, SESSION)).toMatchObject({ epoch: 1, state: "active" });
-      db.prepare("INSERT INTO todos (session_id, seq, text, created_at) VALUES (?, 1, 'after abort', 1)").run(SESSION);
-      expect(db.prepare("SELECT count(*) AS n FROM roam_changes WHERE entity = 'todos'").get()).toEqual({ n: 1 });
+      db.prepare("INSERT INTO run_events(session_id,ts,type) VALUES (?,1,'after abort')").run(SESSION);
+      expect(db.prepare("SELECT count(*) AS n FROM roam_changes WHERE entity = 'run_events'").get()).toEqual({ n: 1 });
     } finally { close(); }
   }, 5000);
 
@@ -562,21 +556,6 @@ describe("roaming seeding", () => {
     } finally { close(); }
   }, 5000);
 
-  it("deliberate duplicate repair is required before seed enables capture", () => {
-    const { db, storeKey, close } = createReplica("worktree", MACHINE);
-    try {
-      db.exec("DROP INDEX idx_todos_session_seq");
-      db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES ('a', ?, 1, 'a', 1), ('b', ?, 1, 'b', 1)").run(SESSION, SESSION);
-      db.exec("UPDATE roam_meta SET roamable = 0, problem = 'Duplicate todo sequence for row IDs 1,2'");
-      expect(() => seedSession(db, SESSION, 1, storeKey, 1)).toThrow(/unique/i);
-      expect(db.prepare("SELECT roamable, capture_enabled FROM roam_meta").get()).toEqual({ roamable: 0, capture_enabled: 0 });
-      db.prepare("DELETE FROM todos WHERE uuid = 'b'").run();
-      seedSession(db, SESSION, 1, storeKey, 1);
-      expect(db.prepare("SELECT roamable, problem, capture_enabled FROM roam_meta").get()).toEqual({ roamable: 1, problem: null, capture_enabled: 1 });
-      expect(() => db.prepare("INSERT INTO todos (uuid, session_id, seq, text, created_at) VALUES ('c', ?, 1, 'c', 1)").run(SESSION)).toThrow(/unique/i);
-    } finally { close(); }
-  }, 5000);
-
   it.each(["global", "repo", "worktree"] as const)("capture enable refuses an active import (%s)", scope => {
     const { db, storeKey, close } = createReplica(scope, MACHINE);
     try {
@@ -606,7 +585,7 @@ describe("roaming seeding", () => {
       db.prepare(`INSERT INTO ${table} (uuid, category, content, created_at) VALUES ('m1', 'insight', 'first', 1)`).run();
       db.exec(`INSERT INTO roam_changes
         (seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream, schema_version, body_json)
-        SELECT 9007199254740991, 'existing', '${table}', 'earlier', 'put', 1, 0, machine_id, stream_id, 14, '{}'
+        SELECT 9007199254740991, 'existing', '${table}', 'earlier', 'put', 1, 0, machine_id, stream_id, 15, '{}'
         FROM roam_meta WHERE id = 1`);
       expect(() => enableMemoryCapture(db, storeKey)).toThrow(/sequence.*range/i);
       expect(db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });

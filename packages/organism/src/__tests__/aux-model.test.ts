@@ -11,7 +11,7 @@ describe("parseCandidates", () => {
     }) + "\n```";
     const r = parseCandidates(raw);
     expect(r.memory[0].content).toBe("uses conventional commits");
-    expect(r.todos[0].text).toBe("add CI");
+    expect(r).not.toHaveProperty("todos");
     expect(r.skills[0].name).toBe("release-flow");
     expect(r.summary).toBe("refactored auth");
     expect(r.selfName).toBe("auth-refactor");

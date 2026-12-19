@@ -116,7 +116,7 @@ describe("fullscreen reply seams", () => {
           chatContainer: app.chat, outputPad: 1, toolOutputExpanded: false,
         });
         mode.addCustomEntryToChat({ type: "custom", customType: kind, data: { status: "completed", memoryStaged: 0,
-          skillsQueued: 0, skillsStaged: 0, todosAdded: 0, errors: [], startedAt: 0, finishedAt: 0, modelCalls: 0, reason: "idle" } });
+          skillsQueued: 0, skillsStaged: 0, errors: [], startedAt: 0, finishedAt: 0, modelCalls: 0, reason: "idle" } });
       } else {
         const message = { role: "custom" as const, customType: kind, display: true, timestamp: 0, content: "" };
         app.chat.addChild(new CustomMessageComponent(message, () => {

@@ -3,15 +3,19 @@ import { applyBatch } from "@spider/db-core/roam/apply";
 import { bus } from "@spider/db-core";
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import type { Change, ReplicaEffects } from "@spider/db-core/roam/types";
-import { A, NOW, SESSION, batch, clock, deleted, memory, replica, session, todo } from "./roam-apply-fixture";
+import { A, NOW, SESSION, batch, clock, deleted, memory, replica, session } from "./roam-apply-fixture";
 
 async function accept(root: ReturnType<typeof replica>, changes: Change[], effects: ReplicaEffects, after = 0) {
   const artifact = await batch(root, changes, { after, id: `batch-${after}` });
   return applyBatch(root.db, artifact, { hubMachine: A, effects, now: NOW, sessionHome: () => null });
 }
 
-function findTodo(root: ReturnType<typeof replica>, text: string) {
-  return root.db.prepare("SELECT t.uuid FROM todos_fts f JOIN todos t ON t.id = f.rowid WHERE todos_fts MATCH ?").all(text);
+function findSession(root: ReturnType<typeof replica>, text: string) {
+  return root.db.prepare("SELECT id FROM sessions_fts WHERE sessions_fts MATCH ?").all(text);
+}
+function named(name: string, at = 1000) {
+  const row = session(clock(at), name);
+  return { ...row, body: { ...row.body!, name } };
 }
 function findMemory(root: ReturnType<typeof replica>, text: string) {
   return root.db.prepare("SELECT uuid FROM memory_fts WHERE memory_fts MATCH ?").all(text);
@@ -22,26 +26,16 @@ describe("replica derived data", () => {
     const root = replica();
     const notices: string[] = [];
     const effects = createReplicaEffects(key => notices.push(key));
-    const first = todo("todo-1", 1, "oldword");
+    const first = named("oldword");
     await accept(root, [first], effects);
-    expect(findTodo(root, "oldword")).toEqual([{ uuid: "todo-1" }]);
-    const next = todo("todo-1", 1, "newword", clock(2000), "new-todo");
+    expect(findSession(root, "oldword")).toEqual([{ id: SESSION }]);
+    const next = named("newword", 2000);
     await accept(root, [next], effects, 1);
-    expect(findTodo(root, "oldword")).toEqual([]);
-    expect(findTodo(root, "newword")).toEqual([{ uuid: "todo-1" }]);
+    expect(findSession(root, "oldword")).toEqual([]);
+    expect(findSession(root, "newword")).toEqual([{ id: SESSION }]);
     await accept(root, [deleted(next, clock(3000), "delete-todo")], effects, 2);
-    expect(findTodo(root, "newword")).toEqual([]);
+    expect(findSession(root, "newword")).toEqual([]);
     expect(notices).toEqual([root.storeKey, root.storeKey, root.storeKey]);
-  }, 5000);
-
-  it("an unlogged foreign-home collision removes the displaced todo search entry", async () => {
-    const root = replica();
-    const row = root.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,done,created_at) VALUES ('displaced',?,1,'displacedword',0,1)").run(SESSION);
-    root.db.prepare("INSERT INTO todos_fts(rowid,text) VALUES (?,?)").run(row.lastInsertRowid, "displacedword");
-    const incoming = await batch(root, [todo("replacement", 1, "replacementword")]);
-    applyBatch(root.db, incoming, { hubMachine: A, effects: createReplicaEffects(() => {}), now: NOW, sessionHome: () => ({ sessionId: SESSION, machineId: A, epoch: 1, moveId: null, updatedAt: 1 }) });
-    expect(findTodo(root, "displacedword")).toEqual([]);
-    expect(findTodo(root, "replacementword")).toEqual([{ uuid: "replacement" }]);
   }, 5000);
 
   it("maintains active memory search and embedding state", async () => {
@@ -139,7 +133,7 @@ describe("replica derived data", () => {
         expect(root.db.raw.inTransaction).toBe(false);
         notices.push(key);
       });
-      const event: Change = { changeId: "event", entity: "run_events", rowKey: "event-1", op: "put", clock: clock(), writerSession: SESSION, writerEpoch: 1, schema: 14, body: { uuid: "event-1", run_id: null, session_id: SESSION, ts: 1, type: "status", tool: null, summary: "done", payload: null } };
+      const event: Change = { changeId: "event", entity: "run_events", rowKey: "event-1", op: "put", clock: clock(), writerSession: SESSION, writerEpoch: 1, schema: 15, body: { uuid: "event-1", run_id: null, session_id: SESSION, ts: 1, type: "status", tool: null, summary: "done", payload: null } };
       const incoming = await batch(root, [event]);
       const options = { hubMachine: A, effects, now: NOW, sessionHome: () => null };
       applyBatch(root.db, incoming, options);
@@ -200,24 +194,24 @@ describe("replica derived data", () => {
     const root = replica();
     const notices: string[] = [];
     const real = createReplicaEffects(key => notices.push(key));
-    const first = todo("todo-1", 1, "oldword");
+    const first = named("oldword");
     await accept(root, [first], real);
     const failing: ReplicaEffects = { ...real, begin(db) {
       const writer = real.begin(db);
       return {
         winning(before, after, change) {
           writer.winning(before, after, change);
-          expect(findTodo(root, "oldword")).toEqual([]);
-          expect(findTodo(root, "newword")).toEqual([{ uuid: "todo-1" }]);
+          expect(findSession(root, "oldword")).toEqual([]);
+          expect(findSession(root, "newword")).toEqual([{ id: SESSION }]);
           throw new Error("derived failure");
         },
       };
     } };
-    const incoming = await batch(root, [todo("todo-1", 1, "newword", clock(2000), "new-todo")], { after: 1, id: "fail" });
+    const incoming = await batch(root, [named("newword", 2000)], { after: 1, id: "fail" });
     expect(() => applyBatch(root.db, incoming, { hubMachine: A, effects: failing, now: NOW, sessionHome: () => null })).toThrow("derived failure");
-    expect(findTodo(root, "oldword")).toEqual([{ uuid: "todo-1" }]);
-    expect(findTodo(root, "newword")).toEqual([]);
-    expect(root.db.prepare("SELECT text FROM todos WHERE uuid='todo-1'").get()).toEqual({ text: "oldword" });
+    expect(findSession(root, "oldword")).toEqual([{ id: SESSION }]);
+    expect(findSession(root, "newword")).toEqual([]);
+    expect(root.db.prepare("SELECT name AS text FROM sessions").get()).toEqual({ text: "oldword" });
     expect(notices).toEqual([root.storeKey]);
   }, 5000);
 });

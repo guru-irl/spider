@@ -11,25 +11,16 @@ Spider stores everything in SQLite, in **three** kinds of database:
   `memory`, skills bookkeeping, and curator state. Every worktree of the same
   repository shares it, so a note or skill learned in one worktree is visible
   from the others. Its key is the git common directory, not any one worktree.
-- The **worktree database** is at `<worktree-root>/.spider/project.db`. It
-  holds that one worktree's sessions, todos, indexed content, runs, event log,
-  and its own embedding state. Its key is the worktree's root directory, so two
-  worktrees of the same repo never share this database.
+- The **worktree database** is at `<worktree-root>/.spider/project.db`. It holds that worktree's sessions, indexed content, runs, event log, and embedding state. The Ledger schema uses the same database. Its key is the worktree's root directory, so two worktrees of the same repo never share this database.
 
 `@spider/db-core` owns all three. It defines the schema, applies migrations,
 resolves which files a working directory maps to, and provides the event
 helpers. Every other package that reads or writes data opens a connection
 through `db-core` and works with the `Db` handle it returns.
 
-`packages/db-core/src/schema.ts` defines the schema as three DDL strings:
-`GLOBAL_SCHEMA`, `REPO_SCHEMA`, and `WORKTREE_SCHEMA`. There is no
-`PROJECT_SCHEMA` symbol. That was the name before the tiering split. The split
-(schema version 7) divided it into `REPO_SCHEMA` and `WORKTREE_SCHEMA`.
-`REPO_SCHEMA` took `memory`, `skills`, and `curator_state`. `WORKTREE_SCHEMA`
-kept `sessions`, `content`, `todos`, `runs`, `run_events`, and `events`. The
-comments in `migrate.ts` mention `PROJECT_SCHEMA` only as history, in migration
-steps named for the schema they split away from. The table and column names in
-the three DDL strings are the authoritative ones.
+`packages/db-core/src/schema.ts` defines the core DDL for the three scopes as `GLOBAL_SCHEMA`, `REPO_SCHEMA`, and `WORKTREE_SCHEMA`. It also defines other DDL included or installed by the migrator. The Ledger installers are separate from that core DDL.
+
+Historically, the schema version 7 split replaced `PROJECT_SCHEMA` with `REPO_SCHEMA` and `WORKTREE_SCHEMA`. The repo side took `memory`, `skills`, and `curator_state`. The worktree side kept `sessions`, `content`, `todos`, `runs`, `run_events`, and `events`. References to `PROJECT_SCHEMA` in migration comments describe that earlier schema.
 
 `"project"` is a **deprecated alias for `"worktree"`**, not a fourth tier.
 `migrate(db, scope)` and the internal `rootFor` in `paths.ts` both treat
@@ -48,21 +39,13 @@ in the global database is the index. Each row records a worktree's key, its
 real path, its git common directory (`repo_key`), and the absolute path of its
 `project.db` file.
 
-Tables relate by column convention, not by declared foreign keys. Connections
-enable `foreign_keys = ON`, but the schema has no `REFERENCES` clauses. Columns
-such as `session_id`, `run_id`, and `parent_run_id` link rows by value, and the
-database enforces no constraint on them. Since the tiering split, some of these
-links cross database files. For example, a worktree-tier `sessions.id` and a
-repo-tier `memory.session_id` live in different `.db` files.
+Connections enable `foreign_keys = ON`. Some core relationships, including the link between a worktree `sessions.id` and a repo `memory.session_id`, cross database files and are logical links by value. The Ledger schema also declares foreign keys within the worktree database, including the workstream, step, event, and publication relationships shown below.
 
 ## Entity relationship diagram
 
-The diagram below shows the main tables across all three databases. `projects`,
-`global_memory`, `upstream_refs`, `message_mirror`, `insights`, `model_stats`,
-`session_bindings`, and `run_routes` live in the **global** registry database.
-`memory`, `skills`, `curator_state`, and the skill review tables live in the
-**repo** database. `sessions`, `content`,
-`todos`, `runs`, `run_events`, and `events` live in the **worktree** database.
+The diagram below shows selected tables across all three databases. `projects`, `global_memory`, `upstream_refs`, `message_mirror`, `insights`, `model_stats`, `session_bindings`, and `run_routes` live in the **global** registry database. `memory`, `skills`, `curator_state`, and the skill review tables live in the **repo** database. `sessions`, `content`, `runs`, `run_events`, and `events` live in the **worktree** database.
+
+Schema 15 stores [Ledger work and reports](#ledger-schema) in the worktree database.
 
 Runs and run events belong to the worktree of the dispatching session, or to its
 `/bind` target. This holds even when `run` sets a different working directory
@@ -204,14 +187,67 @@ erDiagram
         INTEGER is_code
         INTEGER created_at
     }
-    todos {
-        INTEGER id PK
-        TEXT session_id
-        INTEGER seq
-        TEXT text
-        INTEGER done
-        INTEGER created_at
-        INTEGER updated_at
+    ledger_owners {
+        TEXT project PK
+        TEXT session_id PK
+        INTEGER revision
+        INTEGER next_number
+    }
+    ledger_work {
+        TEXT id PK
+        TEXT project FK
+        TEXT session_id FK
+        INTEGER display_number
+        TEXT goal
+        TEXT done_when
+        TEXT state
+        INTEGER revision
+        INTEGER owner_revision
+    }
+    ledger_steps {
+        TEXT id PK
+        TEXT work_id FK
+        INTEGER position
+        TEXT required_result
+        TEXT disposition
+    }
+    ledger_assignments {
+        TEXT id PK
+        TEXT work_id FK
+        TEXT step_id FK
+        TEXT run_id
+        TEXT stage_id
+        INTEGER generation
+    }
+    ledger_events {
+        TEXT id PK
+        TEXT project FK
+        TEXT session_id FK
+        TEXT work_id FK
+        TEXT step_id FK
+        INTEGER owner_revision
+        TEXT source_event_id
+    }
+    ledger_references {
+        TEXT id PK
+        TEXT work_id FK
+        TEXT event_id FK
+        TEXT kind
+        TEXT destination
+        TEXT label
+    }
+    ledger_publications {
+        TEXT publication_id PK
+        TEXT project FK
+        TEXT session_id FK
+        INTEGER version
+        INTEGER covered_revision
+    }
+    ledger_report_sections {
+        TEXT publication_id PK,FK
+        INTEGER position PK
+        TEXT section_id
+        TEXT payload
     }
     runs {
         TEXT id PK
@@ -300,7 +336,14 @@ erDiagram
 
     projects ||--o{ sessions : "registers worktree DB"
     sessions ||--o{ memory : "session_id (cross-database)"
-    sessions ||--o{ todos : "session_id"
+    sessions ||--o{ ledger_owners : "session_id (logical)"
+    ledger_owners ||--o{ ledger_work : "project, session_id"
+    ledger_work ||--o{ ledger_steps : "work_id"
+    ledger_steps ||--o{ ledger_assignments : "work_id, step_id"
+    ledger_work ||--o{ ledger_events : "project, session_id, work_id"
+    ledger_events ||--o{ ledger_references : "work_id, event_id"
+    ledger_owners ||--o{ ledger_publications : "project, session_id"
+    ledger_publications ||--o{ ledger_report_sections : "publication_id"
     sessions ||--o{ runs : "session_id"
     sessions ||--o{ run_events : "session_id"
     sessions ||--o{ events : "session_id"
@@ -350,24 +393,35 @@ their FTS5 companions.
 | --- | --- |
 | `sessions` | One row per pi session in this worktree: `id` (primary key), `parent_session_id`, `name`, `reason`, `started_at`, `ended_at`, `summary`, `imported_from`. |
 | `content` | Indexed and fetched content chunks: `source`, `path`, `hash`, `heading`, `chunk` text, an `is_code` flag, and `created_at`. |
-| `todos` | Durable todos: `session_id`, `seq`, `text`, a `done` flag, and timestamps. |
 | `runs` | Subagent runs: `id` (primary key), `session_id`, `parent_run_id`, `agent`, `role`, `name`, `status`, `phase`, `model`, `task`, `thinking`, timing, `step_count`, `token_count`, `result`, `child_mode`, `intercom_session`, `pid_start_time`, `pid`, and `host_pid`. `pid` is the subagent's process id and `host_pid` is the pid of the owning host. Spider records both when it creates the run, before spawn. They let an orphaned background run survive and be reaped safely later. |
 | `run_events` | The append-only run event stream: `run_id`, `session_id`, `ts`, `type`, `tool`, `summary`, and a JSON `payload`. |
 | `events` | The routing and tracking event log: `session_id`, `ts`, `phase` (`before` or `after`), `tool`, `description`, `added`, `removed`, `flagged`, `payload`. |
 | `vector_map` | Embedding storage for this worktree database. It is a separate table from the repo database's `vector_map` (see [Vector storage](#vector-storage)). |
 | `embed_queue` | Pending embedding work for this worktree database. It is also separate from the repo database's table. |
 
+### Ledger schema
+
+On a writable open, `migrate()` installs the core, review, snapshot and publication tables in order. It converts open todos before enabling capture, then drops `todos_fts` and `todos`. It does not create deliveries from completed tasks.
+
+| Table | Holds |
+| --- | --- |
+| `ledger_owners` | One project and session owner, with its revision and next display number. |
+| `ledger_work` | Current workstream state, goal, completion condition, revisions, and timestamps. |
+| `ledger_steps`, `ledger_assignments` | Required step dispositions and run bindings, including assignment generations. |
+| `ledger_events`, `ledger_references` | Work history and its evidence or dependency references. Event updates are rejected. |
+| `ledger_operations` | Operation identities, input digests, receipts, and optional duplicate-review results. |
+| `ledger_reviews` | The `ledger_current_reviews` view stays empty after conversion. Reports retain the count field. |
+| `ledger_pending`, `ledger_report_causes` | The owner's pending report group, requested revisions, and causes. |
+| `ledger_snapshot_leases`, `ledger_snapshot_sources`, `ledger_draft_parts` | Local report snapshot leases, source revisions, and bounded draft parts. |
+| `ledger_publications`, `ledger_report_sections`, `ledger_notice_intents` | Published versions and sections, plus notice delivery acknowledgements. Publication and section updates are rejected. |
+
+A state-changing parent operation commits its current work, history, searchable projections, operation receipt, and any report request in one transaction. A report request is not a publication. The publication path validates a leased snapshot and commits the published version, copied sections, and notice intent together. The host supplies the owner and checks authority, including the active home for a roaming session. A session filter or display number does not grant authority.
+
 ### Full-text search companions
 
-Four FTS5 virtual tables mirror text columns for full-text search:
+The core schema has `memory_fts` in the repo database and `sessions_fts` and `content_fts` in the worktree database. The separately installed conversation schema adds `conversation_fts` in the repo database.
 
-- `memory_fts` (repo database) over memory `category`, `content`, and `link`.
-- `sessions_fts` (worktree database) over session `name`, `summary`, and
-  `content`.
-- `content_fts` (worktree database) over content `source`, `heading`, and
-  `chunk`.
-- `todos_fts` (worktree database) over todo `text`. It is an external-content
-  table (`content=todos, content_rowid=id`), so it stays in sync with `todos`.
+Ledger uses local `ledger_work_fts`, `ledger_event_fts`, and `ledger_reference_fts` projections, maintained by triggers on their source rows. `ledger_status_fts` indexes published report sections, including reference labels and destinations. These indexes are derived from canonical rows, not transferred as independent records. `rebuildLedgerIndex` rebuilds the Ledger and status projections after restoration.
 
 ### Vector storage
 
@@ -391,17 +445,12 @@ table.
 
 ## Migrations and user_version
 
-The schema version is `SCHEMA_VERSION = 13`, defined in
-`packages/db-core/src/migrate.ts`. Each database records its own version in the
-SQLite `user_version` pragma. `migrate(db, scope)` accepts the `scope` values
-`"global"`, `"repo"`, `"worktree"`, and the deprecated alias `"project"`. It maps
-`"project"` to `"worktree"` before anything else runs.
+The core schema version is `SCHEMA_VERSION = 15`, defined in `packages/db-core/src/schema-version.ts`. Each database records its own version in the SQLite `user_version` pragma. `migrate(db, scope)` accepts `"global"`, `"repo"`, `"worktree"`, and the deprecated alias `"project"`, which it maps to `"worktree"`.
 
-`migrate` reads `user_version` and does nothing if the value is already equal
-to or greater than `SCHEMA_VERSION`. Otherwise it runs one transaction:
+`migrate` refuses a future core version. For a database already at version 15, it inspects the roaming layout and may repair missing schema objects or query indexes. For an older database, it backs up an existing store before the version change and runs the migration transaction:
 
 - **Fresh database (`user_version` 0).** It applies the full DDL for the scope
-  (`GLOBAL_SCHEMA`, `REPO_SCHEMA`, or `WORKTREE_SCHEMA`). The full schema
+  (`GLOBAL_SCHEMA`, `REPO_SCHEMA`, or `WORKTREE_SCHEMA_V15`). The full schema
   already includes every column, so a fresh database never needs the
   incremental steps.
 - **Existing database (`user_version` between 1 and `SCHEMA_VERSION - 1`).** It
@@ -436,8 +485,10 @@ The current version history is as follows:
 - **Global v13.** Adds `run_routes`, so a session can target runs from other sessions.
 - **Repo v13.** Runs the idempotent review-table creation again to repair earlier v12 databases that were left incomplete.
 - **Worktree v13.** Makes sure `runs.child_mode`, `intercom_session`, and `pid_start_time` exist.
+- **All scopes v14.** Adds the historical roaming schema and capture layout.
+- **All scopes v15.** Replaces capture triggers while preserving stream history. Worktrees also receive Ledger tables and the open work conversion.
 
-After all steps run, `migrate` sets `user_version` to `SCHEMA_VERSION`.
+After the migration steps run, `migrate` sets `user_version` to `SCHEMA_VERSION`.
 
 ## The event bus
 

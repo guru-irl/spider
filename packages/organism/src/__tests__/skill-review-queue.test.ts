@@ -16,7 +16,7 @@ let ctx: ReturnType<typeof makeOrgDb>;
 afterEach(() => { ctx?.cleanup(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 const fixture = () => { ctx = makeOrgDb(); return new SkillStore(ctx.repoDb); };
 const candidate = { name: "tracing-writers", body: finalSkillBody("tracing-writers", "Trace ownership.") };
-const enqueue = async (skills: SkillStore, skillReview: object = { reviewer: async () => "" }) => applyDigest({ db: ctx.repoDb, worktreeDb: ctx.db, globalDb: ctx.repoDb, scope: "repo", sessionId: "s1", project: {} as any, skills, skillReview }, { memory: [], todos: [], skills: [candidate] }, { max: 5, used: 0 });
+const enqueue = async (skills: SkillStore, skillReview: object = { reviewer: async () => "" }) => applyDigest({ db: ctx.repoDb, globalDb: ctx.repoDb, sessionId: "s1", skills, skillReview }, { memory: [], skills: [candidate] }, { max: 5, used: 0 });
 it("apply only queues valid capped learner skills durably and never waits for a reviewer", async () => {
   const skills = fixture(); const reviewer = vi.fn(() => new Promise<never>(() => {}));
   const result = await enqueue(skills, { reviewer });
@@ -477,7 +477,7 @@ it("queue never reviews or stages in a child", async () => {
 const setupWorker = () => {
   const skills = fixture(); ctx.db.prepare("INSERT INTO sessions(id,reason,started_at) VALUES ('s1','test',1)").run();
   return { skills, worker: new OrganismWorker({ db: ctx.repoDb, worktreeDb: ctx.db, globalDb: ctx.repoDb, project: {} as any, getEmbedder: async () => null,
-    makeModel: () => ({ complete: async () => '{"memory":[],"skills":[],"todos":[]}' }), org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: false, consolidation: false, reflection: false, insights: false } }, curator: CURATOR_DEFAULTS,
+    makeModel: () => ({ complete: async () => '{"memory":[],"skills":[]}' }), org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false } }, curator: CURATOR_DEFAULTS,
     skillReview: { reviewer: async () => '{"verdict":"new","reason":"reusable"}' } }) };
 };
 it("session start reviews queued skills fire-and-forget without a learner call", async () => {

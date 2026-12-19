@@ -1,0 +1,939 @@
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type Database from "better-sqlite3";
+import { openSqliteRaw, type Db } from "@spider/db-core";
+import { isRoamUuid, parseRoamJson } from "@spider/db-core/roam/codec";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
+import { validUnicode } from "@spider/db-core/roam/hlc";
+import { collectChildBindings, fileImpact, inspectLegacyFile, verifyInputs, type ChildBinding, type CohortEvidence, type EvidenceReference, type LegacyInventory, type ReplayPart } from "@spider/db-core/roam/upgrade-input";
+import type { Scope } from "@spider/db-core/roam/types";
+import { parseConfig, withoutWorkspaceLimit } from "./config";
+import { parsePlacement } from "./relocate/journal";
+
+// Limits are refusals, not truncation. No source database is opened by SQLite.
+const JSON_LIMIT = 4 * 1024 * 1024;
+const DB_LIMIT = 256 * 1024 * 1024;
+const TOTAL_DB_LIMIT = 512 * 1024 * 1024;
+const HEADER_LIMIT = 64 * 1024;
+const ENTRY_LIMIT = 10000;
+const ROW_LIMIT = 100000;
+const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+const inside = (root: string, path: string) => { const rel = relative(root, path); return rel === "" || !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const text = (v: unknown): v is string => validUnicode(v) && v.length > 0 && v.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(v);
+function absolute(v: unknown): v is string { return text(v) && isAbsolute(v) && resolve(v) === v; }
+function keys(v: Record<string, unknown>, allowed: readonly string[]): void {
+  if (Object.keys(v).some(k => !allowed.includes(k))) throw new Error("Unknown source list field");
+}
+function pathValue(v: unknown): string { if (!absolute(v)) throw new Error("Expected a normalized absolute path"); return v; }
+
+type ProjectFile = { path: string; project: string };
+type AdditionalFile = { path: string; scope: Scope; project?: string };
+export type SourceList = { version: 1; machine: string; globalRoot: string; projects: ProjectFile[]; repos: ProjectFile[]; transcriptRoots: string[]; additional: AdditionalFile[] };
+type Issue = { code: string; path?: string; detail?: string };
+type FileEntry = { path: string; scope: Scope | "unknown"; project: string | null; origins: string[]; expectedKeys: string[];
+  kind: "present" | "missing" | "refused"; inventory?: LegacyInventory;
+  projectIdentity?: { path: string; dev: string; ino: string };
+  changeRefs?: { seq: number; changeId: string; row: number; sha256: string }[]; errors: Issue[] };
+type Header = { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string };
+export type ManifestPart = { version: 1; cohort: string; machine: string; sources: SourceList; files: FileEntry[];
+  catalog: { path: string; sha256: string; tables: Tables } | null;
+  journal: { path: string; sha256: string; tables: Tables } | null;
+  machineDirectory: { path: string; kind: "missing" | "present" | "refused"; entries?: string[]; sha256?: string };
+  configuration: Array<{ path: string; kind: "missing" | "present" | "refused"; sha256?: string; facts?: unknown }>;
+  headers: Header[]; childBindings: ChildBinding[]; errors: Issue[] };
+type Tables = Record<string, { columns: string[]; rows: Record<string, unknown>[] } | null>;
+
+export function parseSourceList(value: unknown): SourceList {
+  if (!record(value)) throw new Error("Invalid source list");
+  keys(value, ["version", "machine", "globalRoot", "projects", "repos", "transcriptRoots", "additional"]);
+  if (value.version !== 1 || !isRoamUuid(value.machine) || !Array.isArray(value.projects) || !Array.isArray(value.repos) ||
+      !Array.isArray(value.transcriptRoots) || !Array.isArray(value.additional) ||
+      [value.projects, value.repos, value.transcriptRoots, value.additional].some(a => a.length > ENTRY_LIMIT)) throw new Error("Invalid source list");
+  const projects = (input: unknown[]): ProjectFile[] => input.map(item => {
+    if (!record(item)) throw new Error("Invalid project source");
+    keys(item, ["path", "project"]); return { path: pathValue(item.path), project: pathValue(item.project) };
+  });
+  const additional: AdditionalFile[] = value.additional.map(item => {
+    if (!record(item)) throw new Error("Invalid additional source");
+    keys(item, ["path", "scope", "project"]);
+    if (item.scope !== "global" && item.scope !== "worktree" && item.scope !== "repo") throw new Error("Invalid source scope");
+    return { path: pathValue(item.path), scope: item.scope, ...(item.project === undefined ? {} : { project: pathValue(item.project) }) };
+  });
+  const sorted = <T>(input: T[]): T[] => {
+    const result = input.map(item => ({ item, key: canonicalScopedJson(item) })).sort((a, b) => order(a.key, b.key));
+    if (result.some((entry, index) => index > 0 && entry.key === result[index - 1].key)) throw new Error("Duplicate source list entry");
+    return result.map(entry => entry.item);
+  };
+  return { version: 1, machine: value.machine, globalRoot: pathValue(value.globalRoot), projects: sorted(projects(value.projects)),
+    repos: sorted(projects(value.repos)), transcriptRoots: sorted(value.transcriptRoots.map(pathValue)), additional: sorted(additional) };
+}
+
+function assertDirectory(path: string): void {
+  const stat = lstatSync(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(path) !== path) throw new Error("Unsafe directory");
+}
+function sameStat(a: ReturnType<typeof fstatSync>, b: ReturnType<typeof fstatSync>): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && b.nlink === 1;
+}
+function missing(path: string): boolean {
+  try { assertDirectory(dirname(path)); return !lstatSync(path, { throwIfNoEntry: false }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
+}
+function readBounded(path: string, limit: number, privateFile = false): Buffer {
+  assertDirectory(dirname(path));
+  const initial = lstatSync(path);
+  if (!initial.isFile() || initial.nlink !== 1 || realpathSync(path) !== path ||
+      typeof process.getuid === "function" && initial.uid !== process.getuid() ||
+      privateFile && process.platform !== "win32" && (initial.mode & 0o077) !== 0) throw new Error("Unsafe file");
+  if (!Number.isSafeInteger(initial.size) || initial.size < 0 || initial.size > limit) throw new Error("Oversized file");
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd);
+    if (!sameStat(initial, before)) throw new Error("Changed file");
+    const bytes = Buffer.alloc(before.size); let used = 0;
+    while (used < bytes.length) {
+      const count = readSync(fd, bytes, used, bytes.length - used, used);
+      if (!count) throw new Error("Changed file");
+      used += count;
+    }
+    if (!sameStat(before, fstatSync(fd)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed file");
+    return bytes;
+  } finally { closeSync(fd); }
+}
+function json(bytes: Buffer): unknown {
+  return parseRoamJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+}
+
+function sidecars(path: string): void {
+  assertDirectory(dirname(path));
+  const name = basename(path);
+  if (readdirSync(dirname(path)).some(n => n === `${name}-wal` || n === `${name}-shm` || n === `${name}-journal` || n.startsWith(`${name}-mj`))) {
+    throw new Error("Unaccounted SQLite sidecar");
+  }
+}
+function databaseBytes(path: string): Buffer {
+  sidecars(path);
+  const bytes = readBounded(path, DB_LIMIT);
+  sidecars(path);
+  return bytes;
+}
+function value(v: unknown): unknown {
+  if (typeof v === "bigint") { const n = Number(v); if (!Number.isSafeInteger(n)) throw new Error("Unsafe database integer"); return n; }
+  if (Buffer.isBuffer(v)) return { blobBase64: v.toString("base64") };
+  if (v === null || typeof v === "string" || typeof v === "number" && Number.isFinite(v)) return v;
+  throw new Error("Unsupported database value");
+}
+function tableSnapshot(db: Database.Database, names: readonly string[]): Tables {
+  const tables: Tables = {};
+  const available = new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as { name: string }[]).map(row => row.name));
+  for (const name of names) {
+    if (!available.has(name)) { tables[name] = null; continue; }
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) throw new Error("Invalid table name");
+    const columns = (db.prepare(`PRAGMA table_info("${name}")`).all() as { name: string }[]).map(column => column.name);
+    const rows = (db.prepare(`SELECT * FROM "${name}" LIMIT ${ROW_LIMIT + 1}`).safeIntegers().all() as Record<string, unknown>[])
+      .map(row => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, value(v)])));
+    if (rows.length > ROW_LIMIT) throw new Error("Evidence table exceeds limit");
+    rows.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
+    tables[name] = { columns, rows };
+  }
+  return tables;
+}
+function openMemorySnapshot(bytes: Buffer): Database.Database {
+  // SQLite's deserializer otherwise tries to open a WAL for a memory database.
+  // The source is accepted only with no sidecars, so its main file is the full
+  // closed snapshot. Change only the private buffer's SQLite format flags.
+  const copy = Buffer.from(bytes);
+  if (copy.length < 100 || copy.subarray(0, 16).toString("binary") !== "SQLite format 3\0") throw new Error("Invalid SQLite file");
+  if (copy[18] === 2 && copy[19] === 2) { copy[18] = 1; copy[19] = 1; }
+  else if (copy[18] !== 1 || copy[19] !== 1) throw new Error("Unsupported SQLite format");
+  return openSqliteRaw(copy, { readonly: true });
+}
+function snapshotTables(bytes: Buffer, names?: readonly string[]): Tables {
+  const db = openMemorySnapshot(bytes);
+  try {
+    if (db.pragma("quick_check", { simple: true }) !== "ok") throw new Error("Inconsistent SQLite snapshot");
+    const tables = names ?? (db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[]).map(row => row.name);
+    return tableSnapshot(db, tables);
+  } finally { db.close(); }
+}
+const CATALOG_TABLES = ["projects", "session_bindings", "roam_store_links", "roam_folder_associations", "roam_repo_maps", "roam_workspace_maps", "roam_locations", "session_homes", "roam_home_actions", "roam_cursors", "run_routes"];
+
+function issue(path: string, error: unknown): Issue {
+  const e = error as NodeJS.ErrnoException;
+  const message = error instanceof Error ? error.message : "";
+  return { path, code: e?.code === "ENOENT" ? "missing" : /sidecar/i.test(message) ? "sqlite-sidecar"
+    : /oversized/i.test(message) ? "source-too-large" : /aggregate limit/i.test(message) ? "evidence-limit"
+    : /unsafe|symlink/i.test(message) ? "unsafe-source" : /changed/i.test(message) ? "changed-source" : "unreadable-source",
+    ...(message ? { detail: message } : {}) };
+}
+function entries(path: string): string[] {
+  try { assertDirectory(dirname(path)); assertDirectory(path); const names = readdirSync(path).sort(order); if (names.length > ENTRY_LIMIT) throw new Error("Directory exceeds limit"); return names; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+}
+function machineDirectory(path: string): ManifestPart["machineDirectory"] {
+  try {
+    assertDirectory(dirname(path));
+    const before = lstatSync(path, { throwIfNoEntry: false });
+    if (!before) return { path, kind: "missing" };
+    assertDirectory(path);
+    const names = entries(path);
+    const after = lstatSync(path);
+    if (before.dev !== after.dev || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs ||
+        before.ctimeMs !== after.ctimeMs || realpathSync(path) !== path) throw new Error("Changed directory");
+    return { path, kind: "present", entries: names, sha256: hash(canonicalScopedJson(names)) };
+  } catch { return { path, kind: "refused" }; }
+}
+function header(path: string): Header {
+  assertDirectory(dirname(path));
+  const before = lstatSync(path);
+  if (!before.isFile() || before.nlink !== 1 || realpathSync(path) !== path) throw new Error("Unsafe transcript");
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!sameStat(before, fstatSync(fd))) throw new Error("Changed transcript");
+    const bytes = Buffer.alloc(HEADER_LIMIT); let used = 0, end = -1;
+    while (used < bytes.length && end < 0) { const n = readSync(fd, bytes, used, bytes.length - used, used); if (!n) break; used += n; end = bytes.indexOf(10); }
+    if (end < 0 || end >= used) throw new Error("Incomplete transcript header");
+    if (!sameStat(before, fstatSync(fd)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed transcript");
+    const line = bytes.subarray(0, end + 1), parsed = json(line.subarray(0, -1));
+    if (!record(parsed) || parsed.type !== "session" || !Number.isInteger(parsed.version) || !text(parsed.id) ||
+        !absolute(parsed.cwd) || !text(parsed.timestamp) || !Number.isFinite(Date.parse(parsed.timestamp))) throw new Error("Invalid transcript header");
+    return { path, id: parsed.id, cwd: parsed.cwd, version: parsed.version as number, timestamp: parsed.timestamp, sha256: hash(line) };
+  } finally { closeSync(fd); }
+}
+function transcriptHeaders(roots: string[], errors: Issue[]): Header[] {
+  const headers: Header[] = []; let count = 0;
+  function visit(dir: string): void {
+    assertDirectory(dir);
+    for (const name of entries(dir)) {
+      if (++count > ENTRY_LIMIT) throw new Error("Transcript discovery limit exceeded");
+      const path = join(dir, name), stat = lstatSync(path);
+      if (stat.isSymbolicLink()) { errors.push({ code: "unsafe-transcript", path }); continue; }
+      if (stat.isDirectory()) visit(path);
+      else if (name.endsWith(".jsonl")) {
+        try { headers.push(header(path)); } catch (error) { errors.push({ ...issue(path, error), code: "transcript-unreadable" }); }
+      }
+    }
+  }
+  for (const root of roots) {
+    try { visit(root); } catch (error) { errors.push({ ...issue(root, error), code: "transcript-root-unreadable" }); }
+  }
+  return headers.sort((a, b) => order(a.path, b.path));
+}
+function sqliteWrapper(bytes: Buffer, path: string): Db {
+  const raw = openMemorySnapshot(bytes);
+  // The buffer is the verified snapshot of this path. T03 uses name only to
+  // bind an unnamed native store to its original source, not to open it.
+  const named = new Proxy(raw, { get(target, key) { if (key === "name") return path; const v = Reflect.get(target, key, target); return typeof v === "function" ? v.bind(target) : v; } });
+  const readonly = (): never => { throw new Error("read-only snapshot"); };
+  return { raw: named, prepare: sql => raw.prepare(sql), exec: readonly, transaction: readonly, afterCommit: readonly,
+    pragma: sql => raw.pragma(sql, { simple: true }), loadVec: readonly, withRetry: fn => fn(), close: () => raw.close() };
+}
+
+/** Collect evidence only. A successful collection never grants migration authority. */
+export function collectOffline(sources: SourceList, options: { cohort: string; scratchRoot: string }): ManifestPart {
+  sources = parseSourceList(sources);
+  if (!text(options.cohort) || options.cohort.length > 128) throw new Error("Invalid cohort");
+  const scratch = pathValue(options.scratchRoot); assertDirectory(scratch);
+  const errors: Issue[] = [], files = new Map<string, FileEntry>();
+  const bytesByPath = new Map<string, Buffer>();
+  let totalBytes = 0;
+  const retain = (path: string): Buffer => {
+    const existing = bytesByPath.get(path);
+    if (existing) return existing;
+    sidecars(path);
+    const stat = lstatSync(path);
+    if (stat.size > DB_LIMIT) throw new Error("Oversized file");
+    if (stat.size > TOTAL_DB_LIMIT - totalBytes) throw new Error("Source aggregate limit exceeded");
+    const bytes = databaseBytes(path);
+    if (bytes.length > TOTAL_DB_LIMIT - totalBytes) throw new Error("Source aggregate limit exceeded");
+    bytesByPath.set(path, bytes); totalBytes += bytes.length;
+    return bytes;
+  };
+  const add = (path: string, scope: Scope | "unknown", origin: string, project: string | null = null, key?: string) => {
+    if (!absolute(path)) { errors.push({ code: "invalid-discovered-path", detail: origin }); return; }
+    let entry = files.get(path);
+    if (!entry) { entry = { path, scope, project, origins: [], expectedKeys: [], kind: "refused", errors: [] }; files.set(path, entry); }
+    else {
+      if (scope !== "unknown" && entry.scope !== "unknown" && entry.scope !== scope) entry.errors.push({ code: "conflicting-scope" });
+      if (entry.scope === "unknown") entry.scope = scope;
+      if (project && entry.project && project !== entry.project) entry.errors.push({ code: "conflicting-project" });
+      if (!entry.project) entry.project = project;
+    }
+    if (!entry.origins.includes(origin)) entry.origins.push(origin);
+    if (key && !entry.expectedKeys.includes(key)) entry.expectedKeys.push(key);
+  };
+  const global = join(sources.globalRoot, "spider.db");
+  add(global, "global", "declared");
+  for (const row of sources.projects) add(row.path, "worktree", "declared", row.project);
+  for (const row of sources.repos) add(row.path, "repo", "declared", row.project);
+  for (const row of sources.additional) add(row.path, row.scope, "declared", row.project ?? null);
+  let catalog: ManifestPart["catalog"] = null;
+  try {
+    const bytes = retain(global);
+    catalog = { path: global, sha256: hash(bytes), tables: snapshotTables(bytes, CATALOG_TABLES) };
+    const rows = (name: string) => catalog!.tables[name]?.rows ?? [];
+    for (const row of rows("projects")) {
+      if (!absolute(row.real_path) || !absolute(row.project_key) || !absolute(row.db_path) || !inside(row.project_key, row.real_path)) {
+        errors.push({ code: "invalid-registration" });
+        if (absolute(row.db_path)) add(row.db_path, "worktree", "catalog");
+        continue;
+      }
+      add(row.db_path, "worktree", "catalog", row.project_key);
+      if (row.git_common_dir !== null && row.git_common_dir !== undefined) {
+        if (absolute(row.git_common_dir)) add(join(row.git_common_dir, "spider", "repo.db"), "repo", "catalog", row.project_key);
+        else errors.push({ code: "invalid-registration", path: row.db_path });
+      } else if (row.real_path === row.project_key && row.db_path === join(row.project_key, ".spider", "project.db")) {
+        add(join(row.project_key, ".spider", "repo.db"), "repo", "catalog", row.project_key);
+      } else {
+        files.get(row.db_path)!.errors.push({ code: "repo-location-unproved" });
+      }
+    }
+    for (const row of rows("roam_store_links")) {
+      const key = row.store_key;
+      if (!absolute(row.file) || !text(key) || !(key.startsWith("worktree:") || key.startsWith("repo:"))) { errors.push({ code: "invalid-store-link" }); continue; }
+      add(row.file, key.startsWith("worktree:") ? "worktree" : "repo", "link", null, key);
+    }
+    for (const folder of rows("roam_folder_associations")) {
+      if (!absolute(folder.path) || !text(folder.worktree_key) || !text(folder.repo_key)) { errors.push({ code: "invalid-folder-association" }); continue; }
+      const work = rows("roam_store_links").filter(link => link.store_key === folder.worktree_key);
+      const repo = rows("roam_store_links").filter(link => link.store_key === folder.repo_key);
+      if (work.length !== 1 || repo.length !== 1 || !absolute(work[0].file) || !absolute(repo[0].file) ||
+          !folder.worktree_key.startsWith("worktree:") || !folder.repo_key.startsWith("repo:") || work[0].storage !== repo[0].storage) {
+        errors.push({ code: "unresolved-folder-association", path: folder.path }); continue;
+      }
+      add(work[0].file, "worktree", "association", folder.path, folder.worktree_key);
+      add(repo[0].file, "repo", "association", null, folder.repo_key);
+    }
+    for (const row of rows("roam_workspace_maps")) {
+      if (!text(row.repo_key) || !text(row.workspace_id) || !absolute(row.path)) { errors.push({ code: "invalid-workspace-map" }); continue; }
+      const key = `worktree:${row.repo_key}:${row.workspace_id}`;
+      if (![...files.values()].some(file => file.expectedKeys.includes(key))) add(join(row.path, ".spider", "project.db"), "worktree", "map", row.path, key);
+    }
+    for (const row of rows("roam_repo_maps")) {
+      if (!text(row.repo_key) || !absolute(row.path)) { errors.push({ code: "invalid-repo-map" }); continue; }
+      const key = `repo:${row.repo_key}`;
+      if (![...files.values()].some(file => file.expectedKeys.includes(key))) {
+        const registration = rows("projects").find(project => (project.project_key === row.path || project.real_path === row.path) && absolute(project.git_common_dir));
+        if (registration && absolute(registration.git_common_dir)) add(join(registration.git_common_dir, "spider", "repo.db"), "repo", "map", row.path, key);
+        else errors.push({ code: "unresolved-repo-map", path: row.path, detail: key });
+      }
+    }
+    for (const row of rows("roam_cursors")) {
+      if (row.peer_machine !== "" || typeof row.peer_stream !== "string") continue;
+      const intent = "spider-local:mapping-intent:", redirect = "spider-local:mapping-redirect:";
+      const prefix = row.peer_stream.startsWith(intent) ? intent : row.peer_stream.startsWith(redirect) ? redirect : null;
+      if (!prefix) continue;
+      try {
+        const parsed = json(Buffer.from(row.peer_stream.slice(prefix.length), "utf8"));
+        if (!Array.isArray(parsed) || parsed.length !== 2 || !text(parsed[0])) throw new Error("Invalid mapping state");
+        if (prefix === intent) {
+          errors.push({ code: "pending-mapping", detail: row.peer_stream });
+          const state = parsed[1];
+          if (!record(state) || !text(state.store_key) || !absolute(state.target_path) ||
+              !(state.store_key.startsWith("worktree:") || state.store_key.startsWith("repo:"))) throw new Error("Invalid mapping intent");
+          add(state.target_path, state.store_key.startsWith("repo:") ? "repo" : "worktree", "pending", null, state.store_key);
+        } else {
+          const key = parsed[0];
+          if (!absolute(parsed[1]) || !(key.startsWith("worktree:") || key.startsWith("repo:"))) throw new Error("Invalid mapping redirect");
+          add(parsed[1], key.startsWith("repo:") ? "repo" : "worktree", "redirect", null, key);
+        }
+      } catch { errors.push({ code: "invalid-mapping-state", detail: row.peer_stream }); }
+    }
+  } catch (error) { errors.push({ ...issue(global, error), code: "catalog-unavailable" }); }
+
+  const privateDir = join(sources.globalRoot, "roam", "stores");
+  let privateNames: string[] = [], privateProblem: Issue | undefined;
+  try {
+    privateNames = entries(privateDir);
+    for (const name of privateNames.filter(name => name.endsWith(".db"))) {
+      const path = join(privateDir, name); let scope: Scope | "unknown" = "unknown", key: string | undefined, failure: Issue | undefined;
+      try {
+        const bytes = retain(path);
+        const meta = snapshotTables(bytes, ["roam_meta"]).roam_meta?.rows.find(row => row.id === 1);
+        if (typeof meta?.store_key === "string") { key = meta.store_key; if (key.startsWith("worktree:")) scope = "worktree"; else if (key.startsWith("repo:")) scope = "repo"; }
+      } catch (error) { failure = issue(path, error); }
+      add(path, scope, "private", null, key);
+      if (failure) files.get(path)!.errors.push(failure);
+    }
+  } catch (error) { privateProblem = issue(privateDir, error); errors.push({ ...privateProblem, code: "private-stores-unreadable" }); }
+
+  // All known source directories must be outside scratch before F01 creates a copy.
+  const sourceRoots = [sources.globalRoot, ...sources.transcriptRoots, ...sources.projects.map(p => p.project), ...sources.repos.map(p => p.project),
+    ...sources.additional.flatMap(p => p.project ? [p.project] : []), ...[...files.values()].map(file => dirname(file.path))];
+  if (sourceRoots.some(root => inside(root, scratch))) throw new Error("Scratch must be outside every source directory");
+  const fileList = [...files.values()].sort((a, b) => order(a.path, b.path));
+  const physicalPaths = new Map<string, FileEntry>();
+  for (const file of fileList) {
+    try {
+      assertDirectory(dirname(file.path));
+      const stat = lstatSync(file.path, { bigint: true });
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      const identity = `${stat.dev}:${stat.ino}`, previous = physicalPaths.get(identity);
+      if (previous) { previous.errors.push({ code: "duplicate-instance" }); file.errors.push({ code: "duplicate-instance" }); }
+      else physicalPaths.set(identity, file);
+    } catch { /* Missing and unsafe entries are reported by the reader. */ }
+  }
+  for (const file of fileList) {
+    file.origins.sort(order); file.expectedKeys.sort(order);
+    if (!file.origins.includes("declared")) file.errors.push({ code: "not-declared" });
+    if (file.expectedKeys.length > 1) file.errors.push({ code: "conflicting-keys" });
+    if (file.scope === "unknown") { file.errors.push({ code: "unknown-scope" }); continue; }
+    try {
+      if (missing(file.path)) { file.kind = "missing"; file.errors.push({ code: "missing" }); continue; }
+      const bytes = retain(file.path);
+      const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
+      if (inspected.kind === "missing") throw new Error("Changed source");
+      if (hash(bytes) !== inspected.inventory.file.sha256) throw new Error("Changed source");
+      file.kind = "present"; file.inventory = inspected.inventory;
+      file.changeRefs = (file.inventory.tables.roam_changes?.rows ?? []).map((row, index) => {
+        if (typeof row.seq !== "number" || typeof row.change_id !== "string") throw new Error("Invalid change identity");
+        return { seq: row.seq, changeId: row.change_id, row: index, sha256: hash(canonicalScopedJson(row)) };
+      });
+      if (file.inventory.machine !== null && file.inventory.machine !== sources.machine) file.errors.push({ code: "machine-mismatch" });
+      if (file.expectedKeys.some(key => key !== file.inventory!.storeKey)) file.errors.push({ code: "key-mismatch" });
+      if (file.origins.includes("private") && (!file.inventory.storeKey || file.path !== join(privateDir, `${hash(file.inventory.storeKey)}.db`))) {
+        file.errors.push({ code: "private-name-mismatch" });
+      }
+      for (const link of catalog?.tables.roam_store_links?.rows.filter(row => row.file === file.path) ?? []) {
+        const identity = file.inventory.file;
+        const privateFile = join(sources.globalRoot, "roam", "stores", `${hash(String(link.store_key))}.db`);
+        if (typeof link.dev !== "string" || typeof link.ino !== "string" ||
+            !matchesSavedInodeAtSamePath({ dev: link.dev, ino: link.ino }, identity) ||
+            link.machine_id !== sources.machine || link.machine_id !== file.inventory.machine || link.stream_id !== file.inventory.stream ||
+            link.storage !== "native" && link.storage !== "private" ||
+            link.storage === "private" && file.path !== privateFile || link.storage === "native" && inside(join(sources.globalRoot, "roam", "stores"), file.path)) {
+          file.errors.push({ code: "link-identity-mismatch" });
+        }
+      }
+    } catch (error) { file.kind = "refused"; delete file.inventory; delete file.changeRefs; file.errors.push(issue(file.path, error)); }
+  }
+  const instances = new Map<string, FileEntry>();
+  for (const file of fileList) if (file.inventory) {
+    const prior = instances.get(file.inventory.file.instance);
+    if (prior) { file.errors.push({ code: "duplicate-instance" }); prior.errors.push({ code: "duplicate-instance" }); }
+    else instances.set(file.inventory.file.instance, file);
+  }
+  const keyOwners = new Map<string, FileEntry>();
+  for (const file of fileList) if (file.inventory?.storeKey) {
+    const prior = keyOwners.get(file.inventory.storeKey);
+    if (prior && prior.inventory?.file.instance !== file.inventory.file.instance) {
+      file.errors.push({ code: "alias-different-identity" }); prior.errors.push({ code: "alias-different-identity" });
+    } else keyOwners.set(file.inventory.storeKey, file);
+  }
+
+  for (const file of fileList) if (file.kind === "present" && file.scope === "worktree" && file.project && file.inventory) {
+    const registrations = catalog?.tables.projects?.rows.filter(row => row.project_key === file.project && row.db_path === file.path &&
+      absolute(row.real_path) && inside(file.project!, row.real_path)) ?? [];
+    try {
+      assertDirectory(file.project);
+      const stat = lstatSync(file.project, { bigint: true });
+      if (typeof process.getuid === "function" && stat.uid !== BigInt(process.getuid()) || stat.ino === 0n) throw new Error("Unsafe project root");
+      file.projectIdentity = { path: file.project, dev: String(stat.dev), ino: String(stat.ino) };
+      const associations = (catalog?.tables.roam_folder_associations?.rows ?? []).filter(row => row.path === file.project &&
+        row.worktree_key === file.inventory!.storeKey && typeof row.dev === "string" && typeof row.ino === "string" &&
+        matchesSavedInodeAtSamePath({ dev: row.dev, ino: row.ino }, stat));
+      const validAssociation = associations.some(association => {
+        const links = catalog?.tables.roam_store_links?.rows ?? [];
+        const work = links.find(link => link.store_key === association.worktree_key && link.file === file.path);
+        const repo = links.find(link => link.store_key === association.repo_key);
+        const repoFile = fileList.find(candidate => candidate.path === repo?.file);
+        const invalid = ["key-mismatch", "machine-mismatch", "link-identity-mismatch", "private-name-mismatch", "duplicate-instance", "alias-different-identity"];
+        return !!work && !!repo && work.storage === repo.storage && !!repoFile && repoFile.kind === "present" &&
+          !file.errors.some(error => invalid.includes(error.code)) && !repoFile.errors.some(error => invalid.includes(error.code));
+      });
+      if (registrations.length !== 1 && !validAssociation) file.errors.push({ code: "unverified-project" });
+    } catch { file.errors.push({ code: "unverified-project" }); }
+  }
+
+  const roamingDirectory = machineDirectory(join(sources.globalRoot, "roam"));
+  if (roamingDirectory.kind === "refused") errors.push({ code: "machine-directory-unreadable", path: roamingDirectory.path });
+  const configuration: ManifestPart["configuration"] = [];
+  const aliases = new Map<string, string>();
+  const observeAlias = (alias: unknown, machine: unknown, path: string) => {
+    if (!text(alias) || !isRoamUuid(machine)) { errors.push({ code: "invalid-peer", path }); return; }
+    const normalized = alias.toLowerCase(), prior = aliases.get(normalized);
+    if (prior && prior !== machine) errors.push({ code: "alias-conflict", path });
+    aliases.set(normalized, machine);
+  };
+  for (const path of [join(sources.globalRoot, "roam", "machine.json"), join(sources.globalRoot, "roam", "config.json")]) {
+    let bytes: Buffer;
+    try { bytes = readBounded(path, JSON_LIMIT, true); }
+    catch (error) {
+      const problem = issue(path, error);
+      configuration.push({ path, kind: problem.code === "missing" ? "missing" : "refused" });
+      if (problem.code !== "missing") errors.push(problem);
+      continue;
+    }
+    let decoded = false;
+    try {
+      const data = json(bytes); decoded = true;
+      if (!record(data)) throw new Error("Invalid configuration");
+      if (path.endsWith(`${sep}machine.json`)) {
+        if (!isRoamUuid(data.machineId) || Object.keys(data).length !== 1) throw new Error("Invalid machine identity");
+        configuration.push({ path, kind: "present", sha256: hash(bytes), facts: { machineId: data.machineId } });
+        if (data.machineId !== sources.machine) errors.push({ code: "machine-mismatch", path });
+      } else {
+        if (Array.isArray(data.peers)) for (const peer of data.peers) {
+          if (record(peer)) observeAlias(peer.alias, peer.machineId, path);
+        }
+        const parsed = parseConfig(withoutWorkspaceLimit(data));
+        const routes = parsed.intercom.routes.map(route => {
+          observeAlias(route.peer.alias, route.peer.machineId, path);
+          return { kind: route.kind, peer: { machineId: route.peer.machineId },
+            ...(route.kind === "relay" ? { via: route.via } : {}) };
+        });
+        configuration.push({ path, kind: "present", sha256: hash(bytes), facts: {
+          machineId: parsed.machineId, hubMachineId: parsed.hubMachineId, role: parsed.role,
+          peers: parsed.peers.map(peer => ({ machineId: peer.machineId })), intercom: { routes },
+        } });
+        if (parsed.machineId !== sources.machine) errors.push({ code: "machine-mismatch", path });
+      }
+    } catch {
+      configuration.push({ path, kind: decoded ? "present" : "refused", sha256: hash(bytes) });
+      errors.push({ code: path.endsWith(`${sep}machine.json`) ? "invalid-machine-identity" : "invalid-config", path });
+    }
+  }
+  const routePath = join(sources.globalRoot, "roam", "intercom-v0.json");
+  let routeBytes: Buffer | undefined;
+  try { routeBytes = readBounded(routePath, JSON_LIMIT, true); }
+  catch (error) {
+    const problem = issue(routePath, error);
+    configuration.push({ path: routePath, kind: problem.code === "missing" ? "missing" : "refused" });
+    if (problem.code !== "missing") errors.push({ ...problem, code: "routes-unavailable" });
+  }
+  let routeDecoded = false;
+  if (routeBytes) try {
+    const data = json(routeBytes); routeDecoded = true;
+    if (!record(data) || (data.version !== 1 && data.version !== 2) || !Array.isArray(data.sendTo) || !Array.isArray(data.acceptFrom) ||
+        data.sendTo.length > ENTRY_LIMIT || data.acceptFrom.length > ENTRY_LIMIT) throw new Error("Invalid routes");
+    keys(data, ["version", "sendTo", "acceptFrom", ...(data.version === 2 ? ["relays", "linkTo"] : [])]);
+    const routePeer = (peer: unknown) => {
+      if (!record(peer) || !text(peer.alias) || !isRoamUuid(peer.machineId)) throw new Error("Invalid route peer");
+      observeAlias(peer.alias, peer.machineId, routePath);
+      return { machineId: peer.machineId };
+    };
+    const sendTo = data.sendTo.map(routePeer), acceptFrom = data.acceptFrom.map(routePeer);
+    for (const name of ["relays", "linkTo"]) if (data[name] !== undefined &&
+        (!Array.isArray(data[name]) || (data[name] as unknown[]).length > ENTRY_LIMIT || !(data[name] as unknown[]).every(isRoamUuid))) throw new Error("Invalid route list");
+    configuration.push({ path: routePath, kind: "present", sha256: hash(routeBytes), facts: { sendTo, acceptFrom,
+      relays: data.relays ?? [], linkTo: data.linkTo ?? [] } });
+  } catch {
+    configuration.push({ path: routePath, kind: routeDecoded ? "present" : "refused", sha256: hash(routeBytes) });
+    errors.push({ code: "routes-unavailable", path: routePath });
+  }
+  const journalPath = join(sources.globalRoot, "roam", "journal.db");
+  let journal: ManifestPart["journal"] = null, journalMissing = false;
+  try { const bytes = databaseBytes(journalPath); journal = { path: journalPath, sha256: hash(bytes), tables: snapshotTables(bytes) }; }
+  catch (error) { const problem = issue(journalPath, error); journalMissing = problem.code === "missing"; if (!journalMissing) errors.push({ ...problem, code: "journal-unavailable" }); }
+  if (configuration.some(item => item.path.endsWith(`${sep}config.json`) && item.kind === "present")) {
+    if (journalMissing) errors.push({ code: "journal-missing", path: journalPath });
+    if (configuration.some(item => item.path.endsWith(`${sep}machine.json`) && item.kind === "missing")) errors.push({ code: "machine-identity-missing" });
+  }
+  for (const row of journal?.tables.roam_peer_reservations?.rows ?? []) observeAlias(row.alias_key, row.machine_id, journalPath);
+  for (const row of journal?.tables.roam_operations?.rows ?? []) {
+    if (row.result_json === null || !Object.hasOwn(row, "result_json")) errors.push({ code: "pending-operation", path: journalPath,
+      ...(text(row.operation_id) ? { detail: row.operation_id } : {}) });
+  }
+  for (const row of journal?.tables.freeze_journal?.rows ?? []) {
+    if (row.state !== "complete" && row.state !== "aborted") errors.push({ code: "pending-freeze", path: journalPath,
+      ...(text(row.session_id) ? { detail: row.session_id } : {}) });
+  }
+  for (const [table, contents] of Object.entries(journal?.tables ?? {})) {
+    for (const row of contents?.rows ?? []) for (const [column, data] of Object.entries(row)) {
+      if (!column.endsWith("_json") || data === null) continue;
+      try { if (typeof data !== "string") throw new Error("Invalid JSON"); json(Buffer.from(data, "utf8")); }
+      catch { errors.push({ code: "journal-invalid-json", path: journalPath, detail: `${table}.${column}` }); }
+    }
+  }
+  const headerErrors: Issue[] = [];
+  const headers = transcriptHeaders(sources.transcriptRoots, headerErrors);
+  errors.push(...headerErrors);
+  const managed = new Map<string, ReturnType<typeof parsePlacement>>();
+  for (const row of catalog?.tables.roam_cursors?.rows ?? []) {
+    const prefix = "spider-local:relocate-managed:";
+    if (row.peer_machine !== "" || typeof row.peer_stream !== "string" || !row.peer_stream.startsWith(prefix)) continue;
+    try {
+      const parsed = json(Buffer.from(row.peer_stream.slice(prefix.length), "utf8"));
+      if (!Array.isArray(parsed) || parsed.length !== 2 || !text(parsed[0])) throw new Error("Invalid placement");
+      const placement = parsePlacement(parsed[1]);
+      if (placement.sessionId !== parsed[0] || managed.has(parsed[0])) throw new Error("Conflicting placement");
+      managed.set(parsed[0], placement);
+      if (placement.machineId !== sources.machine) { errors.push({ code: "foreign-placement", detail: parsed[0] }); continue; }
+      if (placement.historyMachine !== sources.machine) continue;
+      if (!sources.transcriptRoots.some(root => inside(root, placement.file))) {
+        errors.push({ code: "unlisted-placement", path: placement.file, detail: parsed[0] });
+      } else if (!headers.some(item => item.path === placement.file)) {
+        errors.push({ code: "placement-header-unavailable", path: placement.file, detail: parsed[0] });
+      }
+    } catch { errors.push({ code: "invalid-placement" }); }
+  }
+  const projectPaths = new Set([...(catalog?.tables.projects?.rows ?? []).map(row => row.project_key),
+    ...(catalog?.tables.roam_folder_associations?.rows ?? []).map(row => row.path),
+    ...(catalog?.tables.roam_workspace_maps?.rows ?? []).map(row => row.path)]);
+  for (const row of catalog?.tables.session_bindings?.rows ?? []) {
+    if (!text(row.session_id) || !absolute(row.worktree_root) || !projectPaths.has(row.worktree_root)) {
+      errors.push({ code: "unverified-session-binding", ...(text(row.session_id) ? { detail: row.session_id } : {}) });
+    }
+  }
+  for (const row of catalog?.tables.roam_locations?.rows ?? []) {
+    if (!text(row.session_id) || row.file === null) continue;
+    if (!absolute(row.file)) { errors.push({ code: "invalid-location", detail: row.session_id }); continue; }
+    if (!managed.has(row.session_id)) errors.push({ code: "location-origin-unproved", path: row.file, detail: row.session_id });
+  }
+
+  const childBindings: ChildBinding[] = [];
+  const open = new Map<string, Db>();
+  const worktrees = fileList.filter(file => file.kind === "present" && file.scope === "worktree" && file.project && bytesByPath.has(file.path));
+  const dispatches = fileList.filter(file => file.kind === "present" && file.scope === "worktree" &&
+    (!!file.inventory?.tables.runs?.rows.length || !!file.inventory?.tables.run_events?.rows.some(row => row.type === "child_transcript")));
+  const incompleteStores = fileList.some(file => (file.scope === "worktree" || file.scope === "unknown") &&
+    (file.kind !== "present" || !file.project || file.errors.some(error => ["unverified-project", "conflicting-project", "conflicting-scope",
+      "key-mismatch", "machine-mismatch", "link-identity-mismatch", "private-name-mismatch", "alias-different-identity", "duplicate-instance"].includes(error.code))));
+  try {
+    const stores = (incompleteStores ? [] : worktrees).flatMap(file => {
+      const db = sqliteWrapper(bytesByPath.get(file.path)!, file.path); open.set(file.path, db);
+      const cwds = new Set([file.project!]);
+      for (const row of catalog?.tables.projects?.rows ?? []) {
+        if (row.db_path !== file.path || row.project_key !== file.project || !absolute(row.real_path) || !inside(file.project!, row.real_path)) continue;
+        try { assertDirectory(row.real_path); cwds.add(row.real_path); } catch { file.errors.push({ code: "unverified-project" }); }
+      }
+      return [...cwds].sort(order).map(cwd => ({ store: file.inventory?.storeKey ?? file.path, cwd, db }));
+    });
+    for (const file of dispatches) {
+      if (incompleteStores) { file.errors.push({ code: "child-evidence", detail: "Origin worktree or project binding is incomplete" }); continue; }
+      try { childBindings.push(...collectChildBindings(open.get(file.path)!, { machine: sources.machine,
+        dispatchStore: file.inventory?.storeKey ?? file.path, transcriptRoots: sources.transcriptRoots, stores, remote: [] })); }
+      catch (error) { file.errors.push({ code: "child-evidence", detail: error instanceof Error ? error.message : "Child evidence unavailable" }); }
+    }
+  } finally { for (const db of open.values()) db.close(); }
+  childBindings.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
+
+  // Repeat the cold file observation after all other evidence has been gathered.
+  for (const file of fileList) if (file.kind === "present" && file.inventory && file.scope !== "unknown") {
+    try {
+      const again = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
+      if (again.kind !== "present" || canonicalScopedJson(again.inventory) !== canonicalScopedJson(file.inventory)) throw new Error("Changed source");
+    } catch { throw new Error(`Source changed during collection: ${file.path}`); }
+  }
+  for (const file of fileList) {
+    if (file.kind === "missing" && !missing(file.path)) throw new Error("Missing source appeared during collection");
+    if (file.projectIdentity) {
+      assertDirectory(file.projectIdentity.path);
+      const stat = lstatSync(file.projectIdentity.path, { bigint: true });
+      if (String(stat.dev) !== file.projectIdentity.dev || String(stat.ino) !== file.projectIdentity.ino) throw new Error("Project identity changed during collection");
+    }
+  }
+  if (catalog && hash(databaseBytes(global)) !== catalog.sha256) throw new Error("Catalog changed during collection");
+  if (journal && hash(databaseBytes(journalPath)) !== journal.sha256) throw new Error("Journal changed during collection");
+  if (journalMissing && !missing(journalPath)) throw new Error("Journal appeared during collection");
+  try {
+    const again = entries(privateDir);
+    if (privateProblem || canonicalScopedJson(again) !== canonicalScopedJson(privateNames)) throw new Error("Private stores changed during collection");
+  } catch (error) {
+    if (!privateProblem || canonicalScopedJson(issue(privateDir, error)) !== canonicalScopedJson(privateProblem)) throw new Error("Private stores changed during collection");
+  }
+  for (const config of configuration) {
+    if (config.kind === "present" && hash(readBounded(config.path, JSON_LIMIT, true)) !== config.sha256) throw new Error("Configuration changed during collection");
+    if (config.kind === "missing" && !missing(config.path)) throw new Error("Configuration appeared during collection");
+  }
+  if (canonicalScopedJson(machineDirectory(roamingDirectory.path)) !== canonicalScopedJson(roamingDirectory)) {
+    throw new Error("Machine directory changed during collection");
+  }
+  const recheckedHeaderErrors: Issue[] = [];
+  const recheckedHeaders = transcriptHeaders(sources.transcriptRoots, recheckedHeaderErrors);
+  if (canonicalScopedJson(headers) !== canonicalScopedJson(recheckedHeaders) ||
+      canonicalScopedJson(headerErrors) !== canonicalScopedJson(recheckedHeaderErrors)) throw new Error("Transcript tree changed during collection");
+  for (const file of fileList) file.errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
+  errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
+  return { version: 1, cohort: options.cohort, machine: sources.machine, sources, files: fileList, catalog, journal,
+    machineDirectory: roamingDirectory, configuration, headers, childBindings, errors };
+}
+
+/** Parse and publish one private part. The output is an exclusive atomic link. */
+export function collectToFile(cohort: string, sourceFile: string, output: string): { sha256: string; files: number; holds: number } {
+  pathValue(sourceFile); pathValue(output); assertDirectory(dirname(output));
+  const input = readBounded(sourceFile, JSON_LIMIT, true), sources = parseSourceList(json(input));
+  const scratch = dirname(sourceFile);
+  const part = collectOffline(sources, { cohort, scratchRoot: scratch });
+  const sourceRoots = [sources.globalRoot, ...sources.transcriptRoots, ...sources.projects.map(p => p.project), ...sources.repos.map(p => p.project),
+    ...sources.additional.flatMap(p => p.project ? [p.project] : []), ...part.files.map(f => dirname(f.path))];
+  if (sourceRoots.some(root => inside(root, output) || inside(root, dirname(output)))) throw new Error("Output must be outside every source directory");
+  if (hash(readBounded(sourceFile, JSON_LIMIT, true)) !== hash(input)) throw new Error("Source list changed during collection");
+  const body = Buffer.from(`${canonicalScopedJson(part)}\n`, "utf8");
+  const directory = mkdtempSync(join(dirname(output), ".spider-collection-"));
+  const temporary = join(directory, "part");
+  try {
+    writeFileSync(temporary, body, { flag: "wx", mode: 0o600 });
+    linkSync(temporary, output);
+    unlinkSync(temporary);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+  return { sha256: hash(body), files: part.files.length, holds: part.errors.length + part.files.reduce((n, file) => n + file.errors.length, 0) };
+}
+
+
+const digestText = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+function shape(value: unknown, required: readonly string[], optional: readonly string[] = []): asserts value is Record<string, unknown> {
+  if (!record(value) || required.some(key => !Object.hasOwn(value, key)) ||
+      Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) throw new Error("Invalid evidence fields");
+}
+function list(value: unknown): asserts value is unknown[] {
+  if (!Array.isArray(value) || value.length > ENTRY_LIMIT) throw new Error("Invalid evidence list");
+}
+function strings(value: unknown): asserts value is string[] {
+  list(value);
+  if (!value.every(text) || new Set(value).size !== value.length) throw new Error("Invalid or duplicate evidence values");
+}
+function checkIssue(value: unknown): void {
+  shape(value, ["code"], ["path", "detail"]);
+  if (!text(value.code) || value.path !== undefined && !absolute(value.path) || value.detail !== undefined && !text(value.detail)) {
+    throw new Error("Invalid collector issue");
+  }
+}
+function checkTables(value: unknown): void {
+  if (!record(value) || Object.keys(value).length > ENTRY_LIMIT) throw new Error("Invalid evidence tables");
+  for (const [name, table] of Object.entries(value)) {
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) throw new Error("Invalid evidence table name");
+    if (table === null) continue;
+    shape(table, ["columns", "rows"]); strings(table.columns);
+    if (!Array.isArray(table.rows) || table.rows.length > ROW_LIMIT) throw new Error("Evidence table exceeds limit");
+    const columns = table.columns;
+    for (const row of table.rows) {
+      if (!record(row) || Object.keys(row).length !== columns.length ||
+          columns.some(column => !Object.hasOwn(row, column))) throw new Error("Invalid evidence row");
+    }
+  }
+}
+function checkInventory(value: unknown, path: string, scope: string): asserts value is LegacyInventory {
+  shape(value, ["version", "scope", "file", "machine", "stream", "storeKey", "nativeProject", "head", "digest", "schema", "tables"]);
+  if (!Number.isSafeInteger(value.version) || Number(value.version) < 0 || Number(value.version) > 14 || value.scope !== scope ||
+      !(value.machine === null || isRoamUuid(value.machine)) || !(value.stream === null || isRoamUuid(value.stream)) ||
+      !(value.storeKey === null || text(value.storeKey)) || !(value.nativeProject === null || absolute(value.nativeProject)) ||
+      !(value.head === null || Number.isSafeInteger(value.head) && Number(value.head) >= 0) || !digestText(value.digest)) {
+    throw new Error("Invalid legacy inventory");
+  }
+  shape(value.file, ["path", "dev", "ino", "birthtimeNs", "instance", "sha256"]);
+  if (value.file.path !== path || typeof value.file.dev !== "string" || !/^\d+$/.test(value.file.dev) ||
+      typeof value.file.ino !== "string" || !/^[1-9]\d*$/.test(value.file.ino) ||
+      !(value.file.birthtimeNs === null || typeof value.file.birthtimeNs === "string" && /^\d+$/.test(value.file.birthtimeNs)) ||
+      !digestText(value.file.instance) || !digestText(value.file.sha256)) throw new Error("Invalid file identity");
+  const fields = [value.file.path, value.file.dev, value.file.ino];
+  if (value.file.birthtimeNs !== null) fields.push(value.file.birthtimeNs);
+  if (hash(JSON.stringify(fields)) !== value.file.instance) throw new Error("File identity digest mismatch");
+  list(value.schema);
+  for (const row of value.schema) {
+    shape(row, ["type", "name", "tbl_name", "sql"]);
+    if (!text(row.type) || !text(row.name) || !text(row.tbl_name) || !(row.sql === null || typeof row.sql === "string")) throw new Error("Invalid schema evidence");
+  }
+  checkTables(value.tables);
+  const { digest, ...body } = value;
+  if (hash(canonicalScopedJson(body)) !== digest) throw new Error("Inventory digest mismatch");
+}
+function checkSnapshot(value: unknown): asserts value is ManifestPart["catalog"] {
+  if (value === null) return;
+  shape(value, ["path", "sha256", "tables"]);
+  if (!absolute(value.path) || !digestText(value.sha256)) throw new Error("Invalid database evidence");
+  checkTables(value.tables);
+}
+function checkConfigFacts(value: unknown, file: "machine" | "config" | "route"): void {
+  try {
+    const peer = (input: unknown) => {
+      shape(input, ["machineId"]);
+      if (!isRoamUuid(input.machineId)) throw new Error("Invalid peer identity");
+    };
+    const peers = (input: unknown) => { list(input); for (const item of input) peer(item); };
+    if (file === "machine") {
+      shape(value, ["machineId"]);
+      if (!isRoamUuid(value.machineId)) throw new Error("Invalid machine identity");
+      return;
+    }
+    if (file === "route") {
+      shape(value, ["sendTo", "acceptFrom", "relays", "linkTo"]);
+      peers(value.sendTo); peers(value.acceptFrom);
+      list(value.relays); list(value.linkTo);
+      if (![...value.relays, ...value.linkTo].every(isRoamUuid)) throw new Error("Invalid route identity");
+      return;
+    }
+    shape(value, ["machineId", "hubMachineId", "role", "peers", "intercom"]);
+    if (!isRoamUuid(value.machineId) || !isRoamUuid(value.hubMachineId) ||
+        !(value.role === "hub" && value.machineId === value.hubMachineId || value.role === "box" && value.machineId !== value.hubMachineId)) {
+      throw new Error("Invalid identity facts");
+    }
+    peers(value.peers);
+    shape(value.intercom, ["routes"]); list(value.intercom.routes);
+    for (const route of value.intercom.routes) {
+      shape(route, ["kind", "peer"], ["via"]); peer(route.peer);
+      if (!(route.kind === "direct" && route.via === undefined || route.kind === "relay" && isRoamUuid(route.via))) {
+        throw new Error("Invalid intercom route");
+      }
+    }
+  } catch { throw new Error("Invalid configuration facts"); }
+}
+function checkPart(value: unknown, cohort: string): asserts value is ManifestPart {
+  shape(value, ["version", "cohort", "machine", "sources", "files", "catalog", "journal", "headers", "childBindings", "errors"],
+    ["machineDirectory", "configuration"]);
+  if (value.version !== 1 || value.cohort !== cohort || !isRoamUuid(value.machine)) throw new Error("Invalid part identity");
+  const sources = parseSourceList(value.sources);
+  if (sources.machine !== value.machine || canonicalScopedJson(sources) !== canonicalScopedJson(value.sources)) throw new Error("Invalid part sources");
+  list(value.errors); value.errors.forEach(checkIssue);
+  list(value.files);
+  const paths = new Set<string>(), instances = new Set<string>();
+  for (const file of value.files) {
+    shape(file, ["path", "scope", "project", "origins", "expectedKeys", "kind", "errors"], ["inventory", "projectIdentity", "changeRefs"]);
+    if (!absolute(file.path) || paths.has(file.path) || !["global", "worktree", "repo", "unknown"].includes(String(file.scope)) ||
+        !(file.project === null || absolute(file.project)) || !["present", "missing", "refused"].includes(String(file.kind))) throw new Error("Invalid or duplicate source file");
+    paths.add(file.path); strings(file.origins); strings(file.expectedKeys); list(file.errors); file.errors.forEach(checkIssue);
+    if (file.kind === "present") {
+      if (!Object.hasOwn(file, "inventory") || file.scope === "unknown") throw new Error("Missing present inventory");
+      checkInventory(file.inventory, file.path, String(file.scope));
+      if (instances.has(file.inventory.file.instance)) throw new Error("Duplicate file instance");
+      instances.add(file.inventory.file.instance);
+      list(file.changeRefs);
+      const changes = file.inventory.tables.roam_changes?.rows ?? [];
+      if (file.changeRefs.length !== changes.length) throw new Error("Missing change references");
+      const seen = new Set<number>();
+      for (const ref of file.changeRefs) {
+        shape(ref, ["seq", "changeId", "row", "sha256"]);
+        if (!Number.isSafeInteger(ref.row) || Number(ref.row) < 0 || Number(ref.row) >= changes.length || seen.has(Number(ref.row)) ||
+            !Number.isSafeInteger(ref.seq) || !text(ref.changeId) || !digestText(ref.sha256)) throw new Error("Invalid change reference");
+        seen.add(Number(ref.row));
+        const row = changes[Number(ref.row)];
+        if (row.seq !== ref.seq || row.change_id !== ref.changeId || hash(canonicalScopedJson(row)) !== ref.sha256) throw new Error("Change digest mismatch");
+      }
+    } else if (file.inventory !== undefined || file.changeRefs !== undefined) throw new Error("Unexpected refused inventory");
+    if (file.projectIdentity !== undefined) {
+      shape(file.projectIdentity, ["path", "dev", "ino"]);
+      if (file.projectIdentity.path !== file.project || typeof file.projectIdentity.dev !== "string" || !/^\d+$/.test(file.projectIdentity.dev) ||
+          typeof file.projectIdentity.ino !== "string" || !/^[1-9]\d*$/.test(file.projectIdentity.ino)) throw new Error("Invalid project identity");
+    }
+  }
+  checkSnapshot(value.catalog); checkSnapshot(value.journal);
+  if (value.catalog !== null && value.catalog.path !== join(sources.globalRoot, "spider.db")) throw new Error("Catalog path mismatch");
+  if (value.journal !== null && value.journal.path !== join(sources.globalRoot, "roam", "journal.db")) throw new Error("Journal path mismatch");
+  if (value.machineDirectory !== undefined) {
+    const directory = value.machineDirectory;
+    shape(directory, ["path", "kind"], ["entries", "sha256"]);
+    if (directory.path !== join(sources.globalRoot, "roam") || !["present", "missing", "refused"].includes(String(directory.kind))) throw new Error("Invalid machine directory");
+    if (directory.kind === "present") {
+      strings(directory.entries);
+      const names = directory.entries;
+      if (!digestText(directory.sha256) || hash(canonicalScopedJson(names)) !== directory.sha256 ||
+          names.some((name, index) => name === "." || name === ".." || name.includes(sep) || index > 0 && order(names[index - 1], name) >= 0)) {
+        throw new Error("Machine directory digest mismatch");
+      }
+    } else if (directory.entries !== undefined || directory.sha256 !== undefined) throw new Error("Invalid machine directory evidence");
+  }
+  if (value.configuration !== undefined) {
+    list(value.configuration);
+    const expected = new Set(["machine.json", "config.json", "intercom-v0.json"].map(name => join(sources.globalRoot, "roam", name)));
+    for (const config of value.configuration) {
+      shape(config, ["path", "kind"], ["sha256", "facts"]);
+      if (!absolute(config.path) || !expected.delete(config.path) || !["present", "missing", "refused"].includes(String(config.kind))) throw new Error("Invalid configuration evidence");
+      if (config.kind === "present") {
+        if (!digestText(config.sha256)) throw new Error("Invalid configuration digest");
+        const name = basename(config.path), kind = name === "machine.json" ? "machine" : name === "config.json" ? "config" : "route";
+        if (config.facts === undefined) {
+          const code = kind === "machine" ? "invalid-machine-identity" : kind === "config" ? "invalid-config" : "routes-unavailable";
+          if (!value.errors.some(issue => record(issue) && issue.path === config.path && issue.code === code)) throw new Error("Missing configuration facts");
+        } else checkConfigFacts(config.facts, kind);
+      } else if (config.facts !== undefined || config.sha256 !== undefined &&
+          (config.kind !== "refused" || !digestText(config.sha256))) throw new Error("Invalid absent configuration");
+    }
+    // A prior collector may lack the route observation. The verifier holds it.
+  }
+  list(value.headers);
+  const headerPaths = new Set<string>();
+  for (const header of value.headers) {
+    shape(header, ["path", "id", "cwd", "version", "timestamp", "sha256"]);
+    if (!absolute(header.path) || headerPaths.has(header.path) || !text(header.id) || !absolute(header.cwd) ||
+        !Number.isSafeInteger(header.version) || !text(header.timestamp) || !Number.isFinite(Date.parse(header.timestamp)) || !digestText(header.sha256) ||
+        !sources.transcriptRoots.some(root => inside(root, header.path as string))) throw new Error("Invalid transcript evidence");
+    headerPaths.add(header.path);
+  }
+  list(value.childBindings);
+  const bindingIds = new Set<string>();
+  for (const binding of value.childBindings) {
+    shape(binding, ["child", "parent", "run", "dispatchStore", "childStore", "origin", "headerDigest", "eventUuid"]);
+    if (![binding.child, binding.parent, binding.dispatchStore, binding.childStore, binding.eventUuid].every(text) ||
+        !isRoamUuid(binding.run) || !isRoamUuid(binding.origin) || !digestText(binding.headerDigest) ||
+        bindingIds.has(canonicalScopedJson(binding))) throw new Error("Invalid child binding");
+    bindingIds.add(canonicalScopedJson(binding));
+  }
+}
+
+/** Read only the private bundle; all origin files were captured by collection. */
+export function inspectBundleFile(file: string): { sha256: string; verdicts: ReturnType<typeof verifyInputs>; impacts: ReturnType<typeof fileImpact> } {
+  pathValue(file);
+  const raw = json(readBounded(file, JSON_LIMIT, true));
+  shape(raw, ["version", "cohort", "parts", "writers", "stores", "holders", "resolutions"]);
+  if (raw.version !== 1 || !text(raw.cohort) || raw.cohort.length > 128) throw new Error("Invalid cohort bundle");
+  list(raw.parts); list(raw.writers); list(raw.stores); list(raw.holders); list(raw.resolutions);
+  if (raw.resolutions.length) throw new Error("Resolutions are not available at this stage");
+  const parts: CohortEvidence["parts"] = [], rawParts: { sha256: string; content: unknown }[] = [];
+  const digests = new Set<string>(), machines = new Set<string>(), observations = new Map<string, string>();
+  const observe = (machine: string, path: string, digest: string) => {
+    const key = canonicalScopedJson([machine, path]), previous = observations.get(key);
+    if (previous !== undefined && previous !== digest) throw new Error("Conflicting source digest observations");
+    observations.set(key, digest);
+  };
+  for (const entry of raw.parts) {
+    shape(entry, ["sha256", "content"]);
+    if (!digestText(entry.sha256) || digests.has(entry.sha256) || hash(`${canonicalScopedJson(entry.content)}\n`) !== entry.sha256) throw new Error("Part digest mismatch or duplicate");
+    checkPart(entry.content, raw.cohort);
+    if (machines.has(entry.content.machine)) throw new Error("Duplicate machine part");
+    machines.add(entry.content.machine); digests.add(entry.sha256);
+    const machine = entry.content.machine;
+    for (const file of entry.content.files) if (file.inventory) observe(machine, file.path, file.inventory.file.sha256);
+    for (const snapshot of [entry.content.catalog, entry.content.journal]) if (snapshot) observe(machine, snapshot.path, snapshot.sha256);
+    for (const config of entry.content.configuration ?? []) if (config.sha256) observe(machine, config.path, config.sha256);
+    for (const header of entry.content.headers) observe(machine, header.path, header.sha256);
+    rawParts.push({ sha256: entry.sha256, content: entry.content });
+    // Older parts are retained but cannot prove a native or roaming candidate.
+    const missingDirectory = { path: join(entry.content.sources.globalRoot, "roam"), kind: "refused" as const };
+    const complete = !!entry.content.machineDirectory && entry.content.configuration?.length === 3;
+    const content = { ...entry.content, machineDirectory: entry.content.machineDirectory ?? missingDirectory,
+      configuration: entry.content.configuration ?? [],
+      errors: complete ? entry.content.errors : [...entry.content.errors, { code: "legacy-part-incomplete" }] };
+    parts.push({ sha256: entry.sha256, content: content as ReplayPart });
+  }
+  for (const part of parts) for (const binding of part.content.childBindings) {
+    const origin = parts.find(candidate => candidate.content.machine === binding.origin);
+    const headers = origin?.content.headers.filter(header => header.id === binding.child) ?? [];
+    if (headers.length && !headers.some(header => header.sha256 === binding.headerDigest)) {
+      throw new Error("Conflicting child header digest observations");
+    }
+  }
+  const refs = (value: unknown[]): EvidenceReference[] => {
+    const result: EvidenceReference[] = [], seen = new Set<string>();
+    for (const ref of value) {
+      shape(ref, ["part", "file"]);
+      if (!digestText(ref.part) || !absolute(ref.file)) throw new Error("Invalid evidence reference");
+      const part = parts.find(item => item.sha256 === ref.part), key = canonicalScopedJson(ref);
+      if (seen.has(key) || !part || part.content.files.filter(item => item.path === ref.file).length !== 1) throw new Error("Duplicate or missing evidence reference");
+      seen.add(key); result.push({ part: ref.part, file: ref.file });
+    }
+    return result;
+  };
+  const writers = refs(raw.writers), stores = refs(raw.stores), holders: CohortEvidence["holders"] = [], keys = new Set<string>();
+  for (const holder of raw.holders) {
+    shape(holder, ["key", "parts"]);
+    if (!text(holder.key) || keys.has(holder.key)) throw new Error("Invalid holder key");
+    keys.add(holder.key); strings(holder.parts);
+    if (!holder.parts.every(digest => digestText(digest) && parts.some(part => part.sha256 === digest &&
+        part.content.files.some(item => item.inventory?.storeKey === holder.key)))) throw new Error("Unknown holder evidence");
+    holders.push({ key: holder.key, parts: holder.parts });
+  }
+  const compare = (left: unknown, right: unknown) => order(canonicalScopedJson(left), canonicalScopedJson(right));
+  rawParts.sort((a, b) => order(a.sha256, b.sha256));
+  parts.sort((a, b) => order(a.sha256, b.sha256));
+  writers.sort(compare); stores.sort(compare);
+  for (const holder of holders) holder.parts.sort(order);
+  holders.sort((a, b) => order(a.key, b.key));
+  const evidence: CohortEvidence = { cohort: raw.cohort, parts, writers, stores, holders };
+  const canonical = { version: 1, cohort: raw.cohort, parts: rawParts, writers, stores, holders, resolutions: raw.resolutions };
+  const verdicts = verifyInputs(evidence);
+  return { sha256: hash(canonicalScopedJson(canonical)), verdicts, impacts: fileImpact(verdicts) };
+}

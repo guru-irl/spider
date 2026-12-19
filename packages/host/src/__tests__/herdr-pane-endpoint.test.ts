@@ -27,7 +27,12 @@ import { PANE_ENDPOINT_BOOTSTRAP, stagePaneEndpointInstallation } from '../herdr
 const identity = { coreId: 'core-1', socket: '/home/example/core.sock', sessionNamespace: 'fixture' } as CoreIdentity;
 const owner = { sessionId: 'session-1', generation: 'gen-1', terminal: { ...identity, terminalId: 't7', address: 't7' }, cwd: '/home/example/start', sessionFile: '/home/example/session.jsonl', name: 'Old name' } as Owner;
 const presence = { version: 1, pid: 7, startIdentity: 'start-1', sessionId: owner.sessionId, sessionFile: owner.sessionFile, sessionName: 'Builder', kind: 'top-level', mode: 'tui', extensionArguments: [], hcAddress: 't7' as Owner['terminal']['address'] } as const;
-const feed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 123, owner, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null }, runs: { rows: [{ id: 'run-1', ownerSessionId: 'session-1', name: 'Researcher', status: 'running' }], total: 1, truncated: false }, ipc: { address: '/home/example/private.sock', capabilityFile: '/home/example/capability' }, errors: [{ source: 'feed', message: 'conversation-sentinel' }] } as unknown as SessionFeed;
+const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 123, owner,
+  placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null },
+  runs: { rows: [{ id: 'run-1' as SessionFeed['runs']['rows'][number]['id'], ownerSessionId: owner.sessionId, name: 'Researcher', status: 'running', childMode: 'rpc', canSteer: false, startedAt: null, finishedAt: null, viewer: null, result: null }], total: 1, truncated: false },
+  ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false },
+  triggers: [], pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null },
+  approvals: [], notifications: [], ipc: { address: '/home/example/private.sock', capabilityFile: '/home/example/capability' }, errors: [{ source: 'feed', message: 'conversation-sentinel' }] };
 const facts = { terminal: { address: 't7', parent: null, labels: {}, state: 'live', status: { state: 'working' }, exitCode: null, reason: null, signal: null, finishedAt: null }, currentCwd: '/home/example/work', createdMs: 42, title: 'pi', app: 'pi', status: 'working', identityLabels: {} } as unknown as PaneTerminalFacts;
 function source(): PaneSourceInventoryPorts {
   return { identity: async () => identity, listPresence: async () => [presence], listMappings: async () => [{ version: 1, owner, recordedAt: 1, coreStartedAt: 1, environment: { agentDirectory: '/home/example', extensionArguments: [] } }], probe: async () => ({ kind: 'live', startIdentity: 'start-1' }), readFeed: async () => feed, readTerminal: async () => facts, readConsoles: async () => [], clock: () => 200 };
@@ -318,7 +323,7 @@ test('reads the home epoch through the relocated SQLite binding', async ({ onTes
   await createTerminalRegistry(herdr).record({ owner: sessionOwner, recordedAt: 1, coreStartedAt: 1, environment: { agentDirectory: root, extensionArguments: [] } });
   await writePrivateJson(join(herdr, 'sessions', sessionOwner.sessionId, 'session.json'), {
     ...feed, owner: sessionOwner, updatedAt: Date.now(), placement: null, ipc: null, errors: [],
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false },
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false },
     triggers: [], approvals: [], notifications: [],
     pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
   } satisfies SessionFeed);
@@ -387,7 +392,7 @@ test('production source reads verified private presence mapping and feed without
     const sourceRoot = join(root, 'herdr'), startIdentity = processStartTime(process.pid)!;
     await createProcessPresence(sourceRoot).record({ pid: process.pid, startIdentity, sessionId: sessionOwner.sessionId, sessionFile: null, sessionName: 'Builder', kind: 'top-level', hcAddress: sessionOwner.terminal.address });
     await createTerminalRegistry(sourceRoot).record({ owner: sessionOwner, recordedAt: 1, coreStartedAt: 1, environment: { agentDirectory: h.directories.agent, extensionArguments: [] } });
-    const fullFeed: SessionFeed = { version: 1, sessionId: sessionOwner.sessionId, generation: sessionOwner.generation, revision: 1, updatedAt: Date.now(), owner: sessionOwner, placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
+    const fullFeed: SessionFeed = { version: 2, sessionId: sessionOwner.sessionId, generation: sessionOwner.generation, revision: 1, updatedAt: Date.now(), owner: sessionOwner, placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
     const feedPath = join(sourceRoot, 'sessions', sessionOwner.sessionId, 'session.json');
     await writePrivateJson(feedPath, fullFeed);
     const address = `${sessionOwner.terminal.coreId}/${sessionOwner.terminal.terminalId}`;

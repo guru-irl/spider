@@ -24,8 +24,8 @@ function summary(status: RunSummary['status'] = 'running'): RunSummary {
 }
 function feed(generation = descriptor.generation as string, updatedAt = Date.now()): SessionFeed {
   const owner = { sessionId: descriptor.sessionId, generation: generation as IpcDescriptor['generation'], terminal: { coreId: 'core', terminalId: 'owner-terminal', address: 'owner-terminal', socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: null } as SessionFeed['owner'];
-  return { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt, owner, placement: null, lifecycle: 'live',
-    status: { native: 'working', effective: 'working', message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+  return { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt, owner, placement: null, lifecycle: 'live',
+    status: { native: 'working', effective: 'working', message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [],
     ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' }, errors: [] };
 }

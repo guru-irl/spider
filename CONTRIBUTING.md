@@ -153,7 +153,7 @@ policy.
 | [`@spider/models`](packages/models/README.md) | Model catalog, selection, and completion. |
 | [`@spider/ui`](packages/ui/README.md) | Themed renderers, screens, and TUI components. |
 | [`@spider/memory`](packages/memory/README.md) | Memory review storage, snapshots, scanning, embeddings. |
-| [`@spider/todo`](packages/todo/README.md) | Session todos and the todo overlay. |
+| [`@spider/ledger`](packages/ledger/README.md) | Session workstreams, evidence, status publications, and bounded reads. |
 | [`@spider/context`](packages/context/README.md) | Search, execution, indexing, fetch, transcript import. |
 | [`@spider/subagents`](packages/subagents/README.md) | Dispatch, process lifecycle, RPC, and messaging. |
 | [`@spider/organism`](packages/organism/README.md) | Background passes, skill review, curation, insights. |

@@ -74,7 +74,7 @@ async function childFixture(mode: 'fake' | 'hc' = 'fake', install = false) {
     const hooks = new Map<string, Function[]>(), errors: unknown[] = [], notices: string[] = [];
     const pi = { on(name: string, fn: Function) { hooks.set(name, [...hooks.get(name) ?? [], fn]); return () => hooks.set(name, (hooks.get(name) ?? []).filter(f => f !== fn)); }, sendMessage() {}, registerTool() {}, getSessionName: () => 'child' };
     const ctx = { cwd: h.root, mode: 'rpc', hasUI: false, ui: { notify(message: string) { notices.push(message); } }, sessionManager: { getSessionId: () => 'policy-child-session', getSessionFile: () => undefined, getBranch: () => [] } };
-    const options: HostHerdrOptions = { packageRoot, reportError: error => errors.push(error), actionContext: () => { throw new Error('No parent action context in child'); }, views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } } };
+    const options: HostHerdrOptions = { packageRoot, reportError: error => errors.push(error), actionContext: () => { throw new Error('No parent action context in child'); }, views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } } };
     return { h, config, configPath, pi, ctx, hooks, errors, notices, shim,
       mount(overrides: Partial<HostHerdrOptions> = {}) { mount = mountHerdr(pi as never, { ...options, ...overrides }); return mount; },
       async emit(name: string, event: unknown = { reason: 'startup' }) { for (const fn of hooks.get(name) ?? []) await fn(event, ctx); },

@@ -36,7 +36,7 @@ type SqliteOptions = NonNullable<ConstructorParameters<typeof BetterSqlite3>[1]>
 type RawOptions = Omit<SqliteOptions, "nativeBinding">;
 type NativeBinding = Readonly<{ Database: Function; setErrorConstructor: Function }>;
 // The runtime accepts native exports as well as a filename. @types only lists the filename.
-type SqliteWrapper = new (file: string, options?: RawOptions & { nativeBinding?: NativeBinding }) => BetterSqlite3.Database;
+type SqliteWrapper = new (file: string | Buffer, options?: RawOptions & { nativeBinding?: NativeBinding }) => BetterSqlite3.Database;
 type Selection = Readonly<{ wrapper: SqliteWrapper; binding: NativeBinding }>;
 type Refused = Readonly<{ kind: "refused"; reason: string; box?: BoxLaunchPinV1 }>;
 export type NativeReloadCheck = { kind: "ok" } | {
@@ -247,7 +247,7 @@ export function preflightNativeReload(expectedBundle?: string): NativeReloadChec
 }
 
 /** Open lazily so imports and artifact handshakes do not select or open SQLite. */
-export function openSqliteRaw(file: string, options?: RawOptions): BetterSqlite3.Database {
+export function openSqliteRaw(file: string | Buffer, options?: RawOptions): BetterSqlite3.Database {
   // Other hosts retain the wrapper's default loader behavior, unless governed by a pin.
   if (!(pin in host) && (!process.versions.node || process.versions.bun || process.versions.deno)) {
     const wrapper = loadWrapper(requireFromHere("better-sqlite3"));

@@ -3,7 +3,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { publishSessionFeed } from '../feed/publisher.js';
+import { ledgerFeed, publishSessionFeed } from '../feed/publisher.js';
 import { cleanDisplayName, parseFeed } from '../../assets/shared/feed.js';
 import { parsePaneTarget } from '../panes/codec.js';
 import type { Owner, SessionFeed, PanelNotification } from '../contracts.js';
@@ -12,7 +12,7 @@ afterEach(async () => { if (root) await rm(root, { recursive: true, force: true 
 async function fixture(): Promise<SessionFeed> {
   const scratch = resolve('.spider/scratch'); await mkdir(scratch, { recursive: true }); root = await mkdtemp(join(scratch, 'feed-bounds-'));
   const owner: Owner = { sessionId: 'planner' as Owner['sessionId'], generation: 'g' as Owner['generation'], terminal: { coreId: 'fixture' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: join(root, 'core.sock'), sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: null };
-  return { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1000, owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
+  return { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1000, owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
 }
 const notice = (feed: SessionFeed, i: number): Extract<PanelNotification, { kind: 'subagent-result' | 'escalation' | 'job-result' }> => ({ id: `job-result:job-${i}`, kind: 'job-result', createdAt: i, scope: 'session', sessionId: feed.sessionId, ownerAddress: feed.owner.terminal.address, title: `Job ${i}`, body: 'Synthetic output', action: { kind: 'focus-owner', sessionId: feed.sessionId, address: feed.owner.terminal.address } });
 const intentional = (feed: SessionFeed, i: number): Extract<PanelNotification, { kind: 'intentional' }> => ({
@@ -135,11 +135,21 @@ it('accepts absent close reasons and known reasons only on closed feeds', async 
 
 it('accepts legacy feeds without needs and the bounded phase 4 payload', async () => {
   const feed = await fixture();
+  const { ledger, ...fields } = feed;
+  const retained = { ...fields, version: 1, todos: { rows: [{ seq: 1, sessionId: feed.sessionId, text: 'Earlier work', done: false }], total: 1, truncated: false } };
+  const history = parseFeed(JSON.stringify(retained));
+  expect(history).toMatchObject({ version: 2, ledger: { ready: false } });
+  expect(history).not.toHaveProperty('todos');
+  expect(history).not.toHaveProperty('needs');
+  expect(parseFeed(JSON.stringify({ ...retained, ledger }))).toBeNull();
   expect(parseFeed(JSON.stringify(feed))).not.toHaveProperty('needs');
   for (const needs of [
     { openDecisions: 0, waiting: false },
     { openDecisions: 9999, waiting: true, decision: { id: 'd'.repeat(128), at: 1000, preview: '界'.repeat(106) + 'ab' }, status: { at: 2000, headline: '界'.repeat(80) } },
-  ]) expect(parseFeed(JSON.stringify({ ...feed, needs }))?.needs).toEqual(needs);
+  ]) {
+    expect(parseFeed(JSON.stringify({ ...retained, needs }))?.needs).toEqual(needs);
+    expect(parseFeed(JSON.stringify({ ...feed, needs }))?.needs).toEqual(needs);
+  }
 });
 
 it('rejects oversized or malformed needs data rather than reporting a fresh zero', async () => {
@@ -178,7 +188,9 @@ it('bounds notice bytes including multibyte text and keeps smaller recent notice
 });
 it('bounds every row list and reports truncation instead of inventing smaller totals', async () => {
   const feed = await fixture();
-  feed.todos = { rows: Array.from({ length: 600 }, (_, i) => ({ seq: i + 1, sessionId: feed.sessionId, text: `Todo ${i}`, done: false })), total: 600, truncated: false };
+  const rows = Array.from({ length: 6 }, (_, i) => ({ sessionId: feed.sessionId, id: `work-${i}`, state: 'Next' as const,
+    goal: `Deliver change ${i}`, next: 'Check the result', latest: 'Review finished' }));
+  feed.ledger = ledgerFeed({ rows, staleReport: false }, { active: 600, paused: 0, ended: 0, due: 0, review: 0 });
   feed.runs = { rows: Array.from({ length: 600 }, (_, i) => ({ id: `run-${i}` as SessionFeed['runs']['rows'][number]['id'], ownerSessionId: feed.sessionId, name: null, status: 'running', childMode: 'print', canSteer: false, startedAt: null, finishedAt: null, viewer: null, result: null })), total: 600, truncated: false };
   feed.approvals = Array.from({ length: 600 }, (_, i) => ({ uuid: `memory-${i}`, scope: 'global', repoKey: null, ownerSessionId: null, category: 'convention', preview: `Note ${i}` }));
   feed.triggers = Array.from({ length: 600 }, (_, i) => ({ name: `wake-${i}`, kind: 'loop', nextAt: null, tz: null, state: 'idle', prompt: 'Check the result' }));
@@ -186,8 +198,8 @@ it('bounds every row list and reports truncation instead of inventing smaller to
   const result = await published(feed);
   expect(result.runs).toMatchObject({ total: 600, truncated: true });
   expect(result.runs.rows).toHaveLength(512);
-  expect(result.todos).toMatchObject({ total: 600, truncated: true });
-  expect(result.todos.rows).toHaveLength(512);
+  expect(result.ledger).toMatchObject({ ready: true, active: 600, total: 600, truncated: true, rows: rows.slice(0, 5) });
+  expect(rows).toHaveLength(6);
   expect(result.approvals).toHaveLength(512);
   expect(result.triggers).toHaveLength(512);
   expect(result.errors.length).toBeLessThanOrEqual(32);

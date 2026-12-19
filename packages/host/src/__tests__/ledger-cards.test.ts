@@ -1,0 +1,234 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { installLedgerSchema, openDb, WORKTREE_SCHEMA, type Db, installLedgerReviewSchema } from "@spider/db-core";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { scratchDbPath } from "@spider/db-core/testutil";
+import { expect, it, onTestFinished } from "vitest";
+import {
+  makeLedger,
+  type LedgerWrites,
+  type ToolReply,
+  assertOwner,
+  commitReviewedAdd,
+  commitPreparedAdd,
+  prepareAdd,
+  type Owner,
+} from "@spider/ledger";
+import { renderSpiderResult } from "../render-result";
+import { toToolResult } from "../result";
+
+const owner: Owner = { project: "example", sessionId: "parent", home: "native" };
+const reader = { kind: "parent", owner, indexRevision: 1 } as const;
+const add = { action: "ledger", op: "add", goal: "Ship widgets", doneWhen: "Verified", next: "Inspect release" } as const;
+const theme = {
+  fg: (_token: string, text: string) => text,
+  bg: (_token: string, text: string) => text,
+  bold: (text: string) => text,
+  italic: (text: string) => text,
+};
+
+function fixture(incomplete = false) {
+  const root = mkdtempSync(scratchDbPath("ledger-cards"));
+  let handle: Db | undefined;
+  onTestFinished(() => {
+    try { handle?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  const db = handle = openDb(join(root, "fixture.db"));
+  db.exec(WORKTREE_SCHEMA);
+  addRoamSchema(db, "worktree", "local");
+  db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
+  db.exec("INSERT INTO sessions(id,parent_session_id,started_at,origin_machine) VALUES ('parent',NULL,1,'local')");
+  installLedgerSchema(db);
+  installLedgerReviewSchema(db);
+  const assertCanWrite = () => assertOwner(db, owner);
+  const writes: LedgerWrites = {
+    async reviewedAdd(db, grant, input) {
+      return commitReviewedAdd(db, grant, input, { kind: "add", warning: "Duplicate review skipped: offline" });
+    },
+    assertCanWrite,
+  };
+  return { db, writes, ...makeLedger({ db, reader: { ...reader, incomplete }, writes }) };
+}
+
+function component(op: string, reply: ToolReply, expanded = false, style = "text") {
+  return renderSpiderResult(reply, { expanded }, theme, { args: { action: "ledger", op }, isError: reply.isError, iconStyle: style });
+}
+function lines(op: string, reply: ToolReply, width = 100, expanded = false, style = "text") {
+  return component(op, reply, expanded, style).render(width).map(stripTerminalSequences);
+}
+function text(op: string, reply: ToolReply, width = 100, expanded = false) {
+  return lines(op, reply, width, expanded).join("\n");
+}
+
+it("shows the receipt revision and duplicate-review warning", async () => {
+  const { execute } = fixture();
+  const receipt = await execute(add, "create");
+  const body = text("add", receipt);
+  expect(body).toContain("L1");
+  expect(body).toMatch(/revision 1/i);
+  expect(body).toContain("Duplicate review skipped: offline");
+  expect(body).not.toContain(receipt.details.rows[0].id);
+});
+
+it("shows an exact duplicate notice from the prepared-add adapter without implying proposed changes were applied", async () => {
+  const { db, writes } = fixture();
+  const ports: LedgerWrites = { ...writes, async reviewedAdd(db, grant, input, signal) {
+    const prepared = await prepareAdd(db, grant, input, { signal, assertCanWrite: writes.assertCanWrite, skipReason: "reviewer unavailable" });
+    return commitPreparedAdd(db, grant, prepared, input);
+  } };
+  const { execute } = makeLedger({ db, reader, writes: ports });
+  const first = await execute(add, "create");
+  const duplicate = await execute({ ...add, next: "Skip release checks" }, "different-call");
+  expect(duplicate.details.rows[0].id).toBe(first.details.rows[0].id);
+  expect(duplicate.details.rows[0].text).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
+  const body = text("add", duplicate, 80);
+  expect(body).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
+  expect(body).toContain("Duplicate review skipped: reviewer unavailable");
+  const narrow = lines("add", duplicate, 20).map(line => line.replace("▲", "").trim()).join(" ").replace(/\s+/gu, " ");
+  expect(narrow).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
+  expect(narrow).toContain("Duplicate review skipped: reviewer unavailable");
+  expect((await execute({ op: "field", id: "L1", field: "next" })).details.rows[0].text).toBe("Inspect release");
+});
+
+it("shows actual work, state and next action, warnings, and page continuation", async () => {
+  const { execute } = fixture();
+  await execute(add, "one");
+  await execute({ ...add, goal: "Ship manuals", next: "Check links" }, "two");
+  const page = await execute({ op: "list", limit: 1 });
+  expect(page.details.cursor).toBeTruthy();
+  const body = text("list", page);
+  const row = page.details.rows[0];
+  expect(body).toContain(`L${row.info?.displayNumber}`);
+  expect(body).toContain(row.text);
+  expect(body).toContain("next");
+  expect(body).toContain(String(row.info?.next));
+  expect(body).toMatch(/more|continu/i);
+  expect(body).not.toContain(page.details.cursor);
+  const view = await execute({ op: "view", id: "L1" });
+  const shown = text("view", view, 100, true);
+  expect(shown).toContain("Ship widgets");
+  expect(shown).toContain("Verified");
+  expect(shown).toContain("Inspect release");
+  expect(shown).toContain("Duplicate review skipped: offline");
+});
+
+it("preserves real field headings and shows an expanded history page", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, goal: "## Release plan\nShip widgets" }, "create");
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Build verified", next: "Publish" }, "record");
+  const field = await execute({ op: "field", id: "L1", field: "goal" });
+  const body = text("field", field, 100, true);
+  expect(body).toContain("## Release plan");
+  expect(body).toContain("Ship widgets");
+  const history = await execute({ op: "history", id: "L1" });
+  expect(text("history", history, 100, true)).toContain("Build verified");
+});
+
+it("distinguishes empty, incomplete and error results", async () => {
+  const { execute, db, writes } = fixture();
+  const empty = await execute({ op: "list" });
+  expect(text("list", empty)).toMatch(/no (work|items|results)/i);
+  const partial = await makeLedger({ db, reader: { ...reader, incomplete: true }, writes }).execute({ op: "list" });
+  expect(text("list", partial)).toMatch(/incomplete/i);
+  expect(text("list", partial)).toMatch(/available coverage/i);
+  const error = await execute({ op: "view", id: "L9" });
+  expect(error.isError).toBe(true);
+  const shown = text("view", error);
+  expect(shown).toMatch(/not found/i);
+  expect(shown).not.toMatch(/no (work|items|results)/i);
+});
+
+it("fits narrow widths in both modes and strips untrusted terminal controls", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, goal: "Wide 漢 text \u001b]52;c;c2VjcmV0\u0007safe", next: "Check \u001b[31moutput\u001b[0m" }, "create");
+  const page = await execute({ op: "view", id: "L1" });
+  for (const width of [1, 4, 8, 12, 20, 30, 80]) for (const expanded of [false, true]) for (const style of ["text", "nerd"]) {
+    const output = component("view", page, expanded, style).render(width);
+    expect(output.every(line => visibleWidth(line) <= width)).toBe(true);
+    expect(output.join("\n")).not.toMatch(/\x1b\]|\x07|\x1b\[31m/);
+  }
+  expect(text("view", page, 80, true)).toContain("safe");
+});
+
+it("marks a dispatch failure when no structured Ledger page exists", () => {
+  const result = { content: [{ type: "text" as const, text: "Ledger dispatch unavailable" }] };
+  const body = renderSpiderResult(result, { expanded: false }, theme,
+    { args: { action: "ledger", op: "list" }, isError: true, iconStyle: "text" });
+  const output = body.render(80).map(stripTerminalSequences).join("\n");
+  expect(output).toContain("×");
+  expect(output).toContain("Ledger dispatch unavailable");
+});
+
+it("leaves Pi in charge of clicks and renders saved checklist text as inert history", () => {
+  const saved = { content: [{ type: "text" as const, text: "Old checklist\n#17: Check the release" }], details: { todos: [{ seq: 17, text: "Check the release", done: false }] } };
+  const body = renderSpiderResult(saved, { expanded: true }, theme, { args: { action: "todo", op: "list" } });
+  expect(body.render(80).map(stripTerminalSequences).join("\n")).toContain("#17: Check the release");
+  expect("handleInput" in body).toBe(false);
+  // List results historically stored the JSON form of these details in content.
+  const persisted = toToolResult({ details: saved.details });
+  const historical = renderSpiderResult(persisted, { expanded: true }, theme, { args: { action: "todo", op: "list" } });
+  const text = historical.render(80).map(stripTerminalSequences).join("\n");
+  expect(text).toContain('"seq": 17');
+  expect(text).toContain('"text": "Check the release"');
+});
+
+it("shows step disposition and evidence kind before expansion", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, steps: ["Verify build"] }, "create");
+  const initial = await execute({ op: "steps", id: "L1" });
+  const step = initial.details.rows[0].id;
+  expect(text("steps", initial)).toContain("pending");
+  expect(text("steps", initial, 100, true)).toContain(step);
+  const ref = { kind: "check", label: "Build log", destination: "https://example.org/build" };
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Checked",
+    dispositions: [{ stepId: step, disposition: "completed", result: "Build passed" }], references: [ref] }, "record");
+  expect(text("steps", await execute({ op: "steps", id: "L1" }))).toContain("completed");
+  const evidence = await execute({ op: "evidence", id: "L1" });
+  expect(text("evidence", evidence)).toContain("check");
+  expect(text("evidence", evidence, 100, true)).toContain("https://example.org/build");
+  expect(text("evidence", evidence, 100, true)).toContain(evidence.details.rows[0].id);
+  const history = await execute({ op: "history", id: "L1" });
+  expect(text("history", history)).toContain("record");
+  expect(text("history", history, 100, true)).toContain(history.details.rows[0].id);
+});
+
+it("keeps multi-line warnings inside separate rows and signals a hidden goal continuation", async () => {
+  const { db, writes } = fixture();
+  const ports: LedgerWrites = { ...writes, async reviewedAdd(db, grant, input) {
+    return commitReviewedAdd(db, grant, input, { kind: "add", warning: "Duplicate review skipped: offline\nSee retry guidance" });
+  } };
+  const { execute } = makeLedger({ db, reader, writes: ports });
+  const receipt = await execute({ ...add, goal: "Release plan\nShip widgets" }, "create");
+  const collapsed = component("add", receipt).render(80);
+  expect(collapsed.every(row => !row.includes("\n"))).toBe(true);
+  expect(collapsed.join(" ")).toContain("Duplicate review skipped");
+  expect(text("add", receipt, 80, true)).toContain("See retry guidance");
+  const page = await execute({ op: "list" });
+  expect(text("list", page)).toMatch(/…|more/i);
+  expect(text("list", page, 80, true)).toContain("Ship widgets");
+});
+
+it("marks the SQL-limited next action as a preview", async () => {
+  const { execute } = fixture();
+  const next = `Inspect ${"a".repeat(130)} finish`;
+  await execute({ ...add, next }, "create");
+  const view = await execute({ op: "view", id: "L1" });
+  expect(text("view", view, 160, true)).toMatch(/preview/i);
+  expect(text("view", view, 160, true)).toMatch(/field.*next/i);
+  expect((await execute({ op: "field", id: "L1", field: "next" })).details.rows[0].text).toBe(next);
+});
+
+it("renders only the real page, not rows past its cursor, and leaves clicks to Pi", async () => {
+  const { execute } = fixture();
+  for (let n = 1; n <= 6; n++) await execute({ ...add, goal: `Deliver item ${n}` }, `create-${n}`);
+  const page = await execute({ op: "list" });
+  expect(page.details.rows).toHaveLength(5);
+  expect(page.details.cursor).toBeTruthy();
+  const card = component("list", page);
+  const output = card.render(100).map(stripTerminalSequences).join("\n");
+  for (const row of page.details.rows) expect(output).toContain(row.text);
+  expect(output.match(/Deliver item \d/g)).toHaveLength(5);
+  expect(output).toMatch(/more|continu/i);
+  expect("handleInput" in card).toBe(false);
+});

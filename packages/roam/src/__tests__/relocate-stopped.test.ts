@@ -1,4 +1,4 @@
-import { arrivalNotes, contextRelocateFixture, destination, id, mac, snapshotVisitedBox, source } from "./fixtures/stopped-relocate";
+import { arrivalNotes, bindFreshFixtureCopy, contextRelocateFixture, destination, id, mac, snapshotVisitedBox, source } from "./fixtures/stopped-relocate";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
 import { spawn } from "node:child_process";
@@ -301,7 +301,7 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
   f.withPiStores(true, (project, repo) => {
     expect(project.raw.name).toMatch(/\/roam\/stores\//);
     expect(repo.raw.name).toMatch(/\/roam\/stores\//);
-    expect(project.prepare("SELECT text FROM todos WHERE session_id=?").pluck().all(id)).toEqual(["hub todo"]);
+    expect(project.prepare("SELECT task FROM runs WHERE session_id=? AND id='hub-run'").pluck().all(id)).toEqual(["hub task"]);
     expect(repo.prepare("SELECT content FROM memory WHERE uuid='hub-memory'").pluck().get()).toBe("hub memory");
   });
   expect(readdirSync(f.arrival)).toEqual([]);
@@ -650,7 +650,9 @@ describe("visited box", () => {
 
   it("reports missing ionice and still runs the departure in the one-shot agent", async () => {
     const f = await contextRelocateFixture({ baseline: visited.away });
-    await f.box.db.raw.backup(join(f.box.root, "spider.db"));
+    const file = join(f.box.root, "spider.db");
+    await f.box.db.raw.backup(file);
+    bindFreshFixtureCopy(file);
     writeFileSync(join(f.box.root, "roam", "config.json"), JSON.stringify({ ...f.config, role: "box", machineId: destination, peers: [] }),
       { mode: 0o600, flag: "wx" });
     const lowerPriority = vi.spyOn(priority, "lowerBoxDeparturePriority").mockReturnValue("ionice-missing");

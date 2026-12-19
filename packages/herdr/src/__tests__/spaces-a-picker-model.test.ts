@@ -17,10 +17,10 @@ function owner(id: string, address: string, name: string | null, core = 'core'):
   return { sessionId: id, generation: `gen-${id}`, terminal: { coreId: core, terminalId: address.split('/').at(-1), address, socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: `/fixture/${id}`, sessionFile: null, name } as Owner;
 }
 function feed(value: Owner, runs: RunSummary[] = []): SessionFeed {
-  return { version: 1, sessionId: value.sessionId, generation: value.generation, revision: 1, updatedAt: now, owner: value,
+  return { version: 2, sessionId: value.sessionId, generation: value.generation, revision: 1, updatedAt: now, owner: value,
     lifecycle: 'live', placement: { spaceId: 's1' as SpaceId, spaceName: 'Work', spaceOrder: 1, tabId: 'tb1' as TabId },
     status: { native: 'working', effective: 'working', message: null },
-    runs: { rows: runs, total: runs.length, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: runs, total: runs.length, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' } } as SessionFeed;
 }

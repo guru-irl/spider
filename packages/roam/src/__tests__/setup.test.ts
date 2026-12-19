@@ -30,7 +30,7 @@ function save(file: string, value: unknown) { writeFileSync(file, JSON.stringify
 function assertDb(file: string, machineId: string) {
   const db = openDbReadOnly(file)!;
   try {
-    expect(db.pragma("user_version")).toBe(14);
+    expect(db.pragma("user_version")).toBe(15);
     expect(db.prepare("SELECT machine_id, store_key, capture_enabled FROM roam_meta").all()).toEqual([{ machine_id: machineId, store_key: null, capture_enabled: 0 }]);
     expect(db.prepare("SELECT state FROM session_homes").all()).toEqual([]);
   } finally { db.close(); }
@@ -141,7 +141,7 @@ it.each([
         writeFileSync(sentinel, "", { mode: 0o600 });
         const db = openDb(sentinel);
         if (kind !== "unsafe mode") db.exec("CREATE TABLE original (value TEXT); INSERT INTO original VALUES ('kept')");
-        db.pragma(`user_version = ${kind === "old DB" ? 13 : kind === "future DB" ? 15 : 0}`); db.close();
+        db.pragma(`user_version = ${kind === "old DB" ? 13 : kind === "future DB" ? 16 : 0}`); db.close();
         if (kind === "unsafe mode") chmodSync(sentinel, 0o664);
       }
     } else if (kind === "foreign Herdr config") {

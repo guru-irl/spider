@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Box, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { flushLeft, icon, type IconStyle } from "@spider/ui";
+import type { ToolReply } from "@spider/ledger";
 import { renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../render-result";
 
 const theme = {};
@@ -85,8 +86,21 @@ for (const style of ["text", "nerd"] as const) {
   });
 }
 
+it("keeps Ledger field paragraphs inside the card and reveals the rest on expansion", () => {
+  const args = { action: "ledger", op: "field", id: "L1", field: "goal" };
+  const details = { rows: [{ id: "work-one", text: "Check the manifest\n\nThen read the logs" }] } satisfies ToolReply["details"];
+  const render = (expanded: boolean) => plain(renderSpiderResult({ details }, { expanded }, theme, { args }).render(80));
+  const collapsed = render(false);
+  expect(collapsed.join(" ")).toContain("Check the manifest");
+  expect(collapsed.join(" ")).toContain("… more in expanded view");
+  expect(collapsed.join(" ")).not.toContain("Then read the logs");
+  const expanded = render(true);
+  expect(expanded.join(" ")).toContain("Check the manifest");
+  expect(expanded.join(" ")).toContain("Then read the logs");
+  expect(expanded.filter(row => row && (row.includes("\n") || !row.startsWith(" ")))).toEqual([]);
+});
+
 it.each([
-  { args: { action: "todo", op: "add" }, details: { seq: 1, text: "Check the manifest\n\nThen read the logs", done: false } },
   { args: { action: "recall" }, details: [{ category: "fact", content: "Check the manifest\n\nThen read the logs" }] },
   { args: { action: "control", command: "memory", sub: "pending" }, details: [{ category: "fact", content: "Check the manifest\n\nThen read the logs" }] },
 ])("keeps $args.action paragraphs inside the card", ({ args, details }) => {

@@ -9,10 +9,10 @@ import type { SessionFeed, HerdrNotification } from '../contracts.js';
 // Complete canonical external feed fixtures; no live database is opened.
 function crossingFeed(id: string, period = 0, threshold = '80'): SessionFeed {
   const f = parseFeed(JSON.stringify({
-    version: 1, sessionId: id, generation: 'generation', revision: 1, updatedAt: 1000,
+    version: 2, sessionId: id, generation: 'generation', revision: 1, updatedAt: 1000,
     owner: { sessionId: id, generation: 'generation', terminal: { coreId: 'core', terminalId: id, address: id, socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: id },
     placement: null, lifecycle: 'live', status: { native: 'idle', effective: 'idle', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: 80, budget: 100, projected: 110, remaining: 20, periodStart: period, periodEnd: period+100000, updatedAt: 1000, unavailableReason: null },
     approvals: [], notifications: [{ id: `budget:${period}:${threshold}`, kind: 'budget', createdAt: 1000, scope: 'shared', sessionId: null, ownerAddress: null,
       title: 'Budget warning', body: 'Shared credit pace', action: { kind: 'open-usage', scope: 'shared' } }],

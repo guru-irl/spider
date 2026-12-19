@@ -76,7 +76,7 @@ export function network(machineIds: string[] = [BOX]): Network {
     seed(machine = BOX, id = "session-a", text = "portable") {
       const { worktree } = remotes.get(machine)!;
       worktree.db.prepare("INSERT INTO sessions(id,name,started_at) VALUES (?,?,1)").run(id, text);
-      worktree.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES (?,?,1,?,1)").run(`todo-${id}`, id, text);
+      worktree.db.prepare("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES (?,?,1,?,'worker','running')").run(`task-${id}`, id, text);
       seedSession(worktree.db, id, 1, worktree.storeKey, 4 * 1024 * 1024);
     },
     close() { for (const fn of cleanup.reverse()) fn(); },

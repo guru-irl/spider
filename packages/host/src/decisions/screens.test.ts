@@ -7,7 +7,17 @@ import {
   type ExtensionAPI, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TuiAltScreen, TuiMainScreen, VStack, getCapabilities, getKeybindings, matchesKey, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type KeyId } from "@earendil-works/pi-tui";
-import { openProject, paths, resolveProject } from "@spider/db-core";
+import {
+  installLedgerSchema,
+  openGlobal,
+  openProject,
+  parsePullRequest,
+  paths,
+  resolveProject,
+  installLedgerPublicationSchema,
+  installLedgerReviewSchema,
+  installLedgerSnapshotSchema,
+} from "@spider/db-core";
 import { AgentFooter, AgentStore, coverTranscript, type DockLink, type RunRow, type ThemeAdapter } from "@spider/ui";
 import { afterEach, expect, it, vi } from "vitest";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
@@ -16,9 +26,11 @@ import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/p
 import { windowedHistory } from "../__tests__/fixtures/windowed-session.js";
 import { configValues, controlConfig } from "../control";
 import spiderExtension from "../extension";
+import { previous, previousRow, publishReport, unresolved, requestReport, leaseSnapshot, submitDraft, commitChange } from "@spider/ledger";
+import { createLedgerAuthority } from "../ledger/authority";
+import * as human from "../ledger/human";
 import { trackReloadActivity } from "../reload-activity";
 import { registerDecisionScreens } from "./screens";
-import { recordStatusView } from "./status-screen";
 import { openDecisionStore } from "./store";
 
 const identity = (text: string) => text;
@@ -44,10 +56,53 @@ function fixtureFolder(): string {
   return dir;
 }
 
+// The default opener requires a switched layout. Supply the human registration
+// with a native authority over the fixture project, without starting a reporter.
+function screenLedger(cwd: string, sessionId: string) {
+  const { projectKey: project } = resolveProject(cwd, { explicitCwd: true });
+  const db = openProject(project);
+  cleanups.push(() => db.close());
+  const globalDb = openGlobal();
+  installLedgerSchema(db);
+  installLedgerReviewSchema(db);
+  installLedgerSnapshotSchema(db);
+  installLedgerPublicationSchema(db);
+  const addSession = db.prepare(`INSERT OR IGNORE INTO sessions(id,started_at,origin_machine)
+    SELECT ?,?,machine_id FROM roam_meta WHERE id=1`);
+  addSession.run(sessionId, Date.now());
+  const register = human.registerHumanLedger;
+  const registration = vi.spyOn(human, "registerHumanLedger").mockImplementation((pi, _, active, icons) => {
+    const current = createLedgerAuthority(() => {
+      const native = active();
+      if (native?.sessionId === sessionId) return { kind: "parent", ctx: native.ctx, db, globalDb,
+        admission: { kind: "ordinary", home: null, blockers: [] } };
+    });
+    return register(pi, ctx => ctx.cwd === cwd && ctx.sessionManager.getSessionId() === sessionId ? current() : undefined, active, icons);
+  });
+  function publish(version = 1, headline = report.headline, ownerId = sessionId) {
+    if (ownerId !== sessionId) addSession.run(ownerId, Date.now());
+    const owner = { project, sessionId: ownerId, home: "native" } as const;
+    // Replaying this operation keeps one workstream across publications and reloads.
+    const work = commitChange(db, owner, { op: "add", operationId: "stock", goal: "Verify stock counts",
+      doneWhen: "Verified", next: report.next[0] });
+    const eventId = `batch-${version}`;
+    const request = requestReport(db, owner, { eventId, ready: true });
+    const snapshot = leaseSnapshot(db, owner, request, eventId, { previous, previousRow, unresolved,
+      isCurrentRun: (who, group, run) => who.sessionId === ownerId && group === request && run === eventId });
+    submitDraft(snapshot, { kind: "overview", text: headline, unresolvedReviewCount: 0 });
+    submitDraft(snapshot, { kind: "section", id: work.id, sourceRevision: work.revision, text: report.risks[0], referenceIds: [] });
+    const publication = publishReport(db, owner, { snapshot });
+    expect(publication.version).toBe(version);
+    return publication;
+  }
+  return { db, registration, publish, store: openDecisionStore(db, sessionId) };
+}
+
 type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ details: unknown; isError: boolean }> };
 async function mount(
   options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string; images?: "kitty" | null } = {},
   previous?: { cwd: string; session: SessionManager },
+  withLedger = false,
 ) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "");
   const cwd = previous?.cwd ?? fixtureFolder();
@@ -123,9 +178,14 @@ async function mount(
   fixture.pi.registerTool = ((definition: Tool) => { if (definition.name === "spider") tool = definition; }) as typeof fixture.pi.registerTool;
   fixture.pi.registerShortcut = ((key: KeyId, def: { handler(ctx: unknown): unknown }) => { keys.set(key, () => def.handler(ctx)); }) as typeof fixture.pi.registerShortcut;
   fixture.pi.registerCommand = ((name: string, def: { handler(args: string, ctx: unknown): unknown }) => { commands.set(name, () => def.handler("", ctx)); }) as typeof fixture.pi.registerCommand;
+  const ledger = withLedger ? screenLedger(cwd, session.getSessionId()) : undefined;
+  const fetchPullRequest = vi.fn(async () => ({ kind: "unavailable" } as const));
   const startupCwd = vi.spyOn(process, "cwd").mockReturnValue(cwd);
-  try { spiderExtension(fixture.pi as never, hostUnitPorts); }
-  finally { startupCwd.mockRestore(); }
+  try {
+    spiderExtension(fixture.pi as never, { ...hostUnitPorts, decisions: { fetchPullRequest },
+      ledger: ledger ? { open: () => undefined } : undefined });
+  }
+  finally { startupCwd.mockRestore(); ledger?.registration.mockRestore(); }
   const emit = async (type: string, reason: string) => {
     for (const handler of fixture.hooks.get(type) ?? []) await handler({ type, reason }, ctx);
   };
@@ -134,6 +194,7 @@ async function mount(
   cleanups.push(stop);
   await emit("session_start", previous ? "reload" : "startup");
   return {
+    ledger, fetchPullRequest, manager: ctx.sessionManager,
     overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, terminal, tui, transcript, send: (data: string) => terminal.send(data),
     run: (args: Record<string, unknown>) => tool.execute("decision-fixture", args, undefined, undefined, ctx),
     rawScreen(width = 80) { if (terminal.columns !== width) terminal.resize(width, terminal.rows); tui.renderNow(); return tui.getScreenLines(); },
@@ -143,11 +204,18 @@ async function mount(
   };
 }
 
+async function mountStatus(options?: Parameters<typeof mount>[0], previous?: Parameters<typeof mount>[1]) {
+  const app = await mount(options, previous, true);
+  if (!app.ledger) throw Error("Missing screen Ledger fixture");
+  const { db, store, publish } = app.ledger;
+  return { ...app, db, store, publish };
+}
+
 it.each([["status", "Status"], ["decisions", "Decisions"]] as const)(
   "hides a transcript image while /%s covers it and restores it on close", async (command, title) => {
-    const app = await mount({ images: "kitty" });
+    const app = await mountStatus({ images: "kitty" });
     const { terminal } = app;
-    if (command === "status") expect((await app.run(setStatus)).isError).toBe(false);
+    if (command === "status") app.publish();
     app.rawScreen();
     const originalPlacement = terminal.kittyPlacements.get(42);
     expect(originalPlacement).toMatchObject({ col: 0, rows: 7 });
@@ -217,14 +285,14 @@ it("hides images that extend down into the regular viewport from scrollback", ()
 });
 
 it("opens and closes covering views without sending image commands to a text-only terminal", async () => {
-  const app = await mount({ images: null });
+  const app = await mountStatus({ images: null });
   expect(app.screen().join("\n")).toContain("image/png");
   for (const command of ["status", "decisions"]) {
     void app.commands.get(command)!();
     await Promise.resolve();
-    app.rawScreen();
+    expect(app.screen().join("\n")).toContain(command === "status" ? "No published report" : "Decisions");
     app.send("\x1b");
-    app.rawScreen();
+    expect(app.screen().join("\n")).toContain("image/png");
   }
   expect(app.terminal.writes.join("")).not.toMatch(/\x1b(?:_G|\]1337;File=)/u);
 });
@@ -328,7 +396,16 @@ const report = {
   headline: "Stock API changes are underway; release is on hold.", done: ["Profiled the endpoint."],
   now: ["Compare cache reads."], next: ["Finish stock alerts."], risks: ["Counts may be stale."],
 };
-const setStatus = { action: "status", op: "set", ...report };
+function statusClock() {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.setSystemTime(Date.parse("2026-01-01T12:00:00Z"));
+}
+// Publish just before the dock's first minute tick so its initial age is observable.
+function publishBeforeDockRefresh(app: Awaited<ReturnType<typeof mountStatus>>) {
+  vi.advanceTimersByTime(59_000);
+  app.publish();
+  vi.advanceTimersByTime(1_000);
+}
 type App = Awaited<ReturnType<typeof mount>>;
 const click = async (app: App, label: string) => {
   const rows = app.screen();
@@ -340,21 +417,18 @@ const click = async (app: App, label: string) => {
 };
 
 it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-u", async () => {
-  const app = await mount({ showFooter: false });
-  const hint = `${alt}+Shift+S`;
-  const now = vi.spyOn(Date, "now").mockReturnValue(3_600_000);
+  statusClock();
+  const app = await mountStatus({ showFooter: false });
   expect(app.screen().join("\n")).not.toContain("status ·");
   expect((await app.run(post)).isError).toBe(false);
   void app.commands.get("status")?.();
   await Promise.resolve();
-  expect(app.screen().join("\n")).toMatch(/No status report yet\.[\s\S]*Waiting on you[\s\S]*Cache strategy/u);
+  expect(app.screen().join("\n")).toContain("No published report");
+  expect(app.screen().join("\n")).not.toContain("Cache strategy");
   app.send("\x1b");
-  expect((await app.run(setStatus)).isError).toBe(false);
-  now.mockReturnValue(3_600_000 + 12 * 60_000);
-  void app.commands.get("status")?.(); // Establish the report baseline for the frame comparison.
-  await Promise.resolve();
-  app.screen();
-  app.send("\x1b");
+  app.publish();
+  vi.setSystemTime(Date.now() + 11 * 60_000);
+  vi.advanceTimersByTime(60_000);
   await click(app, "open decision");
   expect(app.screen().join("\n")).toContain("Decisions · 1 open");
   app.send("\x1b");
@@ -362,11 +436,13 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect(dock?.trimEnd()).toMatch(/1 open decision +\u{EDA6} {2}status · 12m ago$/u);
   await click(app, "status ·");
   const status = app.screen();
-  expect(status.slice(0, 3).map(row => row.trim())).toEqual(["Status · stock · updated 12m ago", "", report.headline]);
-  const footer = status.findIndex(row => row.includes("Esc close"));
-  expect(status[footer]?.trim()).toBe(`Esc close   ↑↓ focus   Enter open decision   ${hint} open from chat`);
-  expect(status[footer - 1]?.trim()).toBe("");
-  expect(status[footer - 2]?.trim()).toBe("• Counts may be stale.");
+  expect(status[0]).toContain("Status · v1 · 2026-01-01T12:00:00.000Z");
+  expect(status.slice(1, 3).map(row => row.trim())).toEqual(["Parent", "0 unresolved at publication"]);
+  expect(status.join("\n")).toContain(report.headline);
+  expect(status.join("\n")).toContain("Counts may be stale.");
+  expect(status.join("\n")).toContain("Next: Finish stock alerts.");
+  expect(status.find(row => row.includes("Esc close"))?.trim()).toBe("Esc close   h history   b blockers   l earlier reports   p current PRs");
+  expect(status.at(-1)?.trim()).toBe("↑↓ select   PgUp/PgDn scroll");
   app.send("\x1b");
   expect(app.keys.has("alt+shift+s")).toBe(true);
   expect(matchesKey("\x1bS", "alt+shift+s")).toBe(false);
@@ -381,148 +457,243 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
 });
 
-it("opens a waiting item in Decisions, answers it, and removes it from Status", async () => {
-  const app = await mount();
-  await app.run(post);
-  await app.run({ ...post, title: "Release timing", waiting: true });
-  await app.run(setStatus);
+it("refocuses the replacement Status without stacking or resetting its history", async () => {
+  const app = await mountStatus();
+  app.publish();
+  const open = app.commands.get("status")!;
+  void open();
+  await Promise.resolve();
+  expect(app.screen()[0]).toContain("Status · v1");
+  app.send("\x1b");
+  void open();
+  void open(); // The replacement is still mounting.
+  await setImmediate(); // Drain the first overlay's completion after reopening.
+  expect(app.screen()[0]).toContain("Status · v1");
+  app.send("h");
+  const history = app.screen();
+  expect(history.join("\n")).toContain("Esc back");
+  app.tui.setFocus(app.editor);
+  void open();
+  await Promise.resolve();
+  expect(app.overlays).toHaveLength(2);
+  expect(app.screen()).toEqual(history);
+  app.send("\x1b");
+  expect(app.screen()[0]).toContain("Status · v1");
+  app.send("\x1b");
+  expect(app.screen().join("\n")).toContain("unfinished reply");
+});
+
+it("opens the selected publication's work in Ledger and returns to the unfinished reply", async () => {
+  const app = await mountStatus();
+  app.publish();
+  void app.commands.get("status")!();
+  await Promise.resolve();
+  expect(app.screen().join("\n")).toContain(report.headline);
+  app.send("\x1b[B");
+  expect(app.screen().join("\n")).toContain("Enter open");
+  app.send("\r");
+  await setImmediate();
+  const details = app.screen().join("\n");
+  expect(details).toContain("Verify stock counts");
+  expect(details).toContain("Verified");
+  expect(details).not.toContain(report.headline);
+  await app.stop();
+  expect(app.screen().join("\n")).not.toContain("Verify stock counts");
+  expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
+});
+
+it("answers a waiting item in Decisions without changing the published report", async () => {
+  const app = await mountStatus();
+  expect((await app.run(post)).isError).toBe(false);
+  expect((await app.run({ ...post, title: "Release timing", waiting: true })).isError).toBe(false);
+  app.publish();
   app.send("\x1b[115;4u");
   await Promise.resolve();
-  const waiting = app.screen().join("\n");
-  expect(waiting).toMatch(/Waiting on you[\s\S]*Cache strategy[\s\S]*Release timing/u);
+  const status = app.screen();
+  expect(status.join("\n")).toContain(report.headline);
+  expect(status.join("\n")).not.toMatch(/Waiting on you|Cache strategy|Release timing/u);
+  expect(app.store.list().map(row => row.seenRevision)).toEqual([0, 0]);
+  void app.commands.get("decisions")!();
+  await Promise.resolve();
+  expect(app.screen().join("\n")).toMatch(/Decisions · 2 open[\s\S]*Cache strategy[\s\S]*Release timing/u);
   await click(app, "Release timing");
-  expect(app.screen().join("\n")).toMatch(/Decisions · 2 open[\s\S]*▸ Release timing/u);
+  expect(app.screen().join("\n")).toContain("▸ Release timing");
   app.send("1"); app.send("\r");
   await setImmediate();
   expect(app.fixture.sent.find(row => row.customType === "spider.decision")?.details).toMatchObject({ id: "D2" });
+  expect(app.screen().join("\n")).toContain("Cache strategy");
+  expect(app.screen().join("\n")).not.toContain("Release timing");
   app.send("\x1b");
   app.send("\x1b[115:83;4u");
   await Promise.resolve();
-  expect(app.screen().join("\n")).toContain("Cache strategy");
-  expect(app.screen().join("\n")).not.toContain("Release timing");
+  expect(app.screen()).toEqual(status);
   app.send("\x1b");
   expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
 });
 
-it.each(["stock", "windowed", "unreadable"])("compares the status view with its last physical snapshot (%s)", mode => {
-  const manager = SessionManager.inMemory("/fixture"), sessionId = manager.getSessionId();
-  const saved = { reports: [{ sessionId, report }], waiting: [] };
+it.each(["stock", "windowed", "unreadable"])("reads published status without consulting or appending session snapshots (%s)", async mode => {
+  const app = await mountStatus();
+  const manager = app.session, sessionId = manager.getSessionId();
   const root = manager.appendCustomEntry("spider.status-seen", { sessionId, snapshot: { reports: [], waiting: [] } });
-  const latest = manager.appendCustomEntry("spider.status-seen", { sessionId, snapshot: saved });
+  const latest = manager.appendCustomEntry("spider.status-seen", { sessionId, snapshot: { reports: [{ sessionId, report }], waiting: [] } });
   manager.appendCustomEntry("spider.status-seen", { sessionId: "another-session", snapshot: { reports: [], waiting: [] } });
   manager.branch(root);
   manager.appendCustomEntry("active-branch", {});
-  const readRows = manager.getEntries.bind(manager), leaf = manager.getLeafId.bind(manager);
-  const full = vi.spyOn(manager, "getEntries"), appendEntry = vi.fn();
-  if (mode !== "stock") Object.assign(manager, windowedHistory(readRows, leaf, {
-    readBody(row) { if (mode === "unreadable" && row.id === latest) throw Error("Cold view unreadable"); },
-  }));
-  const session = { ctx: { sessionManager: manager }, sessionId };
-  const compare = () => recordStatusView({ appendEntry }, session, { sessionId, sessionName: "Fixture", createdAt: 0, report }, []);
-  if (mode === "unreadable") expect(compare).toThrow(/history.*unavailable/i);
-  else expect(compare()).toEqual(saved);
-  expect(appendEntry).not.toHaveBeenCalled();
-  expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+  app.publish(1, "Fresh publication");
+  const readBody = vi.fn((row: { id: string }) => {
+    if (mode === "unreadable" && row.id === latest) throw Error("Cold view unreadable");
+  });
+  if (mode !== "stock") Object.assign(app.manager, windowedHistory(manager.getEntries.bind(manager), manager.getLeafId.bind(manager), { readBody }));
+  const full = vi.spyOn(app.manager, "getEntries");
+  const before = manager.getEntries().map(row => row.id);
+  const append = vi.spyOn(app.fixture.pi, "appendEntry");
+  void app.commands.get("status")!();
+  await Promise.resolve();
+  expect(app.screen().join("\n")).toContain("Fresh publication");
+  expect(app.screen().join("\n")).not.toContain(report.headline);
+  app.send("\x1b");
+  await setImmediate();
+  expect(append).not.toHaveBeenCalled();
+  expect(full).not.toHaveBeenCalled();
+  expect(readBody).not.toHaveBeenCalled();
+  expect(manager.getEntries().map(row => row.id)).toEqual(before);
 });
 
-it("uses the previous view after reload even when its report version was pruned", async () => {
-  const app = await mount();
-  await app.run(setStatus);
-  void app.commands.get("status")?.();
+it("keeps current PRs and retained reports separate without writes, notices or external refresh", async () => {
+  const app = await mountStatus();
+  app.publish();
+  // Retained rows predate Ledger and must never become current publications.
+  const old = app.db.prepare("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES(?,?,?,?)");
+  old.run(app.session.getSessionId(), 7, JSON.stringify({ ...report, headline: "Retained release" }), 3600000);
+  old.run("peer", 8, JSON.stringify({ ...report, headline: "Foreign release" }), 3600000);
+  app.store.editPullRequests([parsePullRequest("https://github.com/example/stock/pull/123")!], []);
+  // Count writes by the Ledger handle and commits by other connections, including Decisions.
+  const writes = () => [app.db.prepare("SELECT total_changes()").pluck().get(), app.db.pragma("data_version")];
+  const before = writes();
+  const notices = [...app.notices];
+  const messages = [...app.fixture.sent];
+  void app.commands.get("status")!();
   await Promise.resolve();
-  expect(app.screen().join("\n")).not.toMatch(/  new\b/u);
+  const status = app.screen();
+  expect(status.join("\n")).toContain(report.headline);
+  expect(status.join("\n")).not.toMatch(/#123|Retained release|Foreign release/u);
+  app.send("p");
+  expect(app.screen().join("\n")).toMatch(/Current pull requests[\s\S]*#123 example\/stock/u);
+  app.send("\x1b"); app.send("l");
+  expect(app.screen().join("\n")).toMatch(/Earlier status reports · read only[\s\S]*v7 · 1970-01-01T01:00:00.000Z[\s\S]*Retained release/u);
+  expect(app.screen().join("\n")).not.toMatch(/Foreign release|#123/u);
   app.send("\x1b");
-  for (let version = 2; version <= 8; version++) {
-    await app.run({ ...setStatus, now: [...report.now, `Review batch ${version}.`] });
-  }
+  expect(app.screen()).toEqual(status);
+  app.send("\x1b");
+  await setImmediate();
+  expect(writes()).toEqual(before);
+  expect(app.fetchPullRequest).not.toHaveBeenCalled();
+  expect(app.notices).toEqual(notices);
+  expect(app.fixture.sent).toEqual(messages);
+});
+
+it("pages back to the first publication after reload and refreshes the latest view in place", async () => {
+  const app = await mountStatus();
+  app.publish();
+  void app.commands.get("status")!();
+  await Promise.resolve();
+  expect(app.screen().join("\n")).toContain(report.headline);
+  app.send("\x1b");
+  for (let version = 2; version <= 8; version++) app.publish(version, `Review batch ${version}.`);
   app.session.appendCustomEntry("spider.status-seen", { sessionId: "another-session", snapshot: { reports: [], waiting: [] } });
   await app.stop("reload");
-  const reloaded = await mount({}, app);
-  void reloaded.commands.get("status")?.();
+  const reloaded = await mountStatus({}, app);
+  void reloaded.commands.get("status")!();
   await Promise.resolve();
   const lines = reloaded.screen();
-  expect(lines.filter(line => /  new\s*$/u.test(line)).map(line => line.trim())).toEqual(["• Review batch 8.  new"]);
+  expect(lines[0]).toContain("Status · v8");
+  expect(lines.join("\n")).toContain("Review batch 8.");
   expect(lines.join("\n")).not.toContain("Review batch 7.");
-  await reloaded.run({ ...setStatus, headline: "A live update after reload." });
+  reloaded.send("h");
+  expect(reloaded.screen().join("\n")).toMatch(/Milestones[\s\S]*Review batch 8\.[\s\S]*Review batch 4\./u);
+  expect(reloaded.screen().join("\n")).not.toContain(report.headline);
+  reloaded.send("\x1b[C"); reloaded.send("\x1b[B"); reloaded.send("\x1b[B"); reloaded.send("\r");
+  expect(reloaded.screen()[0]).toContain("Status · v1");
+  expect(reloaded.screen().join("\n")).toContain(report.headline);
+  reloaded.send("\x1b"); reloaded.send("\x1b");
+  expect(reloaded.screen()).toEqual(lines);
+  reloaded.publish(9, "A live update after reload.");
   expect(reloaded.screen().join("\n")).toContain("A live update after reload.");
   await reloaded.stop();
-  expect(reloaded.screen().join("\n")).not.toContain("Status · stock");
+  expect(reloaded.screen().join("\n")).not.toContain("Status · v");
+  expect(reloaded.screen().join("\n")).toContain("unfinished reply");
 });
 
 it("shows only the current session's report and age when a peer in the project has a newer report", async () => {
-  const now = vi.spyOn(Date, "now").mockReturnValue(3_600_000);
-  const app = await mount();
-  await app.run(setStatus);
-  const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
+  statusClock();
+  const app = await mountStatus();
+  const own = app.publish();
   const peerHeadline = "The peer's tests are ready.";
-  try {
-    now.mockReturnValue(3_600_000 + 30 * 60_000);
-    openDecisionStore(db, "peer-id").setStatus({ ...report, headline: peerHeadline });
-  } finally { db.close(); }
-  now.mockReturnValue(3_600_000 + 35 * 60_000);
+  vi.setSystemTime(Date.now() + 30 * 60_000);
+  app.publish(1, peerHeadline, "peer-id");
+  vi.setSystemTime(Date.now() + 5 * 60_000);
   await app.stop("reload");
-  const reloaded = await mount({}, app);
+  const reloaded = await mountStatus({}, app);
   const dock = reloaded.screen().find(row => row.includes("status ·"));
-  expect.soft(dock?.trimEnd()).toMatch(/status · 35m ago$/u);
+  expect(dock?.trimEnd()).toMatch(/status · 35m ago$/u);
   await click(reloaded, "status ·");
   const lines = reloaded.screen();
-  expect.soft(lines[0]).toContain("Status · stock · updated 35m ago");
+  expect(lines[0]).toContain(`Status · v1 · ${own.publishedAt}`);
   expect(lines.join("\n")).toContain(report.headline);
-  expect.soft(lines.join("\n")).not.toContain(peerHeadline);
-  const seen = reloaded.session.getEntries().findLast(row => row.type === "custom" && row.customType === "spider.status-seen");
-  expect(seen).toMatchObject({ data: { sessionId: reloaded.session.getSessionId(), snapshot: {
-    reports: [{ sessionId: reloaded.session.getSessionId(), report }],
-  } } });
+  expect(lines.join("\n")).not.toContain(peerHeadline);
+  reloaded.send("h");
+  expect(reloaded.screen().join("\n")).toContain(report.headline);
+  expect(reloaded.screen().join("\n")).not.toContain(peerHeadline);
+  expect(reloaded.session.getEntries().filter(row => row.type === "custom" && row.customType === "spider.status-seen")).toEqual([]);
 });
 
-it("repaints the dock and the open report at age boundaries and cancels the timer on shutdown", async () => {
-  const app = await mount();
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-  vi.setSystemTime(3_600_000);
-  await app.run(setStatus);
+it("ages the dock while keeping the publication timestamp fixed and retires the dock on shutdown", async () => {
+  statusClock();
+  const app = await mountStatus();
+  publishBeforeDockRefresh(app);
   expect(app.screen().join("\n")).toContain("status · just now");
-  void app.commands.get("status")?.();
+  void app.commands.get("status")!();
   await Promise.resolve();
-  expect(app.screen()[0]).toContain("Status · stock · updated just now");
-  vi.advanceTimersByTime(60_000);
-  expect(app.screen()[0]).toContain("Status · stock · updated 1m ago");
+  const title = "Status · v1 · 2026-01-01T12:00:59.000Z";
+  expect(app.screen()[0]).toContain(title);
+  vi.advanceTimersByTime(59_000);
+  expect(app.screen()[0]).toContain(title);
   app.send("\x1b");
   expect(app.screen().join("\n")).toContain("status · 1m ago");
   await app.stop();
+  vi.advanceTimersByTime(60_000);
   expect(app.screen().join("\n")).not.toContain("status ·");
 });
 
 it("does not show a status link or overlay report when only a peer has posted", async () => {
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-  vi.setSystemTime(3_600_000);
-  const app = await mount();
-  const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
-  try {
-    const peer = openDecisionStore(db, "peer-id");
-    const first = "Peer report arrived while this session was idle.";
-    peer.setStatus({ ...report, headline: first });
-    vi.advanceTimersByTime(60_000);
-    expect.soft(app.screen().join("\n")).not.toContain("status ·");
-    void app.commands.get("status")?.();
-    await Promise.resolve();
-    expect(app.screen().join("\n")).toContain("No status report yet.");
-    expect.soft(app.screen().join("\n")).not.toContain(first);
-    const second = "Peer report changed while Status was open.";
-    peer.setStatus({ ...report, headline: second });
-    vi.advanceTimersByTime(60_000);
-    expect.soft(app.screen().join("\n")).not.toContain(second);
-    await app.run(setStatus);
-    expect(app.screen().join("\n")).toContain(report.headline);
-    app.send("\x1b");
-    expect(app.screen().join("\n")).toContain("status · just now");
-  } finally { db.close(); }
+  statusClock();
+  const app = await mountStatus();
+  const first = "Peer report arrived while this session was idle.";
+  app.publish(1, first, "peer-id");
+  vi.advanceTimersByTime(60_000);
+  expect(app.screen().join("\n")).not.toContain("status ·");
+  void app.commands.get("status")!();
+  await Promise.resolve();
+  expect(app.screen().join("\n")).toContain("No published report");
+  expect(app.screen().join("\n")).not.toContain(first);
+  const second = "Peer report changed while Status was open.";
+  app.publish(2, second, "peer-id");
+  vi.advanceTimersByTime(59_000);
+  expect(app.screen().join("\n")).not.toContain(second);
+  expect(app.screen().join("\n")).toContain("No published report");
+  app.publish();
+  vi.advanceTimersByTime(1_000);
+  expect(app.screen().join("\n")).toContain(report.headline);
+  app.send("\x1b");
+  expect(app.screen().join("\n")).toContain("status · just now");
 });
 
 it("keeps Decisions on a colliding chord and leaves both Status fallbacks usable", async () => {
-  const app = await mount({ statusKey: "ALT+SHIFT+D" });
+  statusClock();
+  const app = await mountStatus({ statusKey: "ALT+SHIFT+D" });
   expect(app.notices.filter(text => text.includes("decisions.statusKey"))).toHaveLength(1);
   await app.run(post);
-  await app.run(setStatus);
+  publishBeforeDockRefresh(app);
   app.send("\x1b[100:68;4u");
   await Promise.resolve();
   expect(app.screen()[0]).toContain("Decisions · 1 open");
@@ -530,25 +701,29 @@ it("keeps Decisions on a colliding chord and leaves both Status fallbacks usable
   const dock = app.screen().find(row => row.includes("status ·"));
   expect(dock?.trimEnd()).toMatch(/status · just now$/u);
   await click(app, "status ·");
-  expect(app.screen()[0]).toContain("Status · stock · updated");
+  expect(app.screen()[0]).toContain("Status · v1");
   app.send("\x1b");
-  void app.commands.get("status")?.();
+  await setImmediate();
+  void app.commands.get("status")!();
   await Promise.resolve();
-  expect(app.screen()[0]).toContain("Status · stock · updated");
+  expect(app.screen()[0]).toContain("Status · v1");
 });
 
 it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set to %s", async statusKey => {
-  const app = await mount({ statusKey });
-  await app.run(setStatus);
+  statusClock();
+  const app = await mountStatus({ statusKey });
+  publishBeforeDockRefresh(app);
   expect(app.keys.has("alt+shift+s")).toBe(false);
+  expect(app.keys.has("alt+k")).toBe(statusKey !== "off");
   const dock = app.screen().find(row => row.includes("status ·"));
   expect(dock?.trimEnd()).toMatch(/status · just now$/u);
-  if (statusKey === "off") void app.commands.get("status")?.();
+  if (statusKey === "off") void app.commands.get("status")!();
   else app.send("\x1b[107;3u");
   await Promise.resolve();
   const screen = app.screen();
-  expect(screen[0]).toContain("Status · stock · updated");
-  expect(screen.find(row => row.includes("Esc close"))?.trim()).toBe(statusKey === "off" ? "Esc close" : `Esc close   ${alt}+K open from chat`);
+  expect(screen[0]).toContain("Status · v1");
+  expect(screen.join("\n")).toContain(report.headline);
+  expect(screen.find(row => row.includes("Esc close"))?.trim()).toBe("Esc close   h history   b blockers   l earlier reports   p current PRs");
 });
 
 it("highlights fenced Markdown previews without printing the fences", async () => {

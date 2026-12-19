@@ -4,10 +4,10 @@ import { expect, test } from 'vitest';
 import { parseFeed } from '../../assets/shared/feed.js';
 
 const feed = {
-  version: 1, sessionId: 'session', generation: 'generation', revision: 1, updatedAt: 100,
+  version: 2, sessionId: 'session', generation: 'generation', revision: 1, updatedAt: 100,
   owner: { sessionId: 'session', generation: 'generation', terminal: { coreId: 'core', terminalId: 'terminal', address: 'terminal', socket: '/isolated.sock', sessionNamespace: 'test' }, cwd: '/work', sessionFile: null, name: null },
   placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null },
-  runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false },
+  runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false },
   triggers: [], approvals: [], ipc: null, errors: [],
   pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'No data' },
 };

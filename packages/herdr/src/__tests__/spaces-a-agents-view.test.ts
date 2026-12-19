@@ -2646,8 +2646,10 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
   const address = 'core-1/remote-agent';
   const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
   const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
-  const freshFeed = { ...emptyRunName, sessionId: 'fresh-session', generation: 'g2', updatedAt: 135000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g2', name: 'Fresh' } };
-  const staleFeed = { ...emptyRunName, sessionId: 'fresh-session', generation: 'g1', updatedAt: 100000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g1', name: 'Stale' } };
+  const sessionFeed = { ...emptyRunName, sessionId: 'fresh-session', runs: { ...emptyRunName.runs,
+    rows: emptyRunName.runs.rows.map(row => ({ ...row, ownerSessionId: 'fresh-session' })) } };
+  const freshFeed = { ...sessionFeed, generation: 'g2', updatedAt: 135000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g2', name: 'Fresh' } };
+  const staleFeed = { ...sessionFeed, generation: 'g1', updatedAt: 100000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g1', name: 'Stale' } };
   let launchCalls = 0, snapshotCalls = 0;
   const closePorts: number[] = [];
   let releaseHungFetch!: (value: any) => void;

@@ -177,10 +177,10 @@ test('large Unicode messages render exactly once through source, wire parser and
     },
   };
   const feed: SessionFeed = {
-    version: 1, sessionId: f.owner.sessionId, generation: f.owner.generation, revision: 1, updatedAt: Date.now(),
+    version: 2, sessionId: f.owner.sessionId, generation: f.owner.generation, revision: 1, updatedAt: Date.now(),
     lifecycle: 'live', placement: null, owner: f.owner,
     status: { native: 'working', effective: 'working', message: null },
-    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' },
   };

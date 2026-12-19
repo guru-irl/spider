@@ -58,7 +58,7 @@ it("runs public setup with the selected hc but no service writer", async () => {
   expect(load(f.file("roam/config.json"))).toEqual({ role: "hub", enabled: false, peers: [], coreUnit: "launchd", machineId, hubMachineId: machineId });
   expect(load(f.file("herdr/config.json"))).toMatchObject({ globalRoot: f.root, agentDirectory: f.agentDir, core: { binary: f.binary } });
   const db = openDbReadOnly(f.file("spider.db"))!;
-  try { expect(db.pragma("user_version")).toBe(14); }
+  try { expect(db.pragma("user_version")).toBe(15); }
   finally { db.close(); }
   expect(launchctl).not.toHaveBeenCalled();
   expect(existsSync(plistDir)).toBe(false);

@@ -17,8 +17,8 @@ const now = Date.now();
 function feed(id: string): SessionFeed {
   const sessionId = id as SessionFeed['sessionId'], generation = 'g' as SessionFeed['generation'];
   const owner: Owner = { sessionId, generation, terminal: { coreId: 'core' as never, terminalId: id as never, address: id as never, socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: id };
-  return { version: 1, sessionId, generation, revision: 1, updatedAt: now, owner, placement: null, lifecycle: 'live',
-    status: { native: 'idle', effective: 'idle', message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+  return { version: 2, sessionId, generation, revision: 1, updatedAt: now, owner, placement: null, lifecycle: 'live',
+    status: { native: 'idle', effective: 'idle', message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [],
     notifications: [{ id: 'notice', createdAt: now, title: id, body: 'Choose', scope: 'session', kind: 'intentional', sessionId, ownerAddress: owner.terminal.address, urgency: 'attention', runId: null, action: { kind: 'focus-owner', sessionId, address: owner.terminal.address } }], ipc: null, errors: [] };
 }

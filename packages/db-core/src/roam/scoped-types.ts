@@ -1,3 +1,4 @@
+import type { SCHEMA_VERSION } from "../schema-version";
 import type { Home, MachineId, StoreKey } from "./types";
 
 export type ScopedPhase = "mark-moving" | "pull-source" | "push-destination" | "commit-home";
@@ -24,5 +25,5 @@ export type ScopedParent = {
   evidence: "prefix" | "delta";
 };
 export type ScopedPrefix = { home: { count: number; sha256: string } | null; parents: readonly ScopedParent[] };
-export type ScopedHeader = { version: 1; schema: 14; intent: ScopedIntent; cut: number; count: number; prefix: ScopedPrefix };
+export type ScopedHeader = { version: 1; schema: typeof SCHEMA_VERSION; intent: ScopedIntent; cut: number; count: number; prefix: ScopedPrefix };
 export type ScopedFrame = { bytes: Buffer; byteLength: number; sha256: string };

@@ -96,10 +96,6 @@ function endpointOf(session: LocalSessionInfo): V0Endpoint | null {
   return { address: { ...session.address }, name: v0ExplicitName(session),
     homeEpoch: session.v0HomeEpoch, endpointEpoch: session.endpointEpoch };
 }
-function samePeer(a: Peer, b: Peer): boolean {
-  return a.machineId === b.machineId && a.alias === b.alias && a.node === b.node && a.pi === b.pi &&
-    a.cli === b.cli && a.core === b.core && a.globalRoot === b.globalRoot && a.agentDir === b.agentDir && a.coreUnit === b.coreUnit;
-}
 export function selectedTarget(to: string): { kind: "bare"; value: string } | { kind: "qualified"; machine: string; value: string } | null {
   if (!to) return null;
   const slash = to.indexOf("/");
@@ -153,13 +149,20 @@ function createV0PeerCaller(root: string, deps: V0IntercomDeps) {
     let invoked = false, resolved = false;
     try {
       return await bounded(deadline, signal, async callSignal => {
-        const transport = deps.transport?.(configured.sendTo) ?? createTransport({ ...localHerdrConnection(root), enrolled: configured.sendTo });
+        const peers = configured.sendTo;
+        if (!peers.some(route => sameIntercomRoute(route, peer))) return refused("changed");
+        const transport = deps.transport?.(peers) ?? createTransport({
+          ...localHerdrConnection(root), policy: readLocalIdentity(root), get enrolled() { return configured.sendTo; },
+        });
         const resolveMs = Math.floor(Math.min(deadline, deliveryDeadline) - performance.now());
         if (resolveMs <= 0) throw new Error("Intercom delivery deadline expired");
         const target = await bounded(Math.min(deadline, deliveryDeadline), callSignal,
-          resolveSignal => transport.resolve(peer, { timeoutMs: resolveMs, signal: resolveSignal }));
+          resolveSignal => {
+            if (!configured.sendTo.some(route => sameIntercomRoute(route, peer))) throw new Error("Intercom route changed");
+            return transport.resolve(peer, { timeoutMs: resolveMs, signal: resolveSignal });
+          });
         resolved = true;
-        if ((wire.version === 2 || onRouteUnavailable) && !samePeer(peer, target)) return refused("changed");
+        if (!sameIntercomRoute(peer, target)) return refused("changed");
         if (callSignal.aborted || performance.now() >= deliveryDeadline) throw new Error("Intercom delivery deadline expired");
         const remaining = Math.floor(deadline - performance.now());
         if (remaining <= POST_CHECK_MS) throw new Error("Intercom post-check reserve unavailable");
@@ -180,6 +183,7 @@ function createV0PeerCaller(root: string, deps: V0IntercomDeps) {
             return body;
           },
         };
+        if (!configured.sendTo.some(route => sameIntercomRoute(route, peer))) return refused("changed");
         const output = await transport.exec(target, ["roam", "agent", "--v0", "intercom"], {
           timeoutMs: remaining, maxBytes: V0_INTERCOM_BYTES, postReserveMs: POST_CHECK_MS, signal: callSignal, ...input,
           ...(onRouteUnavailable && { onConnected(connected: boolean) { if (!connected) throw new DirectRouteUnavailable(); } }),
@@ -333,6 +337,7 @@ export function createV0Intercom(root: string, deps: V0IntercomDeps = {}): {
       : { by: "name" as const, value: selector.value };
     const sourceWire = { ...source, machineId };
     const agentDir = configured.agentDir;
+    if (config.peerPolicySha256 !== undefined && targetMachine && !peers.length) return refused("not-configured");
     const relayTarget: RelayTarget | undefined = useRelays && targetMachine && targetMachine !== machineId
       ? { machineId: targetMachine, selector: query, ...(exactHome && { homeEpoch: exactHome.epoch }) } : undefined;
     const fanOut = selector.kind === "bare" && !exactHome;
@@ -426,7 +431,7 @@ export function createV0Intercom(root: string, deps: V0IntercomDeps = {}): {
       let identity: RoamConfig, current: V0Routes;
       try { identity = readLocalIdentity(root); current = readV0Routes(root, identity); }
       catch (error) { return refused(routeReadRefusal(error)); }
-      if (identity.machineId !== machineId || current.agentDir !== agentDir) return refused("changed");
+      if (identity.peerPolicySha256 !== config?.peerPolicySha256 || identity.machineId !== machineId || current.agentDir !== agentDir) return refused("changed");
       try {
         const code = await bounded(deadline, abort, () => withHomes(root, identity, async homes => {
           const sourceHome = await homes.read(source.address.sessionId as SessionId);
@@ -441,7 +446,7 @@ export function createV0Intercom(root: string, deps: V0IntercomDeps = {}): {
         if (code) return refused(code);
       } catch { return refused(abort?.aborted || performance.now() >= deadline ? "unreachable" : "home-unreadable"); }
       const currentPeer = current.sendTo.find(item => item.machineId === target.machineId);
-      if (pinnedPeer ? !currentPeer || !samePeer(currentPeer, pinnedPeer) : currentPeer) return refused("changed");
+      if (pinnedPeer ? !currentPeer || !sameIntercomRoute(currentPeer, pinnedPeer) : currentPeer) return refused("changed");
       try {
         const active = await bounded(deadline, abort, s => broker(current.agentDir,
           { kind: "lookup", scopeId: source.address.scopeId, selector: { by: "id", value: source.address.sessionId } }, s));
@@ -524,6 +529,7 @@ export function createV0Intercom(root: string, deps: V0IntercomDeps = {}): {
         signal, undefined, () => { absent = true; });
       if (!absent) return { ...(result.kind === "matches" ? unknown : result), path: "direct", targetMachine: peer.alias };
     }
+    if (config.peerPolicySha256 !== undefined && !routes.sendTo.some(route => route.machineId === targetMachineId)) return refused("not-configured");
     const label = peer?.alias ?? [...routes.acceptFrom, ...config.peers].find(entry => entry.machineId === targetMachineId)?.alias ?? targetMachineId;
     return routeV0Relay(routes, machineId, label, { type: "submit", kind: "reply", replyTo: askId, from: fromWire, message,
       target: { machineId: targetMachineId, selector: { by: "id", value: target.address.sessionId }, homeEpoch: target.homeEpoch } }, signal, deliveryDeadline);
@@ -690,7 +696,7 @@ export function createV0RelayForwarder(root: string, deps: V0IntercomDeps = {}):
       if (current.version !== 2 || !current.relays.includes(identity.machineId)) return refuse("unauthorized");
       const currentPeer = peer && current.sendTo.find(entry => entry.machineId === peer.machineId);
       if (peer) {
-        if (!currentPeer || !samePeer(peer, currentPeer)) return refuse("changed");
+        if (!currentPeer || !sameIntercomRoute(peer, currentPeer)) return refuse("changed");
         const stale = await checkHomes(identity, pinnedTarget.address.sessionId, pinnedTarget.homeEpoch);
         if (stale) return refuse(stale);
       }
@@ -745,7 +751,7 @@ function checkLinkHomes(root: string, config: RoamConfig, endpoints: readonly Pi
 function linkHeader(machineId: string, operation: LinkDispatchOperation) {
   return { kind: "result", machineId, generation: operation.generation, operationId: operation.operationId } as const;
 }
-function linkFailure(machineId: string, operation: LinkDispatchOperation, code: LinkRefusalCode): LinkResult {
+export function linkFailure(machineId: string, operation: LinkDispatchOperation, code: LinkRefusalCode): LinkResult {
   const header = linkHeader(machineId, operation);
   return operation.kind === "deliver"
     ? { ...header, for: "deliver", outcome: { kind: "refused", id: operation.message.id, code } }

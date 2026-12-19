@@ -99,10 +99,43 @@ test("the exec prompt and command align with the title in both styles", () => {
   }
 });
 
-test("Nerd Font todos use circled pending and completed markers", () => {
-  const output = fixtures.find(f => f.name === "todo list")!.render(120, false, "nerd").map(stripTerminalSequences).join("\n");
-  expect(output).toContain("\u{F0766}  #935");
-  expect(output).toContain("\u{F05E1}  #936");
+test("Nerd Font Ledger receipts distinguish success from a review warning", () => {
+  const output = fixtures.find(f => f.name === "ledger add")?.render(120, false, "nerd").map(stripTerminalSequences).join("\n");
+  expect(output).toContain("\u{F012C}  L935, revision 1");
+  expect(output).toContain("\u{F002A}  Duplicate review skipped: offline");
+});
+
+test.each([
+  ["ledger list", "fresh build directory."],
+  ["search ledger and status", "before publishing the package."],
+  ["status view", "before the next upload."],
+])("%s wraps the full text on expansion without exposing the cursor", (name, tail) => {
+  const fixture = fixtures.find(f => f.name === name);
+  expect(fixture).toBeDefined();
+  for (const style of styles) {
+    const body = (expanded: boolean) => fixture!.render(30, expanded, style).slice(1).map(stripTerminalSequences);
+    const compact = body(false);
+    const full = body(true);
+    expect(full.length).toBeGreaterThan(compact.length);
+    expect(compact.map(line => line.trim()).join(" ")).not.toContain(tail);
+    expect(full.map(line => line.trim()).join(" ")).toContain(tail);
+    for (const rows of [compact, full]) {
+      expect(rows.join("").replace(/\s/gu, "")).not.toContain("private-cursor");
+      expect(rows.join("\n")).toContain("More available");
+    }
+  }
+});
+
+test("scoped search keeps coverage visible and reserves detail targets for expansion", () => {
+  const fixture = fixtures.find(f => f.name === "search ledger and status")!;
+  for (const expanded of [false, true]) {
+    const text = fixture.render(120, expanded, "text").map(stripTerminalSequences).join("\n");
+    expect(text).toContain("Incomplete results.");
+    expect(text).toContain("2 results");
+    expect(text).toContain("version 2");
+    if (expanded) expect(text).toContain("Section: work-935");
+    else expect(text).not.toMatch(/work-935|publication-2/u);
+  }
 });
 
 test("agent roles are italic in run rows and notification titles", () => {
@@ -127,11 +160,19 @@ test.each([
   ["kill several", "audit · failed", "Permission denied"],
   ["kill error", "No matching run", "kill"],
   ["remember with message", "Staged; see memory entry", "staged"],
-  ["todo view another session", "0/1 completed · docs", "#460"],
+  ["saved todo view", "Release checklist", "No open items"],
+  ["ledger incomplete", "Incomplete results.", "No results in available coverage."],
+  ["ledger list", "L935 · ongoing", "L936 · next"],
+  ["ledger view", "Done when: Manifest matches", "Latest: Build finished"],
+  ["ledger deliver", "✓", "L935, revision 3"],
+  ["search ledger and status", "Work: work-935", "Report: publication-2"],
+  ["status view", "v2 published", "Next: Verify the manifest"],
+  ["status history", "newer facts: yes", "Packaging checked"],
+  ["status request", "Report requested", "status view"],
   ["control doctor failed", "issues found", "storage: unavailable"],
   ["control models errors", "Invalid model configuration", "gpt-6.2-sol"],
   ["control config errors", "Invalid configuration", "ui.icons"],
-  ["control upstream-watch candidates", "Fix packaging", "1 candidates"],
+  ["control upstream-watch candidates", "Fix packaging", "1 package checked · 1 candidate"],
   ["control upstream-watch marked", "Marked superpowers", "2a8368ee"],
   ["notification: run no name", "✓  worker", "↑  Finished"],
   ["notification: chain stopped", "chain stopped at step 2 of 3", "provider failed"],
@@ -145,7 +186,7 @@ test.each([
   ["message paragraphs", "Please check the two paths", "Then read the logs"],
   ["remember paragraphs", "Check the output directory", "Then check the manifest"],
   ["recall paragraphs", "Check the output directory", "Then check the manifest"],
-  ["todo paragraphs", "Check the packaging job", "Then read the logs"],
+  ["ledger paragraphs", "Check the packaging job", "Then read the logs"],
   ["skill view paragraphs", "Use the packaging report", "Check the build output"],
   ["skill distill paragraphs", "Write a short skill", "Include the manifest"],
   ["control memory status paragraphs", "Check the output directory", "Then check the manifest"],

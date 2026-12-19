@@ -10,7 +10,7 @@ import { HarnessError } from '../harness/environment.js';
 
 const bindings = [
   { name: 'agents', bytes: '\x1b[97;6u', view: /No active spider agents/ },
-  { name: 'todos', bytes: '\x1b[111;6u', view: /Todos/ },
+  { name: 'ledger', bytes: '\x1b[111;6u', view: /Ledger · Active/ },
   { name: 'usage', bytes: '\x1b[117;6u', view: /Usage dashboard opened/ },
   { name: 'approvals', bytes: '\x1b[109;6u', view: /\[\]/ },
   { name: 'triggers', bytes: '\x1b[107;6u', view: /No triggers are active/ },

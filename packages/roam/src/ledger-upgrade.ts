@@ -1,0 +1,583 @@
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { assertTestConfigPath, backupBeforeMigration, migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
+import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
+import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { checkedHubCut, evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
+import { inspectLegacyFile, type LegacyInventory } from "@spider/db-core/roam/upgrade-input";
+import { acknowledgeStore } from "@spider/db-core/roam/upgrade-readback";
+import { readAck, readRoot, assertCheckedTransaction, assertConvertibleInput, committedUpgrade, confirmNativeReadback, installCheckedProof, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
+import type { CheckedFile, Completion, HomeProof, Sha } from "@spider/db-core/roam/upgrade-contracts";
+import type { MachineId } from "@spider/db-core/roam/types";
+import type { FileImpact, InventoryBundle, Manifest, ManifestPart, Resolution, UpgradePlan } from "./ledger-upgrade-contracts";
+import { confirmedFiles, verifyHomeEvidence } from "./ledger-upgrade-check";
+import { collectOffline, inspectBundleFile } from "./ledger-upgrade-inventory";
+import { checkedPlan, UnsupportedResolutions } from "./ledger-upgrade-replay";
+import { readLocalRoamIdentity } from "./local-identity";
+
+type BindingConfig = { machineId: MachineId; hubMachineId: MachineId };
+type ReadBindingConfig = (root: string) => BindingConfig | undefined;
+
+/** Preflight before any write. The hub comes from the operator-confirmed machine part. */
+export function confirmedLocalBinding(files: readonly CheckedFile[], manifestHub: MachineId | undefined,
+  readConfig: ReadBindingConfig = readLocalRoamIdentity): { generation: Sha; hub: MachineId } {
+  const first = files[0];
+  if (!first || !isRoamUuid(manifestHub) || !isAbsolute(first.globalRoot) || resolve(first.globalRoot) !== first.globalRoot ||
+      !/^[0-9a-f]{64}$/.test(first.generation) || !/^[0-9a-f]{64}$/.test(first.release) || !/^[0-9a-f]{64}$/.test(first.manifest)) {
+    throw new Error("Missing or invalid confirmed binding evidence");
+  }
+  const local = readConfig(first.globalRoot);
+  if (!local || !isRoamUuid(local.machineId) || !isRoamUuid(local.hubMachineId) || local.hubMachineId !== manifestHub) {
+    throw new Error("Confirmed hub does not match local configuration");
+  }
+  const paths = new Set<string>(), instances = new Set<string>();
+  for (const file of files) {
+    const source = file.inventory.file;
+    if (file.globalRoot !== first.globalRoot || file.machine !== local.machineId ||
+        (file.inventory.machine !== null && file.inventory.machine !== local.machineId) ||
+        file.generation !== first.generation || file.release !== first.release || file.manifest !== first.manifest ||
+        !isAbsolute(source.path) || resolve(source.path) !== source.path || !/^[0-9a-f]{64}$/.test(source.instance) ||
+        paths.has(source.path) || instances.has(source.instance)) {
+      throw new Error("Confirmed inputs do not describe the local machine");
+    }
+    paths.add(source.path); instances.add(source.instance);
+  }
+  return { generation: first.generation, hub: manifestHub };
+}
+
+/** Run the same preflight before backups, then call this inside each file transaction. */
+export function installConfirmedBinding(db: Db, files: readonly CheckedFile[], manifestHub: MachineId | undefined,
+  readConfig: ReadBindingConfig = readLocalRoamIdentity): void {
+  if (!db.raw.inTransaction) throw new Error("Confirmed binding requires a transaction");
+  const binding = confirmedLocalBinding(files, manifestHub, readConfig);
+  const proof = readUpgrade(db), current = scopedFileIdentity(db.raw.name);
+  const matches = files.filter(file => file.inventory.file.instance === proof.instance);
+  const file = matches[0];
+  if ((proof.kind !== "native" && proof.kind !== "upgrade") || matches.length !== 1 || !file ||
+      proof.instance !== current.instance || file.inventory.file.path !== current.path ||
+      file.inventory.file.dev !== current.dev || file.inventory.file.ino !== current.ino ||
+      file.inventory.file.birthtimeNs !== current.birthtimeNs || proof.machine !== file.machine ||
+      proof.scope !== file.inventory.scope || proof.release !== file.release || proof.manifest !== file.manifest ||
+      proof.inventory !== file.inventory.digest || (file.inventory.stream !== null && proof.stream !== file.inventory.stream) ||
+      (file.inventory.storeKey !== null && proof.key !== file.inventory.storeKey)) {
+    throw new Error("Confirmed binding does not match the upgraded file");
+  }
+  const hubCut = proof.kind === "upgrade" && proof.cut && binding.hub !== proof.machine
+    ? checkedHubCut(file, binding.hub) : undefined;
+  saveBinding(db, hubCut ? { ...binding, hubCut } : binding);
+}
+
+function assertAlreadyWal(file: CheckedFile): void {
+  const fd = openSync(file.inventory.file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd, { bigint: true }), header = Buffer.alloc(20);
+    if (!stat.isFile() || stat.nlink !== 1n || String(stat.dev) !== file.inventory.file.dev ||
+        String(stat.ino) !== file.inventory.file.ino) throw new Error("Confirmed input identity changed");
+    if (readSync(fd, header, 0, header.length, 0) !== header.length || header[18] !== 2 || header[19] !== 2) {
+      throw new Error("Confirmed input is not already in WAL mode");
+    }
+  } finally { closeSync(fd); }
+}
+
+/** Reinspect the complete local set before creating a backup or opening for writes. */
+export function preflightConfirmedLocal(files: readonly CheckedFile[], manifestHub: MachineId | undefined): { generation: Sha; hub: MachineId } {
+  const binding = confirmedLocalBinding(files, manifestHub);
+  for (const file of files) {
+    try {
+      const current = inspectLegacyFile(file.inventory.file.path, file.inventory.scope,
+        { nativeProject: file.inventory.nativeProject ?? undefined });
+      if (current.kind !== "present" || canonicalScopedJson(current.inventory) !== canonicalScopedJson(file.inventory)) {
+        throw new Error("Inventory differs");
+      }
+    } catch (cause) {
+      throw new Error(`Confirmed input changed: ${file.inventory.file.path}`, { cause });
+    }
+    assertAlreadyWal(file);
+  }
+  return binding;
+}
+
+type PreparedBackup = { file: CheckedFile; path: string; sha256: Sha };
+
+function logicalInventory(inventory: LegacyInventory): string {
+  const { version, scope, machine, stream, storeKey, head, schema, tables } = inventory;
+  return canonicalScopedJson({ version, scope, machine, stream, storeKey, head, schema, tables });
+}
+
+function backupSha(path: string): Sha {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Unsafe backup file");
+    const hash = createHash("sha256"), bytes = Buffer.allocUnsafe(128 * 1024);
+    for (;;) {
+      const n = readSync(fd, bytes, 0, bytes.length, null);
+      if (!n) return hash.digest("hex") as Sha;
+      hash.update(bytes.subarray(0, n));
+    }
+  } finally { closeSync(fd); }
+}
+
+/** Validate every input first, then make and logically verify every backup. */
+export function prepareConfirmedBackups(files: readonly CheckedFile[], manifestHub: MachineId | undefined): readonly PreparedBackup[] {
+  preflightConfirmedLocal(files, manifestHub);
+  const prepared: PreparedBackup[] = [];
+  for (const file of files) {
+    const { sha256: _sha256, ...identity } = file.inventory.file;
+    if (canonicalScopedJson(scopedFileIdentity(file.inventory.file.path)) !== canonicalScopedJson(identity)) {
+      throw new Error("Confirmed input changed before backup");
+    }
+    // A cold read-only WAL connection leaves sidecars behind on this SQLite
+    // build. Use the normal writable lifecycle only without switching modes.
+    assertAlreadyWal(file);
+    const source = openDb(file.inventory.file.path, { fileMustExist: true });
+    let path: string;
+    try { path = backupBeforeMigration(source, file.inventory.scope, file.globalRoot, file.inventory.version); }
+    finally { source.close(); }
+    const current = inspectLegacyFile(file.inventory.file.path, file.inventory.scope,
+      { nativeProject: file.inventory.nativeProject ?? undefined });
+    if (current.kind !== "present" || canonicalScopedJson(current.inventory) !== canonicalScopedJson(file.inventory)) {
+      throw new Error("Confirmed input changed during backup");
+    }
+    prepared.push(verifyPreparedBackup(file, path));
+  }
+  return prepared;
+}
+
+function verifyPreparedBackup(file: CheckedFile, path: string): PreparedBackup {
+  const backup = inspectLegacyFile(path, file.inventory.scope);
+  if (backup.kind !== "present" || logicalInventory(backup.inventory) !== logicalInventory(file.inventory)) {
+    throw new Error("Confirmed backup does not match the source");
+  }
+  const sha256 = backupSha(path);
+  if (sha256 !== backup.inventory.file.sha256) throw new Error("Confirmed backup changed after inspection");
+  return { file, path, sha256 };
+}
+
+const RELEASE_ENTRIES = ["dist/roam/cli-main.mjs", "dist/roam/cli.mjs"] as const;
+
+function releaseFile(file: string, limit: bigint, capture = false): { sha256: string; bytes: Buffer } {
+  const link = lstatSync(file, { bigint: true });
+  if (!link.isFile() || link.nlink !== 1n || link.size > limit || realpathSync(file) !== file ||
+      typeof process.getuid === "function" && link.uid !== BigInt(process.getuid()) ||
+      process.platform !== "win32" && (link.mode & 0o022n) !== 0n) throw new Error("Unsafe release entry");
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (before.dev !== link.dev || before.ino !== link.ino || before.size !== link.size) throw new Error("Release entry changed");
+    const hash = createHash("sha256"), block = Buffer.allocUnsafe(128 * 1024), parts: Buffer[] = [];
+    for (;;) {
+      const n = readSync(fd, block, 0, block.length, null);
+      if (!n) break;
+      hash.update(block.subarray(0, n));
+      if (capture) parts.push(Buffer.from(block.subarray(0, n)));
+    }
+    const after = fstatSync(fd, { bigint: true }), current = lstatSync(file, { bigint: true });
+    if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
+        after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs || current.dev !== before.dev ||
+        current.ino !== before.ino || current.nlink !== 1n) throw new Error("Release entry changed");
+    return { sha256: hash.digest("hex"), bytes: Buffer.concat(parts) };
+  } finally { closeSync(fd); }
+}
+
+/** SHA-256 of canonical {version, entries:[{path,sha256}]} in fixed path order. */
+export function releaseDigest(packageRoot: string): Sha {
+  if (!isAbsolute(packageRoot) || resolve(packageRoot) !== packageRoot || realpathSync(packageRoot) !== packageRoot) {
+    throw new Error("Unsafe release root");
+  }
+  const manifest = releaseFile(join(packageRoot, "package.json"), 1024n * 1024n, true);
+  const parsed = parseRoamJson(new TextDecoder("utf-8", { fatal: true }).decode(manifest.bytes));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+      (parsed as { name?: unknown }).name !== "@guru-irl/spider" || typeof (parsed as { version?: unknown }).version !== "string" ||
+      !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test((parsed as { version: string }).version)) {
+    throw new Error("Invalid release package version");
+  }
+  const entries = RELEASE_ENTRIES.map(path => ({ path, sha256: releaseFile(join(packageRoot, path), 256n * 1024n * 1024n).sha256 }));
+  return createHash("sha256").update(canonicalScopedJson({ version: (parsed as { version: string }).version, entries })).digest("hex") as Sha;
+}
+
+export function assertConfirmedRelease(files: readonly CheckedFile[], packageRoot: string): void {
+  const actual = releaseDigest(packageRoot);
+  if (!files.length || files.some(file => file.release !== actual)) throw new Error("Confirmed release does not match the running package");
+}
+
+function runningPackageRoot(): string {
+  const entry = fileURLToPath(import.meta.url), root = resolve(dirname(entry), "../..");
+  if (entry !== join(root, "dist", "roam", "cli-main.mjs")) throw new Error("Running release entry is unavailable");
+  return root;
+}
+
+function coldVersion(path: string): number {
+  const name = basename(path);
+  if (realpathSync(path) !== path || readdirSync(dirname(path)).some(item => item === `${name}-wal` || item === `${name}-shm` ||
+      item === `${name}-journal` || item.startsWith(`${name}-mj`))) throw new Error("Expected a cold source");
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const header = Buffer.alloc(64), stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || readSync(fd, header, 0, 64, 0) !== 64) throw new Error("Unsafe upgrade source");
+    return header.readUInt32BE(60);
+  } finally { closeSync(fd); }
+}
+
+function verifyBackup(file: CheckedFile, sha: Sha): void {
+  const directory = join(file.globalRoot, "roam", "backups"), { inventory } = file;
+  const prefix = `${inventory.scope}-${createHash("sha256").update(inventory.file.path).digest("hex")}-v${inventory.version}`;
+  if (realpathSync(directory) !== directory) throw new Error("Unsafe backup directory");
+  for (const name of readdirSync(directory)) {
+    if (name !== `${prefix}.db` && !(name.startsWith(`${prefix}-`) && name.endsWith(".db"))) continue;
+    const path = join(directory, name);
+    if (backupSha(path) !== sha) continue;
+    const backup = inspectLegacyFile(path, inventory.scope);
+    if (backup.kind === "present" && backup.inventory.file.sha256 === sha &&
+        logicalInventory(backup.inventory) === logicalInventory(inventory)) return;
+  }
+  throw new Error("Missing or changed confirmed backup");
+}
+
+/** Never let SQLite open a cold WAL source merely to inspect a possible retry. */
+function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false): HomeProof[] {
+  const path = file.inventory.file.path, snapshot = releaseFile(path, 512n * 1024n * 1024n, true);
+  const directory = mkdtempSync(join(tmpdir(), "spider-upgrade-"));
+  try {
+    const copy = join(directory, "current.db");
+    writeFileSync(copy, snapshot.bytes, { flag: "wx", mode: 0o600 });
+    const db = openDbReadOnly(copy);
+    if (!db) throw new Error("Missing private upgrade snapshot");
+    const homes: HomeProof[] = [];
+    try {
+      verifyBackup(file, committedUpgrade(db, file, hub));
+      if (exportHomes) for (const cut of file.roots) {
+        if (cut.kind !== "home") continue;
+        const root = readRoot(db, cut.project, cut.root), { through: _, digest: _digest, ...pin } = cut.home;
+        const ack = readAck(db, pin.key, pin.machine);
+        if (root.kind !== "home" || !ack || ack.generation !== file.generation || ack.manifest !== file.manifest ||
+            ack.receiver.instance !== pin.instance || ack.receiver.store.stream !== pin.stream ||
+            !ack.entries.some(item => item.kind === "verified" && item.root === cut.root && item.rows === root.value.rows &&
+              item.result === root.value.result)) throw new Error("Home readback is not verified");
+        const manifest = file.manifest;
+        homes.push({ kind: "roaming", root, pin, manifest, readback: evidenceDigest({ manifest, pin, root }) });
+      }
+    } finally { db.close(); }
+    if (coldVersion(path) !== 15 || backupSha(path) !== snapshot.sha256) throw new Error("Completed file changed");
+    return homes;
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+/** A receiver with unpinned expectations must wait for the complete proof exchange. */
+function finishCommittedFile(db: Db, file: CheckedFile): void {
+  if (readUpgrade(db).kind === "native") return confirmNativeReadback(db);
+  if (file.inventory.scope !== "worktree" || file.roots.some(cut => cut.kind === "waiting")) return;
+  const results: Completion[] = file.roots.map(cut => {
+    const proof = readRoot(db, cut.project, cut.root);
+    if (proof.kind !== "home") throw new Error("Missing home completion");
+    return proof.value;
+  });
+  const ack = acknowledgeStore(db, results, readScopedStoreIdentity(db));
+  if (ack.entries.some(entry => entry.kind !== "verified")) throw new Error("Committed home readback held");
+}
+
+export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: MachineId): void {
+  const binding = confirmedLocalBinding(files, manifestHub);
+  const pending: CheckedFile[] = [], complete: CheckedFile[] = [];
+  for (const file of files) {
+    if (coldVersion(file.inventory.file.path) === 15) {
+      verifyCommittedFile(file, binding.hub);
+      complete.push(file);
+    } else pending.push(file);
+  }
+  if (pending.length) preflightConfirmedLocal(pending, manifestHub);
+  const packageRoot = runningPackageRoot();
+  assertConfirmedRelease(files, packageRoot);
+  for (const file of files) {
+    assertConvertibleInput(file);
+    if (file.inventory.storeKey && binding.hub !== file.machine) checkedHubCut(file, binding.hub);
+  }
+  assertConfirmedRelease(files, packageRoot);
+  const handles = new Map<CheckedFile, Db>();
+  try {
+    // Retain SQLite's exclusive locks across the last checks and all local commits.
+    for (const file of [...files].sort((a, b) => a.inventory.file.path < b.inventory.file.path ? -1 : 1)) {
+      assertAlreadyWal(file);
+      const db = openDb(file.inventory.file.path, { fileMustExist: true });
+      handles.set(file, db);
+      if (db.pragma("locking_mode=EXCLUSIVE") !== "exclusive") throw new Error("Cannot fence upgrade input");
+      db.raw.transaction(() => {
+        if (complete.includes(file)) committedUpgrade(db, file, binding.hub);
+        else {
+          assertCheckedTransaction(db, file);
+          if (backupSha(file.inventory.file.path) !== file.inventory.file.sha256) throw new Error("Confirmed database bytes changed");
+        }
+      }).immediate();
+    }
+    const backups = pending.map(file => verifyPreparedBackup(file,
+      backupBeforeMigration(handles.get(file)!, file.inventory.scope, file.globalRoot, file.inventory.version)));
+    for (const file of complete) {
+      const db = handles.get(file)!;
+      finishCommittedFile(db, file);
+    }
+    for (const backup of backups) {
+      const file = backup.file, db = handles.get(file)!;
+      migrate(db, file.inventory.scope, { machineId: file.machine, globalRoot: file.globalRoot,
+        projectKey: file.inventory.nativeProject ?? undefined }, { upgrade: file, installUpgrade(target, actualBackup) {
+          if (backupSha(backup.path) !== backup.sha256 || backupSha(actualBackup) !== backup.sha256) {
+            throw new Error("Confirmed backup changed before migration");
+          }
+          assertConfirmedRelease(files, packageRoot);
+          installCheckedProof(target, file, backup.sha256);
+          if (file.inventory.scope === "repo" && file.homes.length) {
+            target.prepare("INSERT INTO main.roam_ledger_upgrade(k,proof) VALUES (?,?)").run('["home-readback"]',
+              canonicalScopedJson({ version: 1, backup: backup.sha256, homes: file.homes }));
+          }
+          installConfirmedBinding(target, files, manifestHub);
+        } });
+      if (committedUpgrade(db, file, binding.hub) !== backup.sha256) throw new Error("Committed backup changed");
+      finishCommittedFile(db, file);
+    }
+  } finally { for (const db of handles.values()) db.close(); }
+}
+
+export type UpgradeCliPorts = {
+  confirm(bundle: unknown, cohort: string, confirmation: string, homes: readonly unknown[]):
+    { files: readonly CheckedFile[]; manifestHub: MachineId };
+  apply(files: readonly CheckedFile[], manifestHub: MachineId): void;
+  collect?(sources: unknown, cohort: string): unknown;
+  inspect?(bundle: unknown): unknown;
+  resolve?(bundle: unknown, choice: Resolution): unknown;
+};
+
+type UpgradeCliIO = { out(text: string): void; err(text: string): void };
+
+function readPrivateJson(file: string): unknown {
+  if (!isAbsolute(file) || resolve(file) !== file) throw new Error("Expected an absolute evidence path");
+  assertTestConfigPath(file);
+  const link = lstatSync(file, { bigint: true });
+  if (!link.isFile() || link.nlink !== 1n || realpathSync(file) !== file || link.size > 16n * 1024n * 1024n ||
+      typeof process.getuid === "function" && link.uid !== BigInt(process.getuid()) ||
+      process.platform !== "win32" && (link.mode & 0o077n) !== 0n) throw new Error("Unsafe evidence file");
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (before.dev !== link.dev || before.ino !== link.ino || before.size !== link.size) throw new Error("Evidence file changed");
+    const bytes = Buffer.alloc(Number(before.size));
+    let used = 0;
+    while (used < bytes.length) {
+      const n = readSync(fd, bytes, used, bytes.length - used, used);
+      if (!n) throw new Error("Incomplete evidence file");
+      used += n;
+    }
+    const after = fstatSync(fd, { bigint: true }), current = lstatSync(file, { bigint: true });
+    if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
+        after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs || current.dev !== before.dev ||
+        current.ino !== before.ino || current.nlink !== 1n) throw new Error("Evidence file changed");
+    return parseRoamJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } finally { closeSync(fd); }
+}
+
+function writePrivateJson(file: string, value: unknown): string {
+  if (!isAbsolute(file) || resolve(file) !== file) throw new Error("Expected an absolute output path");
+  assertTestConfigPath(file);
+  const directory = dirname(file), parent = lstatSync(directory);
+  if (!parent.isDirectory() || parent.isSymbolicLink() || realpathSync(directory) !== directory ||
+      typeof process.getuid === "function" && parent.uid !== process.getuid() ||
+      process.platform !== "win32" && (parent.mode & 0o022) !== 0) throw new Error("Unsafe output directory");
+  const data = canonicalScopedJson(value), bytes = Buffer.from(`${data}\n`, "utf8");
+  if (bytes.length > 16 * 1024 * 1024) throw new Error("Evidence output too large");
+  const temporary = join(directory, `.ledger-upgrade-${randomUUID()}.tmp`);
+  const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    let used = 0;
+    while (used < bytes.length) {
+      const n = writeSync(fd, bytes, used, bytes.length - used);
+      if (!n) throw new Error("Could not write evidence output");
+      used += n;
+    }
+    fsyncSync(fd);
+    linkSync(temporary, file);
+  } finally { closeSync(fd); unlinkSync(temporary); }
+  return createHash("sha256").update(data).digest("hex");
+}
+
+/** Decode using the collector's strict parser, then bind its canonical ordering to these exact bytes. */
+function inventoryBundle(path: string) {
+  const inspection = inspectBundleFile(path);
+  const bundle = readPrivateJson(path) as InventoryBundle;
+  const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  const refs = (a: unknown, b: unknown) => compare(canonicalScopedJson(a), canonicalScopedJson(b));
+  bundle.parts.sort((a, b) => compare(a.sha256, b.sha256));
+  bundle.stores.sort(refs); bundle.writers.sort(refs);
+  bundle.holders.sort((a, b) => compare(a.key, b.key));
+  for (const holder of bundle.holders) holder.parts.sort(compare);
+  if (evidenceDigest(bundle) !== inspection.sha256) throw new Error("Inventory changed during verification");
+  if ("impacts" in inspection) {
+    const impacts = inspection.impacts;
+    if (!Array.isArray(impacts) || impacts.some(entry => entry.status !== "candidate" && entry.status !== "context")) {
+      throw new Error("Inventory contains a held file or dependency");
+    }
+  }
+  return { bundle, verdicts: inspection.verdicts };
+}
+
+export function confirmedManifest(path: string, planPath: string): Manifest {
+  const input = inventoryBundle(path), { bundle } = input;
+  const supplied = readPrivateJson(planPath) as UpgradePlan;
+  const plan = checkedPlan(bundle, releaseDigest(runningPackageRoot()), supplied.limit, supplied.resolutions);
+  if (canonicalScopedJson(plan) !== canonicalScopedJson(supplied)) throw new Error("Invalid upgrade plan");
+  return { version: 1, cohort: bundle.cohort, parts: bundle.parts.map(part => part.content),
+    writers: bundle.writers, stores: bundle.stores, holders: bundle.holders, resolutions: plan.resolutions,
+    evidence: { ...input, plan } };
+}
+
+function compareSources(local: ManifestPart, current: ManifestPart): void {
+  if (canonicalScopedJson(current) === canonicalScopedJson(local)) return;
+  // An earlier commit replaces a v14 file. Its original inventory, plan and
+  // backup are verified separately before making any additional writes.
+  const completed = new Set(local.files.filter(file => coldVersion(file.path) === 15).map(file => file.path));
+  if (!completed.size) {
+    // Preparing all backups precedes the first commit. Accept only that
+    // directory addition; every other field still belongs to the manifest.
+    const directory = current.machineDirectory;
+    const entries = directory.entries?.filter(name => name !== "backups");
+    if (directory.kind === "present" && entries && directory.entries?.includes("backups") &&
+        canonicalScopedJson({ ...current, machineDirectory: { ...directory, entries, sha256: evidenceDigest(entries) } }) ===
+        canonicalScopedJson(local)) return;
+    throw new Error("Local sources changed");
+  }
+  const project = (part: ManifestPart) => ({
+    configuration: part.configuration, journal: part.journal, headers: part.headers,
+    directory: part.machineDirectory.entries?.filter(name => name !== "backups"),
+    files: part.files.map(file => completed.has(file.path) ? { path: file.path, project: file.project, scope: file.scope } : file),
+  });
+  if (current.machineDirectory.kind !== "present" || canonicalScopedJson(project(current)) !== canonicalScopedJson(project(local))) {
+    throw new Error("Local sources changed during recovery");
+  }
+}
+
+function applyPlan(path: string, manifest: Manifest, cohort: string, confirmation: string, homes: readonly HomeProof[]) {
+  const { bundle, plan } = manifest.evidence!;
+  const checked = confirmedFiles(manifest, cohort, confirmation, homes);
+  const root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
+  const config = readLocalRoamIdentity(root);
+  const local = bundle.parts.find(part => part.content.machine === config.machineId)?.content;
+  if (!local || local.sources.globalRoot !== root || config.hubMachineId !== plan.hub || plan.limit > config.limits.replyBytes) {
+    throw new Error("Local configuration differs from the plan");
+  }
+  // Repeat the origin-local collector under the cold-file fence. This also
+  // checks absent sources, listings, aliases and complete first header lines.
+  const current = collectOffline(local.sources, { cohort, scratchRoot: dirname(path) });
+  compareSources(local, current);
+  upgradeLocal(checked.filter(file => file.machine === local.machine), plan.hub);
+}
+
+function commandFlags(argv: readonly string[], required: readonly string[], optional: readonly string[] = []): Map<string, string> | undefined {
+  if ((argv.length - 1) % 2 !== 0) return;
+  const flags = new Map<string, string>();
+  for (let i = 1; i < argv.length; i += 2) {
+    if (![...required, ...optional].includes(argv[i]) || flags.has(argv[i]) || !argv[i + 1] || argv[i + 1].includes("\0")) return;
+    flags.set(argv[i], argv[i + 1]);
+  }
+  return required.every(name => flags.has(name)) ? flags : undefined;
+}
+
+/** Dispatches before runtime startup; the confirmation port owns F03 validation. */
+export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
+  ports?: UpgradeCliPorts): number {
+  const kind = argv[0];
+  if (kind === "resolve" && !ports) { io.err(`${new UnsupportedResolutions().message}\n`); return 1; }
+  const planFlag = ports ? [] : ["--plan"];
+  const flags = kind === "plan" ? commandFlags(argv, ["--manifest", "--limit", "--out"])
+    : kind === "apply" ? commandFlags(argv, ["--manifest", "--cohort", "--confirm", ...planFlag], ["--home-proof"])
+    : kind === "collect" ? commandFlags(argv, ["--cohort", "--sources", "--out"])
+    : kind === "inspect" ? commandFlags(argv, ["--manifest"], ["--plan", "--committed-home", "--out"])
+    : kind === "resolve" ? commandFlags(argv, ["--manifest", "--session", "--store", "--root", "--disposition", "--out", ...planFlag], ["--home"])
+    : undefined;
+  const bad = () => { io.err("Invalid Ledger migration arguments.\n"); return 2; };
+  if (!flags) return bad();
+  const cohort = flags.get("--cohort"), confirmation = flags.get("--confirm"), disposition = flags.get("--disposition"), home = flags.get("--home");
+  if ((cohort !== undefined && !cohort.trim()) ||
+      (kind === "apply" && (!confirmation || !/^[0-9a-f]{64}$/.test(confirmation))) ||
+      (kind === "resolve" && (disposition !== "convert" && disposition !== "backup-only" ||
+        disposition === "convert" && !isRoamUuid(home) || disposition === "backup-only" && home !== undefined))) return bad();
+  try {
+    if (kind === "plan") {
+      const { bundle } = inventoryBundle(flags.get("--manifest")!);
+      const limit = flags.get("--limit")!;
+      if (!/^[1-9][0-9]*$/.test(limit)) return bad();
+      const plan = checkedPlan(bundle, releaseDigest(runningPackageRoot()), Number(limit), []);
+      io.out(`${writePrivateJson(flags.get("--out")!, plan)}\n`);
+    } else if (kind === "collect") {
+      if (!ports?.collect) throw new Error("Evidence collection is unavailable");
+      const part = ports.collect(readPrivateJson(flags.get("--sources")!), cohort!);
+      io.out(`${writePrivateJson(flags.get("--out")!, part)}\n`);
+    } else if (kind === "inspect") {
+      if (flags.size > 1) {
+        if (flags.size !== 4) return bad();
+        const manifest = confirmedManifest(flags.get("--manifest")!, flags.get("--plan")!);
+        const { plan } = manifest.evidence!;
+        const files = confirmedFiles(manifest, manifest.cohort, evidenceDigest(plan), []);
+        const root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
+        const config = readLocalRoamIdentity(root);
+        const local = files.find(file => file.inventory.file.path === flags.get("--committed-home") && file.globalRoot === root &&
+          file.machine === config.machineId && config.hubMachineId === plan.hub);
+        if (!local || coldVersion(local.inventory.file.path) !== 15) throw new Error("Missing committed local home");
+        const proofs = verifyCommittedFile(local, plan.hub, true);
+        if (!proofs.length) throw new Error("No committed home");
+        verifyHomeEvidence(files, proofs);
+        io.out(`${writePrivateJson(flags.get("--out")!, proofs)}\n`);
+        return 0;
+      }
+      if (!ports?.inspect) { io.out(`${JSON.stringify(inspectBundleFile(flags.get("--manifest")!))}\n`); return 0; }
+      io.out(`${canonicalScopedJson(ports.inspect(readPrivateJson(flags.get("--manifest")!)))}\n`);
+    } else if (kind === "resolve") {
+      const session = flags.get("--session")!, store = flags.get("--store")!, root = flags.get("--root")!;
+      if (storeScope(store) !== "worktree") throw new Error("Invalid resolution store");
+      const choice: Resolution = disposition === "convert" ? { session, store, root, disposition: "convert", home: home! }
+        : { session, store, root, disposition: "backup-only" };
+      const path = flags.get("--manifest")!;
+      if (!ports?.resolve) throw new UnsupportedResolutions();
+      io.out(`${writePrivateJson(flags.get("--out")!, ports.resolve(readPrivateJson(path), choice))}\n`);
+    } else {
+      const proof = flags.get("--home-proof"), homes = proof ? readPrivateJson(proof) : [];
+      if (!Array.isArray(homes) || proof && !homes.length) return bad();
+      const path = flags.get("--manifest")!;
+      if (ports) {
+        const confirmed = ports.confirm(readPrivateJson(path), cohort!, confirmation!, homes);
+        confirmedLocalBinding(confirmed.files, confirmed.manifestHub);
+        ports.apply(confirmed.files, confirmed.manifestHub);
+      } else applyPlan(path, confirmedManifest(path, flags.get("--plan")!), cohort!, confirmation!, homes as HomeProof[]);
+      io.out("Local Ledger upgrade applied.\n");
+    }
+    return 0;
+  } catch (error) {
+    io.err(error instanceof UnsupportedResolutions ? `${error.message}\n` : "Ledger migration request refused.\n");
+    return 1;
+  }
+}
+
+/** Read only. A missing store is an impact, never an invitation to create it. */
+export function verifyLocalUpgrade(globalDb: Db, manifest: Manifest): FileImpact[] {
+  const plan = manifest.evidence?.plan;
+  if (!plan) throw new Error("Missing confirmed upgrade plan");
+  const global = readUpgrade(globalDb);
+  const files = confirmedFiles(manifest, manifest.cohort, evidenceDigest(plan), []).filter(file => file.machine === global.machine);
+  const catalog = files.find(file => file.inventory.scope === "global");
+  if (!catalog || catalog.inventory.file.path !== globalDb.raw.name || catalog.inventory.file.instance !== global.instance) {
+    throw new Error("Unexpected global store");
+  }
+  const impacts: FileImpact[] = [];
+  for (const file of files) {
+    const path = file.inventory.file.path;
+    let db: Db | undefined;
+    try {
+      if (scopedFileIdentity(path).instance !== file.inventory.file.instance) throw new Error("Changed file");
+      db = file === catalog ? globalDb : openDbReadOnly(path);
+      if (!db) throw new Error("Missing file");
+      verifyBackup(file, committedUpgrade(db, file, plan.hub));
+    } catch {
+      impacts.push({ machine: file.machine, file: path, root: null, reason: "Upgrade proof or backup unavailable" });
+    } finally { if (db && db !== globalDb) db.close(); }
+  }
+  return impacts;
+}

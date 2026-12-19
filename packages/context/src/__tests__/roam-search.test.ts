@@ -11,7 +11,6 @@ import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { openDbAt } from "@spider/db-core";
-import { addTodo } from "@spider/todo";
 import { addMemory } from "@spider/memory";
 import { RunStore } from "../../../subagents/src/run-store";
 import { emitLog } from "../../../subagents/src/run-events";
@@ -39,7 +38,6 @@ function setup() {
   for (const id of ["selected", "other"]) {
     remote.prepare("INSERT INTO sessions(id,name,summary,started_at) VALUES (?, ?, ?, 1)").run(id, `needle ${id}`, `summary ${id}`);
     remote.prepare("INSERT INTO sessions_fts(id,name,summary,content) VALUES (?, ?, ?, ?)").run(id, `needle ${id}`, `summary ${id}`, `needle text ${id}`);
-    addTodo(remote, id, `needle todo ${id}`);
     const run = new RunStore(remote).create({ sessionId: id, agent: "worker", task: `needle run ${id}` });
     emitLog(remote, { runId: run.id, sessionId: id, summary: `needle history ${id}` });
   }
@@ -83,7 +81,6 @@ it("session search returns only that session's rows", async () => {
     const text = JSON.stringify(result.details);
     expect(text).toContain("needle selected");
     expect(text).toContain("needle text selected");
-    expect(text).toContain("needle todo selected");
     expect(text).toContain("needle run selected");
     expect(text).toContain("needle history selected");
     expect(text).not.toContain("other");
@@ -123,18 +120,15 @@ it("session search excludes memory and content", async () => {
 it("searches an uncataloged local session without crossing its boundary", async () => {
   const f = setup();
   try {
-    addTodo(f.local.db, "local", "needle local todo");
     const run = new RunStore(f.local.db).create({ sessionId: "local", agent: "worker", task: "needle local run" });
     emitLog(f.local.db, { runId: run.id, sessionId: "local", summary: "needle local history" });
     f.local.db.prepare("INSERT INTO sessions(id,name,started_at) VALUES ('local-other','needle unrelated',1)").run();
     f.local.db.prepare("INSERT INTO sessions_fts(id,name,content) VALUES ('local-other','needle unrelated','needle private')").run();
-    addTodo(f.local.db, "local-other", "needle unrelated todo");
     const other = new RunStore(f.local.db).create({ sessionId: "local-other", agent: "worker", task: "needle unrelated run" });
     emitLog(f.local.db, { runId: other.id, sessionId: "local-other", summary: "needle unrelated history" });
     const result = await runSearch({ query: "needle", session: "local" }, f.ctx);
     const text = JSON.stringify(result.details);
     expect(text).toContain("needle local");
-    expect(text).toContain("needle local todo");
     expect(text).toContain("needle local run");
     expect(text).toContain("needle local history");
     expect(text).not.toContain("unrelated");
@@ -142,14 +136,20 @@ it("searches an uncataloged local session without crossing its boundary", async 
   } finally { f.remote.close(); }
 }, 5000);
 
-it("finds an uncataloged session represented only by a todo", async () => {
+it("does not discover sessions or repository hits from the retired index", async () => {
   const f = setup();
+  const legacy = openDb(join(f.local.root, "orphan-v13.db"));
   try {
-    addTodo(f.local.db, "todo-only", "needle orphan todo");
-    const result = await runSearch({ query: "needle", session: "todo-only" }, f.ctx);
-    expect(result.details).toHaveLength(1);
-    expect(result.text).toContain("needle orphan todo");
-  } finally { f.remote.close(); }
+    legacy.exec(V13.worktree);
+    legacy.exec(`INSERT INTO todos(session_id,seq,text,created_at) VALUES ('orphan',1,'needle orphan',1);
+      INSERT INTO todos_fts(rowid,text) SELECT id,text FROM todos`);
+    const ctx = { ...f.ctx, db: legacy };
+    const result = await runSearch({ query: "needle", session: "orphan" }, ctx);
+    expect(result.details).toEqual([]);
+    expect(result.text).toMatch(/session not found/i);
+    expect(JSON.stringify(await runSearch({ query: "needle" }, ctx))).not.toContain("needle orphan");
+    expect((await runSearch({ query: "needle", kinds: ["todo"] }, ctx)).text).toMatch(/ledger/i);
+  } finally { legacy.close(); f.remote.close(); }
 }, 5000);
 
 it("reports a cataloged but unavailable replica without mislabeling it as unknown", async () => {
@@ -178,7 +178,7 @@ it("searches real schema-13 local history without migration or a roaming catalog
     legacy.prepare("INSERT INTO run_events(run_id,session_id,ts,type,summary) VALUES ('legacy-run','legacy',1,'log','needle history')").run();
     const result = await runSearch({ query: "needle", session: "legacy" }, { ...f.ctx, db: legacy, globalDb: global });
     const text = JSON.stringify(result.details);
-    expect(text).toContain("needle transcript"); expect(text).toContain("needle todo");
+    expect(text).toContain("needle transcript"); expect(text).not.toContain("needle todo");
     expect(text).toContain("needle run"); expect(text).toContain("needle history");
     expect(legacy.pragma("user_version")).toBe(13); expect(global.pragma("user_version")).toBe(13);
   } finally { legacy.close(); global.close(); f.remote.close(); }

@@ -24,6 +24,8 @@ If you repeat a completed enrollment while the hub is disabled, the command retu
 
 ## Upgrade a box
 
+If you are moving from schema 14 to 15, [sync every machine and upgrade the Ledger offline](roaming-upgrade.md#upgrade-roaming-databases-offline). Installing a release on a box does not migrate its roaming databases.
+
 Each Spider release specifies the exact pi version to install on boxes. When the pin changes, the upgrade replaces pi in place under the same npm prefix. It does not restart sessions or roll back pi.
 
 1. On the box, follow the [disable procedure](#forget-and-remove-a-box) in step 2, without retiring the box. Close the enrollment's pi sessions and leave roaming disabled during the upgrade.
@@ -54,7 +56,7 @@ To close a negotiated link, run `hc machine rm <box-alias> --json` on the hub's 
 ## Move a session onto a box
 
 1. Ask the box owner to prepare and approve a parent folder in the [box move policy](#approve-a-box-move-policy). Roam uses the same path relative to the account home on both machines. For example, a session in `~/src/example` needs an approved `~/src` on the box. Leave `~/src/example` absent on the box for the first move. Roam refuses to take over an existing folder it did not create.
-2. From the hub, run `spider roam relocate <session> <alias>`. Roam moves the Pi transcript and eligible Spider context, including todos and repo memory. It does not move your checkout, Git index, or local file changes. Pi uses the box's own sign-in and agent settings.
+2. From the hub, run `spider roam relocate <session> <alias>`. Roam moves the Pi transcript and eligible Spider context, including Ledger work, its evidence, published status, and repo memory. It does not move your checkout, Git index, or local file changes. Pi uses the box's own sign-in and agent settings.
 3. Read the box owner's instructions in the local Pi agent directory's `AGENTS.md` before cloning, installing dependencies, or building. Set up the workspace yourself. The box keeps the linked Spider databases outside the launch folder so cloning there does not change which stores Pi uses.
 
 Ask an agent running on the Mac to move itself. The agent calls the `spider` tool with `{"action":"control","command":"move-self","to":"<alias>"}`. Spider waits for the current turn to finish and refuses if the session has active subagents or background jobs.

@@ -5,13 +5,13 @@
 - [Data and privacy](#data-and-privacy), [subagents](#subagents), [background learning](#background-learning)
 - [Sandboxed execution](#sandboxed-execution), [Herdr and roaming](#herdr), [troubleshooting](#troubleshooting)
 
-Spider is a [pi coding-agent](https://github.com/earendil-works/pi) extension for memory, search, todos, subagents, execution, web fetch, and skills. It adds one `spider` tool and stores its data in local SQLite databases. It replaces `pi-subagents`, `context-mode`, and the standalone todo tool.
+Spider is a [pi coding-agent](https://github.com/earendil-works/pi) extension for memory, search, Ledger work, subagents, execution, web fetch, and skills. It adds one `spider` tool and stores its data in local SQLite databases. It replaces `pi-subagents`, `context-mode`, and the standalone todo tool.
 
 ## What spider adds
 
 - Save reviewed notes globally or for one repository. Each session gets a fixed snapshot of those notes in its prompt.
-- Search memory, content, sessions, and todos with full-text and vector search.
-- Keep per-session todo lists that persist and open in a live overlay.
+- Search memory, content, sessions, Ledger work, and published status.
+- Keep per-session commitments, evidence, and next actions in the Ledger.
 - Run child tasks in the background, individually or as parallel tasks, chains, or pipelines.
 - Execute scripts and filter their output before it enters the model's context.
 - Fetch, index, and import reference material for later searches.
@@ -136,12 +136,14 @@ spider index path:"docs/"
 spider search query:"deployment steps"
 ```
 
-Add work to the session list, then open `/todos`:
+Add a deliberate commitment, then open `/ledger`:
 
 ```text
-spider todo op:"add" text:"Add a regression test for retries"
-spider todo op:"list"
+spider ledger op:"add" goal:"Fix retry handling" doneWhen:"The retry regression test passes" next:"Write the regression test"
+spider ledger op:"list"
 ```
+
+[Using spider](guide/using-spider.md#ledger) includes revision, assignment, evidence, delivery, and status examples.
 
 Save a lasting project fact with a reason and a source:
 
@@ -157,7 +159,7 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 
 | Action | Use |
 | --- | --- |
-| `search` | Search memory, content, sessions, todos, and past conversations. Filter with `kinds`. |
+| `search` | Search memory, content, sessions, Ledger work, published status, and past conversations. Filter with `kinds`. |
 | `remember` | Propose durable memory with `content`, `category`, and `justification`. Optional `supersedes` replaces active entries in the same scope, given as UUIDs or unique prefixes. |
 | `recall` | Read active memory. Filter by `query`, `category`, or `scope`. |
 | `exec` | Run a script with `language` and `code`. |
@@ -167,21 +169,39 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 | `fetch` | Fetch and index URLs. Use `force:true` to skip the cache. |
 | `run` | Start a child task, `tasks`, `chain`, or `pipeline`. |
 | `kill` | Stop a run by ID, prefix, name, or `id:"all"`. |
-| `todo` | `add`, `list`, `toggle`, `remove`, `clear`, `sessions`, or `view`. `list` and `view` return open todos only, with a count of the completed ones they leave out. |
+| `ledger` | Add and revise work, record checkpoints and evidence, change state, or read bounded work pages. |
 | `skill` | `list`, `view`, `distill`, `add`, `approve`, or `reject`. |
 | `import` | Import local pi session transcripts. |
 | `message` | Send text to a peer session, or steer an RPC child that this session owns. |
 | `ask` | Post, update, withdraw, or list decisions. Posting needs an interactive session with a Decisions screen. |
-| `status` | Set or view the session's progress report. Use `op:"pr"` to manage its pull request list separately. |
+| `status` | Read reports with `view` or `history`, request one with `refresh`, or submit a structured draft with `set`. Use `preferences` for writing instructions and tables, and `pr` for pull requests. |
 | `loop` | Define a named interval, zoned `cron`, or self-paced trigger. Cron has no immediate first prompt. Omit definition fields to list triggers. `stop:true` stops only the named loop and its re-arm, not an independent one-shot. |
 | `schedule` | Define a named one-shot with `delaySeconds` or offset-bearing `at`. Relative delays clamp to 60 through 3600 seconds. Replace or cancel only that name. Re-arm a self-paced loop with its exact name and prompt. |
 | `control` | Run the administrative commands below. |
+
+### Ledger and status
+
+A Ledger workstream belongs to its owning parent session. Active states are Next, Ongoing, and Blocked. Paused and ended work remains available through filters. Only the parent can revise or deliver the commitment. Delivery requires verification and a disposition for each required step. A worker result, a decision, a passing test, or a merge does not mark delivery.
+
+Reads default to five summaries and cap a page at 20. The combined encoded text and details are limited to 8 KiB. Use the returned cursor with the same operation and selectors for another page. Search kinds `ledger` and `status` find work and exact published reports within the caller's authorized scope. For dated search, select `ledger`, `status`, or both. `since` is inclusive and `until` is exclusive. Filters and IDs do not grant access.
+
+A status report is a dated publication based on a Ledger snapshot. `status op:"refresh"` requests an update; its receipt does not establish publication. `status op:"view"` reads the latest publication, and `op:"history"` lists earlier versions. A status read does not publish or notify. A later fact can make the latest report stale. Earlier reports and their evidence references remain unchanged. Older status reports are separate, authorized read-only history, not Ledger publications. Reports pruned by older versions are not reconstructed from conversations.
+
+`status op:"preferences"` reads the active parent session's settings. If the saved settings are unreadable, this call returns an error and reports use defaults. Include `instructions` for a writing note of up to 512 UTF-8 bytes after trimming, `table` for a boolean layout choice, or both. An empty note and `false` restore the defaults. A change applies to the next automatic draft and the next view, not to earlier result cards. It does not request a draft. The note goes to the section writers and the overview editor. If a call has no room for it, the reporter keeps the facts and omits the note for that call. The next successful `status view` warns the primary agent unless the session has reloaded or switched. The table uses the published fields independently of the note.
+
+### Ledger database upgrade
+
+Sync every replica before upgrading the machines together. On the first writable open, Spider upgrades the database to schema 15. It converts each open todo into a workstream for the owning parent session. Completed todos do not become verified deliveries. Existing reports remain readable as history.
+
+Spider backs up each existing database before upgrading it. Read-only diagnostics never upgrade a store. New stores start at schema 15. At first roaming enrollment, Spider binds native Ledger work to the assigned store key before it starts capture.
+
+Peers must use the same schema. A replica that still needs changes from schema 14 cannot catch up across the upgrade. Spider refuses that transfer rather than skipping changes. A backup restores the state before the upgrade, not later writes.
 
 ### Pull requests in Status
 
 `spider status op:"pr"` lists the session's tracked pull requests. The optional `add` and `remove` fields take arrays of strings. Each string is a PR number for the session's GitHub `origin`, a GitHub PR URL, or an Azure DevOps PR URL on `dev.azure.com` or `<org>.visualstudio.com`. The session can track up to 20 pull requests.
 
-`/status` shows links under the report headline. Spider reads titles and draft states using `gh` for GitHub and `az` for Azure DevOps. It shows the repository name until it has a title and drops PRs when they merge, close, or are abandoned. Editing the PR list neither creates a report version nor sends a status notification.
+In `/status`, press `p` to open the current pull-request list when tracking is available. Tracking resolves titles and draft states using `gh` for GitHub and `az` for Azure DevOps. The status reader uses existing tracked data and does not refresh the network. The list shows the repository name until it has a title and drops PRs when they merge, close, or are abandoned. Editing the PR list neither creates a report version nor sends a status notification. Links recorded as Ledger evidence remain in the workstream and historical reports.
 
 ### Run search
 
@@ -225,7 +245,7 @@ The global-only `conversations.enabled` setting defaults to `true`. To turn it o
 | `/learn <note>` | Queue a prompt to distill a skill, without approving it. |
 | `/bind <path>` | Bind the session to a worktree. |
 | `/exec-enforce on\|off` | Change bash enforcement in local config for this worktree only. With no argument, report its current state. |
-| `/todos` | Open the live todo overlay. |
+| `/ledger` | Open the authorized Ledger work view. |
 | `/agents`, `alt+shift+up` | Open the Agents table. Select a row with `↑` or `↓` and press `Enter` to [read or steer a child](guide/subagents.md#read-or-steer-a-child-from-the-parent-session). |
 | `/agents <run-id>` | Open one owned run directly. `Esc` clears a draft first, then returns to chat. |
 
@@ -312,9 +332,9 @@ By default, `memory.snapshotCharCap` does not limit active memory injected into 
 | --- | --- | --- |
 | Global | `~/.pi/agent/spider/spider.db` | Global memory, project registry, bindings, messages, insights, model stats, run routes, upstream baselines. |
 | Repository | `<git-common-dir>/spider/repo.db` | Memory, skills, embeddings, curator state, skill review queue. |
-| Worktree | `<worktree>/.spider/project.db` | Sessions, runs, todos, content, events, embeddings. |
+| Worktree | `<worktree>/.spider/project.db` | Sessions, runs, Ledger work and reports, content, events, embeddings. |
 
-Sibling worktrees share repository memory and skills, but not runs or todos. Temporary files and logs live under `<worktree>/.spider/`. Global work uses `~/.pi/agent/spider/`. Spider writes a managed block between `<!-- spider:start -->` and `<!-- spider:end -->` in `~/.pi/agent/AGENTS.md` when it activates. Keep personal notes outside the markers. Spider overwrites their contents.
+Sibling worktrees share repository memory and skills, but not runs or Ledger work. Temporary files and logs live under `<worktree>/.spider/`. Global work uses `~/.pi/agent/spider/`. Spider writes a managed block between `<!-- spider:start -->` and `<!-- spider:end -->` in `~/.pi/agent/AGENTS.md` when it activates. Keep personal notes outside the markers. Spider overwrites their contents.
 
 Databases, local config, logs, and temporary files stay on the machine by default. Never commit them. This repository's ignore rules cover the worktree files.
 
@@ -352,7 +372,7 @@ When pi runs in a [Herdr](guide/herdr.md) terminal, spider shows its work in the
 
 `spider exec`, `exec_file`, and `batch` accept an `on` machine name. Each agent gets one console per machine. Spider returns a bounded result to the model and saves the full output in logs within its retention limits. Subagents can also use `on`. Spider refuses plain `ssh` and other SSH transports to managed machines, directing you to `on` instead. An audited admin command handles repairs that need SSH.
 
-The left sidebar lists sessions, subagent runs, consoles, and live commands. Rows show when their machine is unreachable. Each running RPC child can be steered through its viewer's separate message box. The spider panel shows items that need your attention in the selected space, session todos, triggers, credits this month, and the month's credit pace.
+The left sidebar lists sessions, subagent runs, consoles, and live commands. Rows show when their machine is unreachable. Each running RPC child can be steered through its viewer's separate message box. The spider panel shows items that need your attention in the selected space, session Ledger previews, triggers, credits this month, and the month's credit pace.
 
 In Notifications, a row for a live session focuses its pane and opens Decisions or Status. **Dismiss** hides one row. **Clear all** hides the rows in the current space and filter. Neither action answers a decision or deletes a status report.
 

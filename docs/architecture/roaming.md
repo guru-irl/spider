@@ -4,15 +4,12 @@ Roaming is disabled by default. When enabled, the Mac hub assigns session homes 
 
 ## Portable and local state
 
-The global, repository, and worktree databases use schema 14 for portable
-memory, sessions, todos, runs, run history, and session homes. Each replica has a
-machine and stream identity. Capture uses SQLite triggers in the writer's
-transaction, and import commits rows, versions, cursors, receipts, and derived
-search state together. Imported run history is inert. Process identities are
-not transferred, and consumers check run origin before operating or charging.
+Schema 15 replicates portable memory, sessions, runs, run history, session homes, Ledger work, assignments, evidence, pending reports, publications and notice identities. Each replica has a machine and stream identity. SQLite triggers capture writes in the same transaction. Import commits rows, versions, cursors, receipts and derived search state together. Imported runs are history, not local processes.
 
-Usage databases, registries, bindings, routes, leases, ownership, broker state,
-skills, indexed content, native indexes, journals, and backups remain local.
+Sync all peers before upgrading them together. Protocol 1 requires the same current schema on both ends. Upgrading preserves existing change logs and stream positions. A peer that needs a range containing retired todo changes cannot replay that range. Spider refuses the request rather than skipping entries.
+
+Usage databases, registries, bindings, routes, process ownership locks, broker state, skills, indexed content, native indexes, journals, and backups remain local. Ledger snapshot leases and draft parts also stay local. Full-text indexes are derived locally from canonical records.
+
 Transcript text is not continuously replicated. A session replica can match metadata, but transcript text stays on its origin unless a move or a separate import copies it.
 
 The Herdr sidebar uses the owner feed for run activity. See the [Herdr guide](../guide/herdr.md#the-left-sidebar) for status and retention behavior.
@@ -26,7 +23,7 @@ copies. Third-party extensions are outside these fences and can bypass them or o
 
 Every writer, including the SQLite CLI, needs SQLite 3.42 or newer. Even with
 capture disabled, the sqlite3 command line must be 3.38 or newer to write a
-migrated store. Compatible consumers use core schema 14. A newer core schema is refused before application
+migrated store. Compatible consumers use core schema 15. A newer core schema is refused before application
 queries. Migration backs up each existing core database before changing it and
 refuses migration if the backup fails.
 
@@ -946,13 +943,6 @@ receipts on real machines. Keep peer mode disabled until phase 4 acceptance succ
 `packages/herdr/e2e/scenarios/roam-intercom.test.ts` and
 `packages/herdr/e2e/scenarios/intercom-fork.test.ts`.
 
-## Diagnosed duplicate todos
+## Historical todo rows
 
-Migration detects duplicate `(session_id, seq)` values and records the
-conflicting row IDs. The worktree remains usable for ordinary work but is not
-roamable until the duplicates are deliberately resolved. Do not silently
-renumber tracked todos or delete accepted rows to enable replication. After an
-operator resolves the conflict, the next seed attempt checks the rows, creates
-the unique index, and clears the duplicate diagnostic. Trigger-shape drift is
-a separate diagnostic and disables capture without preventing the database
-from opening.
+The schema 15 upgrade keeps every open todo, including rows that shared a sequence number. The upgrade assigns new work numbers per owner. It preserves the old change log for local comparisons but never applies a todo from a peer. A completed schema 14 seed does not cover converted work: active owners seed their Ledger rows before later changes, and replicas do not publish on their behalf.

@@ -970,10 +970,10 @@ it("corrupt inbound bytes cannot install or advance a replica cursor", async () 
   const { root, source } = fixture();
   const peerRoot = join(root, "peer");
   const stream = "00000000-0000-4000-8000-000000000005";
-  const header = { protocol: 1 as const, schema: 14 as const, batchId: "batch-8", senderMachine: boxId, senderStream: stream,
+  const header = { protocol: 1 as const, schema: 15 as const, batchId: "batch-8", senderMachine: boxId, senderStream: stream,
     storeKey: "global" as const, after: 7, through: 8, count: 1 };
   const record = { seq: 8, changeId: "memory-change", entity: "global_memory", rowKey: "memory-1", op: "put",
-    clock: { ms: 1000, count: 0, machine: boxId, stream }, writerSession: null, writerEpoch: null, schema: 14,
+    clock: { ms: 1000, count: 0, machine: boxId, stream }, writerSession: null, writerEpoch: null, schema: 15,
     body: { uuid: "memory-1", category: "insight", content: "synthetic", link: null, status: "active", source: "user",
       confidence: null, scope: "global", created_at: 1, updated_at: null, justification: null, evidence: null, machine_id: null } };
   const bytes = Buffer.from(`${JSON.stringify(header)}\n${JSON.stringify(record)}\n`);

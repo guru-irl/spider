@@ -14,7 +14,7 @@ This package owns:
 
 This package does not:
 
-- Define what a memory, todo, skill, or run means beyond its table columns. `@spider/memory`, `@spider/todo`, `@spider/organism`, and `@spider/subagents` own that logic.
+- Define what a memory, workstream, skill, or run means beyond its table columns. `@spider/memory`, `@spider/ledger`, `@spider/organism`, and `@spider/subagents` own that logic.
 - Generate embeddings or run vector search queries. It loads the `sqlite-vec` extension and creates the `vectors` virtual table on request. The embedding pipeline lives in `@spider/memory` and `@spider/context`.
 - Render output, dispatch actions, or call a model. It has no dependency on any other `@spider/*` package.
 
@@ -23,7 +23,7 @@ This package does not:
 | File | What it does |
 | --- | --- |
 | `db.ts` | Loads `better-sqlite3` and `sqlite-vec` lazily, opens a database file in WAL mode, and returns a `Db` wrapper (`prepare`, `exec`, `transaction`, `pragma`, `loadVec`, `withRetry`, `close`). Implements the busy-retry loop. |
-| `schema.ts` | Holds `GLOBAL_SCHEMA`, `REPO_SCHEMA`, and `WORKTREE_SCHEMA`, the DDL strings for the three databases. A comment in the file marks the table and column names as canonical. There is no `PROJECT_SCHEMA` export. Schema version 7 split that name into `REPO_SCHEMA` (`memory`, `skills`, `curator_state`) and `WORKTREE_SCHEMA` (`sessions`, `content`, `todos`, `runs`, `run_events`, `events`). |
+| `schema.ts` | Holds `GLOBAL_SCHEMA`, `REPO_SCHEMA`, and `WORKTREE_SCHEMA`, the DDL strings for the three databases. A comment marks the table and column names as canonical. There is no `PROJECT_SCHEMA` export. |
 | `migrate.ts` | Applies the full schema to a fresh database (`user_version` 0). For an existing database, it runs the steps in `GLOBAL_MIGRATIONS`, `REPO_MIGRATIONS` or `WORKTREE_MIGRATIONS` up to `SCHEMA_VERSION`, inside one transaction. Also maps the deprecated `"project"` scope to `"worktree"`. |
 | `registry.ts` | Resolves a worktree's key and paths from a working directory (`worktreeRoot`, using `git rev-parse --show-toplevel` when available). Resolves its separate repo key with `git rev-parse --git-common-dir`. Opens and migrates the global, repo, and worktree databases, and upserts rows into the `projects` table. |
 | `bindings.ts` | Reads and writes `session_bindings` (global tier) with `bindSession`, `unbindSession` and `getBinding`. `/bind` uses these functions. |
@@ -45,10 +45,10 @@ All exports come from `src/index.ts`.
 | `repoRoot(cwd)` | `paths.ts` | Returns `<git-common-dir>/spider`, or `undefined` outside a git repo. |
 | `Scope` (type) | `paths.ts` | One of `"global"`, `"repo"`, `"worktree"`, or the deprecated alias `"project"`. Every reader treats `"project"` the same as `"worktree"`. |
 | `migrate(db, scope)` | `migrate.ts` | Brings a `Db` to `SCHEMA_VERSION`. It applies the full schema to a fresh database and runs incremental steps on an existing one. Updates `user_version`. |
-| `SCHEMA_VERSION` | `migrate.ts` | The schema version that migrations bring a database to. Currently 13. Repo skill review objects arrived in v12. Global run routes and worktree child columns arrived in v13. |
+| `SCHEMA_VERSION` | `migrate.ts` | The schema version that core migrations bring a database to. |
 | `GLOBAL_SCHEMA` | `schema.ts` | DDL string for the registry database: `projects`, `global_memory`, `upstream_refs`, `message_mirror`, `insights`, `model_stats`, `session_bindings`, `run_routes`. |
 | `REPO_SCHEMA` | `schema.ts` | DDL string for the repo database: `memory` (+ `memory_fts`), `vector_map`, `embed_queue`, `skills`, `curator_state`, `skill_review_queue`, `skill_review_results`, `skill_review_lock`. |
-| `WORKTREE_SCHEMA` | `schema.ts` | DDL string for a worktree database: `sessions` (+ `sessions_fts`), `content` (+ `content_fts`), `todos` (+ `todos_fts`), `runs`, `run_events`, `events`, `vector_map`, `embed_queue`, and their FTS5 virtual tables. |
+| `WORKTREE_SCHEMA` | `schema.ts` | DDL string for the worktree database's session, content, run, event, and embedding tables. Ledger schema installers define the work and publication records. |
 | `resolveProject(cwd)` | `registry.ts` | Computes a worktree's key, which is its worktree root and *not* the git common directory, so two worktrees of one repo never collide. Also computes its separate repo key (the git common directory, for the repo-tier database), registers the worktree, and returns a `ProjectInfo`. |
 | `registerProject(info)` | `registry.ts` | Inserts or updates a row in the global `projects` table. |
 | `openGlobal()` | `registry.ts` | Opens and migrates the global registry database at `~/.pi/agent/spider/spider.db`. |
@@ -71,9 +71,9 @@ All exports come from `src/index.ts`.
 
 ## How it fits
 
-`db-core` has no dependency on any other `@spider/*` package. Its only dependencies are `better-sqlite3` and `sqlite-vec`. It sits at the bottom of the dependency graph. These packages read or write storage, and each depends on it directly: `@spider/context`, `@spider/host`, `@spider/memory`, `@spider/models`, `@spider/organism`, `@spider/subagents`, `@spider/superpowers`, and `@spider/todo`. `@spider/ui` does not depend on it. It only renders data that other packages pass to it.
+`db-core` has no dependency on any other `@spider/*` package. Its only dependencies are `better-sqlite3` and `sqlite-vec`. Packages including `@spider/context`, `@spider/host`, `@spider/ledger`, `@spider/memory`, `@spider/models`, `@spider/organism`, `@spider/subagents`, and `@spider/superpowers` use its storage interfaces. UI renders data supplied by other packages.
 
-A `spider` action can be memory, todo, content search or index, or subagent dispatch. The package that handles the action first opens or resolves its database with functions from this package (`resolveProject`, `openGlobal`, `openRepo`, `openProject`, `openDbAt`). It then reads and writes through the returned `Db`.
+A `spider` action can use memory, Ledger work, content search or index, or subagent dispatch. Packages use the `Db` interface for storage. The host resolves Ledger authority separately from caller-provided filters. The first writable open runs the [Ledger database upgrade](../../docs/reference.md#ledger-database-upgrade).
 
 ## Notes
 
@@ -91,6 +91,6 @@ A `spider` action can be memory, todo, content search or index, or subagent disp
 - [`docs/architecture/data-model.md`](../../docs/architecture/data-model.md), the full entity diagram and table reference.
 - [`docs/architecture/README.md`](../../docs/architecture/README.md), the system overview.
 - [`../memory/README.md`](../memory/README.md)
-- [`../todo/README.md`](../todo/README.md)
+- [`../ledger/README.md`](../ledger/README.md)
 - [`../context/README.md`](../context/README.md)
 - [`../host/README.md`](../host/README.md)

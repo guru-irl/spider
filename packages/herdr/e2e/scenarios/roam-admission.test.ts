@@ -113,8 +113,8 @@ async function copiedFile(suite: Suite): Promise<void> {
     const ordinaryEntries = (bytes: string) => bytes.trimEnd().split('\n').map(line => JSON.parse(line)).filter(row => row.type === 'message' || row.type === 'custom');
     const portableState = () => {
       const db = openDb(hubProject);
-      try { return Object.fromEntries(['sessions', 'todos', 'runs', 'run_events', 'events'].map(table => [table,
-        db.prepare(`SELECT * FROM ${table} WHERE ${table === 'sessions' ? 'id' : 'session_id'}=? ORDER BY id`).all(sessionId)])); }
+      try { return Object.fromEntries(['sessions', 'ledger_owners', 'ledger_work', 'ledger_events', 'runs', 'run_events', 'events'].map(table => [table,
+        db.prepare(`SELECT * FROM ${table} WHERE ${table === 'sessions' ? 'id' : 'session_id'}=? ORDER BY ${table === 'ledger_owners' ? 'project' : 'id'}`).all(sessionId)])); }
       finally { db.close(); }
     };
     const before = ordinaryEntries(await readFile(copied, 'utf8')), beforeRows = portableState(), ownerLock = await lock(box);

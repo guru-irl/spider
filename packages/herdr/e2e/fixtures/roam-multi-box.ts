@@ -202,7 +202,7 @@ export async function prepareMultiBoxFixture(suite: Suite): Promise<MultiBoxFixt
         expect(db.prepare('SELECT state FROM session_homes').all()).toEqual([]);
         return db.pragma('user_version');
       });
-      expect(databaseVersion).toBe(14);
+      expect(databaseVersion).toBe(15);
       expect(await readFile(join(box.agent, 'auth.json'), 'utf8')).toBe(entry.auth);
       expect(existsSync(join(entry.unitDir, UNIT))).toBe(false);
       const peer: Peer = { machineId, alias: box.alias, globalRoot: box.root, agentDir: box.agent, cli: installed.cli,

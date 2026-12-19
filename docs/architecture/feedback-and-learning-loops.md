@@ -1,9 +1,6 @@
 # Feedback and learning loops
 
-Spider runs four loops on top of one shared SQLite database. Together they keep
-the model context window small and carry knowledge from one session to the next.
-An explicit `spider` action or a specific pi lifecycle hook starts each loop, so
-the triggers are predictable and the loops do not overlap by accident.
+Spider runs four loops across its global, repo, and worktree SQLite databases. Together they keep the model context window small and carry knowledge from one session to the next. An explicit `spider` action or a specific pi lifecycle hook starts each loop.
 
 The four loops are:
 
@@ -39,7 +36,7 @@ The four loops are:
 | `session_shutdown` | pi hook | Wait for an organism drain with `reason: "shutdown"`, then run curator decay. |
 | `spider exec` / `exec_file` / `batch` | action | Run code in the sandbox and return a capped slice. |
 | `spider index` / `fetch` | action | Chunk content into the `content` table and enqueue embeddings. |
-| `spider search` | action | Fused full-text and vector retrieval over the database. |
+| `spider search` | action | Ranked full-text and vector retrieval, with a separate scoped Ledger and status page when available. |
 | `spider remember` / `recall` | action | Write or read structured memory. |
 | `spider run` | action | Dispatch a subagent (single, chain, parallel, or pipeline). |
 
@@ -79,17 +76,9 @@ size and count metadata. For example, a `content` string becomes
 `contentBytes`. The `events` log therefore stores what ran and where, never the
 full bytes.
 
-Retrieval closes the loop. `spider search` calls `unifiedSearch`, which does
-the following:
+For ordinary repository retrieval, `spider search` calls `unifiedSearch`. It combines full-text matches for memory, content, and sessions with conversation results and any requested caller-run results. When an embedder is available, it adds vector matches for memory, content, and sessions. It fuses the lists with reciprocal-rank fusion, reranks by proximity, and returns bounded snippets.
 
-1. Runs full-text queries across `memory`, `content`, `session`, and `todo`.
-2. Adds vector KNN results for `memory`, `content`, and `session` when an
-   embedder is available.
-3. Merges the lists with reciprocal-rank fusion.
-4. Reranks the results by query proximity.
-5. Returns each hit as a snippet of at most 300 characters.
-
-The agent pulls back only the slices that match the current question.
+Ledger search is separate from that ranking. With an authorized host grant, it reads a page of `ledger` work or published `status` from local full-text projections, scoped to the selected owner. The action can combine that page with an ordinary first-page preview within the response budget. It does not automatically fetch a continuation. A missing grant returns an unavailable result for an explicit Ledger search. See the [data model](data-model.md#ledger-schema).
 
 ```mermaid
 flowchart TD
@@ -106,10 +95,13 @@ flowchart TD
   SCRUB --> AI["autoIndexOutput writes scrubbed text of 10000+ UTF-16 code units"]
   AI --> DBC
 
-  Q["later: spider search"] --> US["unifiedSearch, FTS and vector, RRF fused"]
+  Q["later: spider search"] --> US["ordinary search: FTS and vector, RRF fused"]
   DBC --> US
   VM --> US
-  US --> CTX2["top slices, snippet 300 chars, into context"]
+  US --> CTX2["bounded results into context"]
+  Q -.-> LS["Ledger and status search: authorized page"]
+  LFTS[("local Ledger and published status indexes")] -.-> LS
+  LS -.-> CTX2
 ```
 
 ---
@@ -285,46 +277,22 @@ and a curate. Identical in-flight inputs are coalesced unless the input database
 has changed. When `organism.enabled` is `false`, `runDrain` returns a zeroed
 summary at once.
 
-**Drain.** `drainSession` reads the session's `runs`, `run_events`, `events`,
-and `todos`, its stored name, and the normalized conversation when a transcript
-path exists. It collects them into a `DigestBundle`. It only reads, and leaves
-the event log intact.
+**Drain.** `drainSession` reads the session's `runs`, `run_events`, `events`, stored name, and normalized conversation when a transcript is supplied or a transcript path exists. It collects them into a `DigestBundle` without changing the event log. An optional host-supplied reader can add up to five authorized delivered-work summaries, each capped at 260 UTF-16 code units without a dangling high surrogate. If the reader is missing, completed work is empty. The worker reports a reader error without stopping independent learning.
 
-**Passes.** The worker runs a set of passes. A per-pass toggle in
-`OrganismConfig.passes` turns each one on or off. An error while resolving the
-model fails the drain and is recorded. A non-connectivity error stays in the
-drain report and does not stop the other passes. A provider connectivity error
-stops later model calls. Provider or service unavailability and HTTP 408, 429,
-500, 502, 503, 504, and 529 count as connectivity failures. A bare mention of a
-timeout does not. Explicit authentication and permission failures take
-precedence, including in nested causes and aggregate errors. The worktree
-database retains captured inputs and unfinished passes for a live session to
-retry. Inputs with identical
-content coalesce even if their lifecycle reasons differ. The queue retains at
-most two snapshots per session and 64 across the worktree. On access, it drops
-snapshots at least seven days old and the oldest snapshots above the count
-limits. Legacy snapshots use the session row's creation time. Every drop records
-a session, reason, and cause without the transcript. A dropped snapshot can
-contain input that was never stored elsewhere. The delay starts at five minutes
-and doubles to at most six hours. A lease prevents concurrent retries. Each
-affected session gets one failure receipt per outage. Repeated events update an
-outage count capped at 100. Local insights can still run.
-A retry clears the outage unless connectivity fails again. Passes can finish
-without a provider call. An input that cannot progress waits five minutes while
-other inputs run. Fresh drains can probe after the retry deadline. The worker
-yields between saved inputs so lifecycle drains can run. The 30-second drain
-deadline is a local failure, not a provider outage. After eight connectivity
-retries fail for one saved input, the worker drops that snapshot and records
-`deferredDropped` in its drain receipt. Source session records are not deleted.
-A retry checks and renews its lease before applying. Finishing checks ownership
-in the same transaction that removes the snapshot. An expired lease cannot be
-renewed. Application is at least once: a crash or partial apply failure can
-replay a snapshot and add a duplicate todo. An apply failure leaves the snapshot
-queued. The passes are:
+The parent extension supplies the reader while its Ledger session is active. For example, a drain before compaction can read work that the parent delivered with a verification reference. Shutdown revokes access before the learner drains, so that drain gets no Ledger summaries. The learner does not reopen the store or reuse a previous grant. Memory and skill learning can still use their other inputs.
 
-- **runMemoryTodo.** Summarizes subagent run activity and asks the aux model
-  for durable memory and follow-up todo candidates. Emits no skills.
-- **todoMemory.** Turns completed todos into durable memory candidates.
+**Passes.** A per-pass toggle in `OrganismConfig.passes` turns each pass on or off. An error while resolving the model fails the drain and is recorded. A non-connectivity error stays in the drain report and does not stop the other passes. A provider connectivity error stops later model calls. Provider or service unavailability and HTTP 408, 429, 500, 502, 503, 504, and 529 count as connectivity failures. A bare mention of a timeout does not. Explicit authentication and permission failures take precedence, including in nested causes and aggregate errors.
+
+The worktree database retains captured inputs and unfinished passes for a live session to retry. Inputs with identical content coalesce even if their lifecycle reasons differ. The queue retains at most two snapshots per session and 64 across the worktree. On access, it drops snapshots at least seven days old and the oldest snapshots above the count limits. Legacy snapshots use the session row's creation time. Every drop records a session, reason, and cause without the transcript. A dropped snapshot can contain input that was never stored elsewhere.
+
+The retry delay starts at five minutes and doubles to at most six hours. A lease prevents concurrent retries. Each affected session gets one failure receipt per outage. Repeated events update an outage count capped at 100. Local insights can still run. A retry clears the outage unless connectivity fails again. Passes can finish without a provider call. An input that cannot progress waits five minutes while other inputs run. Fresh drains can probe after the retry deadline. The worker yields between saved inputs so lifecycle drains can run. The 30-second drain deadline is a local failure, not a provider outage. After eight connectivity retries fail for one saved input, the worker drops that snapshot and records `deferredDropped` in its drain receipt. Source session records are not deleted.
+
+A retry checks and renews its lease before applying. Finishing checks ownership in the same transaction that removes the snapshot. An expired lease cannot be renewed. Application is at least once: a crash or partial apply failure can replay a snapshot. An apply failure leaves the snapshot queued. The learner stages memory and queues skill candidates, but does not create Ledger work. On reading deferred inputs, it remaps the old `runMemoryTodo` and `todoMemory` pass names and discards retired task fields.
+
+The passes are:
+
+- **runMemory.** Summarizes subagent runs, run events, and tracked tool activity, then asks the auxiliary model for durable memory candidates. It emits no skills.
+- **completedWorkMemory.** Uses the bounded delivered-work summaries, when supplied, to propose durable memory candidates. It emits no skills.
 - **learning.** Runs the aux model over the transcript with the combined review
   prompt and the "do not capture" block. It proposes memory and skill
   candidates with equal weight, and proposes nothing by default. It keeps
@@ -394,13 +362,7 @@ Both reviewer catalogs and the learner guidance have limits:
 - A total learner system prompt of at most 180000 UTF-8 bytes, including the
   full runtime rubric.
 
-If the guidance is too large, spider leaves it out and memory learning
-continues. The reviewer judges structure, discovery triggers, token efficiency
-and anti-patterns. It does not judge evidence from deployment. Skills that
-agents write may have up to 1500 words and 16 KB. Learner and curator
-validation keeps the limit of 500 words and 8000 bytes. For skills of every
-origin, the frontmatter is exactly a name and a "Use when" description. Todos
-have no budget limit.
+If the guidance is too large, spider leaves it out and memory learning continues. The reviewer judges structure, discovery triggers, token efficiency and anti-patterns. It does not judge evidence from deployment. Skills that agents write may have up to 1500 words and 16 KB. Learner and curator validation keeps the limit of 500 words and 8000 bytes. For skills of every origin, the frontmatter is exactly a name and a "Use when" description.
 
 Curation is what `runCurate` does to skills that already exist. On shutdown it
 runs `runCuratorDecay`, unless `curatorShouldRun` blocks it. A paused curator,
@@ -456,11 +418,12 @@ flowchart TD
   SH["session_shutdown"] --> RD2["runDrain reason=shutdown"]
   RD2 --> CU["runCurate, min-interval gated"]
 
-  RD --> DR["drainSession reads runs, events, todos, transcript, read-only"]
+  RD --> DR["drainSession reads runs, events, transcript and optional delivered summaries"]
   RD2 --> DR
+  HOST["optional authorized delivered-work reader"] -.-> DR
 
-  DR --> P1["pass runMemoryTodo"]
-  DR --> P2["pass todoMemory"]
+  DR --> P1["pass runMemory"]
+  DR --> P2["pass completedWorkMemory"]
   DR --> P3["pass learning, memory and skill candidates"]
   DR --> P4["pass consolidation, summary and selfName"]
   DR --> P5["pass reflection, cluster active memory into insights"]
@@ -476,7 +439,7 @@ flowchart TD
   AP --> SQ[("skill review queue")]
   SQ --> SR["live-session reviewer"]
   SR -->|new verdict| SK[("staged skills await approval")]
-  AP --> LG["buildLearningGraph writes insights rows"]
+  DR --> LG["insights toggle: buildLearningGraph writes insights rows"]
   CU --> DECAY["runCuratorDecay, stale 30d, archive 90d, never delete"]
 
   STG --> FEED["human approve, active memory and skill library"]

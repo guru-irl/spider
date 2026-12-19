@@ -17,7 +17,11 @@ import * as storeApi from "../stores";
 import { sweepStoreArtifacts } from "../cleanup";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
-import { openDb, openDbReadOnly } from "@spider/db-core";
+import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
+import { applyBatch } from "@spider/db-core/roam/apply";
+import { validateBatch } from "@spider/db-core/roam/codec";
+import { createReplicaEffects } from "@spider/db-core/roam/effects";
+import { replicationHome } from "../stores";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { StoreCut } from "../move-store-cuts";
@@ -26,7 +30,6 @@ import { revokeMachine } from "../revocation";
 import { inspectSession } from "../session-file";
 import { recoverMirror } from "../mirrors";
 import type { ArtifactJournal } from "../journal";
-import { addTodo } from "../../../todo/src/store";
 import * as staging from "../staging";
 import { HerdrError } from "../../../herdr/src/client/parse";
 import * as bytesClient from "../../../herdr/src/client/bytes";
@@ -63,7 +66,7 @@ function cutFixture(direction: "pull" | "push") {
   } else {
     const source = f.stores.openStore(worktreeKey).db;
     source.prepare("INSERT INTO sessions(id,name,started_at) VALUES ('session-a','portable',1)").run();
-    source.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-session-a','session-a',1,'portable',1)").run();
+    source.prepare("INSERT INTO runs(id,session_id,started_at,task,agent,status) VALUES ('task-session-a','session-a',1,'portable','worker','running')").run();
     seedSession(source, "session-a", 1, worktreeKey, 4096);
     repoMemory(f.stores.openStore(repo.key).db, "saved-memory");
   }
@@ -825,7 +828,7 @@ it("one transfer per peer and at most two peers", async () => {
 }, 5000);
 it.each(["machineId", "protocol", "schema", "stream"])("handshake mismatch mutates nothing (%s)", async field => {
   const f = fixture(); f.seed(); f.replyHook((_peer, op, bytes) => { if (op.kind !== (field === "stream" ? "inventory" : "stores")) return bytes;
-    const reply = JSON.parse(bytes.toString()); reply.value[field] = field === "machineId" ? HUB : field === "stream" ? "invalid-stream" : 99; return Buffer.from(JSON.stringify(reply)); });
+    const reply = JSON.parse(bytes.toString()); reply.value[field] = field === "machineId" ? HUB : field === "stream" ? "invalid-stream" : field === "schema" ? 14 : 99; return Buffer.from(JSON.stringify(reply)); });
   const result = await service(f).sync();
   expect(result.some(row => row.code !== 0)).toBe(true);
   expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual([]);
@@ -972,7 +975,7 @@ it("a quarantined store does not block a healthy store or trim a singleton row",
   f.remotes.get(BOX)!.worktree.db.prepare("UPDATE roam_meta SET roamable=0,problem='quarantined'").run();
   const result = await service(f).sync();
   expect(result.some(row => row.code === 1)).toBe(true);
-  expect(f.stores.openStore(f.remotes.get(BOX2)!.worktree.storeKey).db.prepare("SELECT length(text) AS n FROM todos").get()).toEqual({ n: 16_384 });
+  expect(f.stores.openStore(f.remotes.get(BOX2)!.worktree.storeKey).db.prepare("SELECT length(task) AS n FROM runs").get()).toEqual({ n: 16_384 });
 }, 5000);
 it.each(["sha256", "stream", "through", "applyMs"])("invalid peer receipt %s cannot authorize cleanup", async field => {
   const f = fixture(); f.seed();
@@ -1065,26 +1068,40 @@ it.each(["pending", "split", "accept"] as const)("a pull resumes without lost or
   expect((await service(f).sync()).every(row => row.code === 0)).toBe(true);
   const db = f.stores.openStore(key).db;
   expect(db.raw.name).toBe(join(checkout, ".spider", "project.db"));
-  expect(db.prepare("SELECT uuid,text FROM todos ORDER BY uuid").all()).toEqual([
-    { uuid: "todo-session-a", text: "portable" }, { uuid: "todo-session-b", text: "second" },
+  expect(db.prepare("SELECT id AS uuid,task AS text FROM runs ORDER BY id").all()).toEqual([
+    { uuid: "task-session-a", text: "portable" }, { uuid: "task-session-b", text: "second" },
   ]);
   expect(db.prepare("SELECT count(*) AS n,count(DISTINCT change_id) AS unique_count FROM roam_changes").get()).toEqual({ n: 4, unique_count: 4 });
   expect(peerState.loadPeerState(f.global.db, BOX, 4096).pending).toEqual({});
 }, 5000);
 it("a pending push resumes from a replaced peer store's cursor without duplicate changes", async () => {
-  const f = fixture(); f.seed(); await service(f).sync(); f.seed(BOX, "session-b", "second");
+  const f = fixture(); f.seed(); await service(f).sync();
   const remote = f.remotes.get(BOX)!, key = remote.worktree.storeKey;
+  const initial = await f.stores.export(key, 0, f.config.limits.targetBatchBytes, "replacement-seed");
+  onTestFinished(() => { if (existsSync(initial.file)) unlinkSync(initial.file); });
+  f.seed(BOX, "session-b", "second");
   let failed = false;
   f.hook((_peer, operation) => { if (operation.kind === "import" && operation.args.storeKey === key && !failed) { failed = true; throw new Error("import not delivered"); } });
   expect((await service(f).sync()).some(row => row.code === 3)).toBe(true);
   const replica = replicaPath(remote.global.db, key);
   mkdirSync(dirname(replica), { recursive: true, mode: 0o700 });
-  await remote.worktree.db.raw.backup(replica); chmodSync(replica, 0o600);
+  const replacement = openDb(replica);
+  try {
+    migrate(replacement, "worktree", { machineId: BOX, globalRoot: remote.global.root });
+    replacement.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+    const now = Date.now();
+    const batch = await validateBatch(initial, { storeKey: key, senderMachine: HUB, senderStream: initial.header.senderStream, now });
+    try {
+      applyBatch(replacement, batch, { hubMachine: HUB, now, effects: createReplicaEffects(() => {}),
+        sessionHome: id => replicationHome(() => remote.global.db, id) });
+    } finally { unlinkSync(batch.file); }
+    expect(replacement.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=?").pluck().get(HUB)).toBe(initial.header.through);
+  } finally { replacement.close(); }
   const checkout = join(remote.global.root, "replacement"); mkdirSync(checkout, { mode: 0o700 });
   await mapWorkspace(remote.global.db, { repoKey: "fixture-repo", workspaceId: "workspace-0", path: checkout });
   expect((await service(f).sync()).every(row => row.code === 0)).toBe(true);
-  expect(remote.stores.openStore(key).db.prepare("SELECT uuid FROM todos ORDER BY uuid").all()).toEqual([
-    { uuid: "todo-session-a" }, { uuid: "todo-session-b" },
+  expect(remote.stores.openStore(key).db.prepare("SELECT id AS uuid FROM runs ORDER BY id").all()).toEqual([
+    { uuid: "task-session-a" }, { uuid: "task-session-b" },
   ]);
   expect(remote.stores.openStore(key).db.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?").get(HUB)).toEqual({ n: 1 });
   expect(peerState.loadPeerState(f.global.db, BOX, 4096).pending).toEqual({});
@@ -1100,7 +1117,7 @@ it("mapping during an uncertain push finishes the old import before resending th
   expect(result.every(row => row.code === 0)).toBe(true);
   const imports = f.calls.filter(call => call.operation.kind === "import" && call.operation.args.storeKey === f.remotes.get(BOX)!.worktree.storeKey);
   expect(imports[0].operation.id).toBe(imports[1].operation.id);
-  expect(f.remotes.get(BOX)!.worktree.db.prepare("SELECT uuid FROM todos").all()).toEqual([{ uuid: "todo-session-a" }]);
+  expect(f.remotes.get(BOX)!.worktree.db.prepare("SELECT id AS uuid FROM runs").all()).toEqual([{ uuid: "task-session-a" }]);
 }, 5000);
 it("a crash after receipt leaves a sweepable source without losing retry evidence", async () => {
   const f = fixture(); f.seed(); const remove = storeApi.removeOutgoing; let interrupted = false;
@@ -1131,22 +1148,6 @@ it("conflicting copies of one store retain both observed unassigned origins", as
   f.seed(BOX); f.seed(BOX2);
   await service(f).sync();
   expect(f.global.db.prepare("SELECT machine_id,epoch FROM session_homes").all()).toEqual([{ machine_id: "", epoch: 1 }]);
-}, 5000);
-it("the hub publishes the home before the box applies worktree batches", async () => {
-  const f = fixture();
-  const { worktree } = f.remotes.get(BOX)!;
-  const source = f.stores.openStore(worktree.storeKey).db;
-  source.prepare("INSERT INTO sessions(id,name,started_at) VALUES ('session-a','portable',1)").run();
-  source.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-session-a','session-a',1,'portable',1)").run();
-  seedSession(source, "session-a", 1, worktree.storeKey, 4096);
-  assignInitialHome(f.global.db, "session-a", HUB, HUB);
-  addTodo(worktree.db, "session-a", "unlogged local copy");
-
-  const result = await service(f).sync();
-  expect(result.every(row => row.code === 0)).toBe(true);
-  expect(f.calls.filter(call => call.operation.kind === "import").map(call => call.operation.args.storeKey))
-    .toEqual(["global", worktree.storeKey]);
-  expect(worktree.db.prepare("SELECT uuid,text FROM todos").all()).toEqual([{ uuid: "todo-session-a", text: "portable" }]);
 }, 5000);
 it("receipted transfers release artifact journal references on both machines", async () => {
   const f = network();

@@ -42,7 +42,7 @@ it.each(["stores", "inventory"])("keyless %s discovers a registered store and an
   const before = global.db.prepare("SELECT count(*) AS n FROM roam_changes").get();
   const operation = { id: "discover", machineId: BOX, expectedEpoch: null, kind, args: {} };
   const result = await handleAgentOperation(operation, ports);
-  expect(result).toMatchObject({ code: 0, value: { protocol: 1, schema: 14, machineId: BOX,
+  expect(result).toMatchObject({ code: 0, value: { protocol: 1, schema: 15, machineId: BOX,
     stores: ["global", foreign.storeKey, worktree.storeKey] } });
   expect(JSON.stringify(result)).not.toContain(global.root);
   expect(global.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual(before);

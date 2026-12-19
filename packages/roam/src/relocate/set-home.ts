@@ -42,12 +42,16 @@ export async function setHome(request: SetHomeRequest, ports: ForceHomePorts, re
         const current = await ports.homes.read(sessionId);
         if (current === null) return refuse("home-unavailable", "No managed home is available to reassign.",
           "Restore spider.db or re-sync it from a peer if the session was moved. Then retry set-home --force on the Mac.");
+        const entered = await ports.verifyLedger(request, current, "enter");
+        if (!entered.ok) return entered;
         failure = "destination-copy-missing";
         const located = await ports.locate(destinationMachine,sessionId);
         if (!located.ok) return located;
+        failure = "home-unavailable";
+        const verified = await ports.verifyLedger(request, current, "mark");
+        if (!verified.ok) return verified;
         const next: SettledHome = {sessionId,machineId:destinationMachine,epoch:current.epoch+1,
           state:current.state === "running" ? "running" : "stopped",destination:null,moveId:ports.newMoveId(),updatedAt:Date.now()};
-        failure = "home-unavailable";
         const changed = next.state === "stopped" ? await ports.commitStopped?.(current,next) : await ports.homes.compareAndSwap(current,next);
         if (!changed) return refuse("home-unavailable", "This service cannot save a stopped home assignment.",
           "Update the Mac roaming service, then retry set-home --force.");
@@ -56,6 +60,8 @@ export async function setHome(request: SetHomeRequest, ports: ForceHomePorts, re
         catch { /* The new home is durable even if the journal cannot be closed. */ }
         // The hub publishes and reconciles this row after releasing the operation lock.
         if (next.state === "stopped") return {ok:true,value:next};
+        const arrived = await ports.verifyLedger(request, next, "resume");
+        if (!arrived.ok) return arrived;
         failure = "install-failed";
         const activated = await ports.activate(next,located.value);
         if (!activated.ok) return activated;

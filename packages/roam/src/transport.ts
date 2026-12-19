@@ -15,7 +15,8 @@ import { isCorePinStatus } from './enrollment';
 import { isPiUsage, releaseReason, releaseValue } from './release-receipt';
 import { isMachineId } from './machine-id';
 import { normalizeConfiguredClis, normalizeCoreUnit, parseBootstrapInventory, sanitizeBootstrapError } from './bootstrap-reply';
-import type { BootstrapPeer, CallOptions, Journal, Peer, Transport } from './contracts';
+import { dispatchPeers, matchesDispatchCore } from './peer-policy';
+import type { BootstrapPeer, CallOptions, Journal, Peer, RoamConfig, Transport } from './contracts';
 import type { AgentDirectoryProbe, CoreFence, LegacyPairStatus } from './provision-contracts';
 import type { EnrollmentReservation } from "./peer-reservations";
 import { LEGACY_PAIR_INVENTORY_FAILURES, TARGET_SETUP_LOAD_FAILED } from './provision-contracts';
@@ -95,7 +96,7 @@ function deadline(value: number): void {
   }
 }
 
-interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; readonly enrolled: readonly Peer[] }
+export interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; readonly enrolled: readonly Peer[]; policy?: RoamConfig }
 const INTERCOM_ROUTE_CHECK_MS = 10_000;
 export interface IntercomRoutePin { handle: Peer; coreId: string }
 export type IntercomPinStatus = 'same' | 'changed' | 'unknown';
@@ -160,6 +161,11 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
   const provisionCores = new Map<string, CoreObservation>();
 
   async function observe(alias: string, signal: AbortSignal) {
+    if (options.policy?.peerPolicySha256 !== undefined) {
+      const observation = await observeRoute(binary, env, alias, signal, true);
+      if (!matchesDispatchCore(options.policy, alias, observation.core.remote)) throw coreChanged();
+      return observation;
+    }
     if (!pinnedEnrollment) return observeRoute(binary, env, alias, signal, false);
     if (alias !== pinnedEnrollment.alias) throw new HerdrError('machine-not-enrolled', 'The requested machine is not reserved');
     // Any missing or ambiguous observation after reservation is uncertainty, not
@@ -179,7 +185,8 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
   }
   function enrollment(peer: Peer): Peer {
     const matches = options.enrolled.filter(candidate => candidate.alias === peer.alias);
-    if (matches.length !== 1 || !samePeer(matches[0], peer)) {
+    if (matches.length !== 1 || !samePeer(matches[0], peer) ||
+        options.policy && !dispatchPeers(options.policy, [peer]).length) {
       throw new HerdrError('machine-not-enrolled', 'The requested machine is not enrolled');
     }
     return matches[0];
@@ -195,19 +202,22 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
 
   async function bracket<T>(route: Route, expected: Resolved | undefined, timeoutMs: number,
     call: (signal: AbortSignal, remainingMs: number, core: CoreObservation, remoteSession: unknown) => Promise<T>,
-    options?: { signal?: AbortSignal; onConnected?: (connected: boolean) => void }): Promise<{ value: T; core: CoreObservation }> {
+    callOptions?: { signal?: AbortSignal; onConnected?: (connected: boolean) => void }): Promise<{ value: T; core: CoreObservation }> {
     const alias = route.peer.alias;
     const observed = expected ?? current.get(alias);
     const requireEnrollment = () => {
-      if (route.kind === 'bootstrap') return;
+      if (route.kind === 'bootstrap') {
+        if (options.policy?.peerPolicySha256 !== undefined) throw new HerdrError('machine-not-enrolled', 'Bootstrap is disabled by peer policy');
+        return;
+      }
       try { enrollment(route.peer); }
       catch (error) { invalidate(alias, observed); throw error; }
     };
     deadline(timeoutMs);
     const aborter = new AbortController();
     const aborted = () => aborter.abort();
-    if (options?.signal?.aborted) throw new HerdrError('cli-aborted', 'CLI request aborted');
-    options?.signal?.addEventListener('abort', aborted, { once: true });
+    if (callOptions?.signal?.aborted) throw new HerdrError('cli-aborted', 'CLI request aborted');
+    callOptions?.signal?.addEventListener('abort', aborted, { once: true });
     const expiresAt = performance.now() + timeoutMs;
     let timedOut = false;
     const timeout = () => Object.assign(new HerdrError('cli-timeout', `Herdr request exceeded ${timeoutMs} ms`, { timeoutMs }), { retryable: true as const });
@@ -227,7 +237,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         invalidate(alias, expected, 'core-changed'); throw coreChanged();
       }
       requireEnrollment();
-      options?.onConnected?.(before.connected);
+      callOptions?.onConnected?.(before.connected);
       let value: T | undefined;
       let failure: unknown;
       let failed = false;
@@ -247,9 +257,9 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       return { value: value as T, core: before.core };
     } catch (error) {
       if (timedOut || performance.now() >= expiresAt) { invalidate(alias, observed); throw timeout(); }
-      if (options?.signal?.aborted) throw new HerdrError('cli-aborted', 'CLI request aborted');
+      if (callOptions?.signal?.aborted) throw new HerdrError('cli-aborted', 'CLI request aborted');
       throw error;
-    } finally { clearTimeout(timer); options?.signal?.removeEventListener('abort', aborted); }
+    } finally { clearTimeout(timer); callOptions?.signal?.removeEventListener('abort', aborted); }
   }
 
   const transport: Transport = {

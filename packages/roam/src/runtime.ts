@@ -1,7 +1,8 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { assertTestConfigPath, openDb, type Db } from "@spider/db-core";
+import { SCHEMA_VERSION, assertTestConfigPath, migrate, openDb, type Db } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { assertPlannedStore, assertStartupUpgradeSafe } from "@spider/db-core/roam/upgrade-state";
 import { sweepStoreArtifacts } from "./cleanup";
 import { createAgentPorts } from "./agent";
 import { ensureCutoverMachineRole, runContextCutover, type CutoverInventory } from "./relocate/context-cutover";
@@ -25,16 +26,19 @@ export function readLocalIdentity(root: string): RoamConfig {
   return readLocalRoamIdentity(root, assertTestConfigPath);
 }
 
-/** Verify local identity and publish its role without creating or migrating the store. */
+/** Verify local identity and publish its role without creating a store. */
 export function openLocalCore(root: string): LocalCore {
   if (!isAbsolute(root) || resolve(root) !== realpathSync(root)) throw new Error("Unsafe roaming root");
   const configFile = join(root, "roam", "config.json"), file = join(root, "spider.db");
   assertTestConfigPath(configFile); assertTestConfigPath(file);
   existingFile(configFile); existingFile(file); existingFile(`${file}-wal`, true); existingFile(`${file}-shm`, true);
   const config = readLocalIdentity(root);
-  const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 });
+  const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: SCHEMA_VERSION });
   try {
-    if (Number(db.pragma("user_version")) !== 14) throw new Error("Unsupported global store schema");
+    if (db.pragma("user_version") === 14) migrate(db, "global", { machineId: config.machineId, globalRoot: root });
+    if (Number(db.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported global store schema");
+    assertStartupUpgradeSafe(db, SCHEMA_VERSION, config.machineId, "global");
+    assertPlannedStore(db, "global", db);
     ensureCutoverMachineRole(root, db, config);
     const cutover = runContextCutover(root, db, config, true);
     return { root, config, db, cutover, close() { db.close(); } };

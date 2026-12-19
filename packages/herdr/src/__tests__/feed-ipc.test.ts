@@ -13,14 +13,14 @@ import { submitViewerSteer } from '../viewers/steering.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HerdrError } from '../client/parse.js';
 import { startSessionEndpoint, type SessionEndpointPorts } from '../feed/ipc-server.js';
-import { publishSessionFeed, readPrivateText, coalesceFeedWrites, sweepSessionFeeds, atomicPrivateWrite } from '../feed/publisher.js';
+import { ledgerFeed, publishSessionFeed, readPrivateText, coalesceFeedWrites, sweepSessionFeeds, atomicPrivateWrite } from '../feed/publisher.js';
 import type { IpcDescriptor, Owner, RunCursor, RunId, RunViewFrame, SessionFeed, JobId } from '../contracts.js';
 import { parseFeed } from '../../assets/shared/feed.js';
 const globalRoot = resolve('.spider/scratch/h/ip'); const root = join(globalRoot, 'herdr');
 const runId = 'run-a' as RunId;
 const owner: Owner = { sessionId: 'session-a' as Owner['sessionId'], generation: 'generation-a' as Owner['generation'], terminal: { coreId: 'core-a' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: join(globalRoot, 'core.sock'), sessionNamespace: 'fixture' }, cwd: globalRoot, sessionFile: null, name: null };
 function fixtureFeed(value: Owner = owner): SessionFeed {
-  return { version: 1, sessionId: value.sessionId, generation: value.generation, revision: 1, updatedAt: 1234, owner: { ...value, terminal: { ...value.terminal } }, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'unavailable' }, approvals: [], notifications: [], ipc: null, errors: [] };
+  return { version: 2, sessionId: value.sessionId, generation: value.generation, revision: 1, updatedAt: 1234, owner: { ...value, terminal: { ...value.terminal } }, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'unavailable' }, approvals: [], notifications: [], ipc: null, errors: [] };
 }
 function ports(steers: string[] = []): SessionEndpointPorts {
   return { currentOwner: () => owner, liveCapabilities: () => ({ native: 'done', effective: 'working' }), ownsRun: async id => id === runId,
@@ -214,16 +214,27 @@ it('a failed coalesced write permits a later retry', async () => {
 it.each(['size', 'version', 'symlink', 'unsafe-id'])('refuses an unsafe publication: %s', async boundary => {
   const feed = fixtureFeed();
   if (boundary === 'size') feed.errors.push({ source: 'fixture', message: 'x'.repeat(1024 * 1024) });
-  if (boundary === 'version') Reflect.set(feed, 'version', 2);
+  if (boundary === 'version') Reflect.set(feed, 'version', 3);
   if (boundary === 'unsafe-id') { Reflect.set(feed, 'sessionId', '../escape'); Reflect.set(feed.owner, 'sessionId', '../escape'); }
   if (boundary === 'symlink') { await mkdir(root, { recursive: true }); await mkdir(join(globalRoot, 'outside')); await symlink(join(globalRoot, 'outside'), join(root, 'sessions')); }
   await expect(publishSessionFeed(root, feed)).rejects.toBeDefined();
 });
 it('bounds row lists without changing truthful totals or mutating the input', async () => {
-  const feed = fixtureFeed(); feed.todos = { rows: Array.from({ length: 100 }, (_, i) => ({ seq: i + 1, sessionId: owner.sessionId, text: 'x'.repeat(20000), done: false })), total: 100, truncated: false };
+  const feed = fixtureFeed();
+  const rows = Array.from({ length: 5 }, (_, i) => ({ sessionId: owner.sessionId, id: `work-${i}`, state: 'Ongoing' as const,
+    goal: `Check result ${i}`, next: 'Publish findings', latest: 'Run finished' }));
+  feed.ledger = ledgerFeed({ rows, staleReport: false }, { active: 100, paused: 0, ended: 0, due: 0, review: 0 });
+  // Either result fits alone, but their UTF-8 bytes together fill the entire feed budget.
+  feed.runs = { total: 2, truncated: false, rows: [runId, 'run-b' as RunId].map((id): SessionFeed['runs']['rows'][number] => ({
+    id, ownerSessionId: owner.sessionId, name: null, status: 'done', childMode: 'print', canSteer: false,
+    startedAt: 1, finishedAt: 2, viewer: null, result: 'é'.repeat(256 * 1024),
+  })) };
   await publishSessionFeed(root, feed); const text = await readFile(join(root, 'sessions', owner.sessionId, 'session.json'), 'utf8'); const parsed = parseFeed(text)!;
-  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1024 * 1024); expect(parsed.todos).toMatchObject({ total: 100, truncated: true });
-  expect(parsed.todos.rows.length).toBeGreaterThan(0); expect(parsed.todos.rows.length).toBeLessThan(100); expect(feed.todos.rows).toHaveLength(100); expect(feed.todos.truncated).toBe(false);
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1024 * 1024);
+  expect(parsed.runs).toEqual({ total: 2, truncated: true, rows: [feed.runs.rows[0]] });
+  expect(parsed.ledger).toMatchObject({ ready: true, active: 100, total: 100, truncated: true, rows });
+  expect(feed.runs.rows).toHaveLength(2);
+  expect(feed.runs.truncated).toBe(false);
 });
 it('publishes complete JSON with private modes during repeated replacement', async () => {
   await publishSessionFeed(root, fixtureFeed()); const path = join(root, 'sessions', owner.sessionId, 'session.json');
@@ -306,7 +317,7 @@ it('client preserves actual steering refusals and dispatches view and run opener
     expect(await client.steerRun(runId, 'hello')).toEqual({ ok: true, op: 'steerRun', acknowledgement: { accepted: true, delivered: false, queued: false, delivery: 'accepted but not confirmed' } });
     p.steerRun = () => ({ accepted: false, delivered: false, queued: false, delivery: 'refused', error: 'Child finished during submission.' });
     expect(await client.steerRun(runId, 'raced')).toEqual({ ok: true, op: 'steerRun', acknowledgement: { accepted: false, delivered: false, queued: false, delivery: 'refused', error: 'Child finished during submission.' } });
-    expect(await client.openView('todos')).toEqual({ ok: true, op: 'openView' }); expect(view).toHaveBeenCalledWith('todos');
+    expect(await client.openView('ledger')).toEqual({ ok: true, op: 'openView' }); expect(view).toHaveBeenCalledWith('ledger');
     expect(await client.openRun(runId)).toEqual({ ok: true, op: 'openRun', viewer: 'viewer/t1' }); expect(openRun).toHaveBeenCalledWith(runId, expect.any(AbortSignal));
     expect(await client.openRun('foreign' as RunId)).toMatchObject({ ok: false, code: 'not-found' }); expect(openRun).toHaveBeenCalledTimes(1);
     expect(await client.request({ op: 'openJob', jobId: 'job-a' as JobId, generation: owner.generation })).toEqual({ ok: true, op: 'openJob', viewer: 'observer/t1' });
@@ -482,7 +493,7 @@ it('rejects a foreign generation without steering or partial JSON', async () => 
   try {
     const reply = await rawIpc(endpoint.descriptor.address, await envelope(endpoint.descriptor, { op: 'steerRun', runId, text: 'Use the smaller case', generation: 'foreign' }));
     expect(reply).toMatchObject({ ok: false, code: 'wrong-generation' }); expect(steers).toEqual([]);
-    await publishSessionFeed(root, fixtureFeed()); expect(parseFeed(await readFile(join(root, 'sessions', owner.sessionId, 'session.json'), 'utf8'))).toMatchObject({ version: 1, sessionId: owner.sessionId });
+    await publishSessionFeed(root, fixtureFeed()); expect(parseFeed(await readFile(join(root, 'sessions', owner.sessionId, 'session.json'), 'utf8'))).toMatchObject({ version: 2, sessionId: owner.sessionId, ledger: { ready: true } });
   } finally { await endpoint.dispose(); }
 });
 

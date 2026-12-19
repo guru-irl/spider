@@ -26,7 +26,7 @@ type _Limits = Assert<Equal<Limits, {
 type _RoamConfig = Assert<Equal<RoamConfig, {
   enabled: boolean; role: "hub" | "box"; machineId: MachineId; hubMachineId: MachineId; peers: readonly Peer[];
   discoveryRoots: readonly string[]; coreUnit: string; syncMs: number; limits: Limits; intercom: IntercomConfig;
-  shareRepoConversations?: boolean;
+  shareRepoConversations?: boolean; peerPolicySha256?: string;
 }>>;
 type _Operation = Assert<Equal<Operation, { id: string; machineId: MachineId; expectedEpoch: number | null; kind: string; args: JsonObject }>>;
 type _Outcome = Assert<Equal<Outcome<{ ok: boolean }>, {
@@ -64,6 +64,7 @@ type _AgentPorts = Assert<Equal<AgentPorts, {
   move?(operation: Operation): Promise<Outcome<JsonObject>>;
 }>>;
 type _StorePort = Assert<Equal<StorePort, {
+  head(key: StoreKey): StoreBarrier;
   list(peer: MachineId): readonly StoreKey[]; cursor(key: StoreKey, machine: MachineId, stream: string): number;
   accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
   export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number): Promise<StoreBatchArtifact>;

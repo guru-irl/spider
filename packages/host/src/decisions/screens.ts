@@ -1,21 +1,25 @@
-import { isDeepStrictEqual } from "node:util";
-import { getMarkdownTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { KeyId } from "@earendil-works/pi-tui";
+import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { KeyId, OverlayHandle } from "@earendil-works/pi-tui";
 import {
-  coverTranscript, DecisionScreen, FULLSCREEN_READER_OVERLAY, StatusScreen, renderDecisionPreview, statusAge,
-  type DockLink, type IconStyle, type ScreenDraft, type StatusPullRequest, type StatusView,
+  coverTranscript, DecisionScreen, FULLSCREEN_READER_OVERLAY, renderDecisionPreview, statusAge,
+  type DockLink, type IconStyle, type ScreenDraft,
 } from "@spider/ui";
 import { piTheme } from "../agents/theme-adapter";
+import type { StatusLifecycle } from "../ledger/status-screen";
 import { DECISION_DB_UNAVAILABLE } from "./actions";
 import { decisionShortcut, DEFAULT_DECISION_SHORTCUT, DEFAULT_STATUS_SHORTCUT } from "./config";
 import { hasDecisionUi, nativeDecisionCwd, type DecisionSession } from "./session";
-import { sessionStatusView, sessionStatusPullRequests, recordStatusView } from "./status-screen";
 import { DecisionInputError } from "./store";
 import type { DecisionId } from "./types";
 
 export interface DecisionScreenOptions {
   shortcut?: unknown;
   statusShortcut?: unknown;
+  status?: {
+    available(ctx: ExtensionContext): boolean;
+    latest(ctx: ExtensionContext): number | undefined;
+    open(ctx: ExtensionContext, signal: AbortSignal, lifecycle: StatusLifecycle): Promise<void>;
+  };
   iconStyle?(cwd: string): IconStyle;
 }
 export interface DecisionScreens {
@@ -29,13 +33,13 @@ export interface DecisionScreens {
 
 type Overlay = { done?: () => void } & (
   | { kind: "decisions"; screen?: DecisionScreen; initialId?: DecisionId }
-  | { kind: "status"; screen?: StatusScreen; pullRequests: readonly StatusPullRequest[] }
+  | { kind: "status"; ctx: ExtensionContext; handle?: OverlayHandle }
 );
 type Activation = {
   session: DecisionSession;
   drafts: Map<DecisionId, ScreenDraft>;
   openCount: number;
-  status?: StatusView;
+  publishedAt?: number;
   ageTimer?: ReturnType<typeof setTimeout>;
   unsubscribe(): void;
   overlay?: Overlay;
@@ -50,14 +54,13 @@ export function registerDecisionScreens(
   let activation: Activation | undefined;
   let installed = false;
   let decisionHint: string | undefined;
-  let statusHint: string | undefined;
   const listeners = new Set<() => void>();
   const repaintDock = () => { for (const listener of listeners) listener(); };
   const ready = (): boolean => installed && activation !== undefined && activation.session === active();
   const closeOverlay = (state: Activation, overlay: Overlay): void => {
     if (state.overlay !== overlay) return;
     state.overlay = undefined;
-    overlay.screen?.dispose();
+    if (overlay.kind === "decisions") overlay.screen?.dispose();
     overlay.done?.();
   };
   const reset = () => {
@@ -73,25 +76,12 @@ export function registerDecisionScreens(
     if (state.ageTimer) clearTimeout(state.ageTimer);
     state.ageTimer = undefined;
     const now = Date.now();
-    const next = state.status ? statusAge(state.status.createdAt, now).nextAt : Infinity;
-    // Writes in this process notify the activation. A second process can open the same session.
+    const next = state.publishedAt === undefined ? Infinity : statusAge(state.publishedAt, now).nextAt;
     state.ageTimer = setTimeout(() => {
       if (activation !== state || !ready()) return;
-      const previous = state.status;
-      try { state.status = sessionStatusView(state.session); } catch { /* Leave the last view intact. */ }
-      const ageChanged = Date.now() >= next;
-      if (state.overlay?.kind === "status") {
-        const overlay = state.overlay;
-        let prChanged = false;
-        try {
-          const rows = sessionStatusPullRequests(state.session);
-          prChanged = !isDeepStrictEqual(overlay.pullRequests, rows);
-          overlay.pullRequests = rows;
-        } catch { /* Leave the last list intact. */ }
-        state.session.refreshPullRequests();
-        if (prChanged || ageChanged || !isDeepStrictEqual(previous, state.status)) overlay.screen?.refresh();
-      }
-      if (ageChanged || previous?.createdAt !== state.status?.createdAt) repaintDock();
+      const previous = state.publishedAt;
+      state.publishedAt = options.status?.latest(state.session.ctx);
+      if (Date.now() >= next || previous !== state.publishedAt) repaintDock();
       armAge(state);
     }, Math.min(STATUS_REFRESH_MS, Math.max(1, next - now)));
     state.ageTimer.unref();
@@ -99,9 +89,10 @@ export function registerDecisionScreens(
 
   const open = (overlay: Overlay): void => {
     const state = activation;
-    if (!state || !ready()) return;
+    if (!state || !ready() || (overlay.kind === "status" && !options.status?.available(overlay.ctx))) return;
     const previous = state.overlay;
     if (previous?.kind === overlay.kind) {
+      if (previous.kind === "status") previous.handle?.focus();
       if (overlay.kind === "decisions" && previous.kind === "decisions" && overlay.initialId) {
         if (previous.screen) previous.screen.focusDecision(overlay.initialId);
         else previous.initialId = overlay.initialId;
@@ -122,6 +113,16 @@ export function registerDecisionScreens(
       if (activation === state && session.admitted()) ctx.ui.notify(`Could not open ${title}. Run /doctor.`, "error");
     };
     try {
+      if (overlay.kind === "status") {
+        const controller = new AbortController();
+        overlay.done = () => controller.abort();
+        const close = () => closeOverlay(state, overlay);
+        void options.status!.open(overlay.ctx, controller.signal, {
+          onHandle(handle) { overlay.handle = handle; },
+          onDismiss: close,
+        }).then(close, failed);
+        return;
+      }
       const task = ctx.ui.custom<void>((tui, theme, _keys, done) => {
         if (activation !== state || state.overlay !== overlay || !session.admitted()) {
           done();
@@ -136,21 +137,6 @@ export function registerDecisionScreens(
           projectPath,
           sessionName: ctx.sessionManager.getSessionName() || "Untitled session",
         };
-        if (overlay.kind === "status") {
-          state.status = sessionStatusView(session);
-          overlay.pullRequests = sessionStatusPullRequests(session);
-          session.refreshPullRequests();
-          const previousView = recordStatusView(pi, session, state.status, readOpen(session).map(({ id, title }) => ({ id, title })));
-          const screen = new StatusScreen({
-            ...frame, shortcutHint: statusHint, currentSessionId: session.sessionId, previousView,
-            readStatus: () => state.status ? [state.status] : [], readOpen: () => readOpen(session),
-            readPullRequests: () => overlay.pullRequests, openDecision, now: Date.now,
-          });
-          overlay.screen = screen;
-          repaintDock();
-          armAge(state);
-          return coverTranscript(tui, screen);
-        }
         const screen = new DecisionScreen({
           ...frame, shortcutHint: decisionHint,
           readOpen: () => readOpen(session),
@@ -177,19 +163,19 @@ export function registerDecisionScreens(
     } catch { failed(); }
   };
   const openDecision = (id?: DecisionId): void => open({ kind: "decisions", initialId: id });
-  const openStatus = (): void => open({ kind: "status", pullRequests: [] });
+  const openStatus = (ctx = activation?.session.ctx): void => { if (ctx) open({ kind: "status", ctx }); };
 
   // Keep the commands and dock usable even if Pi rejects a configured shortcut.
   const decisionDescription = "Open the session's Decisions screen";
-  const statusDescription = "Open the session's Status screen";
+  const statusDescription = "Read the latest Ledger report and earlier versions";
   if (process.env.PI_SUBAGENT_CHILD !== "1" && typeof pi.registerCommand === "function") {
     pi.registerCommand("decisions", { description: decisionDescription, handler: async () => openDecision() });
-    pi.registerCommand("status", { description: statusDescription, handler: async () => openStatus() });
+    pi.registerCommand("status", { description: statusDescription, handler: async (_args, ctx) => openStatus(ctx) });
     installed = true;
   }
-  function bind(key: KeyId | "off", description: string, handler: () => void): string | undefined {
+  function bind(key: KeyId | "off", description: string, handler: (ctx: ExtensionContext) => void): string | undefined {
     if (!installed || key === "off" || typeof pi.registerShortcut !== "function") return;
-    try { pi.registerShortcut(key, { description, handler: async () => handler() }); }
+    try { pi.registerShortcut(key, { description, handler: async ctx => handler(ctx) }); }
     catch { return; }
     const alt = process.platform === "darwin" ? "Option" : "Alt";
     return `${alt}${key.includes("+shift+") ? "+Shift" : ""}+${key.slice(-1).toUpperCase()}`;
@@ -197,8 +183,8 @@ export function registerDecisionScreens(
   const shortcut = decisionShortcut(options.shortcut) ?? DEFAULT_DECISION_SHORTCUT;
   const statusKey = decisionShortcut(options.statusShortcut) ?? DEFAULT_STATUS_SHORTCUT;
   const collision = shortcut === statusKey && shortcut !== "off";
-  decisionHint = bind(shortcut, decisionDescription, openDecision);
-  if (!collision) statusHint = bind(statusKey, statusDescription, openStatus);
+  decisionHint = bind(shortcut, decisionDescription, () => openDecision());
+  if (!collision) bind(statusKey, statusDescription, openStatus);
   let warned = false;
 
   const offStart = pi.on("session_start", () => {
@@ -209,7 +195,7 @@ export function registerDecisionScreens(
     try { openCount = readOpen(session).length; } catch { return; }
     const state: Activation = { session, drafts: new Map(), openCount, unsubscribe: () => {} };
     activation = state;
-    try { state.status = sessionStatusView(session); } catch { /* Decisions can still open. */ }
+    state.publishedAt = options.status?.latest(session.ctx);
     armAge(state);
     if (collision && !warned) {
       warned = true;
@@ -218,22 +204,16 @@ export function registerDecisionScreens(
     state.unsubscribe = session.subscribe(change => {
       if (activation !== state) return;
       if (change.kind === "status") {
-        state.status = sessionStatusView(session);
+        state.publishedAt = options.status?.latest(session.ctx);
         armAge(state);
         repaintDock();
-        if (state.overlay?.kind === "status") state.overlay.screen?.refresh();
-      } else if (change.kind === "pull-requests") {
-        if (state.overlay?.kind === "status") {
-          state.overlay.pullRequests = sessionStatusPullRequests(session);
-          state.overlay.screen?.refresh();
-        }
-      } else {
+      } else if (change.kind !== "pull-requests") {
         const next = readOpen(session).length;
         if (next !== state.openCount) {
           state.openCount = next;
           repaintDock();
         }
-        state.overlay?.screen?.refresh();
+        if (state.overlay?.kind === "decisions") state.overlay.screen?.refresh();
       }
     });
   });
@@ -244,9 +224,9 @@ export function registerDecisionScreens(
       const state = activation;
       if (!state || !ready()) return [];
       const links: DockLink[] = [];
-      const { openCount: count, status: latest } = state;
+      const { openCount: count, publishedAt } = state;
       if (count) links.push({ id: "decisions", label: `${count} open decision${count === 1 ? "" : "s"}`, open: openDecision });
-      if (latest) links.push({ id: "status", label: `status · ${statusAge(latest.createdAt, Date.now()).label}`, open: openStatus });
+      if (publishedAt !== undefined) links.push({ id: "status", label: `status · ${statusAge(publishedAt, Date.now()).label}`, open: () => openStatus() });
       return links;
     },
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },

@@ -9,9 +9,9 @@ const runId = '10000000-0000-4000-8000-000000000001' as RunId;
 const sessionId = 'viewer-owner' as SessionFeed['sessionId'];
 const run: RunSummary = { id: runId, ownerSessionId: sessionId, name: null, status: 'running', childMode: 'rpc', canSteer: true, startedAt: 1, finishedAt: null, result: null, viewer: null };
 function feed(generation = 'activation'): SessionFeed {
-  return { version: 1, sessionId, generation: generation as SessionFeed['generation'], revision: 1, updatedAt: Date.now(),
+  return { version: 2, sessionId, generation: generation as SessionFeed['generation'], revision: 1, updatedAt: Date.now(),
     owner: { sessionId, generation, terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: null } as SessionFeed['owner'],
-    lifecycle: 'live', placement: null, status: { native: 'working', effective: 'working', message: null }, runs: { rows: [run], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+    lifecycle: 'live', placement: null, status: { native: 'working', effective: 'working', message: null }, runs: { rows: [run], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [],
     pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
     approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' } };
 }

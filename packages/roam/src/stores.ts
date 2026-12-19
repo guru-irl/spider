@@ -1,6 +1,7 @@
+import { assignStoreKey } from "@spider/db-core/roam/ledger-seed";
 import { existsSync, lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { migrate, openDb, openDbReadOnly, readRoamMachineRole, type Db } from "@spider/db-core";
+import { SCHEMA_VERSION, migrate, openDb, openDbReadOnly, readRoamMachineRole, type Db } from "@spider/db-core";
 import { MappingFenceError, PEER_ORIGIN_CONFLICT, applyBatch, applyBulkBatch } from "@spider/db-core/roam/apply";
 import { catalogReplica, replicaPath } from "@spider/db-core/roam/catalog";
 import { isRoamUuid, storeScope, validateBatch } from "@spider/db-core/roam/codec";
@@ -12,7 +13,8 @@ import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
-import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
+import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate } from "@spider/db-core/roam/upgrade-state";
+import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { listStoreKeys, StoreInventoryError } from "./store-inventory";
@@ -31,12 +33,14 @@ export function batchReceipt(db: Db, batch: BatchArtifact): ApplyReceipt | null 
 /** Replication uses the committed owner for both legacy and managed homes. */
 export function replicationHome(openGlobalDb: () => Db, sessionId: string): ReplicationHome {
   try {
-    const row = openGlobalDb().prepare("SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id=?")
-      .get(sessionId) as { machine_id: string; epoch: number; move_id: string | null; updated_at: number } | undefined;
+    const row = openGlobalDb().prepare(`SELECT machine_id, epoch, move_id, updated_at, state, destination FROM session_homes WHERE session_id=?`)
+      .get(sessionId) as { machine_id: string; epoch: number; move_id: string | null; updated_at: number;
+        state: string | null; destination: string | null } | undefined;
     if (!row) return null;
     if (row.machine_id === "") return "conflict";
     if (!isRoamUuid(row.machine_id)) return "unknown";
-    return { sessionId, machineId: row.machine_id, epoch: row.epoch, moveId: row.move_id, updatedAt: row.updated_at };
+    return { sessionId, machineId: row.machine_id, epoch: row.epoch, moveId: row.move_id, updatedAt: row.updated_at,
+      state: row.state, destination: row.destination };
   } catch (cause) {
     // An unavailable read is not an authorization decision. Roll back so the peer can retry.
     throw Object.assign(new Error("Roaming home lookup failed", { cause }), { retryable: true });
@@ -46,14 +50,16 @@ export function replicationHome(openGlobalDb: () => Db, sessionId: string): Repl
 export interface StoreAdapter extends StorePort {
   openStore: AgentPorts["openStore"];
   receipt(key: StoreKey, artifact: BatchArtifact): ApplyReceipt | null;
-  head(key: StoreKey): StoreBarrier;
   recoverCatalog(): void;
   origins(): ReadonlyMap<string, ReadonlySet<string>>;
   batchDirectories(): string[];
   close(): void;
 }
 export function createStorePort(config: RoamConfig, globalDb: Db, options: { allowUnassignedGlobal?: boolean; unmappedWorktree?: StoreKey; stagingRoot?: string; blockedStores?: readonly StoreKey[] } = {}): StoreAdapter {
-  if (Number(globalDb.pragma("user_version")) !== 14) throw new Error("Unsupported global store schema");
+  if (globalDb.pragma("user_version") === 14) migrate(globalDb, "global", { machineId: config.machineId, globalRoot: dirname(globalDb.raw.name) });
+  if (Number(globalDb.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported global store schema");
+  assertStartupUpgradeSafe(globalDb, SCHEMA_VERSION, config.machineId, "global");
+  assertPlannedStore(globalDb, "global", globalDb);
   const identity = globalDb.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null };
   if (identity.machine_id !== config.machineId || !(identity.store_key === "global" || options.allowUnassignedGlobal && identity.store_key === null))
     throw new Error("Global store identity does not match configuration");
@@ -74,7 +80,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
           if (!stat.isFile() || stat.isSymbolicLink() || !parent.isDirectory() || parent.isSymbolicLink() || realpathSync(file) !== file ||
               typeof process.getuid === "function" && (stat.uid !== process.getuid() || parent.uid !== process.getuid())) throw new Error("Unsafe registered store");
           candidate = openDbReadOnly(file);
-          if (!candidate || Number(candidate.pragma("user_version")) !== 14) continue;
+          if (!candidate || ![14, SCHEMA_VERSION].includes(Number(candidate.pragma("user_version")))) continue;
           const meta = candidate.prepare("SELECT store_key,machine_id FROM roam_meta WHERE id=1").get() as { store_key: StoreKey | null; machine_id: string };
           if (meta.store_key !== null && meta.machine_id === config.machineId) {
             storeScope(meta.store_key); registeredStores.set(meta.store_key, file);
@@ -92,6 +98,8 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
   const policy = createExportPolicy((_file, machineId) => ({ machineId, reference: "unavailable" }));
   function openStore(key: StoreKey) {
     const scope = storeScope(key);
+    assertStartupUpgradeSafe(globalDb, SCHEMA_VERSION, config.machineId, "global");
+    assertPlannedStore(globalDb, "global", globalDb);
     if (key === "global") return { db: globalDb, effects, policy };
     const { db, link, reused } = withStoreLinkFence(globalDb, () => {
       const link = readStoreLink(globalDb, key);
@@ -106,7 +114,11 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       if (cached && !use) { if (cached.db.raw.open) cached.db.close(); linkedHandles.delete(key); }
       const reused = use;
       try {
-        use = openLinkedStore(globalDb, link, file => reused ?? openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 }));
+        use = openLinkedStore(globalDb, link, file => reused ?? openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: SCHEMA_VERSION }));
+        if (Number(use.pragma("user_version")) === SCHEMA_VERSION) {
+          assertStartupUpgradeSafe(use, SCHEMA_VERSION, config.machineId, scope);
+          assertPlannedStore(globalDb, key, use);
+        } else assertStoreMayCreate(globalDb, key);
         return { db: use, link, reused: reused !== undefined };
       } catch (error) {
         if (use?.raw.open) use.close();
@@ -117,8 +129,9 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     if (link && !reused) {
       try {
         // Match Pi's open order: prove the link under the catalog fence, then
-        // migrate the worktree without blocking other catalog writers.
-        if (scope === "worktree") migrate(db, scope, { machineId: config.machineId, globalRoot: dirname(globalDb.raw.name) });
+        // migrate the store without blocking other catalog writers.
+        migrate(db, scope, { machineId: config.machineId, globalRoot: dirname(globalDb.raw.name) });
+        assertPlannedStore(globalDb, key, db);
         linkedHandles.set(key, { link, db });
       } catch (error) { db.close(); throw error; }
     }
@@ -136,20 +149,28 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     if (!file) {
       if (config.role !== "hub" && !(scope === "worktree" && key === options.unmappedWorktree)) throw new Error("Store has no local mapping");
       file = replicaPath(globalDb, key);
-      privateDirectory(dirname(file));
     }
+    const cached = handles.get(file);
+    if (cached) {
+      assertStartupUpgradeSafe(cached, SCHEMA_VERSION, config.machineId, scope);
+      assertPlannedStore(globalDb, key, cached);
+    }
+    if (!existsSync(file)) assertStoreMayCreate(globalDb, key);
     privateDirectory(dirname(file));
     for (const suffix of ["-wal", "-shm"]) if (existsSync(file + suffix) && lstatSync(file + suffix).isSymbolicLink()) throw new Error("Unsafe store sidecar");
     const policy = { canonical: true, unsafe: () => new Error("Unsafe store destination") };
     enforcePrivateSqliteMode(file, reserveSqliteFile(file, policy), policy);
-    let db = handles.get(file);
+    let db = cached;
     if (!db) {
-      db = openDb(file);
+      db = openDb(file, { fileMustExist: true });
       try {
+        if (Number(db.pragma("user_version")) === SCHEMA_VERSION) assertPlannedStore(globalDb, key, db);
+        else assertStoreMayCreate(globalDb, key);
         migrate(db, scope, { machineId: config.machineId, globalRoot: dirname(globalDb.raw.name) });
         const meta = db.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null };
         if (meta.machine_id !== config.machineId || meta.store_key !== null && meta.store_key !== key) throw new Error("Store identity does not match");
-        if (meta.store_key === null) db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+        if (meta.store_key === null) assignStoreKey(db, key);
+        assertPlannedStore(globalDb, key, db);
         handles.set(file, db);
       } catch (error) { db.close(); throw error; }
     }
@@ -291,7 +312,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
         let db: Db | undefined;
         try {
           db = openRoamStoreReadOnly(globalDb, key);
-          if (!db || Number(db.pragma("user_version")) !== 14) continue;
+          if (!db || Number(db.pragma("user_version")) !== SCHEMA_VERSION) continue;
           const meta = db.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
           if (meta?.machine_id === config.machineId && meta.store_key === key) catalogReplica(globalDb, key, db);
         } catch { /* Retry unavailable stores at the next scan. */ }
@@ -331,7 +352,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
           let db: Db | undefined;
           try {
             db = openRoamPathReadOnly(db_path);
-            if (db && Number(db.pragma("user_version")) === 14) {
+            if (db && Number(db.pragma("user_version")) === SCHEMA_VERSION) {
               const meta = db.prepare("SELECT store_key AS key FROM roam_meta WHERE machine_id=?").get(config.machineId) as { key: string | null } | undefined;
               if (meta && (meta.key === null || !linkedKeys.has(meta.key))) inspectLocal(db);
             }

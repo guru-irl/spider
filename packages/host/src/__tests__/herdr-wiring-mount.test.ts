@@ -125,7 +125,7 @@ it.each(['explicit', 'standard'] as const)('starts the production session feed f
     for (const callback of hooks.get('session_start') ?? []) await callback({ reason: 'startup' }, ctx);
     const feedPath = join(config.globalRoot, 'herdr/sessions', h.owner!.sessionId, 'session.json');
     expect(existsSync(feedPath)).toBe(true);
-    expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ sessionId: h.owner!.sessionId, version: 1, ipc: { version: 1, sessionId: h.owner!.sessionId } });
+    expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ sessionId: h.owner!.sessionId, version: 2, ledger: { ready: true }, ipc: { version: 1, sessionId: h.owner!.sessionId } });
     ctx.ui.notify = (message: string) => { notifications.push(message); };
     for (const idle of [false, true]) {
       ctx.isIdle = () => idle;
@@ -229,8 +229,8 @@ it('composed host calls real transcript and command ports without editor input',
     await writeFile(join(dir, run.id + '.jsonl'), JSON.stringify({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'observed text\n' }] } }) + '\n');
     const subscription = await f.ipc!.subscribeRun(run.id as never, null, frame => frames.push(frame));
     await vi.waitFor(() => expect(JSON.stringify(frames)).toContain('observed text'), { timeout: 3000 });
-    for (const view of ['agents', 'todos', 'usage', 'memory', 'triggers'] as const) expect(await f.ipc!.openView(view)).toMatchObject({ ok: true, op: 'openView' });
-    expect(f.opened).toEqual(['agents', 'todos', 'usage', 'memory', 'triggers']);
+    for (const view of ['agents', 'ledger', 'usage', 'memory', 'triggers'] as const) expect(await f.ipc!.openView(view)).toMatchObject({ ok: true, op: 'openView' });
+    expect(f.opened).toEqual(['agents', 'ledger', 'usage', 'memory', 'triggers']);
     // Observe the real terminal's status writes so the ping follows the refresh.
     let terminalStatus = f.terminal.programStatus;
     type Status = { state: string; message?: string };

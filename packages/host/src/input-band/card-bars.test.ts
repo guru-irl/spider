@@ -247,7 +247,7 @@ describe("solid tool title pills", () => {
   });
 
   it("does not add a gap to a header-only card", () => {
-    const card = tool("spider", { action: "todo", op: "list" });
+    const card = tool("spider", { action: "ledger", op: "list", state: "active" });
     const rows = card.render(64).map(row => stripTerminalSequences(row).trimEnd());
     const header = rows.findIndex(row => row.includes("spider"));
     expect(rows[header + 1]).toBe(`▘${"▀".repeat(63)}`);
@@ -373,7 +373,7 @@ describe("transcript card bars", () => {
     const branch = new BranchSummaryMessageComponent({ role: "branchSummary", fromId: "old", summary: "Summary", timestamp: 0 });
     const skill = new SkillInvocationMessageComponent({ name: "review", location: "/project", content: "Review", userMessage: undefined });
     for (const card of [notice, branch, skill, renderCommandOutput({ content: "Output" }, {}, theme, "text"),
-      renderOrganismEntry({ data: { status: "failed", memoryStaged: 0, skillsStaged: 0, todosAdded: 0, errors: [], modelCalls: 0, startedAt: 0, finishedAt: 0 } }, {}, theme, "text")]) {
+      renderOrganismEntry({ data: { status: "failed", memoryStaged: 0, skillsStaged: 0, errors: [], modelCalls: 0, startedAt: 0, finishedAt: 0 } }, {}, theme, "text")]) {
       check(card.render(64), "dim");
     }
   });

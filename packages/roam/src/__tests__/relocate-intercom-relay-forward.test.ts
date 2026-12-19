@@ -8,7 +8,7 @@ import { pollNegotiatedBroker } from "@spider/intercom/broker/roam-relay-client"
 import { join } from "node:path";
 import { openJournal } from "../journal";
 import { revokeMachine } from "../revocation";
-import { openDb, openDbAt } from "@spider/db-core";
+import { migrate, openDb } from "@spider/db-core";
 import { IntercomClient } from "@spider/intercom/broker/client";
 import { requestV0Broker } from "@spider/intercom/broker/roam-v0-client";
 import { decodeRelayPollReply, RELAY_PROTOCOL_VERSION, type RelaySubmit } from "@spider/intercom/relay-protocol";
@@ -64,9 +64,10 @@ function configure(m: Machine, routes: object) {
   writeFileSync(join(m.root, "roam", "intercom-v0.json"), JSON.stringify({ version: 2, sendTo: [], acceptFrom: [], ...routes }), { mode: 0o600 });
 }
 function writeHome(m: Machine, sessionId: string, owner: Machine, epoch: number, state = "running") {
-  const db = openDbAt(join(m.root, "spider.db"), "global");
+  const db = openDb(join(m.root, "spider.db"));
   try {
-    db.prepare("UPDATE roam_meta SET machine_id=?,store_key='global' WHERE id=1").run(m.id);
+    migrate(db, "global", { machineId: m.id, globalRoot: m.root });
+    db.prepare("UPDATE roam_meta SET store_key='global' WHERE id=1").run();
     db.prepare(`INSERT INTO session_homes (session_id,machine_id,epoch,updated_at,state,destination,move_id) VALUES (?,?,?,1,?,?,?)
       ON CONFLICT(session_id) DO UPDATE SET machine_id=excluded.machine_id, epoch=excluded.epoch,
         state=excluded.state, destination=excluded.destination, move_id=excluded.move_id`)

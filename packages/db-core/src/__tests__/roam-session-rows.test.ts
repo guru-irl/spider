@@ -8,7 +8,7 @@ import { applyBatch, readPeerRowSkips } from "../roam/apply";
 import { batchRecord, parseRoamJson, validateBatch, writePrivateBatch } from "../roam/codec";
 import { createReplicaEffects } from "../roam/effects";
 import { ensureScopedStartupIndex, exportBatch, exportBulkRows, exportScopedExchange } from "../roam/export";
-import * as generated from "../roam/generated";
+import * as generated from "../roam/generated-v15";
 import { validateRoamLayout } from "../roam/layout";
 import { readLocal } from "../roam/local-state";
 import { validateScopedFrame } from "../roam/scoped-codec";
@@ -53,7 +53,7 @@ type SessionRow = keyof typeof bodies;
 
 function record(entity: SessionRow): RecordChange {
   return { seq: 1, entity, rowKey: bodies[entity].roam_key, changeId: `put-${entity}`, op: "put", body: { ...bodies[entity] },
-    clock: { ms: 1000, count: 0, machine: HUB, stream: HUB_STREAM }, writerEpoch: 1, writerSession: SESSION, schema: 14 };
+    clock: { ms: 1000, count: 0, machine: HUB, stream: HUB_STREAM }, writerEpoch: 1, writerSession: SESSION, schema: 15 };
 }
 
 function insertDecision(db: Db, seen = 0): void {
@@ -79,9 +79,9 @@ function insertSession(fixture: ReplicaFixture): void {
   fixture.db.prepare("INSERT INTO sessions(id, started_at) VALUES (?,1)").run(SESSION);
 }
 function installGroup(db: Db): void {
-  expect(generated.GENERATED_SESSION_ROW_TRIGGERS).toBeDefined();
+  expect(generated.GENERATED_V15_SESSION_ROW_TRIGGERS).toBeDefined();
   db.raw.transaction(() => {
-    for (const trigger of generated.GENERATED_SESSION_ROW_TRIGGERS) db.exec(trigger.sql);
+    for (const trigger of generated.GENERATED_V15_SESSION_ROW_TRIGGERS) db.exec(trigger.sql);
   }).immediate();
 }
 function rowTriggers(db: Db): unknown[] {
@@ -116,7 +116,7 @@ async function accept(dest: ReplicaFixture, artifact: BatchArtifact, applyOption
   expect(applyBatch(dest.db, batch, applyOptions)).toMatchObject({ through: artifact.header.through, sha256: artifact.sha256 });
 }
 
-it.each(["decisions", "status_reports", "status_pull_requests"] as const)("decodes a schema 14 %s projection", entity => {
+it.each(["decisions", "status_reports", "status_pull_requests"] as const)("decodes a schema 15 %s projection", entity => {
   const original = record(entity);
   expect(batchRecord(parseRoamJson(JSON.stringify(original)), STORE)).toEqual(original);
 });
@@ -184,7 +184,7 @@ it("adds deterministic keys to populated pre-O schema 14 without recapturing row
   const before = ledger(db);
   expect(validateRoamLayout(db, "worktree", "inspect").captureSafe).toBe(true);
   migrate(db, "worktree", { machineId: HUB, globalRoot: fixture.root });
-  expect(db.pragma("user_version")).toBe(14);
+  expect(db.pragma("user_version")).toBe(15);
   expect(db.prepare("SELECT roam_key, seen_revision FROM decisions").get()).toEqual({ roam_key: "session-a/1", seen_revision: 1 });
   expect(db.prepare("SELECT roam_key, report_json FROM status_reports").get()).toEqual({ roam_key: "session-a/2", report_json: report.report_json });
   expect(db.prepare("SELECT roam_key, title FROM status_pull_requests").get()).toEqual({ roam_key: "session-a/github:example/repo/42", title: "Local title" });
@@ -367,11 +367,11 @@ const fromBox = { ...options, sessionHome: () => boxHome };
 const afterReturn = { ...options, sessionHome: () => ({ ...boxHome, machineId: HUB, epoch: 2 }) };
 
 function boxPut(entity: SessionRow, seq: number, body: JsonObject & { roam_key: string } = bodies[entity]): RecordChange {
-  return { ...record(entity), seq, rowKey: body.roam_key, body, changeId: `box-put-${seq}`,
+  return { ...record(entity), op: "put" as const, seq, rowKey: body.roam_key, body, changeId: `box-put-${seq}`,
     clock: { ms: NOW, count: seq, machine: BOX, stream: BOX_STREAM } };
 }
 function boxBatch(hub: ReplicaFixture, row: RecordChange): BatchArtifact {
-  const header = { protocol: 1, schema: 14, senderMachine: BOX, senderStream: BOX_STREAM, storeKey: STORE,
+  const header = { protocol: 1, schema: 15, senderMachine: BOX, senderStream: BOX_STREAM, storeKey: STORE,
     after: row.seq - 1, through: row.seq, count: 1, batchId: `box-batch-${row.seq}` } as const;
   const bytes = Buffer.from(`${JSON.stringify(header)}\n${JSON.stringify(row)}\n`);
   return { header, file: writePrivateBatch(hub.root, bytes), byteLength: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
@@ -421,7 +421,7 @@ function relayedDecision(box: ReplicaFixture): { batch: BatchArtifact; owner: Re
   const owner = { ...boxPut("decisions", 1, { ...decision, number: 2, roam_key: "session-a/2", state: "answered",
     answer_json: answer, answer_seq: 1, answered_at: 3, delivered_at: 4 }),
     clock: { ms: NOW, count: 1, machine: THIRD, stream: BOX_STREAM } };
-  const header = { protocol: 1, schema: 14, senderMachine: HUB, senderStream: HUB_STREAM, storeKey: STORE,
+  const header = { protocol: 1, schema: 15, senderMachine: HUB, senderStream: HUB_STREAM, storeKey: STORE,
     after: 0, through: 1, count: 1, batchId: "relayed-decision" } as const;
   const bytes = Buffer.from(`${JSON.stringify(header)}\n${JSON.stringify(owner)}\n`);
   const file = join(box.root, "relayed-decision.ndjson");

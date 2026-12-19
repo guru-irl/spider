@@ -9,7 +9,7 @@ const bundle: DigestBundle = {
   runs: [],
   runEvents: [],
   events: [],
-  todos: [],
+  completedWork: [],
   transcript: [
     { role: "user", content: "refactor the auth module" },
     { role: "assistant", content: "done" },
@@ -25,7 +25,7 @@ describe("consolidationPass", () => {
     expect(r.summary).toBe("Refactored the auth module.");
     expect(r.selfName).toBe("auth-refactor");
     expect(r.memory).toEqual([]);
-    expect(r.todos).toEqual([]);
+    expect(r).not.toHaveProperty("todos");
     expect(r.skills).toEqual([]);
   });
 
@@ -40,6 +40,6 @@ describe("consolidationPass", () => {
   it("short-circuits on empty transcript and no runs", async () => {
     const emptyBundle: DigestBundle = { ...bundle, transcript: [], runs: [] };
     const r = await consolidationPass(emptyBundle, model({ summary: "x", selfName: "y" }));
-    expect(r).toEqual({ memory: [], todos: [], skills: [] });
+    expect(r).toEqual({ memory: [], skills: [] });
   });
 });

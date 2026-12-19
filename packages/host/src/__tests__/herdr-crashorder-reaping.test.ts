@@ -13,7 +13,7 @@ import * as monitorModule from '@spider/herdr/jobs/monitor';
 import * as consoleModule from '@spider/herdr/remote/console';
 import * as viewerModule from '@spider/herdr/viewers/register';
 import { processStartIdentity } from '../../../herdr/src/jobs/handoff.js';
-import { openDbAt } from '@spider/db-core';
+import { installLedgerSchema, openDbAt, installLedgerReviewSchema } from '@spider/db-core';
 import { scratchDbPath } from '@spider/db-core/testutil';
 import { RunStore } from '../../../subagents/src/run-store.js';
 import { createHerdrHarness, type HerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
@@ -66,12 +66,15 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', wrap?: (client: HcClient) =
   const dbPath = scratchDbPath('fx4-console-runs'), globalPath = scratchDbPath('fx4-console-global');
   const db = openDbAt(dbPath, 'worktree'), globalDb = openDbAt(globalPath, 'global'), store = new RunStore(db);
   cleanups.push(async () => { db.close(); globalDb.close(); });
+  installLedgerSchema(db); installLedgerReviewSchema(db);
+  db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+  db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(h.owner!.sessionId, Date.now());
   const hooks = new Map<string, Set<Function>>(), errors: unknown[] = [], notices: monitorModule.JobNotice[] = [];
   const pi = { getSessionName: () => undefined, on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, registerTool() {}, registerShortcut() {}, sendMessage(notice: monitorModule.JobNotice) { notices.push(notice); } };
   const ctx = { cwd: h.directories.local, mode: 'rpc', hasUI: false, ui: { notify() {}, setStatus() {} }, sessionManager: { getSessionId: () => h.owner!.sessionId, getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
   if (wrap) { const original = hcModule.createHcClient; vi.spyOn(hcModule, 'createHcClient').mockImplementation(options => wrap(original(options)) as ReturnType<typeof hcModule.createHcClient>); }
   const mount = mountHerdr(pi as never, { packageRoot, actionContext: () => ({ db, globalDb, sessionId: h.owner!.sessionId, pi }), reportError: error => errors.push(error),
-    views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+    views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
   });
   const emit = async (name: string, event: object) => { for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx); };

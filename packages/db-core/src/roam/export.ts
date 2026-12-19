@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from "../schema-version";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, openSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -5,18 +6,23 @@ import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { SESSION_ROW_ENTITIES } from "../session-row-keys";
-import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch } from "./codec";
+import {
+  assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch,
+} from "./codec";
 import { HARD_BULK_BYTES, HARD_BULK_ROWS, HARD_BULK_APPLY_ROWS } from "./bulk-codec";
-import { sessionRowsActive } from "./layout";
+import { isLedgerEntity } from "./ledger-codec";
+import { LEDGER_ENTITIES } from "./ledger-descriptors";
+import { inspectRoamLayoutV15 } from "./ledger-layout";
 import { readLocal, writeLocal } from "./local-state";
 import { isMemoryReplay, MEMORY_REPLAY_PREFIX } from "./memory-replay";
 import { peerRowSkip } from "./row-authority";
 import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit, scopedRowLimit } from "./scoped-codec";
 import {
-  portableEnvelope, readScopedStoreIdentity, scopedChangeDigest, scopedHomeDigest, scopedParentRun, scopedRunRoots, type ScopedLedgerRow,
+  portableEnvelope, readScopedStoreIdentity, scopedChangeDigest,
+  scopedHomeDigest, scopedParentRun, scopedRunRoots, type ScopedLedgerRow,
 } from "./scoped-prefix";
 import type { ScopedFrame, ScopedIntent, ScopedParent, ScopedStream } from "./scoped-types";
-import type { BatchArtifact, BatchHeader, ExportPolicy, RecordChange, StoreKey } from "./types";
+import type { BatchArtifact, BatchHeader, ExportPolicy, RecordChange, StoredRecord, StoreKey } from "./types";
 
 interface Meta { machine_id: string; stream_id: string; store_key: StoreKey | null; roamable: number; problem: string | null }
 interface ChangeRow extends ScopedLedgerRow { wire_json: string | null; run_origin: string | null }
@@ -30,10 +36,10 @@ function changeRows(db: Db, storeKey: StoreKey, where: string) {
 }
 
 function project(row: ChangeRow, store: ScopedStream, policy: ExportPolicy): { record: RecordChange; cache: string | null } {
-  const record = portableEnvelope(row);
-  assertRecordChange(record, store.storeKey);
-  if (row.op === "put" && row.wire_json === null && row.origin_machine === store.machineId && row.origin_stream === store.stream) {
-    const original = record.body!;
+  const record = portableEnvelope(row, store.storeKey);
+  if (record.schema !== SCHEMA_VERSION) throw new Error("Historical roaming changes require a pre-upgrade sync");
+  if (!isLedgerEntity(record.entity) && record.body && row.wire_json === null && row.origin_machine === store.machineId && row.origin_stream === store.stream) {
+    const original = record.body;
     const origin = record.entity === "sessions" || record.entity === "runs"
       ? original.origin_machine : row.run_origin ?? record.clock.machine;
     if (!isRoamUuid(origin)) throw new Error("Invalid roaming row origin");
@@ -62,11 +68,17 @@ function headAtCursor(db: Db, after: number): number {
   return max;
 }
 
+function requireCurrentSource(db: Db): void {
+  const version = db.pragma("user_version");
+  if (version !== SCHEMA_VERSION) throw new Error(`Roaming export requires schema ${SCHEMA_VERSION}, found schema ${version}`);
+}
+
 /** Re-publish the box's current winners already past the hub's cursor. The
  * alias adds a delivery position, not a new clock or a new logical edit. */
 export function enqueueMemoryReplay(db: Db, after: number): void {
   const metadata = db.prepare("SELECT machine_id, stream_id, store_key, roamable, problem FROM roam_meta WHERE id = 1");
   const readMeta = () => {
+    requireCurrentSource(db);
     const meta = metadata.get() as Meta;
     if (!meta.store_key || meta.roamable !== 1 || meta.problem !== null) throw new Error("Roaming store is not ready for export");
     const scope = storeScope(meta.store_key);
@@ -83,7 +95,7 @@ export function enqueueMemoryReplay(db: Db, after: number): void {
       (change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
        writer_session, writer_epoch, schema_version, body_json, wire_json)
       SELECT ? || c.change_id, c.entity, c.row_key, c.op, c.hlc_ms, c.hlc_count, c.origin_machine, c.origin_stream,
-        c.writer_session, c.writer_epoch, c.schema_version, c.body_json, c.wire_json
+        c.writer_session, c.writer_epoch, ${SCHEMA_VERSION}, c.body_json, c.wire_json
       FROM roam_versions v JOIN roam_changes c ON c.change_id = v.change_id
       WHERE v.entity = ? AND c.origin_machine = ? AND c.seq <= ? AND substr(c.change_id, 1, ?) <> ?
         AND NOT EXISTS (SELECT 1 FROM roam_changes r WHERE r.change_id = ? || c.change_id)
@@ -102,21 +114,30 @@ function assertExportPosition(db: Db, request: ExportPosition, policy: ExportPol
   if (db.raw.inTransaction) throw new Error("Cannot export from an open transaction");
   if (!db.raw.name || db.raw.name === ":memory:") throw new Error("Roaming export requires a file-backed store");
 }
-function openExport(db: Db, request: ExportPosition) {
+function openExport(db: Db, request: ExportPosition): {
+  head: number; sender: ScopedStream; header: BatchHeader;
+} {
+  requireCurrentSource(db);
   const meta = db.prepare("SELECT machine_id, stream_id, store_key, roamable, problem FROM roam_meta WHERE id = 1").get() as Meta | undefined;
   if (!meta || meta.store_key === null || meta.roamable !== 1 || meta.problem !== null) throw new Error("Roaming store is not ready for export");
+  if (!inspectRoamLayoutV15(db, storeScope(meta.store_key)).captureSafe) throw new Error("Unsafe roaming layout");
+  if (!db.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND importing=0").get()) throw new Error("Cannot export during import");
   const head = headAtCursor(db, request.after);
   const sender = { storeKey: meta.store_key, machineId: meta.machine_id, stream: meta.stream_id };
   const header: BatchHeader = {
-    protocol: 1, schema: 14, batchId: request.batchId, senderMachine: meta.machine_id, senderStream: meta.stream_id,
+    protocol: 1, schema: SCHEMA_VERSION, batchId: request.batchId, senderMachine: meta.machine_id, senderStream: meta.stream_id,
     storeKey: meta.store_key, after: request.after, through: request.after, count: 0,
   };
   assertBatchHeader(header);
   if (encodedHeader(header).length > HARD_BATCH_BYTES) throw new Error("Roaming batch header exceeds the hard limit");
   return { head, sender, header };
 }
-function encodedChange(row: ChangeRow, header: BatchHeader, sender: ScopedStream, policy: ExportPolicy, relayRefs?: true) {
-  const { record, cache } = relayRefs === true && peerRowSkip(sender.machineId, row.origin_machine, row.entity) === "relayed"
+function encodedChange(row: ChangeRow, header: BatchHeader, sender: ScopedStream, policy: ExportPolicy,
+  relayRefs?: true) {
+  if (row.entity === "todos" || row.schema_version !== header.schema) throw new Error("Historical roaming changes require a pre-upgrade sync");
+  const relay = relayRefs === true && (isLedgerEntity(row.entity) ? sender.machineId !== row.origin_machine
+    : peerRowSkip(sender.machineId, row.origin_machine, row.entity) === "relayed");
+  const { record, cache } = relay
     ? { record: { seq: row.seq, relayedChangeId: row.change_id }, cache: null }
     : project(row, sender, policy);
   const line = Buffer.from(`${JSON.stringify(record)}\n`);
@@ -175,7 +196,10 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
   const { cutoffBytes, maxBytes } = request;
   if (!Number.isSafeInteger(cutoffBytes) || cutoffBytes < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > HARD_BULK_BYTES)
     throw new Error("Invalid roaming bulk export limits");
-  if (cutoffBytes >= maxBytes) return null;
+  if (cutoffBytes >= maxBytes) {
+    requireCurrentSource(db);
+    return null;
+  }
   // Ledger rows are append-only. Later writers may add rows, but not to this prefix.
   const { sender, header, end, headerBytes } = db.raw.transaction(() => {
     const { head, sender, header } = openExport(db, request);
@@ -185,6 +209,8 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
   const statement = changeRows(db, sender.storeKey, "seq > ? AND seq <= ?");
   let through = header.after, recordBytes = 0, memoryReplay = false;
   const step = db.raw.transaction(() => {
+    // Each chunk starts a new snapshot after yielding to other writers.
+    requireCurrentSource(db);
     const lines: Buffer[] = [], caches = new Map<number, string>();
     let last = through, bytes = 0, capped = false, includesReplay = false;
     for (const row of statement.iterate(through, end) as IterableIterator<ChangeRow>) {
@@ -244,7 +270,7 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
 }
 
 function parentProofs(db: Db, intent: ScopedIntent, records: readonly RecordChange[],
-  projectRow: (row: ChangeRow) => RecordChange, reserveBytes: (value: unknown) => void): ScopedParent[] {
+  projectRow: (row: ChangeRow) => StoredRecord, reserveBytes: (value: unknown) => void): ScopedParent[] {
   const selected = new Map(records.map(record => [record.changeId, record]));
   const lookup = db.prepare(`SELECT c.*, coalesce(c.wire_json, c.body_json) AS portable_json, NULL AS run_origin
     FROM roam_versions v JOIN roam_changes c ON c.change_id = v.change_id
@@ -279,22 +305,23 @@ function parentProofs(db: Db, intent: ScopedIntent, records: readonly RecordChan
   return parents;
 }
 
-const STARTUP_ENTITIES = ["sessions", "runs", "todos"];
-function worktreeFilter(entities: readonly string[], optionalActive: boolean): string {
-  const names = optionalActive ? [...entities, ...SESSION_ROW_ENTITIES] : entities;
+const STARTUP_ENTITIES = ["sessions", "runs", "run_events", ...LEDGER_ENTITIES];
+function worktreeFilter(optionalActive: boolean): string {
+  const names = [...STARTUP_ENTITIES, ...(optionalActive ? SESSION_ROW_ENTITIES : [])];
   return `entity IN ('${names.join("', '")}')`;
 }
 
 function startupIndex(optionalActive: boolean) {
-  // An index with the old name would retain its old partial predicate.
-  return { name: optionalActive ? "idx_roam_changes_startup_session_rows" : "idx_roam_changes_startup_session",
-    predicate: worktreeFilter(STARTUP_ENTITIES, optionalActive) };
+  const base = optionalActive ? "idx_roam_changes_startup_session_rows" : "idx_roam_changes_startup_session";
+  return { name: `${base}_ledger_v15`, predicate: worktreeFilter(optionalActive) };
 }
 
-/** Prepare existing worktree stores before stopping the owner. */
 export function ensureScopedStartupIndex(db: Db): void {
-  const { name, predicate } = startupIndex(sessionRowsActive(db));
-  db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON roam_changes(writer_session, seq) WHERE ${predicate}`);
+  db.raw.transaction(() => {
+    requireCurrentSource(db);
+    const { name, predicate } = startupIndex(inspectRoamLayoutV15(db, "worktree").sessionRowsActive);
+    db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON roam_changes(writer_session, seq) WHERE ${predicate}`);
+  }).immediate();
 }
 
 function startupChangeRows(db: Db, worktree: boolean, optionalActive: boolean) {
@@ -302,7 +329,9 @@ function startupChangeRows(db: Db, worktree: boolean, optionalActive: boolean) {
   // sorting every memory change before the bounded iterator gets a row.
   const { name, predicate } = startupIndex(optionalActive);
   const access = worktree ? `INDEXED BY ${name}` : "NOT INDEXED";
-  const filter = worktree ? `${predicate} AND writer_session = ?` : "entity = 'memory'";
+  const filter = worktree ? `${predicate} AND writer_session = ? AND (entity <> 'run_events' OR EXISTS (
+    SELECT 1 FROM ledger_events e WHERE e.session_id=roam_changes.writer_session
+      AND e.source_event_id='run-event:' || roam_changes.row_key AND e.phase IN ('result','blocker')))` : "entity = 'memory'";
   return db.prepare(`SELECT seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
     writer_session, writer_epoch, schema_version, wire_json, coalesce(wire_json, body_json) AS portable_json,
     NULL AS run_origin FROM roam_changes ${access} WHERE seq > ? AND seq <= ? AND ${filter} ORDER BY seq`);
@@ -323,13 +352,18 @@ export function exportScopedExchange(db: Db, intent: ScopedIntent, policy: Expor
         (cut !== 0 && !db.prepare("SELECT 1 FROM roam_changes WHERE seq = ?").get(cut))))
       throw new Error("Scoped cut is not in the ledger");
     const home = "entity = 'session_homes' AND row_key = ? AND origin_machine = ?";
-    const optionalActive = role === "worktree" && sessionRowsActive(db);
-    const filter = role === "worktree" ? `${worktreeFilter([...STARTUP_ENTITIES, "run_events"], optionalActive)} AND writer_session = ?`
+    if (db.prepare("SELECT count(*) FROM roam_changes WHERE seq BETWEEN 1 AND ?").pluck().get(cut) !== cut)
+      throw new Error("Roaming change sequence has a gap");
+    const layout = inspectRoamLayoutV15(db, storeScope(sender.storeKey));
+    if (!layout.captureSafe) throw new Error("Unsafe roaming layout");
+    const optionalActive = role === "worktree" && layout.sessionRowsActive;
+    const filter = role === "worktree" ? `${worktreeFilter(optionalActive)} AND writer_session = ?`
       : role === "outward-repo" ? "entity = 'memory'"
       : role === "home" ? home : `(${home}) OR entity = 'global_memory'`;
     const params = role === "worktree" ? [sessionId] : role === "outward-repo" ? [] : [sessionId, hubMachine];
     const caches = new Map<number, string>();
-    const projectRow = (row: ChangeRow): RecordChange => {
+    const projectRow = (row: ChangeRow): StoredRecord => {
+      if (row.schema_version === 14) return portableEnvelope(row, sender.storeKey);
       const { record, cache } = project(row, sender, policy);
       if (cache !== null) caches.set(row.seq, cache);
       return record;
@@ -346,6 +380,7 @@ export function exportScopedExchange(db: Db, intent: ScopedIntent, policy: Expor
     const delta = statement.iterate(after, cut, ...params) as IterableIterator<ChangeRow>;
     for (const row of delta) {
       const record = projectRow(row);
+      if (record.schema !== SCHEMA_VERSION) throw new Error("Historical roaming changes require a pre-upgrade sync");
       reserveBytes(record);
       records.push(record);
     }
@@ -354,7 +389,8 @@ export function exportScopedExchange(db: Db, intent: ScopedIntent, policy: Expor
       for (const row of prefix) yield projectRow(row);
     })()) : null;
     const parents = role === "worktree" ? parentProofs(db, intent, records, projectRow, reserveBytes) : [];
-    const frame = encodeScopedFrame({ version: 1, schema: 14, intent, cut, count: records.length, prefix: { home: homePrefix, parents } }, records, maxBytes);
+    const frame = encodeScopedFrame({ version: 1, schema: SCHEMA_VERSION, intent, cut, count: records.length,
+      prefix: { home: homePrefix, parents } }, records, maxBytes);
     flushWireCache(db, caches);
     return frame;
   }).immediate();

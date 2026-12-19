@@ -1,3 +1,4 @@
+import { dispatchPeers } from "./peer-policy";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@spider/db-core";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
@@ -64,7 +65,7 @@ export function createMoveControlHandler(input: { config: RoamConfig; globalDb: 
     }
     const home = sessionHome(globalDb, sessionId);
     if (!home || home === "unknown") return refused(1, "participant-home-unavailable");
-    const peer = config.peers.find(peer => peer.machineId === home.machineId);
+    const peer = dispatchPeers(config).find(peer => peer.machineId === home.machineId);
     if (!peer) return refused(1, "participant-home-not-enrolled");
     const operation: Operation = { id: randomUUID(), kind: `session-${request.op}`, machineId: home.machineId, expectedEpoch: home.epoch, args: { sourceMachine: config.machineId, sessionId } };
     const bytes = await transport.exec(await transport.resolve(peer), ["roam", "agent", JSON.stringify(operation)], { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes });

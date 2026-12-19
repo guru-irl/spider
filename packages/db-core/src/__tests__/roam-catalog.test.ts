@@ -33,7 +33,7 @@ it("publishes one proved locator per key, including on an existing v14 catalog",
   expect(core.readStoreLink(db, worktreeKey)).toEqual(native);
   expect(() => core.linkVerifiedStore(db, replica)).toThrow(/store link conflict/i);
   expect(core.verifyStoreLink(db, worktreeKey)).toEqual(native);
-  expect(db.pragma("user_version")).toBe(14);
+  expect(db.pragma("user_version")).toBe(15);
   expect(db.prepare("SELECT * FROM roam_changes").all()).toEqual([]);
 });
 
@@ -207,7 +207,7 @@ it("hub reads box-created session without a checkout", () => {
   try {
     source.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(key);
     source.prepare("INSERT INTO sessions(id, started_at, origin_machine) VALUES (?, ?, ?)").run("remote-session", 1, remote);
-    source.prepare("INSERT INTO todos(session_id, seq, text, done, created_at) VALUES (?, 1, ?, 0, 1)").run("remote-session", "remote todo");
+    source.prepare("INSERT INTO runs(session_id, id, task, agent, status) VALUES (?, 'remote', ?, 'worker', 'done')").run("remote-session", "remote task");
     global.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?, ?, 2, NULL, 3)").run("remote-session", remote);
     catalogReplica(global.db, key, source);
     const before = global.db.prepare("SELECT total_changes() AS n").get();
@@ -215,7 +215,7 @@ it("hub reads box-created session without a checkout", () => {
     expect(resolved?.storeKey).toBe(key);
     expect(resolved?.home).toEqual({ sessionId: "remote-session", machineId: remote, epoch: 2, moveId: null, updatedAt: 3 });
     expect(resolved?.db.raw.readonly).toBe(true);
-    expect(resolved?.db.prepare("SELECT text FROM todos WHERE session_id = ?").all("remote-session")).toEqual([{ text: "remote todo" }]);
+    expect(resolved?.db.prepare("SELECT task FROM runs WHERE session_id = ?").all("remote-session")).toEqual([{ task: "remote task" }]);
     expect(global.db.prepare("SELECT total_changes() AS n").get()).toEqual(before);
     resolved?.db.close();
     global.db.prepare("UPDATE session_homes SET machine_id = ?, epoch = 3, updated_at = 4 WHERE session_id = 'remote-session'").run(local);

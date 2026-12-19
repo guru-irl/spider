@@ -146,7 +146,7 @@ declare namespace Fixed {
     snapshot(owner: Owner): Promise<SessionFeed>;
     subscribe(listener: () => void): () => void;
   }
-  export type ViewName = "agents" | "todos" | "usage" | "memory" | "triggers";
+  export type ViewName = "agents" | "ledger" | "usage" | "memory" | "triggers";
   export type HerdrViews = Readonly<Record<ViewName,
     (ctx: ExtensionContext) => Promise<void>>>;
 }

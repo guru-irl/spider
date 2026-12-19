@@ -34,7 +34,7 @@ it.each([
   { kind: "mapped worktree with another pathname", label: "project fixture", version: 9, severity: "block", registered: true },
   { kind: "registration with a relative link", label: "project fixture", version: 9, severity: "block", registered: true },
   { kind: "global store", label: "global", version: 13, severity: "block", registered: false },
-  { kind: "future unlinked worktree", label: "project fixture", version: 15, severity: "block", registered: true },
+  { kind: "future unlinked worktree", label: "project fixture", version: 16, severity: "block", registered: true },
 ])("doctor reports $kind schema $version as a $severity", async ({ kind, label, version, severity, registered }) => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-doctor-stores")), "roam-doctor-stores-"));
   onTestFinished(() => { gitAnswers.clear(); vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { force: true, recursive: true }); });
@@ -102,7 +102,7 @@ it.each([
   expect(result).toMatchObject({ code: severity === "block" ? 1 : 0,
     report: { reason: severity === "block" ? "doctor-blocked" : "doctor-complete" } });
   expect(result.report.value.diagnostics).toContainEqual({ severity, repairCommand: null,
-    reason: `${label}: core schema ${version} is ${version > 14 ? "newer than" : "older than"} this build's schema 14.` });
+    reason: `${label}: core schema ${version} is ${version > 15 ? "newer than" : "older than"} this build's schema 15.` });
   if (registered) {
     const status = await invoke("status");
     expect(status.code).toBe(0);

@@ -1,12 +1,17 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { bindSession, openDb, openDbAt, paths, setGlobalDbPathForTests, writeRoamMachineRole, type Db } from "@spider/db-core";
+import { bindSession, migrate, openDb, openDbAt, paths, setGlobalDbPathForTests, writeRoamMachineRole, type Db } from "@spider/db-core";
 import * as dbCore from "@spider/db-core";
 import * as nativePaths from "../../../db-core/src/native-paths";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { applyBatch } from "@spider/db-core/roam/apply";
+import { validateBatch } from "@spider/db-core/roam/codec";
+import { createReplicaEffects } from "@spider/db-core/roam/effects";
+import { exportBatch } from "@spider/db-core/roam/export";
 import { createRunningIntentAuthority, seedNewParticipant } from "@spider/roam/session-control";
 import { ensurePrivateStoreLink, mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { associateFolder } from "@spider/db-core/roam/store-links";
@@ -37,7 +42,7 @@ afterEach(() => {
   if (root) rmSync(root, { recursive: true, force: true });
   root = "";
 });
-function fixture({ git = true } = {}) {
+function fixture({ git = true, machineId }: { git?: boolean; machineId?: string } = {}) {
   const base = resolve(".spider/scratch/roam-admission-ports");
   mkdirSync(base, { recursive: true }); root = mkdtempSync(join(base, "case-"));
   const globalRoot = join(root, "global"), cwd = join(root, "current"), bound = join(root, "bound");
@@ -48,6 +53,10 @@ function fixture({ git = true } = {}) {
   }
   vi.stubEnv("GIT_CEILING_DIRECTORIES", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", globalRoot);
   paths.globalRoot = globalRoot; setGlobalDbPathForTests(join(globalRoot, "spider.db"));
+  if (machineId) {
+    mkdirSync(join(globalRoot, "roam"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(globalRoot, "roam", "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
+  }
   const global = openDbAt(join(globalRoot, "spider.db"), "global"); dbs.push(global);
   const machine = (global.prepare("SELECT machine_id FROM roam_meta WHERE id = 1").get() as { machine_id: string }).machine_id;
   const worktree = (dir: string, key: string) => {
@@ -647,16 +656,28 @@ it("a preclaimed ID lock is adopted by the exact process and boot identity", asy
 
 
 async function ownedIntent(kind: "box-participant" | "hub-return" | "hub-restoration", rollback = false) {
-  const f = fixture(), HUB = f.machine, BOX = "00000000-0000-4000-8000-000000000002";
+  const HUB = "00000000-0000-4000-8000-000000000001", BOX = "00000000-0000-4000-8000-000000000002";
   const box = kind === "box-participant", machineId = box ? BOX : HUB, sourceMachine = box || rollback ? HUB : BOX, moveId = "owned-move";
+  const f = fixture({ machineId });
   enableMemoryCapture(f.global, "global");
-  f.global.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES(?,?,1,NULL,1)").run("session-1", sourceMachine);
-  const source = sessionHome(f.global, "session-1");
+  const hubDb = box ? openDb(join(root, "hub.db")) : f.global;
+  if (box) {
+    dbs.push(hubDb);
+    migrate(hubDb, "global", { machineId: HUB, globalRoot: f.globalRoot });
+    enableMemoryCapture(hubDb, "global");
+  }
+  hubDb.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES(?,?,1,NULL,1)").run("session-1", sourceMachine);
+  const source = sessionHome(hubDb, "session-1");
   if (!source || source === "unknown") throw Error("Missing test source");
-  const moved = casHome(f.global, source, rollback ? BOX : machineId, moveId, HUB);
-  const home = rollback ? casHome(f.global, moved, HUB, rollbackMoveId(moveId), HUB) : moved;
-  f.global.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machineId);
-  f.current.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machineId);
+  const moved = casHome(hubDb, source, rollback ? BOX : machineId, moveId, HUB);
+  const home = rollback ? casHome(hubDb, moved, HUB, rollbackMoveId(moveId), HUB) : moved;
+  if (box) {
+    const artifact = await exportBatch(hubDb, { after: 0, targetBytes: 16_384, batchId: randomUUID() }, { encode: (_entity, body) => body });
+    const now = Date.now();
+    const batch = await validateBatch(artifact, { storeKey: "global", senderMachine: HUB, senderStream: artifact.header.senderStream, now });
+    applyBatch(f.global, batch, { hubMachine: HUB, now, sessionHome: () => null, effects: createReplicaEffects(() => {}) });
+    expect(sessionHome(f.global, "session-1")).toEqual(home);
+  }
   f.current.prepare("UPDATE roam_sessions SET epoch=?,move_id=? WHERE session_id='session-1'").run(home.epoch, home.moveId);
   const config = { enabled: true, role: box ? "box" : "hub", machineId, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "fixture.service",
     intercom: { enabled: false, mode: "hub-only", machineAlias: null, routes: [] } };

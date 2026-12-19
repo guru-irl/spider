@@ -1,3 +1,5 @@
+import { dispatchPeers } from "../peer-policy";
+import { createLedgerGate, withLedgerOperation } from "./ledger-gate";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -127,7 +129,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   const artifactTransport=createV0ArtifactTransport(options.transport,options.config.machineId);
   const hub=options.config.machineId===options.config.hubMachineId && options.config.role==="hub";
   async function peer(machineId:string):Promise<Peer> {
-    const configured=options.config.peers.find(p=>p.machineId===machineId);if(!configured)throw new Error("Peer not configured");
+    const configured=dispatchPeers(options.config).find(p=>p.machineId===machineId);if(!configured)throw new Error("Peer not configured");
     const resolved=await options.transport.resolve(configured,{timeoutMs:options.limits.controlMs});if(resolved.machineId!==machineId)throw new Error("Peer identity changed");return resolved;
   }
   async function residentFence(kind: ResidentFenceRequest["kind"], source: MachineId, id: SessionId, fenceId: string): Promise<V0Result<void>> {
@@ -147,7 +149,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (bytes.length > RESIDENT_FENCE_BYTES) throw new Error("Oversized resident fence reply");
         const reply = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
         if (Object.entries(request).every(([key, value]) => reply[key] === value) &&
-            options.config.peers.some(current => sameIntercomRoute(current, handle))) {
+            dispatchPeers(options.config).some(current => sameIntercomRoute(current, handle))) {
           const count = Object.keys(reply).length;
           if (reply.ok === true && count === 6) result = "acknowledged";
           if (reply.ok === false && count === 7 && (reply.reason === "broker-start-failed" || reply.reason === "unsupported")) result = reply.reason;
@@ -272,7 +274,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const plan = parseContextPlan({ version: 1, moveId, source, sourcePlacement: placement, destinationPlacement: destination,
         startedAt: options.clock.now(), ...(startupRows && { startupRows }) });
       const handle = sourceAvailable.value.peer;
-      if (sourceAvailable.value.preparedTail === 1 && handle && preparedSource && options.config.peers.some(p => sameIntercomRoute(p, handle))) {
+      if (sourceAvailable.value.preparedTail === 1 && handle && preparedSource && dispatchPeers(options.config).some(p => sameIntercomRoute(p, handle))) {
         const hint = object(preparedSource), { size, headerBytes } = hint;
         if (typeof size !== "number" || !Number.isSafeInteger(size) || size > options.limits.sessionBytes ||
             typeof headerBytes !== "number" || !Number.isSafeInteger(headerBytes) || headerBytes < 1 || headerBytes > preparedHeaderLimit || size <= headerBytes)
@@ -428,8 +430,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       } catch { return false; }
     },
   };
-  const shared={homes:options.homes,newMoveId:()=>`v0-${randomUUID()}` as RelocateId,withSession:async<T>(id:SessionId,run:()=>Promise<T>):Promise<T>=>{
-    if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,run,{timeoutMs:options.limits.controlMs});
+  const shared={verifyLedger:createLedgerGate(options.globalDb, options.ledger),homes:options.homes,newMoveId:()=>`v0-${randomUUID()}` as RelocateId,withSession:async<T>(id:SessionId,run:()=>Promise<T>):Promise<T>=>{
+    if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,() => withLedgerOperation(run),{timeoutMs:options.limits.controlMs});
   },...machines};
   const ports:ExactRelocatePorts={...shared,journal,initialSource,check,contextOnlyMove:true,
     publishHome: (home, machine) => machines.publishHome(home, machine, true, true),
@@ -451,7 +453,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (!sameManagedHome(await options.homes.read(plan.source.sessionId), moving))
           return refusal("home-conflict", "The moving home changed before Stop.");
         const handle = plan.preparedBase && !undo ? await peer(plan.source.machineId) : undefined;
-        if (handle) assertParkedRoute(plan, options.config.peers, handle);
+        if (handle) assertParkedRoute(plan, dispatchPeers(options.config), handle);
         if (plan.preparedBase && !undo) {
           try { assertParkedGeneration(plan.destinationPlacement.file, plan.preparedBase); }
           catch { return refusal("transfer-failed", "The parked transcript changed before Stop. Undo this return and try again."); }
@@ -468,12 +470,12 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         const handle = plan.preparedBase ? await peer(plan.source.machineId) : undefined;
         if (handle) {
           assertContextMoving(plan, options);
-          assertParkedRoute(plan, options.config.peers, handle);
+          assertParkedRoute(plan, dispatchPeers(options.config), handle);
         }
         const guard = () => {
           assertContextMoving(plan, options);
           assertPinnedMoveLinks(plan, "destination", options);
-          if (handle) assertParkedRoute(plan, options.config.peers, handle);
+          if (handle) assertParkedRoute(plan, dispatchPeers(options.config), handle);
         };
         const reply = await contextRpc(plan.source.machineId, "capture", plan, {}, handle);
         if (!reply.ok) return reply;
@@ -492,7 +494,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           },
           async read(candidate: Peer, path: string, call: CallOptions) {
             guard();
-            assertParkedRoute(plan, options.config.peers, candidate);
+            assertParkedRoute(plan, dispatchPeers(options.config), candidate);
             return artifactTransport.read(candidate, path, call);
           },
         } : artifactTransport;

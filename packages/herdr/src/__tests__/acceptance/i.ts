@@ -24,9 +24,9 @@ export async function acceptanceI(h: HerdrHarness): Promise<void> {
   if (h.mode === 'app') assert.equal(process.env.SPIDER_HERDR_APP_TESTS, '1', 'App render checks require the user opt-in');
   const now = Date.now();
   const feed: SessionFeed = {
-    version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: now, owner,
+    version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: now, owner,
     placement: null, lifecycle: 'live', status: {native:'idle',effective:'idle',message:null},
-    runs: {rows:[],total:0,truncated:false}, todos: {rows:[],total:0,truncated:false}, triggers: [],
+    runs: {rows:[],total:0,truncated:false}, ledger: {ready:true,active:0,paused:0,ended:0,due:0,review:0,total:0,staleReport:false,rows:[],truncated:false}, triggers: [],
     pace: {scope:'shared',used:80,budget:100,projected:110,remaining:20,periodStart:0,periodEnd:100000,updatedAt:now,unavailableReason:null},
     approvals: [{uuid:'shared-approval',scope:'global',repoKey:null,ownerSessionId:null,category:'insight',preview:'Review this'}],
     notifications: [], ipc: {address:join(h.directories.global,'endpoint.sock'),capabilityFile:join(h.directories.global,'capability')}, errors: [],
@@ -46,10 +46,20 @@ export async function acceptanceI(h: HerdrHarness): Promise<void> {
   await publish();
   let decoded = await current();
   assert.deepEqual(projectSpiderPanel([decoded, decoded]).sharedApprovals.map(a=>[a.uuid,a.ownerSessionId]), [['shared-approval',null]]);
-  feed.revision++;feed.todos={rows:[{seq:1,sessionId:feed.sessionId,text:'Changed todo',done:false}],total:7,truncated:true};
+  feed.revision++;feed.ledger={ready:true,active:6,paused:0,ended:1,due:0,review:0,total:7,staleReport:false,
+    rows:[
+      {id:'work-1',sessionId:feed.sessionId,state:'Ongoing',goal:'Changed work',next:'Check the output',latest:'Work updated'},
+      {id:'work-2',sessionId:feed.sessionId,state:'Next',goal:'Check the manifest',next:'Read the manifest',latest:'Work added'},
+      {id:'work-3',sessionId:feed.sessionId,state:'Next',goal:'Review the logs',next:'Read the logs',latest:'Work added'},
+      {id:'work-4',sessionId:feed.sessionId,state:'Blocked',goal:'Verify the package',next:'Wait for the build',latest:'Build pending'},
+      {id:'work-5',sessionId:feed.sessionId,state:'Next',goal:'Check the result',next:'Inspect the result',latest:'Work added'},
+    ],truncated:true};
   await publish();decoded=await current();
-  assert.equal(projectSpiderPanel([decoded]).sessions[0].feed.todos.rows[0].text, 'Changed todo');
-  assert.equal(projectSpiderPanel([decoded]).sessions[0].feed.todos.total, 7);
+  const projected = projectSpiderPanel([decoded]).sessions[0].feed.ledger;
+  assert(projected.ready);
+  assert.equal(projected.rows[0].goal, 'Changed work');
+  assert.equal(projected.active, 6);
+  assert.equal(projected.total, 7);
   const document = await runPanelScene<{text:string[];facts:string[];view:string;session:string[];requests:{descriptor:{sessionId:string;generation:string};request:{op:string;view?:string}}[]}>(`
     props.feedRoot=${JSON.stringify(join(h.directories.global,'herdr'))};props.nodePath=process.execPath;
     props.cliPath=${JSON.stringify(join(h.directories.global,'cli.mjs'))};props.configPath=${JSON.stringify(join(h.directories.global,'config.json'))};
@@ -57,19 +67,22 @@ export async function acceptanceI(h: HerdrHarness): Promise<void> {
     api.exec=(command,args)=>args[1]==='ipc'?(requests.push({descriptor:JSON.parse(args[3]),request:JSON.parse(args[5])}),Promise.resolve({code:0,stdout:JSON.stringify(JSON.parse(args[5]).op==='ping'?{ok:true,op:'ping',status:{native:'idle',effective:'idle'}}:{ok:true,op:'openView'}),stderr:''}))
       :new Promise((resolve,reject)=>execFile(command,args,{maxBuffer:8*1024*1024,env:{...process.env,TMPDIR:path.dirname(m.identifier)}},(error,stdout,stderr)=>error?reject(error):resolve({code:0,stdout,stderr})));
     initView(panel,cx);await tasks[0];panel.expanded.add(${JSON.stringify(feed.sessionId)});
-    const tree=panel.render(cx);byId(tree,${JSON.stringify(`view-${feed.sessionId}-todos`)}).events.on_click({},cx);await drain();
+    const tree=panel.render(cx);byId(tree,${JSON.stringify(`view-${feed.sessionId}-ledger`)}).events.on_click({},cx);await drain();
     console.log(JSON.stringify({text:texts(tree),facts:byId(tree,${JSON.stringify(`facts-${feed.sessionId}`)}).items.map(f=>f.styles.tooltip[0]),view:panel.view.kind,session:texts(panel.render(cx)),requests}));`,decoded);
-  assert(document.text.includes('Changed todo'));
-  assert(document.facts.includes('1 open todo'));
+  assert(document.text.includes('Ongoing · Changed work'));
+  assert(document.facts.includes('6 active workstreams'));
+  assert(document.text.includes('+1 more active in /ledger'));
   if (h.mode === 'app') {
     const checked = await checkSpiderPanel({ appBinary: h.appBinary, appHome: join(h.root, 'panel-check-home'), feed: decoded });
-    assert(checked.stdout.includes('Changed todo'), 'The actual app must materialize the changed todo row');
-    assert(checked.stdout.includes(`view-${feed.sessionId}-todos`), 'The actual app must materialize the action button');
+    assert(checked.stdout.includes('Changed work'), 'The actual app must materialize the changed work row');
+    assert(checked.stdout.includes(`view-${feed.sessionId}-ledger`), 'The actual app must materialize the action button');
     console.info(checked.stderr.trim());
   }
-  // Todos, runs and usage open inside the panel; nothing is asked of the pi session.
+  // Ledger, runs and usage open inside the panel; nothing is asked of the pi session.
   assert.equal(document.view, 'session');
-  assert(document.session.includes('Changed todo'));
+  assert(document.session.includes('Ongoing · Changed work'));
+  assert(document.session.includes('Next: Check the output'));
+  assert(document.session.includes('Latest: Work updated'));
   assert.deepEqual(document.requests, []);
 
   const budget: HerdrNotification = {id:'budget:0:80',kind:'budget',scope:'shared',sessionId:null,ownerAddress:null,createdAt:now,

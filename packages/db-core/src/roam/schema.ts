@@ -83,8 +83,7 @@ CREATE TABLE roam_home_actions (
 );`;
 
 // Local only. Existing v14 catalogs acquire these tables on first link publication.
-export function ensureStoreLinkSchema(catalog: Db): void {
-  catalog.exec(`
+export const STORE_LINK_SCHEMA = `
     CREATE TABLE IF NOT EXISTS roam_store_links (
       store_key TEXT PRIMARY KEY NOT NULL,
       file TEXT NOT NULL UNIQUE,
@@ -98,7 +97,10 @@ export function ensureStoreLinkSchema(catalog: Db): void {
       repo_key TEXT NOT NULL REFERENCES roam_store_links(store_key)
     );
     CREATE INDEX IF NOT EXISTS idx_roam_folder_common ON roam_folder_associations(git_common_dir);
-  `);
+  `;
+
+export function ensureStoreLinkSchema(catalog: Db): void {
+  catalog.exec(STORE_LINK_SCHEMA);
 }
 
 const WORKTREE = `
@@ -121,6 +123,15 @@ function addColumn(db: Db, table: string, name: string, definition: string): voi
 
 /** Apply the same additions to the fresh v13 base and existing stores. */
 export function addRoamSchema(db: Db, scope: Scope, machineId: MachineId): void {
+  installRoamSchema(db, scope, machineId, 14);
+}
+
+/** For a fresh v15 base only. Does not migrate, stamp or install capture. */
+export function addRoamSchemaV15(db: Db, scope: Scope, machineId: MachineId): void {
+  installRoamSchema(db, scope, machineId, 15);
+}
+
+function installRoamSchema(db: Db, scope: Scope, machineId: MachineId, version: 14 | 15): void {
   let duplicateIds: string | null = null;
   if (scope === "global") {
     addColumn(db, "global_memory", "machine_id", "TEXT");
@@ -129,22 +140,24 @@ export function addRoamSchema(db: Db, scope: Scope, machineId: MachineId): void 
   } else {
     addColumn(db, "sessions", "origin_machine", "TEXT NOT NULL DEFAULT ''");
     addColumn(db, "runs", "origin_machine", "TEXT NOT NULL DEFAULT ''");
-    addColumn(db, "todos", "uuid", "TEXT");
+    if (version === 14) addColumn(db, "todos", "uuid", "TEXT");
     addColumn(db, "run_events", "uuid", "TEXT");
     db.prepare("UPDATE sessions SET origin_machine = ? WHERE origin_machine = ''").run(machineId);
     db.prepare("UPDATE runs SET origin_machine = ? WHERE origin_machine = ''").run(machineId);
-    db.exec("UPDATE todos SET uuid = lower(hex(randomblob(16))) WHERE uuid IS NULL OR uuid = ''");
+    if (version === 14) db.exec("UPDATE todos SET uuid = lower(hex(randomblob(16))) WHERE uuid IS NULL OR uuid = ''");
     db.exec("UPDATE run_events SET uuid = lower(hex(randomblob(16))) WHERE uuid IS NULL OR uuid = ''");
-    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_todos_uuid ON todos(uuid)");
+    if (version === 14) db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_todos_uuid ON todos(uuid)");
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_run_events_uuid ON run_events(uuid)");
     db.exec("CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id)");
     db.exec("CREATE INDEX IF NOT EXISTS idx_run_events_session_id ON run_events(session_id)");
-    const duplicate = db.prepare(`SELECT group_concat(id, ',') AS ids FROM todos
+    if (version === 14) {
+      const duplicate = db.prepare(`SELECT group_concat(id, ',') AS ids FROM todos
       WHERE (session_id, seq) IN (
         SELECT session_id, seq FROM todos GROUP BY session_id, seq HAVING count(*) > 1
       ) HAVING count(*) > 0`).get() as { ids: string } | undefined;
-    if (duplicate) duplicateIds = duplicate.ids;
-    else db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_todos_session_seq ON todos(session_id, seq)");
+      if (duplicate) duplicateIds = duplicate.ids;
+      else db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_todos_session_seq ON todos(session_id, seq)");
+    }
   }
   const existing = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roam_meta'").get();
   if (!existing) {

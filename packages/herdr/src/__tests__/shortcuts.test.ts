@@ -14,13 +14,13 @@ import { shortcutFixture, cleanupShortcutFixtures, acceptanceGuidance, acceptanc
 
 const bytes = ['\u001b[97;6u', '\u001b[111;6u', '\u001b[117;6u', '\u001b[109;6u', '\u001b[107;6u'];
 const keys: KeyId[] = ['ctrl+shift+a', 'ctrl+shift+o', 'ctrl+shift+u', 'ctrl+shift+m', 'ctrl+shift+k'];
-const names: ViewName[] = ['agents', 'todos', 'usage', 'memory', 'triggers'];
+const names: ViewName[] = ['agents', 'ledger', 'usage', 'memory', 'triggers'];
 afterEach(() => { cleanupShortcutFixtures(); vi.unstubAllEnvs(); });
 test('all five CSI-u shortcuts preserve a multibyte draft and cursor', async () => {
   const h = shortcutFixture(); registerHerdrShortcuts(h.pi, h.views);
   expect(h.editor.getCursor()).toEqual({ line: 0, col: 6 });
   for (const data of bytes) await h.press(data);
-  expect(h.opened).toEqual(['agents', 'todos', 'usage', 'memory', 'triggers']);
+  expect(h.opened).toEqual(['agents', 'ledger', 'usage', 'memory', 'triggers']);
   expect({ text: h.editor.getText(), cursor: h.editor.getCursor().col }).toEqual({ text: 'draft 漢字', cursor: 6 });
   for (let i = 0; i < bytes.length; i++) { expect(matchesKey(bytes[i], keys[i])).toBe(true); expect(matchesKey(bytes[i], names[i][0] as KeyId)).toBe(false); }
 });
@@ -55,20 +55,20 @@ test('routes all views through the injected owning handler instances without sla
   const calls: unknown[] = [];
   const views = createHerdrViews({
     agents: { open: () => { calls.push(['agents']); } },
-    todos: { handler: (args, ctx) => { calls.push(['todos', args, ctx]); } },
+    ledger: { handler: (args, ctx) => { calls.push(['ledger', args, ctx]); } },
     usage: { handler: (args, ctx) => { calls.push(['usage', args, ctx]); } },
     memory: ctx => { calls.push(['memory', ctx]); },
     loop: { handler: (args, ctx) => { calls.push(['triggers', args, ctx]); } },
   });
   for (const name of names) await views[name](h.ctx);
-  expect(calls).toEqual([['agents'], ['todos', '', h.ctx], ['usage', '', h.ctx], ['memory', h.ctx], ['triggers', '', h.ctx]]);
+  expect(calls).toEqual([['agents'], ['ledger', '', h.ctx], ['usage', '', h.ctx], ['memory', h.ctx], ['triggers', '', h.ctx]]);
 });
 
 
 test('missing owning sessions refuse every view without mutating the draft', async () => {
   const h = shortcutFixture();
   const calls: string[] = [];
-  const views = createHerdrViews({ agents: { open: () => { calls.push('agents'); } }, todos: { handler: () => { calls.push('todos'); } }, usage: { handler: () => { calls.push('usage'); } }, memory: () => { calls.push('memory'); }, loop: { handler: () => { calls.push('triggers'); } } });
+  const views = createHerdrViews({ agents: { open: () => { calls.push('agents'); } }, ledger: { handler: () => { calls.push('ledger'); } }, usage: { handler: () => { calls.push('usage'); } }, memory: () => { calls.push('memory'); }, loop: { handler: () => { calls.push('triggers'); } } });
   const missing = { ...h.ctx, sessionManager: { getSessionId: () => undefined } } as unknown as ExtensionContext;
   for (const name of names) await expect(views[name](missing)).rejects.toMatchObject({ code: 'session-unavailable' });
   expect(calls).toEqual([]);
@@ -115,7 +115,7 @@ test('the additive terminal keys emit only CSI-u and preserve Ctrl-V image paste
     expect(terminal[key]).toMatch(/^send:\u001b\[\d+;6u$/);
     await h.press(terminal[key].slice(5));
   }
-  expect(h.opened).toEqual(['agents', 'todos', 'usage', 'memory', 'triggers']);
+  expect(h.opened).toEqual(['agents', 'ledger', 'usage', 'memory', 'triggers']);
   expect(terminal['ctrl-v']).toBe('terminal.paste_image');
   let pasted = false;
   h.editor.onPasteImage = () => { pasted = true; };
@@ -167,7 +167,7 @@ test('retained shortcut callbacks are inert after disposal without changing the 
 test('the agents shortcut gives feedback before activation and after its overlay is unmounted', async () => {
   const h = shortcutFixture();
   const agents = registerAgentsUI({ registerCommand() {}, registerShortcut() {} });
-  const views = createHerdrViews({ agents, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } });
+  const views = createHerdrViews({ agents, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } });
   registerHerdrShortcuts(h.pi, views);
   await h.press(bytes[0]); expect(h.errors).toHaveLength(1); expect(h.errors[0]).toContain("couldn't open the agents view");
   const opened: string[] = []; const deactivate = agents.activate(() => { opened.push('agents'); });
@@ -189,7 +189,7 @@ test('the installed regular and fullscreen TUI dispatch keys without changing th
     h.tui.addChild(h.editor); h.tui.setFocus(h.editor); h.tui.start();
     try {
       for (const data of bytes) await h.press(data);
-      expect(h.opened).toEqual(['agents', 'todos', 'usage', 'memory', 'triggers']);
+      expect(h.opened).toEqual(['agents', 'ledger', 'usage', 'memory', 'triggers']);
       expect(h.editor.getText()).toBe('draft 漢字');
       expect(h.editor.getCursor()).toEqual({ line: 0, col: 6 });
     } finally { h.tui.stop(); await registration.dispose(); }

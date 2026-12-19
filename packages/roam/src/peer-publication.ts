@@ -1,3 +1,4 @@
+import { dispatchPeers } from "./peer-policy";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { syncStateDirectory, writePrivateJson } from "@spider/herdr/sessions/registry";
@@ -222,5 +223,5 @@ export function readPublishedDirectPeers(root: string, config: RoamConfig, route
     const reserved = readRouteReservations(root);
     published = published.filter(route => !mismatchedRouteOwners(route, config.peers, reserved).length);
   }
-  return filterRevokedHubPeers(root, config, published);
+  return dispatchPeers(config, filterRevokedHubPeers(root, config, published));
 }

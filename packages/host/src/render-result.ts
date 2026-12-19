@@ -7,7 +7,7 @@ import { basename, isAbsolute, posix } from "node:path";
 import { mixColors, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import { parseFrontmatter, type Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, sectionRule, terminalOutput, type Component, type IconStyle } from "@spider/ui";
-import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
+import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderStats, renderInsights, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
   renderRecallResult,
@@ -17,6 +17,7 @@ import {
   type MemoryRecord,
 } from "@spider/memory";
 import { renderImportResult, isKnownFailureOutcome, foregroundTimedOut, isExecError, parseCopyProgressUpdate } from "@spider/context";
+import type { UpstreamWatchReport } from "@spider/superpowers";
 import type { ModelEntry } from "@spider/models";
 import { renderSkillList, renderSkillView, renderDistill, renderCurateResult, type DrainReport, type SkillRow } from "@spider/organism";
 import { UI_CONFIG_SCHEMA, modelThinkingDisplay } from "./ui-thinking";
@@ -27,8 +28,9 @@ import { toToolResult } from "./result";
 import { makeRunCostFormatter } from "./run-credits";
 import { restoreExecDetails } from "./exec-session-storage";
 import { piTheme } from "./agents/theme-adapter";
-import { renderDecisionResult } from "./decisions/card-body.js";
+import { cleanStatusText, renderDecisionResult } from "./decisions/card-body.js";
 import { renderContextCard } from "./context-card.js";
+import { renderLedgerResult } from "./ledger/render.js";
 
 interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; strong(s: string, color?: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
 
@@ -327,26 +329,51 @@ function memorySearchText(text: string): { title: string; rest: string } {
 }
 
 /** Render search hits with a pill and a snippet under each title. */
-function renderSearch(t: T, rows: any, expanded: boolean, query: unknown): Component {
-  const list: any[] = Array.isArray(rows) ? rows : [];
+function renderSearch(t: T, rows: any, expanded: boolean, query: unknown, result: any, isError: boolean): Component {
+  const page = !Array.isArray(rows) && Array.isArray(rows?.rows) ? rows : undefined;
+  const list: any[] = page ? page.rows : Array.isArray(rows) ? rows : [];
+  if (page && isError) {
+    const message = (Array.isArray(result?.content) ? result.content : [])
+      .filter((block: any) => block?.type === "text" && typeof block.text === "string")
+      .map((block: any) => block.text).join("\n").trim() || "Search failed.";
+    return { render: width => renderErrorResult(terminalOutput(message, false), { theme: adaptTheme(t), width, expanded }), invalidate() {} };
+  }
+  if (!page && !Array.isArray(rows) && Array.isArray(result?.content) && result.content.some((block: any) => block?.type === "text" && typeof block.text === "string" && block.text.trim())) {
+    return textComponent(result, expanded, true);
+  }
   const terms = new Set([...searchWords.segment(typeof query === "string" ? query : "")]
     .filter(part => part.isWordLike).map(part => part.segment.toLowerCase()));
+  const cleanScoped = (value: unknown) => terminalOutput(String(value ?? ""), false).replace(/[\u202a-\u202e\u2066-\u2069]/gu, "");
+  const inlineScoped = (value: unknown) => cleanScoped(value).replace(/\s+/gu, " ").trim();
   return {
     render(width: number): string[] {
       const indent = cardDetailIndent();
-      if (!list.length) return fitResultLines([indent + t.fg("muted", "(no results)")], width, expanded, CARD_TEXT_COLUMN);
-      const lines = [indent + t.fg("dim", `${list.length} result${list.length === 1 ? "" : "s"}`)];
+      const notice = (text: string, token: string, warning = false) => fitResultLines([
+        (warning ? cardMarker(t.fg("warning", icon(t.iconStyle, "warning"))) : indent) + t.fg(token, text),
+      ], width, true, CARD_TEXT_COLUMN);
+      if (!page && !list.length) return fitResultLines([indent + t.fg("muted", "(no results)")], width, expanded, CARD_TEXT_COLUMN);
+      const lines: string[] = [];
+      if (page?.incomplete === true) lines.push(...notice("Incomplete results.", "warning", true));
+      if (!list.length) {
+        lines.push(...notice(page?.incomplete === true ? "No results in available coverage." : "(no results)", "muted"));
+      } else {
+        lines.push(indent + t.fg("dim", `${list.length} result${list.length === 1 ? "" : "s"}`));
+      }
       for (const [i, hit] of list.entries()) {
         if (i > 0) lines.push("");
-        const kind = terminalOutput(String(hit?.kind ?? ""));
+        const scoped = !!page && (hit?.kind === "ledger" || hit?.kind === "status");
+        const clean = scoped ? cleanScoped : (value: unknown) => terminalOutput(String(value ?? ""));
+        const kind = clean(hit?.kind);
         const memory = kind === "memory";
-        const label = memory ? renderMemoryCategoryPill(adaptTheme(t), terminalOutput(String(hit?.category ?? hit?.title ?? "memory")))
+        const label = memory ? renderMemoryCategoryPill(adaptTheme(t), clean(hit?.category ?? hit?.title ?? "memory"))
           : t.pill?.("muted", kind) ?? ` ${kind} `;
         const prefix = `${cardMarker(t.fg("dim", `${i + 1}.`), 1)}${label} `;
         const column = visibleWidth(prefix);
-        const source = hit?.source ? t.fg("dim", ` · ${terminalOutput(String(hit.source))}`) : "";
-        let title = terminalOutput(String(hit?.title || "untitled"));
-        let snippet = terminalOutput(String(hit?.snippet ?? ""));
+        const source = hit?.source ? t.fg("dim", ` · ${scoped ? inlineScoped(hit.source) : clean(hit.source)}`) : "";
+        const info = scoped && hit?.info && typeof hit.info === "object" ? hit.info : {};
+        let title = scoped ? [inlineScoped(info.source || kind), typeof info.version === "number" ? `version ${info.version}` : ""].filter(Boolean).join(" · ")
+          : clean(hit?.title || "untitled");
+        let snippet = clean(hit?.snippet);
         if (memory) ({ title, rest: snippet } = memorySearchText(snippet));
         let styledTitle = highlightSearch(t, title, terms, true);
         const available = Math.max(0, width - column);
@@ -363,7 +390,20 @@ function renderSearch(t: T, rows: any, expanded: boolean, query: unknown): Compo
           const text = highlightSearch(t, expanded ? snippet : snippet.replace(/\s+/gu, " ").trim(), terms, false);
           lines.push(indent + text);
         }
+        if (scoped && expanded) {
+          if (info.source === "reference" && typeof hit.id === "string") {
+            lines.push(indent + t.fg("dim", `Reference: ${inlineScoped(hit.id)}`));
+          }
+          for (const [label, key] of [["Work", "workId"], ["Event", "eventId"], ["Report", "reportId"], ["Section", "sectionId"],
+            ["Version", "version"], ["Revision", "coveredRevision"], ["Session", "sessionId"], ["Time", "time"]] as const) {
+            const value = info[key];
+            if ((typeof value === "string" && value) || typeof value === "number") {
+              lines.push(indent + t.fg("dim", `${label}: ${inlineScoped(value)}`));
+            }
+          }
+        }
       }
+      if (typeof page?.cursor === "string" && page.cursor) lines.push(...notice("More available · use cursor", "muted"));
       return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
     },
     invalidate() {},
@@ -528,17 +568,22 @@ function renderControlMemory(t: T, details: any, expanded: boolean): Component {
   };
 }
 
+export function upstreamSummary(packages: UpstreamWatchReport["packages"], separator: string): string {
+  const count = packages.reduce((total, pkg) => total + (Array.isArray(pkg.candidates) ? pkg.candidates.length : 0), 0);
+  return `${packages.length} package${packages.length === 1 ? "" : "s"} checked${separator}${count} candidate${count === 1 ? "" : "s"}`;
+}
+
 function renderUpstreamWatch(t: T, details: any, expanded: boolean): Component {
   if (details?.marked) {
     const { package: name, ref, sha } = details.marked;
     return { render: w => fitResultLines([`${cardMarker(statusIcon(adaptTheme(t), "ok"))}Marked ${name} reviewed at ${sha ?? ref}`], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
   }
   const packages: any[] = Array.isArray(details?.packages) ? details.packages : [];
-  const rows = [`${cardDetailIndent()}${packages.length} packages checked · ${details?.todosAdded ?? 0} new cherry-pick todos`];
+  const rows = [`${cardDetailIndent()}${upstreamSummary(packages, " · ")}`];
   for (const [i, pkg] of packages.entries()) {
     if (i > 0) rows.push("");
     const candidates: any[] = Array.isArray(pkg.candidates) ? pkg.candidates : [];
-    const state = pkg.state === "up-to-date" ? "up to date" : pkg.state === "candidates" ? `${candidates.length} candidates` : String(pkg.state).replaceAll("-", " ");
+    const state = pkg.state === "up-to-date" ? "up to date" : pkg.state === "candidates" ? `${candidates.length} candidate${candidates.length === 1 ? "" : "s"}` : String(pkg.state).replaceAll("-", " ");
     const glyph = statusIcon(adaptTheme(t), pkg.state === "up-to-date" ? "ok" : pkg.state === "candidates" ? "off" : "warn");
     rows.push(`${cardMarker(glyph)}${pkg.package} · ${state}`);
     if (pkg.reason) rows.push(detailRow(t, String(pkg.reason).split("\n")[0]));
@@ -850,35 +895,6 @@ function toMessageDetails(args: any, details: any, sessionTargetName?: SessionTa
   };
 }
 
-/** Convert session metadata into labels; the stored IDs belong to the agent payload. */
-function toTodoDetails(args: any, details: any, expanded: boolean): TodoChecklistDetails {
-  const item = (x: any) => ({ id: Number(x?.seq ?? x?.id ?? 0), text: nonblankLines(String(x?.text ?? "")).join(expanded ? "\n" : " "), done: x?.done === true });
-  const label = (x: any) => x?.name || (x?.current ? "Current session" : "Unnamed session");
-  // How many completed todos a list or view left out. Results saved before that carry no count.
-  const leftOut = (x: any): number => Number.isSafeInteger(x?.done) && x.done > 0 ? x.done : 0;
-  const rows: any[] = Array.isArray(details) ? details : [];
-  switch (args?.op) {
-    case "add":
-    case "toggle":
-      return { kind: "item", item: item(details) };
-    case "remove": {
-      const current = details?.current ?? (args.session == null);
-      return { kind: "removed", item: item(details), sessionName: current ? undefined : details?.name || "another session" };
-    }
-    case "clear":
-      return { kind: "cleared", removed: details?.removed ?? 0, kept: details?.kept };
-    case "view":
-      return { kind: "list", groups: rows.map(group => ({ label: label(group), current: group.current, items: (group.todos ?? []).map(item), hiddenDone: leftOut(group) })) };
-    case "sessions":
-      return { kind: "sessions", sessions: rows.map(session => ({ label: label(session), done: session.done, total: session.total, current: session.current === true })) };
-    default: {
-      // `list` returns { todos, done }. Results saved before that were a bare array of todos.
-      const todos: any[] = Array.isArray(details) ? details : Array.isArray(details?.todos) ? details.todos : [];
-      return { kind: "list", groups: [{ items: todos.map(item), hiddenDone: leftOut(details) }] };
-    }
-  }
-}
-
 function renderSpiderResultBody(
   result: any,
   options: any,
@@ -891,6 +907,10 @@ function renderSpiderResultBody(
   const action = String(context?.args?.action ?? "");
   const sub = String(context?.args?.sub ?? context?.args?.command ?? "");
   const details = result?.details;
+  if (action === "ledger") {
+    const ledger = renderLedgerResult(result ?? {}, context?.args?.op, context?.isError === true || result?.isError === true, expanded, t);
+    if (ledger) return ledger;
+  }
   const copyTransfer = action === "exec" ? execCopyTransfer(context?.args) : undefined;
   const copyState = copyTransfer
     ? isPartial ? "partial" : context?.isError === true ? "failed" : "settled"
@@ -904,7 +924,8 @@ function renderSpiderResultBody(
   const rememberReceipt = action === "remember" || (action === "control" && context?.args?.command === "memory" && sub === "approve");
   const messageNote = action === "message" && details?.delivery !== "unavailable"
     && (details?.queued === true || ["child-accepted", "queued", "broker-accepted", "delivered", "accepted but not confirmed", "no reply yet, delivery unknown"].includes(details?.delivery));
-  if ((context?.isError === true && (bareDetails || copyState === "failed"))
+  if ((action === "status" && (context?.isError === true || result?.isError === true))
+    || (context?.isError === true && (bareDetails || copyState === "failed"))
     || (details?.error != null && !messageNote) || (rememberReceipt && !details?.status)) {
     const content = Array.isArray(result?.content)
       ? result.content.filter((block: any) => block?.type === "text" && typeof block.text === "string")
@@ -919,7 +940,7 @@ function renderSpiderResultBody(
       const d = toMessageDetails(context?.args, details, context?.sessionTargetName, terminalOutput(message));
       return { render: (width: number) => renderMessageResult(d, { theme: th, width, expanded }), invalidate() {} };
     }
-    const displayMessage = terminalOutput(action === "todo"
+    const displayMessage = action === "status" ? cleanStatusText(message) : terminalOutput(action === "todo"
       ? message.replace(/\bsession "[0-9a-f]{8}(?:(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?"/giu, "the selected session")
       : message);
     return { render: (width: number) => renderErrorResult(displayMessage, { theme: th, width, expanded }), invalidate() {} };
@@ -1003,13 +1024,7 @@ function renderSpiderResultBody(
       return { render: (width: number) => fitResultLines([...body.render(width).filter(line => stripTerminalSequences(line).trim()), ...thinkingNoticeLines(t, details, width, expanded)], width, expanded, CARD_TEXT_COLUMN), invalidate: () => body.invalidate?.() };
     }
     case "recall": return wrapBespoke(renderRecallResult((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded, adaptTheme(t)));
-    case "todo": {
-      if (context?.args?.op === "add" && details?.status) return textComponent(result, expanded, true);
-      const d = toTodoDetails(context?.args, details, expanded);
-      const th = adaptTheme(t);
-      return { render: (w: number) => renderTodoChecklist(d, { theme: th, width: w, expanded }), invalidate() {} };
-    }
-    case "search": return renderSearch(t, details, expanded, context?.args?.query);
+    case "search": return renderSearch(t, details, expanded, context?.args?.query, result, context?.isError === true || result?.isError === true);
     case "skill": {
       const op = String(context?.args?.op ?? "list");
       if (op === "list") return plainBody(renderSkillList(Array.isArray(details) ? details : []), expanded);
@@ -1184,15 +1199,32 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
     } else if (isExecAction(action) && typeof args?.on === "string") {
       // The command goes below the title; remote calls also name their destination.
       suffix += subjectLine(`on ${args.on}`);
+    } else if (action === "ledger") {
+      const ops = ["list", "view", "history", "steps", "evidence", "field",
+        "add", "update", "record", "block", "pause", "resume", "reopen", "deliver", "abandon"];
+      if (ops.includes(args?.op)) {
+        const parts = [args.op];
+        if (args.op !== "add" && typeof args.id === "string" &&
+            /^(?:L[1-9]\d{0,19}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/iu.test(args.id)) parts.push(args.id);
+        if (args.op === "field" && ["goal", "doneWhen", "next", "checkpoint", "reason", "waitingFor", "resumeWhen", "outcome", "warning",
+          "decision", "evidence", "result", "stepFacts", "requiredResult", "label", "destination", "kind", "state", "dependencyOwner", "requiredOutcome"].includes(args.field)) parts.push(args.field);
+        if (args.op === "list" && ["active", "all", "next", "ongoing", "blocked", "paused", "delivered", "abandoned"].includes(args.state)) parts.push(args.state);
+        suffix += subjectLine(parts.join(" · "));
+      }
     } else if (action === "skill" && args?.op === "view" && typeof args?.name === "string" && args.name) {
       suffix += subjectLine(terminalOutput(args.name, false).replace(/\s+/gu, " ").trim());
-    } else if ((action === "ask" || action === "status") && ["post", "update", "withdraw", "list", "set", "view", "pr"].includes(args?.op)) {
+    } else if (action === "status") {
+      if (["set", "view", "history", "refresh", "pr", "preferences"].includes(args?.op)) {
+        const version = args.op === "view" && Number.isSafeInteger(args.version) && args.version > 0 ? ` · v${args.version}` : "";
+        suffix += subjectLine(args.op + version);
+      }
+    } else if (action === "ask" && ["post", "update", "withdraw", "list", "set", "view", "pr"].includes(args?.op)) {
       suffix += subjectLine(args.op);
     } else if (args?.sub || args?.command) {
       const subject = action === "control" && args.command === "memory" && args.sub ? `memory · ${args.sub}` : args.sub ?? args.command;
       suffix += subjectLine(subject);
     }
-    if (context?.titleDetails?.length) {
+    if (action !== "ledger" && action !== "status" && context?.titleDetails?.length) {
       for (const detail of context.titleDetails as { text: string; agent: boolean }[]) {
         suffix += t.fg("toolTitle", cardTitleSeparator(pill && suffix === verb)) + (detail.agent ? t.italic(renderRoleAccent(adaptTheme(t), detail.text, detail.text)) : t.fg("toolTitle", detail.text));
       }
@@ -1398,11 +1430,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
       const lines = [`${cardMarker(t.fg(color, marker))}${state}`];
       const detail = (text: string) => `${cardDetailIndent()}${t.fg("toolOutput", text)}`;
       if (report) {
-        lines[0] += t.fg("toolOutput", ` · ${report.memoryStaged} memories · ${report.skillsQueued === undefined && report.skillsStaged > 0 ? `${report.skillsStaged} skills staged` : `${report.skillsQueued ?? 0} skills queued`} · ${report.todosAdded} todos`);
-        const merged = report.todosUpdated ?? 0;
-        const dropped = report.todoReviewDropped ?? 0;
-        if (merged > 0) lines.push(detail(`${merged} todo${merged === 1 ? "" : "s"} merged`));
-        if (dropped > 0) lines.push(detail(`${dropped} todo${dropped === 1 ? "" : "s"} dropped (no review)`));
+        lines[0] += t.fg("toolOutput", ` · ${report.memoryStaged} memories · ${report.skillsQueued === undefined && report.skillsStaged > 0 ? `${report.skillsStaged} skills staged` : `${report.skillsQueued ?? 0} skills queued`}`);
         if (report.skipReason) lines.push(detail(report.skipReason));
         const errors = options?.expanded ? report.errors : report.errors.slice(0, 1);
         for (const error of errors) lines.push(detail(`${error.phase}: ${error.message}`));

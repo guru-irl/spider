@@ -6,17 +6,18 @@ import { join, resolve } from 'node:path';
 import { sessionFeedIsFresh } from '../feed/freshness.js';
 import type { SessionFeed } from '../contracts.js';
 let root: string, file: string;
-const feed = (): SessionFeed => ({ version: 1, sessionId: 'planner' as never, generation: 'g' as never, revision: 1, updatedAt: 1000,
+const feed = (): SessionFeed => ({ version: 2, sessionId: 'planner' as never, generation: 'g' as never, revision: 1, updatedAt: 1000,
   owner: { sessionId: 'planner' as never, generation: 'g' as never, terminal: { coreId: 'fixture' as never, terminalId: 't1' as never, address: 't1' as never, socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: 'Planner' },
   placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null },
-  runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], approvals: [], notifications: [], errors: [], ipc: null,
+  runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], approvals: [], notifications: [], errors: [], ipc: null,
   pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null } });
 const beat = (changes = {}) => JSON.stringify({ version: 1, sessionId: 'planner', generation: 'g', updatedAt: 60000, ...changes });
 beforeEach(async () => { const parent = resolve('.spider/scratch/h'); await mkdir(parent, { recursive: true }); root = await mkdtemp(join(parent, 'fresh-')); await mkdir(join(root, 'sessions/planner'), { recursive: true }); file = join(root, 'sessions/planner/heartbeat.json'); });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 it('keeps legacy content fresh through exactly twenty seconds', async () => {
-  expect(await sessionFeedIsFresh(root, feed(), 21000)).toBe(true);
-  expect(await sessionFeedIsFresh(root, feed(), 21001)).toBe(false);
+  const retained: SessionFeed = { ...feed(), ledger: { ready: false } };
+  expect(await sessionFeedIsFresh(root, retained, 21000)).toBe(true);
+  expect(await sessionFeedIsFresh(root, retained, 21001)).toBe(false);
 });
 it('uses a matching heartbeat without mutating content or reviving closed owners', async () => {
   const content = feed(); await writeFile(file, beat(), { mode: 0o600 });

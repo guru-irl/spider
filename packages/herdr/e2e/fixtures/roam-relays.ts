@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
 import { migrate, openDb } from '@spider/db-core';
 import { createExportPolicy } from '@spider/db-core/roam/event-policy';
@@ -16,8 +16,8 @@ import { seedSession } from '@spider/db-core/roam/seed';
 import { requestV0Broker } from '@spider/intercom/broker/roam-v0-client';
 import type { V0Reply } from '@spider/intercom/roam-v0';
 import { DEFAULT_LIMITS } from '@spider/roam/contracts';
-import { createHomeStore } from '@spider/roam/relocate/home';
-import type { RelocateHome, RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
+import { createHomeStore as currentHomeStore } from '@spider/roam/relocate/home';
+import type { HomeStore, HomeStoreOptions, RelocateHome, RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
 import { readLocalIdentity } from '@spider/roam/runtime';
 import { createStorePort } from '@spider/roam/stores';
 import { mark, text, tool } from './child-scripts.js';
@@ -52,7 +52,7 @@ export async function previousIntercomBuild(suite: Suite, directory: string = jo
   let revision: string;
   try { revision = (await readFile(join(directory, 'revision'), 'utf8')).trim(); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw missing(); throw error; }
-  if (revision !== ciStories.legacyIntercom.revision) throw missing();
+  if (revision !== ciStories.legacyIntercom.revision || !existsSync(join(directory, 'stores.mjs'))) throw missing();
   let packed: PackedBuild;
   try { packed = verifyPackedRoot(join(directory, 'package')); }
   catch (error) {
@@ -134,6 +134,19 @@ export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId:
   return { machineId, alias, core, root, agent: staged.agent, cli: staged.cli, env, legacyPlacement: packed.root !== suite.packed.root };
 }
 
+const currentStores = { migrate, createStorePort, seedSession, exportBatch, mapWorkspace, createHomeStore: currentHomeStore };
+type FixtureWriters = Omit<typeof currentStores, 'createHomeStore'> & { createHomeStore(options: HomeStoreOptions): HomeStore };
+
+// The pinned Pi cannot open a current catalog. Its importer and workspace mapper
+// must also use its own schema, including for the synthetic source batch.
+async function fixtureStores(machine: V0FixtureMachine): Promise<FixtureWriters> {
+  if (!machine.legacyPlacement) return currentStores;
+  const url = pathToFileURL(join(scratchRoot(), 'compat-intercom', 'stores.mjs'));
+  const pinned = await import(/* @vite-ignore */ url.href) as FixtureWriters & { SCHEMA_VERSION: number };
+  if (pinned.SCHEMA_VERSION !== 14 || typeof pinned.createHomeStore !== 'function') throw new HarnessError('missing-prerequisite', 'Expected the pinned schema 14 intercom fixture writers');
+  return pinned;
+}
+
 export async function configureMachine(suite: Suite, machine: V0FixtureMachine, role: 'hub' | 'box', hubMachineId: string): Promise<void> {
   for (const directory of [join(machine.root, 'roam'), join(machine.root, 'herdr')]) await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeFile(join(machine.root, 'roam', 'machine.json'), JSON.stringify({ machineId: machine.machineId }), { mode: 0o600 });
@@ -143,6 +156,7 @@ export async function configureMachine(suite: Suite, machine: V0FixtureMachine, 
   await writeFile(join(machine.root, 'herdr', 'config.json'), JSON.stringify({ app: { binary: join(suite.root, 'closed-app'), home: suite.directories.HERDR_APP_HOME },
     core: { binary: suite.cores!.wrapper, config: join(suite.root, 'core.toml') }, globalRoot: machine.root,
     agentDirectory: machine.agent, shellRc: join(suite.root, 'shellrc'), spaces: [], machines: [] }), { mode: 0o600 });
+  const { migrate } = await fixtureStores(machine);
   const db = openDb(join(machine.root, 'spider.db'));
   try {
     migrate(db, 'global', { machineId: machine.machineId, globalRoot: machine.root });
@@ -157,6 +171,7 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
   }> {
   const ids = sessionMachines.map(() => randomUUID() as SessionId);
   const homes: RunningHome[] = [];
+  const { createHomeStore } = await fixtureStores(hub);
   const hubDb = openDb(join(hub.root, 'spider.db'));
   try {
     const store = createHomeStore({ db: hubDb, hubMachineId: hub.machineId, localMachineId: hub.machineId });
@@ -202,6 +217,7 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
       stores.push(placement.version !== 1 ? undefined : machine === hub
         ? await associateNativeFixtureFolder(db, machine.machineId, cwd, placement.stores)
         : associatePrivateFixtureFolder(db, machine.machineId, cwd, placement.stores));
+      const { migrate, createStorePort, seedSession, exportBatch, mapWorkspace } = await fixtureStores(machine);
       const incoming = createStorePort(readLocalIdentity(machine.root), db,
         placement.version !== 1 ? { unmappedWorktree: worktree } : {});
       try {
@@ -236,6 +252,7 @@ export async function observeV0Homes(hub: V0FixtureMachine, machines: readonly V
   homes: readonly RunningHome[]): Promise<{ machine: string; alias: string; homes: (RelocateHome | null)[] }[]> {
   const homeObservations = [];
   for (const machine of machines) {
+    const { createHomeStore } = await fixtureStores(machine);
     const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });
     try {
       const store = createHomeStore({ db, hubMachineId: hub.machineId, localMachineId: machine.machineId });
@@ -271,9 +288,9 @@ export async function launchFixturePi(suite: Suite, env: Record<string, string>,
   expect(started.sessionFile).toBe(file);
   if (!stores) return driver;
   const marker = 'linked-store-probe';
-  const todo = `Project proof for ${id}`, memory = `Repo proof for ${id}`;
+  const work = `Project proof for ${id}`, memory = `Repo proof for ${id}`;
   await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { [marker]: [
-    tool('linked-project', { action: 'todo', op: 'add', text: todo }),
+    tool('linked-project', { action: 'ledger', op: 'add', goal: work, doneWhen: 'The linked project store is verified', next: 'Inspect the linked store' }),
     tool('linked-repo', { action: 'remember', scope: 'repo', category: 'convention', content: memory,
       justification: 'Keep this example convention with the fixture repo for its future agents.' }),
     text('Linked store probe complete'),
@@ -292,7 +309,7 @@ export async function launchFixturePi(suite: Suite, env: Record<string, string>,
   } finally { catalog.close(); }
   const project = openDb(stores.project, { fileMustExist: true }), repo = openDb(stores.repo, { fileMustExist: true });
   try {
-    expect(project.prepare('SELECT text FROM todos WHERE session_id=? AND text=?').pluck().get(id, todo)).toBe(todo);
+    expect(project.prepare('SELECT goal FROM ledger_work WHERE session_id=? AND goal=?').pluck().get(id, work)).toBe(work);
     expect(repo.prepare('SELECT content FROM memory WHERE content=?').pluck().get(memory)).toBe(memory);
   } finally { project.close(); repo.close(); }
   const hub = readLocalIdentity(env.SPIDER_GLOBAL_ROOT).role === 'hub';

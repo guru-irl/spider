@@ -1,33 +1,59 @@
+import { installLedgerDb } from "./fixtures/ledger-db";
 import { createHostSessionFixture, withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 // packages/host/src/__tests__/extension.test.ts
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { setGlobalDbPathForTests, openDbAt, paths, type Db } from "@spider/db-core";
+import { SessionManager, type ExtensionUIContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, type Component, type TUI } from "@earendil-works/pi-tui";
+import {
+  bindSession,
+  openDb,
+  paths,
+  REPO_SCHEMA,
+  resolveProjectReadOnlyIn,
+  setGlobalDbPathForTests,
+  type Db,
+} from "@spider/db-core";
+import { scratchDbPath } from "@spider/db-core/testutil";
+import type { ToolReply } from "@spider/ledger";
+import * as admission from "../roam/admission";
+import * as history from "../session-run-db";
 import { INTERCOM_EXTENSION_REGISTER_EVENT, INTERCOM_EXTENSION_REGISTRY_READY_EVENT, type IntercomExtensionRegistration } from "@spider/intercom/extension-api";
 import { controlConfig } from "../control";
 import { makeRunHandler } from "@spider/subagents";
 import spiderExtension, { buildActionCtx, sessionIdOf, cwdOf } from "../extension";
 import { HostEmbeddingRuntime } from "../embedding-runtime";
-import { getAction, type SpiderArgs } from "../dispatch";
+import { clearActions, getAction, type SpiderArgs } from "../dispatch";
 import { HOOK_NAMES, registerHooks } from "../hooks";
-import { assertPostOpenIsolation, assertPreflightIsolation, type ExpectedRoots } from "./fixture-safety";
+import { assertPostOpenIsolation, assertPreflightIsolation, gitInit, isPathInside, type ExpectedRoots } from "./fixture-safety";
 
-const scratch = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch", `ext-${process.pid}`);
+let scratch: string;
+let EXPECTED: ExpectedRoots;
+let previousRoot: string;
+let stopLedger: (() => Promise<void>) | undefined;
 const probeHandles: Db[] = [];
-afterEach(() => {
-  for (const db of probeHandles.splice(0)) { try { db.close(); } catch { /* best-effort */ } }
-  setGlobalDbPathForTests(null);
-  rmSync(scratch, { recursive: true, force: true });
+beforeEach(() => {
+  scratch = realpathSync(mkdtempSync(join(dirname(scratchDbPath("host")), "extension-")));
+  EXPECTED = { worktree: scratch, repo: scratch, global: scratch };
+  previousRoot = paths.globalRoot;
+  paths.globalRoot = join(scratch, "global");
+  setGlobalDbPathForTests(join(scratch, "registry.db"));
+  vi.stubEnv("PI_SUBAGENT_CHILD", "");
 });
-
-// `gitInitScratch()` inits the WHOLE fixture root, so every proj-*/cwd-*/todo-* dir a
-// test creates resolves worktree AND repo tier to `scratch` itself (not a narrower
-// subdirectory) — both expected roots below are `scratch`, matching that layout.
-const EXPECTED: ExpectedRoots = { worktree: scratch, repo: scratch, global: scratch };
+afterEach(async () => {
+  try { await stopLedger?.(); }
+  finally {
+    stopLedger = undefined;
+    clearActions();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    for (const db of probeHandles.splice(0)) { try { if (db.raw.open) db.close(); } catch { /* best-effort */ } }
+    setGlobalDbPathForTests(null);
+    paths.globalRoot = previousRoot;
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 /** Permanent isolation guard (do not remove; shared with organism-wiring.test.ts via
  *  fixture-safety.ts). The 'skill' test below drives the real organism runtime with a
@@ -52,8 +78,7 @@ function assertFixtureIsolation(dir: string): void {
  *  line each: resolveProject's `git rev-parse --show-toplevel` walk now terminates at
  *  `scratch` and can never climb out into this real checkout. */
 function gitInitScratch(): void {
-  mkdirSync(scratch, { recursive: true });
-  execFileSync("git", ["init", "-q", scratch]);
+  gitInit(scratch);
   // DB-free: safe to run here regardless of setGlobalDbPathForTests ordering (unlike
   // the post-open guard, which opens DBs and would hit the real global db if run
   // before the override is installed). Covers every fixture-building call site in
@@ -63,7 +88,7 @@ function gitInitScratch(): void {
 }
 
 /** Pre-action probe for the tool.execute/command.handler call sites below that do NOT
- *  already hold a real ActionCtx (control doctor/migrate, the /todos command). Builds
+ *  already hold a real ActionCtx (control doctor/migrate and generic dispatch). Builds
  *  ONE probe ActionCtx using the EXACT SAME resolution inputs (args.cwd presence —
  *  which drives explicitCwd — sessionId, and the ctx cwd hint) the real call just
  *  below it will use, so the probe follows the SAME explicit-cwd-vs-binding path the
@@ -88,6 +113,80 @@ function fakePi() {
     on: (name: string, fn: unknown) => { hooks[name] = fn; },
     _tools: tools, _hooks: hooks, _commands: commands,
   };
+}
+
+const addPlan = { action: "ledger", op: "add", goal: "Write plan", doneWhen: "Plan approved", next: "Draft plan" } as const;
+const listWork = { action: "ledger", op: "list" } as const;
+const viewStatus = { action: "status", op: "view" } as const;
+const unavailable = { isError: true, details: { rows: [] } };
+
+/** Keep generic actions on the cwd's native store. The admitted parent is bound
+ * to a different worktree, so falling back to generic dispatch cannot pass. */
+function ledgerFixture(cwd: string, malformedLocal?: string) {
+  const sessionId = "s-fresh";
+  const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  assertPreflightIsolation(cwd, scratch);
+  // Probe the fallback with the caller's session and no explicit cwd before binding.
+  assertPreActionIsolation(listWork, sessionId, cwd);
+  const bound = join(scratch, "bound");
+  gitInit(bound);
+  assertPreflightIsolation(bound, bound);
+  function open(file: string) {
+    expect(isPathInside(scratch, file)).toBe(true);
+    const db = openDb(file);
+    probeHandles.push(db);
+    return db;
+  }
+  const globalDb = open(join(scratch, "catalog.db"));
+  installLedgerDb(globalDb, machine, "global");
+  bindSession(globalDb, sessionId, bound);
+  const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
+  expect(project.projectKey).toBe(bound);
+  const db = open(project.dbPath);
+  const repoDb = open(project.repoDbPath);
+  assertPostOpenIsolation({ project, db, repoDb, globalDb },
+    { worktree: bound, repo: bound, global: scratch }, { requireRepoKey: true });
+  if (malformedLocal) writeFileSync(join(project.stateRoot, "config.json"), malformedLocal);
+  repoDb.exec(REPO_SCHEMA);
+  installLedgerDb(db, machine);
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
+
+  const gate: admission.Admission = { kind: "ordinary", home: null, blockers: [] };
+  vi.spyOn(admission, "registerAdmission").mockImplementation((pi, ports) => {
+    pi.on("session_start", (_, ctx) => ports.setContext?.(ctx));
+    pi.on("session_shutdown", () => ports.setContext?.(undefined));
+    return { inspect: () => gate, whenSettled: async () => gate, refreshInitialHome: async () => gate,
+      close: async () => {}, freeze: async () => {}, unfreeze: async () => {} };
+  });
+  vi.spyOn(history, "openSessionHistoryDb").mockImplementation(() => ({ db: open(project.dbPath), dbPath: project.dbPath }));
+  const notify = vi.fn();
+  const { pi, hooks, ctx } = createHostSessionFixture({ cwd, sessionId, notify });
+  type Command = { description: string; handler(args: string, caller: unknown): Promise<void> | void };
+  const commands = new Map<string, Command>();
+  Object.assign(pi, { registerCommand(name: string, command: Command) { commands.set(name, command); } });
+  const opened: Db[] = [];
+  spiderExtension(pi, { ...hostUnitPorts, ledger: {
+    open(dir, id) {
+      if (dir !== cwd || id !== sessionId) throw Error("Unexpected Ledger owner");
+      const handle = open(project.dbPath);
+      opened.push(handle);
+      return { db: handle, globalDb: open(globalDb.raw.name), project };
+    },
+    schedule: queueMicrotask,
+  } });
+  // Run admission and Ledger only, without starting the other host producers.
+  async function lifecycle(name: "session_start" | "session_shutdown") {
+    const event = { type: name, reason: name === "session_start" ? "startup" : "reload" };
+    const handlers = hooks.get(name)!;
+    for (const handler of [handlers[0], handlers[2]]) await handler(event, ctx);
+  }
+  const stop = async () => { stopLedger = undefined; await lifecycle("session_shutdown"); };
+  stopLedger = stop;
+  type Tool = Parameters<Parameters<typeof spiderExtension>[0]["registerTool"]>[0];
+  const tool = (pi as typeof pi & { getAllTools(): Tool[] }).getAllTools().find(t => t.name === "spider")!;
+  const execute = (args: SpiderArgs, id = "read", caller: unknown = ctx) =>
+    tool.execute(id, args, undefined, undefined, caller) as Promise<ToolReply>;
+  return { ctx, tool, commands, gate, notify, db, opened, bound, sessionId, execute, start: () => lifecycle("session_start"), stop };
 }
 
 it("unregisters the intercom session lookup when embedding shutdown rejects", async () => {
@@ -289,11 +388,13 @@ describe("spider extension entry", () => {
       const bad = '{"ui.footer": true, }';
       writeFileSync(file, bad);
       try {
-        const pi = fakePi(); spiderExtension(withPiEvents(pi as never), hostUnitPorts);
-        const tool = pi._tools.spider as { execute: (...args: any[]) => Promise<any> };
-        const run = (args: object) => tool.execute("bad-config", { ...args, cwd }, undefined, undefined, { cwd });
-        const todo = await run({ action: "todo", op: "list" });
-        expect(todo.details).toEqual({ todos: [], done: 0 });
+        const f = ledgerFixture(cwd, layer === "worktree" ? bad : undefined);
+        await f.start();
+        const list = await f.execute(listWork);
+        expect(list.isError).not.toBe(true);
+        expect(list.details).toEqual({ rows: [] });
+        assertPreActionIsolation({ action: "control", command: "config", cwd }, "", cwd);
+        const run = (args: SpiderArgs) => f.tool.execute("bad-config", { ...args, cwd }, undefined, undefined, { cwd }) as Promise<any>;
         const memory = await run({ action: "remember", category: "insight", content: "fixture note", justification: "Reusable by future agents; fixture-specific; repo scope." });
         expect(memory.details.content).toBe("fixture note");
         const config = await run({ action: "control", command: "config", op: "get" });
@@ -441,6 +542,8 @@ describe("spider extension entry", () => {
     }
     // async-only: there is NO synchronous option, so the schema must NOT advertise `async`.
     expect(props.async).toBeUndefined();
+    expect(props.action.enum).toContain("ledger");
+    expect(props.action.enum).not.toContain("todo");
     expect(props.tasks.items.required).toEqual(expect.arrayContaining(["agent", "task"]));
   });
 
@@ -654,41 +757,100 @@ describe("spider extension entry", () => {
     expect(c2.cwd).toBe(dirB);
   });
 
-  it("registers a ctx-native 'todo' action that round-trips add\u2192list against ctx.db", async () => {
+  it("round-trips Ledger work through the registered parent tool only in the bound project", async () => {
     gitInitScratch();
-    setGlobalDbPathForTests(join(scratch, `g-todo-${Date.now()}.db`));
-    const pi = fakePi();
-    spiderExtension(withPiEvents(pi as never), hostUnitPorts);
-    const todo = getAction("todo");
-    expect(todo).toBeTypeOf("function");
-    const dbPath = join(scratch, `todo-${Date.now()}.db`);
-    const db = openDbAt(dbPath, "project");
-    await todo!({ action: "todo", op: "add", text: "write plan" } as never, { db, sessionId: "s1" } as never);
-    const res = await todo!({ action: "todo", op: "list" } as never, { db, sessionId: "s1" } as never) as { details: unknown };
-    expect(JSON.stringify(res.details)).toContain("write plan");
-    db.close();
+    const f = ledgerFixture(scratch);
+    expect(getAction("todo")).toBeUndefined();
+    expect(await f.execute(addPlan, "early")).toMatchObject(unavailable);
+    await f.start();
+    const receipt = await f.execute(addPlan, "write");
+    expect(receipt.details.rows).toMatchObject([{ info: { displayNumber: 1, revision: 1 } }]);
+    expect(await f.execute(addPlan, "write")).toEqual(receipt);
+    const list = await f.execute(listWork);
+    expect(list.details.rows).toMatchObject([{ id: receipt.details.rows[0].id, text: "Write plan", info: { state: "next" } }]);
+    expect(list.content[0].text).toContain("Write plan");
+    expect(await f.execute({ ...listWork, sessionId: f.sessionId })).toEqual(list);
+    expect(await f.execute({ ...listWork, sessionId: "other" })).toMatchObject(unavailable);
+    expect(await f.execute({ ...addPlan, cwd: scratch }, "override")).toMatchObject(unavailable);
+    expect(await f.execute(addPlan, "foreign", { ...f.ctx, cwd: f.bound })).toMatchObject(unavailable);
+    expect(await f.execute(listWork, "other", { ...f.ctx, sessionManager: { getSessionId: () => "other" } })).toMatchObject(unavailable);
+    expect(await f.execute(listWork, "retired", { ...f.ctx, sessionManager: { getSessionId() { throw Error("retired"); } } })).toMatchObject(unavailable);
+    await f.stop();
+    expect(f.opened).toHaveLength(1);
+    expect(f.opened[0].raw.open).toBe(false);
+    expect(await f.execute(addPlan, "late")).toMatchObject(unavailable);
+    expect(f.db.prepare("SELECT project, session_id, goal FROM ledger_work").all()).toEqual([
+      { project: f.bound, session_id: f.sessionId, goal: "Write plan" },
+    ]);
   });
 
-  it("registers a real-contract '/todos' command that notifies via ctx.ui.notify", async () => {
+  it("rejects the retired action even when a caller bypasses the advertised schema", async () => {
     gitInitScratch();
-    setGlobalDbPathForTests(join(scratch, `g-cmd-${Date.now()}.db`));
-    const dir = join(scratch, "proj-cmd"); mkdirSync(dir, { recursive: true });
-    // The real /todos handler's getDb resolves via resolveProject(cwd, { sessionId,
-    // explicitCwd: false }) directly (extension.ts) — NOT an explicit args.cwd. The
-    // probe below mirrors that exactly: no `cwd` field on args (so buildActionCtx
-    // computes explicitCwd=false itself), the SAME session id the real ctx.sessionManager
-    // below reports, and dir as the ctx cwd hint — so it actually follows the binding
-    // path the action follows, not an explicit-cwd shortcut that would bypass it.
-    assertPreActionIsolation({ action: "todo" } as SpiderArgs, "s-fresh", dir);
-    const pi = fakePi();
-    spiderExtension(withPiEvents(pi as never), hostUnitPorts);
-    const cmd = pi._commands["todos"] as { description: string; handler: (a: string, c: unknown) => Promise<void> };
-    expect(cmd).toBeTruthy();
+    const f = ledgerFixture(scratch);
+    await f.start();
+    assertPreActionIsolation({ action: "control", cwd: scratch }, "", scratch);
+    const old = await f.tool.execute("old", { action: "todo", op: "list", cwd: scratch } as unknown as SpiderArgs,
+      undefined, undefined, { cwd: scratch });
+    expect(old).toMatchObject({ isError: true, details: { error: "unknown action: todo" } });
+  });
+
+  it("publishes a parent report and refuses stale status reads or legacy bullet writes", async () => {
+    gitInitScratch();
+    const f = ledgerFixture(scratch);
+    await f.start();
+    const added = await f.execute(addPlan, "plan");
+    expect(await f.execute({ action: "status", op: "set", headline: "Old", done: [], now: ["Draft"], next: ["Check"] }, "old"))
+      .toMatchObject(unavailable);
+    expect(await f.execute(viewStatus)).toMatchObject({ isError: false, details: { rows: [] } });
+    const report = { action: "status", op: "set", ownerRevision: 1, parts: [
+      { kind: "overview", text: "Approval pending", unresolvedReviewCount: 0 },
+      { kind: "section", id: added.details.rows[0].id, sourceRevision: 1, text: "Draft plan", referenceIds: [] },
+    ] } as const;
+    expect(await f.execute(report, "publish")).toMatchObject({ details: { requested: true } });
+    expect((await f.execute(viewStatus)).content[0].text).toContain("Approval pending");
+    expect((await f.execute({ action: "status", op: "history" })).details.rows)
+      .toMatchObject([{ text: "Approval pending", info: { version: 1 } }]);
+    expect(await f.execute(viewStatus, "foreign", { ...f.ctx, cwd: f.bound })).toMatchObject(unavailable);
+    await f.stop();
+    expect(await f.execute(viewStatus)).toMatchObject(unavailable);
+  });
+
+  it("opens the protected /ledger command for the active caller only, without a /todos alias", async () => {
+    gitInitScratch();
+    const dir = join(scratch, "proj-cmd"); mkdirSync(dir);
+    const f = ledgerFixture(dir);
+    await f.start();
+    expect(f.commands.has("todos")).toBe(false);
+    expect(f.commands.has("status")).toBe(true);
+    const cmd = f.commands.get("ledger")!;
     expect(cmd.description).toBeTypeOf("string");
+    expect(cmd.description).toContain("Ledger");
     expect(cmd.handler).toBeTypeOf("function");
-    const notified: string[] = [];
-    await cmd.handler("", { cwd: dir, sessionManager: { getSessionId: () => "s-fresh" }, hasUI: true, ui: { notify: (m: string) => notified.push(m) } });
-    expect(notified.join("\n")).toContain("(no todos)");
+    expect(cmd).not.toHaveProperty("openWork");
+    const screens: string[] = [];
+    const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
+      const tui = { terminal: { rows: 40, columns: 120 }, requestRender() {} } as unknown as TUI;
+      const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+      const overlay = factory(tui, theme, {} as never, resolve) as Component;
+      screens.push(stripTerminalSequences(overlay.render(120).join("\n")));
+      overlay.handleInput?.("\x1b");
+    });
+    Object.assign(f.ctx.ui, { custom });
+    await cmd.handler("", { ...f.ctx, cwd: f.bound });
+    expect(screens).toHaveLength(0);
+    await cmd.handler("", f.ctx);
+    expect(screens[0]).toContain("No active items.");
+    await f.execute(addPlan, "create");
+    await cmd.handler("", f.ctx);
+    expect(screens[1]).toContain("Write plan");
+    expect(f.notify).not.toHaveBeenCalled();
+    f.gate.kind = "blocked";
+    await cmd.handler("", f.ctx);
+    expect(f.notify).toHaveBeenCalledWith(expect.any(String), "warning");
+    f.gate.kind = "ordinary";
+    await f.stop();
+    await cmd.handler("", f.ctx);
+    expect(screens).toHaveLength(2);
   });
 
   it("routes the now-wired 'skill' action at the tool boundary (no Phase-0 stub)", async () => {

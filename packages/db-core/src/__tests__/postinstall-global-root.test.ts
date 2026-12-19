@@ -104,7 +104,7 @@ describe("postinstall global DB bootstrap", () => {
     const path = join(root, "spider.db");
     const db = new Database(path);
     db.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('unchanged')");
-    db.pragma("user_version = 15");
+    db.pragma("user_version = 16");
     db.close();
     const before = createHash("sha256").update(readFileSync(path)).digest("hex");
     runPostinstall(f, root);

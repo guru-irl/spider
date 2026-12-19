@@ -225,6 +225,7 @@ export interface SessionMachinePorts {
   confirm(home: RunningHome, placement: SessionPlacement): Promise<V0Result<{ terminal: string }>>;
 }
 export interface RelocatePorts extends SessionMachinePorts, Partial<ArrivalFinalizer> {
+  verifyLedger: import("../ledger-upgrade-contracts").VerifyLedger;
   homes: HomeStore;
   journal: RelocateJournal;
   relocateMachineTarget?(machineId: MachineId): string;
@@ -252,6 +253,7 @@ export interface SetHomeRequest {
   confirmation: string;
 }
 export interface SetHomePorts extends SessionMachinePorts {
+  verifyLedger: import("../ledger-upgrade-contracts").VerifyLedger;
   homes: HomeStore;
   newMoveId(): RelocateId;
   withSession<T>(sessionId: SessionId, run: () => Promise<T>): Promise<T>;
@@ -282,6 +284,7 @@ export interface RelocateAdapterOptions {
   homes: HomeStore;
   journal: Journal;
   sync: SyncService;
+  ledger?: import("./ledger-gate").LedgerAccess;
   transport: Transport;
   clock: Clock;
   git: GitPorts;

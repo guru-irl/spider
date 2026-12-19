@@ -178,11 +178,12 @@ interface BackupIdentity {
   version: number;
   device: string;
   inode: string;
+  sourceStamp: string;
 }
 
 interface BackupManifest extends BackupIdentity { sha256: string }
 
-class BackupIdentityMismatch extends Error {}
+export class BackupIdentityMismatch extends Error {}
 
 function validateBackup(file: string, identity: BackupIdentity, options: MachineIdentityOptions): void {
   const manifestPath = `${file}.json`;
@@ -193,7 +194,8 @@ function validateBackup(file: string, identity: BackupIdentity, options: Machine
     manifest = JSON.parse(readFileSync(fd, "utf8")) as BackupManifest;
   } finally { closeSync(fd); }
   if (!manifest || manifest.scope !== identity.scope || manifest.pathHash !== identity.pathHash ||
-      manifest.version !== identity.version || manifest.device !== identity.device || manifest.inode !== identity.inode) {
+      manifest.version !== identity.version || manifest.device !== identity.device || manifest.inode !== identity.inode ||
+      manifest.sourceStamp !== identity.sourceStamp) {
     throw new BackupIdentityMismatch("Core backup store identity or version does not match");
   }
   if (backupDigest(file, options) !== manifest.sha256) throw new Error("Core backup digest does not match");
@@ -227,11 +229,8 @@ export function backupBeforeMigration(
   privateDirectory(roam, options);
   const directory = join(roam, "backups");
   privateDirectory(directory, options);
-  const identity: BackupIdentity = {
-    scope, pathHash: createHash("sha256").update(source).digest("hex"), version: expectedVersion,
-    device: String(sourceStat.dev), inode: String(sourceStat.ino),
-  };
-  const stem = `${scope}-${identity.pathHash}-v${expectedVersion}`;
+  const pathHash = createHash("sha256").update(source).digest("hex");
+  const stem = `${scope}-${pathHash}-v${expectedVersion}`;
   const baseFile = join(directory, `${stem}.db`);
   const lockPath = `${baseFile}.lock`;
   try { closeSync(openPrivateFile(lockPath, options)); } catch (error) {
@@ -242,6 +241,21 @@ export function backupBeforeMigration(
   const lock = openSqliteRaw(lockPath, { timeout: BUSY_TIMEOUT_MS, fileMustExist: true });
   try {
     return lock.transaction(() => {
+      if (db.raw.pragma("user_version", { simple: true }) !== expectedVersion) {
+        throw new BackupIdentityMismatch("Core schema changed before its backup");
+      }
+      const lockedSource = statSync(source, { bigint: true });
+      if (lockedSource.dev !== sourceStat.dev || lockedSource.ino !== sourceStat.ino) {
+        throw new Error("Core backup source identity changed");
+      }
+      // A retry can follow more writes to the same v14 store, including
+      // commits still in the WAL. Sample both files under the backup lock.
+      const wal = statSync(`${source}-wal`, { bigint: true, throwIfNoEntry: false });
+      const walBytes = wal?.size ?? 0n;
+      const identity: BackupIdentity = {
+        scope, pathHash, version: expectedVersion, device: String(lockedSource.dev), inode: String(lockedSource.ino),
+        sourceStamp: `${lockedSource.size}:${lockedSource.mtimeNs}:${walBytes}:${wal?.mtimeNs ?? 0n}`,
+      };
       const candidates = [baseFile, ...readdirSync(directory)
         .filter(name => name.startsWith(`${stem}-`) && name.endsWith(".db"))
         .map(name => join(directory, name))];
@@ -257,11 +271,6 @@ export function backupBeforeMigration(
       const file = existsSync(baseFile) || existsSync(`${baseFile}.json`)
         ? join(directory, `${stem}-${Date.now()}-${randomUUID()}.db`)
         : baseFile;
-      const lockedSource = statSync(source, { bigint: true });
-      if (lockedSource.dev !== sourceStat.dev || lockedSource.ino !== sourceStat.ino) {
-        throw new Error("Core backup source identity changed");
-      }
-      const walBytes = existsSync(`${source}-wal`) ? statSync(`${source}-wal`, { bigint: true }).size : 0n;
       const space = statfsSync(directory, { bigint: true });
       if (space.bavail * space.bsize < lockedSource.size + walBytes + 16n * 1024n * 1024n) {
         throw new Error("Insufficient space for core backup");

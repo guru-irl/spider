@@ -1,10 +1,18 @@
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { migrate, openDb, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { linkLegacyCutoverStore } from "@spider/db-core/roam/repo-map";
+import { replicaPath } from "@spider/db-core/roam/catalog";
+import { assertPlannedStore, confirmNativeReadback, installCheckedProof, putPlan, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
+import { confirmedCut, evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
+import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
+import type { Sha } from "@spider/db-core/roam/upgrade-contracts";
+import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
+import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { readFolderAssociation, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { openJournal } from "../journal";
@@ -331,6 +339,111 @@ it("retries a failed private copy without changing the saved home or stream", as
   expect(linked.file).not.toBe(f.projectFile);
   expect(resolveProjectReadOnlyIn(f.db, f.cwd, stopped).dbPath).toBe(linked.file);
   expect(readManagedHome(f.db, stopped)).toEqual(before);
+  for (const key of [repo, worktree] as const) {
+    const reopened = openDb(verifyStoreLink(f.db, key).file, { fileMustExist: true });
+    try { assertPlannedStore(f.db, key, reopened); } finally { reopened.close(); }
+  }
+});
+
+it("reopens the same private file after publication outlives the catalog transaction", () => {
+  const f = fixture("box");
+  const destination = replicaPath(f.db, repo);
+  expect(() => f.db.raw.transaction(() => {
+    linkLegacyCutoverStore(f.db, repo, "box");
+    throw new Error("catalog interrupted");
+  }).immediate()).toThrow("catalog interrupted");
+  expect(readStoreLink(f.db, repo)).toBeUndefined();
+  const inode = lstatSync(destination, { bigint: true }).ino;
+  linkLegacyCutoverStore(f.db, repo, "box");
+  const linked = verifyStoreLink(f.db, repo);
+  expect(linked.ino).toBe(String(inode));
+  const reopened = openDb(linked.file, { fileMustExist: true });
+  try { assertPlannedStore(f.db, repo, reopened); } finally { reopened.close(); }
+});
+
+it("reopens a verified noLegacy worktree but not a copy substituted for the source", () => {
+  const f = fixture("box"), original = join(f.cwd, ".spider", "old.db");
+  const source = openDb(original), options = { machineId: box, globalRoot: f.root };
+  try {
+    source.exec(V13.worktree);
+    source.raw.pragma("user_version = 13");
+    migrate(source, "worktree", options);
+    expect(readUpgrade(source).kind).toBe("noLegacy");
+  } finally { source.close(); }
+  const other = `${original}.other`;
+  copyFileSync(original, other);
+  writeLocal(f.db, "mapping-redirect", worktree, other);
+  expect(() => linkLegacyCutoverStore(f.db, worktree, "box")).toThrow(/proof does not match/i);
+  expect(readStoreLink(f.db, worktree)).toBeUndefined();
+  writeLocal(f.db, "mapping-redirect", worktree, original);
+  linkLegacyCutoverStore(f.db, worktree, "box");
+  const reopened = openDb(verifyStoreLink(f.db, worktree).file, { fileMustExist: true });
+  try {
+    migrate(reopened, "worktree", options);
+    expect(readUpgrade(reopened).kind).toBe("noLegacy");
+    assertPlannedStore(f.db, worktree, reopened);
+  } finally { reopened.close(); }
+});
+
+it("refuses a byte copy substituted for the interrupted staging file", () => {
+  const f = fixture("box");
+  expect(() => linkLegacyCutoverStore(f.db, repo, "box", undefined, () => { throw new Error("interrupted"); })).toThrow("interrupted");
+  const destination = replicaPath(f.db, repo);
+  const staged = join(dirname(destination), `.cutover-staged-${basename(destination)}`);
+  copyFileSync(staged, `${staged}.other`);
+  renameSync(`${staged}.other`, staged);
+  expect(() => linkLegacyCutoverStore(f.db, repo, "box")).toThrow(/cutover copy/i);
+  expect(readStoreLink(f.db, repo)).toBeUndefined();
+});
+
+it("refuses publication if the staged copy loses its source receipt", () => {
+  const f = fixture("box"), destination = replicaPath(f.db, repo);
+  const staged = join(dirname(destination), `.cutover-staged-${basename(destination)}`);
+  expect(() => linkLegacyCutoverStore(f.db, repo, "box", undefined, () => {
+    const db = openDb(staged, { fileMustExist: true });
+    try { writeLocal(db, "context-cutover-source", repo, undefined); } finally { db.close(); }
+  })).toThrow(/cutover copy/i);
+  expect(readStoreLink(f.db, repo)).toBeUndefined();
+});
+
+it("does not replace a planned holder with a private copy", () => {
+  const f = fixture("box"), source = openDb(f.repoFile);
+  const { instance, stream } = readUpgrade(source);
+  source.close();
+  if (!stream) throw new Error("Missing repo stream");
+  const holders = [{ key: repo, machine: box, instance, stream }] as const;
+  f.db.raw.transaction(() => putPlan(f.db, { hub: box, digest: evidenceDigest(holders), holders })).immediate();
+  expect(() => linkLegacyCutoverStore(f.db, repo, "box")).toThrow(/planned store/i);
+  expect(readStoreLink(f.db, repo)).toBeUndefined();
+});
+
+it.each(["native", "upgrade"])("holds a box copy of a checked %s worktree", kind => {
+  const f = fixture("box");
+  function original(machine: string) {
+    const legacy = createReplica("worktree", machine), file = legacy.db.raw.name;
+    legacy.db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(kind === "native" ? null : worktree);
+    legacy.db.close();
+    const observed = inspectLegacyFile(file, "worktree", { scratchRoot: f.root, nativeProject: f.cwd });
+    if (observed.kind !== "present") throw new Error("Missing legacy worktree");
+    return observed.inventory;
+  }
+  const inventory = original(box), file = inventory.file.path;
+  const hubCut = kind === "upgrade" ? confirmedCut(original(hub)) : undefined;
+  const digest = evidenceDigest(inventory);
+  const upgrade = { inventory, globalRoot: f.root, machine: box, manifest: digest, generation: digest,
+    release: evidenceDigest("fixture"), roots: [], dispositions: [], homes: [], plan: null };
+  const db = openDb(file);
+  try {
+    migrate(db, "worktree", { machineId: box, globalRoot: f.root, projectKey: f.cwd }, { upgrade, installUpgrade(target, backup) {
+      installCheckedProof(target, upgrade, createHash("sha256").update(readFileSync(backup)).digest("hex") as Sha);
+      saveBinding(target, { generation: digest, hub, ...(hubCut ? { hubCut } : {}) });
+    } });
+    if (kind === "native") confirmNativeReadback(db);
+    expect(readUpgrade(db).kind).toBe(kind);
+  } finally { db.close(); }
+  writeLocal(f.db, "mapping-redirect", worktree, file);
+  expect(() => linkLegacyCutoverStore(f.db, worktree, "box")).toThrow(/cannot copy.*proof/i);
+  expect(readStoreLink(f.db, worktree)).toBeUndefined();
 });
 
 it.each([true, false])("waits for all mapped worktree writers before copying a box repo (has placement: %s)", async hasPlacement => {
@@ -515,5 +628,11 @@ it("starts the exact settled legacy copy after conversion without a new arrival 
     expect(readFileSync(old.file)).toEqual(transcript);
     if (placement.version !== 1) throw new Error("fixture was not converted");
     await expect(inspectContextSource(placement, home, options)).rejects.toMatchObject({ code: "legacy-record-unconverted" });
+    // An extra link invalidates the proof even though the linked inode still matches.
+    linkSync(verifyStoreLink(core.db, worktree).file, join(f.root, "extra-link.db"));
+    expect(await local.start(home, placement)).toMatchObject({ ok: false, refusal: {
+      code: "destination-copy-missing", message: expect.stringContaining("Ledger home or store proof"),
+    } });
+    expect(launch).toHaveBeenCalledTimes(1);
   } finally { core.close(); }
 });

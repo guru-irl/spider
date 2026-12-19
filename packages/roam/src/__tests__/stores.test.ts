@@ -4,7 +4,6 @@ import { renameSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, s
 import { dirname, join } from "node:path";
 import { openDb, WORKTREE_SCHEMA } from "@spider/db-core";
 import * as dbApi from "@spider/db-core";
-import { addTodo } from "../../../todo/src/store";
 import { createReplica } from "@spider/db-core/testutil";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -25,7 +24,7 @@ afterEach(() => { vi.restoreAllMocks(); for (const f of fixtures.splice(0).rever
 function fixture() {
   const global = createReplica("global", HUB), source = createReplica("worktree", BOX); fixtures.push(global, source);
   source.db.prepare("INSERT INTO sessions(id,name,started_at) VALUES ('session-a','portable',1)").run();
-  source.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-a','session-a',1,'portable',1)").run();
+  source.db.prepare("INSERT INTO runs(id,session_id,agent,status,task) VALUES ('run-a','session-a','worker','running','portable')").run();
   seedSession(source.db, "session-a", 1, source.storeKey, 4096);
   const config = { enabled: true, role: "hub" as const, machineId: HUB, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "core", syncMs: 120_000, limits: { ...DEFAULT_LIMITS }, intercom: disabledIntercom() };
   const stores = createStorePort(config, global.db); fixtures.push(stores);
@@ -76,7 +75,7 @@ it("store adapter catalogs only committed sessions and ignores wire paths", asyn
   expect(openedPaths).not.toContain(foreignPath);
   expect(receipt.through).toBe(2);
   expect(stores.cursor(source.storeKey, BOX, batch.header.senderStream)).toBe(2);
-  expect(stores.openStore(source.storeKey).db.prepare("SELECT text FROM todos_fts WHERE todos_fts MATCH 'portable'").all()).toHaveLength(1);
+  expect(stores.openStore(source.storeKey).db.prepare("SELECT name FROM sessions_fts WHERE sessions_fts MATCH 'portable'").all()).toHaveLength(1);
 }, 5000);
 it("records successful SQLite export and lexical apply durations", async () => {
   const { source, stores } = fixture();
@@ -88,7 +87,7 @@ it("records successful SQLite export and lexical apply durations", async () => {
   expect(Number.isFinite(exportMs) && exportMs >= 0).toBe(true);
   expect(Number.isFinite(importMs) && importMs >= 0).toBe(true);
   expect(receipt.applyMs).not.toBeNull();
-  expect(stores.openStore(source.storeKey).db.prepare("SELECT count(*) AS n FROM todos_fts WHERE todos_fts MATCH 'portable'").get()).toEqual({ n: 1 });
+  expect(stores.openStore(source.storeKey).db.prepare("SELECT count(*) AS n FROM sessions_fts WHERE sessions_fts MATCH 'portable'").get()).toEqual({ n: 1 });
   if (process.env.SPIDER_ROAM_TIMING === "1") process.stdout.write(`${JSON.stringify({ bytes: batch.byteLength, exportMs, importMs, applyMs: receipt.applyMs })}\n`);
 }, 5000);
 it("agent store effects catalog only after the actual apply commits", async () => {
@@ -138,13 +137,13 @@ it("catalog recovery skips a future mapped schema without changing it", async ()
   await stores.accept(source.storeKey, batch);
   const target = createReplica("worktree", HUB); fixtures.push(target);
   target.db.prepare("INSERT INTO sessions(id,name,started_at) VALUES ('future-session','future',1)").run();
-  target.db.pragma("user_version=15");
+  target.db.pragma("user_version=16");
   global.db.prepare("DELETE FROM roam_locations").run();
   global.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)").run(target.root);
   writeLocal(global.db, "mapping-redirect", source.storeKey, target.db.raw.name);
   stores.recoverCatalog();
   expect(global.db.prepare("SELECT session_id FROM roam_locations").all()).toEqual([]);
-  expect(Number(target.db.pragma("user_version"))).toBe(15);
+  expect(Number(target.db.pragma("user_version"))).toBe(16);
 }, 5000);
 
 it("mapping fences re-resolve placement before retrying the same batch", async () => {
@@ -163,19 +162,6 @@ it("mapping fences re-resolve placement before retrying the same batch", async (
   expect(old.prepare("SELECT id FROM sessions").all()).toEqual([]);
   expect(target.db.prepare("SELECT id FROM sessions").all()).toEqual([{ id: "session-a" }]);
   expect(stores.cursor(source.storeKey, "", "mapping-fence")).toBe(0);
-}, 5000);
-it("unlogged collisions consult the global home instead of retired membership", async () => {
-  const { global, source, stores } = fixture();
-  const target = stores.openStore(source.storeKey).db;
-  addTodo(target, "session-a", "local");
-  const localUuid = (target.prepare("SELECT uuid FROM todos").get() as { uuid: string }).uuid;
-  target.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('session-a',1,'retired')").run();
-  const batch = await exportBatch(source.db, { after: 0, targetBytes: 4096, batchId: "batch-a" }, policy);
-  await expect(stores.accept(source.storeKey, batch)).rejects.toThrow(new RegExp(`${localUuid}.*todo-a|todo-a.*${localUuid}`));
-  expect(stores.cursor(source.storeKey, BOX, batch.header.senderStream)).toBe(0);
-  global.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES ('session-a',?,1,NULL,1)").run(BOX);
-  await stores.accept(source.storeKey, batch);
-  expect(target.prepare("SELECT uuid,text FROM todos").all()).toEqual([{ uuid: "todo-a", text: "portable" }]);
 }, 5000);
 it("unrelated older registered checkouts do not block healthy replica placement", async () => {
   const { global, source, stores } = fixture();
@@ -211,11 +197,10 @@ it("registered store discovery is cached until the registry changes", () => {
   expect(stores.openStore(added.storeKey).db.raw.name).toBe(added.db.raw.name);
 }, 5000);
 it("registered repository memory resolves to its existing store", async () => {
-  const { global, source, stores } = fixture(); const repo = createReplica("repo", HUB); fixtures.push(repo);
+  const { global, source, stores } = fixture(); const repo = createReplica("repo", HUB, { file: "spider/repo.db" }); fixtures.push(repo);
   repo.db.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('memory-a','convention','portable',1)").run();
   enableMemoryCapture(repo.db, repo.storeKey);
-  const directory = join(repo.root, "spider"); mkdirSync(directory, { mode: 0o700 }); const file = join(directory, "repo.db");
-  await repo.db.raw.backup(file); chmodSync(file, 0o600);
+  const file = repo.db.raw.name;
   global.db.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,db_path,created_at,last_seen_at) VALUES ('registered',?,?,?,1,1)")
     .run(source.root, repo.root, source.db.raw.name);
   const batch = await stores.export(repo.storeKey, 0, 4096, "repository-batch");
@@ -224,18 +209,18 @@ it("registered repository memory resolves to its existing store", async () => {
 }, 5000);
 it("oversized singleton exports name the row and leave it untrimmed", async () => {
   const { source, stores, config } = fixture();
-  source.db.prepare("UPDATE todos SET text=? WHERE uuid='todo-a'").run("x".repeat(4096));
+  source.db.prepare("UPDATE runs SET task=? WHERE id='run-a'").run("x".repeat(4096));
   const batch = await exportBatch(source.db, { after: 0, targetBytes: 16_384, batchId: "source" }, { encode: (_entity, body) => body });
   await stores.accept(source.storeKey, batch);
   config.limits.hardBatchBytes = 2048;
-  await expect(stores.export(source.storeKey, 2, 1024, "singleton")).rejects.toThrow(/Roaming row todos\/todo-a exceeds the configured batch limit/);
-  expect(stores.openStore(source.storeKey).db.prepare("SELECT length(text) AS n FROM todos").get()).toEqual({ n: 4096 });
+  await expect(stores.export(source.storeKey, 2, 1024, "singleton")).rejects.toThrow(/Roaming row runs\/run-a exceeds the configured batch limit/);
+  expect(stores.openStore(source.storeKey).db.prepare("SELECT length(task) AS n FROM runs").get()).toEqual({ n: 4096 });
 }, 5000);
 it("a future global schema refuses before application queries", () => {
-  const { global, config } = fixture(); global.db.pragma("user_version=15");
+  const { global, config } = fixture(); global.db.pragma("user_version=16");
   const prepare = vi.spyOn(global.db, "prepare");
   expect(() => createStorePort(config, global.db)).toThrow();
-  expect(prepare).not.toHaveBeenCalled(); global.db.pragma("user_version=14");
+  expect(prepare).not.toHaveBeenCalled(); global.db.pragma("user_version=15");
 }, 5000);
 it("store adapters reject a mismatched global identity before mutation", () => {
   const { global, config } = fixture();

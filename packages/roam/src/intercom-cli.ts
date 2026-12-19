@@ -1,3 +1,4 @@
+import { assertDispatch, dispatchOptions } from "./peer-policy";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -57,6 +58,7 @@ export async function runIntercomEnrollCli(input: { root: string; graphFile: str
     const tty = options.tty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
     if (!tty) throw new Error("peer-consent-required");
     const config = readLocalIdentity(input.root); if (config.role !== "hub") throw new Error("intercom-requires-hub");
+    if (config.peerPolicySha256 !== undefined) { io.err("intercom-enrollment-blocked-by-peer-policy\n"); return 1; }
     const pairs = graphFile(input.graphFile, config.peers), operationId = input.operationId ?? randomUUID();
     const request = { operation: { id: operationId, kind: "intercom-enrollment", machineId: config.machineId, expectedEpoch: null, args: {} }, pairs };
     const journal = options.journal ?? openJournal(join(input.root, "roam", "journal.db"));
@@ -111,10 +113,14 @@ export async function runIntercomRevokeCli(input: { root: string; pairId: string
         ? { ...selected, alias: record.resources.route.name } : selected;
     };
     let created: ProvisionTransport | undefined;
-    const getTransport = (): ProvisionTransport => created ??= createProvisionTransport({ binary: loadHerdrConfig(input.root).core.binary,
-      env: process.env, enrolled: (remote ? [remote] : [pair.source, pair.target]).map(effective) }, options.journal ?? openJournal(join(input.root, "roam", "journal.db")));
+    const getTransport = (): ProvisionTransport => created ??= createProvisionTransport(dispatchOptions(config, loadHerdrConfig(input.root).core.binary,
+      process.env, (remote ? [remote] : [pair.source, pair.target]).map(effective)), options.journal ?? openJournal(join(input.root, "roam", "journal.db")));
     const delegate = (): ProvisionTransport => options.transport ?? getTransport();
-    const lazy: IntercomRevocationTransport = { pinIntercomPeer: peer => delegate().pinIntercomPeer(effective(peer)),
+    const lazy: IntercomRevocationTransport = { pinIntercomPeer: async peer => {
+      const selected = effective(peer);
+      assertDispatch(config, selected);
+      return delegate().pinIntercomPeer(selected);
+    },
       transport: { exec: (...args) => delegate().transport.exec(...args) } };
     const ports = options.revokePorts ?? createProductionIntercomRevocationPorts({ root: input.root, localMachineId: config.machineId, hub: config.role === "hub", fenceEpoch: input.fenceEpoch, transport: lazy,
       async localCore() {

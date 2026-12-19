@@ -60,6 +60,7 @@ function fakePi() {
     registerMessageRenderer: () => {},
     on: (name: string, fn: (...args: unknown[]) => unknown) => {
       (hooks[name] ??= []).push(fn);
+      return () => { hooks[name] = hooks[name].filter(handler => handler !== fn); };
     },
     listModels: () => [],
     _tools: tools, _hooks: hooks, _commands: commands,

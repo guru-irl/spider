@@ -4,12 +4,40 @@ import { constants, type Stats } from 'node:fs';
 import { chmod, lstat, mkdir, open, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
-import type { Owner, SessionFeed } from '../contracts.js';
-import { applyFeedHeartbeat, parseFeed, runForFeedWire } from '../../assets/shared/feed.js';
+import type { LedgerCounts, LedgerRow, LedgerSummary, Owner, SessionFeed } from '../contracts.js';
+import { applyFeedHeartbeat, cleanDisplayName, LEDGER_BYTES, LEDGER_FIELD_BYTES, LEDGER_ROWS, parseCurrentFeed, parseFeed, runForFeedWire } from '../../assets/shared/feed.js';
 import { ensureFeedWriter, releaseFeedWriter, withFeedWriterLock, feedWriterLiveness, removeDeadFeedWriter } from './writer.js';
 import { boundedEntries, socketPresence } from './cleanup.js';
 import { HerdrError } from '../client/parse.js';
 export const MAX_FEED_BYTES: number = 1024 * 1024;
+// Bound escaped JSON bytes, not UTF-16 units. Leave room for IDs and counts in the 8 KiB page.
+function preview(text: string): string {
+  let result = '', bytes = 0;
+  for (const point of cleanDisplayName(text)) {
+    bytes += Buffer.byteLength(JSON.stringify(point)) - 2;
+    if (bytes > LEDGER_FIELD_BYTES) return result + '…';
+    result += point;
+  }
+  return result;
+}
+
+/** Use the first authorized active page and counts from the same storage snapshot. */
+export function ledgerFeed(page: { rows: readonly LedgerRow[]; staleReport: boolean }, counts: LedgerCounts): LedgerSummary {
+  const { active, paused, ended, due, review } = counts;
+  const rows = page.rows.slice(0, LEDGER_ROWS).map(({ sessionId, id, state, goal, next, latest, skippedReview }) => ({
+    sessionId, id, state, goal: preview(goal), next: preview(next), latest: preview(latest),
+    ...(skippedReview === undefined ? {} : { skippedReview }),
+  }));
+  const summary: LedgerSummary = { ready: true, active, paused, ended, due, review, total: active + paused + ended,
+    staleReport: page.staleReport, rows, truncated: active > rows.length };
+  // Opaque IDs may themselves require escaping. Never shorten an identity.
+  while (Buffer.byteLength(JSON.stringify(summary)) > LEDGER_BYTES) {
+    if (rows.length <= 1) throw feedError('invalid-feed');
+    rows.pop(); summary.truncated = true;
+  }
+  return summary;
+}
+
 /** Share the drain promise; notifications during a write request only the latest snapshot. */
 export function coalesceFeedWrites(write: () => Promise<void>): () => Promise<void> {
   let pending: Promise<void> | undefined;
@@ -113,7 +141,7 @@ async function currentPublication(root: string, owner: Pick<Owner, 'sessionId' |
   try {
     const info = await privateMetadata(file, MAX_FEED_BYTES), known = published.get(key);
     if (known?.stamp === stamp(info)) return known;
-    const feed = parseFeed(await readPrivateText(file, MAX_FEED_BYTES));
+    const feed = parseCurrentFeed(await readPrivateText(file, MAX_FEED_BYTES));
     if (!feed || feed.sessionId !== owner.sessionId) throw feedError('invalid-feed');
     const value: Published = { stamp: stamp(info), generation: feed.generation, lifecycle: feed.lifecycle };
     remember(key, value); return value;
@@ -196,6 +224,7 @@ function enqueueSessionFeed(root: string, feed: SessionFeed): FeedWrites {
 }
 /** Publications of one generation share a drain and retain only the latest queued state. */
 export function publishSessionFeed(root: string, feed: SessionFeed, onReceipt?: (receipt: symbol | undefined) => void): Promise<void> {
+  if (feed.version !== 2 || Object.hasOwn(feed, 'todos') || typeof feed.ledger?.ready !== 'boolean') return Promise.reject(feedError('invalid-feed'));
   const state = enqueueSessionFeed(root, feed);
   if (!onReceipt) return state.pending;
   // A coalesced-away snapshot has no receipt and cannot use the unchanged path.
@@ -209,26 +238,18 @@ async function writeSessionFeed(root: string, feed: SessionFeed): Promise<symbol
   const runs = feed.runs.rows.slice(0, MAX_ROWS).map(runForFeedWire);
   const bounded: SessionFeed = { ...feed,
     runs: { ...feed.runs, rows: runs, truncated: feed.runs.truncated || feed.runs.rows.length > MAX_ROWS },
-    todos: { ...feed.todos, rows: feed.todos.rows.slice(0, MAX_ROWS), truncated: feed.todos.truncated || feed.todos.rows.length > MAX_ROWS },
     approvals: feed.approvals.slice(0, MAX_ROWS), triggers: feed.triggers.slice(0, MAX_ROWS),
     notifications: boundedNotifications(feed.notifications), errors: [...feed.errors.slice(0, MAX_ERRORS - truncated.length), ...truncated] };
   let size = Buffer.byteLength(JSON.stringify(bounded));
   const runSizes = bounded.runs.rows.map(row => Buffer.byteLength(JSON.stringify(row)));
-  const todoSizes = bounded.todos.rows.map(row => Buffer.byteLength(JSON.stringify(row)));
-  let runBytes = runSizes.reduce((a, b) => a + b + 1, 0);
-  let todoBytes = todoSizes.reduce((a, b) => a + b + 1, 0);
-  while (size > MAX_FEED_BYTES && (runSizes.length || todoSizes.length)) {
-    if (runBytes > todoBytes) {
-      const bytes = runSizes.pop()! + (runSizes.length ? 1 : 0); runBytes -= bytes; size -= bytes;
-      bounded.runs.rows.pop(); bounded.runs.truncated = true;
-    } else {
-      const bytes = todoSizes.pop()! + (todoSizes.length ? 1 : 0); todoBytes -= bytes; size -= bytes;
-      bounded.todos.rows.pop(); bounded.todos.truncated = true;
-    }
+  // Keep the small Ledger page intact. Runs can still fill the remaining feed budget.
+  while (size > MAX_FEED_BYTES && runSizes.length) {
+    size -= runSizes.pop()! + (runSizes.length ? 1 : 0);
+    bounded.runs.rows.pop(); bounded.runs.truncated = true;
   }
   const text = JSON.stringify(bounded);
   if (Buffer.byteLength(text) > MAX_FEED_BYTES) throw feedError('feed-too-large');
-  if (!parseFeed(text)) throw feedError('invalid-feed');
+  if (!parseCurrentFeed(text)) throw feedError('invalid-feed');
   if (!/^[A-Za-z0-9_-]{1,160}$/.test(feed.sessionId)) throw feedError('invalid-session-id');
   await privateDirectory(root); await privateDirectory(join(root, 'sessions'));
   const key = cacheKey(root, feed.sessionId), file = join(root, 'sessions', feed.sessionId, 'session.json');

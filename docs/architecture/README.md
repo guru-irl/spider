@@ -1,10 +1,6 @@
 # Architecture overview
 
-Spider is one pi coding-agent extension. It puts memory, unified search, todos,
-subagents, sandboxed execution, web fetch, and a skills library on one shared
-SQLite database. This document describes the shape of the system. It covers the
-one tool the agent calls, the layered packages behind it, the database they all
-share, and the path a call takes from tool invocation to rendered result.
+Spider is one pi coding-agent extension. It provides memory, unified search, Ledger work, subagents, sandboxed execution, web fetch, and a skills library across shared SQLite database tiers. This document covers the tool, package layers, storage, and the path from a call to a rendered result.
 
 For the tables those packages read and write, see
 [`data-model.md`](./data-model.md). For the feedback and learning loops that run
@@ -14,30 +10,14 @@ document does not repeat either one.
 
 ## The one-tool model
 
-The agent has one tool, named `spider`. Every operation is an `action` on that
-tool: `search`, `remember`, `recall`, `exec`, `exec_file`, `batch`, `index`,
-`fetch`, `run`, `kill`, `todo`, `skill`, `import`, `message`, `control`, `loop`, and `schedule`.
-`@spider/host` holds the tool definition, its parameter schema, and the list of
-valid actions. The schema is in `extension.ts` and the validated action set is in
-`dispatch.ts`.
+The agent has one tool, named `spider`. Every operation is an `action` on that tool: `search`, `remember`, `recall`, `exec`, `exec_file`, `batch`, `index`, `fetch`, `run`, `kill`, `ledger`, `skill`, `import`, `message`, `control`, `loop`, and `schedule`. `@spider/host` holds the tool definition, its parameter schema, and the list of valid actions. The schema is in `extension.ts` and the validated action set is in `dispatch.ts`.
 
 `control` adds a second level of routing for admin commands. `spider control
 <command>` reaches `doctor`, `config`, `memory`, `stats`, `models`, `insights`,
 `migrate`, `skill curate`, and `upstream-watch`. The `control` handler lives in
 host because it spans several packages.
 
-Slash commands are a thin front end for the same actions. `/todos` and `/agents`
-open live overlays. `/spider`, `/search`, `/memory`, `/insights`, `/learn`,
-`/doctor`, and `/stats` forward to `dispatch` and use the same renderers as a
-tool result, so a slash result looks the same as the matching tool result.
-`/loop` and the `loop` and `schedule` actions share a session-local scheduler in
-host. They wait on external work. They do not wait on subagents, because
-subagent completion notices arrive automatically. Host routes these actions
-before it resolves the database. One short timeout reconciles wall-clock due
-times and gates delivery across agent start and settled events. Timers stop on
-shutdown; full snapshots in pi session entries restore definitions on `/reload`
-and same-session resume. New and fork start empty. Nothing fires while closed or
-asleep. Missed one-shot and cron triggers fire once, late. Intervals resume from their anchor. See [Loops and scheduled wakeups](../guide/loop-and-schedule.md).
+Slash commands are a thin front end for the same actions. `/ledger` and `/agents` open live overlays. `/spider`, `/search`, `/memory`, `/insights`, `/learn`, `/doctor`, and `/stats` forward to `dispatch` and use the same renderers as a tool result. `/loop` and the `loop` and `schedule` actions share a session-local scheduler in host. They wait on external work, not subagents, whose completion notices arrive automatically. Host routes these actions before resolving the database. A timeout reconciles wall-clock due times and gates delivery across agent start and settled events. Timers stop on shutdown. Snapshots in pi session entries restore definitions on `/reload` and same-session resume. New sessions and forks start empty. Nothing fires while closed or asleep. Missed one-shot and cron triggers fire once, late. Intervals resume from their anchor. See [Loops and scheduled wakeups](../guide/loop-and-schedule.md).
 
 ## Layered package structure
 
@@ -50,10 +30,10 @@ from packages below it. `@spider/herdr` is involved in the only exceptions, desc
 | Model routing | `@spider/models` | The model catalog, tiers, selection, and one-shot completion. Depends on `db-core` for the `Db` type and the shared runtime thinking policy. Does not open databases. |
 | Rendering | `@spider/ui` | Pure themed renderers and TUI components. Takes plain data and a theme and returns strings. Uses only types from `@spider/models` and `db-core`, plus `pi-tui` display helpers. The host passes in thinking enums, supported levels and normalized default refs as plain data. Has no runtime database dependency and does not use the pi extension API. |
 | Action and service | `@spider/memory` | Structured memory: staging, approval, the active snapshot, and embeddings. Depends on `db-core` and `ui`. |
-| Action and service | `@spider/todo` | Durable per-session todos and the `/todos` overlay. Depends on `db-core` and `ui`. |
+| Action and service | `@spider/ledger` | Authorized workstreams, evidence, bounded reads, and status publications. Depends on `db-core`. |
 | Action and service | `@spider/context` | Unified search, sandboxed exec, the content store, fetch, and session import. Depends on `db-core`, `memory`, and `ui`. |
 | Action and service | `@spider/subagents` | Subagent dispatch in single, chain, parallel, and pipeline modes, plus intercom. Depends on `db-core`. |
-| Action and service | `@spider/organism` | The drain, passes, curator, and learning graph. Depends on `db-core`, `memory`, `todo`, `subagents`, `context`, and `ui`. |
+| Action and service | `@spider/organism` | The drain, passes, curator, and learning graph. It can read bounded completed work but cannot create Ledger commitments. |
 | Action and service | `@spider/superpowers` | The vendored skills library, the managed `AGENTS.md` block, and upstream-watch. Depends on `db-core`. |
 | Integration | `@spider/herdr` | The [Herdr](../guide/herdr.md) terminal workspace integration. It covers `hc` and app clients, status, session feeds and IPC, remote execution and agent consoles, jobs, SSH routing and the admin command, subagent viewers, sessions and resume, spaces, templates, shortcuts, setup, and the doctor. Imports from `db-core`, `models`, and the `Language` type from `context`. Registers its handlers through the pi extension API that host passes in. |
 | Entry point | `@spider/host` | The pi extension that pi loads. Registers the `spider` tool, dispatches each action, renders results, and wires up slash commands, hooks, routing, and the agents UI. Depends on every other package. |
@@ -99,9 +79,7 @@ depends on what the data must outlive:
 - The **repo** database is at `<git-common-dir>/spider/repo.db`. It holds `memory`,
   skills, and curator state. Every worktree of the same repository shares it,
   so a convention learned in one worktree is known in the others.
-- The **worktree** database is at `<worktree-root>/.spider/project.db`. It holds
-  that worktree's sessions, todos, indexed content, runs, event log, and
-  embedding state.
+- The **worktree** database is at `<worktree-root>/.spider/project.db`. It holds that worktree's sessions, Ledger work and reports, indexed content, runs, event log, and embedding state.
 
 Spider keys a project by its **worktree root**, not by the git common directory.
 Keying by the common directory put every worktree of a repo on one registry row,
@@ -137,7 +115,7 @@ flowchart TB
   subgraph svc["Action and service packages"]
     context["@spider/context"]
     memory["@spider/memory"]
-    todo["@spider/todo"]
+    ledger["@spider/ledger"]
     subagents["@spider/subagents"]
     organism["@spider/organism"]
     superpowers["@spider/superpowers"]
@@ -159,7 +137,7 @@ flowchart TB
 
   host --> context
   host --> memory
-  host --> todo
+  host --> ledger
   host --> subagents
   host --> organism
   host --> superpowers
@@ -168,7 +146,7 @@ flowchart TB
   host --> dbcore
 
   organism --> memory
-  organism --> todo
+  organism --> ledger
   organism --> subagents
   organism --> context
   organism --> ui
@@ -180,8 +158,7 @@ flowchart TB
 
   memory --> ui
   memory --> dbcore
-  todo --> ui
-  todo --> dbcore
+  ledger --> dbcore
   subagents --> dbcore
   superpowers --> dbcore
   models --> dbcore
@@ -200,25 +177,8 @@ back out through a renderer. The steps below follow `execute` in
 `packages/host/src/dispatch.ts`.
 
 1. pi calls the tool's `execute(toolCallId, args, signal, onUpdate, ctx)`.
-2. For `loop` and `schedule`, host calls the session scheduler directly without
-   project resolution or usage-fallback database work. For other actions,
-   `execute` reads the session id and working directory from the pi context
-   (`sessionIdOf`, `cwdOf`) and calls `buildActionCtx`. `buildActionCtx`
-   resolves the project, opens the per-project and global databases through
-   `db-core`, and attaches the `@spider/models` router. The result is one
-   `ActionCtx` for this dispatch, with `db`, `runDbPath`, `globalDb`, `project`,
-   `sessionId`, `cwd`, `pi`, and `models`. For `run`, `kill`, and `message`,
-   `db` is the run database of the dispatching session, or its `/bind` target
-   when the session is bound. The same helper that mounts `/agents` resolves it.
-   An explicit `run` cwd still chooses the child's working directory, scratch
-   files and target model defaults. Other actions, which do not record runs,
-   use the target project's database when given an explicit cwd.
-3. `dispatch(args, ctx)` checks `args.action` against the known set and looks
-   up the handler registered for it. Handlers register through `registerAction`.
-   `@spider/context` registers `exec`, `exec_file`, `batch`, `index`, `fetch`,
-   `search`, and `import`. `@spider/subagents` registers `run` and `message`.
-   `@spider/memory`'s logic backs `remember` and `recall`, `@spider/todo` backs
-   `todo`, `@spider/organism` backs `skill`, and host itself owns `control`.
+2. For `loop` and `schedule`, host calls the session scheduler without project resolution or usage-fallback database work. For other actions, `execute` reads the session ID and working directory from the pi context and calls `buildActionCtx`. The host resolves the project and databases and attaches the model router. For `run`, `kill`, and `message`, the run database belongs to the dispatching session or its `/bind` target. A `run` cwd chooses the child's working directory and model defaults. Ledger authority comes from the owning session and its authorized project, not a caller-selected cwd.
+3. `dispatch(args, ctx)` checks the action and selects its registered handler. `@spider/context` handles execution, indexing, fetching, search, and import. `@spider/subagents` handles run and message. Memory handles `remember` and `recall`, Ledger handles work, organism handles `skill`, and host handles `control`. The host supplies Ledger authority from the session, not from tool arguments.
 4. The handler works on the context databases through the `db-core` handle
    and returns a loose shape (`{ text?, display?, details?, error? }`).
 5. `toToolResult` turns that return value into pi's tool result. The result has
@@ -278,7 +238,7 @@ The second is a routing layer over every non-spider tool call. It scrubs secrets
 - [`../../packages/db-core/README.md`](../../packages/db-core/README.md)
 - [`../../packages/models/README.md`](../../packages/models/README.md)
 - [`../../packages/memory/README.md`](../../packages/memory/README.md)
-- [`../../packages/todo/README.md`](../../packages/todo/README.md)
+- [`../../packages/ledger/README.md`](../../packages/ledger/README.md)
 - [`../../packages/context/README.md`](../../packages/context/README.md)
 - [`../../packages/subagents/README.md`](../../packages/subagents/README.md)
 - [`../../packages/organism/README.md`](../../packages/organism/README.md)

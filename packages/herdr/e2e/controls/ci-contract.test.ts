@@ -10,7 +10,7 @@ import { parse } from 'yaml';
 import { prWorkers } from '../../../../scripts/selection/manifest.mjs';
 
 type Step = { id?: string; name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
-type Job = { 'runs-on'?: string; name?: string; uses?: string; with?: Record<string, string>; needs?: string[] | string; permissions?: Record<string, string>; if?: string; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
+type Job = { 'runs-on'?: string; name?: string; uses?: string; with?: Record<string, string>; needs?: string[] | string; permissions?: Record<string, string>; if?: string; env?: Record<string, string>; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
 type Workflow = { on: Record<string, unknown>; permissions?: Record<string, string>; env?: Record<string, string>; jobs: Record<string, Job>; concurrency?: unknown };
 const source = (name: string): string => readFileSync(join(process.cwd(), '.github/workflows', `${name}.yml`), 'utf8');
 const workflow = (name: string): Workflow => parse(source(name)) as Workflow;
@@ -67,18 +67,26 @@ describe('schema 14 compatibility test setup', () => {
   it.each([
     { workflowName: 'ci', jobName: 'test', testStep: 'Test shard' },
     { workflowName: 'pr', jobName: 'tests', testStep: 'Test selected group' },
-  ])('prepares the pinned source before $workflowName/$jobName', ({ workflowName, jobName, testStep }) => {
+    { workflowName: 'publish', jobName: 'prepare', testStep: 'Test' },
+    { workflowName: 'selection-map', jobName: 'record', testStep: 'Test recorder and list the full Vitest inventory' },
+    { workflowName: 'test-files', jobName: 'root', testStep: 'Run test files' },
+  ])('prepares the pinned sources before $workflowName/$jobName', ({ workflowName, jobName, testStep }) => {
     const job = workflow(workflowName).jobs[jobName]!;
+    const checkout = job.steps.find(item => item.uses?.startsWith('actions/checkout@'))!;
     const prepare = step(job, 'Prepare schema 14 compatibility source');
     expect(prepare).toBeDefined();
+    expect(job.steps.indexOf(checkout)).toBeLessThan(job.steps.indexOf(prepare));
     expect(job.steps.indexOf(prepare)).toBeLessThan(job.steps.indexOf(step(job, testStep)));
     expect(prepare.run).toBe('bash scripts/ci/roam-v14-source.sh');
+    expect(job.env?.ROAM_V14_REQUIRED).toBe('1');
+    if (workflowName === 'test-files') expect(prepare.if).toBe(step(job, testStep).if);
   });
 
   it('sets pipefail and exports the required source variables', () => {
     const script = readFileSync(join(process.cwd(), 'scripts/ci/roam-v14-source.sh'), 'utf8');
     expect(script).toMatch(/\bset -euo pipefail\b/);
     expect(script).toContain('ROAM_V14_SOURCE=');
+    expect(script).toContain('LEDGER_V14_SOURCE=');
     expect(script).toContain('ROAM_V14_REQUIRED=1');
   });
 });

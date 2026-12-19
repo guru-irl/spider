@@ -519,9 +519,10 @@ describe("v0 controls", () => {
     const file=join(root,"backup.jsonl"), sid=home.sessionId, dbPath=join(root,"spider.db");
     writeFileSync(file, JSON.stringify({type:"session",version:3,id:sid,cwd:root,timestamp:"2020-01-01T00:00:00Z"})+"\n"+
       JSON.stringify({type:"message",id:"entry",parentId:null,timestamp:"2020-01-01T00:00:00Z",message:{role:"user",content:[{type:"text",text:"backup"}]}})+"\n");
-    const db=openDbAt(dbPath,"global");
+    const db=openDb(dbPath);
     try {
-      db.prepare("UPDATE roam_meta SET machine_id=?,store_key='global' WHERE id=1").run(mac);
+      migrate(db, "global", { machineId: mac, globalRoot: root });
+      db.prepare("UPDATE roam_meta SET store_key='global' WHERE id=1").run();
       const homes=createHomeStore({db,localMachineId:mac,hubMachineId:mac});
       const original=await homes.initialize(sid,mac);
       expect(await homes.compareAndSwap(original,{...original,machineId:box,epoch:2,moveId:"v0-33333333-3333-4333-8333-333333333333" as RelocateId})).toMatchObject({kind:"applied"});
@@ -580,10 +581,12 @@ describe("v0 controls", () => {
     mkdirSync(join(root, "roam"), { mode: 0o700 });
     writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
     const globalPath = join(root, "spider.db");
-    const global = openDbAt(globalPath, "global");
+    const global = openDb(globalPath);
+    migrate(global, "global", { machineId: mac, globalRoot: root });
     const projectRoot = join(root, "project"); mkdirSync(projectRoot);
     const projectPath = join(projectRoot, "project.db");
-    const project = openDbAt(projectPath, "worktree");
+    const project = openDb(projectPath);
+    migrate(project, "worktree", { machineId: mac, globalRoot: root });
     setGlobalDbPathForTests(globalPath);
     try {
       // Session startup registers the project before inserting its session row.
@@ -607,7 +610,6 @@ describe("v0 controls", () => {
         global.prepare("INSERT INTO roam_locations(session_id,stores_json) VALUES (?,?)").run("moved-session", '["global"]');
       }
       expect(project.prepare("SELECT store_key FROM roam_meta WHERE id=1").get()).toEqual({ store_key: null });
-      global.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(mac);
       writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 });
       // Publish both WALs before the CLI's independent read-only handles open.
       project.close(); global.close();

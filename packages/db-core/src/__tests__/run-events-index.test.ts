@@ -33,8 +33,8 @@ describe("run event query index", () => {
   it("creates the index on a fresh project open", () => {
     const db = openDbAt(join(root(), "fresh.db"), "worktree");
     try {
-      expect(db.pragma("user_version")).toBe(14);
-      expect(SCHEMA_VERSION).toBe(14);
+      expect(db.pragma("user_version")).toBe(15);
+      expect(SCHEMA_VERSION).toBe(15);
       expect(indexShape(db)).toEqual({ columns: ["run_id", "id"], unique: 0, partial: 0 });
     } finally { db.close(); }
   });

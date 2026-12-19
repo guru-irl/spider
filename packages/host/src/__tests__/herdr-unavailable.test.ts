@@ -36,7 +36,7 @@ async function fixture(killAction?: () => Promise<unknown>) {
     const { mountHerdr: mount } = await import('../herdr/mount.js');
     const next = mount(f.pi as never, { packageRoot: f.h.root, readConfig: async () => f.config as never,
       actionContext: () => ({}), reportError: error => f.errors.push(error),
-      views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
+      views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
       dataSource: { resolveRunDb: () => ({ db: openDbAt(f.db.raw.name, 'worktree'), dbPath: f.db.raw.name }),
         openApprovalDbs: () => ({ global: openDbAt(f.globalDb.raw.name, 'global'), repo: null }),
         readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),

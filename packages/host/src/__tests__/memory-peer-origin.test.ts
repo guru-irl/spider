@@ -4,7 +4,17 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { expect, it, vi } from "vitest";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { openDb, openDbReadOnly, openRepo, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
+import {
+  installLedgerSchema,
+  installLedgerPublicationSchema,
+  openDb,
+  openDbReadOnly,
+  openRepo,
+  paths,
+  resolveProject,
+  setGlobalDbPathForTests,
+  installLedgerReviewSchema,
+} from "@spider/db-core";
 import { runHerdrCli } from "@spider/herdr/setup/cli";
 import { createReplica } from "@spider/db-core/testutil";
 import { applyBatch } from "@spider/db-core/roam/apply";
@@ -76,7 +86,10 @@ function toolFixture(hub: ReturnType<typeof createReplica>, cleanup: (fn: () => 
   const ctx = { cwd: hub.root };
   const pi = withPiEvents({
     registerTool: (tool: Pick<ToolDefinition, "name" | "execute">) => tools.push(tool),
-    on: (event: string, handler: (event: { reason: "quit" }, ctx: unknown) => unknown) => { if (event === "session_shutdown") shutdown.push(handler); },
+    on: (event: string, handler: (event: { reason: "quit" }, ctx: unknown) => unknown) => {
+      if (event === "session_shutdown") shutdown.push(handler);
+      return () => { const index = shutdown.indexOf(handler); if (index >= 0) shutdown.splice(index, 1); };
+    },
   });
   cleanup(async () => { for (const close of shutdown) await close({ reason: "quit" }, ctx); });
   spiderExtension(pi as never, hostUnitPorts);
@@ -130,10 +143,12 @@ it("lets the agent reject received memory but not approve it", async ({ onTestFi
 
 it("refuses repo memory approval through the tool when the text came from a peer", async ({ onTestFinished }) => {
   const hub = hubFixture(onTestFinished);
+  const previousRoot = paths.globalRoot;
+  onTestFinished(() => { paths.globalRoot = previousRoot; });
+  paths.globalRoot = hub.root;
   const run = toolFixture(hub, onTestFinished);
   const db = openRepo(resolveProject(hub.root));
   onTestFinished(() => db.close());
-  db.prepare("UPDATE roam_meta SET machine_id = ? WHERE id = 1").run(HUB);
   const uuid = await receiveMemory({ db, storeKey: "repo:fixture-repo" }, onTestFinished, "repo");
   expect(await run("approve", uuid, "repo")).toMatchObject({ isError: true,
     content: [{ text: expect.stringMatching(/^Error:.*box-a\.invalid.*memory review/i) }],
@@ -181,8 +196,13 @@ it("publishes the peer alias on Herdr approval previews", async ({ onTestFinishe
   const hub = hubFixture(onTestFinished);
   const runs = createReplica("worktree", HUB);
   onTestFinished(() => runs.close());
+  installLedgerSchema(runs.db);
+  installLedgerReviewSchema(runs.db);
+  installLedgerPublicationSchema(runs.db);
+  runs.db.prepare("INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta").run("fixture", 1);
   const feed = createHerdrDataSource({
-    resolveRunDb: () => ({ db: openDbReadOnly(runs.db.raw.name)!, dbPath: runs.db.raw.name }),
+    resolveRunDb: () => ({ db: openDbReadOnly(runs.db.raw.name)!, dbPath: runs.db.raw.name,
+      ledgerOwner: { project: runs.storeKey, sessionId: "fixture", home: "native" } }),
     openApprovalDbs: () => ({ global: openDbReadOnly(hub.db.raw.name)!, repo: null }),
     runEvents: { on: () => () => {} }, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),
@@ -193,7 +213,9 @@ it("publishes the peer alias on Herdr approval previews", async ({ onTestFinishe
   const owner: Owner = { sessionId: "fixture" as Owner["sessionId"], generation: "g" as Owner["generation"],
     terminal: { coreId: "core" as never, terminalId: "terminal" as never, address: "terminal" as never, socket: "/fixture/socket", sessionNamespace: "fixture" },
     cwd: hub.root, sessionFile: null, name: "Fixture" };
-  expect((await feed.snapshot(owner)).approvals).toMatchObject([{ uuid, preview: CONTENT, origin: ALIAS }]);
+  const snapshot = await feed.snapshot(owner);
+  expect(snapshot.approvals).toMatchObject([{ uuid, preview: CONTENT, origin: ALIAS }]);
+  expect(snapshot.ledger).toMatchObject({ ready: true, active: 0, total: 0 });
 });
 
 it("reads the repository memory origin from the repository store", async ({ onTestFinished }) => {

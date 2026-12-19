@@ -8,7 +8,7 @@ const bundle: DigestBundle = {
   runs: [],
   runEvents: [],
   events: [],
-  todos: [],
+  completedWork: [],
   transcript: [
     { role: "user", content: "Please stop being so verbose in your answers to my questions." },
     { role: "assistant", content: "understood" },
@@ -20,7 +20,7 @@ describe("learningPass — F4 JSON output contract", () => {
     expect(COMBINED_REVIEW_PROMPT).toMatch(/JSON/);
     expect(COMBINED_REVIEW_PROMPT).toMatch(/"memory"/);
     expect(COMBINED_REVIEW_PROMPT).toMatch(/"skills"/);
-    expect(COMBINED_REVIEW_PROMPT).toMatch(/"todos"/);
+    expect(COMBINED_REVIEW_PROMPT).not.toMatch(/"todos"/);
     // it must not still be telling a plain-text completion to call tools
     expect(COMBINED_REVIEW_PROMPT).not.toMatch(/memory tool/i);
     expect(COMBINED_REVIEW_PROMPT).not.toMatch(/write_file/i);
@@ -32,7 +32,6 @@ describe("learningPass — F4 JSON output contract", () => {
       JSON.stringify({
         memory: [{ category: "preference", content: "user prefers terse answers", scope: "repo", justification: "Durable project preference useful to future agents.", evidence: 'User: "Please stop being so verbose in your answers to my questions."' }],
         skills: [{ name: "answer-style", body: "# Answer style\nBe terse." }],
-        todos: [],
       }) +
       "\n```";
     const model: DigestModel = { complete: async () => reply };
@@ -52,7 +51,6 @@ describe("learningPass — F4 JSON output contract", () => {
         JSON.stringify({
           memory: [{ category: "preference", content: "x", scope: "repo", justification: "Durable project preference useful to future agents.", evidence: 'User: "Please stop being so verbose in your answers to my questions."' }],
           skills: [{ name: "answer-style", body: "y" }],
-          todos: [],
         }),
     };
     const r = await learningPass(bundle, model);

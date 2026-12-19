@@ -33,7 +33,7 @@ function context(hasUI = true) {
 }
 function mounted() {
   mount = mountHerdr({ on: (name: string, handler: Function) => { const handlers = hooks.get(name) ?? []; handlers.push(handler); hooks.set(name, handlers); return () => { const index = handlers.indexOf(handler); if (index >= 0) handlers.splice(index, 1); }; }, registerCommand() {}, registerTool() {}, getSessionName: () => null } as never,
-    { packageRoot: root, actionContext: () => ({}), views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } });
+    { packageRoot: root, actionContext: () => ({}), views: { agents: { open() {} }, ledger: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } });
   return mount;
 }
 async function start(ctx: ReturnType<typeof context>) { if (ctx.hasUI) installFixtureWarningFooter(ctx); for (const handler of [...hooks.get('session_start') ?? []]) await handler({}, ctx); }

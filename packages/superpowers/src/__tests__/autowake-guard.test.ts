@@ -91,10 +91,14 @@ describe("configured dispatch instructions", () => {
 
 describe("dispatching-parallel-agents is spider-native", () => {
   const md = read("dispatching-parallel-agents/SKILL.md");
-  it("uses configured roles and profiles instead of model pins", () => {
+  it("uses configured roles and routing instead of model pins", () => {
     expect(md).toMatch(/spider\.subagent_done/);
-    for (const text of [md, buildSpiderBlock(), read("subagent-driven-development/SKILL.md")]) {
-      expect(text).toContain('profile:"complex"');
+    const block = buildSpiderBlock();
+    const subagentSkill = read("subagent-driven-development/SKILL.md");
+    for (const text of [md, subagentSkill]) expect(text).toContain('profile:"complex"');
+    expect(block).toContain("Omit `profile`, `model` and `thinking` for automatic routing.");
+    expect(block).not.toContain('profile:"complex"');
+    for (const text of [md, block, subagentSkill]) {
       expect(text).not.toMatch(/provider-qualified|github-copilot\//);
     }
     const examples = md.split("\n").filter((line) => line.includes('agent: "worker"') && line.includes('task: "Fix'));

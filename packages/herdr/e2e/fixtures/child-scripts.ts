@@ -102,7 +102,9 @@ export async function parent(suite: Suite, cwd: string, gates: GateServer, extra
 export async function readFeed(path: string): Promise<Feed | null> {
   try {
     const feed = JSON.parse(await readFile(path, 'utf8'));
-    assert.equal(feed.version, 1); assert.equal(typeof feed.sessionId, 'string');
+    assert.equal(feed.version, 2); assert.equal(typeof feed.sessionId, 'string');
+    assert.equal(feed.ledger.ready, true);
+    assert.ok(Array.isArray(feed.ledger.rows));
     assert.ok(Array.isArray(feed.runs.rows));
     return feed as Feed;
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }

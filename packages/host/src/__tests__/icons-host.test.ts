@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseColor, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import type { ToolReply } from "@spider/ledger";
 import { renderCommandOutput, renderSpiderCall, renderSpiderResult, renderSubagentDone, renderOrganismEntry, renderEscalationMessage } from "../render-result.js";
 import { accentFixtureTheme } from "./fixtures/accent-theme.js";
 
@@ -45,7 +46,7 @@ describe("host icon rendering", () => {
 
   it.each([
     ["exec", "\u{F0BCA}"], ["exec_file", "\uF1C9"], ["batch", "\uEEA8"], ["run", "\u{F167A}"],
-    ["search", "\uF002"], ["recall", "\uF002"], ["remember", "\uF02E"], ["todo", "\uF0AE"],
+    ["search", "\uF002"], ["recall", "\uF002"], ["remember", "\uF02E"], ["ledger", "◆"],
     ["fetch", "\uF0AC"], ["index", "\uF1C0"], ["message", "\uF1D8"], ["notify", "\uF0F3"],
     ["kill", "\uF04D"], ["loop", "\uF017"], ["schedule", "\uF017"], ["control", "\uF1DE"],
     ["skill", "\uF02D"], ["ask", "\uF24E", "⚖"], ["status", "\uEDA6"], ["import", "\uEE38"],
@@ -71,9 +72,12 @@ describe("host icon rendering", () => {
   });
 
   it.each(["nerd", "text"] as const)("uses a slash for command output, not the action glyph (%s)", iconStyle => {
-    const message = { details: { args: { action: "todo", op: "list" }, result: { details: [] } } };
+    const details = { rows: [{ id: "work-one", text: "Check the manifest", info: { displayNumber: 1, state: "ongoing", revision: 1, next: "Read the logs" } }] } satisfies ToolReply["details"];
+    const message = { details: { args: { action: "ledger", op: "list", state: "active" }, result: { details } } };
     const rows = renderCommandOutput(message, {}, accentFixtureTheme(), iconStyle).render(80).map(stripTerminalSequences);
-    expect(rows[1]).toMatch(/^▌ \/  todo/u);
+    expect(rows[1]).toMatch(/^▌ \/  ledger  list · active/u);
+    expect(rows.join("\n")).toContain("L1 · ongoing · Check the manifest");
+    expect(rows.join("\n")).toContain("Next: Read the logs");
   });
 
   it("uses configured failure, task and result markers in a run result", () => {
@@ -153,7 +157,7 @@ describe("host icon rendering", () => {
     expect(nerd.join("\n")).toContain("\u{F167A}  run");
     expectWidthDelta(text, nerd, "run", 0);
     expectFits(text, nerd);
-    const report = { data: { status: "failed", errors: [], memoryStaged: 0, skillsStaged: 0, todosAdded: 0 } };
+    const report = { data: { status: "failed", errors: [], memoryStaged: 0, skillsStaged: 0 } };
     const a = renderOrganismEntry(report, {}, theme, "text").render(100);
     const b = renderOrganismEntry(report, {}, theme, "nerd").render(100);
     expect(a.join("\n")).toContain("×  failed");

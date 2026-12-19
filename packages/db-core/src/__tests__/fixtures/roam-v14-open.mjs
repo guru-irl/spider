@@ -1,6 +1,10 @@
 import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { verifyV14Archive } from "./v14-archive.ts";
+
+const [archive, file, scope, globalRoot] = process.argv.slice(2);
+verifyV14Archive(archive, "ROAM_V14_SOURCE", 86, "625fc49d7c362db15208b14ebe7579c4001efa10ec748bdae53306cb55d014a6");
 
 registerHooks({ resolve(specifier, context, next) {
   try { return next(specifier, context); }
@@ -10,7 +14,6 @@ registerHooks({ resolve(specifier, context, next) {
   }
 } });
 
-const [archive, file, scope, globalRoot] = process.argv.slice(2);
 process.env.SPIDER_GLOBAL_ROOT = globalRoot;
 const archived = path => pathToFileURL(resolve(archive, "packages/db-core/src", path)).href;
 const { openDbAt } = await import(archived("registry.ts"));

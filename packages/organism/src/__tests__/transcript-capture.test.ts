@@ -64,10 +64,10 @@ function captureFixture(readTranscript?: OrganismTranscriptReader) {
     getEmbedder: async () => null,
     makeModel: () => ({ async complete(_system, messages) {
       delivered.push([...messages]);
-      return '{"memory":[],"skills":[],"todos":[]}';
+      return '{"memory":[],"skills":[]}';
     } }),
     org: { ...ORGANISM_DEFAULTS, passes: {
-      learning: true, runMemoryTodo: false, todoMemory: false, consolidation: false, reflection: false, insights: false,
+      learning: true, runMemory: false, completedWorkMemory: false, consolidation: false, reflection: false, insights: false,
     } },
     curator: CURATOR_DEFAULTS,
     onDrainReport: finish,

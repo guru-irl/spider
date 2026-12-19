@@ -8,7 +8,9 @@ import { syncBuiltinESMExports } from 'node:module';
 import { expect, it, vi } from 'vitest';
 import { bus, openDbAt, openDbReadOnly, paths, setGlobalDbPathForTests, type Db } from '@spider/db-core';
 import { openLinkedStore, type StoreLink } from '@spider/db-core/roam/store-links';
-import { parseFeed } from '../../../herdr/assets/shared/feed.js';
+import { seedFeedLedger } from './herdr-wiring-fixture.js';
+import { commitChange } from '@spider/ledger';
+import { parseCurrentFeed } from '../../../herdr/assets/shared/feed.js';
 import * as publisher from '../../../herdr/src/feed/publisher.js';
 import { coalesceFeedWrites, publishSessionFeed, publishUnchangedSessionFeed } from '../../../herdr/src/feed/publisher.js';
 import type { Owner, SessionFeed } from '../../../herdr/src/contracts.js';
@@ -32,7 +34,10 @@ vi.mock('../../../subagents/src/process-identity.js', async original => {
 });
 vi.mock('../../../herdr/assets/shared/feed.js', async original => {
   const actual = await original<typeof import('../../../herdr/assets/shared/feed.js')>();
-  return { ...actual, parseFeed: (...args: Parameters<typeof actual.parseFeed>) => { parsing.feeds++; return actual.parseFeed(...args); } };
+  return { ...actual,
+    parseFeed: (text: string) => { parsing.feeds++; return actual.parseFeed(text); },
+    parseCurrentFeed: (text: string) => { parsing.feeds++; return actual.parseCurrentFeed(text); },
+  };
 });
 vi.mock('@spider/memory', async original => {
   const actual = await original<typeof import('@spider/memory')>();
@@ -52,6 +57,22 @@ async function trackedPublication(root: string, feed: SessionFeed): Promise<symb
   return receipt;
 }
 
+function goals(feed: SessionFeed) {
+  if (!feed.ledger.ready) throw new Error('Expected a ready Ledger');
+  return feed.ledger.rows.map(row => row.goal);
+}
+
+function addWork(db: Db, owner: ReturnType<typeof seedFeedLedger>, goal: string) {
+  return commitChange(db, owner, { op: 'add', operationId: goal, goal, next: 'Check results', doneWhen: 'Verified' });
+}
+
+function seedFinalRunStore(file: string, goal: string) {
+  if (existsSync(file)) rmSync(file);
+  const db = openDbAt(file, 'worktree');
+  try { addWork(db, seedFeedLedger(db, 'owner'), goal); }
+  finally { db.close(); }
+}
+
 function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false, makeScheduler?: () => HostDataSourceOptions['scheduler']) {
   const parent = join(paths.scratch('worktree', process.cwd()), 'herdr-idle-feed'); mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, 'case-'));
@@ -67,7 +88,7 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
   });
   onTestFinished(() => { noFlush.mockRestore(); syncBuiltinESMExports(); });
   syncBuiltinESMExports();
-  const closeAtFinish = (db: Db) => { onTestFinished(() => db.close()); db.raw.pragma('synchronous = OFF'); return db; };
+  const closeAtFinish = (db: Db) => { onTestFinished(() => { if (db.raw.open) db.close(); }); db.raw.pragma('synchronous = OFF'); return db; };
   const runFile = join(root, 'runs.db'), globalFile = join(root, 'global.db'), repoFile = join(root, 'repo.db');
   const runDb = closeAtFinish(openDbAt(runFile, 'worktree')), globalDb = closeAtFinish(openDbAt(globalFile, 'global'));
   const repoDb = missingRepo ? undefined : closeAtFinish(openDbAt(repoFile, 'repo'));
@@ -89,8 +110,18 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
     .run('run-1', 'Run one', start - 100, start - 10, 'First result');
   runDb.prepare("INSERT INTO runs (id, session_id, agent, name, status, started_at, ended_at, result) VALUES (?, 'owner', 'worker', ?, 'done', ?, ?, ?)")
     .run('run-2', 'Run two', start - 100, start - 20, 'Second result');
-  const todo = runDb.prepare("INSERT INTO todos (uuid, session_id, seq, text, done, created_at, updated_at) VALUES (?, 'owner', ?, ?, 0, ?, ?)");
-  todo.run('todo-1', 1, 'First todo', start, start); todo.run('todo-2', 2, `Inspect ${secret}`, start, start);
+  const ledgerOwner = seedFeedLedger(runDb, 'owner', 'other-owner');
+  // The active page sorts newest first, with opaque IDs breaking ties.
+  vi.setSystemTime(start - 1);
+  addWork(runDb, ledgerOwner, `Inspect ${secret}`);
+  vi.setSystemTime(start);
+  let first = addWork(runDb, ledgerOwner, 'Initial work');
+  const updateGoal = (goal: string) => {
+    first = commitChange(runDb, ledgerOwner, { op: 'update', operationId: `edit-${first.revision}`, id: first.id,
+      expectedRevision: first.revision, goal, reason: 'Clarified scope' });
+  };
+  // Keep the latest change preview constant so only the goal needs rescanning.
+  updateGoal('First work');
   const global = globalDb.prepare("INSERT INTO global_memory (uuid, category, content, status, source, created_at, updated_at) VALUES (?, 'convention', ?, 'staged', 'user', ?, ?)");
   global.run('global-1', 'Global first', start, start); global.run('global-2', 'Global second', start - 1, start - 1);
   repoDb?.prepare("INSERT INTO memory (uuid, category, content, status, source, created_at, updated_at) VALUES (?, 'convention', ?, 'staged', 'user', ?, ?)")
@@ -108,7 +139,7 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
     const prepare = db.prepare.bind(db);
     db.prepare = sql => {
       const statement = prepare(sql);
-      const runRows = /\bFROM\s+(?:runs|todos|events)\b/i.test(sql), approvalRows = /\bFROM\s+(?:global_memory|memory)\b/i.test(sql);
+      const runRows = /\bFROM\s+(?:runs|ledger_\w+|events)\b/i.test(sql), approvalRows = /\bFROM\s+(?:global_memory|memory)\b/i.test(sql);
       if (runRows || approvalRows) for (const method of ['get', 'all', 'iterate', 'run'] as const) {
         const execute = Reflect.get(statement, method) as (...args: unknown[]) => unknown;
         Object.defineProperty(statement, method, { configurable: true, value: (...args: unknown[]) => {
@@ -125,7 +156,7 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
   let afterApprovalOpen: (repo: Db | undefined) => void = () => {};
   let live: Pick<SessionFeed, 'placement' | 'status' | 'ipc'> = { placement: null, status: { native: null, effective: null, message: null }, ipc: null };
   source = createHerdrDataSource({
-    resolveRunDb: () => { counts.runOpens++; validateRun(); const db = countedOpen(selectedRunFile); afterRunOpen(); return { db, dbPath: selectedRunFile }; },
+    resolveRunDb: () => { counts.runOpens++; validateRun(); const db = countedOpen(selectedRunFile); afterRunOpen(); return { db, dbPath: selectedRunFile, ledgerOwner }; },
     openApprovalDbs: () => {
       counts.approvalOpens++;
       const global = countedOpen(globalFile), repo = repoRegistered && existsSync(repoFile) ? { db: countedOpen(repoFile), repoKey: 'fixture-repo' } : null;
@@ -148,11 +179,11 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
   };
   const advance = async (ms = 2000) => { await vi.advanceTimersByTimeAsync(ms); await pending; };
   const feed = (): SessionFeed => {
-    const value = parseFeed(readFileSync(feedPath, 'utf8'));
+    const value = parseCurrentFeed(readFileSync(feedPath, 'utf8'));
     if (!value) throw new Error('Fixture feed was invalid');
     return value;
   };
-  return { root, runDb, runFile, globalDb, globalFile, repoDb, repoFile, needsDb, needsFile, needsReads: () => needsReads, owner, source, counts, handles, startFeed, advance, feed, feedRoot, feedPath, heartbeatPath,
+  return { root, updateGoal, runDb, runFile, globalDb, globalFile, repoDb, repoFile, needsDb, needsFile, needsReads: () => needsReads, owner, source, counts, handles, startFeed, advance, feed, feedRoot, feedPath, heartbeatPath,
     selectRunFile: (file: string) => { selectedRunFile = file; }, setRunProof: (proof: () => void) => { validateRun = proof; },
     setAfterRunOpen: (action: () => void) => { afterRunOpen = action; }, setAfterApprovalOpen: (action: typeof afterApprovalOpen) => { afterApprovalOpen = action; },
     setClock: (read: () => number) => { clock = read; }, setFileClock: (read: () => number) => { fileClock = read; },
@@ -165,7 +196,7 @@ it('keeps an unchanged feed alive without reopening or reading its rows', async 
   expect(f.handles).not.toHaveLength(0);
   expect(f.handles.every(db => !db.raw.open)).toBe(true);
   const initial = f.feed(), bytes = readFileSync(f.feedPath, 'utf8');
-  expect(initial.todos.rows.map(row => row.text)).toEqual(['First todo', 'Inspect [REDACTED:github_personal_token]']);
+  expect(goals(initial)).toEqual(['First work', 'Inspect [REDACTED:github_personal_token]']);
   expect(initial.approvals.find(row => row.uuid === 'global-1')).toMatchObject({ origin: 'box-a.invalid', preview: 'Global first' });
   const before = { ...f.counts, ...work };
   await f.advance(); await f.advance();
@@ -182,8 +213,7 @@ it.for(['recent', 'future'] as const)('publishes both same-stamp commits when fi
   f.setFileClock(() => now);
   await f.startFeed();
 
-  const update = f.runDb.prepare("UPDATE todos SET text=? WHERE session_id='owner' AND seq=1");
-  f.runDb.raw.pragma('wal_checkpoint(RESTART)'); update.run('Commit A');
+  f.runDb.raw.pragma('wal_checkpoint(RESTART)'); f.updateGoal('Commit A');
   const wal = `${f.runFile}-wal`, size = lstatSync(wal, { bigint: true }).size;
   const realLstat = nodeFs.lstatSync;
   const stats = vi.spyOn(nodeFs, 'lstatSync').mockImplementation((...args) => {
@@ -200,19 +230,19 @@ it.for(['recent', 'future'] as const)('publishes both same-stamp commits when fi
   onTestFinished(() => { stats.mockRestore(); syncBuiltinESMExports(); });
   syncBuiltinESMExports();
   await f.advance();
-  expect(f.feed().todos.rows[0].text).toBe('Commit A');
+  expect(goals(f.feed())[0]).toBe('Commit A');
 
-  f.runDb.raw.pragma('wal_checkpoint(RESTART)'); update.run('Commit B');
+  f.runDb.raw.pragma('wal_checkpoint(RESTART)'); f.updateGoal('Commit B');
   expect(lstatSync(wal, { bigint: true }).size).toBe(size);
   await f.advance();
-  expect(f.feed().todos.rows[0].text).toBe('Commit B');
+  expect(goals(f.feed())[0]).toBe('Commit B');
 
   now = fileTime + 1000;
   await f.advance();
   const before = { ...f.counts };
   await f.advance();
   expect(f.counts).toEqual(before);
-  expect(f.feed().todos.rows[0].text).toBe('Commit B');
+  expect(goals(f.feed())[0]).toBe('Commit B');
 });
 
 it('reads the replacement on the tick after an atomic rename during the first open', async ({ onTestFinished }) => {
@@ -221,14 +251,20 @@ it('reads the replacement on the tick after an atomic rename during the first op
   const replacement = join(f.root, 'first-replacement.db'), next = openDbAt(replacement, 'worktree');
   try {
     next.raw.pragma('synchronous = OFF');
-    next.prepare("INSERT INTO todos (uuid, session_id, seq, text, done, created_at) VALUES ('new', 'owner', 1, 'Replacement todo', 0, ?)").run(start);
+    addWork(next, seedFeedLedger(next, 'owner'), 'Replacement work');
     next.raw.pragma('wal_checkpoint(TRUNCATE)'); next.raw.pragma('journal_mode = DELETE');
   } finally { next.close(); }
   f.setAfterRunOpen(() => { f.setAfterRunOpen(() => {}); renameSync(replacement, f.runFile); });
   await f.startFeed({ cold: true });
-  expect(f.feed().todos.rows[0].text).toBe('First todo');
+  expect(f.feed().ledger).toEqual({ ready: false });
+  const opens = f.counts.runOpens;
   await f.advance();
-  expect(f.feed().todos.rows.map(row => row.text)).toEqual(['Replacement todo']);
+  expect(f.counts.runOpens).toBeGreaterThan(opens);
+  expect(f.feed().ledger).toEqual({ ready: false });
+  f.runDb.close();
+  seedFinalRunStore(f.runFile, 'Replacement work');
+  await f.advance();
+  expect(goals(f.feed())).toEqual(['Replacement work']);
 });
 
 it('leaves the approval catalog closed on idle ticks when the repo file is unregistered', async ({ onTestFinished }) => {
@@ -241,12 +277,12 @@ it('leaves the approval catalog closed on idle ticks when the repo file is unreg
   expect(f.counts.approvalOpens).toBe(before);
 });
 
-it('updates one todo without rescanning unchanged approvals or previews', async ({ onTestFinished }) => {
+it('updates one goal without rescanning unchanged approvals or previews', async ({ onTestFinished }) => {
   const f = fixture(onTestFinished); await f.startFeed();
   const before = { ...work, approvalRows: f.counts.approvalRows };
-  f.runDb.prepare("UPDATE todos SET text=?, updated_at=? WHERE session_id='owner' AND seq=1").run(`Changed ${secret}`, start + 1);
+  f.updateGoal(`Changed ${secret}`);
   await f.advance();
-  expect(f.feed().todos.rows.map(row => row.text)).toEqual(['Changed [REDACTED:github_personal_token]', 'Inspect [REDACTED:github_personal_token]']);
+  expect(goals(f.feed())).toEqual(['Changed [REDACTED:github_personal_token]', 'Inspect [REDACTED:github_personal_token]']);
   expect(f.feed().approvals.find(row => row.uuid === 'global-1')).toMatchObject({ preview: 'Global first', origin: 'box-a.invalid' });
   expect(f.counts.approvalRows).toBe(before.approvalRows);
   expect(work.origins).toBe(before.origins);
@@ -359,12 +395,12 @@ it('switches to a newly bound run store and releases its read handles on disposa
   expect(f.counts.runRows).toBe(before.runRows);
   expect(work.origins).toBe(before.origins);
   const replacement = join(f.root, 'replacement.db'), db = openDbAt(replacement, 'worktree');
-  try { db.prepare("INSERT INTO todos (uuid, session_id, seq, text, done, created_at) VALUES ('other', 'owner', 1, 'Bound todo', 0, ?)").run(start); }
+  try { addWork(db, seedFeedLedger(db, 'owner'), 'Bound work'); }
   finally { db.close(); }
   f.selectRunFile(replacement);
   f.globalDb.prepare("INSERT INTO session_bindings (session_id, worktree_root, bound_at) VALUES ('owner', ?, ?)").run(f.root, start);
   await f.advance();
-  expect(f.feed().todos.rows.map(row => row.text)).toEqual(['Bound todo']);
+  expect(goals(f.feed())).toEqual(['Bound work']);
   expect(f.feed().runs.rows).toEqual([]);
   f.source.dispose();
   expect(f.handles.every(handle => !handle.raw.open)).toBe(true);
@@ -377,14 +413,21 @@ it('switches readers after an atomic replacement of the run database', async ({ 
   const before = f.counts.runRows; await f.advance(); expect(f.counts.runRows).toBe(before);
   const replacement = join(f.root, 'next-runs.db'), next = openDbAt(replacement, 'worktree');
   try {
-    next.prepare("INSERT INTO todos (uuid, session_id, seq, text, done, created_at) VALUES ('new', 'owner', 1, 'Replaced database', 0, ?)").run(start);
+    addWork(next, seedFeedLedger(next, 'owner'), 'Replaced database');
     next.raw.pragma('wal_checkpoint(TRUNCATE)'); next.raw.pragma('journal_mode = DELETE');
   } finally { next.close(); }
   renameSync(replacement, f.runFile);
+  const opens = f.counts.runOpens;
   await f.advance();
-  expect(f.feed().todos.rows.map(row => row.text)).toEqual(['Replaced database']);
+  expect(f.counts.runOpens).toBeGreaterThan(opens);
+  expect(f.feed().ledger).toEqual({ ready: false });
   expect(f.feed().runs.rows).toEqual([]);
   expect(f.handles[0].raw.open).toBe(false);
+  f.runDb.close();
+  seedFinalRunStore(f.runFile, 'Replaced database');
+  await f.advance();
+  expect(goals(f.feed())).toEqual(['Replaced database']);
+  expect(f.feed().runs.rows).toEqual([]);
 });
 
 it('refreshes global approvals after a later repository watch fails', async ({ onTestFinished }) => {
@@ -427,9 +470,12 @@ it('retries when a database disappears between opening it and setting the watch'
   f.globalDb.prepare("UPDATE global_memory SET content='changed' WHERE uuid='global-1'").run();
   f.setAfterRunOpen(() => { f.setAfterRunOpen(() => {}); rmSync(f.runFile); });
   vi.setSystemTime(start + 4000);
-  expect((await f.source.snapshot(f.owner)).todos.rows.map(row => row.text)).toContain('First todo');
+  expect((await f.source.snapshot(f.owner)).ledger).toEqual({ ready: false });
   vi.setSystemTime(start + 6000);
   await expect(f.source.snapshot(f.owner)).rejects.toThrow(/Fixture DB missing/);
+  f.runDb.close();
+  seedFinalRunStore(f.runFile, 'Recovered work');
+  expect(goals(await f.source.snapshot(f.owner))).toEqual(['Recovered work']);
 });
 
 it('rechecks a linked store when an existing SQLite sidecar becomes unsafe', async ({ onTestFinished }) => {
@@ -437,6 +483,7 @@ it('rechecks a linked store when an existing SQLite sidecar becomes unsafe', asy
   const machine = f.globalDb.prepare('SELECT machine_id FROM roam_meta WHERE id=1').pluck().get() as string;
   const key = 'worktree:fixture:owner';
   f.runDb.prepare('UPDATE roam_meta SET machine_id=?, store_key=? WHERE id=1').run(machine, key);
+  f.runDb.prepare('UPDATE sessions SET origin_machine=?').run(machine);
   const streamId = f.runDb.prepare('SELECT stream_id FROM roam_meta WHERE id=1').pluck().get() as string;
   const stat = lstatSync(f.runFile, { bigint: true });
   const link: StoreLink = { key, file: f.runFile, storage: 'native', machineId: machine as StoreLink['machineId'], streamId,
@@ -449,12 +496,12 @@ it('rechecks a linked store when an existing SQLite sidecar becomes unsafe', asy
     chmodSync(wal, 0o666);
     await expect(f.source.snapshot(f.owner)).rejects.toThrow(/writable by other users/);
   } finally { chmodSync(wal, mode); }
-  f.runDb.prepare("UPDATE todos SET text='After recovery' WHERE session_id='owner' AND seq=1").run();
+  f.updateGoal('After recovery');
   try {
     chmodSync(wal, 0o666);
     await expect(f.source.snapshot(f.owner)).rejects.toThrow(/writable by other users/);
   } finally { chmodSync(wal, mode); }
-  expect((await f.source.snapshot(f.owner)).todos.rows[0].text).toBe('After recovery');
+  expect(goals(await f.source.snapshot(f.owner))[0]).toBe('After recovery');
 });
 
 it('reflects child steering changes without scanning unchanged running rows', async ({ onTestFinished }) => {
@@ -743,7 +790,7 @@ it('publishes a waiting row as live and exposes steering only for the attached o
   const legacyStatuses = ['queued', 'running', 'paused', 'done', 'failed', 'cancelled'];
   expect(wire.runs.rows.map(row => row.status).filter(status => !legacyStatuses.includes(status))).toEqual([]);
   expect(wire.runs.rows.find(row => row.id === id)).toMatchObject({ status: 'running', waiting: true });
-  expect(parseFeed(bytes)?.runs.rows.find(run => run.id === id)).toMatchObject({ status: 'waiting', canSteer: true });
+  expect(parseCurrentFeed(bytes)?.runs.rows.find(run => run.id === id)).toMatchObject({ status: 'waiting', canSteer: true });
   const before = { ...f.counts };
   attached = false;
   bus.emit({ runId: id, sessionId: f.owner.sessionId, ts: Date.now(), type: 'child_detached' });

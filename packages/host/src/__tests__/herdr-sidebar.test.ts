@@ -182,8 +182,8 @@ function loadView(supplied: Record<string, unknown>): any {
 }
 function failedFeed(now: number) {
   const owner = { sessionId: 'session-one', generation: 'generation-one', terminal: { address: 't1', coreId: 'core-one', terminalId: 't1', socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: 'Owner' };
-  return { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: now, owner, lifecycle: 'live', placement: null,
-    status: { native: 'idle', effective: 'idle', message: null }, runs: { rows: [{ id: 'run-one', ownerSessionId: owner.sessionId, name: 'Failed child', status: 'failed', childMode: 'rpc', canSteer: false, startedAt: now - 20 * 3600000 - 1000, finishedAt: now - 20 * 3600000, viewer: null, result: null }], total: 1, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/cap' }, pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' } };
+  return { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: now, owner, lifecycle: 'live', placement: null,
+    status: { native: 'idle', effective: 'idle', message: null }, runs: { rows: [{ id: 'run-one', ownerSessionId: owner.sessionId, name: 'Failed child', status: 'failed', childMode: 'rpc', canSteer: false, startedAt: now - 20 * 3600000 - 1000, finishedAt: now - 20 * 3600000, viewer: null, result: null }], total: 1, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], approvals: [], notifications: [], errors: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/cap' }, pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' } };
 }
 
 describe('installed agents sidebar', () => {

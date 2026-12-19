@@ -51,6 +51,8 @@ With `compactAtPercent: 30`, a busy parent gets a checkpoint instruction at 30% 
 
 Pause at a warning. Record progress, outstanding tasks and the next step. Delegate independent work only when appropriate. Pi continues from the tool results after compaction. Do not set a timer. If you deliberately yield with work unfinished, rely on one existing completion notice or schedule one named wakeup for an external wait. Never add a duplicate or recurring loop.
 
+After compaction, Spider reminds the parent to check the Ledger for outstanding work. It does not append the work list or publish a status report. Read a targeted Ledger page when needed.
+
 A failed tool can still trigger a checkpoint warning. Busy compaction uses the managed summary settings below, or the session model if none is configured. It skips failed or cancelled turns, incomplete or failed tool batches, pending context edits, competing compactions and spans too small to summarize. A failed summary leaves history intact and backs off until `keepRecentTokens` more tokens accumulate. Pi's manual and idle compactions retain their normal fallback.
 
 ## Managed parent summaries

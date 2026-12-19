@@ -1,7 +1,11 @@
 // packages/host/src/control/migrate-cmd.ts
 import { existsSync, mkdirSync, copyFileSync, readdirSync, statSync, readFileSync, realpathSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
-import { openDbAt, openRepo, openRepoReadOnly, openSqliteRaw, paths, resolveProject, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
+import { openDbAt, openDbReadOnlyAt, openGlobalReadOnly, openRepo, openRepoReadOnly, openSqliteRaw, paths, resolveProject, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
+import type { StoreKey } from "@spider/db-core/roam/types";
+import { readMachineIdentity } from "@spider/db-core/roam/machine";
+import { scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, LedgerUpgradeHold, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 
 export interface MigrateOptions {
   dryRun?: boolean;
@@ -147,156 +151,157 @@ function analyzeMove(dbFile: DbFile): Record<string, number> {
 }
 
 /** Perform the actual migration */
-function migrateDb(dbFile: DbFile, dryRun: boolean): { moved: Record<string, number>; ambiguous: Array<{ table: string; uuid: string; reason: string }> } {
+function migrateDb(srcDb: Db, repoDb: Db) {
   const moved: Record<string, number> = {};
   const ambiguous: Array<{ table: string; uuid: string; reason: string }> = [];
-  
-  if (dryRun) {
-    // Just analyze, don't actually move (C3: ensure dry-run and apply agree)
-    return { moved: analyzeMove(dbFile), ambiguous };
-  }
-  
-  // Skip if already migrated
-  if (isAlreadyMigrated(dbFile.path)) {
-    return { moved, ambiguous };
-  }
-  
-  const srcDb = openDbAt(dbFile.path, "worktree");
-  
-  try {
-    // Create repo DB if needed
-    if (dbFile.project.gitCommonDir) {
-      const repoDb = openRepo(dbFile.project);
-      
-      try {
-        // I5: Use transaction for atomicity
-        repoDb.exec("BEGIN TRANSACTION");
-        
-        try {
-          // Move repo-tier tables
-          for (const table of ["memory", "skills", "curator_state"]) {
-            const count = countRows(srcDb, table);
-            if (count > 0) {
-              // Copy rows to repo DB
-              const rows = srcDb.prepare(`SELECT * FROM ${table}`).all();
-              let insertedCount = 0;
-              
-              for (const row of rows) {
-                const rowData = row as Record<string, unknown>;
-                // Check for conflicts before inserting
-                let conflict = false;
-                let conflictUuid = "";
-                
-                if (table === "memory" && "uuid" in rowData) {
-                  const existing = repoDb.prepare("SELECT uuid FROM memory WHERE uuid = ?").get(String(rowData.uuid));
-                  if (existing) {
-                    conflict = true;
-                    conflictUuid = String(rowData.uuid);
-                  }
-                } else if (table === "skills" && "name" in rowData) {
-                  const existing = repoDb.prepare("SELECT name FROM skills WHERE name = ?").get(String(rowData.name));
-                  if (existing) {
-                    conflict = true;
-                    conflictUuid = String(rowData.name);
-                  }
-                } else if (table === "curator_state" && "scope" in rowData) {
-                  const existing = repoDb.prepare("SELECT scope FROM curator_state WHERE scope = ?").get(String(rowData.scope));
-                  if (existing) {
-                    conflict = true;
-                    conflictUuid = String(rowData.scope);
-                  }
-                }
-                
-                // I5: Report ALL conflicts, not just memory
-                if (conflict) {
-                  ambiguous.push({
-                    table,
-                    uuid: conflictUuid,
-                    reason: "Duplicate key found across worktrees",
-                  });
-                } else {
-                  // Build INSERT - exclude 'id' column to let SQLite auto-generate it
-                  const cols = Object.keys(rowData).filter(k => k !== "id");
-                  const values = cols.map(k => rowData[k]);
-                  const placeholders = cols.map(() => "?").join(", ");
-                  const sql = `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})`;
-                  repoDb.prepare(sql).run(...values);
-                  insertedCount++;
-                }
-              }
-              
-              // CRITICAL 2: Only count actually inserted rows, not conflicts
-              if (insertedCount > 0) {
-                moved[table] = (moved[table] ?? 0) + insertedCount;
-              }
-            }
+  // Move repo-tier tables
+  for (const table of ["memory", "skills", "curator_state"]) {
+    const count = countRows(srcDb, table);
+    if (count > 0) {
+      // Copy rows to repo DB
+      const rows = srcDb.prepare(`SELECT * FROM ${table}`).all();
+      let insertedCount = 0;
+
+      for (const row of rows) {
+        const rowData = row as Record<string, unknown>;
+        // Check for conflicts before inserting
+        let conflict = false;
+        let conflictUuid = "";
+
+        if (table === "memory" && "uuid" in rowData) {
+          const existing = repoDb.prepare("SELECT uuid FROM memory WHERE uuid = ?").get(String(rowData.uuid));
+          if (existing) {
+            conflict = true;
+            conflictUuid = String(rowData.uuid);
           }
-          
-          // CRITICAL 1: Rebuild memory_fts from memory table (idempotent)
-          // Delete any existing FTS rows first to avoid duplication on repeated runs
-          repoDb.exec("DELETE FROM memory_fts");
-          
-          const memoryRows = repoDb.prepare("SELECT uuid, category, content, link FROM memory WHERE status = 'active'").all();
-          for (const row of memoryRows) {
-            const r = row as { uuid: string; category: string; content: string; link: string | null };
-            repoDb.prepare("INSERT INTO memory_fts (uuid, category, content, link) VALUES (?, ?, ?, ?)").run(
-              r.uuid, r.category, r.content, r.link
-            );
+        } else if (table === "skills" && "name" in rowData) {
+          const existing = repoDb.prepare("SELECT name FROM skills WHERE name = ?").get(String(rowData.name));
+          if (existing) {
+            conflict = true;
+            conflictUuid = String(rowData.name);
           }
-          
-          repoDb.exec("COMMIT");
-        } catch (err) {
-          repoDb.exec("ROLLBACK");
-          throw err;
+        } else if (table === "curator_state" && "scope" in rowData) {
+          const existing = repoDb.prepare("SELECT scope FROM curator_state WHERE scope = ?").get(String(rowData.scope));
+          if (existing) {
+            conflict = true;
+            conflictUuid = String(rowData.scope);
+          }
         }
-      } finally {
-        repoDb.close();
+
+        // I5: Report ALL conflicts, not just memory
+        if (conflict) {
+          ambiguous.push({
+            table,
+            uuid: conflictUuid,
+            reason: "Duplicate key found across worktrees",
+          });
+        } else {
+          // Build INSERT - exclude 'id' column to let SQLite auto-generate it
+          const cols = Object.keys(rowData).filter(k => k !== "id");
+          const values = cols.map(k => rowData[k]);
+          const placeholders = cols.map(() => "?").join(", ");
+          const sql = `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})`;
+          repoDb.prepare(sql).run(...values);
+          insertedCount++;
+        }
       }
-      
-      // CRITICAL 2: Delete per-row only for rows actually copied (not wholesale drop)
-      srcDb.exec("BEGIN TRANSACTION");
-      try {
-        for (const table of ["memory", "skills", "curator_state"]) {
-          if (moved[table] && moved[table] > 0) {
-            // Delete only the rows that were successfully copied
-            // For rows that conflicted (in ambiguous), leave them in source
-            const keyCol = table === "memory" ? "uuid" : table === "skills" ? "name" : "scope";
-            const conflictKeys = new Set(
-              ambiguous.filter(a => a.table === table).map(a => a.uuid)
-            );
-            
-            // Get all keys from source
-            const allKeys = srcDb.prepare(`SELECT ${keyCol} FROM ${table}`).all() as Record<string, string>[];
-            
-            for (const row of allKeys) {
-              const key = row[keyCol];
-              if (!conflictKeys.has(key)) {
-                // Only delete rows that were copied (not conflicting)
-                srcDb.prepare(`DELETE FROM ${table} WHERE ${keyCol} = ?`).run(key);
-              }
-            }
-            
-            // If table is now empty, drop it; otherwise keep it with conflict rows
-            const remaining = countRows(srcDb, table);
-            if (remaining === 0) {
-              srcDb.exec(`DROP TABLE IF EXISTS ${table}`);
-              if (table === "memory") {
-                srcDb.exec(`DROP TABLE IF EXISTS memory_fts`);
-              }
-            }
-          }
-        }
-        srcDb.exec("COMMIT");
-      } catch (err) {
-        srcDb.exec("ROLLBACK");
-        throw err;
+
+      // CRITICAL 2: Only count actually inserted rows, not conflicts
+      if (insertedCount > 0) {
+        moved[table] = (moved[table] ?? 0) + insertedCount;
       }
     }
-  } finally {
-    srcDb.close();
   }
-  
+
+  // CRITICAL 1: Rebuild memory_fts from memory table (idempotent)
+  // Delete any existing FTS rows first to avoid duplication on repeated runs
+  repoDb.exec("DELETE FROM memory_fts");
+
+  const memoryRows = repoDb.prepare("SELECT uuid, category, content, link FROM memory WHERE status = 'active'").all();
+  for (const row of memoryRows) {
+    const r = row as { uuid: string; category: string; content: string; link: string | null };
+    repoDb.prepare("INSERT INTO memory_fts (uuid, category, content, link) VALUES (?, ?, ?, ?)").run(
+      r.uuid, r.category, r.content, r.link
+    );
+  }
+
+  // Delete only rows copied in this split. Conflicts stay in their source.
+  for (const table of ["memory", "skills", "curator_state"]) {
+    if (moved[table] && moved[table] > 0) {
+      // Delete only the rows that were successfully copied
+      // For rows that conflicted (in ambiguous), leave them in source
+      const keyCol = table === "memory" ? "uuid" : table === "skills" ? "name" : "scope";
+      const conflictKeys = new Set(
+        ambiguous.filter(a => a.table === table).map(a => a.uuid)
+      );
+
+      // Get all keys from source
+      const allKeys = srcDb.prepare(`SELECT ${keyCol} FROM ${table}`).all() as Record<string, string>[];
+
+      for (const row of allKeys) {
+        const key = row[keyCol];
+        if (!conflictKeys.has(key)) {
+          // Only delete rows that were copied (not conflicting)
+          srcDb.prepare(`DELETE FROM ${table} WHERE ${keyCol} = ?`).run(key);
+        }
+      }
+
+      // If table is now empty, drop it; otherwise keep it with conflict rows
+      const remaining = countRows(srcDb, table);
+      if (remaining === 0) {
+        srcDb.exec(`DROP TABLE IF EXISTS ${table}`);
+        if (table === "memory") {
+          srcDb.exec(`DROP TABLE IF EXISTS memory_fts`);
+        }
+      }
+    }
+  }
   return { moved, ambiguous };
+}
+
+interface Candidate {
+  file: string;
+  scope: "worktree" | "repo";
+  label: string;
+  key?: StoreKey;
+  instance?: string | null;
+  proof?: string;
+}
+
+function checkCandidate(candidate: Candidate, db: Db | undefined, creating: boolean): string | undefined {
+  const { scope, key, file } = candidate;
+  const catalog = key ? openGlobalReadOnly() : undefined;
+  try {
+    if (key && !catalog) return "Store catalog unavailable.";
+    if (!db) {
+      if (scope !== "repo" || candidate.instance || existsSync(file)) return "Store is missing.";
+      if (catalog && key) assertStoreMayCreate(catalog, key);
+      candidate.instance = null;
+      return;
+    }
+    const instance = scopedFileIdentity(file).instance;
+    if (candidate.instance === null && !creating) return "A store appeared during backup.";
+    if (candidate.instance && candidate.instance !== instance) return "Store identity changed.";
+    candidate.instance = instance;
+    const version = Number(db.pragma("user_version"));
+    if (version > SCHEMA_VERSION) return "Schema is newer than this build.";
+    const machine = version === SCHEMA_VERSION || existsSync(join(paths.globalRoot, "roam", "machine.json"))
+      ? readMachineIdentity(paths.globalRoot) : undefined;
+    assertStartupUpgradeSafe(db, version, machine, scope);
+    if (version === SCHEMA_VERSION) {
+      const proof = readUpgrade(db);
+      if (proof.machine !== machine) return "Store belongs to another machine.";
+      const encoded = JSON.stringify(proof);
+      if (candidate.proof && candidate.proof !== encoded) return "Store proof changed during the split.";
+      candidate.proof = encoded;
+      const registered = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").pluck().get();
+      if (registered !== null && registered !== key) return "Store binding changed.";
+      if (catalog && key) assertPlannedStore(catalog, key, db);
+    } else if (candidate.proof) return "Store schema changed during the split.";
+    else if (catalog && key) assertStoreMayCreate(catalog, key);
+  } catch (error) {
+    return error instanceof LedgerUpgradeHold ? error.hold.needs : "Cannot verify the store identity and upgrade plan.";
+  } finally { catalog?.close(); }
 }
 
 export function controlMigrate(opts: MigrateOptions): MigrateResult {
@@ -327,32 +332,59 @@ export function controlMigrate(opts: MigrateOptions): MigrateResult {
     };
   }
   
-  // Create backup before making changes (only if applying)
-  let backupDir: string | undefined;
-  if (!dryRun) {
-    backupDir = createBackup(needsMigration, needsRepoUpgrade ? repoPath : undefined);
-  }
-  
-  // Perform migration
   const allMoved: Record<string, number> = {};
   const allAmbiguous: Array<{ table: string; uuid: string; reason: string }> = [];
-  
-  for (const dbFile of needsMigration) {
-    const result = migrateDb(dbFile, dryRun);
-    
-    // Aggregate counts
-    for (const [table, count] of Object.entries(result.moved)) {
-      allMoved[table] = (allMoved[table] ?? 0) + count;
+  let backupDir: string | undefined;
+  const candidates: Candidate[] = dbFiles.map(({ path, project }) => ({ file: path, scope: "worktree",
+    label: `worktree ${basename(dirname(dirname(path)))}`, key: project.storeKeys?.worktree }));
+  candidates.push({ file: repoPath, scope: "repo", label: "repository", key: project.storeKeys?.repo });
+  const writable = new Map<string, Db>();
+  function preflight(): MigrateResult | undefined {
+    for (const candidate of candidates) {
+      const db = writable.get(candidate.file) ?? openDbReadOnlyAt(candidate.file);
+      try {
+        const reason = checkCandidate(candidate, db, writable.has(candidate.file));
+        if (reason) {
+          const safe = (value: string) => value.replace(/[\p{Cc}\p{Cf}]/gu, "?").slice(0, 256);
+          return { dryRun, applied: false, message: `${safe(candidate.label)}: ${safe(reason)} Use the offline migration CLI.` };
+        }
+      } finally { if (!writable.has(candidate.file)) db?.close(); }
     }
-    
-    allAmbiguous.push(...result.ambiguous);
   }
-  
-  // openDbAt delegates to db-core's repo migration path. Do not create an
-  // absent repo DB merely because control migrate was requested.
-  if (!dryRun && needsRepoUpgrade && existsSync(repoPath)) {
-    const db = openRepo(project);
-    db.close();
+  try {
+    const held = preflight();
+    if (held) return held;
+    if (!dryRun) {
+      backupDir = createBackup(needsMigration, needsRepoUpgrade ? repoPath : undefined);
+      const changed = preflight();
+      if (changed) return changed;
+      // Keep all writers fenced until every input has passed on its actual
+      // connection. A later held source must not leave earlier rows moved.
+      for (const { path } of needsMigration) writable.set(path, openDbAt(path, "worktree"));
+      if (needsRepoUpgrade || project.gitCommonDir) writable.set(repoPath, openRepo(project));
+      for (const db of writable.values()) db.exec("BEGIN IMMEDIATE");
+      const refused = preflight();
+      if (refused) return refused;
+    }
+    const repo = writable.get(repoPath);
+    for (const file of needsMigration) {
+      const result = dryRun ? { moved: analyzeMove(file), ambiguous: [] }
+        : repo ? migrateDb(writable.get(file.path)!, repo) : undefined;
+      if (!result) continue;
+      for (const [table, count] of Object.entries(result.moved)) allMoved[table] = (allMoved[table] ?? 0) + count;
+      allAmbiguous.push(...result.ambiguous);
+    }
+    // Publish copies before deleting originals, even on a failed commit.
+    repo?.exec("COMMIT");
+    for (const db of writable.values()) if (db !== repo) db.exec("COMMIT");
+  } catch (error) {
+    if (!(error instanceof LedgerUpgradeHold)) throw error;
+    return { dryRun, applied: false, message: "Store changed during migration. Use the offline migration CLI." };
+  } finally {
+    for (const db of writable.values()) {
+      if (db.raw.inTransaction) db.exec("ROLLBACK");
+      db.close();
+    }
   }
   const after = dryRun ? before : repoVersion();
   const schemaMessage = needsRepoUpgrade

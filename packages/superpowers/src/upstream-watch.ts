@@ -158,18 +158,17 @@ export async function diffUpstream(check: UpstreamCheck, repoPath: string, git: 
 // Spider's own packages; never watched or marked.
 export const FIRST_PARTY_PACKAGES: ReadonlySet<string> = new Set(["db-core"]);
 
-// Seed rows for the six vendored subsystems. These are review targets, not local
+// Seed rows for the five vendored subsystems. These are review targets, not local
 // package paths. Reachability is reported by each run; one bad URL never aborts it.
 export const DEFAULT_UPSTREAM_REFS: UpstreamCheck[] = [
   { package: "superpowers", upstreamRepo: "https://github.com/obra/superpowers", upstreamRef: "main" },
   { package: "memory",      upstreamRepo: "https://github.com/guru-irl/pi-hermes-memory", upstreamRef: "main" },
   { package: "context",     upstreamRepo: "https://github.com/guru-irl/context-mode", upstreamRef: "main" },
-  { package: "todo",        upstreamRepo: "https://github.com/guru-irl/pi-todo-sqlite", upstreamRef: "master" },
   { package: "subagents",   upstreamRepo: "https://github.com/guru-irl/pi-subagents", upstreamRef: "main" },
   { package: "pstack",      upstreamRepo: "https://github.com/michael-denyer/pstack-claude", upstreamRef: "main", lastReviewedCommit: "046341e3aaf2405083973a37f860d0d2ea98e18a" },
 ];
 
-export interface UpstreamWatchReport { checkedAt: number; packages: PackageResult[]; todosAdded: number; }
+export interface UpstreamWatchReport { checkedAt: number; packages: PackageResult[]; }
 
 export function seedUpstreamRefs(globalDb: Db): void {
   const stmt = globalDb.prepare(
@@ -179,8 +178,6 @@ export function seedUpstreamRefs(globalDb: Db): void {
   for (const c of DEFAULT_UPSTREAM_REFS) {
     stmt.run({ package: c.package, repo: c.upstreamRepo, ref: c.upstreamRef ?? "main", baseline: c.lastReviewedCommit ?? null });
   }
-  // Only repair the old seeded default; do not overwrite a user-selected ref.
-  globalDb.prepare("UPDATE upstream_refs SET upstream_ref='master' WHERE package='todo' AND upstream_ref='main'").run();
 }
 
 /** Validate a baseline ref in the package mirror and persist its full commit SHA. */
@@ -207,35 +204,18 @@ export async function markReviewed(
   return sha;
 }
 
-function nextSeq(projectDb: Db, sessionId: string): number {
-  const row = projectDb.prepare(`SELECT COALESCE(MAX(seq),0) AS m FROM todos WHERE session_id=?`).get(sessionId) as { m: number };
-  return (row.m ?? 0) + 1;
-}
-
 export async function runUpstreamWatch(
   globalDb: Db,
-  projectDb: Db,
-  sessionId: string,
   deps: UpstreamWatchDeps,
 ): Promise<UpstreamWatchReport> {
   seedUpstreamRefs(globalDb);
   const now = Date.now();
   // Keep legacy first-party rows intact, but never watch them.
   const rows = globalDb
-    .prepare(`SELECT package, upstream_repo, upstream_ref, last_reviewed_commit FROM upstream_refs ORDER BY rowid`)
+    .prepare(`SELECT package, upstream_repo, upstream_ref, last_reviewed_commit FROM upstream_refs WHERE package <> 'todo' ORDER BY rowid`)
     .all() as Array<{ package: string; upstream_repo: string; upstream_ref: string | null; last_reviewed_commit: string | null }>;
   const selected = deps.packages ? new Set(deps.packages) : undefined;
   const packages: PackageResult[] = [];
-  let todosAdded = 0;
-
-  const findTodo = projectDb.prepare(`SELECT 1 FROM todos WHERE session_id=@sid AND text=@text`);
-  // Raw insert + manual todos_fts sync (mirrors @spider/todo addTodo: there is no
-  // AFTER INSERT trigger, so the FTS row must be written explicitly or these todos
-  // would be invisible to `spider search`).
-  const insTodo = projectDb.prepare(
-    `INSERT INTO todos (session_id, seq, text, done, created_at, updated_at) VALUES (@sid, @seq, @text, 0, @now, @now)`,
-  );
-  const insFts = projectDb.prepare(`INSERT INTO todos_fts(rowid, text) VALUES (?, ?)`);
   const touch = globalDb.prepare(`UPDATE upstream_refs SET last_checked_at=@now, notes=@notes WHERE package=@pkg`);
 
   const checks = rows.filter((row) => !FIRST_PARTY_PACKAGES.has(row.package) && (!selected || selected.has(row.package)));
@@ -286,21 +266,13 @@ export async function runUpstreamWatch(
     }
   }));
 
-  // Keep DB updates and todo sequence numbers deterministic too.
+  // Keep DB updates deterministic too.
   for (const result of packages) {
     touch.run({
       now,
       notes: result.head || `${result.state}: ${result.reason ?? "unknown error"}`,
       pkg: result.package,
     });
-
-    for (const candidate of result.candidates) {
-      const text = `upstream-watch(${candidate.package}): ${candidate.commit.slice(0, 7)} ${candidate.subject}`;
-      if (findTodo.get({ sid: sessionId, text })) continue;
-      const info = insTodo.run({ sid: sessionId, seq: nextSeq(projectDb, sessionId), text, now });
-      insFts.run(Number(info.lastInsertRowid), text);
-      todosAdded++;
-    }
   }
-  return { checkedAt: now, packages, todosAdded };
+  return { checkedAt: now, packages };
 }

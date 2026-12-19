@@ -58,7 +58,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
       return Reflect.get(target, key, receiver);
     } });
     const owner = { sessionId, generation: 'gen', terminal: { coreId: 'core', terminalId: address, address, socket: 'socket', sessionNamespace: 'fixture' }, cwd: 'fixture', sessionFile: null, name: `Owner ${i}` };
-    state.feeds.push({ version: 1, sessionId, generation: 'gen', revision: 1, updatedAt: now, owner, placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null }, runs: { rows, total: rows.length, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: { address: 'ipc', capabilityFile: 'capability' }, errors: [] });
+    state.feeds.push({ version: 2, sessionId, generation: 'gen', revision: 1, updatedAt: now, owner, placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null }, runs: { rows, total: rows.length, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: { address: 'ipc', capabilityFile: 'capability' }, errors: [] });
   }
   const watches: { fire: () => void }[] = [], after: { callback: (cx: any) => unknown; cancelled: boolean }[] = [];
   const timers: { ms: number; callback: (cx: any) => unknown }[] = [];
@@ -430,10 +430,20 @@ it('a reloaded sidebar uses the shared timestamp and clears a published home onc
 });
 
 it('exposes stable content stamps while heartbeats change and new content replaces a feed', async () => {
+  const current = {
+    version: 2, sessionId: 's', generation: 'g', revision: 1, updatedAt: 100,
+    owner: { sessionId: 's', generation: 'g', terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: null },
+    placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null },
+    runs: { rows: [], total: 0, truncated: false },
+    ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false },
+    triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
+    approvals: [], notifications: [], ipc: null, errors: [],
+  };
+  const run = { id: 'new', ownerSessionId: 's', name: null, status: 'running', childMode: 'rpc', canSteer: true, startedAt: 1, finishedAt: null, viewer: null, result: null };
   const snapshots = [
-    { version: 1, entries: [{ source: 's', stamp: 'first', updatedAt: 100 }], changes: [{ source: 's', stamp: 'first', feed: { version: 1, sessionId: 's', revision: 1, updatedAt: 100, runs: { rows: [] } } }], errors: [] },
+    { version: 1, entries: [{ source: 's', stamp: 'first', updatedAt: 100 }], changes: [{ source: 's', stamp: 'first', feed: current }], errors: [] },
     { version: 1, entries: [{ source: 's', stamp: 'first', updatedAt: 200 }], changes: [], errors: [] },
-    { version: 1, entries: [{ source: 's', stamp: 'second', updatedAt: 300 }], changes: [{ source: 's', stamp: 'second', feed: { version: 1, sessionId: 's', revision: 1, runs: { rows: [{ id: 'new' }] } } }], errors: [] },
+    { version: 1, entries: [{ source: 's', stamp: 'second', updatedAt: 300 }], changes: [{ source: 's', stamp: 'second', feed: { ...current, revision: 2, runs: { rows: [run], total: 1, truncated: false } } }], errors: [] },
   ];
   const reader = feed.createFeedReader({ nodePath: 'node', cliPath: 'cli', feedRoot: 'feeds' }, {
     timer: { every: () => ({ cancel() {} }) },

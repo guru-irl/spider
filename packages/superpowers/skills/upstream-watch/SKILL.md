@@ -5,10 +5,7 @@ description: Use when checking a vendored subsystem for new upstream commits to 
 
 # Upstream Watch
 
-Spider vendors six subsystems (memory, context, todo, subagents, superpowers, pstack).
-Its shared db-core is first-party code, not a separate watched upstream.
-Upstream repos keep evolving. This skill is the **review-and-port** workflow.
-Spider never does live upstream merges.
+Spider watches five packages by default (`superpowers`, `memory`, `context`, `subagents`, `pstack`). Review upstream changes and port the ones you need. Never merge an upstream branch directly into Spider.
 
 ## When to Use
 
@@ -37,11 +34,9 @@ Each package has one truthful state:
 - `UNREACHABLE`: the configured ref or recorded baseline cannot be resolved in
   the fetched mirror.
 - `up to date`: a baseline exists and the fetched range is empty.
-- `candidates`: the range contains commits to review; each becomes a todo.
+- `candidates`: the range contains commits to review as findings.
 
-One package's failure does not abort or hide the others. Older installations
-may retain a `db-core` row pointing at spider itself. The watch ignores that
-first-party row without deleting its saved state.
+One package's failure does not hide results for other packages. Older installations may still watch a saved `todo` entry. The watch ignores a saved `db-core` entry because Spider owns that code. It leaves both entries in the database.
 
 ## Workflow
 
@@ -51,9 +46,7 @@ first-party row without deleting its saved state.
    spider control upstream-watch
    ```
 
-   This fetches every configured upstream, records `last_checked_at` and the
-   result in the global database, and creates de-duplicated cherry-pick todos
-   for candidate commits.
+   This fetches every configured upstream, records `last_checked_at` and the result in the global database, and reports candidate commits as findings. It does not create a workstream. Deliberately add a commitment to the Ledger only when the parent decides to track one.
 
 2. If a package says `NO BASELINE`, inspect its upstream history and choose the
    commit or tag that represents the last version already reviewed or vendored.
@@ -80,9 +73,7 @@ first-party row without deleting its saved state.
 3. Run `spider control upstream-watch` again. The report now shows either a
    genuine `up to date` state or the commits after the selected baseline.
 
-4. Review each surfaced todo. For candidates worth taking, cherry-pick when
-   histories permit or port the change into `packages/<subsystem>/`, following
-   `test-driven-development` for behavior changes.
+4. Review each candidate finding. For candidates worth taking, cherry-pick when histories permit or port the change into `packages/<subsystem>/`, following `test-driven-development` for behavior changes.
 
 5. After reviewing all candidates for a package, advance its baseline with:
 

@@ -27,7 +27,7 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	]},
 	{ id: "organism", label: "Organism", fields: [
 		{ key: "organism.enabled", label: "Master enable", type: "boolean", default: true, description: "Enable organism background work in parent sessions only; always disabled in subagents." },
-		...(["runMemoryTodo", "todoMemory", "learning", "consolidation", "reflection", "insights"] as const).map(name => ({ key: `organism.passes.${name}`, label: name, type: "boolean" as const, default: true, description: `Enable ${name} pass.` })),
+		...(["runMemory", "completedWorkMemory", "learning", "consolidation", "reflection", "insights"] as const).map(name => ({ key: `organism.passes.${name}`, label: name, type: "boolean" as const, default: true, description: `Enable ${name} pass.` })),
 		{ key: "organism.selfNaming", label: "Self naming", type: "boolean", default: true, description: "Allow organism to name projects." },
 		{ key: "organism.autoWriteBudget", label: "Auto-write budget", type: "number", default: 20, min: 0, max: 1000, description: "Maximum staged writes per drain." },
 		{ key: "organism.maxSkillProposals", label: "Skill proposals per drain", type: "number", default: 1, min: 0, max: 1000, description: "Maximum deterministic-valid skill proposals before model review in a drain." },
@@ -95,7 +95,6 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 		{ key: "usage.alerts.runCredits", label: "Run alert credits", type: "number", default: 0, min: 0, scope: "global", description: "Global-only threshold. Reserved, alerts are not implemented." },
 	]},
 	{ id: "decisions", label: "Decisions and status", fields: [
-		{ key: "decisions.statusNudgeMinutes", label: "Status reminder (active minutes)", type: "number", default: 20, exclusiveMin: 0, description: "Remind the agent to update its status after this much active work. Idle time does not count." },
 		{ key: "decisions.openKey", label: "Decisions shortcut", type: "string", default: "alt+shift+d", description: "Use alt+letter, alt+shift+letter, or off. Applies on reload; /decisions and the dock link still work.", restart: true },
 		{ key: "decisions.statusKey", label: "Status shortcut", type: "string", default: "alt+shift+s", description: "Use alt+letter, alt+shift+letter, or off. Applies on reload; /status and the dock link still work.", restart: true },
 	]},

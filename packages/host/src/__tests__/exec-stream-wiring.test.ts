@@ -1,4 +1,6 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import spiderExtension from "../extension";
 import * as context from "@spider/context";
@@ -142,11 +144,15 @@ describe("exec streaming is wired into the real tool", () => {
     expect(withText[withText.length - 1].content[0].text).toContain("alpha");
   });
 
-  it("non-exec actions do NOT stream (no spurious empty result section)", async () => {
+  it("non-exec actions do NOT stream (no spurious empty result section)", async ({ onTestFinished }) => {
+    const cwd = mkdtempSync(join(fixtureCwd, "recall-"));
+    onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
     const tool = mountAndGetTool();
     const updates: any[] = [];
-    await tool.execute("id-3", { action: "todo", op: "list" },
-      undefined, (u: any) => updates.push(u), { cwd: fixtureCwd, sessionId: "s-stream-3" });
+    const result = await tool.execute("id-3", { action: "recall" },
+      undefined, (u: any) => updates.push(u), { cwd, sessionId: "s-stream-3" });
+    expect(result.isError).toBe(false);
+    expect(result.details).toEqual([]);
     expect(updates.length).toBe(0);
   });
 

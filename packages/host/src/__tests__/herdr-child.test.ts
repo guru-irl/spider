@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { cp, mkdir, readFile, writeFile, readdir, chmod, access } from 'node:fs/promises';
 import { cacheFixture, testBundleOptions } from '../../../../scripts/test-bundle-fixtures.mjs';
 import { join, relative } from 'node:path';
-import { paths } from '@spider/db-core';
+import { installLedgerSchema, paths, installLedgerReviewSchema } from '@spider/db-core';
 import { globalConfigForTest } from '../../../db-core/src/__tests__/global-config.testutil.js';
 import { fileURLToPath } from 'node:url';
 import { createHostHerdrHarness } from './herdr-fixture-inventory.testutil.js';
@@ -49,7 +49,7 @@ async function childFixture(location: 'standard' | 'relative' = 'standard') {
   const hooks = new Map<string, Function[]>(), sent: any[] = [], widgets: string[] = [], errors: unknown[] = [];
   const pi = { on(name: string, fn: Function) { hooks.set(name, [...hooks.get(name) ?? [], fn]); return () => hooks.set(name, (hooks.get(name) ?? []).filter(f => f !== fn)); }, sendMessage(message: unknown) { sent.push(message); }, registerTool() {}, registerShortcut() { throw new Error('child shortcuts'); }, getSessionName: () => 'child' };
   const ctx = { cwd: h.root, mode: 'rpc', hasUI: false, ui: { notify() {}, setWidget(name: string) { widgets.push(name); } }, sessionManager: { getSessionId: () => 'child-session', getSessionFile: () => undefined, getBranch: () => [] } };
-  const mount = mountHerdr(pi as never, { packageRoot: h.root, actionContext: () => { throw new Error('child action context'); }, reportError: error => errors.push(error), views: { agents: { open: async () => { throw new Error('child agents'); } }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } }, dataSource: { resolveRunDb: () => { throw new Error('child feed'); }, openApprovalDbs: () => { throw new Error('child approvals'); }, readUsage: async () => { throw new Error('child usage'); }, scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
+  const mount = mountHerdr(pi as never, { packageRoot: h.root, actionContext: () => { throw new Error('child action context'); }, reportError: error => errors.push(error), views: { agents: { open: async () => { throw new Error('child agents'); } }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } }, dataSource: { resolveRunDb: () => { throw new Error('child feed'); }, openApprovalDbs: () => { throw new Error('child approvals'); }, readUsage: async () => { throw new Error('child usage'); }, scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
   const emit = async (name: string, event: unknown) => { for (const fn of hooks.get(name) ?? []) await fn(event, ctx); };
   const on = 'remote.invalid' as import('../../../herdr/src/contracts.js').MachineName;
   const consoleRequest: AgentConsoleLaunch = { owner: h.owner!, on,
@@ -203,18 +203,25 @@ it('the parent opens a child job from its run journal with session and owner che
   const { createJobStore } = await import('../../../herdr/src/jobs/store.js');
   const { buildViteFixture: build } = await import('../../../../scripts/test-fixture-build.js');
   const dbPath = join(f.h.root, 'runs.db'), globalPath = join(f.h.root, 'global.db'), db = openDbAt(dbPath, 'worktree'), store = new RunStore(db);
-  const foreignPath = join(f.h.root, 'foreign-runs.db');
-  let resolvedPath = dbPath;
-  const run = store.create({ sessionId: f.h.owner!.sessionId, agent: 'worker' }); store.start(run.id);
-  const foreignDb = openDbAt(foreignPath, 'worktree');
-  try { foreignDb.prepare("INSERT INTO runs (id, session_id, agent, status) VALUES (?, 'foreign-session', 'worker', 'done')").run(run.id); }
-  finally { foreignDb.close(); }
   let parent: ReturnType<typeof mountHerdr> | undefined, ipc: ReturnType<typeof createSessionIpcClient> | undefined;
   const hooks = new Map<string, Function[]>();
   const pi = { ...f.pi, on(name: string, fn: Function) { hooks.set(name, [...hooks.get(name) ?? [], fn]); return () => hooks.set(name, (hooks.get(name) ?? []).filter(f => f !== fn)); } };
   const ctx = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager, getSessionId: () => f.h.owner!.sessionId } };
   const emit = async (name: string, event: unknown) => { for (const fn of hooks.get(name) ?? []) await fn(event, ctx); };
   try {
+    const foreignPath = join(f.h.root, 'foreign-runs.db');
+    let resolvedPath = dbPath;
+    installLedgerSchema(db); installLedgerReviewSchema(db);
+    db.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+    db.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(f.h.owner!.sessionId, Date.now());
+    const run = store.create({ sessionId: f.h.owner!.sessionId, agent: 'worker' }); store.start(run.id);
+    const foreignDb = openDbAt(foreignPath, 'worktree');
+    try {
+      installLedgerSchema(foreignDb); installLedgerReviewSchema(foreignDb);
+      foreignDb.prepare('UPDATE roam_meta SET store_key=?').run('worktree:fixture:main');
+      foreignDb.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run(f.h.owner!.sessionId, Date.now());
+      foreignDb.prepare("INSERT INTO runs (id, session_id, agent, status) VALUES (?, 'foreign-session', 'worker', 'done')").run(run.id);
+    } finally { foreignDb.close(); }
     vi.stubEnv('PI_SUBAGENT_RUN_ID', run.id);
     await f.emit('session_start', { reason: 'startup' });
     const result = await runExec({ on: 'remote.invalid', language: 'javascript', code: "console.log('child journal output')" }, { cwd: f.h.root, ...f.mount.execution() });
@@ -229,7 +236,7 @@ it('the parent opens a child job from its run journal with session and owner che
     } });
     await cp(cached, join(f.h.root, 'dist/herdr'), { recursive: true });
     parent = mountHerdr(pi as never, { packageRoot: f.h.root, actionContext: () => ({}), reportError: error => f.errors.push(error),
-      views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
+      views: { agents: { open: async () => {} }, ledger: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
       dataSource: { resolveRunDb: () => ({ db: openDbAt(resolvedPath, 'worktree'), dbPath: resolvedPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
     });
     await emit('session_start', { reason: 'startup' });

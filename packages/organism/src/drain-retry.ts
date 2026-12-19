@@ -1,5 +1,6 @@
 import type { Db } from "@spider/db-core";
 import { emitLog } from "@spider/subagents";
+import { boundedCompletedWork } from "./drain.js";
 import type { DigestBundle, PassName } from "./types.js";
 
 export interface DrainOutage {
@@ -50,9 +51,21 @@ export class DrainRetryStore {
   private parseSnapshots(json: string, createdAt: number): DeferredDrain[] {
     const parsed: unknown = JSON.parse(json);
     if (!Array.isArray(parsed)) throw new Error("Invalid deferred drain state");
-    return (parsed as DeferredDrain[]).map(item => ({
-      ...item, createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : createdAt,
-    }));
+    // Rebuild the input instead of re-queuing retired fields from older snapshots.
+    type StoredDrain = Omit<DeferredDrain, "passes"> & { passes: (PassName | "runMemoryTodo" | "todoMemory")[] };
+    return (parsed as StoredDrain[]).map(item => {
+      const { sessionId, reason, runs, runEvents, events, completedWork, transcript, sessionName } = item.bundle;
+      const passes = item.passes.map((name): PassName => {
+        if (name === "runMemoryTodo") return "runMemory";
+        if (name === "todoMemory") return "completedWorkMemory";
+        return name;
+      });
+      return {
+        bundle: { sessionId, reason, runs, runEvents, events, completedWork: boundedCompletedWork(completedWork ?? []), transcript, sessionName },
+        passes, connectivityRetries: item.connectivityRetries,
+        createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : createdAt,
+      };
+    });
   }
 
   private snapshots(sessionId: string): DeferredDrain[] {

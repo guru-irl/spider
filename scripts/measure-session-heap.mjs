@@ -140,7 +140,7 @@ if (mode === "drain") {
     let bundle = api.drainSession(db, sessionId, "before_compact", { transcript: [] });
     sample();
     work = { runs: bundle.runs.length, runEvents: bundle.runEvents.length, events: bundle.events.length,
-      todos: bundle.todos.length, lastEvent: bundle.events.at(-1)?.description };
+      completedWork: bundle.completedWork.length, lastEvent: bundle.events.at(-1)?.description };
     gc(); work.heldHeap = sample(); bundle = null; gc(); heaps.push(sample());
   }
   db.close();
@@ -152,9 +152,9 @@ if (mode === "drain") {
   const reports = [];
   const worker = new api.OrganismWorker({ db: repoDb, worktreeDb: db, globalDb,
     project: { projectKey: "synthetic", cwd: root }, getEmbedder: async () => null,
-    makeModel: () => ({ complete: async () => { calls++; sample(); return '{"memory":[],"skills":[],"todos":[]}'; } }),
+    makeModel: () => ({ complete: async () => { calls++; sample(); return '{"memory":[],"skills":[]}'; } }),
     org: { ...api.ORGANISM_DEFAULTS, selfNaming: false, autoWriteBudget: 0,
-      passes: { runMemoryTodo: true, todoMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
+      passes: { runMemory: true, completedWorkMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
     curator: api.CURATOR_DEFAULTS, onDrainReport: report => reports.push(report),
   });
   const hooks = {}, pi = { on: (name, fn) => { hooks[name] = fn; } };

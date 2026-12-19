@@ -69,8 +69,8 @@ describe("v13 fresh and deployed-main migration parity", () => {
       migrateV13(prior, scope);
       expect(Number(prior.pragma("user_version"))).toBe(13);
     } finally { prior.close(); }
-    const current = openDbAt(join(scratch, `v14-fresh-${scope}.db`), scope);
-    try { expect(Number(current.pragma("user_version"))).toBe(14); }
+    const current = openDbAt(join(scratch, `v15-fresh-${scope}.db`), scope);
+    try { expect(Number(current.pragma("user_version"))).toBe(15); }
     finally { current.close(); }
   });
 
@@ -79,8 +79,8 @@ describe("v13 fresh and deployed-main migration parity", () => {
       const freshV13 = openDb(join(scratch, `fresh-v13-${scope}-${version}.db`));
       migrateV13(freshV13, scope);
       const expected = schemaShape(freshV13); freshV13.close();
-      const freshV14 = openDbAt(join(scratch, `fresh-v14-${scope}-${version}.db`), scope);
-      const expectedV14 = schemaShape(freshV14); freshV14.close();
+      const freshV15 = openDbAt(join(scratch, `fresh-v15-${scope}-${version}.db`), scope);
+      const expectedV15 = schemaShape(freshV15); freshV15.close();
       const p = join(scratch, `main-${scope}-${version}.db`);
       const raw = new DatabaseConstructor(p);
       raw.exec(MAIN_SCHEMAS[version][scope]);
@@ -99,8 +99,8 @@ describe("v13 fresh and deployed-main migration parity", () => {
         expect(schemaShape(db)).toEqual(expected);
         expect({ changes: db.prepare("SELECT total_changes() AS count").get(), schemaVersion: db.pragma("schema_version") }).toEqual(before);
         migrate(db, scope);
-        expect(Number(db.pragma("user_version"))).toBe(14);
-        expect(schemaShape(db)).toEqual(expectedV14);
+        expect(Number(db.pragma("user_version"))).toBe(15);
+        expect(schemaShape(db)).toEqual(expectedV15);
       } finally { db.close(); }
     },
   );
@@ -128,8 +128,8 @@ it("adds the decision and status tables and the partial answer index in a single
 
     migrate(db, "worktree");
 
-    // Inspect the same connection. A second open would repair missing v14 objects.
-    expect(db.pragma("user_version")).toBe(14);
+    // Inspect the same connection. A second open would repair missing v15 objects.
+    expect(db.pragma("user_version")).toBe(15);
     expect(featureTables(db)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
     expect(db.prepare("SELECT name, [unique], partial FROM pragma_index_list('decisions')").all())
       .toContainEqual({ name: "idx_decisions_session_answer_seq", unique: 1, partial: 1 });
@@ -140,13 +140,12 @@ it("adds the decision and status tables and the partial answer index in a single
   } finally { db.close(); }
 });
 
-it("adds decisions to a deployed worktree v14 without a new wire version", () => {
+it("adds missing decisions on a current worktree without losing session data", () => {
   const path = join(scratch, "deployed.db");
   const original = openDbAt(path, "worktree");
   try {
     original.exec(`DROP TABLE IF EXISTS decisions; DROP TABLE IF EXISTS status_reports; DROP TABLE IF EXISTS status_pull_requests;
-      INSERT INTO todos (session_id, seq, text, created_at, uuid)
-      VALUES ('native-session', 1, 'Keep the existing todo', 123, 'legacy-todo')`);
+      INSERT INTO sessions (id, name, started_at) VALUES ('native-session','Keep the existing session',123)`);
   } finally { original.close(); }
 
   const fresh = openDbAt(join(scratch, "fresh-decisions.db"), "worktree");
@@ -157,8 +156,8 @@ it("adds decisions to a deployed worktree v14 without a new wire version", () =>
   try {
     expect(featureTables(repaired)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
     expect(featureTables(fresh)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
-    expect(repaired.pragma("user_version")).toBe(14);
-    expect(repaired.prepare("SELECT text FROM todos").pluck().get()).toBe("Keep the existing todo");
+    expect(repaired.pragma("user_version")).toBe(15);
+    expect(repaired.prepare("SELECT name FROM sessions").pluck().get()).toBe("Keep the existing session");
     expect(fullSchemaShape(repaired.raw)).toEqual(fullSchemaShape(fresh.raw));
     expect(featureTables(repo)).toEqual([]);
     expect(featureTables(global)).toEqual([]);
@@ -204,8 +203,8 @@ it.each([false, true])("repo stamped v12 repairs branch omissions without changi
   const fresh = openDb(join(scratch, `repo-v13-${healthy}.db`));
   migrateV13(fresh, "repo");
   const expected = fullSchemaShape(fresh.raw); fresh.close();
-  const freshV14 = openDbAt(join(scratch, `repo-v14-${healthy}.db`), "repo");
-  const expectedV14 = fullSchemaShape(freshV14.raw); freshV14.close();
+  const freshV15 = openDbAt(join(scratch, `repo-v15-${healthy}.db`), "repo");
+  const expectedV15 = fullSchemaShape(freshV15.raw); freshV15.close();
   const path = join(scratch, `repo-v12-${healthy}.db`);
   const raw = new DatabaseConstructor(path);
   // The earlier branch stamped the v11 repo layout as v12 before the review tables landed.
@@ -238,8 +237,8 @@ it.each([false, true])("repo stamped v12 repairs branch omissions without changi
     expect(fullSchemaShape(db.raw)).toEqual(expected);
     expect({ changes: db.prepare("SELECT total_changes() AS n").get(), schema: db.pragma("schema_version") }).toEqual(before);
     migrate(db, "repo");
-    expect(Number(db.pragma("user_version"))).toBe(14);
-    expect(fullSchemaShape(db.raw)).toEqual(expectedV14);
+    expect(Number(db.pragma("user_version"))).toBe(15);
+    expect(fullSchemaShape(db.raw)).toEqual(expectedV15);
   } finally { db.close(); }
 });
 

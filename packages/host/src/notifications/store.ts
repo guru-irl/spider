@@ -30,15 +30,44 @@ function fromEvent(row: EventRecord): StoredNotification | null {
   } catch { return null; }
 }
 
+function appendNotification(db: Db, sessionId: SessionId, toolCallId: string, note: StoredNotification): void {
+  appendEvent(db, { sessionId, ts: note.createdAt, phase: 'after', tool: 'notify', payload: {
+    version: 1, kind: 'agent-notification', id: note.id, toolCallId, message: note.message, urgency: note.urgency, runId: note.runId,
+    ...(note.source ? { source: note.source, title: note.title } : {}),
+  } });
+}
+
+/** Called only after claiming the publication in the same write transaction. */
+export function appendStatusOnce(db: Db, sessionId: SessionId, publicationId: string, headline: string): void {
+  const id = `status:${publicationId}`;
+  // A restored pending intent can refer to an occurrence outside the feed window.
+  const prior = db.prepare(`SELECT ts, payload FROM events WHERE session_id=? AND phase='after' AND tool='notify'
+    AND json_valid(payload) AND json_extract(payload, '$.id')=? LIMIT 1`).get(sessionId, id) as EventRecord | undefined;
+  if (prior) {
+    const note = fromEvent(prior);
+    if (note?.source !== 'status' || note.urgency !== 'low' || note.id !== id) throw new Error('Invalid status occurrence');
+    return;
+  }
+
+  const now = Date.now();
+  appendNotification(db, sessionId, publicationId, {
+    id, createdAt: now, source: 'status', title: 'Spider posted a status update', message: headline, urgency: 'low', runId: null,
+  });
+  // appendEvent returns void. An ignored insert must not commit the receipt.
+  const row = db.prepare(`SELECT ts, payload FROM events WHERE id=last_insert_rowid() AND changes()=1
+    AND session_id=? AND phase='after' AND tool='notify' AND ts=?`).get(sessionId, now) as EventRecord | undefined;
+  const stored = row && fromEvent(row);
+  if (stored?.id !== id || stored.source !== 'status' || stored.urgency !== 'low' || stored.message !== headline) {
+    throw new Error('Status notification was not stored');
+  }
+}
+
 /** Each invocation is a distinct occurrence, even if a provider reuses tool-call IDs. */
 export function storeNotification(db: Db, caller: { sessionId: SessionId; runId: RunId | null }, toolCallId: string, input: Input, now: number): StoredNotification {
   if (!toolCallId.trim()) throw new Error('notify requires a tool call ID');
   return db.withRetry(() => db.transaction(() => {
     const note: StoredNotification = { id: randomUUID(), createdAt: now, ...input, runId: caller.runId };
-    appendEvent(db, { sessionId: caller.sessionId, ts: now, phase: 'after', tool: 'notify', payload: {
-      version: 1, kind: 'agent-notification', id: note.id, toolCallId, message: note.message, urgency: note.urgency, runId: note.runId,
-      ...(note.source ? { source: note.source, title: note.title } : {}),
-    } });
+    appendNotification(db, caller.sessionId, toolCallId, note);
     return note;
   })());
 }

@@ -1,7 +1,7 @@
 import type { MemoryCategory } from "@spider/memory";
 import type { AuxRuntime, DigestMsg } from "@spider/memory";
 import { resolveAuxRuntime, digestHistory } from "@spider/memory";
-import type { DigestModel, DigestResult, MemoryCandidate, SkillCandidate, TodoCandidate } from "./types.js";
+import type { DigestModel, DigestResult, MemoryCandidate, SkillCandidate } from "./types.js";
 import { emptyResult } from "./types.js";
 
 // The frozen memory taxonomy. A memory candidate is kept only when its
@@ -142,16 +142,6 @@ export function parseCandidates(raw: string, opts?: { strict?: boolean }): Diges
       const evidence = nonEmptyStr(readField(entry, "evidence"));
       if (evidence !== undefined) cand.evidence = evidence;
       result.memory.push(cand);
-    }
-  }
-
-  const rawTodos = readField(parsed, "todos");
-  if (Array.isArray(rawTodos)) {
-    for (const entry of rawTodos) {
-      const text0 = nonEmptyStr(readField(entry, "text"));
-      if (text0 === undefined) continue;
-      const cand: TodoCandidate = { text: text0 };
-      result.todos.push(cand);
     }
   }
 

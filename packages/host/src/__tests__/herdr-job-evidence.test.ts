@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openDbAt } from '@spider/db-core';
+import { seedFeedLedger } from './herdr-wiring-fixture.js';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { runtimeInstallPath } from '../../../herdr/src/setup/installer.js';
@@ -146,7 +147,7 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
     const journal = await store.read();
     expect(journal.jobs[0]).toMatchObject({ evidenceConflict: true, phase: { kind: 'disconnected' }, exitEvidence: { native: { exitCode: 0 }, receipt: { exitCode: 23 } } });
     const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
-    openDbAt(dbPath, 'worktree').close(); openDbAt(globalPath, 'global').close();
+    seedFeedLedger(dbPath, h.owner!.sessionId); openDbAt(globalPath, 'global').close();
     source = createHerdrDataSource({ resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), runEvents: { on: () => () => {} },
       scheduler: { listTriggers: () => [], subscribe: () => () => {} }, readConfig: () => config,
       readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), clock: Date.now });

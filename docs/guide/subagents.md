@@ -27,7 +27,7 @@
 - Do not poll subagents with `spider loop`, `spider schedule` or sleeps. Completion notices arrive on their own. To wait on external work such as CI or deploys, use [Loops and scheduled wakeups](loop-and-schedule.md).
 - Run rows and events stay in the database of the dispatching session's worktree, or in its `/bind` target. `/agents` reads that database.
 - A run's `cwd` sets the child's directory and model defaults. It does not change which database holds the run record. Child scratch files and transcripts go in the target project's `.spider/scratch`.
-- Other actions that take `cwd`, such as `todo`, use the project database of that directory.
+- A child's `cwd` does not grant access to the parent's Ledger. A parent can bind a run to an authorized workstream and step; Spider records qualifying run events against that assignment.
 
 ```text
 spider run agent:"reviewer" task:"Review the parser diff; do not edit source" context:"fresh"
@@ -35,6 +35,8 @@ spider kill id:"<run-id>"
 ```
 
 The optional `skill` parameter picks a skill by name. Spider checks the name before dispatch and fails if the skill is unknown. The child is told to read and follow the resolved `SKILL.md` file, so the child's transcript contains that local file path.
+
+For an assigned run, pass `ledger` with the stable workstream ID, step ID, and last observed work revision. Individual `tasks`, `chain` steps, and pipeline stages can each carry their own assignment. The host checks the binding; the worker cannot change the goal, add steps, or mark delivery. See the [assignment example](using-spider.md#ledger).
 
 ## Reviewer tool profile
 

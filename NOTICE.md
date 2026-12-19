@@ -374,7 +374,7 @@ SOFTWARE.
 - Author: guru-irl, the spider author.
 - License: MIT.
 - Copyright (c) 2026 guru-irl.
-- Spider takes code in `packages/todo`.
+- Spider previously adapted code from this project in the now-retired `packages/todo`.
 
 ```text
 MIT License

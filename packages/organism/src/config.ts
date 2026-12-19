@@ -20,8 +20,8 @@ export interface OrganismConfig {
 export const ORGANISM_DEFAULTS: OrganismConfig = {
   enabled: true,
   passes: {
-    runMemoryTodo: true,
-    todoMemory: true,
+    runMemory: true,
+    completedWorkMemory: true,
     learning: true,
     consolidation: true,
     reflection: true,

@@ -107,6 +107,8 @@ it("counts session candidates, not unrelated files, toward the discovery limit",
   writeFileSync(join(f.root, "session-extra.jsonl"), `${f.header("extra")}\n`);
   const over = f.collect(5);
   expect(over.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-root-unreadable", detail: "Transcript discovery limit exceeded" })]));
+  expect(() => f.collect(250001)).toThrow("Invalid transcript limit");
+  expect(() => f.collect(0)).toThrow("Invalid transcript limit");
 });
 
 it("does not follow a foreign placement even if it names local history", () => {

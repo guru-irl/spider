@@ -205,10 +205,11 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
   try {
     const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
     const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1" };
-    const run = (args: string[]) => spawnSync(input.node, args, { cwd: home, env, encoding: "utf8", timeout: 5000, maxBuffer: 4096 });
+    const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
+    const run = (args: string[]) => spawnSync(input.node, args, { cwd: home, env, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 4096 });
     const runtime = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node]))"]);
     try {
-      if (runtime.status !== 0) throw new Error();
+      if (failed(runtime)) throw new Error();
       const [node, version] = JSON.parse(runtime.stdout), [major, minor, patch] = version.split(".").map(Number);
       if (realpathSync(node) !== realpathSync(input.node) || !(major > 22 || major === 22 && (minor > 19 || minor === 19 && patch >= 0))) throw new Error();
     } catch { return fail("runtime"); }
@@ -216,7 +217,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     const entries = [input.activeCli, join(input.stageDir, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(input.stageDir, "dist/roam/supervisor.mjs")] : [])];
     const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(input.stageDir)); } catch { return false; } };
     for (const file of entries) {
-      if (spawnSync(input.node, [file, "--help"], { cwd: home, env, stdio: "ignore", timeout: 5000 }).status !== 0) return fail("cli");
+      if (failed(spawnSync(input.node, [file, "--help"], { cwd: home, env, stdio: "ignore", timeout: 5000, killSignal: "SIGKILL" }))) return fail("cli");
       if (!unchanged()) return fail("stage-digest");
     }
     const stage = realpathSync(input.stageDir), parent = dirname(stage);
@@ -225,7 +226,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       if (!isAbsolute(input.depsRoot) || !lstatSync(input.depsRoot).isDirectory() || realpathSync(input.depsRoot) !== deps) throw new Error();
     } catch { return fail("native"); }
     const native = run(["-e", nativeProbe, stage, deps]);
-    if (native.status !== 0) return fail(native.stdout === "vector" ? "vector" : "native");
+    if (failed(native)) return fail(native.stdout === "vector" ? "vector" : "native");
     let evidence: DependencyDigest[];
     try { evidence = dependencyManifest(JSON.parse(native.stdout)); } catch { return fail("native"); }
     if (expectedDeps && JSON.stringify(expectedDeps) !== JSON.stringify(evidence)) return fail("deps-digest");

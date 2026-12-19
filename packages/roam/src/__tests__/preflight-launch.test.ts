@@ -30,7 +30,11 @@ function fixture(pax = false): { root: string; input: LaunchInput; deps: string;
   writeFileSync(join(source, "dist", "extension.js"), "export default 1;");
   mkdirSync(dirname(stageDir), { recursive: true });
   cpSync(source, stageDir, { recursive: true });
-  for (const name of ["better-sqlite3", "bindings", "file-uri-to-path", "sqlite-vec", platformPackage]) cpSync(join(moduleRoot, name), join(deps, name), { recursive: true });
+  for (const part of ["package.json", "lib", "build/Release/better_sqlite3.node"]) {
+    const dest = join(deps, "better-sqlite3", part); mkdirSync(dirname(dest), { recursive: true });
+    cpSync(join(moduleRoot, "better-sqlite3", part), dest, { recursive: true });
+  }
+  for (const name of ["bindings", "file-uri-to-path", "sqlite-vec", platformPackage]) cpSync(join(moduleRoot, name), join(deps, name), { recursive: true });
   const archivePath = join(root, "release.tgz");
   const archiveSha256 = pack(source, archivePath, pax ? "pax" : "ustar");
   const activeCli = join(root, "active.mjs");

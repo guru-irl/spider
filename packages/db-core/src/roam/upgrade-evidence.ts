@@ -188,7 +188,7 @@ export type ReadDeparture = (hub: string, root: string, key: string, moveId: str
 };
 
 export function proveMovedHistory(hub: string, root: string, key: string, chain: StoredRecord[],
-  stores: LegacyInventory[], readDeparture?: ReadDeparture) {
+  stores: LegacyInventory[], readDeparture?: ReadDeparture): { authorized: Set<string>; placements: Map<string, unknown>; first: string } {
   if (!readDeparture || chain.length < 3 || chain.length % 2 !== 1) throw new Error("Missing move checkpoint");
   const store = (machine: string) => unique(stores.filter(s => s.machine === machine && s.storeKey === key), "move store");
   const placements = new Map<string, unknown>(), authorized = new Set<string>();

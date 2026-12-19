@@ -1,8 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { access, chmod, readFile, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
+import { invokeCli } from '../../../herdr/src/client/cli-transport.js';
+import { readJobJournal } from '../herdr/ports.js';
 import { runRemoteObserver } from '../../../herdr/src/jobs/observer.js';
 import type { HerdrHarness } from '../../../herdr/src/__tests__/isolated.js';
 import { createClientFixture } from '../../../herdr/src/__tests__/testutil.js';
@@ -142,6 +144,49 @@ it('a short-job pane observer stays open after acknowledgement and exits zero wh
 }, 20000);
 
 it.each(['before', 'after'] as const)('a job finishing %s pane acknowledgement keeps its complete observer output until closed', timing => heldObserverScenario('fake', timing), 60000);
+
+it('keeps observer output when the fake cleanup executable stalls before contacting the core', async () => {
+  await heldObserverScenario('fake', 'after', {
+    async afterMount(f) {
+      const script = join(f.h.root, 'recorded-hc.mjs'), held = join(f.h.root, 'held-cleanup-cli');
+      const source = await readFile(script, 'utf8');
+      const marker = "const argv = process.argv.slice(2);";
+      expect(source).toContain(marker);
+      const replacement = source.replace(marker, `${marker}
+if (argv[0] === 'file' && argv[1] === 'write' && argv.at(-1).endsWith('/.spider-settled')) {
+  (await import('node:fs')).writeFileSync(${JSON.stringify(held)}, 'held');
+  await new Promise(() => setInterval(() => {}, 1000));
+}`);
+      await writeFile(script + '.next', replacement);
+      await rename(script + '.next', script);
+      // Prove the executable really stalls before sending the request.
+      const abort = new AbortController();
+      const probe = invokeCli(f.config.core.binary, ['file', 'write', '--json', '--on', 'remote.invalid', join(f.h.directories.remote, '.spider-settled')], process.env, undefined, Buffer.from('probe'), { signal: abort.signal, timeoutMs: 15000 });
+      void probe.catch(() => {});
+      try {
+        await vi.waitFor(() => access(held), { timeout: 10000 });
+        abort.abort();
+        await expect(probe).rejects.toMatchObject({ code: 'cli-aborted' });
+        await unlink(held);
+      } finally { abort.abort(); await probe.catch(() => {}); }
+    },
+    async afterFinish(f, id) {
+      const root = join(f.config.globalRoot, 'herdr/jobs');
+      let job: Awaited<ReturnType<typeof readJobJournal>>[number] | undefined;
+      await vi.waitFor(async () => {
+        job = (await readJobJournal(root, f.owner!)).find(row => row.id === id);
+        expect(Boolean(job?.settledMarked || job?.cleanupFailure)).toBe(true);
+      }, { timeout: 10000 });
+      if (job?.cleanupFailure) {
+        // The journal write precedes the sweep's diagnostic callback.
+        await vi.waitFor(() => expect(f.errors.length).toBeGreaterThan(0), { timeout: 10000 });
+      } else {
+        expect(JSON.parse(await readFile(join(job!.remoteDirectory, '.spider-settled'), 'utf8'))).toMatchObject({ version: 1, jobId: id });
+        await expect(access(join(f.h.root, 'held-cleanup-cli'))).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+    },
+  });
+}, 60000);
 
 it.skipIf(process.env.SPIDER_HERDR_E2E !== '1').each(['before', 'after'] as const)('real isolated hc retains observer output when the job finishes %s acknowledgement; requires SPIDER_HERDR_E2E=1', timing => heldObserverScenario('hc', timing), 60000);
 

@@ -227,7 +227,10 @@ for (const signal of ['SIGINT','SIGTERM','SIGHUP']) process.once(signal, () => c
   };
 }
 
-export async function heldObserverScenario(mode: 'fake' | 'hc', timing: 'before' | 'after'): Promise<void> {
+export async function heldObserverScenario(mode: 'fake' | 'hc', timing: 'before' | 'after', hooks?: {
+  afterMount?(f: Awaited<ReturnType<typeof mountedFixture>>): Promise<void>;
+  afterFinish?(f: Awaited<ReturnType<typeof mountedFixture>>, id: string): Promise<void>;
+}): Promise<void> {
   const f = await mountedFixture(mode, 'tui', true, false, true, true);
   const { createProductionHerdrCliPorts } = await import('../herdr/ports.js');
   const { setupHerdr } = await import('../../../herdr/src/setup/installer.js'); const { writeFile } = await import('node:fs/promises');
@@ -235,6 +238,7 @@ export async function heldObserverScenario(mode: 'fake' | 'hc', timing: 'before'
   let executing: ReturnType<NonNullable<ReturnType<typeof f.mount.execution>['remote']>['execute']> | undefined;
   const finish = join(f.h.directories.remote, 'finish-observed-job');
   try {
+    await hooks?.afterMount?.(f);
     const request = { config: f.config as never, configPath: join(f.h.root, 'config.json'), packageRoot: f.h.root, journalRoot: join(f.config.globalRoot, 'herdr/setup') };
     await writeFile(request.configPath, JSON.stringify(f.config)); const parts = await ports.setupParts(request);
     await setupHerdr(request, { ...parts,
@@ -259,6 +263,7 @@ export async function heldObserverScenario(mode: 'fake' | 'hc', timing: 'before'
     const reply = await f.ipc!.openJob(id as never); expect(reply).toMatchObject({ ok: true, op: 'openJob' });
     if (!reply.ok || reply.op !== 'openJob') throw new Error('Observer did not open');
     if (timing === 'after') { await writeFile(finish, 'done'); expect(await executing).toMatchObject({ exitCode: 23, stdout: 'first line\nlast line\n' }); }
+    await hooks?.afterFinish?.(f, id!);
     await vi.waitFor(async () => {
       const text = await f.h.hc.read(reply.viewer, { lines: 100 });
       expect(text).toContain('first line'); expect(text).toContain('last line'); expect(text).toContain('Finished, exit 23.');

@@ -307,13 +307,16 @@ it("applies a plan when unrelated agent output appears after collection", async 
 
 it("refuses a plan when a valid transcript body changes after collection", async () => {
   const f = await movedInput("returned", "timing");
-  const { plan, apply } = fixture("first", f, undefined, f.sources.length, undefined, true);
+  const { plan, apply, global, local } = fixture("first", f, undefined, f.sources.length, undefined, true);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
   const planned = plan();
   expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global);
   const file = join(f.root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
   appendFileSync(file, `${JSON.stringify({ type: "message", id: "next", parentId: "turn", timestamp: "2026-01-01T00:00:00.000Z", message: {} })}\n`);
   expect(apply(planned.out).code).toBe(1);
+  expect(readFileSync(global)).toEqual(before);
+  expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
 });
 
 it("converts a first hub-to-box move and return with deployed journal shapes", async () => {
@@ -1462,7 +1465,7 @@ it("confirms the separate plan, never a bundle digest, and refuses stale fields 
   }
 });
 
-it("rechecks every confirmed source before the first write and accepts only the retained header range", () => {
+it("rechecks every confirmed source, including the transcript body, before the first write", () => {
   const { plan, apply, f, global, local, parts } = fixture();
   const before = readFileSync(global), result = plan();
   expect(result.code, result.err).toBe(0);
@@ -1484,7 +1487,12 @@ it("rechecks every confirmed source before the first write and accepts only the 
   writeFileSync(extra, "new");
   expect(apply(result.out).code).not.toBe(0);
   renameSync(extra, join(f.control, "late"));
+  const originalHeader = readFileSync(header);
   appendFileSync(header, "trailing body not inventoried\n");
+  expect(apply(result.out).code).not.toBe(0);
+  expect(readFileSync(global).equals(before)).toBe(true);
+  expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+  writeFileSync(header, originalHeader);
   const applied = apply(result.out);
   expect(applied.code, applied.err).toBe(0);
   const catalog = openDb(global), store = openDb(f.workFiles[0]);

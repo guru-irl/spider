@@ -247,14 +247,14 @@ it("flags distinct files that claim the same store key", async () => {
 
 it("holds an oversized source without reading or changing it", async () => {
   const f = fixture(), file = join(f.named.root, "large.db");
-  writeFileSync(file, ""); truncateSync(file, 256 * 1024 * 1024 + 1);
+  writeFileSync(file, ""); truncateSync(file, 4 * 1024 * 1024 * 1024 + 1);
   f.source.additional.push({ path: file, scope: "repo" }); f.save();
   const output = join(f.outside, "part.json");
   expect(await f.run(output), f.err.join("")).toBe(0);
   const part = JSON.parse(readFileSync(output, "utf8")) as Part;
   expect(part.files).toEqual(expect.arrayContaining([expect.objectContaining({ path: file, kind: "refused",
     errors: expect.arrayContaining([expect.objectContaining({ code: "source-too-large" })]) })]));
-  expect(statSync(file).size).toBe(256 * 1024 * 1024 + 1);
+  expect(statSync(file).size).toBe(4 * 1024 * 1024 * 1024 + 1);
 });
 
 it("does not stat a source file through a linked parent directory", async () => {
@@ -331,7 +331,7 @@ it("collects verified child bindings and headers without transcript bodies", asy
   const root = join(f.named.root, "transcripts"), directory = join(root, "subagent-sessions", run);
   mkdirSync(directory, { recursive: true });
   const file = join(directory, `${run}.jsonl`);
-  writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id: "child", cwd: f.named.root, timestamp: "2026-01-01T00:00:00.000Z" })}\nprivate transcript body\n`);
+  writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id: "child", cwd: f.named.root, timestamp: "2026-01-01T00:00:00.000Z" })}\n${JSON.stringify({ type: "message", id: "turn", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", text: "private transcript body" })}\n`);
   f.source.transcriptRoots.push(root);
   const db = openDb(f.namedPath, { fileMustExist: true });
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('child',1,?)").run(MACHINE);
@@ -1165,6 +1165,16 @@ it("refuses an altered directory digest and holds an older incomplete part", asy
   writeFileSync(manifest, JSON.stringify(noRoute), { mode: 0o600 });
   const retained = await inspectBundle(manifest);
   expect(retained.verdicts.find(item => item.file === f.workFiles[0])).toMatchObject({ classification: "unknown", candidate: false });
+});
+
+it("holds an older part that lacks transcript body evidence", async () => {
+  const f = nativeInput(true), { manifest, bundle } = await collectedBundle(f);
+  expect((await inspectBundle(manifest)).verdicts.find(item => item.file === f.workFiles[0])).toMatchObject({ candidate: true });
+  const header = bundle.parts[0].content.headers[0] as { contentSha256?: string };
+  delete header.contentSha256;
+  refreshPart(bundle, 0);
+  writeFileSync(manifest, JSON.stringify(bundle), { mode: 0o600 });
+  expect((await inspectBundle(manifest)).verdicts.find(item => item.file === f.workFiles[0])).toMatchObject({ candidate: false });
 });
 
 it("does not infer zero when the retained todo layout omits the done field", async () => {

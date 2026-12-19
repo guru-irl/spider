@@ -43,6 +43,36 @@ it("skips terminal capture JSONL while retaining a real child transcript", () =>
   expect(part.transcriptDiscovery?.skippedNonSessions).toBe(2);
 });
 
+it("skips a standard-named JSONL whose first line is not a session", () => {
+  const f = fixture(), file = join(f.root, `2026-01-01T00-00-00-000Z_${RUN}.jsonl`);
+  writeFileSync(file, '{"type":"message","id":"not-a-session"}\n');
+  const part = f.collect();
+  expect(part.headers.some(header => header.path === file)).toBe(false);
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
+  expect(part.transcriptDiscovery?.skippedNonSessions).toBe(1);
+});
+
+it("scans a multi-megabyte transcript line with linear newline-search work", () => {
+  const f = fixture(), file = join(f.root, "long.jsonl");
+  const prefix = '{"type":"message","id":"turn"';
+  const content = `${f.header("long")}\n${JSON.stringify({ type: "message", id: "turn", parentId: null,
+    timestamp: TIME, payload: `${"x".repeat(4 * 1024 * 1024)}🌍` })}\n`;
+  writeFileSync(file, content);
+  const original = String.prototype.indexOf;
+  let scanned = 0;
+  const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(function (this: string, search, position) {
+    if (search === "\n" && this.startsWith(prefix)) scanned += this.length;
+    return original.call(this, search, position);
+  });
+  onTestFinished(() => spy.mockRestore());
+  const part = f.collect();
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
+  expect(part.headers).toContainEqual(expect.objectContaining({ path: file, id: "long",
+    contentSha256: createHash("sha256").update(content).digest("hex") }));
+  // Repeatedly searching a growing string scans quadratic total characters.
+  expect(scanned).toBeLessThan(4 * Buffer.byteLength(content));
+});
+
 it("accepts fractional session metadata but rejects a rounded version literal", () => {
   const f = fixture(), good = join(f.root, "good.jsonl"), bad = join(f.root, "bad.jsonl");
   const base = `"type":"session","id":"session","cwd":${JSON.stringify(f.global.root)},"timestamp":"${TIME}"`;
@@ -195,6 +225,52 @@ it("retains and inspects a journal beyond 100,000 rows without losing pending op
   expect(statSync(path).size).toBeGreaterThan(16 * 1024 * 1024);
   expect(inspectBundleFile(path).verdicts).toEqual([expect.objectContaining({ file: join(f.global.root, "spider.db"), candidate: false })]);
   expect(() => confirmedManifest(path, join(f.outside, "plan.json"))).toThrow("Inventory contains a held file or dependency");
+});
+
+it.each(["rows", "bytes"] as const)("holds an oversized journal by %s before loading its rows", problem => {
+  const f = fixture(), roam = join(f.global.root, "roam"), journal = join(roam, "journal.db");
+  mkdirSync(roam);
+  const db = openDb(journal);
+  db.exec("CREATE TABLE evidence(id INTEGER PRIMARY KEY, body TEXT)");
+  if (problem === "rows") db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200001)
+    INSERT INTO evidence SELECT i, 'x' FROM n`);
+  else db.exec("INSERT INTO evidence VALUES (1, printf('%.*c', 25165824, 'x'))");
+  const proto = Object.getPrototypeOf(db.raw.prepare("SELECT 1")) as { iterate: (...args: unknown[]) => unknown };
+  const original = proto.iterate;
+  let loaded = 0;
+  const spy = vi.spyOn(proto, "iterate").mockImplementation(function (this: { source: string }, ...args) {
+    if (/SELECT \* FROM "evidence"/i.test(this.source)) loaded++;
+    return original.apply(this, args);
+  });
+  onTestFinished(() => spy.mockRestore());
+  db.close();
+  const part = f.collect();
+  expect(part.journal).toBeNull();
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "journal-unavailable", path: journal,
+    detail: expect.stringMatching(/evidence.*(row|size).*limit/i) })]));
+  expect(loaded).toBe(0);
+});
+
+it.each(["rows", "bytes"] as const)("holds an oversized worktree inventory by %s before loading its rows", problem => {
+  const f = fixture(), work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  if (problem === "rows") work.db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200001)
+    INSERT INTO run_events(id,session_id,ts,type) SELECT i,'parent',1,'test' FROM n`);
+  else work.db.exec("INSERT INTO run_events(id,session_id,ts,type,payload) VALUES (1,'parent',1,'test',printf('%.*c',25165824,'x'))");
+  const proto = Object.getPrototypeOf(work.db.raw.prepare("SELECT 1")) as { all: (...args: unknown[]) => unknown };
+  const original = proto.all;
+  let loaded = 0;
+  const spy = vi.spyOn(proto, "all").mockImplementation(function (this: { source: string }, ...args) {
+    if (/SELECT \* FROM run_events/i.test(this.source)) loaded++;
+    return original.apply(this, args);
+  });
+  onTestFinished(() => spy.mockRestore());
+  work.db.close();
+  f.source.projects.push({ path, project: work.root });
+  const part = f.collect(), file = part.files.find(item => item.path === path)!;
+  expect(file.kind).toBe("refused");
+  expect(file.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "evidence-limit",
+    detail: expect.stringMatching(/evidence.*(row|size).*limit/i) })]));
+  expect(loaded).toBe(0);
 });
 
 it("holds a session whose entry refers to missing history", () => {

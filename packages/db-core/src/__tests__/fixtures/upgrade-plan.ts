@@ -73,18 +73,18 @@ export function nativeInput(hasTodo: boolean): FixtureInput {
 }
 
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
-export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory"): FixtureInput {
+export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly"): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
   if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
   const root = caseDirectory(), control = join(root, "control"), exchange = join(root, "exchange");
   mkdirSync(control); mkdirSync(exchange);
-  const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, mode === "memory" ? "memory" : "exchange", "presync"], { encoding: "utf8" });
+  const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, mode === "memory" || mode === "globalOnly" ? mode : "exchange", "presync"], { encoding: "utf8" });
   if (child.error) throw child.error;
   assert.equal(child.status, 0, child.stderr);
   const files = JSON.parse(child.stdout) as ArchiveFile[];
-  assert.equal(files.length, 10);
+  assert.equal(files.length, mode === "globalOnly" ? 11 : 10);
   const sources: SourceList[] = [], workFiles: string[] = [];
-  for (const machine of [HUB, BOX]) {
+  for (const { machineId: machine } of files.filter(entry => entry.scope === "global")) {
     const sourceFile = (kind: string) => {
       const entry = files.find(item => item.mode === kind && item.machineId === machine);
       assert(entry && entry.version === 14);
@@ -94,14 +94,18 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory"): Fi
     mkdirSync(globalRoot, { recursive: true }); mkdirSync(join(project, ".spider"), { recursive: true });
     const globalFile = join(globalRoot, "spider.db"), workFile = join(project, ".spider", "project.db");
     copyFileSync(sourceFile("global"), globalFile);
-    copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
-    const repoFile = putRepo(project, machine);
-    addRegistration(globalFile, project, workFile);
     originalMachine(globalRoot, machine);
     const roam = join(globalRoot, "roam");
     writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: true, role: machine === HUB ? "hub" : "box",
       machineId: machine, hubMachineId: HUB, peers: [], coreUnit: "fixture" }), { mode: 0o600 });
     openJournal(join(roam, "journal.db"));
+    if (machine !== HUB && machine !== BOX) {
+      sources.push({ version: 1, machine, globalRoot, projects: [], repos: [], transcriptRoots: [], additional: [] });
+      continue;
+    }
+    copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
+    const repoFile = putRepo(project, machine);
+    addRegistration(globalFile, project, workFile);
     const header = machine === HUB ? writeSession(root, project) : join(root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
     const global = openDb(globalFile, { fileMustExist: true });
     if (mode === "unhomed") {

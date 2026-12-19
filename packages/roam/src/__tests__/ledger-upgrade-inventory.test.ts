@@ -895,6 +895,19 @@ it("holds a native candidate when its discovered repo is omitted from the cohort
   expect(home!.unresolved.length).toBeGreaterThan(0);
 });
 
+it.each([true, false])("checks a global memory writer outside the worktree holders (original present: %s)", async present => {
+  const f = roamingInput("globalOnly");
+  if (!present) {
+    const writer = openDb(join(f.sources[2].globalRoot, "spider.db"), { fileMustExist: true });
+    try { expect(writer.prepare("DELETE FROM roam_changes WHERE entity='global_memory'").run().changes).toBe(1); }
+    finally { writer.close(); }
+  }
+  const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
+  for (const file of f.workFiles) expect(result.verdicts.find(item => item.file === file)).toMatchObject({
+    candidate: present, unresolved: present ? [] : ["Original change history disagrees"],
+  });
+});
+
 it("holds a peer memory relay when its original change is missing", async () => {
   const f = roamingInput("memory"), peer = openDb(join(f.sources[1].globalRoot, "spider.db"), { fileMustExist: true });
   try { expect(peer.prepare("DELETE FROM roam_changes WHERE entity='global_memory'").run().changes).toBe(1); }

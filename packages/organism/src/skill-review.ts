@@ -82,8 +82,12 @@ function descriptionOf(body: string): string {
 /** No user DB/config discovery. Only bundled resources and the supplied repo store. */
 export function loadSkillReviewContext(store?: SkillStore, loadedSkills: readonly ExistingSkill[] = []): SkillReviewContext {
   const dir = baselineSkillsDir();
-  const rubric = readFileSync(join(dir, "writing-skills", "SKILL.md"), "utf8");
-  if (!rubric.trim()) throw Error("writing-skills rubric is empty");
+  // These sections moved out of SKILL.md, but completions cannot follow links.
+  const rubric = ["SKILL.md", "references/discovery.md", "references/flowcharts.md", "references/bulletproofing.md"].map(file => {
+    const text = readFileSync(join(dir, "writing-skills", file), "utf8");
+    if (!text.trim()) throw Error(`writing-skills rubric is empty: ${file}`);
+    return text;
+  }).join("\n\n");
   const catalog = new Map<string, ExistingSkill>();
   const add = (skill: ExistingSkill) => {
     if (catalog.size < 150 && !catalog.has(skill.name)) catalog.set(skill.name, { name: skill.name, description: skill.description.slice(0, 300) });

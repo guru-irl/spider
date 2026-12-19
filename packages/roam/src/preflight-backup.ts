@@ -10,7 +10,7 @@ export type BackupGuard = {
 };
 // The guard must pin Node, this source, and the absolute wrapper and addon paths.
 // It passes the latter as argv[1] and argv[2], and the request on private stdin.
-export const BACKUP_WORKER = `
+export const BACKUP_WORKER: string = `
 const fs = require('node:fs');
 const path = require('node:path');
 if (!path.isAbsolute(process.argv[1]) || !path.isAbsolute(process.argv[2])) process.exit(1);

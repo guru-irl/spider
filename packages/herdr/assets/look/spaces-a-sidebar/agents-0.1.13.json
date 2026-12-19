@@ -72,10 +72,16 @@
     "file": "main.js"
   },
   {
+    "id": "a-agents-live-focus",
+    "file": "main.js",
+    "anchor": "const shown = focused()?.agent;",
+    "replacement": "// The queued model can lag behind keyboard focus. Keep the agent block identity for children.\n    const focus = focused(), shown = focus?.agent;\n    const activePane = focus?.pane ?? (focus?.terminal && snapshot.panes.find(p => p.terminal === focus.terminal)?.pane);"
+  },
+  {
     "id": "a-agents-row-machine",
     "file": "main.js",
     "anchor": "const machine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;",
-    "replacement": "const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
+    "replacement": "const selected = activePane ? a.pane === activePane : Boolean(focus?.terminal && a.address === focus.terminal);\n      if (a.focused !== selected) a = { ...a, focused: selected };\n      const remoteMachine = a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      const canFocus = () => Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;"
   },
   {
     "id": "a-agents-row-full",

@@ -157,6 +157,45 @@ it("retains a proved retired copy as context while confirming and applying its a
   expect(readFileSync(source).equals(before)).toBe(true);
 });
 
+it.each(["none", "source", "target", "backup", "third-stream"] as const)(
+  "resumes a partially applied retired-copy plan and refuses %s changes", change => {
+    const f = roamingInput("first"), { source, target } = retiredWorktree(f);
+    const { plan, apply, manifest, output } = fixture("first", f);
+    const original = readFileSync(source), planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+    const targetFile = files.find(file => file.inventory.file.path === target)!;
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+    upgradeLocal([targetFile], HUB);
+    const global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
+    if (change === "source") appendFileSync(source, "changed");
+    if (change === "target") appendFileSync(target, "changed");
+    if (change === "backup") {
+      const directory = join(f.sources[1].globalRoot, "roam", "backups");
+      const prefix = `worktree-${createHash("sha256").update(target).digest("hex")}-v14`;
+      const backup = readdirSync(directory).find(name => name.startsWith(prefix) && name.endsWith(".db"))!;
+      appendFileSync(join(directory, backup), "changed");
+    }
+    if (change === "third-stream") {
+      const third = join(f.sources[1].globalRoot, "roam", "stores", ".cutover-staged-third.db");
+      copyFileSync(source, third);
+      const db = openDb(third, { fileMustExist: true });
+      try { db.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run("33333333-3333-4333-8333-333333333333"); }
+      finally { db.close(); }
+    }
+    const result = apply(planned.out);
+    if (change === "none") {
+      expect(result.code, result.err).toBe(0);
+      expect(readFileSync(source).equals(original)).toBe(true);
+      const db = openDb(global, { fileMustExist: true });
+      try { expect(db.pragma("user_version")).toBe(15); } finally { db.close(); }
+    } else {
+      expect(result.code).not.toBe(0);
+      expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+    }
+  },
+);
+
 async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false, legacyEpoch = 1) {
   const f = roamingInput(mode, adopted, legacyEpoch), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
   if (problem?.startsWith("shared")) {

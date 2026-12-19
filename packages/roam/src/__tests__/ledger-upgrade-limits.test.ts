@@ -58,19 +58,24 @@ it("scans a multi-megabyte transcript line with linear newline-search work", () 
   const content = `${f.header("long")}\n${JSON.stringify({ type: "message", id: "turn", parentId: null,
     timestamp: TIME, payload: `${"x".repeat(4 * 1024 * 1024)}🌍` })}\n`;
   writeFileSync(file, content);
-  const original = String.prototype.indexOf;
-  let scanned = 0;
+  const original = String.prototype.indexOf, concat = Buffer.concat;
+  let scanned = 0, concatenated = 0;
   const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(function (this: string, search, position) {
     if (search === "\n" && this.startsWith(prefix)) scanned += this.length;
     return original.call(this, search, position);
   });
-  onTestFinished(() => spy.mockRestore());
+  const concatSpy = vi.spyOn(Buffer, "concat").mockImplementation((buffers, length) => {
+    concatenated += buffers.reduce((sum, buffer) => sum + buffer.byteLength, 0);
+    return concat(buffers, length);
+  });
+  onTestFinished(() => { spy.mockRestore(); concatSpy.mockRestore(); });
   const part = f.collect();
   expect(part.errors.filter(error => error.path === file)).toEqual([]);
   expect(part.headers).toContainEqual(expect.objectContaining({ path: file, id: "long",
     contentSha256: createHash("sha256").update(content).digest("hex") }));
   // Repeatedly searching a growing string scans quadratic total characters.
   expect(scanned).toBeLessThan(4 * Buffer.byteLength(content));
+  expect(concatenated).toBeLessThan(8 * Buffer.byteLength(content));
 });
 
 it("accepts fractional session metadata but rejects a rounded version literal", () => {
@@ -271,6 +276,23 @@ it.each(["rows", "bytes"] as const)("holds an oversized worktree inventory by %s
   expect(file.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "evidence-limit",
     detail: expect.stringMatching(/evidence.*(row|size).*limit/i) })]));
   expect(loaded).toBe(0);
+});
+
+it("holds when separate database projections exceed the aggregate part budget", () => {
+  const f = fixture(), work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  work.db.exec("INSERT INTO run_events(id,session_id,ts,type,payload) VALUES (1,'parent',1,'test',printf('%.*c',12582912,'x'))");
+  work.db.close();
+  f.source.projects.push({ path, project: work.root });
+  const roam = join(f.global.root, "roam"), journal = join(roam, "journal.db");
+  mkdirSync(roam);
+  const db = openDb(journal);
+  db.exec("CREATE TABLE evidence(body TEXT); INSERT INTO evidence VALUES (printf('%.*c',12582912,'x'))");
+  db.close();
+  const part = f.collect();
+  expect(part.files.find(file => file.path === path)?.kind).toBe("present");
+  expect(part.journal).toBeNull();
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "journal-unavailable", path: journal,
+    detail: expect.stringMatching(/evidence.*size.*limit/i) })]));
 });
 
 it("holds a session whose entry refers to missing history", () => {

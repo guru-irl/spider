@@ -157,7 +157,7 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
         if (!outgoing && !incoming) continue;
         const authorization = outgoing ? sources : arrivals;
         // On a return, local also contains the hub's checkpoints and done row.
-        // This is safe because move replay holds an undo without a captured cut.
+        // This is safe because proveMovedHistory rejects an undo without a captured cut.
         if (authorization.length > 1 || authorization.length && !same(authorization[0].result.plan, localPlan) ||
             !authorization.length && (captures.length || installs.length || incoming && (local.length || destinationEngaged))) {
           throw new Error("Unbound participant plan");

@@ -1,16 +1,236 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { gunzipSync } from "node:zlib";
+
 export type FileDigest = { path: string; sha256: string };
+export type DependencyDigest = FileDigest & { version: string };
 export type LaunchInput = {
   node: string;
   path: string;
   activeCli: string;
   stageDir: string;
+  depsRoot: string;
   archivePath?: string;
   archiveSha256: string;
   expectedFiles?: readonly FileDigest[];
+  expectedDeps?: readonly DependencyDigest[];
   role: "hub" | "box";
 };
-export type LaunchCheck = { ok: true; files: FileDigest[] } | { ok: false; reason: string };
+export type LaunchCheck = { ok: true; files: FileDigest[]; deps: DependencyDigest[] } | { ok: false; reason: string };
+const MAX_BYTES = 256 * 1024 * 1024, MAX_FILES = 10_000;
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const fail = (reason: string): LaunchCheck => ({ ok: false, reason });
+function readBounded(path: string, max: number): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const a = fstatSync(fd); if (!a.isFile() || a.size > max) throw new Error();
+    const bytes = Buffer.alloc(a.size); for (let n = 0; n < bytes.length;) { const got = readSync(fd, bytes, n, bytes.length - n, null); if (!got) throw new Error(); n += got; }
+    const b = fstatSync(fd); if (a.size !== b.size || a.mtimeMs !== b.mtimeMs || a.ctimeMs !== b.ctimeMs) throw new Error();
+    return bytes;
+  } finally { closeSync(fd); }
+}
+function safeName(name: string): boolean {
+  return !!name && name.length <= 4096 && !name.includes("\\") && !name.includes("\0") &&
+    name.split("/").every(part => !!part && part !== "." && part !== "..");
+}
+function manifest(files: readonly FileDigest[]): FileDigest[] {
+  if (!Array.isArray(files) || !files.length || files.length > MAX_FILES) throw new Error();
+  const paths = new Set<string>();
+  const result = files.map(file => {
+    if (!file || typeof file.path !== "string" || !safeName(file.path) || !/^[0-9a-f]{64}$/.test(file.sha256) || paths.has(file.path)) throw new Error();
+    paths.add(file.path); return { path: file.path, sha256: file.sha256 };
+  });
+  return result.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+function dependencyManifest(deps: readonly DependencyDigest[]): DependencyDigest[] {
+  if (!Array.isArray(deps) || deps.length > 16) throw new Error();
+  const versions = new Map(deps.map(item => [item.path, item.version]));
+  return manifest(deps).map(file => {
+    const version = versions.get(file.path);
+    if (typeof version !== "string" || !/^[A-Za-z0-9._+-]{1,128}$/.test(version)) throw new Error();
+    return { ...file, version };
+  });
+}
+function archiveFiles(path: string, digest: string): FileDigest[] {
+  if (!isAbsolute(path) || !/^[0-9a-f]{64}$/.test(digest)) throw new Error();
+  const archive = readBounded(path, MAX_BYTES);
+  if (archive.length > MAX_BYTES || hash(archive) !== digest) throw new Error();
+  const tar = gunzipSync(archive, { maxOutputLength: MAX_BYTES });
+  const text = (b: Buffer) => new TextDecoder("utf-8", { fatal: true }).decode(b).replace(/\0.*$/s, "");
+  const number = (b: Buffer) => { const s = text(b).trim(); if (!/^[0-7]+$/.test(s)) throw new Error(); return parseInt(s, 8); };
+  const files: FileDigest[] = []; let offset = 0, paxPath: string | undefined, ended = false;
+  while (offset + 512 <= tar.length) {
+    const h = tar.subarray(offset, offset + 512); offset += 512;
+    if (h.every(byte => byte === 0)) { ended = true; break; }
+    let checksum = 0; for (let i = 0; i < 512; i++) checksum += i >= 148 && i < 156 ? 32 : h[i];
+    if (number(h.subarray(148, 156)) !== checksum) throw new Error();
+    const size = number(h.subarray(124, 136)), end = offset + size;
+    if (!Number.isSafeInteger(size) || end > tar.length || files.length > MAX_FILES) throw new Error();
+    const data = tar.subarray(offset, end); offset += Math.ceil(size / 512) * 512;
+    if (offset > tar.length) throw new Error();
+    const type = h[156], prefix = text(h.subarray(345, 500));
+    const name = paxPath ?? (prefix ? prefix + "/" : "") + text(h.subarray(0, 100)); paxPath = undefined;
+    if (type === 120) {
+      let i = 0;
+      while (i < data.length) {
+        const space = data.indexOf(32, i); if (space < 0) throw new Error();
+        const lenText = data.subarray(i, space).toString("ascii");
+        if (!/^[1-9][0-9]*$/.test(lenText)) throw new Error();
+        const next = i + Number(lenText); if (next > data.length || next <= space + 2 || data[next - 1] !== 10) throw new Error();
+        const entry = data.subarray(space + 1, next - 1), equal = entry.indexOf(61);
+        if (equal < 1) throw new Error();
+        const key = entry.subarray(0, equal).toString("ascii");
+        if (key === "path") { if (paxPath !== undefined) throw new Error(); paxPath = new TextDecoder("utf-8", { fatal: true }).decode(entry.subarray(equal + 1)); }
+        if (key === "size" || key === "linkpath") throw new Error();
+        i = next;
+      }
+      continue;
+    }
+    const trimmed = type === 53 && name.endsWith("/") ? name.slice(0, -1) : name;
+    if (trimmed !== "package" && (!trimmed.startsWith("package/") || !safeName(trimmed))) throw new Error();
+    if (type === 53) { if (size !== 0) throw new Error(); continue; }
+    if (type !== 0 && type !== 48 || !trimmed.startsWith("package/")) throw new Error();
+    files.push({ path: trimmed.slice(8), sha256: hash(data) });
+  }
+  if (!ended || paxPath !== undefined || tar.subarray(offset).some(byte => byte !== 0)) throw new Error();
+  return manifest(files);
+}
+function diskFiles(root: string): FileDigest[] {
+  if (!isAbsolute(root) || !lstatSync(root).isDirectory()) throw new Error();
+  const files: FileDigest[] = []; let total = 0, entries = 0;
+  function walk(dir: string, depth = 0): void {
+    if (depth > 128) throw new Error();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (++entries > MAX_FILES) throw new Error();
+      const file = join(dir, entry.name), stat = lstatSync(file);
+      if (stat.isDirectory()) { const count = files.length; walk(file, depth + 1); if (count === files.length) throw new Error(); }
+      else if (stat.isFile()) {
+        total += stat.size; if (total > MAX_BYTES || files.length >= MAX_FILES) throw new Error();
+        const bytes = readBounded(file, stat.size); if (bytes.length !== stat.size) throw new Error();
+        files.push({ path: relative(root, file).split(sep).join("/"), sha256: hash(bytes) });
+      } else throw new Error();
+    }
+  }
+  walk(root); return manifest(files);
+}
+const nativeProbe = String.raw`
+const {createRequire}=require('node:module'), fs=require('node:fs'), path=require('node:path'), {createHash}=require('node:crypto');
+const r=createRequire(process.argv[1]+'/package.json'), root=fs.realpathSync(process.argv[2]);
+const inside=p=>fs.realpathSync(p).startsWith(root+path.sep);
+function read(p) {
+  const fd=fs.openSync(p,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try {
+    const a=fs.fstatSync(fd); if (!a.isFile() || a.size>268435456) throw 0;
+    const b=Buffer.alloc(a.size); for (let n=0;n<b.length;) { const k=fs.readSync(fd,b,n,b.length-n,null); if(!k) throw 0; n+=k; }
+    const z=fs.fstatSync(fd); if (a.size!==z.size || a.mtimeMs!==z.mtimeMs || a.ctimeMs!==z.ctimeMs) throw 0;
+    return b;
+  } finally { fs.closeSync(fd); }
+}
+function packageInfo(p) {
+  for (let d=path.dirname(fs.realpathSync(p)); inside(d); d=path.dirname(d)) {
+    const f=path.join(d,'package.json');
+    try { if (!fs.statSync(f).isFile()) continue; } catch { continue; }
+    if (!inside(f)) throw 0;
+    const bytes=read(f), json=JSON.parse(bytes.toString('utf8'));
+    if (typeof json.name!=='string' || typeof json.version!=='string' || !/^[A-Za-z0-9._+-]{1,128}$/.test(json.version)) throw 0;
+    return {file:fs.realpathSync(f),name:json.name,version:json.version};
+  }
+  throw 0;
+}
+function evidence(p,version) {
+  p=fs.realpathSync(p); if (!inside(p)) throw 0;
+  return {path:path.relative(root,p).split(path.sep).join('/'),sha256:createHash('sha256').update(read(p)).digest('hex'),version};
+}
+const loaded=[], moduleLoader=require('node:module'), loadNative=moduleLoader._extensions['.node'];
+moduleLoader._extensions['.node']=(mod,file)=>{
+  if (!inside(file)) throw 0;
+  const info=packageInfo(file), before=evidence(file,info.version);
+  loadNative(mod,file); if (JSON.stringify(before)!==JSON.stringify(evidence(file,info.version))) throw 0;
+  loaded.push({file:fs.realpathSync(file),before});
+};
+let db, sqlite, binding;
+try {
+  const entry=r.resolve('better-sqlite3'); if (!inside(entry)) throw 0;
+  sqlite=packageInfo(entry); if (sqlite.name!=='better-sqlite3') throw 0;
+  const D=r('better-sqlite3'); db=new D(':memory:');
+  const native=Object.keys(require.cache).filter(p=>p.endsWith('.node'));
+  if (native.length!==1 || path.basename(native[0])!=='better_sqlite3.node' || !inside(native[0])) throw 0;
+  binding=native[0]; if (loaded.length!==1 || loaded[0].file!==fs.realpathSync(binding) || JSON.stringify(loaded[0].before)!==JSON.stringify(evidence(binding,sqlite.version)) || packageInfo(binding).file!==sqlite.file || db.prepare('SELECT 1 AS value').get().value!==1) throw 0;
+} catch { process.stdout.write('native'); process.exit(1); }
+try {
+  const entry=r.resolve('sqlite-vec'); if (!inside(entry)) throw 0;
+  const vec=packageInfo(entry); if (vec.name!=='sqlite-vec') throw 0;
+  const extension=r('sqlite-vec').getLoadablePath(); if (!inside(extension)) throw 0;
+  const ext=packageInfo(extension), before=evidence(extension,ext.version);
+  db.loadExtension(extension); db.exec('CREATE VIRTUAL TABLE v USING vec0(embedding float[4])');
+  if (JSON.stringify(before)!==JSON.stringify(evidence(extension,ext.version)) || !Object.keys(require.cache).every(inside)) throw 0;
+  const records=[evidence(sqlite.file,sqlite.version),loaded[0].before,evidence(vec.file,vec.version),
+    evidence(ext.file,ext.version),before];
+  process.stdout.write(JSON.stringify([...new Map(records.map(row=>[row.path,row])).values()]));
+} catch { process.stdout.write('vector'); process.exitCode=1; }
+finally { db.close(); }
+`;
 
-export async function probeLaunch(_input: LaunchInput): Promise<LaunchCheck> {
-  return { ok: true, files: [] };
+export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
+  try {
+    if (!isAbsolute(input.node)) throw new Error();
+    const expected = realpathSync(input.node); let found: string | undefined;
+    for (const dir of input.path.split(delimiter)) {
+      if (!isAbsolute(dir)) throw new Error();
+      const candidate = join(dir, "node");
+      try {
+        accessSync(candidate, constants.X_OK);
+        if (statSync(candidate).isFile()) { found = realpathSync(candidate); break; }
+      } catch { /* Continue the service PATH search. */ }
+    }
+    if (found !== expected) throw new Error();
+  } catch { return fail("service-path"); }
+  let files: FileDigest[];
+  try {
+    if (!/^[0-9a-f]{64}$/.test(input.archiveSha256) || !input.archivePath && !input.expectedFiles) throw new Error();
+    files = input.archivePath ? archiveFiles(input.archivePath, input.archiveSha256) : manifest(input.expectedFiles!);
+    if (input.archivePath && input.expectedFiles && JSON.stringify(files) !== JSON.stringify(manifest(input.expectedFiles))) throw new Error();
+    if (JSON.stringify(files) !== JSON.stringify(diskFiles(input.stageDir))) throw new Error();
+  } catch { return fail("stage-digest"); }
+  let expectedDeps: DependencyDigest[] | undefined;
+  try {
+    if (!input.archivePath && !input.expectedDeps) throw new Error();
+    if (input.expectedDeps) expectedDeps = dependencyManifest(input.expectedDeps);
+  } catch { return fail("deps-digest"); }
+  let home: string;
+  try { home = mkdtempSync(join(tmpdir(), "spider-launch-")); } catch { return fail("runtime"); }
+  try {
+    const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
+    const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1" };
+    const run = (args: string[]) => spawnSync(input.node, args, { cwd: home, env, encoding: "utf8", timeout: 5000, maxBuffer: 4096 });
+    const runtime = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node]))"]);
+    try {
+      if (runtime.status !== 0) throw new Error();
+      const [node, version] = JSON.parse(runtime.stdout), [major, minor, patch] = version.split(".").map(Number);
+      if (realpathSync(node) !== realpathSync(input.node) || !(major > 22 || major === 22 && (minor > 19 || minor === 19 && patch >= 0))) throw new Error();
+    } catch { return fail("runtime"); }
+    if (!isAbsolute(input.activeCli)) return fail("cli");
+    const entries = [input.activeCli, join(input.stageDir, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(input.stageDir, "dist/roam/supervisor.mjs")] : [])];
+    const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(input.stageDir)); } catch { return false; } };
+    for (const file of entries) {
+      if (spawnSync(input.node, [file, "--help"], { cwd: home, env, stdio: "ignore", timeout: 5000 }).status !== 0) return fail("cli");
+      if (!unchanged()) return fail("stage-digest");
+    }
+    const stage = realpathSync(input.stageDir), parent = dirname(stage);
+    const deps = basename(parent) === "node_modules" ? parent : basename(dirname(parent)) === "node_modules" ? dirname(parent) : join(parent, "node_modules");
+    try {
+      if (!isAbsolute(input.depsRoot) || !lstatSync(input.depsRoot).isDirectory() || realpathSync(input.depsRoot) !== deps) throw new Error();
+    } catch { return fail("native"); }
+    const native = run(["-e", nativeProbe, stage, deps]);
+    if (native.status !== 0) return fail(native.stdout === "vector" ? "vector" : "native");
+    let evidence: DependencyDigest[];
+    try { evidence = dependencyManifest(JSON.parse(native.stdout)); } catch { return fail("native"); }
+    if (expectedDeps && JSON.stringify(expectedDeps) !== JSON.stringify(evidence)) return fail("deps-digest");
+    if (!unchanged()) return fail("stage-digest");
+    return { ok: true, files, deps: evidence };
+  } catch { return fail("runtime"); }
+  finally { rmSync(home, { recursive: true, force: true }); }
 }

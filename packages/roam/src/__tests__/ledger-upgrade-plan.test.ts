@@ -444,6 +444,13 @@ it.each(["epoch", "machine", "late unmanaged"] as const)("rejects adoption with 
   expect(() => checkHomeChain(changed, HUB, global.stream!, "parent", live)).toThrow("Invalid original home history");
 });
 
+it("rejects an unmanaged epoch seven without its adoption record", () => {
+  const { parts } = fixture("first", roamingInput("first", true, 7), undefined, 2, undefined, false, false, true);
+  const global = parts[0].content.files.find(file => file.scope === "global")!.inventory!;
+  const first = originalChanges(global).filter(row => row.entity === "session_homes").slice(0, 1);
+  expect(() => checkHomeChain(first, HUB, global.stream!, "parent", first[0].body!)).toThrow("Invalid original home history");
+});
+
 it("holds an adopted move with a mismatched first-home timestamp", async () => {
   const f = await movedInput("moved", "initial-mismatch", true);
   expect(fixture("first", f, "Move cut disagrees with history").plan().code).not.toBe(0);
@@ -694,7 +701,7 @@ it("holds a return to the hub undone before capture", async () => {
   expect(departure.cut).toBeUndefined();
   const affected = inspection.verdicts.filter(v => v.root === "parent");
   expect(affected).toHaveLength(2);
-  expect(affected.every(v => !v.candidate)).toBe(true);
+  for (const verdict of affected) expect(verdict).toMatchObject({ candidate: false, unresolved: ["Missing undo boundary"] });
   expect(plan().code).not.toBe(0);
 });
 

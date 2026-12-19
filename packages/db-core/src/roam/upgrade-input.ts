@@ -11,7 +11,7 @@ import { LedgerUpgradeHold } from "./upgrade-state";
 import { GENERATED_TRIGGERS } from "./generated";
 import { canonicalScopedJson, portableEnvelope, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import { checkHomeChain } from "./upgrade-history";
-import { originalChanges, proveMovedHistory, type ReadDeparture } from "./upgrade-evidence";
+import { checkDelivery, originalChanges, proveMovedHistory, type ReadDeparture } from "./upgrade-evidence";
 import type { Entity, JsonObject, Scope, StoredRecord } from "./types";
 
 export type LegacyInventory = {
@@ -1308,12 +1308,14 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
     }
     const history = (global: ReplayFile) => originalChanges(global.inventory!).filter(r => r.entity === "session_homes" && r.rowKey === root);
     const hubHistory = history(hubMember.global);
-    if (home.epoch === 1 && (hubHistory.length !== 1 &&
-        !(hubHistory.length === 2 && hubHistory[0].body?.state === null && hubHistory[1].body?.state === "running") ||
-        hubHistory[0].clock.machine !== hubMachine || hubHistory[0].clock.stream !== hubStream)) throw new Error("Unproved ordered home history");
     if (hubHistory.at(-1)?.op !== "put" || !same(hubHistory.at(-1)?.body, home)) throw new Error("Home history and row disagree");
     const digest = checkHomeChain(hubHistory, hubMachine, hubStream, root, home as JsonObject);
-    const moved = home.epoch > 1 ? proveMovedHistory(hubMachine, root, key, hubHistory,
+    const baseEpoch = Number(hubHistory[0].body!.epoch);
+    if (home.epoch === baseEpoch && (home.move_id !== null || hubHistory.length !== 1 &&
+        !(hubHistory.length === 2 && hubHistory[0].body?.state === null && hubHistory[1].body?.state === "running"))) {
+      throw new Error("Unproved ordered home history");
+    }
+    const moved = home.epoch > baseEpoch ? proveMovedHistory(hubMachine, root, key, hubHistory,
       members.map(member => member.file.inventory!), readDeparture) : undefined;
     let active = 0;
     for (const member of members) {
@@ -1412,6 +1414,15 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
   };
   explainOriginals(e, allFiles, hubMachine, authorized);
   explainReceipts(e, allFiles);
+  for (const { origin: peer, file: global } of allFiles) {
+    if (global.scope !== "global" || peer.content.machine === hubMachine ||
+        peer.content.files.some(candidate => candidate.scope === "worktree")) continue;
+    const gaps = checkDelivery(hubMember.global.inventory!, global.inventory!);
+    const download = gaps.filter(gap => gap.sender === hubMachine);
+    if (download.some(gap => gap.reason === "tail")) throw new Error("Global peer has not received the hub stream; sync before upgrade");
+    if (download.length) throw new Error("Global peer hub-stream delivery is unproved; sync before upgrade");
+    if (gaps.length) throw new Error("Global peer upload delivery is unproved; sync before upgrade");
+  }
   explainedTodos(members.map(member => ({ origin: member.origin, file: member.file })), key, authorized);
   return { machine: owner.machine, epoch: owner.epoch };
 }

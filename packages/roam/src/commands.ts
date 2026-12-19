@@ -162,8 +162,12 @@ function safeReason(value: unknown): string {
     isPeerFailureReason(reason) || isAgentModeRefusal(reason) || isProvisionFailureDiagnostic(reason) ||
     /^Mapping fenced replica (?:global|(?:repo|worktree):[A-Za-z0-9._:-]{1,250})\. Re-resolve placement and retry\.$/.test(reason);
   if (valid(value)) return value;
-  const match = /^(.*) \(([^ ()]+)\)$/.exec(value);
-  return match && isSyncStoreLabel(match[2]) && valid(match[1]) && (!isSyncReason(match[1]) || match[1].split(" ")[2] === match[2]) ? value : "control-failed";
+  if (value.length <= 2200 && value.endsWith(")")) for (let at = value.indexOf(" ("); at >= 0; at = value.indexOf(" (", at + 2)) {
+    const reason = value.slice(0, at), key = value.slice(at + 2, -1);
+    const dynamic = /^sync (?:pull|push|gather) (.+) (?:TypeError|RangeError|SqliteError|Error|Unknown)$/.exec(reason);
+    if (isSyncStoreLabel(key) && valid(reason) && (!dynamic || dynamic[1] === key)) return value;
+  }
+  return "control-failed";
 }
 function safeHome(value: unknown): Outcome<unknown>["home"] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;

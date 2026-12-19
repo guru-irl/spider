@@ -52,7 +52,7 @@ it("rejects path-bearing or forged multiline reasons at both CLI levels", () => 
   }
 });
 it.each(["Ledger admission plan unavailable", "Peer is not admitted", "Ledger holder unavailable",
-  "Global synchronization did not complete", "Global stream changed during synchronization"])("keeps the fixed sync reason %s at both CLI levels", reason => {
+  "Global synchronization did not complete", "Global stream changed during synchronization", "Ledger holder unavailable (repo:my project (team))"])("keeps the fixed sync reason %s at both CLI levels", reason => {
   expect(safeControlOutcome(result(reason)).reason).toBe(reason);
   const safe = safeControlOutcome({ ...result("Synchronization needs attention"), value: { outcomes: [result(reason)] } });
   expect((safe.value as { outcomes: Outcome<unknown>[] }).outcomes[0].reason).toBe(reason);
@@ -74,7 +74,7 @@ it("keeps safe store keys and hashes paths, never exposing the path", () => {
     [`worktree:${uuid}:${uuid}`, `sync gather worktree:${uuid}:${uuid} Error`],
     ["repo:/private/example", "sync gather repo#ed5e8575e4c57b6e Error"],
     ["repo:foo\nbar", "sync gather repo#f0a7fa4a878c4d21 Error"],
-    ["repo:fixture-repo", "sync gather repo:fixture-repo Error"],
+    ["repo:fixture-repo", "sync gather repo:fixture-repo Error"], ["repo:研究 (team)", "sync gather repo:研究 (team) Error"],
     ["worktree:fixture-repo:workspace-0", "sync gather worktree:fixture-repo:workspace-0 Error"],
     ["repo:", "sync gather unknown Error"],
   ] as const;
@@ -86,6 +86,7 @@ it("keeps safe store keys and hashes paths, never exposing the path", () => {
     const safe = safeControlOutcome({ ...result("Synchronization needs attention"), value: { outcomes: [result(reason)] } });
     expect((safe.value as { outcomes: Outcome<unknown>[] }).outcomes[0].reason).toBe(reason);
   }
+  const withSuffix = "sync pull repo:研究 (team) TypeError (repo:研究 (team))"; expect(safeControlOutcome(result(withSuffix)).reason).toBe(withSuffix);
   expect(syncReason({ name: "TypeError", message: "/private" }, "pull")).toBe("sync pull unknown Unknown");
   expect(syncReason(Object.assign(new Error(), { name: "TypeError" }), "pull")).toBe("sync pull unknown Error");
 });

@@ -21,7 +21,11 @@ export const fixedSyncReasons = [
   "Move transfer deadline expired", "machine-revoked", "mirror-home-changed", "mirror-journal-invalid", "mirror-source-rewritten:full-copy", "pulled", "pushed",
 ] as const;
 
-export const [ledgerAdmissionUnavailable, peerNotAdmitted, holderUnavailable, globalIncomplete, globalChanged] = fixedSyncReasons;
+export const ledgerAdmissionUnavailable: typeof fixedSyncReasons[0] = fixedSyncReasons[0];
+export const peerNotAdmitted: typeof fixedSyncReasons[1] = fixedSyncReasons[1];
+export const holderUnavailable: typeof fixedSyncReasons[2] = fixedSyncReasons[2];
+export const globalIncomplete: typeof fixedSyncReasons[3] = fixedSyncReasons[3];
+export const globalChanged: typeof fixedSyncReasons[4] = fixedSyncReasons[4];
 
 export function syncCauseCode(error: unknown): string | undefined {
   try {

@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { openDb } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
-import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
+import { collectOffline, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
 
 const MACHINE = "11111111-1111-4111-8111-111111111111";
 const RUN = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -20,7 +20,7 @@ function fixture() {
   onTestFinished(() => rmSync(outside, { recursive: true, force: true }));
   const root = join(global.root, "agent-tmp");
   mkdirSync(root);
-  const source = { version: 1 as const, machine: MACHINE, globalRoot: global.root,
+  const source: SourceList = { version: 1, machine: MACHINE, globalRoot: global.root,
     projects: [], repos: [], transcriptRoots: [root], additional: [] };
   const collect = () => collectOffline(source, { cohort: "fixture", scratchRoot: outside });
   const header = (id: string) => JSON.stringify({ type: "session", version: 3, id, cwd: global.root, timestamp: TIME });
@@ -66,6 +66,18 @@ it("does not duplicate a transcript when listed roots overlap", () => {
   expect(part.headers).toEqual([expect.objectContaining({ path: child })]);
 });
 
+it("collects a valid worktree database larger than 256 MiB", () => {
+  const f = fixture(), work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  work.db.close();
+  const size = 256 * 1024 * 1024 + 4096;
+  truncateSync(path, size);
+  f.source.projects.push({ path, project: work.root });
+  const part = f.collect(), file = part.files.find(item => item.path === path);
+  expect(file?.errors.some(error => error.code === "source-too-large")).toBe(false);
+  expect(file).toMatchObject({ kind: "present", scope: "worktree", inventory: { tables: { sessions: { rows: [] } } } });
+  expect(statSync(path).size).toBe(size);
+});
+
 it("retains and inspects a journal beyond 100,000 rows without losing pending operations", () => {
   const f = fixture(), roam = join(f.global.root, "roam");
   mkdirSync(roam);
@@ -85,7 +97,7 @@ it("retains and inspects a journal beyond 100,000 rows without losing pending op
   const bundle = { version: 1, cohort: "fixture", parts: [{ sha256: digest, content: part }], writers: [], stores: [], holders: [], resolutions: [] };
   const path = join(f.outside, "bundle.json");
   writeFileSync(path, JSON.stringify(bundle), { mode: 0o600 });
-  expect(inspectBundleFile(path).verdicts).toEqual([]);
+  expect(inspectBundleFile(path).verdicts).toEqual([expect.objectContaining({ file: join(f.global.root, "spider.db"), candidate: false })]);
 });
 
 it("holds a session whose valid header is followed by corrupt JSONL", () => {

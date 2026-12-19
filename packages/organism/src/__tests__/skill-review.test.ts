@@ -120,16 +120,22 @@ describe("reviewed skill staging", () => {
     skills.stageCandidate({ name: "pending-example", body: body("pending-example") });
     skills.stageCandidate({ name: "rejected-example", body: body("rejected-example") }); skills.rejectCandidate("rejected-example");
     const context = loadSkillReviewContext(skills);
-    expect(context.rubric).toBe(readFileSync(join(process.cwd(), "packages/superpowers/skills/writing-skills/SKILL.md"), "utf8"));
+    const skillDir = join(process.cwd(), "packages/superpowers/skills/writing-skills");
+    for (const file of ["SKILL.md", "references/discovery.md", "references/flowcharts.md", "references/bulletproofing.md"]) {
+      expect(context.rubric).toContain(readFileSync(join(skillDir, file), "utf8"));
+    }
     expect(context.skills.map(s => s.name)).toEqual(expect.arrayContaining(["writing-skills", "active-example", "pending-example"]));
     expect(context.skills.map(s => s.name)).not.toContain("rejected-example");
     expect(context.skills.find(s => s.name === "pending-example")?.description).toMatch(/^Use when/);
     expect(skillReviewerSystem(context.rubric)).toContain(context.rubric);
   });
   it("passes candidate and catalog as data plus runtime rubric, never an instruction interpolation", async () => {
-    const skills = fixture(); let seen: unknown;
-    await reviewedStageSkill(skills, candidate, { reviewer: async (c, catalog, signal, rubric) => { seen = { c, catalog, aborted: signal.aborted, rubric }; return raw("new"); } });
-    expect(seen).toMatchObject({ c: candidate, catalog: expect.arrayContaining([expect.objectContaining({ name: "writing-skills" })]), aborted: false, rubric: expect.stringContaining("Token Efficiency") });
+    const skills = fixture(); skills.upsert({ name: "catalog-only-fixture" }); let seen: unknown; let system = "";
+    const result = await reviewedStageSkill(skills, candidate, { reviewer: async (c, catalog, signal, rubric) => { seen = { c, catalog, aborted: signal.aborted, rubric }; system = skillReviewerSystem(rubric); return raw("new"); } });
+    const discovery = readFileSync(join(process.cwd(), "packages/superpowers/skills/writing-skills/references/discovery.md"), "utf8");
+    expect(seen).toMatchObject({ c: candidate, catalog: expect.arrayContaining([expect.objectContaining({ name: "writing-skills" }), expect.objectContaining({ name: "catalog-only-fixture" })]), aborted: false, rubric: expect.stringContaining(discovery) });
+    expect(system).not.toContain(candidate.body); expect(system).not.toContain("catalog-only-fixture");
+    expect(result.outcome).toBe("staged");
   });
   it("bounds timeout and handles rejecting abort listeners without unhandled rejections", async () => {
     const skills = fixture(); vi.useFakeTimers(); let signal: AbortSignal | undefined;

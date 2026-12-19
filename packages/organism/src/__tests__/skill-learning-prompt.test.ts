@@ -1,11 +1,16 @@
 import { expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { learningPass, SKILL_REVIEW_PROMPT, COMBINED_REVIEW_PROMPT } from "../passes/learning.js";
 import type { DigestBundle } from "../types.js";
 const bundle: DigestBundle = { sessionId: "s", reason: "shutdown", runs: [], runEvents: [], events: [], completedWork: [], transcript: [{ role: "assistant", content: "A reusable technique emerged." }] };
 it("supplies runtime writing-skills, zero default and the audit exclusions to a tool-less completion", async () => {
   let prompt = "";
   await learningPass(bundle, { complete: async system => { prompt = system; return '{"memory":[],"skills":[]}'; } });
-  expect(prompt).toContain("# Writing Skills"); expect(prompt).toContain("Token Efficiency");
+  const skillDir = join(process.cwd(), "packages/superpowers/skills/writing-skills");
+  for (const file of ["SKILL.md", "references/discovery.md", "references/flowcharts.md", "references/bulletproofing.md"]) {
+    expect(prompt).toContain(readFileSync(join(skillDir, file), "utf8"));
+  }
   for (const text of [SKILL_REVIEW_PROMPT, COMBINED_REVIEW_PROMPT, prompt]) {
     expect(text).toContain("Most sessions produce no skill."); expect(text).toContain("future sessions in different tasks");
     expect(text).not.toContain("Be ACTIVE");

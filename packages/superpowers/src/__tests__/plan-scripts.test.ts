@@ -403,6 +403,13 @@ describe("plan-scoped SDD workspace and artifacts", () => {
       expected: "### Task 1: Work\nStart.\n#### Task 1.a: Detail\nFinish.\n",
       warnOnCut: false,
     },
+    {
+      name: "blank heading in the last task",
+      plan: "### Task 1: Work\nStart.\n### \nContinue.\n### Final verification\nRun everything.\n",
+      task: "1",
+      expected: "### Task 1: Work\nStart.\n### \nContinue.\n",
+      warnOnCut: true,
+    },
   ])("extracts the whole $name brief for both workflows", ({ plan, task, expected, warnOnCut }) => {
     const root = fixture();
     fs.writeFileSync(path.join(root, "plan-a.md"), plan);

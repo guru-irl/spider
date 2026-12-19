@@ -7,7 +7,8 @@ import { verifyV14Archive } from "./v14-archive.ts";
 
 const [archive, caseRoot, mode, delivery] = process.argv.slice(2);
 verifyV14Archive(archive, "LEDGER_V14_SOURCE", 118, "6ed992e61792ff2b1f534ef02f0d069122d3db34e6d19ef95a9c9ff900f4d89c");
-if (mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && mode !== "globalOnly") throw new Error(`Unknown fixture mode: ${mode}`);
+const moving = ["moved", "returned", "late"].includes(mode);
+if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && mode !== "globalOnly") throw new Error(`Unknown fixture mode: ${mode}`);
 if (!caseRoot || !isAbsolute(caseRoot)) throw new Error("An absolute case root is required");
 if (mode === "probe") {
   const file = join(caseRoot, "probe.db");
@@ -52,7 +53,7 @@ if (mode === "probe") {
   const { applyBatch } = await import(archived("roam/apply.ts"));
   const { createReplicaEffects } = await import(archived("roam/effects.ts"));
   const files = [];
-  for (const kind of mode === "history" ? ["global", "chain"] : ["sealed", "first", "last", "empty", "global"]) {
+  for (const kind of moving ? ["first", "global"] : mode === "history" ? ["global", "chain"] : ["sealed", "first", "last", "empty", "global"]) {
     const scope = kind === "global" || kind === "chain" ? "global" : "worktree";
     const storeKey = scope === "global" ? "global" : "worktree:fixture-repo:fixture-workspace";
     const make = machineId => {
@@ -79,10 +80,15 @@ if (mode === "probe") {
       target = make(box);
       if (scope === "global") {
         source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('parent',?,1,NULL,1,'running',NULL)").run(hub);
-        if (kind === "chain") {
+        if (kind === "chain" || moving) {
           source.prepare(`UPDATE session_homes SET epoch=2, updated_at=2, state='moving',
             move_id='v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', destination=?`).run(box);
-          source.prepare(`UPDATE session_homes SET epoch=3, updated_at=3, state='running', machine_id=?, destination=NULL`).run(box);
+          source.prepare(`UPDATE session_homes SET epoch=3, updated_at=?, state='running', machine_id=?, destination=NULL`).run(moving ? 2 : 3, box);
+          if (mode === "returned" || mode === "late") {
+            source.prepare(`UPDATE session_homes SET epoch=4, updated_at=4, state='moving',
+              move_id='v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', destination=?`).run(hub);
+            source.prepare(`UPDATE session_homes SET epoch=5, state='running', machine_id=?, destination=NULL`).run(hub);
+          }
         }
       } else {
         source.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,'parent',1,'A',1,?),(?,'parent',2,'B',2,?)")
@@ -97,15 +103,32 @@ if (mode === "probe") {
         assert.equal(applyBatch(target, valid, options).through, through);
         assert.equal(applyBatch(target, valid, options).applyMs, null);
       };
-      const globalHead = kind === "chain" ? 3 : 1;
+      const globalHead = mode === "returned" || mode === "late" ? 5 : kind === "chain" || moving ? 3 : 1;
       await forward(0, "initial", scope === "global" ? globalHead : 2);
       const select = scope === "global" ? "SELECT * FROM session_homes" : "SELECT uuid,seq,text,done,created_at,updated_at FROM todos ORDER BY seq";
       assert.deepEqual(target.prepare(select).all(), source.prepare(select).all());
       if (scope === "worktree") {
+        const freeze = (db, entry) => {
+          db.prepare("UPDATE roam_sessions SET state='frozen' WHERE session_id='parent' AND state='active'").run();
+          entry.through = db.prepare("SELECT max(seq) FROM roam_changes").pluck().get();
+        };
+        if (mode === "late") {
+          freeze(source, files.at(-2));
+          // A stale writer resumes at epoch 1 after its cut. Deliver its closure too.
+          source.prepare("UPDATE roam_sessions SET state='active' WHERE session_id='parent'").run();
+        }
         source.prepare("UPDATE todos SET done=1,updated_at=3 WHERE seq=?").run(kind === "last" ? 2 : 1);
         if (delivery === "presync") {
           await forward(2, "third", 3);
           assert.deepEqual(target.prepare(select).all(), source.prepare(select).all());
+        }
+        if (moving) {
+          if (mode !== "late") freeze(source, files.at(-2));
+          target.prepare("UPDATE roam_sessions SET epoch=3,state='active' WHERE session_id='parent'").run();
+          if (mode !== "moved") {
+            freeze(target, files.at(-1));
+            source.prepare("UPDATE roam_sessions SET epoch=5,state='active' WHERE session_id='parent'").run();
+          }
         }
       }
       const targetStream = target.prepare("SELECT stream_id FROM roam_meta").pluck().get();

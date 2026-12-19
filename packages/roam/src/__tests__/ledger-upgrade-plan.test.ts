@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import nodeUrl from "node:url";
@@ -17,6 +17,13 @@ import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
 
+import { openJournal } from "../journal";
+import { stageArtifact } from "../artifacts";
+import { DEFAULT_LIMITS } from "../contracts";
+import { arrivalNoteBytes, inspectSession } from "../session-file";
+import { createRelocateJournal, json, parseCheckpoint, parseContextPlan, sessionArtifactForMove, steps } from "../relocate/journal";
+import { writeLocal } from "@spider/db-core/roam/local-state";
+
 function temporaryRelease(control: string) {
   const pkg = join(control, "package"), entries = join(pkg, "dist", "roam");
   mkdirSync(entries, { recursive: true });
@@ -30,8 +37,8 @@ function temporaryRelease(control: string) {
   return pkg;
 }
 
-function fixture(mode: "first" | "memory" = "first") {
-  const f = roamingInput(mode), pkg = temporaryRelease(f.control);
+function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string) {
+  const pkg = temporaryRelease(f.control);
   const cohort = "joined";
   const parts = f.sources.map(source => {
     chmodSync(join(source.globalRoot, "roam"), 0o700);
@@ -52,7 +59,9 @@ function fixture(mode: "first" | "memory" = "first") {
   const manifest = join(f.control, "bundle.json"), output = join(f.control, "plan.json");
   writeFileSync(manifest, canonicalScopedJson(bundle), { mode: 0o600 });
   const inspection = inspectBundleFile(manifest);
-  expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
+  if (hold) {
+    for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({ candidate: false, unresolved: [hold] });
+  } else expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(2);
   const local = f.sources[0], global = join(local.globalRoot, "spider.db");
   vi.stubEnv("SPIDER_GLOBAL_ROOT", local.globalRoot);
   const run = (...args: string[]) => {
@@ -64,6 +73,81 @@ function fixture(mode: "first" | "memory" = "first") {
   const apply = (digest: string) => run("apply", "--manifest", manifest, "--plan", output, "--cohort", cohort, "--confirm", digest);
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
+
+async function movedInput(mode: "moved" | "returned" | "late", omitFirst = false) {
+  const f = roamingInput(mode), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
+  const placements = f.sources.map(({ machine, globalRoot, projects, repos }, index) => {
+    const cwd = projects[0].project, dir = index ? join(f.root, "remote-sessions") : join(f.root, "sessions", "project");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "2026-01-01T00-00-00-000Z_parent.jsonl");
+    writeFileSync(file, [JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp, cwd }),
+      JSON.stringify({ type: "message", id: "turn", parentId: null, timestamp, message: { role: "user", content: "work", timestamp: 1 } }), ""].join("\n"));
+    const placement = { version: 1, machineId: machine, sessionId, historyMachine: HUB, cwd, file,
+      logicalPath: ["project"], nativeOrigin: null, stores: [WORK_KEY, "repo:fixture-repo"] };
+    const global = openDb(join(globalRoot, "spider.db"), { fileMustExist: true });
+    try { writeLocal(global, "relocate-managed", sessionId, placement); } finally { global.close(); }
+    const links = [projects[0], repos[0]].map(({ path }, i) => {
+      const db = openDb(path, { fileMustExist: true }), { dev, ino } = statSync(path, { bigint: true });
+      try {
+        if (i) db.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
+        return { key: placement.stores[i], machineId: machine, file: path, storage: "private", dev: String(dev), ino: String(ino),
+          streamId: db.prepare("SELECT stream_id FROM roam_meta").pluck().get() };
+      } finally { db.close(); }
+    });
+    return { placement, links, journal: openJournal(join(globalRoot, "roam", "journal.db")) };
+  });
+  const journal = createRelocateJournal(placements[0].journal, HUB);
+  const moves = ["v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"];
+  for (const [index, through] of f.departures!.entries()) {
+    if (through === undefined || !index && omitFirst) continue;
+    const from = placements[index], to = placements[1 - index], epoch = 1 + index * 2, startedAt = epoch + 1;
+    const source = { sessionId, state: "running", machineId: from.placement.machineId, epoch, destination: null,
+      updatedAt: index ? 2 : 1, moveId: moves[index - 1] ?? null };
+    const plan = parseContextPlan({ version: 1, moveId: moves[index], source, startedAt,
+      sourcePlacement: from.placement, destinationPlacement: to.placement });
+    const moveId = plan.moveId, artifactId = sessionArtifactForMove(moveId);
+    const sourceCuts = from.links.map(({ key, machineId, streamId }, i) => ({ key, sender: machineId, streamId, through: i ? 0 : through }));
+    const session = await inspectSession(from.placement.file, sessionId);
+    const transcriptArtifact = await stageArtifact(session.file, "session", DEFAULT_LIMITS, { root: join(f.root, "stage"), artifactId });
+    const captured = { session: { ...session, artifactId }, transcriptArtifact, sourceCuts };
+    from.journal.begin({ id: moveId, machineId: HUB, expectedEpoch: epoch, kind: "relocate-v0", args: json({ plan }) });
+    from.journal.record(moveId, "relocate-capture", json({ captured }));
+    const home = { ...source, machineId: to.placement.machineId, epoch: epoch + 2, moveId, updatedAt: startedAt };
+    const note = { timestamp, text: "Arrived", epoch: home.epoch };
+    const installed = { placement: to.placement, session: { ...await inspectSession(to.placement.file, sessionId), artifactId: moveId },
+      proof: { sessionId, originMachine: HUB, stores: to.links.map((link, i) => ({ ...link, cursor: sourceCuts[i] })) },
+      arrival: { ...note, bytes: arrivalNoteBytes({ ...note, sessionId, moveId, leaf: session.leaf }) } };
+    const result = { disposition: "relocated", home, moveId, placement: to.placement, terminal: "fixture" };
+    await journal.save(parseCheckpoint({ version: 1, plan, completed: steps, captured, installed, terminal: "fixture", result, destinationCuts: sourceCuts }));
+    if (index) from.journal.record(moveId, "done", json({ result }));
+  }
+  return f;
+}
+
+it.each(["moved", "returned"] as const)("converts only at the current home after a %s session", async mode => {
+  const f = await movedInput(mode), index = mode === "moved" ? 1 : 0;
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[index].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+  const db = openDb(f.workFiles[index], { fileMustExist: true });
+  try { expect(db.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(1); } finally { db.close(); }
+});
+
+it.each([
+  ["late", "Write outside frozen move interval"], ["boundary", "Missing move checkpoint"],
+  ["receipt", "Incomplete move delivery"], ["gap", "Broken original stream"],
+] as const)("holds a moved session with a %s problem", async (problem, reason) => {
+  const f = await movedInput(problem === "late" ? "late" : problem === "boundary" ? "returned" : "moved", problem === "boundary");
+  if (problem === "gap" || problem === "receipt") {
+    const db = openDb(f.workFiles[problem === "gap" ? 0 : 1], { fileMustExist: true });
+    try { expect(db.prepare(problem === "gap" ? "DELETE FROM roam_changes WHERE seq=2" : "DELETE FROM roam_receipts WHERE through_seq=3").run().changes).toBe(1); }
+    finally { db.close(); }
+  }
+  expect(fixture("first", f, reason).plan().code).not.toBe(0);
+});
 
 it("converts open work without changing peer memory, its history or local repo memory", () => {
   const { plan, apply, global, local, f } = fixture("memory");

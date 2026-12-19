@@ -16,8 +16,7 @@ dir=$(bash "$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
 out=${3:-"$dir/task-${n}-brief.md"}
 if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
 # Publish only a complete brief. On failure leave the previous one intact.
-stage="${out}.$$.new"
-(set -C; : > "$stage")
+stage=$(umask 077; mktemp -- "${out}.$$.XXXXXX")
 trap 'rm -f -- "$stage"' EXIT
 awk -v n="$n" '
   function task_id(line, id) {
@@ -81,5 +80,16 @@ awk -v n="$n" '
   esac
   exit "$rc"
 }
+if [ -e "$out" ]; then
+  if ! mode=$(stat -L -f %p -- "$out" 2>/dev/null) || [[ ! $mode =~ ^[0-7]+$ ]]; then
+    mode=$(stat -L -c %a -- "$out")
+  fi
+  # BSD stat includes the file type; keep only the mode bits.
+  printf -v mode '%o' "$((8#$mode & 07777))"
+else
+  mask=$(umask)
+  printf -v mode '%o' "$((0666 & ~mask))"
+fi
+chmod -- "$mode" "$stage"
 mv -- "$stage" "$out"
 echo "wrote ${out}: $(wc -l < "$out" | tr -d ' ') lines"

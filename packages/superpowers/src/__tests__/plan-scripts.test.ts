@@ -443,12 +443,18 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(fs.readFileSync(path.join(dir, "sentinel"), "utf8")).toBe("keep");
   });
 
-  it.each([0o600, 0o640, 0o444])("preserves an existing brief's mode %#", (mode) => {
+  it.each([
+    { label: "0600", mode: 0o600, mask: "0022" },
+    { label: "0640", mode: 0o640, mask: "0022" },
+    { label: "0444", mode: 0o444, mask: "0022" },
+    { label: "0640 under umask 0077", mode: 0o640, mask: "0077" },
+    { label: "1640 with the sticky bit", mode: 0o1640, mask: "0022" },
+  ])("preserves an existing brief's mode $label", ({ mode, mask }) => {
     const root = fixture();
     const out = path.join(root, "brief.md");
     fs.writeFileSync(out, "previous");
     fs.chmodSync(out, mode);
-    const result = run(root, "bash", "-c", 'umask 0022; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    const result = run(root, "bash", "-c", 'umask "$1"; shift; exec bash "$@"', "brief-test", mask, path.join(sdd, "task-brief"), "plan-a.md", "1", out);
     expect(result.status, result.stderr).toBe(0);
     expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
     expect(fs.statSync(out).mode & 0o7777).toBe(mode);
@@ -459,13 +465,50 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     ["0027", 0o640],
     ["0077", 0o600],
     ["0000", 0o666],
+    ["0377", 0o400],
   ])("creates a brief with the default mode for umask %s", (mask, mode) => {
     const root = fixture();
+    if (mask === "0377") workspace(root, "plan-a.md");
     const out = path.join(root, "brief.md");
     const result = run(root, "bash", "-c", 'umask "$1"; shift; exec bash "$@"', "brief-test", mask, path.join(sdd, "task-brief"), "plan-a.md", "1", out);
     expect(result.status, result.stderr).toBe(0);
     expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
     expect(fs.statSync(out).mode & 0o7777).toBe(mode);
+  });
+
+  it("preserves a brief whose relative path begins with a dash", () => {
+    const root = fixture();
+    const out = path.join(root, "-brief.md");
+    fs.writeFileSync(out, "previous");
+    fs.chmodSync(out, 0o600);
+    const result = run(root, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1", "-brief.md");
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
+    expect(fs.statSync(out).mode & 0o7777).toBe(0o600);
+  });
+
+  it.each(["failure", "filesystem output"])("preserves the mode with GNU-style stat and BSD-style %s", (bsdResult) => {
+    const root = fixture();
+    const bin = path.join(root, "bin");
+    const out = path.join(root, "brief.md");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(out, "previous");
+    fs.chmodSync(out, 0o600);
+    fs.writeFileSync(path.join(bin, "stat"), `#!/bin/sh
+[ "$1" = -L ] && shift
+if [ "$1" = -f ]; then
+  if [ "$STAT_RESULT" = "filesystem output" ]; then printf 'File: filesystem data\\n'; exit 0; fi
+  exit 1
+fi
+[ "$1" = -c ] && [ "$2" = %a ] || exit 1
+shift 2
+[ "$1" = -- ] && shift
+exec "$MODE_NODE" -e 'console.log((require("node:fs").statSync(process.argv[1]).mode & 0o7777).toString(8))' "$1"
+`, { mode: 0o755 });
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `MODE_NODE=${process.execPath}`, `STAT_RESULT=${bsdResult}`, "bash", "-c", 'umask 0022; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
+    expect(fs.statSync(out).mode & 0o7777).toBe(0o600);
   });
 
   it("keeps the staged brief private while extracting under a permissive umask", () => {
@@ -474,7 +517,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     const capture = path.join(root, "stage-mode");
     fs.mkdirSync(bin);
     fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh
-"$MODE_NODE" -e 'const fs = require("node:fs"); const files = fs.readdirSync(".").filter(name => /^brief[.]md[.][0-9]+[.]new$/.test(name)); if (files.length !== 1) process.exit(1); fs.writeFileSync(process.env.MODE_CAPTURE, String(fs.statSync(files[0]).mode & 0o777));' || exit 1
+"$MODE_NODE" -e 'const fs = require("node:fs"); const files = fs.readdirSync(".").filter(name => name.startsWith("brief.md.")); if (files.length !== 1) process.exit(1); fs.writeFileSync(process.env.MODE_CAPTURE, String(fs.statSync(files[0]).mode & 0o777));' || exit 1
 exec /usr/bin/awk "$@"
 `, { mode: 0o755 });
     const out = path.join(root, "brief.md");

@@ -1417,10 +1417,16 @@ it.each(["native", "roaming", "zero", "missing", "unhomed", "worker", "bound", "
     }
   });
 
-it("does not treat an unrecognized empty repository todo layout as proof of zero", async () => {
+it.each(["missing columns", "invalid done"] as const)("holds an unproved repository todo layout: %s", async problem => {
   const f = nativeInput(false), repoFile = f.sources[0].repos[0].path;
   const repo = openDb(repoFile, { fileMustExist: true });
-  repo.exec("CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL)");
+  if (problem === "missing columns") {
+    repo.exec("CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL)");
+  } else {
+    repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL,
+      done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER);
+      INSERT INTO todos VALUES (1,'parent',1,'repo work',2,1,NULL)`);
+  }
   repo.close();
   const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
   expect(result.impacts.find(item => item.file === repoFile)).toMatchObject({ status: "hold", affectedCount: null, mustStayIntact: true });

@@ -486,6 +486,15 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
   const selected = groups.find(g => g.machine === home.machine && g.project === project && g.root === root);
   const rows = selectedRows(selected);
   const binding = { project, root, home: cut, epoch, history, input: evidenceDigest(selected?.sources ?? []) };
+  const byInstance = new Map(files.map(file => [file.inventory.file.instance, file]));
+  const homeRepoRows = new Set<string>();
+  for (const source of selected?.sources ?? []) {
+    const original = byInstance.get(source.instance);
+    if (original?.machine === home.machine && original.inventory.scope === "repo") {
+      homeRepoRows.add(canonicalScopedJson([original.inventory.storeKey, source.id, source.digest]));
+    }
+  }
+  const peerRepoSources: Original[] = [];
   for (const holder of holders) {
     const { machine, inventory } = holder;
     const local = unique(globals.filter(f => f.machine === machine), "local global");
@@ -502,11 +511,22 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
       const match = selected?.sources.some(s => sameOriginal(s, source));
       if (!match) throw new Error("Unexplained worker or repo contribution");
       const origin = unique(files.filter(f => f.inventory.file.instance === source.instance), "source file");
+      if (home !== holder && origin.inventory.scope === "repo" &&
+          homeRepoRows.has(canonicalScopedJson([origin.inventory.storeKey, source.id, source.digest]))) {
+        peerRepoSources.push(source);
+      }
       origin.dispositions = [...origin.dispositions, disposition(source, home === holder ? "convert" : "replica")];
     }
     holder.dispositions = [...holder.dispositions, ...dispositions];
     const result: HomeCut = home === holder ? { ...binding, kind: "home", rows } : { ...binding, kind: "waiting" };
     holder.roots = [...holder.roots, result];
+  }
+  if (selected && peerRepoSources.length) {
+    // The writer pins and delivery checks already bind each repo's stream.
+    // Map only exact peer copies of a repo original selected at the home.
+    const rows = selectedRows({ ...selected, sources: [...selected.sources, ...peerRepoSources] });
+    home.roots = home.roots.map(rootCut => rootCut.kind === "home" && rootCut.project === project && rootCut.root === root
+      ? { ...rootCut, rows } : rootCut);
   }
 }
 

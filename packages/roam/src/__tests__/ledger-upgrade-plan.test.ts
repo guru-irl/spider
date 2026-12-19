@@ -6,10 +6,11 @@ import nodeUrl from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
+import { verifyRepoDisposition } from "../../../db-core/src/ledger-v15-upgrade";
 import { checkHomeChain } from "@spider/db-core/roam/upgrade-history";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkedCut, evidenceDigest, originalChanges, proveMovedHistory, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
-import { openDb, writeRoamMachineRole } from "@spider/db-core";
+import { openDb, openDbReadOnly, writeRoamMachineRole } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
@@ -1438,17 +1439,20 @@ it("converts open work without changing peer memory, its history or local repo m
 
 it("upgrades a repo todo only after its committed home proof", () => {
   const input = roamingInput("first"), repoPath = input.sources[0].repos[0].path;
-  const repo = openDb(repoPath, { fileMustExist: true });
-  try {
-    repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
-      uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER);
-      INSERT INTO todos VALUES (7,'parent',7,'${"c".repeat(32)}','Repo original',0,10,NULL);
-      INSERT INTO todos VALUES (8,'parent',8,'${"d".repeat(32)}','Repo done',1,11,12)`);
-  } finally { repo.close(); }
+  const peerRepoPath = input.sources[1].repos[0].path;
+  for (const path of [repoPath, peerRepoPath]) {
+    const repo = openDb(path, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER);
+        INSERT INTO todos VALUES (7,'parent',7,'${"c".repeat(32)}','Repo original',0,10,NULL);
+        INSERT INTO todos VALUES (8,'parent',8,'${"d".repeat(32)}','Repo done',1,11,12)`);
+    } finally { repo.close(); }
+  }
   const original = openDb(repoPath, { fileMustExist: true });
   const before = original.prepare("SELECT * FROM todos ORDER BY id").all();
   original.close();
-  const { f, inspection, plan, apply, run, manifest, output } = fixture("first", input);
+  const { f, inspection, plan, apply, run, manifest, output, parts } = fixture("first", input);
   const impact = inspection.impacts.find(item => item.file === repoPath)!;
   expect(impact).toMatchObject({ scope: "repo", status: "context" });
   expect([...impact.reasons, ...impact.nextEvidence].join(" ")).toMatch(/home.*proof|proof.*home/i);
@@ -1462,12 +1466,38 @@ it("upgrades a repo todo only after its committed home proof", () => {
     expect(unchanged.pragma("user_version")).toBe(14);
     expect(unchanged.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before);
   } finally { unchanged.close(); }
+  const committedHome = openDb(f.workFiles[0], { fileMustExist: true });
+  try {
+    expect(committedHome.pragma("user_version")).toBe(15);
+    expect(committedHome.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]);
+  } finally { committedHome.close(); }
   const homeProof = join(f.control, "repo-home.json");
   const exported = run("inspect", "--manifest", manifest, "--plan", output,
     "--committed-home", f.workFiles[0], "--out", homeProof);
   expect(exported.code, exported.err).toBe(0);
-  const withProof = () => run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined",
-    "--confirm", planned.out, "--home-proof", homeProof);
+  const proof = JSON.parse(readFileSync(homeProof, "utf8"));
+  const homeRepo = parts[0].content.files.find(file => file.path === repoPath)!.inventory!;
+  const peerInventory = parts[1].content.files.find(file => file.path === peerRepoPath)!.inventory!;
+  expect(homeRepo.storeKey).toBe(peerInventory.storeKey);
+  // Each writer has its own stream, and the cohort proof binds both streams.
+  expect(homeRepo.stream).not.toBe(peerInventory.stream);
+  for (const instance of [homeRepo.file.instance, peerInventory.file.instance]) {
+    expect(proof[0].root.mapping).toContainEqual(expect.objectContaining({ instance, id: 7, session: "parent", uuid: "c".repeat(32) }));
+  }
+  expect(() => verifyRepoDisposition(peerInventory, proof)).not.toThrow();
+  const applyProof = (path: string) => run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined",
+    "--confirm", planned.out, "--home-proof", path);
+  for (const problem of ["row", "stream"] as const) {
+    const invalid = structuredClone(proof), path = join(f.control, `invalid-home-${problem}.json`);
+    if (problem === "row") invalid[0].root.mapping.find((row: { id: number }) => row.id === 7).uuid = "e".repeat(32);
+    else invalid[0].pin.stream = "33333333-3333-4333-8333-333333333333";
+    writeFileSync(path, canonicalScopedJson(invalid), { mode: 0o600 });
+    expect(applyProof(path).code).not.toBe(0);
+  }
+  const stillOriginal = openDb(repoPath, { fileMustExist: true });
+  try { expect(stillOriginal.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before); }
+  finally { stillOriginal.close(); }
+  const withProof = () => applyProof(homeProof);
   const applied = withProof();
   expect(applied.code, applied.err).toBe(0);
   const home = openDb(f.workFiles[0], { fileMustExist: true });
@@ -1477,10 +1507,93 @@ it("upgrades a repo todo only after its committed home proof", () => {
     expect(upgraded.pragma("user_version")).toBe(15);
     expect(upgraded.prepare("SELECT name FROM sqlite_schema WHERE name='todos'").get()).toBeUndefined();
   } finally { home.close(); upgraded.close(); }
+  const backupDir = join(input.sources[0].globalRoot, "roam", "backups");
+  const repoBackups = readdirSync(backupDir).filter(name => name.startsWith("repo-") && name.endsWith(".db"));
+  expect(repoBackups.length).toBeGreaterThan(0);
+  for (const name of repoBackups) {
+    const path = join(backupDir, name), bytes = readFileSync(path);
+    const backup = openDbReadOnly(path);
+    if (!backup) throw new Error("Missing repo backup");
+    try { expect(backup.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before); }
+    finally { backup.close(); }
+    expect(readFileSync(path)).toEqual(bytes);
+  }
   expect(withProof().code).toBe(0);
   const retried = openDb(f.workFiles[0], { fileMustExist: true });
   try { expect(retried.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]); }
   finally { retried.close(); }
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  const peerBefore = openDb(peerRepoPath, { fileMustExist: true });
+  try { expect(peerBefore.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before); }
+  finally { peerBefore.close(); }
+  const peerApplied = withProof();
+  expect(peerApplied.code, peerApplied.err).toBe(0);
+  const peerRepo = openDb(peerRepoPath, { fileMustExist: true });
+  const peerWork = openDb(f.workFiles[1], { fileMustExist: true });
+  try {
+    expect(peerRepo.pragma("user_version")).toBe(15);
+    expect(peerRepo.prepare("SELECT name FROM sqlite_schema WHERE name='todos'").get()).toBeUndefined();
+    expect(peerWork.prepare("SELECT goal FROM ledger_work").all()).toEqual([]);
+  } finally { peerRepo.close(); peerWork.close(); }
+});
+
+it("refuses a peer repo todo that differs from the home original", () => {
+  const input = roamingInput("first");
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER)`);
+      repo.prepare("INSERT INTO todos VALUES (7,'parent',7,?,?,0,10,NULL)")
+        .run("c".repeat(32), index ? "Different peer" : "Repo original");
+    } finally { repo.close(); }
+  }
+  const { plan, apply, manifest, output } = fixture("first", input);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []))
+    .toThrow("Unexplained worker or repo contribution");
+  expect(apply(planned.out).code).not.toBe(0);
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      expect(repo.pragma("user_version")).toBe(14);
+      expect(repo.prepare("SELECT text FROM todos WHERE id=7").pluck().get()).toBe(index ? "Different peer" : "Repo original");
+    } finally { repo.close(); }
+  }
+});
+
+it.each(["row ID", "extra column"] as const)("does not map a peer repo todo with a different %s", problem => {
+  const input = roamingInput("first");
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER, note TEXT)`);
+      repo.prepare("INSERT INTO todos VALUES (?,'parent',7,?,'Repo original',0,10,NULL,?)")
+        .run(index && problem === "row ID" ? 9 : 7, "c".repeat(32), index && problem === "extra column" ? "peer" : "same");
+    } finally { repo.close(); }
+  }
+  const { f, plan, apply, run, manifest, output, parts } = fixture("first", input);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  expect(apply(planned.out).code).not.toBe(0);
+  const path = join(f.control, "home-proof.json");
+  const exported = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", path);
+  expect(exported.code, exported.err).toBe(0);
+  const peer = parts[1].content.files.find(file => file.path === input.sources[1].repos[0].path)!.inventory!;
+  expect(() => verifyRepoDisposition(peer, JSON.parse(readFileSync(path, "utf8")))).toThrow(/matching committed home mapping/i);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[1].globalRoot);
+  const refused = run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", planned.out, "--home-proof", path);
+  expect(refused.code).not.toBe(0);
+  const repo = openDb(input.sources[1].repos[0].path, { fileMustExist: true });
+  try {
+    expect(repo.pragma("user_version")).toBe(14);
+    expect(repo.prepare("SELECT id,text,note FROM todos").all()).toEqual([{
+      id: problem === "row ID" ? 9 : 7, text: "Repo original", note: problem === "extra column" ? "peer" : "same",
+    }]);
+  } finally { repo.close(); }
 });
 
 it("confirms the separate plan, never a bundle digest, and refuses stale fields before backups", () => {

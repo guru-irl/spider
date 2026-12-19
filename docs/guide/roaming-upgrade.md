@@ -56,7 +56,7 @@ Assemble one private JSON manifest. Include every machine that holds a copy or h
 spider control migrate inspect --manifest <manifest>
 ```
 
-Review `verdicts` for session ownership and `impacts` for affected files. If any file has status `hold`, stop. Only `candidate` and `context` files can proceed to planning. Inspection does not change a database or confirm delivery of every change.
+Review `verdicts` for session ownership and `impacts` for affected files. If any file has status `hold`, stop. Only `candidate` and `context` files can proceed to planning. A repo with a recognized todo layout is context, but its rows still need verified owners and open rows need a committed home proof. Inspection does not change a database or confirm delivery of every change.
 
 ### Review and confirm the plan
 
@@ -76,11 +76,13 @@ Copy the unchanged manifest and plan to each machine. Start with the machine tha
 spider control migrate apply --manifest <manifest> --plan <plan> --cohort <name> --confirm <plan-sha256>
 ```
 
-A repo database with open todos needs proof that the home converted those rows. After `apply` succeeds on the home, export the proof there. Pass the absolute path of the upgraded home database to `--committed-home`.
+A repo database with open todos needs proof that the home converted those rows. If the home and repo are on the same machine, `apply` can commit the home and then refuse the repo because the proof is not yet available. After the home is committed, export the proof there. Pass the absolute path of the upgraded home database to `--committed-home`. If this command refuses, the home is not verified for proof export; stop and investigate.
 
 ```text
 spider control migrate inspect --manifest <manifest> --plan <plan> --committed-home <database> --out <proof>
 ```
+
+A home proof covers a peer repo row only when the repo key, row ID, and all row values match an original selected at the home. Spider verifies each store's stream against the cohort. If a peer row differs, stop and investigate; do not edit the original row to make it match.
 
 Copy the proof privately to the machine that needs it. On that machine, use this form of `apply`:
 

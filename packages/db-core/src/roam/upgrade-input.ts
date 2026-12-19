@@ -1691,16 +1691,18 @@ export function fileImpact(verdicts: FileVerdict[]): FileImpact[] {
       ...group.flatMap(verdict => verdict.unresolved).filter(reason => reason !== "No worktree root in this file")])].sort();
     if (fact.missingOrigins.length) reasons.push(`Missing session origin: ${fact.missingOrigins.join(", ")}`);
     if (fact.unresolvedSessions.length) reasons.push(`Unresolved sessions: ${fact.unresolvedSessions.join(", ")}`);
-    if (fact.repoRows) reasons.push("Repository todo rows need ownership and disposition evidence.");
     if (fact.repoLayoutUnproved) reasons.push("Repository todo layout is unproved.");
-    const bad = fact.kind !== "present" || fact.fileIssues.length > 0 || fact.repoRows > 0 || fact.repoLayoutUnproved || first.scope === "worktree" &&
+    const bad = fact.kind !== "present" || fact.fileIssues.length > 0 || fact.repoLayoutUnproved || first.scope === "worktree" &&
       (group.some(verdict => !verdict.candidate) || fact.missingOrigins.length > 0 || fact.unresolvedSessions.length > 0);
     if (fact.retired) reasons.push("Verified retired native cutover source; preserve this file.");
     const status: FileImpact["status"] = fact.retired ? "context" : bad ? "hold" : first.scope === "worktree" ? "candidate" : "context";
     const nextEvidence: string[] = [];
+    if (fact.repoRows && !fact.repoLayoutUnproved) {
+      nextEvidence.push("Verify repository row owners and provide committed home proof for open rows before upgrading the repo.");
+    }
     if (status === "hold") {
       if (fact.missingOrigins.length) nextEvidence.push("Collect the missing origin and its named files.");
-      if (fact.repoRows || fact.repoLayoutUnproved) nextEvidence.push("Inspect the original repository layout and resolve its row owners.");
+      if (fact.repoLayoutUnproved) nextEvidence.push("Inspect the original repository layout and resolve its row owners.");
       if (first.scope === "worktree" && (fact.unresolvedSessions.length || fact.fileIssues.includes("child-evidence"))) nextEvidence.push("Collect the original child transcript and ancestry evidence.");
       if (fact.kind !== "present") nextEvidence.push("Collect the named original file without creating a replacement.");
       if (reasons.some(reason => /todo|contribution|version/i.test(reason))) nextEvidence.push("Reconcile each unproved contribution at its home and recollect the evidence.");

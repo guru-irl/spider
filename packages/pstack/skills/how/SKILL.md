@@ -5,18 +5,16 @@ description: "Use for \"how does X work\", code walkthroughs before changing som
 
 # How
 
-Explore the codebase to answer "how does X work?" questions. Produce architectural explanations at the level of a senior engineer onboarding onto a subsystem, enough to build a working mental model, not so much that it reads like annotated source code.
-
-Use `spider run` with `agent: "researcher"`. Give the child `context: "fresh"` and instructions not to edit files.
+Explore the codebase to answer "how does X work?" questions.
 
 If the scope is ambiguous, state your interpretation and explore. The user can redirect.
 
-Give one researcher the question and [explainer brief](references/explainer-prompt.md). Have them trace the code and explain it in one pass. If delegation is unavailable or forbidden, use the same brief inline. Present the explanation with light edits for clarity and conversation context.
+## 1. Explain
 
-## Output format
+Use `spider run` to spawn one read-only researcher (`agent: "researcher"`, `context: "fresh"`) to explore and explain in one pass. Give it the user's question and this brief:
 
-The explanation uses the sections defined in `references/explainer-prompt.md`, dropping any that do not apply: Overview, Key Concepts, How It Works, Where Things Live, Gotchas.
+> You are writing an architectural explanation for a senior engineer. Explore the codebase and write an explanation that a senior engineer unfamiliar with this area could read and walk away with a solid mental model. They should understand the architecture well enough to start working in it confidently. You have read-only access to the codebase.
 
-## Models
+## 2. Present
 
-Use the configured researcher model and thinking level unless the user requests an override. Reserve `agent: "scout"` for cheap lookups that need no analysis. Check assignments with `spider control models`.
+Present the subagent's output. Light edits for clarity or context from the conversation are fine. Do not substantially rewrite it.

@@ -35,8 +35,9 @@ function original(instance: string, row: Record<string, unknown>): Original | un
   return { instance, id, digest: evidenceDigest(row), session, uuid, seq, text: body, created, updated, done };
 }
 
-/** Route one machine at a time. Never union another machine's rows into a home. */
-export function routeRepoRows(files: readonly LegacyInventory[], owners: readonly Owner[], retired: readonly Owner[] = []): { groups: Group[]; impacts: Impact[] } {
+/** Route local originals; remote replicas can only be mapped after cohort replay. */
+export function routeRepoRows(files: readonly LegacyInventory[], owners: readonly Owner[], retired: readonly Owner[] = [],
+  deferred?: Original[]): { groups: Group[]; impacts: Impact[] } {
   const groups = new Map<string, Group>();
   const impacts: Impact[] = [];
   const targets = new Map(files.filter(f => f.scope === "worktree").map(f => [f.file.instance, f]));
@@ -69,6 +70,10 @@ export function routeRepoRows(files: readonly LegacyInventory[], owners: readonl
       if (file.version !== 14 || file.scope === "global") { hold("unsupported older input"); continue; }
       if (retired.some(o => o.instance === instance && o.session === source.session)) continue;
       const matches = owners.filter(o => o.session === source.session && o.machine === file.machine);
+      // A repo-only holder has no local owner. It must not create a local group.
+      if (!matches.length && file.scope === "repo" && deferred) {
+        deferred.push(source); continue;
+      }
       const owner = matches[0];
       const target = owner && targets.get(owner.instance);
       const origin = owner && targets.get(owner.sourceInstance ?? owner.instance);
@@ -464,7 +469,8 @@ function selectedRows(group: Group | undefined): Selected[] {
     .sort((a, b) => order.get(a.uuid)! - order.get(b.uuid)! || a.id - b.id || (a.instance < b.instance ? -1 : 1));
 }
 
-function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], project: string, root: string, groups: Group[]) {
+function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], project: string, root: string, groups: Group[],
+  deferred: Original[], assigned: Set<Original>, rowSets: ReadonlyMap<string, string>) {
   const holders = files.filter(f => f.inventory.storeKey === project);
   const globals = files.filter(f => f.inventory.scope === "global");
   const hub = facts.hub!;
@@ -520,6 +526,17 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
     holder.dispositions = [...holder.dispositions, ...dispositions];
     const result: HomeCut = home === holder ? { ...binding, kind: "home", rows } : { ...binding, kind: "waiting" };
     holder.roots = [...holder.roots, result];
+  }
+  for (const source of deferred) {
+    const origin = byInstance.get(source.instance)!;
+    if (origin.machine === home.machine || !homeRepoRows.has(canonicalScopedJson([origin.inventory.storeKey, source.id, source.digest]))) continue;
+    const homeRepo = unique(files.filter(file => file.machine === home.machine && file.inventory.scope === "repo" &&
+      file.inventory.storeKey === origin.inventory.storeKey), "home repo");
+    if (rowSets.get(origin.inventory.file.instance) !== rowSets.get(homeRepo.inventory.file.instance)) continue;
+    if (assigned.has(source)) throw new Error("Ambiguous repo original home");
+    assigned.add(source);
+    peerRepoSources.push(source);
+    origin.dispositions = [...origin.dispositions, disposition(source, "replica")];
   }
   if (selected && peerRepoSources.length) {
     // The writer pins and delivery checks already bind each repo's stream.
@@ -599,13 +616,16 @@ export function checkedCut(collected: readonly CollectedFile[], facts: ReplayedC
         kind: "retire", reason: canonicalScopedJson([owner.project, owner.root, owner.session, manifest]) }];
     }
   }
-  const groups: Group[] = [];
+  const groups: Group[] = [], deferred: Original[] = [];
   for (const machine of facts.writers) {
-    const routed = routeRepoRows(files.filter(f => f.machine === machine).map(f => f.inventory), facts.owners, retired);
+    const routed = routeRepoRows(files.filter(f => f.machine === machine).map(f => f.inventory), facts.owners, retired,
+      facts.hub ? deferred : undefined);
     if (routed.impacts.length) throw new Error(routed.impacts[0].reason);
     groups.push(...routed.groups);
   }
-  const roots = new Set<string>();
+  const roots = new Set<string>(), assigned = new Set<Original>();
+  const rowSets = new Map(files.filter(file => file.inventory.scope === "repo").map(file => [file.inventory.file.instance,
+    canonicalScopedJson((file.inventory.tables.todos?.rows ?? []).map(evidenceDigest).sort())]));
   for (const owner of facts.owners) {
     const { project, root } = owner;
     const token = canonicalScopedJson([project, root]);
@@ -613,7 +633,7 @@ export function checkedCut(collected: readonly CollectedFile[], facts: ReplayedC
     roots.add(token);
     if (retired.some(o => o.project === project && o.root === root) &&
         !groups.some(g => g.project === project && g.root === root && g.rows.length)) continue;
-    if (facts.hub) roamingRoot(files, facts, pins, project, root, groups);
+    if (facts.hub) roamingRoot(files, facts, pins, project, root, groups, deferred, assigned, rowSets);
     else {
       const target = unique(files.filter(f => f.inventory.file.instance === owner.instance), "native owner");
       const group = groups.find(g => g.instance === owner.instance && g.root === root);
@@ -623,6 +643,12 @@ export function checkedCut(collected: readonly CollectedFile[], facts: ReplayedC
         file.dispositions = [...file.dispositions, disposition(source, "convert")];
       }
     }
+  }
+  // Keep the rest of the cohort usable, but block preflight on an unmatched copy.
+  for (const source of deferred) if (!assigned.has(source)) {
+    const file = unique(files.filter(f => f.inventory.file.instance === source.instance), "repo source");
+    file.dispositions = [...file.dispositions, { instance: source.instance, id: String(source.id), digest: source.digest,
+      kind: "unresolved", reason: "No exact original at a proved home" }];
   }
   for (const file of files) {
     const { inventory } = file;

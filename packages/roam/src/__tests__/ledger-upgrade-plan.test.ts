@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import nodeUrl from "node:url";
@@ -30,6 +30,8 @@ import { wireContextPlan } from "../relocate/context-placement";
 import { createRelocateJournal, incomingMoveAction, json, parseCheckpoint, parseContextCapture, parseContextInstall, parseContextPlan, parsePlacementV1,
   recordFinalizedArrival, recordInstalledSession, recordStartupSpawn, sessionArtifactForMove, startupCaptureDigest, steps, transcriptReadyAction } from "../relocate/journal";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { fenceReplicaForMapping } from "@spider/db-core/roam/apply";
+import { ensureStoreLinkSchema } from "@spider/db-core/roam/schema";
 
 function temporaryRelease(control: string) {
   const pkg = join(control, "package"), entries = join(pkg, "dist", "roam");
@@ -98,6 +100,62 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   const apply = (digest: string) => run("apply", "--manifest", manifest, "--plan", output, "--cohort", cohort, "--confirm", digest);
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
+
+function retiredWorktree(f: ReturnType<typeof roamingInput>) {
+  const local = f.sources[1], directory = join(local.globalRoot, "roam", "stores");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const global = openDb(join(local.globalRoot, "spider.db"), { fileMustExist: true });
+  const pairs: { source: string; target: string }[] = [];
+  try {
+    ensureStoreLinkSchema(global);
+    for (const [source, scope] of [[local.projects[0].path, "worktree"], [local.repos[0].path, "repo"]] as const) {
+      const original = openDb(source, { fileMustExist: true });
+      if (scope === "repo") original.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
+      const { key, stream } = original.prepare("SELECT store_key AS key,stream_id AS stream FROM roam_meta WHERE id=1").get() as { key: string; stream: string };
+      original.close();
+      const target = join(directory, `${createHash("sha256").update(key).digest("hex")}.db`);
+      copyFileSync(source, target);
+      const old = lstatSync(source, { bigint: true }), copy = lstatSync(target, { bigint: true });
+      const targetDb = openDb(target, { fileMustExist: true });
+      try { writeLocal(targetDb, "context-cutover-source", key, { source: { key, file: source, machineId: BOX, streamId: stream,
+        storage: "native", dev: String(old.dev), ino: String(old.ino) }, sha256: "a".repeat(64) }); }
+      finally { targetDb.close(); }
+      const sourceDb = openDb(source, { fileMustExist: true });
+      try { fenceReplicaForMapping(sourceDb, key, { file: target, device: String(copy.dev), inode: String(copy.ino), clearOnCancel: false }); }
+      finally { sourceDb.close(); }
+      global.prepare("INSERT INTO roam_store_links VALUES (?,?,'private',?,?,?,?)")
+        .run(key, target, BOX, stream, String(copy.dev), String(copy.ino));
+      writeLocal(global, "mapping-redirect", key, target);
+      local.additional.push({ path: target, scope });
+      pairs.push({ source, target });
+    }
+    const project = local.projects[0].project, stat = lstatSync(project, { bigint: true });
+    associateFolder(global, { path: project, dev: String(stat.dev), ino: String(stat.ino),
+      worktreeKey: WORK_KEY, repoKey: "repo:fixture-repo" });
+  } finally { global.close(); }
+  for (const pair of pairs) openDb(pair.target, { fileMustExist: true }).close();
+  return pairs[0];
+}
+
+it("retains a proved retired copy as context while confirming and applying its active copy", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f);
+  const { inspection, plan, apply, manifest, output } = fixture("first", f);
+  expect(inspection.impacts.find(item => item.file === source)).toMatchObject({ status: "context", mustStayIntact: true });
+  expect(inspection.verdicts.find(item => item.file === target)).toMatchObject({ candidate: true });
+  const before = readFileSync(source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  expect(files.some(file => file.inventory.file.path === source)).toBe(false);
+  expect(files.some(file => file.inventory.file.path === target)).toBe(true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+  const active = openDb(target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(15); } finally { active.close(); }
+  expect(apply(planned.out).code).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
 
 async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false, legacyEpoch = 1) {
   const f = roamingInput(mode, adopted, legacyEpoch), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";

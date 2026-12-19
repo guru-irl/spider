@@ -1532,30 +1532,46 @@ it("upgrades a repo-only peer only with its owner's committed proof", () => {
   finally { verified.close(); }
 });
 
+// Model a previously issued plan independently of the CLI planning gate.
+function priorPlan(state: ReturnType<typeof fixture>) {
+  const bundle = JSON.parse(readFileSync(state.manifest, "utf8")) as InventoryBundle;
+  const plan = { ...checkedPlan(bundle, releaseDigest(state.pkg), 65536, []), bundleSha256: state.inspection.sha256 };
+  writeFileSync(state.output, canonicalScopedJson(plan), { mode: 0o600 });
+  return evidenceDigest(plan);
+}
+
 it.each(["text", "id", "extra", "done", "uuid", "missing", "extra row"] as const)("refuses a repo-only peer with different %s", problem => {
   const { input, paths } = repoOnlyPeer(problem);
   const peerBefore = openDb(paths[2], { fileMustExist: true });
   const rows = peerBefore.prepare("SELECT * FROM todos ORDER BY id").all();
   peerBefore.close();
-  const { f, plan, apply, run, manifest, output, parts } = fixture("first", input);
-  const planned = plan();
-  expect(planned.code, planned.err).toBe(0);
-  expect(apply(planned.out).code).not.toBe(0);
+  const state = fixture("first", input), { f, apply, run, manifest, output } = state;
+  const digest = priorPlan(state);
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, [])).toThrow(/repo.*(match|original|contribution)/i);
+  for (const source of input.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    expect(apply(digest).code).not.toBe(0);
+  }
   const proofPath = join(f.control, "different-home.json");
-  const exported = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", proofPath);
-  expect(exported.code, exported.err).toBe(0);
-  const proof = JSON.parse(readFileSync(proofPath, "utf8"));
-  const peerInventory = parts[2].content.files.find(file => file.path === paths[2])!.inventory!;
-  expect(proof[0].root.mapping.some((row: { instance: string }) => row.instance === peerInventory.file.instance)).toBe(false);
-  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[2].globalRoot);
-  const refused = run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined",
-    "--confirm", planned.out, "--home-proof", proofPath);
-  expect(refused.code).not.toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[0].globalRoot);
+  expect(run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", proofPath).code).not.toBe(0);
+  expect(existsSync(proofPath)).toBe(false);
+  for (const path of [...f.workFiles, ...paths]) {
+    const db = openDb(path, { fileMustExist: true });
+    try { expect(db.pragma("user_version")).toBe(14); } finally { db.close(); }
+  }
   const peer = openDb(paths[2], { fileMustExist: true });
-  try {
-    expect(peer.pragma("user_version")).toBe(14);
-    expect(peer.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(rows);
-  } finally { peer.close(); }
+  try { expect(peer.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(rows); } finally { peer.close(); }
+});
+
+it.each(["text", "id", "extra", "done", "uuid", "missing", "extra row"] as const)("plan reports unmatched repo-only peer %s before apply", problem => {
+  const { input } = repoOnlyPeer(problem);
+  const { plan, output } = fixture("first", input);
+  const result = plan();
+  expect(result.code).not.toBe(0);
+  expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+  expect(result.err).not.toBe("Ledger migration request refused.");
+  expect(existsSync(output)).toBe(false);
 });
 
 it.each(["stream", "store key"] as const)("refuses a repo-only peer whose %s changes after collection", problem => {
@@ -1697,12 +1713,12 @@ it("refuses a peer repo todo that differs from the home original", () => {
         .run("c".repeat(32), index ? "Different peer" : "Repo original");
     } finally { repo.close(); }
   }
-  const { plan, apply, manifest, output } = fixture("first", input);
-  const planned = plan();
-  expect(planned.code, planned.err).toBe(0);
-  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []))
-    .toThrow("Unexplained worker or repo contribution");
-  expect(apply(planned.out).code).not.toBe(0);
+  const state = fixture("first", input), { apply, manifest, output, plan } = state;
+  const digest = priorPlan(state);
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, []))
+    .toThrow(/repo.*(match|original|contribution)/i);
+  expect(apply(digest).code).not.toBe(0);
+  expect(plan().code).not.toBe(0);
   for (const [index, source] of input.sources.entries()) {
     const repo = openDb(source.repos[0].path, { fileMustExist: true });
     try {
@@ -1723,18 +1739,20 @@ it.each(["row ID", "extra column"] as const)("does not map a peer repo todo with
         .run(index && problem === "row ID" ? 9 : 7, "c".repeat(32), index && problem === "extra column" ? "peer" : "same");
     } finally { repo.close(); }
   }
-  const { f, plan, apply, run, manifest, output, parts } = fixture("first", input);
+  const state = fixture("first", input), { f, plan, apply, manifest, output } = state;
+  const digest = priorPlan(state);
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, [])).toThrow(/repo.*(match|original|contribution)/i);
+  for (const source of input.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    expect(apply(digest).code).not.toBe(0);
+  }
   const planned = plan();
-  expect(planned.code, planned.err).toBe(0);
-  expect(apply(planned.out).code).not.toBe(0);
-  const path = join(f.control, "home-proof.json");
-  const exported = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", path);
-  expect(exported.code, exported.err).toBe(0);
-  const peer = parts[1].content.files.find(file => file.path === input.sources[1].repos[0].path)!.inventory!;
-  expect(() => verifyRepoDisposition(peer, JSON.parse(readFileSync(path, "utf8")))).toThrow(/matching committed home mapping/i);
-  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[1].globalRoot);
-  const refused = run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", planned.out, "--home-proof", path);
-  expect(refused.code).not.toBe(0);
+  expect(planned.code).not.toBe(0);
+  expect(planned.err).toMatch(/repo.*(match|original|contribution)/i);
+  for (const path of f.workFiles) {
+    const home = openDb(path, { fileMustExist: true });
+    try { expect(home.pragma("user_version")).toBe(14); } finally { home.close(); }
+  }
   const repo = openDb(input.sources[1].repos[0].path, { fileMustExist: true });
   try {
     expect(repo.pragma("user_version")).toBe(14);

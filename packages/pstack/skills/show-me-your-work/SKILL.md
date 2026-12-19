@@ -40,6 +40,8 @@ Log decision points and checkpoints, not every action: a fork chosen, a unit com
 
 A run is one agent conversation, including its later turns and any summary of it. A pickup, a replacement agent, or a new chat starts a new run. When a run adds to a log that already has rows, its first row has phase `start`, and so does its first row after another run's `start` row. So a run that comes back to a log in a later turn first reads the log's last rows to see whether another run wrote since. A `start` row names the `ts` range of the rows before it that this run did not write, and its evidence names this run, such as its agent id. Use phase `start` for nothing else.
 
+Call the helper directly or through a shell function. In zsh, a variable containing both the command and its arguments is not split into words.
+
 ## Where it lives
 
 By default the log is a working artifact, not committed. Keep it at `.spider/scratch/decisions.tsv`, or `.spider/scratch/audit/<task-slug>.tsv` when several efforts run at once. `.spider/scratch/` stays out of git.
@@ -47,6 +49,8 @@ By default the log is a working artifact, not committed. Keep it at `.spider/scr
 Commit it only when the work is ambitious enough that a reviewer needs the trail to trust the result. Then copy it into the repository.
 
 ## Rules
+
+- Keep inputs and checks needed by later runs in a durable project location. After a second logged violation of the same rule, build a check and log its result.
 
 - Append-only. A wrong call gets a new row that supersedes it. Never edit or delete history.
 - Prefer evidence produced by committed scripts over hand-made one-offs (the **encode-lessons-in-structure** principle skill).
@@ -71,6 +75,8 @@ Before handing back, spawn a reviewer with `spider run` (`agent: "reviewer"`, `c
 - Gaps the user would otherwise miss on a casual skim.
 
 Every reply for a run that produced a trail ends with an "Attention" section. Lead with the reviewer's model on its own line (`reviewed by <model>`), then list each flag pointing to specific rows or moments. "No flags" is a valid value. The model name is not.
+
+If work continues after a landing, audit the new rows at that point. Reconcile open commitments with the Spider Ledger and update `spider status` before continuing. Follow the project’s review cadence. Name only the reviewer who checked the trail, not a code reviewer. If delegation is forbidden, say that no independent audit ran.
 
 ## Reviewing the trail
 

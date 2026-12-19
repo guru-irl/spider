@@ -36,12 +36,12 @@ Status: **kept** means byte-identical to upstream, **changed** means adapted in 
 | `principle-subtract-before-you-add/SKILL.md` | changed | `user-invocable` dropped. |
 | `principle-test-behavior-not-implementation/SKILL.md` | changed | `user-invocable` dropped. |
 | `principle-type-system-discipline/SKILL.md` | changed | `user-invocable` dropped; pointer to the unshipped TypeScript skill removed. |
-| `show-me-your-work/SKILL.md` | changed | Log lives under `.spider/scratch/`; `log.sh` runs through `spider exec`; transcript audit reads pi's session file instead of another host's transcript directory; cross-model reviewer dispatched with `spider run`; platform-mapping line removed; description names `/skill:show-me-your-work`. Retained from `046341e3`: the status reporter embeds this text, so an update needs its own prompt check. |
+| `show-me-your-work/SKILL.md` | changed | Log lives under `.spider/scratch/`; `log.sh` runs through `spider exec`; transcript audit reads pi's session file instead of another host's transcript directory; cross-model reviewer dispatched with `spider run`; platform-mapping line removed; description names `/skill:show-me-your-work`. |
 | `show-me-your-work/references/decision-log-template.tsv` | kept | |
 | `show-me-your-work/scripts/log.sh` | changed | Re-executes under bash when run by zsh or sh; resolves a relative log path under `<repo root>/.spider/scratch/` and refuses absolute paths outside it and `..` components. Keep the existing ignored directory instead of editing Git excludes. |
 | `teach/SKILL.md` | changed | Platform-mapping lines removed; image generation used "when one is available". |
 | `technical-writing/SKILL.md` | changed | Description names pi's `/skill:technical-writing` command. Refer to run logs without assuming a separate orchestration tool. |
-| `unslop/SKILL.md` | changed | Retained from `046341e3`: the status reporter embeds this text, so an update needs its own prompt check. |
+| `unslop/SKILL.md` | kept | |
 | `why/SKILL.md` | changed | Four evidence categories spider can reach (git and codebase, GitHub issues via `gh`, past sessions and memory via `spider search`, web pages via `spider fetch`) replace connector discovery; unreachable sources become named gaps; dispatch through `spider run`; model roles instead of model ids; platform-mapping lines, model override sheet, and effort-agent section removed. |
 | `why/references/epistemics.md` | changed | Removed upstream at `ef14a979`. Retain the prior confidence guide. |
 | `why/references/investigator-prompt.md` | changed | Removed upstream at `ef14a979`. Playbook comes from `source-playbook.md`; source list and citation kinds match the four categories. |

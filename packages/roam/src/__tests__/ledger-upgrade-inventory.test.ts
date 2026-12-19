@@ -786,6 +786,41 @@ it("inspects a native parent without an invented roaming membership", async () =
   expect(await inspectBundle(manifest)).toEqual(result);
 });
 
+it("inspects both native roots against their shared Git common repo", async () => {
+  const f = nativeInput(true), source = f.sources[0], project = source.projects[0].project;
+  const common = join(project, ".git"), repo = join(common, "spider", "repo.db");
+  mkdirSync(join(common, "spider"), { recursive: true });
+  renameSync(source.repos[0].path, repo);
+  source.repos[0].path = repo;
+  const sibling = join(f.root, "sibling"), work = join(sibling, ".spider", "project.db");
+  mkdirSync(join(sibling, ".spider"), { recursive: true });
+  const replica = createReplica("worktree", HUB);
+  replica.db.prepare("UPDATE roam_meta SET store_key=NULL").run();
+  replica.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('sibling',1,?)").run(HUB);
+  replica.db.prepare("INSERT INTO todos(id,uuid,session_id,seq,text,created_at,done) VALUES (1,?,'sibling',1,'sibling work',1,0)").run("b".repeat(32));
+  replica.db.close();
+  renameSync(join(replica.root, "store.db"), work);
+  source.projects.push({ path: work, project: sibling });
+  const catalog = openDb(join(source.globalRoot, "spider.db"), { fileMustExist: true });
+  try {
+    catalog.prepare("UPDATE projects SET git_common_dir=?,repo_key=? WHERE project_key=?").run(common, common, project);
+    catalog.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?,1,1)")
+      .run(sibling, sibling, common, common, work);
+  } finally { catalog.close(); }
+  const dir = join(f.root, "sessions", "sibling"); mkdirSync(dir);
+  writeFileSync(join(dir, "2026-01-01T00-00-00-000Z_sibling.jsonl"), `${JSON.stringify({ type: "session", version: 3,
+    id: "sibling", timestamp: "2026-01-01T00:00:00.000Z", cwd: sibling })}\n`);
+  const { manifest } = await collectedBundle(f);
+  const inspection = await inspectBundle(manifest);
+  expect(inspection.verdicts).toEqual(expect.arrayContaining([
+    expect.objectContaining({ file: f.workFiles[0], root: "parent", classification: "native", candidate: true }),
+    expect.objectContaining({ file: work, root: "sibling", classification: "native", candidate: true }),
+  ]));
+  expect(inspection.impacts.find(impact => impact.file === repo)!.dependentFiles).toEqual(expect.arrayContaining([
+    { machine: HUB, file: f.workFiles[0] }, { machine: HUB, file: work },
+  ]));
+});
+
 it.each(["root", "nested"] as const)("resolves a null parent child from a %s working directory", async location => {
   const f = nativeInput(true), project = f.sources[0].projects[0].project;
   const cwd = location === "nested" ? join(project, "nested") : project;

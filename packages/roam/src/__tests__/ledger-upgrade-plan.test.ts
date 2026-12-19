@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import nodeUrl from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
@@ -23,7 +23,7 @@ import { arrivalNoteBytes, inspectSession } from "../session-file";
 import { associateFolder, linkVerifiedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { wireContextPlan } from "../relocate/context-placement";
 import { createRelocateJournal, incomingMoveAction, json, parseCheckpoint, parseContextCapture, parseContextInstall, parseContextPlan, parsePlacementV1,
-  recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove, steps, transcriptReadyAction } from "../relocate/journal";
+  recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove, startupCaptureDigest, steps, transcriptReadyAction } from "../relocate/journal";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 
 function temporaryRelease(control: string) {
@@ -40,7 +40,8 @@ function temporaryRelease(control: string) {
 }
 
 function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
-  alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>) => void) {
+  alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
+  privateRegistration = false, skipVerdictAssertions = false) {
   const pkg = temporaryRelease(f.control);
   const cohort = "joined";
   const contents = f.sources.map(source => {
@@ -55,11 +56,13 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
     const listed = f.departures?.some(through => through !== undefined) && source.machine !== HUB ? { ...source, repos: [],
       additional: [{ scope: "repo" as const, path: source.repos[0].path }] } : source;
     const content = collectOffline(listed, { cohort, scratchRoot: f.control });
+    // Isolate the later replay path from the collector's own JSON check.
+    if (bypassJournalJsonErrors) content.errors = content.errors.filter(error => error.code !== "journal-invalid-json");
     expect(content.errors).toEqual([]);
     expect(content.files.flatMap(file => file.errors)).toEqual([]);
     if (listed !== source) {
       expect(content.files.find(file => file.scope === "repo")?.project).toBeNull();
-      expect(content.catalog!.tables.projects!.rows).toHaveLength(0);
+      expect(content.catalog!.tables.projects!.rows).toHaveLength(privateRegistration ? 1 : 0);
     }
     return content;
   });
@@ -71,9 +74,11 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   const manifest = join(f.control, "bundle.json"), output = join(f.control, "plan.json");
   writeFileSync(manifest, canonicalScopedJson(bundle), { mode: 0o600 });
   const inspection = inspectBundleFile(manifest);
-  if (hold) {
-    for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({ candidate: false, unresolved: [hold] });
-  } else expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(candidates);
+  if (!skipVerdictAssertions) {
+    if (hold) {
+      for (const file of f.workFiles) expect(inspection.verdicts.find(v => v.file === file)).toMatchObject({ candidate: false, unresolved: [hold] });
+    } else expect(inspection.verdicts.filter(v => v.candidate), JSON.stringify(inspection.verdicts.flatMap(v => v.unresolved))).toHaveLength(candidates);
+  }
   const local = f.sources[0], global = join(local.globalRoot, "spider.db");
   vi.stubEnv("SPIDER_GLOBAL_ROOT", local.globalRoot);
   const run = (...args: string[]) => {
@@ -86,8 +91,38 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
 
-async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lateSession" | "mixed", problem?: string) {
+async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string) {
   const f = roamingInput(mode), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
+  if (problem?.startsWith("shared")) {
+    const source = f.sources[0], project = source.projects[0].project, common = join(project, ".git");
+    const repoFile = join(common, "spider", "repo.db");
+    mkdirSync(join(common, "spider"), { recursive: true });
+    renameSync(source.repos[0].path, repoFile);
+    source.repos[0].path = repoFile;
+    const sibling = join(f.root, HUB, "sibling"), siblingFile = join(sibling, ".spider", "project.db");
+    mkdirSync(join(sibling, ".spider"), { recursive: true });
+    const second = legacyReplica("worktree", HUB);
+    second.db.prepare("UPDATE roam_meta SET store_key='worktree:fixture-repo:sibling'").run();
+    second.db.close();
+    if (problem === "shared-reversed") {
+      const originalFile = source.projects[0].path;
+      renameSync(originalFile, siblingFile);
+      renameSync(join(second.root, "store.db"), originalFile);
+      source.projects[0] = { path: siblingFile, project: sibling };
+      source.projects.push({ path: originalFile, project });
+      f.workFiles[0] = siblingFile;
+    } else {
+      renameSync(join(second.root, "store.db"), siblingFile);
+      source.projects.push({ path: siblingFile, project: sibling });
+    }
+    const global = openDb(join(source.globalRoot, "spider.db"), { fileMustExist: true });
+    try {
+      global.prepare("UPDATE projects SET git_common_dir=?,repo_key=? WHERE project_key=?").run(common, "fixture-repo", project);
+      global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?,1,1)")
+        .run(sibling, sibling, problem === "shared-wrong-common" ? join(sibling, ".git") : common,
+          problem === "shared-wrong-pair" ? "other-repo" : "fixture-repo", siblingFile);
+    } finally { global.close(); }
+  }
   const historyMachine = mode === "boxMove" ? BOX : HUB;
   const placements = f.sources.map(({ machine, globalRoot, projects, repos }, index) => {
     const project = projects[0].project;
@@ -114,7 +149,7 @@ async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lat
       if (nativeOrigin && !replica) writeLocal(global, "relocate-native-origin", sessionId, nativeOrigin);
       const saved = index && problem === "placement" ? { ...placement, logicalPath: ["elsewhere"] } : placement;
       writeLocal(global, "relocate-managed", sessionId, replica ? undefined : saved);
-      if (mode === "mixed" && !index) {
+      if ((mode === "mixed" || mode === "mixed-runs") && !index) {
         const other = file.replace("_parent.jsonl", "_other.jsonl");
         writeFileSync(other, `${JSON.stringify({ type: "session", version: 3, id: "other", timestamp, cwd })}\n`);
         writeLocal(global, "relocate-managed", "other", { ...placement, sessionId: "other", file: other, nativeOrigin: { machineId: machine, folder, file: other } });
@@ -131,22 +166,32 @@ async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lat
           dev: String(dev), ino: String(ino), streamId });
         return verifyStoreLink(global, key);
       });
-      associateFolder(global, { ...folder, worktreeKey: WORK_KEY, repoKey: "repo:fixture-repo" });
+      associateFolder(global, { ...folder, worktreeKey: WORK_KEY, repoKey: "repo:fixture-repo",
+        ...(!index && problem?.startsWith("shared") ? { gitCommonDir: dirname(dirname(repos[0].path)) } : {}) });
+      if (index && (problem?.startsWith("registered") || problem === "realistic")) {
+        // linkedProject strips the repo: prefix when writable resolution registers this row.
+        const common = problem === "registered-git" ? join(project, ".git") : null;
+        global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?,1,1)")
+          .run(project, project, common, "fixture-repo", projects[0].path);
+      }
       // Close a final writer after read-only link verification to drain WAL sidecars.
       for (const link of links) openDb(link.file, { fileMustExist: true }).close();
       return { placement, links, journal: openJournal(join(globalRoot, "roam", "journal.db")) };
     } finally { global.close(); }
   });
   const journal = createRelocateJournal(placements[0].journal, HUB);
-  const moves = ["v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"];
+  const moves = ["v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "v0-cccccccc-cccc-4ccc-8ccc-cccccccccccc", "v0-dddddddd-dddd-4ddd-8ddd-dddddddddddd"];
   const endpoints = mode === "boxMove" ? placements.slice(1) : placements;
   for (const [index, through] of f.departures!.slice(mode === "boxMove" ? 1 : 0).entries()) {
     if (through === undefined || !index && problem === "boundary") continue;
-    const from = endpoints[index], to = endpoints[1 - index], epoch = 1 + index * 2, startedAt = epoch + 1;
+    const from = endpoints[index % 2], to = endpoints[1 - index % 2], epoch = 1 + index * 2, startedAt = epoch + 1;
     const source = { sessionId, state: "running", machineId: from.placement.machineId, epoch, destination: null,
-      updatedAt: index ? 2 : 1, moveId: moves[index - 1] ?? null };
+      updatedAt: (!index && (problem === "initial-zero" || problem === "realistic")) || (index && problem === "later-zero") ? 0 :
+        !index && problem === "initial-mismatch" ? 9 : index ? index * 2 : 1, moveId: moves[index - 1] ?? null };
+    const startup = problem === "realistic" && from.placement.machineId === HUB;
     const plan = parseContextPlan({ version: 1, moveId: moves[index], source, startedAt,
-      sourcePlacement: from.placement, destinationPlacement: to.placement });
+      sourcePlacement: from.placement, destinationPlacement: to.placement, ...(startup ? { startupRows: 2 } : {}) });
     const moveId = plan.moveId, artifactId = sessionArtifactForMove(moveId);
     const sourceCuts = from.links.map(({ key, machineId, streamId }, i) => ({ key, sender: machineId, streamId, through: i ? 0 : through }));
     if (problem === "beyond head") sourceCuts[0].through += 1000;
@@ -155,14 +200,22 @@ async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lat
     const transcriptArtifact = await stageArtifact(session.file, "session", DEFAULT_LIMITS, { root: join(f.root, "stage"), artifactId });
     const captured = parseContextCapture({ session: { ...session, artifactId }, transcriptArtifact, sourceCuts }, plan);
     await journal.save(parseCheckpoint({ version: 1, plan, completed: steps.slice(0, 1), captured: null, installed: null,
-      terminal: null, result: null, destinationCuts: [] }));
+      terminal: null, result: null, destinationCuts: [] }), problem === "timing" || problem === "realistic" ?
+        { step: steps[0], startedAt: 1, endedAt: 2, elapsedMs: 1234.5678 } : undefined);
     for (const endpoint of [from, to]) {
       const localPlan = endpoint === placements[0] ? plan : wireContextPlan(plan);
       endpoint.journal.begin({ id: moveId, machineId: HUB, expectedEpoch: epoch, kind: "relocate-v0", args: json({ plan: localPlan }) });
       endpoint.journal.record(moveId, endpoint === from ? "relocate-context-source" : incomingMoveAction,
         json({ plan: localPlan, links: endpoint.links }));
     }
+    if (mode === "undone" && problem === "early") {
+      const restored = { ...source, epoch: epoch + 2, moveId, updatedAt: startedAt };
+      await journal.save(parseCheckpoint({ version: 1, plan, completed: steps.slice(0, 2), captured: null, installed: null,
+        terminal: "fixture", result: { disposition: "undone", home: restored, moveId, placement: from.placement, terminal: "fixture" }, destinationCuts: [] }));
+      continue;
+    }
     if (problem !== "capture") from.journal.record(moveId, "relocate-capture", json({ captured }));
+    if (problem === "metadata") from.journal.record(moveId, "diagnostic", json({ duration: 0.125 }));
     if (problem === "role") to.journal.record(moveId, "relocate-context-source", json({ plan: wireContextPlan(plan), links: from.links }));
     if (problem === "unmatched") {
       const extra = { ...wireContextPlan(plan), moveId: moves[1] };
@@ -172,22 +225,166 @@ async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lat
     const home = { ...source, machineId: to.placement.machineId, epoch: epoch + 2, moveId, updatedAt: startedAt };
     const note = { timestamp, text: "Arrived", epoch: home.epoch };
     const installed = { placement: to.placement, session: { ...await inspectSession(to.placement.file, sessionId), artifactId: moveId },
-      proof: { sessionId, originMachine: historyMachine, stores: to.links.map((link, i) => ({ ...link, cursor: sourceCuts[i] })) },
+      proof: { sessionId, originMachine: historyMachine, ...(startup ? { stores: to.links,
+        startupRows: { capture: startupCaptureDigest(captured), digests: ["a".repeat(64), "b".repeat(64)], cuts: sourceCuts } } :
+        { stores: to.links.map((link, i) => ({ ...link, cursor: sourceCuts[i] })) }) },
       arrival: { ...note, bytes: arrivalNoteBytes({ ...note, sessionId, moveId, leaf: session.leaf }) } };
     if (problem === "installed stream") installed.proof.stores[0].streamId = from.links[0].streamId;
     const receipt = parseContextInstall(installed, plan, captured, captured.sourceCuts);
-    to.journal.record(moveId, transcriptReadyAction, json({ session: installed.session }));
+    to.journal.record(moveId, transcriptReadyAction, json({ session: installed.session,
+      ...(startup ? { capture: startupCaptureDigest(captured), cuts: sourceCuts } : {}) }));
     recordInstalledSession(to.journal, moveId, receipt);
-    if (problem !== "finalize") recordFinalizedArrival(to.journal, plan, receipt);
+    if (problem === "retry" || problem === "retry-conflict") {
+      const retried = structuredClone(receipt);
+      if (problem === "retry-conflict") retried.session.sha256 = "f".repeat(64);
+      recordInstalledSession(to.journal, moveId, retried);
+    }
+    if (problem !== "finalize" && mode !== "undone") recordFinalizedArrival(to.journal, plan, receipt);
+    if (problem === "retry-after") recordInstalledSession(to.journal, moveId, receipt);
     const result = { disposition: "relocated", home, moveId, placement: to.placement, terminal: "fixture" };
     const destinationCuts = structuredClone(sourceCuts);
     if (problem === "different cuts") destinationCuts[0].through--;
     const undone = { ...result, disposition: "undone", home: { ...home, machineId: from.placement.machineId }, placement: from.placement };
-    await journal.save(parseCheckpoint({ version: 1, plan, completed: problem === "no commit" ? steps.slice(0, 6) : steps,
-      captured, installed, terminal: "fixture", result: problem === "incomplete" ? null : problem === "undo" ? undone : result, destinationCuts }));
+    await journal.save(parseCheckpoint({ version: 1, plan, completed: problem === "no commit" || mode === "undone" ? steps.slice(0, 6) : steps,
+      captured, installed, terminal: "fixture", result: problem === "incomplete" ? null : problem === "undo" || mode === "undone" ? undone : result, destinationCuts }));
+  }
+  if (problem === "metadata") {
+    placements[0].journal.begin({ id: "metrics", machineId: HUB, expectedEpoch: null, kind: "metrics", args: {} });
+    placements[0].journal.record("metrics", "done", { duration: 0.125 });
   }
   return f;
 }
+
+it("collects a checkpoint saved with fractional elapsed time", async () => {
+  const f = await movedInput("returned", "timing"), hub = f.sources[0];
+  const content = collectOffline(hub, { cohort: "joined", scratchRoot: f.control });
+  const row = content.journal!.tables.roam_operation_actions!.rows.find(action => action.action === "relocate-checkpoint")!;
+  expect(JSON.parse(row.result_json as string).timing).toEqual({ step: steps[0], startedAt: 1, endedAt: 2, elapsedMs: 1234.5678 });
+  expect(content.errors.filter(error => error.code === "journal-invalid-json")).toEqual([]);
+});
+
+it("inspects and confirms a move with fractional checkpoint timing", async () => {
+  const f = await movedInput("returned", "timing");
+  const { plan, apply } = fixture("first", f, undefined, f.sources.length, undefined, true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("converts a first hub-to-box move and return with deployed journal shapes", async () => {
+  const f = await movedInput("returned", "realistic");
+  const { plan, apply, parts } = fixture("first", f, undefined, f.sources.length, undefined, false, true);
+  const installed = (machine: string, id: string) => {
+    const row = parts.find(part => part.content.machine === machine)!.content.journal!.tables.roam_operation_actions!.rows
+      .find(row => row.operation_id === id && row.action === "relocate-installed")!;
+    return JSON.parse(row.result_json as string).installed.proof;
+  };
+  const outbound = installed(BOX, "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  const returning = installed(HUB, "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+  expect(outbound.startupRows).toMatchObject({ capture: expect.any(String), cuts: expect.any(Array) });
+  expect(outbound.stores.every((store: object) => !("cursor" in store))).toBe(true);
+  expect(returning.startupRows).toBeUndefined();
+  expect(returning.stores.every((store: object) => "cursor" in store)).toBe(true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const source of f.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+  }
+});
+
+it("accepts finite fractional metadata in journal actions and completed operations", async () => {
+  const f = await movedInput("returned", "metadata");
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it.each(["registered", "registered-git"])("accepts the %s private project produced by writable resolution", async problem => {
+  const f = await movedInput("returned", problem);
+  const { plan, apply } = fixture("first", f, undefined, f.sources.length, undefined, false, true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("collects a native linked worktree and registered sibling sharing one Git repo", async () => {
+  const f = await movedInput("returned", "shared"), source = f.sources[0];
+  const content = collectOffline(source, { cohort: "joined", scratchRoot: f.control });
+  const repos = content.files.filter(file => file.scope === "repo");
+  expect(content.catalog!.tables.projects!.rows).toHaveLength(2);
+  expect(content.catalog!.tables.roam_folder_associations!.rows).toHaveLength(1);
+  expect(content.files.filter(file => file.scope === "worktree")).toHaveLength(2);
+  expect(repos).toHaveLength(1);
+  expect(repos[0].path).toBe(source.repos[0].path);
+  expect(content.errors).toEqual([]);
+  expect(content.files.flatMap(file => file.errors)).toEqual([]);
+  const { inspection } = fixture("first", f);
+  expect(inspection.verdicts.filter(verdict => verdict.candidate)).toHaveLength(2);
+});
+
+it("inspects a linked sibling whose shared repo is declared by the other worktree", async () => {
+  const f = await movedInput("returned", "shared-reversed");
+  const { inspection, parts } = fixture("first", f);
+  const hub = parts.find(part => part.content.machine === HUB)!.content;
+  const repo = hub.files.find(file => file.scope === "repo")!;
+  expect(repo.project).not.toBe(f.sources[0].projects[0].project);
+  expect(inspection.verdicts.filter(verdict => verdict.root === "parent").every(verdict => verdict.candidate)).toBe(true);
+});
+
+it.each(["shared-wrong-common", "shared-wrong-pair"])("holds a sibling registration with %s", async problem => {
+  const f = await movedInput("returned", problem), source = f.sources[0];
+  const content = collectOffline(source, { cohort: "joined", scratchRoot: f.control });
+  expect(content.files.some(file => file.errors.length > 0)).toBe(true);
+});
+
+it("holds a registered path that is neither native nor linked", async () => {
+  const f = await movedInput("returned", "registered-git"), source = f.sources[1];
+  const unrelated = join(source.projects[0].project, "unknown.db");
+  const db = openDb(join(source.globalRoot, "spider.db"), { fileMustExist: true });
+  try { db.prepare("UPDATE projects SET db_path=?").run(unrelated); } finally { db.close(); }
+  const content = collectOffline({ ...source, repos: [], additional: [{ scope: "repo", path: source.repos[0].path }] },
+    { cohort: "joined", scratchRoot: f.control });
+  expect(content.files.find(file => file.path === unrelated)?.errors.map(error => error.code)).toContain("repo-location-unproved");
+  expect(content.files.some(file => file.path === join(source.projects[0].project, ".git", "spider", "repo.db"))).toBe(false);
+});
+
+it("accepts the zero timestamp saved by first-home preflight", async () => {
+  const f = await movedInput("returned", "initial-zero");
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it.each(["later-zero", "initial-mismatch"])("holds a %s home timestamp", async problem => {
+  expect(fixture("first", await movedInput("returned", problem), "Move cut disagrees with history").plan().code).not.toBe(0);
+});
+
+it("accepts an identical retried install before finalization", async () => {
+  const f = await movedInput("returned", "retry");
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it.each(["retry-conflict", "retry-after"])("holds an invalid install sequence: %s", async problem => {
+  expect(fixture("first", await movedInput("returned", problem), "Unproved move arrival").plan().code).not.toBe(0);
+});
 
 it.each(["moved", "returned", "mixed", "boxMove"] as const)("converts only at the current home after a %s session", async mode => {
   const f = await movedInput(mode), index = mode === "returned" ? 0 : mode === "boxMove" ? 2 : 1;
@@ -223,8 +420,8 @@ it.each([
   ["freeze", "Conflicting frozen membership"],
   ["different cuts", "Conflicting move checkpoint"], ["beyond head", "Move cut disagrees with history"],
   ["swapped stream", "Unbound participant store"], ["installed stream", "Unproved move arrival"],
-  ["no commit", "Conflicting move checkpoint"], ["undo", "Conflicting move checkpoint"], ["placement", "Move placement disagrees"],
-  ["unmatched", "Unmatched participant operation"], ["role", "Conflicting move participant role"],
+  ["no commit", "Conflicting move checkpoint"], ["undo", "Conflicting move participant role"], ["placement", "Move placement disagrees"],
+  ["unmatched", "Hub move record missing or pruned"], ["role", "Conflicting move participant role"],
   ["finalize", "Unproved move arrival"], ["outside", "Move placement disagrees"],
   ["receipt", "Incomplete move delivery"], ["gap", "Missing legacy stream"],
   ["clock", "Writer clock disagrees"], ["head clock", "Writer clock disagrees"],
@@ -244,7 +441,9 @@ it.each([
     try { expect(db.prepare(problem === "gap" ? "DELETE FROM roam_changes WHERE seq=2" : "DELETE FROM roam_receipts WHERE through_seq=3").run().changes).toBe(1); }
     finally { db.close(); }
   }
-  expect(fixture("first", f, reason).plan().code).not.toBe(0);
+  const input = fixture("first", f, reason);
+  if (problem === "unmatched") expect(input.inspection.verdicts.filter(v => v.root === "parent").every(v => v.reasons.length === 0)).toBe(true);
+  expect(input.plan().code).not.toBe(0);
 });
 
 it.each(["digest", "result"] as const)("rejects a hub %s inconsistent with the checkpoint", async problem => {
@@ -264,6 +463,140 @@ it.each(["digest", "result"] as const)("rejects a hub %s inconsistent with the c
   expect(input.plan().code).not.toBe(0);
 });
 
+it.each(["mixed", "mixed-runs"] as const)("holds only the root whose hub move record was pruned: %s", async mode => {
+  const f = await movedInput(mode), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const { inspection, plan } = fixture("first", f, undefined, 0, (_box, hub) => {
+    for (const table of ["roam_operations", "roam_operation_actions"]) {
+      const rows = hub.journal!.tables[table]!.rows;
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
+    }
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  const other = inspection.verdicts.filter(v => v.root === "other");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => !v.candidate && v.unresolved.includes("Hub move record missing or pruned"))).toBe(true);
+  expect(other.length).toBeGreaterThan(0);
+  expect(other.every(v => v.candidate && !v.unresolved.includes("Unmatched participant operation")), JSON.stringify(other)).toBe(true);
+  expect(plan().code).not.toBe(0);
+});
+
+it("does not isolate a pruned root when its live row names another owner", async () => {
+  const f = await movedInput("mixed-runs"), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const { inspection } = fixture("first", f, undefined, 0, (_box, hub) => {
+    for (const table of ["roam_operations", "roam_operation_actions"]) {
+      const rows = hub.journal!.tables[table]!.rows;
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
+    }
+    const inventory = hub.files.find(file => file.path === f.workFiles[0])!.inventory!;
+    inventory.tables.run_events!.rows[0].session_id = "other";
+    const { digest: _digest, ...body } = inventory;
+    inventory.digest = evidenceDigest(body);
+  }, false, false, true);
+  const other = inspection.verdicts.filter(v => v.root === "other");
+  expect(other.length).toBeGreaterThan(0);
+  expect(other.every(v => !v.candidate)).toBe(true);
+});
+
+it("holds the cohort when a pruned participant cannot identify its root", async () => {
+  const f = await movedInput("mixed"), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const { inspection } = fixture("first", f, undefined, 0, (box, hub) => {
+    for (const table of ["roam_operations", "roam_operation_actions"]) {
+      const rows = hub.journal!.tables[table]!.rows;
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
+    }
+    box.journal!.tables.roam_operation_actions!.rows.find(row => row.operation_id === id && row.action === incomingMoveAction)!.result_json = '{"plan":null}';
+  }, false, false, true);
+  const other = inspection.verdicts.filter(v => v.root === "other");
+  expect(other.length).toBeGreaterThan(0);
+  expect(other.every(v => !v.candidate && v.unresolved.includes("Unidentified participant operation"))).toBe(true);
+});
+
+it("accepts a participant's own earlier arrival marker on a second visit", async () => {
+  const f = await movedInput("revisit"), box = openDb(f.workFiles[1], { fileMustExist: true });
+  try { expect(box.prepare("SELECT epoch,state,move_id FROM roam_sessions WHERE session_id='parent'").get()).toEqual({
+    epoch: 7, state: "active", move_id: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }); }
+  finally { box.close(); }
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const index of [1, 0]) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[index].globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+  }
+});
+
+it("accepts the earlier arrival marker after the revisited participant freezes again", async () => {
+  const f = await movedInput("revisit-return"), box = openDb(f.workFiles[1], { fileMustExist: true });
+  try { expect(box.prepare("SELECT epoch,state,move_id FROM roam_sessions WHERE session_id='parent'").get()).toEqual({
+    epoch: 7, state: "frozen", move_id: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }); }
+  finally { box.close(); }
+  const { plan, apply } = fixture("first", f);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("rejects an earlier move that was not this participant's arrival", async () => {
+  const f = await movedInput("revisit"), box = openDb(f.workFiles[1], { fileMustExist: true });
+  try { box.prepare("UPDATE roam_sessions SET move_id=? WHERE session_id='parent'")
+    .run("v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"); }
+  finally { box.close(); }
+  expect(fixture("first", f, "Conflicting active membership").plan().code).not.toBe(0);
+});
+
+it("accepts a proven undone move and keeps the original machine as home", async () => {
+  const f = await movedInput("undone");
+  const { plan, apply, parts } = fixture("first", f);
+  const box = parts.find(part => part.content.machine === BOX)!.content.journal!.tables.roam_operations!.rows;
+  expect(box).toEqual([expect.objectContaining({ result_json: null, completed_at: null })]);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  for (const source of f.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    const applied = apply(planned.out);
+    expect(applied.code, applied.err).toBe(0);
+  }
+  const db = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(db.prepare("SELECT goal FROM ledger_work").all()).toEqual([{ goal: "After undo" }]); }
+  finally { db.close(); }
+});
+
+it("holds an undo without a recorded frozen boundary", async () => {
+  expect(fixture("first", await movedInput("undone", "early"), "Missing undo boundary").plan().code).not.toBe(0);
+});
+
+it("holds an undone move with an unbound participant operation", async () => {
+  const f = await movedInput("undone");
+  const { inspection, plan } = fixture("first", f, undefined, 0, box => {
+    box.journal!.tables.roam_operations!.rows[0].digest = "0".repeat(64);
+  }, false, false, true);
+  expect(inspection.verdicts.filter(v => v.root === "parent").every(v => !v.candidate)).toBe(true);
+  expect(plan().code).not.toBe(0);
+});
+
+it.each(["role", "missing authorization", "missing install", "missing participant", "finalized"] as const)("holds an undone move with %s evidence", async problem => {
+  const f = await movedInput("undone");
+  const { inspection, plan } = fixture("first", f, undefined, 0, box => {
+    const rows = box.journal!.tables.roam_operation_actions!.rows;
+    const incoming = rows.find(row => row.action === incomingMoveAction)!;
+    if (problem === "role") incoming.action = "relocate-context-source";
+    else if (problem === "missing authorization") rows.splice(rows.indexOf(incoming), 1);
+    else if (problem === "missing install") rows.splice(rows.findIndex(row => row.action === "relocate-installed"), 1);
+    else if (problem === "missing participant") { rows.length = 0; box.journal!.tables.roam_operations!.rows.length = 0; }
+    else rows.push({ operation_id: incoming.operation_id, seq: Math.max(...rows.map(row => Number(row.seq))) + 1,
+      action: "relocate-arrival-finalized", result_json: "{}" });
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => !v.candidate)).toBe(true);
+  expect(plan().code).not.toBe(0);
+});
+
 it("rejects a home chain that undoes the move instead of arriving", async () => {
   const { parts } = fixture("first", await movedInput("moved"));
   const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
@@ -273,12 +606,32 @@ it("rejects a home chain that undoes the move instead of arriving", async () => 
     .toThrow("Unproved move transition");
 });
 
+it.each(["running epoch", "session origin", "duplicate sequence"] as const)("rejects a changed %s in move evidence", async problem => {
+  const { parts } = fixture("first", await movedInput("returned"));
+  const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
+  const stores = parts.map(part => part.content.files.find(file => file.scope === "worktree")!.inventory!);
+  if (problem === "running epoch") chain[0].body!.epoch = 2;
+  if (problem === "session origin") stores[0].tables.sessions!.rows.find(row => row.id === "parent")!.origin_machine = BOX;
+  if (problem === "duplicate sequence") {
+    const rows = parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.operation_id === "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    rows[1].seq = rows[0].seq;
+  }
+  const reason = problem === "running epoch" ? "Unproved running epoch" : problem === "session origin" ? "Moved session origin disagrees" : "Invalid move journal";
+  expect(() => proveMovedHistory(HUB, "parent", WORK_KEY, chain, stores, readDepartures(parts.map(part => part.content), new Set()))).toThrow(reason);
+});
+
 // Exercise the apply proof independently: neither inspectBundleFile nor a pending-operation
 // check can make this assertion pass in place of checkedCut's own departure replay.
-it.each(["returned", "late", "lateSession", "missing reader"] as const)("replays the move interval at confirmation: %s", async mode => {
+it.each(["returned", "timing", "late", "lateSession", "missing reader"] as const)("replays the move interval at confirmation: %s", async mode => {
   const stale = mode === "late" || mode === "lateSession";
-  const f = await movedInput(mode === "missing reader" ? "returned" : mode);
+  const f = await movedInput(mode === "missing reader" || mode === "timing" ? "returned" : mode);
   const { parts } = fixture("first", f, stale ? "Write outside frozen move interval" : undefined);
+  if (mode === "timing") {
+    for (const row of parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.action === "relocate-checkpoint")) {
+      row.result_json = JSON.stringify({ ...JSON.parse(row.result_json as string),
+        timing: { step: steps[0], startedAt: 1, endedAt: 2, elapsedMs: 1234.5678 } });
+    }
+  }
   const files = parts.flatMap(({ content }) => content.files.map(file => ({ machine: content.machine,
     globalRoot: content.sources.globalRoot, inventory: file.inventory! })));
   const generation = evidenceDigest(parts.map(part => part.content.configuration)), writers = parts.map(part => part.content.machine);
@@ -290,9 +643,25 @@ it.each(["returned", "late", "lateSession", "missing reader"] as const)("replays
     pins: files.map(({ machine, inventory }) => ({ machine, key: inventory.storeKey!, instance: inventory.file.instance, stream: inventory.stream! })),
     readDeparture: mode === "missing reader" ? undefined : readDepartures(parts.map(p => p.content), new Set()) };
   const confirm = () => checkedCut(files, facts, evidenceDigest(parts), []);
-  if (mode === "returned") expect(confirm().flatMap(file => file.roots.map(root => root.kind)).sort()).toEqual(["home", "waiting"]);
+  if (mode === "returned" || mode === "timing") expect(confirm().flatMap(file => file.roots.map(root => root.kind)).sort()).toEqual(["home", "waiting"]);
   else expect(confirm).toThrow(stale ? "Write outside frozen move interval" : "Missing move checkpoint");
 });
+
+it.each(["rounded epoch", "rounded cut", "unsafe epoch", "duplicate key"] as const)(
+  "rejects %s in move journal proof", async problem => {
+    const { parts } = fixture("first", await movedInput("returned"));
+    const id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const rows = parts[0].content.journal!.tables.roam_operation_actions!.rows.filter(row => row.operation_id === id && row.action === "relocate-checkpoint");
+    const row = problem === "rounded cut" ? rows.at(-1)! : rows[0];
+    const original = row.result_json as string;
+    const mutated = problem === "rounded cut" ? original.replace(/"through":(\d+)/, '"through":$1.00000000000000001') :
+      problem === "duplicate key" ? original.replace('"checkpoint":', '"checkpoint":null,"\\u0063heckpoint":') :
+      original.replace('"epoch":1', problem === "unsafe epoch" ? '"epoch":9007199254740991.1' : '"epoch":1.00000000000000001');
+    expect(mutated).not.toBe(original);
+    row.result_json = mutated;
+    const read = readDepartures(parts.map(part => part.content), new Set());
+    expect(() => read(HUB, "parent", WORK_KEY, id)).toThrow(problem === "duplicate key" ? "Duplicate roaming JSON key" : "Invalid roaming integer literal");
+  });
 
 it.each([
   ["boxMove", 0, "epoch=2", "Conflicting replica membership"],
@@ -346,16 +715,22 @@ it("holds a hub result without its final done action", async () => {
 
 it.each([
   ["operation", "Unbound move operation"], ["digest", "Unbound move operation"],
-  ["incoming", "Unbound participant plan"], ["install", "Unproved move arrival"],
+  ["incoming", "Unbound participant plan"], ["full plan", "Unbound participant plan"], ["install", "Unproved move arrival"],
   ["hub action", "Conflicting move participant role"],
 ] as const)("holds a participant with missing or contradictory %s evidence", async (problem, reason) => {
   const f = await movedInput("moved");
-  const input = fixture("first", f, reason, 0, part => {
+  const input = fixture("first", f, reason, 0, (part, hub) => {
     const tables = part.journal!.tables, operations = tables.roam_operations!.rows, actions = tables.roam_operation_actions!.rows;
     switch (problem) {
       case "operation": operations.length = 0; break;
       case "digest": operations[0].digest = "0".repeat(64); break;
       case "incoming": actions.splice(actions.findIndex(row => row.action === incomingMoveAction), 1); break;
+      case "full plan": {
+        const row = actions.find(row => row.action === incomingMoveAction)!;
+        const checkpoint = hub.journal!.tables.roam_operation_actions!.rows.find(row => row.action === "relocate-checkpoint")!;
+        row.result_json = JSON.stringify({ ...JSON.parse(row.result_json as string), plan: JSON.parse(checkpoint.result_json as string).checkpoint.plan });
+        break;
+      }
       case "install": actions.splice(actions.findIndex(row => row.action === "relocate-installed"), 1); break;
       case "hub action": actions.find(row => row.action === transcriptReadyAction)!.action = "done"; break;
     }
@@ -363,7 +738,7 @@ it.each([
   expect(input.plan().code).not.toBe(0);
 });
 
-it.each(["machine", "identity", "stream", "pair", "missing", "folder", "key"] as const)(
+it.each(["machine", "identity", "stream", "pair", "missing", "folder", "key", "storage"] as const)(
   "rejects a changed private %s proof during replay", async problem => {
     const f = await movedInput("moved");
     const input = fixture("first", f, "Unproved private store pair", 0, part => {
@@ -377,6 +752,7 @@ it.each(["machine", "identity", "stream", "pair", "missing", "folder", "key"] as
         case "missing": tables.roam_folder_associations!.rows.length = 0; break;
         case "folder": folder.ino = "0"; break;
         case "key": repo.store_key = "repo:other"; break;
+        case "storage": repo.storage = "native"; break;
       }
     });
     expect(input.plan().code).not.toBe(0);

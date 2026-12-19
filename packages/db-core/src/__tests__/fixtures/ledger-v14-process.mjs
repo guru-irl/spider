@@ -7,9 +7,9 @@ import { verifyV14Archive } from "./v14-archive.ts";
 
 const [archive, caseRoot, mode, delivery] = process.argv.slice(2);
 verifyV14Archive(archive, "LEDGER_V14_SOURCE", 118, "6ed992e61792ff2b1f534ef02f0d069122d3db34e6d19ef95a9c9ff900f4d89c");
-const returning = ["returned", "late", "lateSession"].includes(mode);
+const returning = ["returned", "revisit", "revisit-return", "late", "lateSession"].includes(mode);
 const betweenBoxes = mode === "boxMove";
-const moving = betweenBoxes || returning || mode === "moved" || mode === "mixed";
+const moving = betweenBoxes || returning || mode === "moved" || mode === "mixed-runs" || mode === "mixed" || mode === "undone";
 if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && mode !== "globalOnly" && mode !== "repoOnly") throw new Error(`Unknown fixture mode: ${mode}`);
 if (!caseRoot || !isAbsolute(caseRoot)) throw new Error("An absolute case root is required");
 if (mode === "probe") {
@@ -113,7 +113,8 @@ if (mode === "probe") {
         if (betweenBoxes) extra = make(third);
         const first = betweenBoxes ? box : hub, second = betweenBoxes ? third : box;
         const a = betweenBoxes ? target : source, b = betweenBoxes ? extra : target;
-        const out = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", back = "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        const out = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", back = "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          again = "v0-cccccccc-cccc-4ccc-8ccc-cccccccccccc", final = "v0-dddddddd-dddd-4ddd-8ddd-dddddddddddd";
         const sync = async (machineId, epoch, moveId) => {
           const home = sessionId => ({ sessionId, epoch, machineId, moveId, updatedAt: Math.max(1, epoch - 1) });
           for (const spoke of [target, extra].filter(Boolean)) await send(spoke, source, home);
@@ -128,9 +129,14 @@ if (mode === "probe") {
             source.prepare("UPDATE session_homes SET epoch=?, updated_at=?, state='moving',move_id=?, destination=?").run(epoch, epoch, id, destination);
             source.prepare("UPDATE session_homes SET epoch=?, state='running', machine_id=?, destination=NULL").run(epoch + 1, destination);
           };
-          move(2, out, second);
+          if (mode === "undone") {
+            source.prepare("UPDATE session_homes SET epoch=2,updated_at=2,state='moving',move_id=?,destination=?").run(out, second);
+            source.prepare("UPDATE session_homes SET epoch=3,state='running',machine_id=?,destination=NULL").run(first);
+          } else move(2, out, second);
           if (returning) move(4, back, first);
-          if (mode === "mixed") source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES ('other',?,1,1,'running')").run(hub);
+          if (mode === "revisit" || mode === "revisit-return") move(6, again, second);
+          if (mode === "revisit-return") move(8, final, first);
+          if (mode === "mixed" || mode === "mixed-runs") source.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES ('other',?,1,1,'running')").run(hub);
           await sync(first, 1, null);
           continue;
         }
@@ -139,7 +145,9 @@ if (mode === "probe") {
         const seed = (db, epoch, id = "parent") => assert.equal(seedSession(db, id, epoch, storeKey, 65536).complete, true);
         const freeze = (db, machine, epoch) => {
           assert.equal(db.prepare("UPDATE roam_sessions SET state='frozen' WHERE session_id='parent' AND epoch=? AND state='active'").run(epoch).changes, 1);
-          files.find(file => file.mode === kind && file.machineId === machine).through = db.prepare("SELECT max(seq) FROM roam_changes").pluck().get();
+          const entry = files.find(file => file.mode === kind && file.machineId === machine);
+          entry.through = db.prepare("SELECT max(seq) FROM roam_changes").pluck().get();
+          (entry.throughs ??= []).push(entry.through);
         };
         const activate = (db, epoch) => {
           db.prepare(`INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('parent',?,'active')
@@ -150,11 +158,20 @@ if (mode === "probe") {
         seed(a, 1);
         a.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,'parent',1,'A',1,0),(?,'parent',2,'B',2,0)")
           .run("a".repeat(32), "b".repeat(32));
+        if (mode === "mixed-runs") {
+          a.prepare("INSERT INTO run_events(uuid,session_id,ts,type) VALUES ('event-parent','parent',1,'progress')").run();
+        }
         a.exec("INSERT INTO todos_fts(todos_fts) VALUES ('rebuild')");
         await sync(first, 1, null);
         a.prepare("UPDATE todos SET done=1,updated_at=3 WHERE seq=1").run();
         freeze(a, first, 1);
         await sync(first, 1, null);
+        if (mode === "undone") {
+          activate(a, 3);
+          a.prepare("UPDATE todos SET text='After undo',updated_at=5 WHERE seq=2").run();
+          await sync(first, 3, out);
+          continue;
+        }
         activate(b, 3);
         b.prepare("UPDATE roam_sessions SET epoch=3,state='active',move_id=?,freeze_seq=NULL WHERE session_id='parent'").run(out);
         b.prepare("UPDATE todos SET text='From second home',updated_at=5 WHERE seq=2").run();
@@ -164,13 +181,27 @@ if (mode === "probe") {
           freeze(b, second, 3);
           activate(a, 5);
           // Deliberately deliver a stale first-epoch change after the return in the negative controls.
-          if (mode !== "returned") a.prepare("UPDATE roam_sessions SET epoch=1 WHERE session_id='parent'").run();
+          if (mode !== "returned" && mode !== "revisit" && mode !== "revisit-return") a.prepare("UPDATE roam_sessions SET epoch=1 WHERE session_id='parent'").run();
           if (mode === "lateSession") a.prepare("UPDATE sessions SET name='stale' WHERE id='parent'").run();
           else a.prepare("UPDATE todos SET done=?,updated_at=6 WHERE seq=2").run(Number(mode === "late"));
           a.prepare("UPDATE roam_sessions SET epoch=5 WHERE session_id='parent'").run();
           await sync(first, 5, back);
         }
-        if (mode === "mixed") {
+        if (mode === "revisit" || mode === "revisit-return") {
+          freeze(a, first, 5);
+          await sync(first, 5, back);
+          activate(b, 7); // v14 activation keeps the earlier arrival marker on conflict.
+          b.prepare("UPDATE todos SET text='On revisit',updated_at=7 WHERE seq=2").run();
+          await sync(second, 7, again);
+          if (mode === "revisit-return") {
+            freeze(b, second, 7);
+            await sync(second, 7, again);
+            activate(a, 9);
+            a.prepare("UPDATE todos SET text='After revisit',updated_at=8 WHERE seq=2").run();
+            await sync(first, 9, final);
+          }
+        }
+        if (mode === "mixed" || mode === "mixed-runs") {
           a.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('other',1,?)").run(hub);
           seed(a, 1, "other");
           a.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,'other',1,'Separate task',6,0)").run("f".repeat(32));

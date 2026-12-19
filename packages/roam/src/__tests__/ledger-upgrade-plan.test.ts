@@ -7,13 +7,14 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
-import { checkedCut } from "@spider/db-core/roam/upgrade-evidence";
+import { checkedCut, originalChanges, proveMovedHistory } from "@spider/db-core/roam/upgrade-evidence";
 import { openDb, writeRoamMachineRole } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
+import { readDepartures } from "../ledger-upgrade-moves";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
 import { openJournal } from "../journal";
@@ -52,7 +53,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
       repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
     } finally { repo.close(); }
     // A private repo is declared without a project. Only the folder and links pair it to the worktree.
-    const listed = f.departures?.some(through => through !== undefined) && source.machine === BOX ? { ...source, repos: [],
+    const listed = f.departures?.some(through => through !== undefined) && source.machine !== HUB ? { ...source, repos: [],
       additional: [{ scope: "repo" as const, path: source.repos[0].path }] } : source;
     const content = collectOffline(listed, { cohort, scratchRoot: f.control });
     expect(content.errors).toEqual([]);
@@ -85,14 +86,15 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
 
-async function movedInput(mode: "moved" | "returned" | "late" | "lateSession" | "mixed", problem?: string) {
+async function movedInput(mode: "moved" | "boxMove" | "returned" | "late" | "lateSession" | "mixed", problem?: string) {
   const f = roamingInput(mode), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
+  const historyMachine = mode === "boxMove" ? BOX : HUB;
   const placements = f.sources.map(({ machine, globalRoot, projects, repos }, index) => {
     const project = projects[0].project;
     const cwd = index && problem === "outside" ? join(project, "../project-other") :
       mode === "returned" || index && problem === "nested" ? join(project, "subdir") : project;
     mkdirSync(cwd, { recursive: true });
-    const dir = index ? join(f.root, "agent", "sessions", "roaming") : join(f.root, "sessions", "project");
+    const dir = index ? join(f.root, machine, "agent", "sessions", "roaming") : join(f.root, "sessions", "project");
     mkdirSync(dir, { recursive: true });
     if (index) f.sources[index].transcriptRoots.push(dir);
     const file = join(dir, index ? "parent.jsonl" : "2026-01-01T00-00-00-000Z_parent.jsonl");
@@ -102,14 +104,15 @@ async function movedInput(mode: "moved" | "returned" | "late" | "lateSession" | 
     const folder = { path: project, dev: String(stat.dev), ino: String(stat.ino) };
     const here = statSync(cwd, { bigint: true });
     const nativeOrigin = index ? null : { machineId: machine, folder: { path: cwd, dev: String(here.dev), ino: String(here.ino) }, file };
-    const placement = parsePlacementV1({ version: 1, machineId: machine, sessionId, historyMachine: HUB, cwd, file,
+    const placement = parsePlacementV1({ version: 1, machineId: machine, sessionId, historyMachine, cwd, file,
       logicalPath: ["project"], nativeOrigin, stores: [WORK_KEY, "repo:fixture-repo"] });
     const global = openDb(join(globalRoot, "spider.db"), { fileMustExist: true });
     try {
       chmodSync(join(globalRoot, "roam"), 0o700);
       writeRoamMachineRole(global, { version: 1, role: index ? "box" : "hub", machineId: machine, hubMachineId: HUB });
-      if (nativeOrigin) writeLocal(global, "relocate-native-origin", sessionId, nativeOrigin);
-      writeLocal(global, "relocate-managed", sessionId, placement);
+      const replica = mode === "boxMove" && machine === HUB;
+      if (nativeOrigin && !replica) writeLocal(global, "relocate-native-origin", sessionId, nativeOrigin);
+      writeLocal(global, "relocate-managed", sessionId, replica ? undefined : placement);
       if (mode === "mixed" && !index) {
         const other = file.replace("_parent.jsonl", "_other.jsonl");
         writeFileSync(other, `${JSON.stringify({ type: "session", version: 3, id: "other", timestamp, cwd })}\n`);
@@ -135,9 +138,10 @@ async function movedInput(mode: "moved" | "returned" | "late" | "lateSession" | 
   });
   const journal = createRelocateJournal(placements[0].journal, HUB);
   const moves = ["v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"];
-  for (const [index, through] of f.departures!.entries()) {
+  const endpoints = mode === "boxMove" ? placements.slice(1) : placements;
+  for (const [index, through] of f.departures!.slice(mode === "boxMove" ? 1 : 0).entries()) {
     if (through === undefined || !index && problem === "boundary") continue;
-    const from = placements[index], to = placements[1 - index], epoch = 1 + index * 2, startedAt = epoch + 1;
+    const from = endpoints[index], to = endpoints[1 - index], epoch = 1 + index * 2, startedAt = epoch + 1;
     const source = { sessionId, state: "running", machineId: from.placement.machineId, epoch, destination: null,
       updatedAt: index ? 2 : 1, moveId: moves[index - 1] ?? null };
     const plan = parseContextPlan({ version: 1, moveId: moves[index], source, startedAt,
@@ -165,7 +169,7 @@ async function movedInput(mode: "moved" | "returned" | "late" | "lateSession" | 
     const home = { ...source, machineId: to.placement.machineId, epoch: epoch + 2, moveId, updatedAt: startedAt };
     const note = { timestamp, text: "Arrived", epoch: home.epoch };
     const installed = { placement: to.placement, session: { ...await inspectSession(to.placement.file, sessionId), artifactId: moveId },
-      proof: { sessionId, originMachine: HUB, stores: to.links.map((link, i) => ({ ...link, cursor: sourceCuts[i] })) },
+      proof: { sessionId, originMachine: historyMachine, stores: to.links.map((link, i) => ({ ...link, cursor: sourceCuts[i] })) },
       arrival: { ...note, bytes: arrivalNoteBytes({ ...note, sessionId, moveId, leaf: session.leaf }) } };
     const receipt = parseContextInstall(installed, plan, captured, captured.sourceCuts);
     to.journal.record(moveId, transcriptReadyAction, json({ session: installed.session }));
@@ -178,15 +182,21 @@ async function movedInput(mode: "moved" | "returned" | "late" | "lateSession" | 
   return f;
 }
 
-it.each(["moved", "returned", "mixed"] as const)("converts only at the current home after a %s session", async mode => {
-  const f = await movedInput(mode), index = mode === "returned" ? 0 : 1;
-  const { plan, apply, parts } = fixture("first", f, undefined, mode === "mixed" ? 4 : 2);
+it.each(["moved", "returned", "mixed", "boxMove"] as const)("converts only at the current home after a %s session", async mode => {
+  const f = await movedInput(mode), index = mode === "returned" ? 0 : mode === "boxMove" ? 2 : 1;
+  const { plan, apply, parts } = fixture("first", f, undefined, mode === "mixed" ? 4 : f.sources.length);
   const participant = parts.find(part => part.content.machine === BOX)!.content.journal!;
   expect(participant.tables.roam_operations!.rows.map(row => row.result_json)).toEqual(mode === "returned" ? [null, null] : [null]);
+  if (mode === "boxMove") {
+    const replica = parts[0].content.files.find(file => file.scope === "worktree")!.inventory!;
+    expect(replica.tables.roam_sessions!.rows).toMatchObject([{ epoch: 1, state: "retired", move_id: null, freeze_seq: null }]);
+  }
+  const home = parts[index].content.files.find(file => file.scope === "worktree")!.inventory!;
+  expect(home.tables.roam_seed_progress!.rows.length).toBeGreaterThan(0);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[index].globalRoot);
   const planned = plan();
   expect(planned.code, planned.err).toBe(0);
-  for (const machine of [index, 1 - index]) {
+  for (const machine of [index, ...f.sources.map((_, i) => i).filter(i => i !== index)]) {
     vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[machine].globalRoot);
     const applied = apply(planned.out);
     expect(applied.code, applied.err).toBe(0);
@@ -225,6 +235,33 @@ it.each([
     finally { db.close(); }
   }
   expect(fixture("first", f, reason).plan().code).not.toBe(0);
+});
+
+it.each([
+  ["boxMove", 0, "epoch=2", "Conflicting replica membership"],
+  ["boxMove", 0, "epoch=5", "Conflicting replica membership"],
+  ["boxMove", 0, "freeze_seq=1", "Conflicting replica membership"],
+  ["returned", 1, "move_id='unrelated'", "Conflicting frozen membership"],
+  ["moved", 1, "move_id='unrelated'", "Conflicting active membership"],
+] as const)("holds %s member %i with %s", async (mode, member, change, reason) => {
+  const f = await movedInput(mode), db = openDb(f.workFiles[member], { fileMustExist: true });
+  try { expect(db.prepare(`UPDATE roam_sessions SET ${change} WHERE session_id='parent'`).run().changes).toBe(1); }
+  finally { db.close(); }
+  expect(fixture("first", f, reason).plan().code).not.toBe(0);
+});
+
+it("distinguishes malformed move history from missing journal evidence", async () => {
+  const { parts } = fixture("first", await movedInput("moved"));
+  const reader = readDepartures(parts.map(part => part.content), new Set());
+  const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);
+  expect(() => proveMovedHistory(HUB, "parent", WORK_KEY, chain.slice(0, 2), [], reader)).toThrow("Invalid move history length");
+});
+
+it("reports an unsettled moved home without claiming it was an initial home", async () => {
+  const f = await movedInput("moved"), db = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  try { db.prepare("UPDATE session_homes SET state='moving',destination=?,epoch=4,move_id='return',updated_at=4").run(HUB); }
+  finally { db.close(); }
+  expect(fixture("first", f, "Home is not a settled running epoch").plan().code).not.toBe(0);
 });
 
 it("holds the hub until it has recorded its result", async () => {

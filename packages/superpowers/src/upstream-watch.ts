@@ -36,6 +36,18 @@ export interface UpstreamWatchDeps {
   localRepos?: Record<string, string>;
 }
 
+const LEGACY_PSTACK_REPO = "https://github.com/michael-denyer/pstack-claude";
+const PSTACK = {
+  package: "pstack",
+  upstreamRepo: "https://github.com/cursor/plugins",
+  upstreamRef: "main",
+  lastReviewedCommit: "37a77f767cd0a409a746e00bff005f6a9166d218",
+} satisfies UpstreamCheck;
+
+function isCursorPstack(pkg: string, repo: string): boolean {
+  return pkg === PSTACK.package && repo === PSTACK.upstreamRepo;
+}
+
 const UNIT = "\x1f";
 const LOCAL_GIT_TIMEOUT_MS = 10_000;
 const NETWORK_GIT_TIMEOUT_MS = 60_000;
@@ -75,7 +87,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function mirrorPath(mirrorRoot: string, pkg: string): string {
+export function mirrorPath(mirrorRoot: string, pkg: string, repo: string): string {
+  // Changing origin and pruning refs leaves old commits addressable by SHA.
+  // Never fetch or mark Cursor reviews in the community port's object store.
+  if (isCursorPstack(pkg, repo)) return join(mirrorRoot, "cursor-plugins", pkg);
   return join(mirrorRoot, encodeURIComponent(pkg));
 }
 
@@ -104,7 +119,7 @@ export async function resolveMirrorRef(pkg: string, ref: string, repoPath: strin
 
 /** Initialize/update a bare mirror and fetch all upstream branches and tags. */
 export async function fetchUpstreamMirror(check: UpstreamCheck, mirrorRoot: string, git: GitRunner): Promise<string> {
-  const repoPath = mirrorPath(mirrorRoot, check.package);
+  const repoPath = mirrorPath(mirrorRoot, check.package, check.upstreamRepo);
   mkdirSync(repoPath, { recursive: true });
   if (!existsSync(join(repoPath, "HEAD"))) await runGit(repoPath, ["init", "--bare", "--quiet"], git);
 
@@ -140,7 +155,8 @@ export async function diffUpstream(check: UpstreamCheck, repoPath: string, git: 
   }
   const baseline = await resolveMirrorRef(check.package, check.lastReviewedCommit, repoPath, git);
   const range = `${baseline}..${head}`;
-  const out = (await runGit(repoPath, ["log", "--reverse", `--format=%H${UNIT}%s`, range], git)).trim();
+  const scope = isCursorPstack(check.package, check.upstreamRepo) ? ["--", "pstack/"] : [];
+  const out = (await runGit(repoPath, ["log", "--reverse", `--format=%H${UNIT}%s`, range, ...scope], git)).trim();
   const candidates: CherryCandidate[] = out
     ? out.split("\n").map((line) => {
         const [commit, subject] = line.split(UNIT);
@@ -165,7 +181,7 @@ export const DEFAULT_UPSTREAM_REFS: UpstreamCheck[] = [
   { package: "memory",      upstreamRepo: "https://github.com/guru-irl/pi-hermes-memory", upstreamRef: "main" },
   { package: "context",     upstreamRepo: "https://github.com/guru-irl/context-mode", upstreamRef: "main" },
   { package: "subagents",   upstreamRepo: "https://github.com/guru-irl/pi-subagents", upstreamRef: "main" },
-  { package: "pstack",      upstreamRepo: "https://github.com/michael-denyer/pstack-claude", upstreamRef: "main", lastReviewedCommit: "046341e3aaf2405083973a37f860d0d2ea98e18a" },
+  PSTACK,
 ];
 
 export interface UpstreamWatchReport { checkedAt: number; packages: PackageResult[]; }
@@ -178,6 +194,12 @@ export function seedUpstreamRefs(globalDb: Db): void {
   for (const c of DEFAULT_UPSTREAM_REFS) {
     stmt.run({ package: c.package, repo: c.upstreamRepo, ref: c.upstreamRef ?? "main", baseline: c.lastReviewedCommit ?? null });
   }
+  // Reviews on the old main branch belong to a different history, even if
+  // the user advanced beyond the original seed. Leave other choices intact.
+  globalDb.prepare(`UPDATE upstream_refs
+    SET upstream_repo=@upstreamRepo, last_reviewed_commit=@lastReviewedCommit, last_checked_at=0, notes=NULL
+    WHERE package=@package AND upstream_repo=@legacy AND upstream_ref=@upstreamRef`)
+    .run({ ...PSTACK, legacy: LEGACY_PSTACK_REPO });
 }
 
 /** Validate a baseline ref in the package mirror and persist its full commit SHA. */
@@ -191,11 +213,15 @@ export async function markReviewed(
     throw new Error(`upstream-watch: '${pkg}' is first-party and not watched`);
   }
   const row = globalDb
-    .prepare(`SELECT package FROM upstream_refs WHERE package=?`)
-    .get(pkg) as { package: string } | undefined;
+    .prepare(`SELECT upstream_repo, upstream_ref FROM upstream_refs WHERE package=?`)
+    .get(pkg) as { upstream_repo: string; upstream_ref: string | null } | undefined;
   if (!row) throw new Error(`upstream-watch: unknown package '${pkg}'`);
 
-  const repoPath = mirrorPath(deps.mirrorRoot, pkg);
+  // --mark can run before the first watch has migrated the saved source.
+  if (pkg === PSTACK.package && row.upstream_repo === LEGACY_PSTACK_REPO && row.upstream_ref === PSTACK.upstreamRef) {
+    throw new Error("upstream-watch: run spider control upstream-watch to fetch Cursor before marking pstack");
+  }
+  const repoPath = mirrorPath(deps.mirrorRoot, pkg, row.upstream_repo);
   if (!existsSync(join(repoPath, "HEAD"))) {
     throw new Error(`upstream-watch: no mirror for '${pkg}'; run spider control upstream-watch before marking a baseline`);
   }

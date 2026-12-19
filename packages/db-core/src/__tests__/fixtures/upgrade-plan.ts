@@ -73,7 +73,7 @@ export function nativeInput(hasTodo: boolean): FixtureInput {
 }
 
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
-export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "moved" | "returned" | "late"): FixtureInput {
+export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "moved" | "returned" | "late" | "lateSession" | "mixed"): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
   if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
   const root = caseDirectory(), control = join(root, "control"), exchange = join(root, "exchange");
@@ -82,7 +82,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
   if (child.error) throw child.error;
   assert.equal(child.status, 0, child.stderr);
   const files = JSON.parse(child.stdout) as ArchiveFile[];
-  const moving = ["moved", "returned", "late"].includes(mode);
+  const moving = ["moved", "returned", "late", "lateSession", "mixed"].includes(mode);
   assert.equal(files.length, moving ? 4 : mode === "globalOnly" ? 11 : 10);
   const sources: SourceList[] = [], workFiles: string[] = [];
   for (const { machineId: machine } of files.filter(entry => entry.scope === "global")) {

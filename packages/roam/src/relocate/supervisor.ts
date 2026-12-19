@@ -1,9 +1,12 @@
+import type { Db } from "@spider/db-core";
+import { watchSupervisorCatalog } from "../supervisor-catalog";
 import type { StopObservation } from "./session-stop-types";
 import type { HomeSupervisor, HomeSupervisorPorts, SessionId, StoppedHome, V0Refusal } from "./types";
 
 export type LocalHomeSupervisorPorts = HomeSupervisorPorts & { clearRefusal?(sessionId: SessionId): void };
 
 export type StopSupervisorPorts = LocalHomeSupervisorPorts & {
+  catalog?: Db;
   stopStopped(home: StoppedHome): Promise<StopObservation>;
 };
 
@@ -43,7 +46,7 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
     }
   }
 
-  async function enforce(): Promise<void> {
+  async function enforce(stops?: Set<string>): Promise<void> {
     let entries;
     try { entries = await ports.entries(); }
     catch {
@@ -52,6 +55,7 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
     }
     reported.delete(null);
     for (const { home, placement, sessionId, placementRefusal } of entries) {
+      if (stops && (home?.state !== "stopped" || !stops.has(sessionId))) continue;
       if (placementRefusal?.code === "legacy-record-unconverted") {
         report(sessionId, placementRefusal);
         continue;
@@ -102,10 +106,48 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
     }
   }
 
+  let unwatch: (() => void) | undefined;
+  let pending = new Set<string>();
+  let fullSweepDue = false;
+  let targeted = false;
+  async function sweep() {
+    do {
+      const stops = fullSweepDue ? undefined : pending;
+      targeted = !!stops;
+      fullSweepDue = false;
+      pending = new Set();
+      await enforce(stops);
+      // A stop can arrive during the old snapshot, or a poll during a targeted pass.
+    } while (!stopping && (pending.size || fullSweepDue));
+  }
+  function drain(): Promise<void> {
+    return inFlight ??= sweep().finally(() => { inFlight = null; });
+  }
+  function subscribe(db: Db) {
+    let seen = new Map<string, number>();
+    let version: number | undefined;
+    function refresh(initial: boolean) {
+      if (stopping) return;
+      try {
+        // Ignore our own proof writes and repeated notices for the same commit.
+        const next = db.raw.pragma("data_version", { simple: true }) as number;
+        if (next === version) return;
+        const rows = db.prepare("SELECT session_id, epoch FROM session_homes WHERE state='stopped'")
+          .all() as { session_id: string; epoch: number }[];
+        const current = new Map(rows.map(row => [row.session_id, row.epoch]));
+        if (!initial) for (const [id, epoch] of current) if (seen.get(id) !== epoch) pending.add(id);
+        seen = current;
+        version = next;
+      } catch { return; } // The periodic sweep still checks and reports catalog failures.
+      if (pending.size) void drain();
+    }
+    refresh(true);
+    return watchSupervisorCatalog(db.raw.name, () => refresh(false));
+  }
   function tick(): Promise<void> {
     if (stopping) return inFlight ?? Promise.resolve();
-    if (!inFlight) inFlight = enforce().finally(() => { inFlight = null; });
-    return inFlight;
+    if (!inFlight || targeted) fullSweepDue = true;
+    return drain();
   }
   function arm(): void {
     cancel = ports.clock.later(TICK_MS, () => {
@@ -119,6 +161,7 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
     start() {
       if (started || stopping) return;
       started = true;
+      if (ports.catalog) unwatch = subscribe(ports.catalog);
       arm();
       void tick();
     },
@@ -126,6 +169,7 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
       stopping = true;
       cancel?.();
       cancel = null;
+      unwatch?.();
       await inFlight;
     },
   };

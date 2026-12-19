@@ -1,10 +1,11 @@
 import { createPendingHandoffControl, pendingHandoffLifecycle } from "./pending-handoff";
 import { machineMoveEvidence } from "./machine-move-evidence";
 import { openFreezeJournal } from "./journal";
-import { lstatSync, watch } from "node:fs";
+import { watchSupervisorCatalog } from "./supervisor-catalog";
+import { lstatSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { readFile, readdir, readlink } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { assertTestConfigPath, openDbReadOnly } from "@spider/db-core";
 import type { HcClient, TerminalAddress } from "@spider/herdr";
 import type { HostingObservation } from "./hosting";
@@ -136,29 +137,12 @@ export function createSupervisorEvents(databaseFile: string, core: Pick<HcClient
     let unsubscribe: () => void;
     try { unsubscribe = stream.subscribe(event => { if (event.type !== "heartbeat") listener(); }); }
     catch (error) { stream.dispose(); throw error; }
-    const directory = dirname(databaseFile), names = [basename(databaseFile), `${basename(databaseFile)}-wal`];
-    // On macOS a file watch can close a descriptor to the DB and drop this process's SQLite locks.
-    let closed = false, directoryWatcher: ReturnType<typeof watch> | undefined;
-    try {
-      const watcher = watch(directory, { persistent: false }, (_event, file) => {
-        if (closed) return;
-        const name = file?.toString();
-        if (!name || names.includes(name)) listener();
-      });
-      directoryWatcher = watcher;
-      watcher.on("error", () => {
-        if (directoryWatcher === watcher) { directoryWatcher = undefined; watcher.close(); }
-        if (!closed) listener();
-      });
-    } catch { /* The periodic sweep still reconciles if file notifications are unavailable. */ }
-    // The watcher can register at the next poll on macOS, after a commit that
-    // would otherwise never notify us. Re-read once after giving it that turn.
-    const recheck = directoryWatcher && setImmediate(() => { if (!closed && directoryWatcher) listener(); });
+    const unwatch = watchSupervisorCatalog(databaseFile, listener);
+    let closed = false;
     return () => {
       if (closed) return;
       closed = true;
-      clearImmediate(recheck);
-      try { directoryWatcher?.close(); }
+      try { unwatch(); }
       finally { try { unsubscribe(); } finally { stream.dispose(); } }
     };
   } };

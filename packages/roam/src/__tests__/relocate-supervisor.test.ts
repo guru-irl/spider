@@ -4,7 +4,13 @@ import type { Clock } from "../contracts";
 import type { RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SupervisorEntry } from "../relocate/types";
 import { createHomeSupervisor, type StopSupervisorPorts } from "../relocate/supervisor";
 import { arrivalNotes, contextRelocateFixture, destination, id as movedSession } from "./fixtures/stopped-relocate";
-import { readFileSync } from "node:fs";
+import nodeFs, { readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, dirname } from "node:path";
+import { openDb } from "@spider/db-core";
+import { createReplica } from "@spider/db-core/testutil";
+import { createHomeStore } from "../relocate/home";
 
 const local = "box-a" as MachineId;
 const foreign = "box-b" as MachineId;
@@ -132,6 +138,54 @@ describe("v0 home supervisor", () => {
     expect(saved.has(id)).toBe(true);
     await supervisor.tick();
     expect(saved.has(id)).toBe(false);
+  });
+  it.each(["notice", "registration gap", "busy sweep"])("enforces a committed stop before the next poll: %s", async scenario => {
+    const machine = "11111111-1111-4111-8111-111111111111";
+    const catalog = createReplica("global", machine);
+    const file = catalog.db.raw.name;
+    const writer = openDb(file, { fileMustExist: true, checkpointOnClose: false });
+    const homes = createHomeStore({ db: writer, localMachineId: machine, hubMachineId: machine });
+    const before = await homes.initialize(id, machine);
+    const home = { ...before, state: "stopped" as const, epoch: before.epoch + 1 };
+    const f = fixture(), close = vi.fn();
+    const ports = { ...f.ports, machineId: machine, catalog: catalog.db };
+    let notify = (_event: string, _name: string) => {};
+    const watch = vi.spyOn(nodeFs, "watch").mockImplementation(((_dir: string, _options: unknown, listener: typeof notify) => {
+      notify = listener;
+      return Object.assign(new EventEmitter(), { close });
+    }) as unknown as typeof nodeFs.watch);
+    syncBuiltinESMExports();
+    vi.useFakeTimers();
+    const loop = createHomeSupervisor(ports);
+    let release!: () => void;
+    const blocked = new Promise<void>(done => { release = done; });
+    try {
+      if (scenario === "busy sweep") vi.mocked(ports.entries).mockImplementationOnce(async () => { await blocked; return []; });
+      f.setEntries([]);
+      loop.start();
+      if (scenario !== "registration gap") await vi.advanceTimersByTimeAsync(0);
+      expect(await homes.compareAndSwap(before, home)).toMatchObject({ kind: "applied" });
+      f.setEntries([{ sessionId: id, home, placement: null }, { sessionId: "other" as SessionId, home: running(), placement }]);
+      if (scenario !== "registration gap") notify("change", `${basename(file)}-wal`);
+      await vi.advanceTimersByTimeAsync(0);
+      if (scenario === "busy sweep") expect(ports.stopStopped).not.toHaveBeenCalled();
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ports.stopStopped).toHaveBeenCalledExactlyOnceWith(home);
+      expect(watch.mock.calls.map(([dir]) => dir)).toEqual([dirname(file)]);
+      // Proof writes and unrelated catalog activity must not start a feedback loop.
+      await homes.initialize("another-session" as SessionId, machine);
+      notify("change", basename(file));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ports.stopStopped).toHaveBeenCalledTimes(1);
+      expect(ports.start).not.toHaveBeenCalled();
+      await loop.stop();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await loop.stop();
+      watch.mockRestore(); syncBuiltinESMExports(); writer.close(); catalog.close();
+    }
   });
   it("ticks serialize and stop drains", async () => {
     vi.useFakeTimers(); const f = fixture(); let release!: () => void;

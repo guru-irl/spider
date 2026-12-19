@@ -3,6 +3,7 @@ import nodeFs, { readFileSync, appendFileSync, writeFileSync, chmodSync, existsS
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import nodeUrl from "node:url";
 import { replicaPath } from "@spider/db-core/roam/catalog";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { supervisorRetirementLifecycle } from "../participant-supervisor";
@@ -17,6 +18,10 @@ import * as storeApi from "../stores";
 import { sweepStoreArtifacts } from "../cleanup";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
+import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
+import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
+import { checkedCut, evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
+import { releaseDigest, upgradeLocal } from "../ledger-upgrade";
 import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
 import { applyBatch } from "@spider/db-core/roam/apply";
 import { validateBatch } from "@spider/db-core/roam/codec";
@@ -37,6 +42,7 @@ import * as hc from "@spider/herdr/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
 import { createTransport } from "../transport";
 import { network, HUB, BOX, BOX2, BOX3 } from "./sync-fixture";
+import { deferred } from "./relocate-fakes";
 const fixtures: ReturnType<typeof network>[] = [];
 const extraReplicas: ReturnType<typeof createReplica>[] = [];
 afterEach(() => {
@@ -738,6 +744,128 @@ it("flushes a newly committed home after an in-flight sync has already sent the 
     expect(home()).toEqual({ machine_id: HUB, epoch: 5, state: "running" });
     expect(f.timers.at(-1)?.ms).toBe(f.config.syncMs);
   } finally { release(); sync.stop(); await sync.drain(); }
+});
+
+it("publishes a Stop that joins after the last global snapshot", async () => {
+  const f = fixture(), sync = service(f), reached = deferred(), release = deferred();
+  const local = f.global.db, remote = f.remotes.get(BOX)!.global.db;
+  local.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES ('late-stop',?,1,1,'running')").run(BOX);
+  const exportBatch = f.stores.export.bind(f.stores);
+  let held = false;
+  vi.spyOn(f.stores, "export").mockImplementation(async (...args) => {
+    const batch = await exportBatch(...args);
+    if (!held && args[0] === "global" && batch.header.count === 0) {
+      held = true; reached.resolve(); await release.promise;
+    }
+    return batch;
+  });
+  const running = sync.sync(BOX);
+  try {
+    await Promise.race([reached.promise, running.then(() => { throw new Error("Global snapshot was not reached"); })]);
+    expect(remote.prepare("SELECT state FROM session_homes WHERE session_id='late-stop'").get()).toEqual({ state: "running" });
+    local.prepare("UPDATE session_homes SET state='stopped',epoch=2 WHERE session_id='late-stop'").run();
+    const joined = sync.sync(BOX);
+    release.resolve();
+    expect((await joined).filter(row => row.code !== 0)).toEqual([]);
+    expect(remote.prepare("SELECT state,epoch FROM session_homes WHERE session_id='late-stop'").get()).toEqual({ state: "stopped", epoch: 2 });
+  } finally { release.resolve(); await running; await sync.drain(); }
+});
+
+it("publishes another Stop that joins the catch up global snapshot", async () => {
+  const f = fixture(), sync = service(f), sent = deferred(), continueRound = deferred(), reached = deferred(), release = deferred();
+  const local = f.global.db, remote = f.remotes.get(BOX)!.global.db;
+  for (const id of ["first-stop", "second-stop"]) {
+    local.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?, ?,1,1,'running')").run(id, BOX);
+  }
+  let waitingForCatchUp = false, held = false;
+  f.hook(async (_peer, op) => {
+    if (!waitingForCatchUp && op.kind === "cursor" && op.args.storeKey === f.remotes.get(BOX)!.worktree.storeKey) {
+      waitingForCatchUp = true; sent.resolve(); await continueRound.promise;
+    }
+  });
+  const exportBatch = f.stores.export.bind(f.stores);
+  vi.spyOn(f.stores, "export").mockImplementation(async (...args) => {
+    const batch = await exportBatch(...args);
+    if (waitingForCatchUp && !held && args[0] === "global" && batch.header.count === 0) {
+      held = true; reached.resolve(); await release.promise;
+    }
+    return batch;
+  });
+  const running = sync.sync(BOX);
+  try {
+    await Promise.race([sent.promise, running.then(() => { throw new Error("Worktree exchange was not reached"); })]);
+    local.prepare("UPDATE session_homes SET state='stopped',epoch=2 WHERE session_id='first-stop'").run();
+    const first = sync.sync(BOX);
+    continueRound.resolve();
+    await Promise.race([reached.promise, running.then(() => { throw new Error("Catch up snapshot was not reached"); })]);
+    expect(remote.prepare("SELECT state FROM session_homes WHERE session_id='first-stop'").get()).toEqual({ state: "stopped" });
+    local.prepare("UPDATE session_homes SET state='stopped',epoch=2 WHERE session_id='second-stop'").run();
+    const second = sync.sync(BOX);
+    release.resolve();
+    for (const result of await Promise.all([first, second])) expect(result.filter(row => row.code !== 0)).toEqual([]);
+    expect(remote.prepare("SELECT session_id,state,epoch FROM session_homes ORDER BY session_id").all()).toEqual([
+      { session_id: "first-stop", state: "stopped", epoch: 2 },
+      { session_id: "second-stop", state: "stopped", epoch: 2 },
+    ]);
+  } finally { continueRound.resolve(); release.resolve(); await running; await sync.drain(); }
+});
+
+it("publishes a Stop that joins a planned global exchange", async () => {
+  const f = fixture();
+  const replicas = [legacyReplica("global", HUB), legacyReplica("global", BOX)];
+  const packageRoot = join(f.global.root, "release"), entries = join(packageRoot, "dist", "roam");
+  mkdirSync(entries, { recursive: true });
+  writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3" }));
+  writeFileSync(join(entries, "cli.mjs"), "entry"); writeFileSync(join(entries, "cli-main.mjs"), "main");
+  const original = nodeUrl.fileURLToPath;
+  const url = vi.spyOn(nodeUrl, "fileURLToPath").mockImplementation((value, options) =>
+    String(value).endsWith("/packages/roam/src/ledger-upgrade.ts") ? join(entries, "cli-main.mjs") : original(value, options));
+  syncBuiltinESMExports();
+  onTestFinished(() => { url.mockRestore(); syncBuiltinESMExports(); });
+  const files = replicas.map(({ db, root, machineId }) => {
+    db.exec("UPDATE roam_meta SET capture_enabled=1");
+    db.close();
+    mkdirSync(join(root, "roam"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
+    writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ ...f.config, machineId,
+      role: machineId === HUB ? "hub" : "box", peers: machineId === HUB ? f.peers : [] }), { mode: 0o600 });
+    const observed = inspectLegacyFile(db.raw.name, "global");
+    if (observed.kind !== "present") throw new Error("Expected a legacy global store");
+    return { machine: machineId, globalRoot: root, inventory: observed.inventory };
+  });
+  const pins = files.map(({ machine, inventory }) => ({ machine, key: inventory.storeKey!, stream: inventory.stream!, instance: inventory.file.instance }));
+  const generation = evidenceDigest("joined globals"), release = releaseDigest(packageRoot);
+  const checked = checkedCut(files, { hub: HUB, release, generation, limit: 65536, writers: [HUB, BOX],
+    observed: [HUB, BOX], pins, owners: [], missing: [], operations: [], backup: [], placements: [] }, generation, []);
+  for (const machine of [HUB, BOX]) upgradeLocal(checked.filter(file => file.machine === machine), HUB);
+  url.mockRestore(); syncBuiltinESMExports();
+  const local = openDb(files[0].inventory.file.path), remote = openDb(files[1].inventory.file.path);
+  const stores = storeApi.createStorePort(f.config, local), boxPorts = f.remotes.get(BOX)!.ports;
+  const remoteStores = storeApi.createStorePort(boxPorts.config, remote);
+  boxPorts.openStore = remoteStores.openStore;
+  onTestFinished(() => { stores.close(); remoteStores.close(); local.close(); remote.close(); });
+  const reached = deferred(), releasePush = deferred();
+  local.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES ('planned-stop',?,1,1,'running')").run(BOX);
+  const exportBatch = stores.export.bind(stores);
+  let held = false;
+  vi.spyOn(stores, "export").mockImplementation(async (...args) => {
+    const batch = await exportBatch(...args);
+    if (!held && args[0] === "global" && batch.header.count > 0) {
+      held = true; reached.resolve(); await releasePush.promise;
+    }
+    return batch;
+  });
+  const sync = createSync({ config: f.config, globalDb: local, transport: f.transport, journal: f.journal, clock: f.clock, stores, stagingRoot: f.root });
+  const running = sync.sync(BOX);
+  try {
+    await Promise.race([reached.promise, running.then(() => { throw new Error("Planned global snapshot was not reached"); })]);
+    local.prepare("UPDATE session_homes SET state='stopped',epoch=2 WHERE session_id='planned-stop'").run();
+    const joined = sync.sync(BOX);
+    releasePush.resolve();
+    expect((await joined).filter(row => row.code !== 0)).toEqual([]);
+    expect(remote.prepare("SELECT state,epoch FROM session_homes WHERE session_id='planned-stop'").get()).toEqual({ state: "stopped", epoch: 2 });
+    expect(f.calls.filter(call => call.operation.args.storeKey && call.operation.args.storeKey !== "global")).toEqual([]);
+  } finally { releasePush.resolve(); await running; await sync.drain(); }
 });
 
 it("caches observed peer cursors and last sync without inventing connectivity after failure", async () => {

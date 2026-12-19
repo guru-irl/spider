@@ -11,7 +11,7 @@ on:
         options: [auto, patch, minor]
         default: auto
       dry_run:
-        description: Build, smoke-test, and render notes without creating a tag or release
+        description: Build, smoke-test, and prepare evidence without creating a tag or release
         type: boolean
         default: true
 
@@ -59,7 +59,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.sha }}
+      # Draft releases are visible to callers with push access. Check here, not in the read-only plan job.
+      - name: Check for unpublished releases
+        id: drafts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DRAFT_IDS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft) | .id')
+          DRAFT_IDS="$DRAFT_IDS" node scripts/release/plan.mjs --check-drafts
       - name: Push annotated tag for the verified commit
+        if: steps.drafts.outputs.ready == 'true'
         id: push
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}

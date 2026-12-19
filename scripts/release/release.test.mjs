@@ -3,9 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import * as notes from './notes.mjs';
 
 const policy = async () => import('./plan.mjs');
-const notes = async () => import('./notes.mjs');
 const history = async () => import('./history.mjs');
 const stamp = async () => import('./stamp.mjs');
 const repo = 'example/spider';
@@ -28,6 +28,23 @@ function fixture(t) {
 const commit = (subject, trailers = [], oid = sha) => ({ sha: oid, subject, trailers });
 const green = { event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'success' };
 const plan = ({ planRelease }, commits, opts) => planRelease({ baseTag: 'v0.9.4', head: sha, commits, ci: green, ...opts });
+
+test('cadence allows tagging only when no release is still a draft', t => {
+  const { cwd } = fixture(t);
+  const output = join(cwd, 'output');
+  const summary = join(cwd, 'summary');
+  const check = drafts => {
+    writeFileSync(output, '');
+    writeFileSync(summary, '');
+    execFileSync(process.execPath, ['scripts/release/plan.mjs', '--check-drafts'], {
+      env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, DRAFT_IDS: drafts },
+    });
+    return readFileSync(output, 'utf8').trim();
+  };
+  assert.equal(check(''), 'ready=true');
+  assert.equal(check('123\n456'), 'ready=false');
+  assert.match(readFileSync(summary, 'utf8'), /Skipped: .*draft/);
+});
 
 test('fixes, performance changes, and reverts bump the patch', async () => {
   const p = await policy();
@@ -95,155 +112,55 @@ test('Git extracts real trailers, excludes the candidate tag, and finds the adde
   assert.equal(addsRoamingGuide('v0.10.0', 'HEAD', cwd), true);
 });
 
-test('notes preserve highlight wording, group changes, and link to the merged PR when GitHub has one', async () => {
-  const { renderNotes, mergedPullNumbers } = await notes();
-  const prs = mergedPullNumbers({ c0: { associatedPullRequests: { nodes: [
+test('drafts direct the editor to the skill and keep every subject and trailer out of the body', () => {
+  const { body, evidence } = notes.buildReleaseNotes({ tag: 'v0.10.0', repo, commits: [
+    commit('feat(herdr): open a saved pane (#31)', ['Open it, and.', 'None (tests only).', 'Show hosted subagents.']),
+    commit('fix(roam): restore the active session', ['none.'], second),
+    commit('perf: reduce startup work', [], third),
+  ], roamingGuide: true });
+  assert.match(body, /\/skill:release-notes/);
+  assert.doesNotMatch(body, /\/commit\/|\/pull\//);
+  assert.doesNotMatch(body + evidence, /hosted subagents/);
+  assert.match(evidence, /open a saved pane/);
+  assert.match(evidence, /Release-note: Open it, and\./);
+  assert.doesNotMatch(body, /saved pane|open it|none\b|restore the active|reduce startup/i);
+  assert.match(body, /pi install npm:@guru-irl\/spider@https:\/\/github\.com\/example\/spider\/releases\/latest\/download\/guru-irl-spider\.tgz/);
+  assert.match(body, /pi update npm:/);
+  assert.match(body, /If you use roaming, upgrade every machine together\./);
+  assert.match(body, /\/blob\/v0\.10\.0\/docs\/guide\/roaming-upgrade\.md/);
+  assert.match(evidence, /## New\n\n- .*\/commit\/a{40}/);
+  assert.match(evidence, /## Fixed\n\n- .*\/commit\/b{40}/);
+  assert.match(evidence, /## Improved\n\n- .*\/commit\/c{40}/);
+});
+
+test('evidence groups related commits under one merged main PR and flags breaking changes', () => {
+  const prs = notes.mergedPullNumbers({ c0: { associatedPullRequests: { nodes: [
     { number: 31, state: 'CLOSED', baseRefName: 'main' },
     { number: 15, state: 'MERGED', baseRefName: 'feature' },
     { number: 42, state: 'MERGED', baseRefName: 'main' },
-  ] } }, c1: { associatedPullRequests: { nodes: [] } } }, [sha, second]);
-  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
-    commit('feat(herdr): open a saved pane (#31)', ['Open a saved pane with one key.']),
-    commit('fix(roam): restore the active session', [], second),
-    commit('perf: reduce startup work', [], third),
-    commit('test(herdr): cover saved panes'), commit('docs(roam): document the guard'),
-    commit('fix(memory): retain context'), commit('feat(agents): inspect runs'),
-    commit('feat(ui): add a compact header'), commit('feat(search): find earlier replies'), commit('fix: keep the current mode'),
-  ], prs, roamingGuide: true });
-  assert.match(markdown, /^# Spider v0\.10\.0\n\nOpen a saved pane with one key\.\n\n## Highlights/m);
-  assert.match(markdown, /## Highlights\n\n- Open a saved pane with one key\./);
-  assert.match(markdown, /## Herdr\n\n- Open a saved pane\. \[Commit [a-f]+\]\(https:\/\/github\.com\/example\/spider\/commit\/a{40}\) · \[PR #42\]\(https:\/\/github\.com\/example\/spider\/pull\/42\)/);
-  assert.match(markdown, /## Roaming \(preview\)\n\n- Restore the active session\./);
-  for (const heading of ['Performance', 'Memory and learning', 'Subagents', 'Interface', 'Search and execution', 'Fixes']) {
-    assert.ok(markdown.includes(`## ${heading}\n`));
-  }
-  assert.match(markdown, /Maintenance: 2 commits\./);
-  assert.doesNotMatch(markdown, /Cover saved panes|pull\/31|pull\/15/);
-  assert.match(markdown, /pi install npm:@guru-irl\/spider@https:\/\/github\.com\/example\/spider\/releases\/latest\/download\/guru-irl-spider\.tgz/);
-  assert.match(markdown, /pi update npm:/);
-  assert.match(markdown, /If you use roaming, upgrade every machine together\./);
-  assert.match(markdown, /\/blob\/v0\.10\.0\/docs\/guide\/roaming-upgrade\.md/);
+  ] } }, c1: { associatedPullRequests: { nodes: [{ number: 42, state: 'MERGED', baseRefName: 'main' }] } } }, [sha, second]);
+  const { evidence } = notes.buildReleaseNotes({ tag: 'v0.10.0', repo, commits: [
+    commit('fix: restore the session'), commit('feat!: change the format', [], second),
+  ], prs });
+  assert.match(evidence, /## Breaking changes or upgrade steps\n\n- .*\/pull\/42\).*\/commit\/a{40}.*\/commit\/b{40}/);
+  assert.equal(evidence.match(/\/pull\/42/g).length, 1);
+  assert.doesNotMatch(evidence, /## Fixed|pull\/31|pull\/15/);
 });
 
-test('notes escape Markdown and omit emoji, absolute local paths, and host addresses', async () => {
-  const { renderNotes } = await notes();
-  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
-    commit('fix: retain [mode] at /home/sample/private ☀️'),
-    commit('feat: read https://private.example/path', ['Use the [local] mode at build-42.internal. 🔧']),
-  ] });
-  assert.match(markdown, /Retain \\\[mode\\\] at \[omitted\]\./);
-  assert.match(markdown, /Use the \\\[local\\\] mode at \[omitted\]\./);
-  assert.doesNotMatch(markdown, /private\.example|build-42\.internal|\/home\/sample|☀|🔧/u);
-});
-
-test('curated notes at the released commit win over trailers and working tree changes', async (t) => {
-  const { cwd, git } = fixture(t);
-  const { readCuratedReleaseNotes, buildReleaseNotes } = await notes();
-  git('init', '-q');
-  git('commit', '--allow-empty', '-m', 'Initial commit');
-  const before = git('rev-parse', 'HEAD');
-  mkdirSync(join(cwd, 'docs/releases'), { recursive: true });
-  const path = join(cwd, 'docs/releases/v0.10.0.md');
-  writeFileSync(path, 'A written opening.\n\n- First highlight.\n- Second highlight.\n');
-  assert.equal(readCuratedReleaseNotes('v0.10.0', before, cwd), undefined);
-  git('add', 'docs/releases/v0.10.0.md');
-  git('commit', '-m', 'Add curated notes');
-  const head = git('rev-parse', 'HEAD');
-  writeFileSync(path, 'Uncommitted opening.\n\n- Uncommitted highlight.\n');
-  const curated = readCuratedReleaseNotes('v0.10.0', head, cwd);
-  const commits = Array.from({ length: 100 }, (_, i) => commit(`feat(herdr): private subject ${i}`, ['Trailer highlight.'], i.toString(16).padStart(40, 'a')));
-  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, curated, commits }, 8_000);
-  for (const markdown of [full, body]) {
-    assert.match(markdown, /^# Spider v0\.10\.0\n\nA written opening\.\n\n## Highlights\n\n- First highlight\.\n- Second highlight\./);
-    assert.doesNotMatch(markdown.split('## Highlights')[0], /private subject|Trailer highlight|Uncommitted/);
-    assert.doesNotMatch(markdown, /Trailer highlight|Uncommitted/);
-  }
-});
-
-test('trailers supply the opening and all highlights when there is no curated file', async () => {
-  const { renderNotes } = await notes();
-  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
-    commit('feat(herdr): secret first subject', ['First trailer.', 'Second trailer.']),
-    commit('fix: secret second subject', ['Third trailer.', 'First trailer.'], second),
-  ] });
-  assert.match(markdown, /^# Spider v0\.10\.0\n\nFirst trailer\. Second trailer\.\n\n## Highlights\n\n- First trailer\.\n- Second trailer\.\n- Third trailer\.\n- First trailer\./);
-  assert.doesNotMatch(markdown.split('## Highlights')[0], /secret/);
-});
-
-test('without curated notes or trailers the opening is neutral, not a subject', async () => {
-  const { renderNotes } = await notes();
-  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
-    commit('feat(herdr): secret first subject'), commit('fix: secret second subject', [], second),
-  ] });
-  assert.match(markdown, /^# Spider v0\.10\.0\n\nThis release has 2 user-facing changes in Herdr and Fixes\.\n/);
-  assert.doesNotMatch(markdown.split('\n\n')[1], /secret/);
-  const empty = renderNotes({ tag: 'v0.10.0', repo, commits: [] });
-  assert.match(empty, /This release has no user-facing changes\./);
-});
-
-test('long release notes use a compact body with highlights, counts, asset link, and install section', async () => {
-  const { buildReleaseNotes } = await notes();
-  const commits = Array.from({ length: 300 }, (_, i) => commit(`fix(herdr): keep the pane online after reconnecting to a session number ${i}`, [], i.toString(16).padStart(40, 'a')));
-  const curated = { opening: 'A useful release.', highlights: ['One highlight.', 'Another highlight.'] };
-  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits, curated }, 8000);
-  assert.ok(Buffer.byteLength(full) > 8000);
-  assert.ok(Buffer.byteLength(body) < 8000);
-  assert.match(body, /^# Spider v0\.10\.0\n\nA useful release\.\n\n## Highlights\n\n- One highlight\.\n- Another highlight\.\n\n## Changes\n\n- Herdr: 300 changes\n\n\[Download the full release notes\]/);
-  assert.match(body, /releases\/download\/v0\.10\.0\/release-notes\.md/);
-  assert.match(body, /## Install or update\n/);
-  assert.equal(body.slice(body.indexOf('## Install or update')), full.slice(full.indexOf('## Install or update')));
-  assert.doesNotMatch(body, /Maintenance:|\[Commit /);
-});
-
-test('compact notes remain bounded when there are many long highlights', async () => {
-  const { buildReleaseNotes } = await notes();
-  const commits = Array.from({ length: 100 }, (_, i) => commit(`fix: private subject ${i}`, [`Highlight ${i} ${'x'.repeat(250)}.`], i.toString(16).padStart(40, 'a')));
-  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits }, 8000);
-  assert.ok(Buffer.byteLength(full) > 8000);
-  assert.ok(Buffer.byteLength(body) <= 8000);
-  assert.match(body, /More highlights.*full release notes/i);
-  assert.match(body, /## Changes\n/);
-  assert.match(body, /## Install or update\n/);
-});
-
-test('compact notes remain well below the default release body limit', async () => {
-  const { buildReleaseNotes } = await notes();
-  const commits = Array.from({ length: 250 }, (_, i) => commit(`fix: private subject ${i}`, [`Highlight ${i} ${'é'.repeat(150)}.`], i.toString(16).padStart(40, 'a')));
-  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits });
-  assert.ok(Buffer.byteLength(full) > 60_000);
-  assert.ok(Buffer.byteLength(body) <= 12_000);
-  assert.match(body, /More highlights.*full release notes/i);
-});
-
-test('withheld subjects are counted per section without exposing their subjects or trailers', async () => {
-  const { buildReleaseNotes } = await notes();
+test('evidence excludes maintenance, test-only fixes, CI and withheld topics even with trailers', () => {
   const commits = [
-    commit('fix(roam): Sync soak receipts', ['Soak receipt details.']),
-    commit('feat(roam): Provision boxes', [], second),
-    commit(`fix(roam): Restore a session ${'x'.repeat(2500)}`, [], third),
-  ];
-  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits }, 2000);
-  assert.match(full, /## Roaming \(preview\)[\s\S]*Restore a session[\s\S]*and 2 internal roaming changes\./);
-  assert.doesNotMatch(full, /soak|provision/i);
-  assert.doesNotMatch(body, /soak|provision/i);
-  assert.match(body, /Roaming \(preview\): 3 changes/);
-});
-
-test('pair, hosted subagent, and sync variants are also withheld', async () => {
-  const { renderNotes } = await notes();
-  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
-    commit('fix(roam): Refuse old pair state'),
-    commit('fix(roam): Stop hosted subagents', [], second),
-    commit('fix(roam): Retry sync operations', [], third),
-  ] });
-  assert.match(markdown, /and 3 internal roaming changes\./);
-  assert.doesNotMatch(markdown, /\bpair\b|\bhosted subagents\b|\bsync\b/i);
+    ['test: add checks'], ['docs: edit guide'], ['ci: check package'],
+    ['fix: update fixtures', 'src/a.test.ts'], ['fix: change timeout', '.github/workflows/test.yml'],
+    ['fix: stop hosted subagents'], ['feat: sync receipts'], ['fix: refuse old pair state'], ['fix: provision boxes'],
+  ].map(([subject, file = 'src/a.ts'], i) => ({ ...commit(subject, ['Show this.'], String(i).repeat(40)), files: [file] }));
+  const { evidence } = notes.buildReleaseNotes({ tag: 'v0.10.0', repo, commits });
+  assert.doesNotMatch(evidence, /\/commit\/|Show this|## /);
 });
 
 test('history folds commits confined to plumbing paths but keeps mixed changes', async (t) => {
   const { cwd, git } = fixture(t);
   const { readHistory } = await history();
-  const { renderNotes } = await notes();
+  const { buildReleaseNotes } = notes;
   git('init', '-q');
   git('commit', '--allow-empty', '-m', 'Initial commit');
   git('tag', 'v0.9.4');
@@ -270,39 +187,47 @@ test('history folds commits confined to plumbing paths but keeps mixed changes',
   git('commit', '-m', 'fix(roam): Moved data');
   git('commit', '--allow-empty', '-m', 'fix(roam): Empty visible change');
   const commits = readHistory('v0.9.4', 'HEAD', cwd);
-  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits });
-  assert.match(markdown, /Mixed visible change/);
-  assert.match(markdown, /Moved data/);
-  assert.match(markdown, /Empty visible change/);
-  assert.match(markdown, /and 7 internal roaming changes\./);
-  assert.doesNotMatch(markdown, /Internal update [0-6]/);
+  const { evidence } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits });
+  for (const { subject, sha } of commits) {
+    assert.equal(evidence.includes(`/commit/${sha}`), !/Internal update|Initial commit/.test(subject), subject);
+  }
 });
 
-test('curated text rejects withheld topics, local paths and local hostnames with the offending line', async () => {
-  const { renderNotes } = await notes();
+const finalNotes = text => `Spider remembers your session.\n\n## Fixed\n\n- ${text}\n`;
+
+test('final review allows install instructions last and sentences starting with None', () => {
+  const install = '\n## Install or update\n\n- Quit Pi before installing.\n';
+  const good = finalNotes('None of your settings change.');
+  assert.doesNotThrow(() => notes.checkReleaseNotes(good + install));
+  const { body } = notes.buildReleaseNotes({ tag: 'v0.10.0', repo, commits: [], roamingGuide: true });
+  assert.doesNotThrow(() => notes.checkReleaseNotes(body.replace(/^.+/, 'Spider remembers your session.')));
+  assert.throws(() => notes.checkReleaseNotes(good + install + '## Breaking changes or upgrade steps\n- Restart Pi.'));
+  assert.throws(() => notes.checkReleaseNotes(finalNotes('N/A.')));
+});
+
+test('final review accepts grouped prose and refuses a draft, empty groups, duplicates and placeholders', () => {
+  const good = finalNotes('Reconnecting keeps your active session open.');
+  assert.doesNotThrow(() => notes.checkReleaseNotes(good + '\n## Breaking changes or upgrade steps\n\n- Restart Pi.\n'));
+  for (const bad of [notes.buildReleaseNotes({ tag: 'v0.10.0', repo, commits: [] }).body,
+    '', good + '\n## New\n- Another feature.\n', good + '\n## Fixed\n- Another fix.\n',
+    good + '\n## New\n', good + '- Reconnecting keeps your active session open.\n',
+    good.replace('Fixed', 'Highlights'), good.replace('- Reconnecting', 'Reconnecting'),
+    finalNotes('None (tests only).'), finalNotes('none.'),
+    finalNotes('Keeps your session, and.'), finalNotes('A change. None (tests only).'), finalNotes('x'.repeat(60_000) + '.')]) {
+    assert.throws(() => notes.checkReleaseNotes(bad), bad.slice(0, 100));
+  }
+});
+
+test('review checks the opening and bullets for withheld topics, paths, hostnames and unshipped models', () => {
   for (const bad of ['SOAK kit', 'provisioning', 'hub', 'mirror', 'sync proof', 'pairing', 'remote subagents',
-    'devtunnel', 'codespaces', 'dev boxes', '/Users/example/file', 'host.local']) {
-    for (const curated of [
-      { opening: `Unsafe ${bad}.`, highlights: ['Safe highlight.'] },
-      { opening: 'Safe opening.', highlights: [`Unsafe ${bad}.`] },
-    ]) {
-      assert.throws(() => renderNotes({ tag: 'v0.10.0', repo, commits: [], curated }), error =>
-        error.message.includes(`Unsafe ${bad}.`), bad);
+    'devtunnel', 'codespaces', 'dev boxes', '/Users/example/file', 'host.local',
+    'gpt-6.2-sol', 'claude-unknown', 'gpt-6-terra', 'gpt-6.1-sol-preview', 'private-luna', 'private-terra2']) {
+    for (const text of [finalNotes(`Unsafe ${bad}.`), finalNotes('Safe.').replace('Spider', bad)]) {
+      assert.throws(() => notes.checkReleaseNotes(text), /Unsafe public release text/, bad);
     }
   }
-  assert.doesNotThrow(() => renderNotes({ tag: 'v0.10.0', repo, commits: [], curated: {
-    opening: 'A soaked dish and a mirrored display.', highlights: ['A hubcap.'],
-  } }));
-});
-
-test('the final notes reject unshipped model IDs but accept exact shipped defaults', async () => {
-  const { renderNotes } = await notes();
-  for (const model of ['gpt-6.2-sol', 'claude-unknown', 'gpt-6-terra', 'gpt-6.1-sol-preview', 'private-luna', 'private-terra2']) {
-    assert.throws(() => renderNotes({ tag: 'v0.10.0', repo, commits: [commit(`fix: Use ${model}`)] }),
-      error => error.message.includes(model), model);
-  }
   for (const model of ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6-sol', 'claude-opus-5.5']) {
-    assert.match(renderNotes({ tag: 'v0.10.0', repo, commits: [commit(`fix: Use ${model}`)] }), new RegExp(model.replaceAll('.', '\\.')));
+    assert.doesNotThrow(() => notes.checkReleaseNotes(finalNotes(`Use ${model}.`)));
   }
 });
 

@@ -23,6 +23,12 @@ export function planRelease({ baseTag, head, commits, ci, dryRun = false, bump =
 
 function run() {
   const { GITHUB_REPOSITORY: repo, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary } = process.env;
+  if (process.argv[2] === '--check-drafts') {
+    const ready = process.env.DRAFT_IDS.trim() === '';
+    if (!ready) appendFileSync(summary, 'Skipped: publish the waiting draft before tagging another release.\n');
+    appendFileSync(output, `ready=${ready}\n`);
+    return;
+  }
   const dryRun = process.env.DRY_RUN === 'true';
   const head = git(['rev-parse', 'HEAD']);
   const main = git(['rev-parse', 'refs/remotes/origin/main']);

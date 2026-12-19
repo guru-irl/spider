@@ -1,6 +1,9 @@
 import { fixtureIntercom } from "./intercom-move-fixture.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { readTranscript } from "@spider/context";
+import { inspectSession, stageSession } from "@spider/roam/session-file";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
@@ -11,6 +14,7 @@ import { openFreezeJournal } from "@spider/roam/journal";
 import { unfinishedFreeze } from "@spider/roam/participant-supervisor";
 import type { FreezePorts } from "../freeze.js";
 import type { AdmissionGate } from "../admission.js";
+import { createDormantControl } from "../control.js";
 const freeze = await import("../freeze.js").catch(() => ({} as typeof import("../freeze.js")));
 
 const MACHINE = "11111111-1111-4111-8111-111111111111";
@@ -27,7 +31,7 @@ function fixture() {
   }
   const stores = [first.db, second.db];
   const file = join(first.root, "session.jsonl");
-  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "session-1", cwd: first.root }) + "\n" +
+  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "session-1", timestamp: "2026-01-01T00:00:00Z", cwd: first.root }) + "\n" +
     JSON.stringify({ type: "message", id: "leaf-1", parentId: null, timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: "fixture", timestamp: 1 } }) + "\n");
   const journal = openFreezeJournal(join(first.root, "roam", "journal.db"));
   const home: Home = { sessionId: "session-1", machineId: MACHINE, epoch: 2, moveId: null, updatedAt: 1 };
@@ -86,6 +90,96 @@ it("freeze stops all producers before durable acknowledgement", async () => {
   expect(ordinaryWritesAfterAck).toBe(0);
   expect(unfinishedFreeze(f.first.root, "session-1")).toBe(true);
   expect(f.admitted()).toBe(false);
+}, 5000);
+
+const stamp = "2026-01-02T00:00:00Z";
+const jsonLine = (entry: unknown) => `${JSON.stringify(entry)}\n`;
+const compact = (id: string, parentId: string, firstKeptEntryId: unknown = id) =>
+  ({ type: "compaction", id, parentId, timestamp: stamp, firstKeptEntryId, summary: "Saved summary", tokensBefore: 10 });
+const message = (id: string, parentId: string) =>
+  ({ type: "message", id, parentId, timestamp: stamp, message: { role: "user", content: "Later message", timestamp: 2 } });
+
+it.each([
+  { name: "on the selected branch", leaf: "compact", later: false, context: ["compact"] },
+  { name: "on an abandoned branch", leaf: "leaf-1", later: false, context: ["leaf-1"] },
+  { name: "followed by a message", leaf: "later", later: true, context: ["compact", "later"] },
+])("freezes and reopens a retain-none compaction $name", async ({ leaf, later, context }) => {
+  const f = fixture();
+  appendFileSync(f.file, jsonLine(compact("compact", "leaf-1")) + (later ? jsonLine(message("later", "compact")) : ""));
+  const original = readFileSync(f.file);
+  f.ports.inspect = async () => ({ blockers: [], file: f.file, cwd: f.first.root, leaf,
+    owner: { bootId: "boot", pid: process.pid, startTime: "fixture" } });
+
+  const ack = await freeze.freezeParticipant(f.operation, f.ports);
+  expect(ack).toMatchObject({ leaf, size: original.length, sha256: createHash("sha256").update(original).digest("hex") });
+  // Repeating the operation reads and verifies the persisted acknowledgement.
+  expect(await freeze.freezeParticipant(f.operation, f.ports)).toEqual(ack);
+  expect(readFileSync(f.file)).toEqual(original);
+
+  const source = await inspectSession(f.file, "session-1", ack.leaf);
+  const staged = await stageSession({ source, destinationCwd: f.first.root, destinationParent: null,
+    segment: { version: 1, moveId: "move-1", epoch: 2, previousMachine: MACHINE,
+      nextMachine: "22222222-2222-4222-8222-222222222222", historyMachine: MACHINE, parentRef: null } }, join(f.first.root, "staging"));
+  const reopened = SessionManager.open(staged.file);
+  expect(reopened.getLeafId()).toBe(staged.leaf);
+  expect(reopened.buildContextEntries().map(entry => entry.id)).toEqual([...context, staged.leaf]);
+  // Transcript import reads full branch history, not Pi's compacted model context.
+  expect(readTranscript(staged.file).messages).toEqual([
+    { role: "user", text: "fixture" },
+    ...(later ? [{ role: "user", text: "Later message" }] : []),
+  ]);
+  if (leaf !== "leaf-1") {
+    expect(reopened.buildSessionContext().messages).toContainEqual(expect.objectContaining({ role: "compactionSummary", summary: "Saved summary" }));
+  }
+}, 5000);
+
+it("dormant control inspects and freezes a retain-none compaction", async () => {
+  const f = fixture();
+  appendFileSync(f.file, jsonLine(compact("compact", "leaf-1")) + jsonLine(message("later", "compact")));
+  const blockers = { sessionId: "session-1", address: { sessionId: "session-1", scopeId: null },
+    activity: { busy: () => false, bashRunning: () => false, promptOpen: () => false },
+    broker: async () => ({ asks: [], pendingDispatch: [], unknownOutcomes: [], unobservedReceipts: [] }),
+    bridge: () => ({ asks: [], pendingDispatch: [], unknownOutcomes: [], unobservedReceipts: [] }),
+    localRoutes: async () => [], topLevelJobs: async () => [], childJobs: async () => [], localJobs: async () => [] };
+  const control = createDormantControl({ sessionId: "session-1", file: f.file, cwd: f.first.root, home: f.home,
+    journal: f.journal, stores: f.stores, expectedStores: f.ports.expectedStores, blockerPorts: blockers, intercom: f.ports.intercom,
+    ingestThrough: f.ports.ingestThrough, authorizeAbort: f.ports.authorizeAbort, onHubRestored: f.ports.onHubRestored,
+    async retryAbort() {}, async authorizeRetire() { return null; } });
+  const inspection: Operation = { ...f.operation, id: "inspect-1", kind: "session-inspect" };
+  expect(await control(inspection)).toMatchObject({ code: 0, reason: "inspected", value: { leaf: "later", owner: null } });
+  const ack = await control(f.operation);
+  expect(ack).toMatchObject({ code: 0, reason: "frozen", value: { leaf: "later", owner: null } });
+  expect(await control(f.operation)).toEqual(ack);
+}, 5000);
+
+it.each([
+  { name: "unknown boundary", tail: jsonLine(compact("compact", "leaf-1", "unknown")), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "forward message boundary", tail: jsonLine(compact("compact", "leaf-1", "later")) + jsonLine(message("later", "compact")), leaf: "later", error: /^Invalid compaction boundary$/ },
+  { name: "forward compaction boundary", tail: jsonLine(compact("compact", "leaf-1", "other")) + jsonLine(compact("other", "compact")), leaf: "other", error: /^Invalid compaction boundary$/ },
+  { name: "null boundary", tail: jsonLine(compact("compact", "leaf-1", null)), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "numeric boundary", tail: jsonLine(compact("compact", "leaf-1", 42)), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "empty boundary", tail: jsonLine(compact("compact", "leaf-1", "")), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "missing boundary", tail: jsonLine({ ...compact("compact", "leaf-1"), firstKeptEntryId: undefined }), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "duplicate self-boundary ID", tail: jsonLine(compact("leaf-1", "leaf-1")), leaf: "leaf-1", error: /^Invalid session graph$/ },
+  { name: "invalid parent", tail: jsonLine(compact("compact", "missing")), leaf: "compact", error: /^Invalid session graph$/ },
+  { name: "malformed JSON", tail: '{"type":"compaction",}\n', leaf: "leaf-1", error: SyntaxError },
+  { name: "non-object entry", tail: '[]\n', leaf: "leaf-1", error: /^Invalid session entry$/ },
+])("refuses $name during freeze", async ({ tail, leaf, error }) => {
+  const f = fixture();
+  appendFileSync(f.file, tail);
+  f.ports.inspect = async () => ({ blockers: [], file: f.file, cwd: f.first.root, leaf, owner: null });
+  await expect(freeze.freezeParticipant(f.operation, f.ports)).rejects.toThrow(error);
+  expect(f.journal.read("freeze-1").some(row => row.action === "done")).toBe(false);
+  expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["active", "active"]);
+}, 5000);
+
+it("retains an earlier compaction as a valid ancestor boundary", async () => {
+  const f = fixture();
+  appendFileSync(f.file, jsonLine(compact("first", "leaf-1")) + jsonLine(compact("second", "first", "first")));
+  f.ports.inspect = async () => ({ blockers: [], file: f.file, cwd: f.first.root, leaf: "second", owner: null });
+  const ack = await freeze.freezeParticipant(f.operation, f.ports);
+  expect(await freeze.freezeParticipant(f.operation, f.ports)).toEqual(ack);
+  expect(await inspectSession(f.file, "session-1")).toMatchObject({ leaf: "second" });
 }, 5000);
 
 it("refuses an incomplete discovered store roster without closing admission", async () => {

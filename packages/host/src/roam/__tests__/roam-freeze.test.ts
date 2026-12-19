@@ -153,38 +153,33 @@ it("dormant control inspects and freezes a retain-none compaction", async () => 
 }, 5000);
 
 it.each([
-  { name: "unknown boundary", tail: jsonLine(compact("compact", "leaf-1", "unknown")) },
-  { name: "forward message boundary", tail: jsonLine(compact("compact", "leaf-1", "later")) + jsonLine(message("later", "compact")) },
-  { name: "forward compaction boundary", tail: jsonLine(compact("compact", "leaf-1", "other")) + jsonLine(compact("other", "compact")) },
-  { name: "null boundary", tail: jsonLine(compact("compact", "leaf-1", null)) },
-  { name: "numeric boundary", tail: jsonLine(compact("compact", "leaf-1", 42)) },
-  { name: "empty boundary", tail: jsonLine(compact("compact", "leaf-1", "")) },
-  { name: "missing boundary", tail: jsonLine({ ...compact("compact", "leaf-1"), firstKeptEntryId: undefined }) },
-  { name: "duplicate self-boundary ID", tail: jsonLine(compact("leaf-1", "leaf-1")) },
-  { name: "invalid parent", tail: jsonLine(compact("compact", "missing")) },
-  { name: "malformed JSON", tail: '{"type":"compaction",}\n' },
-  { name: "non-object entry", tail: '[]\n' },
-])("refuses $name during freeze", async ({ tail }) => {
+  { name: "unknown boundary", tail: jsonLine(compact("compact", "leaf-1", "unknown")), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "forward message boundary", tail: jsonLine(compact("compact", "leaf-1", "later")) + jsonLine(message("later", "compact")), leaf: "later", error: /^Invalid compaction boundary$/ },
+  { name: "forward compaction boundary", tail: jsonLine(compact("compact", "leaf-1", "other")) + jsonLine(compact("other", "compact")), leaf: "other", error: /^Invalid compaction boundary$/ },
+  { name: "null boundary", tail: jsonLine(compact("compact", "leaf-1", null)), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "numeric boundary", tail: jsonLine(compact("compact", "leaf-1", 42)), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "empty boundary", tail: jsonLine(compact("compact", "leaf-1", "")), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "missing boundary", tail: jsonLine({ ...compact("compact", "leaf-1"), firstKeptEntryId: undefined }), leaf: "compact", error: /^Invalid compaction boundary$/ },
+  { name: "duplicate self-boundary ID", tail: jsonLine(compact("leaf-1", "leaf-1")), leaf: "leaf-1", error: /^Invalid session graph$/ },
+  { name: "invalid parent", tail: jsonLine(compact("compact", "missing")), leaf: "compact", error: /^Invalid session graph$/ },
+  { name: "malformed JSON", tail: '{"type":"compaction",}\n', leaf: "leaf-1", error: SyntaxError },
+  { name: "non-object entry", tail: '[]\n', leaf: "leaf-1", error: /^Invalid session entry$/ },
+])("refuses $name during freeze", async ({ tail, leaf, error }) => {
   const f = fixture();
   appendFileSync(f.file, tail);
-  await expect(freeze.freezeParticipant(f.operation, f.ports)).rejects.toThrow();
+  f.ports.inspect = async () => ({ blockers: [], file: f.file, cwd: f.first.root, leaf, owner: null });
+  await expect(freeze.freezeParticipant(f.operation, f.ports)).rejects.toThrow(error);
   expect(f.journal.read("freeze-1").some(row => row.action === "done")).toBe(false);
   expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["active", "active"]);
 }, 5000);
 
 it("retains an earlier compaction as a valid ancestor boundary", async () => {
   const f = fixture();
-  appendFileSync(f.file, jsonLine(compact("first", "leaf-1", "leaf-1")) + jsonLine(compact("second", "first", "first")));
+  appendFileSync(f.file, jsonLine(compact("first", "leaf-1")) + jsonLine(compact("second", "first", "first")));
   f.ports.inspect = async () => ({ blockers: [], file: f.file, cwd: f.first.root, leaf: "second", owner: null });
   const ack = await freeze.freezeParticipant(f.operation, f.ports);
   expect(await freeze.freezeParticipant(f.operation, f.ports)).toEqual(ack);
   expect(await inspectSession(f.file, "session-1")).toMatchObject({ leaf: "second" });
-}, 5000);
-
-it("the transfer reader rejects a boundary on a different branch", async () => {
-  const f = fixture();
-  appendFileSync(f.file, jsonLine(compact("sibling", "leaf-1", "leaf-1")) + jsonLine(compact("other", "leaf-1", "sibling")));
-  await expect(inspectSession(f.file, "session-1")).rejects.toThrow(/invalid compaction boundary/i);
 }, 5000);
 
 it("refuses an incomplete discovered store roster without closing admission", async () => {

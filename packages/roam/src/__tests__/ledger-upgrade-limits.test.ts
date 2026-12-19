@@ -110,6 +110,7 @@ it("retains and inspects a journal beyond 100,000 rows without losing pending op
     CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT);
     INSERT INTO roam_operations VALUES ('pending-operation', NULL)`);
   db.close();
+  truncateSync(join(roam, "journal.db"), 120 * 1024 * 1024);
   const part = f.collect();
   expect(part.errors.some(error => error.code === "journal-unavailable")).toBe(false);
   expect(part.journal?.tables.evidence?.rows).toHaveLength(100001);
@@ -128,6 +129,13 @@ it("retains and inspects a journal beyond 100,000 rows without losing pending op
 it("holds a session whose entry refers to missing history", () => {
   const f = fixture(), file = join(f.root, "session.jsonl");
   writeFileSync(file, `${f.header("session")}\n${JSON.stringify({ type: "message", id: "turn", parentId: "missing", timestamp: TIME, message: {} })}\n`);
+  const part = f.collect();
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
+});
+
+it("holds a session entry with duplicate identity fields", () => {
+  const f = fixture(), file = join(f.root, "session.jsonl");
+  writeFileSync(file, `${f.header("session")}\n{"type":"message","id":"first","id":"second","parentId":null,"timestamp":"${TIME}"}\n`);
   const part = f.collect();
   expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
 });

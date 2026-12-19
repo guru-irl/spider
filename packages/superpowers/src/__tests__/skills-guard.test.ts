@@ -21,6 +21,11 @@ function walk(dir: string): string[] {
 }
 const EXPECTED_14 = ["brainstorming","dispatching-parallel-agents","executing-plans","finishing-a-development-branch","receiving-code-review","requesting-code-review","subagent-driven-development","systematic-debugging","test-driven-development","using-git-worktrees","using-superpowers","verification-before-completion","writing-plans","writing-skills"];
 const EXPECTED_15 = [...EXPECTED_14, "upstream-watch"];
+it("ships release-notes as a Spider skill outside the upstream collection", () => {
+  const skill = readFileSync(path.join(skillsDir, "../spider-skills/release-notes/SKILL.md"), "utf8");
+  expect(skill).toMatch(/^---\nname: release-notes\ndescription: Use when .+\n---\n/);
+});
+
 describe("skills vendoring guard", () => {
   it("contains all 15 shipped skills, each with a SKILL.md", () => {
     for (const name of EXPECTED_15) {

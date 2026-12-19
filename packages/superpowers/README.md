@@ -13,6 +13,11 @@ This package owns:
 
 It does not own the `spider skill` action itself. The host and organism packages load and invoke skills at runtime. This package supplies the file paths and managed instructions. `upstream-watch` returns findings; it neither creates Ledger commitments nor merges changes. Other packages implement memory, search, Ledger work, and subagent dispatch.
 
+Spider maintains two skills in `spider-skills/` separately from the vendored collections:
+
+- [release-notes](spider-skills/release-notes/SKILL.md) covers changelogs and release drafts.
+- [security-review](spider-skills/security-review/SKILL.md) covers security reviews of changes and components.
+
 These are the 15 skills on disk under `skills/` today:
 
 - `brainstorming`

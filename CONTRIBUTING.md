@@ -15,7 +15,7 @@ npm run dev
 
 ## Write a release note
 
-For each user-facing commit, add one `Release-note:` trailer after the commit body, separated by a blank line. Write one plain sentence that says what users can do now or what works better. The release workflow copies that sentence into Highlights.
+For each user-facing commit, add one `Release-note:` trailer after the commit body, separated by a blank line. Write one plain sentence that says what users can do now or what works better. The [release editor](docs/release-process.md#write-and-review-the-notes) checks it against the change before writing the notes.
 
 ```text
 fix(roam): retain the session after reconnecting

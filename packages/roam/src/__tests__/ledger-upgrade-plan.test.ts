@@ -14,6 +14,7 @@ import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkedCut, evidenceDigest, originalChanges, proveMovedHistory, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { openDb, openDbReadOnly, openSqliteRaw, writeRoamMachineRole } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import type { StoreKey } from "@spider/db-core/roam/types";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
@@ -116,7 +117,7 @@ function retiredWorktree(f: ReturnType<typeof roamingInput>, association = true)
     for (const [source, scope] of [[local.projects[0].path, "worktree"], [local.repos[0].path, "repo"]] as const) {
       const original = openDb(source, { fileMustExist: true });
       if (scope === "repo") original.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
-      const { key, stream } = original.prepare("SELECT store_key AS key,stream_id AS stream FROM roam_meta WHERE id=1").get() as { key: string; stream: string };
+      const { key, stream } = original.prepare("SELECT store_key AS key,stream_id AS stream FROM roam_meta WHERE id=1").get() as { key: StoreKey; stream: string };
       original.close();
       const target = join(directory, `${createHash("sha256").update(key).digest("hex")}.db`);
       copyFileSync(source, target);
@@ -768,7 +769,7 @@ it.each(["direct", "partial", "extra-ledger", "extra-fts"] as const)("applies a 
       copyFileSync(target, source);
       const native = lstatSync(source, { bigint: true }), linked = lstatSync(target, { bigint: true });
       const targetDb = openDb(target, { fileMustExist: true });
-      const { key, stream } = targetDb.prepare("SELECT store_key AS key,stream_id AS stream FROM roam_meta WHERE id=1").get() as { key: string; stream: string };
+      const { key, stream } = targetDb.prepare("SELECT store_key AS key,stream_id AS stream FROM roam_meta WHERE id=1").get() as { key: StoreKey; stream: string };
       try { writeLocal(targetDb, "context-cutover-source", key, { source: { key, file: source, machineId: BOX, streamId: stream,
         storage: "native", dev: String(native.dev), ino: String(native.ino) }, sha256: "a".repeat(64) }); }
       finally { targetDb.close(); }

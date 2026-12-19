@@ -1,4 +1,4 @@
-import { readDepartures } from "./ledger-upgrade-moves";
+import { isBoxParticipant, readDepartures } from "./ledger-upgrade-moves";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -535,7 +535,11 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     if (configuration.some(item => item.path.endsWith(`${sep}machine.json`) && item.kind === "missing")) errors.push({ code: "machine-identity-missing" });
   }
   for (const row of journal?.tables.roam_peer_reservations?.rows ?? []) observeAlias(row.alias_key, row.machine_id, journalPath);
+  const config = configuration.find(item => item.path === join(sources.globalRoot, "roam", "config.json"))?.facts;
   for (const row of journal?.tables.roam_operations?.rows ?? []) {
+    // A box never writes the hub result. Defer only its participant rows to the cohort proof below.
+    if (record(config) && config.role === "box" && config.machineId === sources.machine &&
+        isBoxParticipant(row, sources.machine, config.hubMachineId)) continue;
     if (row.result_json === null || !Object.hasOwn(row, "result_json")) errors.push({ code: "pending-operation", path: journalPath,
       ...(text(row.operation_id) ? { detail: row.operation_id } : {}) });
   }
@@ -935,6 +939,15 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
   holders.sort((a, b) => order(a.key, b.key));
   const evidence: CohortEvidence = { cohort: raw.cohort, parts, writers, stores, holders };
   const canonical = { version: 1, cohort: raw.cohort, parts: rawParts, writers, stores, holders, resolutions: raw.resolutions };
-  const verdicts = verifyInputs(evidence, readDepartures(parts.map(part => part.content)));
+  // Only departures reached from an ordered home chain can discharge a participant operation.
+  const pending = new Set(parts.flatMap(({ content }) => (content.journal?.tables.roam_operations?.rows ?? [])
+    .filter(row => row.result_json == null).map(row => canonicalScopedJson([content.machine, row.operation_id ?? null]))));
+  const verdicts = verifyInputs(evidence, readDepartures(parts.map(part => part.content), pending));
+  if (pending.size) for (const verdict of verdicts) {
+    if (!verdict.candidate) continue;
+    verdict.candidate = false;
+    verdict.reasons = [];
+    verdict.unresolved.push("Unmatched participant operation");
+  }
   return { sha256: hash(canonicalScopedJson(canonical)), verdicts, impacts: fileImpact(verdicts) };
 }

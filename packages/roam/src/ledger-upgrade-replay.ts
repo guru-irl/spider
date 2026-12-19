@@ -37,7 +37,7 @@ export function checkedPlan(bundle: InventoryBundle, releaseDigest: Sha, limit: 
 }
 
 /** Replay the strict parser's findings, never a decision deserialized from a plan. */
-export function replayUpgradeEvidence(manifest: Manifest): ReplayedCut {
+export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>): ReplayedCut {
   if (!manifest.evidence) throw new Error("Missing verified inventory");
   const { bundle, plan, verdicts } = manifest.evidence;
   if (manifest.resolutions.length || plan.resolutions.length || bundle.resolutions.length) throw new UnsupportedResolutions();
@@ -94,5 +94,5 @@ export function replayUpgradeEvidence(manifest: Manifest): ReplayedCut {
     }
   }
   return { hub, release: plan.releaseDigest, limit: plan.limit, generation, writers, observed: writers, owners, missing,
-    pins, placements, backup, operations: [], readDeparture: readDepartures(bundle.parts.map(part => part.content)) };
+    pins, placements, backup, operations: [], readDeparture: readDepartures(bundle.parts.map(part => part.content), pending) };
 }

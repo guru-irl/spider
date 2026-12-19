@@ -3,13 +3,15 @@ import { checkedCut, evidenceDigest, type CollectedFile, type Owner, type Replay
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { parseRoamJson } from "@spider/db-core/roam/codec";
 import type { LegacyInventory } from "@spider/db-core/roam/upgrade-input";
+import { isBoxParticipant } from "./ledger-upgrade-moves";
 import { replayUpgradeEvidence } from "./ledger-upgrade-replay";
 import type { Manifest, Resolution } from "./ledger-upgrade-contracts";
 
 // F04 owns strict decoding, ancestry and catalog replay. No deserialized verdict
 // or checked file is accepted in place of that independent replay.
 function replay(bundle: Manifest) {
-  const facts = replayUpgradeEvidence(bundle);
+  const pending = new Set<string>();
+  const facts = replayUpgradeEvidence(bundle, pending);
   const files: CollectedFile[] = [];
   for (const part of bundle.parts) {
     if (part.version !== 1 || part.cohort !== bundle.cohort) throw new Error("Different cohort part");
@@ -17,6 +19,10 @@ function replay(bundle: Manifest) {
     // operation may have started before the first session ID was recorded.
     const journal = (part as typeof part & { journal?: { tables: LegacyInventory["tables"] } | null }).journal;
     for (const op of journal?.tables.roam_operations?.rows ?? []) {
+      if (isBoxParticipant(op, part.machine, facts.hub)) {
+        pending.add(canonicalScopedJson([part.machine, op.operation_id]));
+        continue;
+      }
       if (typeof op.result_json !== "string" || parseRoamJson(op.result_json) === null) throw new Error("Incomplete journal operation");
     }
     for (const freeze of journal?.tables.freeze_journal?.rows ?? []) {
@@ -29,7 +35,7 @@ function replay(bundle: Manifest) {
       files.push({ inventory: file.inventory, machine: part.machine, globalRoot: part.sources.globalRoot });
     }
   }
-  return { facts, files };
+  return { facts, files, pending };
 }
 
 type BoundResolution = Resolution & { source: string };
@@ -81,6 +87,7 @@ function decisions(bundle: Manifest, state: ReturnType<typeof replay>) {
 
 export function resolveManifest(bundle: Manifest, choice: Resolution): Manifest {
   const state = replay(bundle);
+  if (state.pending.size) throw new Error("Incomplete journal operation");
   const { bound } = bind(bundle, choice, state);
   const revised = { ...bundle, resolutions: [...bundle.resolutions, bound] };
   decisions(revised, state);
@@ -93,6 +100,8 @@ export function confirmedFiles(bundle: Manifest, cohort: string, digest: string,
   if (digest !== manifest) throw new Error("Wrong confirmation digest");
   const state = replay(bundle);
   const files = checkedCut(state.files, decisions(bundle, state), manifest, homes);
+  // checkedCut replays every ordered departure before we accept any deferred box rows.
+  if (state.pending.size) throw new Error("Incomplete journal operation");
   verifyHomeEvidence(files, homes);
   return files;
 }

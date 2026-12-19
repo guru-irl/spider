@@ -502,6 +502,20 @@ describe("v0 real transfer",()=>{
    nextStep: "Close the local pi session and its jobs, then rerun relocate.",
   } });
  });
+ it.each(["wait-exit", "wait-terminal"])("keeps the Stop timeout and records the last shutdown check at %s", async substep => {
+  const f = stopFixture();
+  const moving = { sessionId: id, machineId: hub, epoch: 2, state: "moving" as const, destination: box, moveId: "v0-test" as RelocateId, updatedAt: 1 };
+  // The owner exits at tick 20. The core can still report its terminal as live.
+  const limit = substep === "wait-exit" ? 10 : 30;
+  f.io.terminals = async () => [{ terminal: "t", state: "live", pid: 42, owned: true }];
+  const failure = vi.fn();
+  const time = { signal: new AbortController().signal, remaining: () => limit - f.clock.now(), close() {} };
+  const stopped = await stopLocalSession(id, moving, f.io, f.clock, limit, undefined, failure, undefined, time);
+  expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout" } });
+  expect(failure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+   substep, code: "ETIMEDOUT", pid: 42, shutdown: { delivered: false }, fallback: "delivered",
+  }));
+ });
  it("records the shutdown transport error and the rejected fallback signal", async () => {
   const f = transferFixture(), { io } = stopFixture();
   const moving = await f.options.homes.read(id);

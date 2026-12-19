@@ -299,7 +299,25 @@ it.each(["write", "read"] as const)("does not remove through a changed route aft
     async remove() { removals++; return true; },
   };
   expect(await probeTransfer(route, peer, slot, scratchRoot)).toMatchObject({
-    ok: false, reason: operation === "write" ? "transfer-write" : "transfer-read", cleanup: { removed: false },
+    ok: false, reason: "transfer-route", cleanup: { removed: false },
+  });
+  expect(removals).toBe(0);
+});
+
+it.each(["changed", "unknown", "failed"] as const)("refuses a route that is %s before cleanup", async state => {
+  let stored = Buffer.alloc(0), resolutions = 0, removals = 0;
+  const route = {
+    async resolve() {
+      if (++resolutions <= 2) return machine;
+      if (state === "failed") throw new Error("/private/detail");
+      return state === "changed" ? run : null;
+    },
+    async put(_path: string, bytes: Buffer) { stored = Buffer.from(bytes); },
+    async read() { return stored; },
+    async remove() { removals++; return true; },
+  };
+  expect(await probeTransfer(route, peer, slot, scratchRoot)).toMatchObject({
+    ok: false, reason: "transfer-route", cleanup: { removed: false },
   });
   expect(removals).toBe(0);
 });

@@ -230,9 +230,15 @@ it.each(["source-fence", "source-inode", "target-history", "target-inode", "thir
   },
 );
 
-it.each(["none", "source", "source-fence", "source-inode", "target", "target-proof", "target-inode", "backup", "third-stream"] as const)(
+it.each(["none", "source", "source-fence", "source-inode", "target", "target-proof", "target-inode", "target-unprojected", "backup", "third-stream"] as const)(
   "resumes a partially applied retired-copy plan and refuses %s changes", change => {
-    const f = roamingInput("first"), { source, target } = retiredWorktree(f);
+    const f = roamingInput("first");
+    if (change === "target-unprojected") {
+      const db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+      try { db.exec("CREATE TABLE custom_history(value TEXT); INSERT INTO custom_history VALUES ('original')"); }
+      finally { db.close(); }
+    }
+    const { source, target } = retiredWorktree(f);
     const { plan, apply, manifest, output } = fixture("first", f);
     const original = readFileSync(source), planned = plan();
     expect(planned.code, planned.err).toBe(0);
@@ -252,10 +258,12 @@ it.each(["none", "source", "source-fence", "source-inode", "target", "target-pro
       renameSync(path, `${path}.old`); writeFileSync(path, bytes);
     }
     if (change === "target") appendFileSync(target, "changed");
-    if (change === "target-proof") {
+    if (change === "target-proof" || change === "target-unprojected") {
       const db = openDb(target, { fileMustExist: true });
-      try { db.prepare("UPDATE roam_ledger_upgrade SET proof='{}' WHERE k=?").run('["store"]'); }
-      finally { db.close(); }
+      try {
+        if (change === "target-proof") db.prepare("UPDATE roam_ledger_upgrade SET proof='{}' WHERE k=?").run('["store"]');
+        else db.exec("UPDATE custom_history SET value='changed'");
+      } finally { db.close(); }
     }
     if (change === "backup") {
       const directory = join(f.sources[1].globalRoot, "roam", "backups");

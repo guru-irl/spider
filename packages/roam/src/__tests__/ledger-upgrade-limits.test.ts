@@ -65,6 +65,17 @@ it("discovers roaming sessions and skips old non-session headers", () => {
   expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
 });
 
+it("retains a genuine versionless Pi v1 session header", () => {
+  const f = fixture(), sessions = join(f.global.root, "sessions"), project = join(sessions, "project");
+  mkdirSync(project, { recursive: true });
+  f.source.transcriptRoots = [sessions];
+  const file = join(project, `2026-01-01T00-00-00-000Z_${RUN}.jsonl`);
+  writeFileSync(file, `${JSON.stringify({ type: "session", id: RUN, cwd: f.global.root, timestamp: TIME })}\n`);
+  const part = f.collect();
+  expect(part.headers).toEqual([expect.objectContaining({ path: file, id: RUN, version: 1 })]);
+  expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
+});
+
 it("does not traverse unrelated worktrees or node_modules under an agent temp root", () => {
   const f = fixture(), other = join(f.root, "worktree");
   mkdirSync(join(other, "node_modules"), { recursive: true });

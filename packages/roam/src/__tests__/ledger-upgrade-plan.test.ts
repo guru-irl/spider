@@ -46,12 +46,14 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   const cohort = "joined";
   const contents = f.sources.map(source => {
     chmodSync(join(source.globalRoot, "roam"), 0o700);
-    const repo = openDb(source.repos[0].path, { fileMustExist: true });
-    try {
-      if (mode === "memory") repo.prepare("INSERT INTO memory(uuid,category,content,created_at,machine_id) VALUES (?,'insight','Local note',2,?)")
-        .run((source.machine === HUB ? "d" : "e").repeat(32), source.machine);
-      repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
-    } finally { repo.close(); }
+    if (source.repos.length) {
+      const repo = openDb(source.repos[0].path, { fileMustExist: true });
+      try {
+        if (mode === "memory") repo.prepare("INSERT INTO memory(uuid,category,content,created_at,machine_id) VALUES (?,'insight','Local note',2,?)")
+          .run((source.machine === HUB ? "d" : "e").repeat(32), source.machine);
+        repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
+      } finally { repo.close(); }
+    }
     // A private repo is declared without a project. Only the folder and links pair it to the worktree.
     const listed = f.departures?.some(through => through !== undefined) && source.machine !== HUB ? { ...source, repos: [],
       additional: [{ scope: "repo" as const, path: source.repos[0].path }] } : source;
@@ -69,7 +71,8 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   alter?.(contents[1], contents[0]);
   const parts = contents.map(content => ({ content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") }));
   const refs = parts.flatMap(part => part.content.files.map(file => ({ part: part.sha256, file: file.path })));
-  const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key, parts: parts.map(p => p.sha256) }));
+  const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key,
+    parts: parts.filter(p => p.content.files.some(file => file.inventory?.storeKey === key)).map(p => p.sha256) }));
   const bundle = { version: 1, cohort, parts, writers: refs, stores: refs, holders, resolutions: [] };
   const manifest = join(f.control, "bundle.json"), output = join(f.control, "plan.json");
   writeFileSync(manifest, canonicalScopedJson(bundle), { mode: 0o600 });
@@ -1118,6 +1121,19 @@ it("includes the private repo with no project label in the history proof", async
     inventory.digest = evidenceDigest(body);
   });
   expect(input.plan().code).not.toBe(0);
+});
+
+it("plans and confirms a global-only peer that uploaded memory without downloading the hub stream", () => {
+  const f = roamingInput("globalOnly");
+  const { plan, apply, parts, manifest, output } = fixture("first", f);
+  const peer = parts[2].content.files.find(file => file.scope === "global")!.inventory!;
+  expect(originalChanges(peer).map(row => row.entity)).toEqual(["global_memory"]);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const confirmed = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  expect(confirmed.some(file => file.inventory.file.instance === peer.file.instance)).toBe(true);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
 });
 
 it("converts open work without changing peer memory, its history or local repo memory", () => {

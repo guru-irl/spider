@@ -33,15 +33,18 @@ export function syncCauseCode(error: unknown): string | undefined {
   } catch { return undefined; }
 }
 export type SyncPhase = "pull" | "push" | "gather";
+const truncated = " [truncated]", safeStoreText = (value: string) => !/[\/\\\p{C}\p{Zl}\p{Zp}]/u.test(value);
 export function isSyncStoreLabel(value: unknown): value is string {
-  if (typeof value !== "string" || value.length > 1024 || /[\/\\\p{C}\p{Zl}\p{Zp}]/u.test(value)) return false;
-  if (/^(?:repo|worktree)#[0-9a-f]{16}$/.test(value)) return true;
+  if (typeof value !== "string" || value.length > 400 || !safeStoreText(value)) return false;
+  const length = [...value].length; if (length > 200) return false;
+  if (/^(?:repo|worktree)#[0-9a-f]{16}$/.test(value) || length === 200 && value.endsWith(truncated) && /^(?:repo|worktree):/.test(value)) return true;
   try { storeScope(value); return true; } catch { return false; }
 }
 export function syncStoreLabel(key?: StoreKey): string {
   try {
     const scope = storeScope(key);
-    return isSyncStoreLabel(key) ? key : `${scope}#${createHash("sha256").update(key!).digest("hex").slice(0, 16)}`;
+    if (safeStoreText(key!)) { const chars = [...key!]; return chars.length > 200 ? chars.slice(0, 188).join("") + truncated : key!; }
+    return `${scope}#${createHash("sha256").update(key!).digest("hex").slice(0, 16)}`;
   } catch { return "unknown"; }
 }
 export function syncReason(error: unknown, phase: SyncPhase, key?: StoreKey): string {

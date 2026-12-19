@@ -1,9 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { join } from "node:path";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { createReplica } from "@spider/db-core/testutil";
+import { writeLocal } from "@spider/db-core/roam/local-state";
+import { listStoreKeys } from "../store-inventory";
+import { readLocalIdentity } from "../runtime";
+import { summarizeSync } from "../relocate/service";
+import { createRelocateAdapters } from "../relocate/adapters";
+import { setHome } from "../relocate/set-home";
+import type { HomeStore, RelocateAdapterOptions, RelocateHome, SessionId, SessionPlacement } from "../relocate/types";
 import { revokeMachine } from "../revocation";
 import { openDb, type Db } from "@spider/db-core";
-import { putPlan, readAck, readBinding, readRelease, readRoot, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
+import { putPlan, readAck, readBinding, readPlan, readRelease, readRoot, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
 import { canonicalScopedJson, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
 import type { Completion, Cut, Pin, Plan, Sha } from "@spider/db-core/roam/upgrade-contracts";
 import type { JsonObject } from "@spider/db-core/roam/types";
@@ -18,7 +27,7 @@ import { createHomeStore } from "../relocate/home";
 import { createV0SyncTransport, dispatchRelocateAgent, parseAgentRequest } from "../relocate/remote";
 import * as staging from "../staging";
 import { createSync } from "../sync";
-import { BOX, BOX2, HUB, network } from "./sync-fixture";
+import { BOX, BOX2, BOX3, HUB, network } from "./sync-fixture";
 
 // Corruptions and simulated histories are test data; keep admission, pin
 // checks and all persisted acknowledgement and release codecs real.
@@ -176,6 +185,163 @@ it("omits unplanned peers before manual, automatic and inventory contacts", asyn
   for (const t of [...f.timers]) if (!t.cancelled) t.fn();
   await service.drain(); service.stop();
   expect(new Set(f.calls.map(call => call.machine))).toEqual(new Set([BOX]));
+});
+
+function excludedStores(admitted: string[], mixed = false) {
+  const { f, globalDb } = fixture([BOX, BOX2, BOX3], true);
+  const excluded = f.remotes.get(BOX3)!;
+  const repo = createReplica("repo", BOX3);
+  onTestFinished(() => repo.close());
+  excluded.global.db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("fixture-repo", repo.root);
+  writeLocal(excluded.global.db, "mapping-redirect", repo.storeKey, repo.db.raw.name);
+  for (const id of mixed ? [BOX2] : [BOX, BOX2]) f.remotes.get(id)!.global.db.prepare("DELETE FROM projects").run();
+  const keys = [excluded.worktree.storeKey, repo.storeKey];
+  const hubStores = keys.map(key => f.stores.openStore(key).db);
+  const admittedStore = f.remotes.get(BOX)!.worktree;
+  if (mixed) {
+    admittedStore.db.prepare("UPDATE roam_meta SET store_key=?").run(keys[0]);
+    admittedStore.storeKey = keys[0];
+  }
+  install(globalDb, pin(globalDb));
+  for (const remote of f.remotes.values()) install(remote.global.db, pin(globalDb));
+  for (const [i, remote] of [excluded.worktree.db, repo.db].entries()) {
+    install(hubStores[i], pin(hubStores[i]));
+    install(remote, pin(hubStores[i]));
+  }
+  if (mixed) install(admittedStore.db, pin(hubStores[0]));
+  const holders = [pin(globalDb), ...[...f.remotes.values()].map(remote => pin(remote.global.db)),
+    ...hubStores.map(pin), pin(excluded.worktree.db), pin(repo.db), ...(mixed ? [pin(admittedStore.db)] : [])]
+    .sort((a, b) => canonicalScopedJson([a.key, a.machine]).localeCompare(canonicalScopedJson([b.key, b.machine])));
+  globalDb.raw.transaction(() => putPlan(globalDb, { hub: HUB, digest: generation, holders })).immediate();
+
+  const dir = join(f.global.root, "roam");
+  mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);
+  const policy = { version: 1, hubMachineId: HUB,
+    peers: f.peers.filter(peer => admitted.includes(peer.machineId)).map(peer => ({ peer, coreId: `core-${peer.machineId}` })) };
+  const declaration = { enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB, peers: f.peers, coreUnit: "core",
+    peerPolicySha256: createHash("sha256").update(JSON.stringify(policy)).digest("hex") };
+  for (const [name, data] of [["machine.json", { machineId: HUB }], ["config.json", declaration], ["peer-policy.json", policy]] as const)
+    writeFileSync(join(dir, name), JSON.stringify(data), { mode: 0o600 });
+  const config = readLocalIdentity(f.global.root);
+  const resolved = vi.spyOn(f.transport, "resolve");
+  const service = createSync({ ...f, config, globalDb, stagingRoot: f.root });
+  return { f, config, globalDb, excluded, repo, hubStores, keys, resolved, service };
+}
+
+it.each(["all", "one", "none"] as const)("reports each unproved store when %s admitted peers sync", async target => {
+  const { f, globalDb, excluded, repo, keys, resolved, service } = excludedStores(target === "none" ? [] : [BOX, BOX2]);
+  for (const id of [BOX, BOX2]) expect(listStoreKeys(f.remotes.get(id)!.global.db)).toEqual(["global"]);
+  expect(listStoreKeys(globalDb)).toEqual(expect.arrayContaining(keys));
+  expect(listStoreKeys(excluded.global.db).sort()).toEqual(["global", ...keys].sort());
+  const outcomes = await service.sync(target === "one" ? BOX : undefined);
+  for (const key of keys) {
+    expect(readAck(globalDb, key, HUB)).toBeUndefined();
+    expect(readAck(globalDb, key, BOX3)).toBeUndefined();
+  }
+  expect(readAck(repo.db, repo.storeKey, BOX3)).toBeUndefined();
+  expect(new Set(resolved.mock.calls.map(([peer]) => peer.machineId)))
+    .toEqual(new Set(target === "none" ? [] : [BOX, BOX2]));
+  expect(f.calls.every(call => !keys.includes(call.operation.args.storeKey as typeof keys[number]))).toBe(true);
+  if (target === "all") for (const id of [BOX, BOX2]) {
+    expect(loadPeerState(globalDb, id, f.config.limits.targetBatchBytes).observation?.lastSyncAt).toBe(f.clock.now());
+  }
+  const failed = (rows: typeof outcomes) => rows.filter(row => row.code !== 0).map(row => row.reason).sort();
+  const expected = keys.map(key => `Ledger holder unavailable (${key})`).sort();
+  if (target === "one") {
+    expect(failed(outcomes)).toEqual([]);
+    expect(summarizeSync(outcomes).code).toBe(0);
+    const full = await service.sync();
+    expect(failed(full)).toEqual(expected);
+    expect(full.filter(row => row.code !== 0).map(row => row.operationId)).toEqual(["", ""]);
+  } else {
+    expect(summarizeSync(outcomes).code).not.toBe(0);
+    expect(failed(outcomes)).toEqual(expected);
+    expect(outcomes.filter(row => row.code !== 0).map(row => row.operationId)).toEqual(["", ""]);
+  }
+});
+
+it("keeps targeted results clean when a full sync joins the same round", async () => {
+  const { keys, service } = excludedStores([BOX, BOX2]);
+  const [targeted, full] = await Promise.all([service.sync(BOX), service.sync()]);
+  expect(targeted.filter(row => row.code)).toEqual([]);
+  expect(full.filter(row => row.code).map(row => row.reason).sort())
+    .toEqual(keys.map(key => `Ledger holder unavailable (${key})`).sort());
+});
+
+it("reports a mixed store to its admitted holder and once in a full sync", async () => {
+  const { f, globalDb, keys, service } = excludedStores([BOX, BOX2], true);
+  expect(listStoreKeys(f.remotes.get(BOX)!.global.db).sort()).toEqual(["global", keys[0]].sort());
+  expect(listStoreKeys(f.remotes.get(BOX2)!.global.db)).toEqual(["global"]);
+  const failed = (rows: Awaited<ReturnType<typeof service.sync>>) => rows.filter(row => row.code !== 0);
+  expect(failed(await service.sync(BOX))).toMatchObject([{ code: 1, reason: "Ledger holder unavailable", operationId: BOX }]);
+  expect(failed(await service.sync(BOX2))).toEqual([]);
+  const full = failed(await service.sync());
+  expect(full.map(row => row.reason).sort()).toEqual(keys.map(key => `Ledger holder unavailable (${key})`).sort());
+  expect(full.map(row => row.operationId)).toEqual(["", ""]);
+  for (const key of keys) expect(readAck(globalDb, key, HUB)).toBeUndefined();
+});
+
+it("waits for the hub-only proof round when the hub stops", async () => {
+  const { globalDb, keys, service } = excludedStores([]);
+  const plan = readPlan(globalDb);
+  put(globalDb, ["plan"], { ...plan, holders: plan.holders.filter(holder => holder.key === "global" || holder.machine === HUB) });
+  const round = service.sync();
+  service.stop();
+  try {
+    await service.drain();
+    for (const key of keys) expect(readAck(globalDb, key, HUB)).toMatchObject({ entries: [] });
+    expect((await round).filter(row => row.code)).toEqual([]);
+  } finally { await round; }
+});
+
+it("sets home on an admitted box while a full sync reports excluded stores", async () => {
+  const { f, config, globalDb, keys, service } = excludedStores([BOX, BOX2]);
+  expect(listStoreKeys(f.remotes.get(BOX)!.global.db)).toEqual(["global"]);
+  const id = "session-1" as SessionId;
+  let home: RelocateHome = { sessionId: id, machineId: HUB, epoch: 1, state: "running", destination: null, moveId: null, updatedAt: 1 };
+  const homes: HomeStore = {
+    read: async () => home, list: async () => [home], initialize: async () => { throw new Error("unexpected initialization"); },
+    compareAndSwap: async (_expected, next) => { home = next; return { kind: "applied", home }; },
+  };
+  const calls: string[] = [];
+  const transport: Transport = { ...f.transport, async exec(peer, _argv, options) {
+    expect(peer.machineId).toBe(BOX);
+    const request = JSON.parse(options.stdin!.toString());
+    calls.push(request.kind);
+    if (request.kind === "activate") return Buffer.from(JSON.stringify({ ok: true, value: { version: 1 } }));
+    if (request.kind === "home") return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, home } }));
+    throw new Error("Unexpected control request");
+  } };
+  const git = { journal: f.journal, limits: config.limits, scratch: f.root, worktreeCommand: null,
+    async run(): Promise<never> { throw new Error("Unexpected git"); } };
+  const options: RelocateAdapterOptions = { root: f.global.root, config, globalDb, homes, journal: f.journal, sync: service,
+    transport, clock: f.clock, git, limits: config.limits,
+    workspaceImport: { ...git, resolveCommonRepository: async () => null, lastExportedSnapshot: async () => null,
+      verifiedArtifactPath: async () => null } };
+  const adapters = createRelocateAdapters(options);
+  onTestFinished(() => adapters.dispose());
+  const placement: SessionPlacement = { sessionId: id, machineId: BOX, repoKey: "repo", workspaceId: "workspace",
+    repository: "/copy", cwd: "/copy", file: "/copy/session.jsonl", stores: [], historyMachine: HUB };
+  const ports = { ...adapters.setHome, homes, verifyLedger: async () => ({ ok: true as const, value: undefined }),
+    withSession: async <T>(_id: SessionId, run: () => Promise<T>) => run(),
+    locate: async () => ({ ok: true as const, value: placement }) };
+  const result = await setHome({ sessionId: id, destinationMachine: BOX, force: true,
+    confirmation: `reassign ${id} to ${BOX}; source will not run` }, ports);
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { machineId: BOX, epoch: 2, state: "running" } });
+  expect(calls).toEqual(["activate", "home"]);
+  for (const key of keys) expect(readAck(globalDb, key, HUB)).toBeUndefined();
+  expect((await service.sync()).filter(row => row.code).map(row => row.reason).sort())
+    .toEqual(keys.map(key => `Ledger holder unavailable (${key})`).sort());
+});
+
+it("proves hub-only stores without dispatching to any peer", async () => {
+  const { globalDb, keys, resolved, service } = excludedStores([]);
+  const plan = readPlan(globalDb);
+  put(globalDb, ["plan"], { ...plan, holders: plan.holders.filter(holder => holder.key === "global" || holder.machine === HUB) });
+  const outcomes = await service.sync();
+  expect(outcomes.filter(result => result.code)).toEqual([]);
+  for (const key of keys) expect(readAck(globalDb, key, HUB)).toMatchObject({ entries: [] });
+  expect(resolved).not.toHaveBeenCalled();
 });
 
 it("requires fresh capability and revocation checks before an offer", async () => {
@@ -358,7 +524,8 @@ it.each(["sealed", "first", "last", "empty"])("history-required: %s leaves the m
   put(db, ["store"], { ...readUpgrade(db), cut: value.home });
   home(db, value); waiting(project, value);
   const offset = f.calls.length;
-  expect(await service.sync()).toContainEqual(expect.objectContaining({ code: 1, reason: "history-required" }));
+  expect(await service.sync(BOX)).toContainEqual(expect.objectContaining({ code: 1, reason: "history-required" }));
+  expect(await service.sync()).toContainEqual(expect.objectContaining({ code: 1, reason: `history-required (${key})` }));
   expect(f.calls.slice(offset).filter(c => c.operation.args.storeKey === key && c.operation.kind === "export")).toEqual([]);
   expect(f.stores.cursor(key, BOX, receiver.stream)).toBe(2);
   expect(readRelease(globalDb, key, value.root)).toBeUndefined();
@@ -375,7 +542,7 @@ it("requires delivery receipts for a nonzero frozen prefix even when the cursor 
   home(db, value); waiting(project, value);
   expect(f.stores.cursor(key, BOX, receiver.stream)).toBe(2);
   project.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(BOX);
-  expect(await service.sync()).toContainEqual(expect.objectContaining({ reason: "history-required" }));
+  expect(await service.sync()).toContainEqual(expect.objectContaining({ reason: `history-required (${key})` }));
   expect(readRelease(globalDb, key, value.root)).toBeUndefined();
 });
 
@@ -385,7 +552,7 @@ it("refuses a missed downstream hub cut before zero clearance", async () => {
   put(db, ["store"], { ...readUpgrade(db), binding: { generation, hub: HUB, hubCut: value.home } });
   put(project, ["store"], { ...readUpgrade(project), cut: value.home });
   home(project, value); waiting(db, value);
-  expect(await sync().sync()).toContainEqual(expect.objectContaining({ reason: "history-required" }));
+  expect(await sync().sync()).toContainEqual(expect.objectContaining({ reason: `history-required (${key})` }));
   expect(readRelease(globalDb, key, value.root)).toBeUndefined();
   expect(readAck(db, key, BOX)).toBeUndefined();
 });

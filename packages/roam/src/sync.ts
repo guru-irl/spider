@@ -661,6 +661,11 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     cursors: Map<StoreKey, { stream: string; through: number }>;
     globalPushed: boolean;
   };
+  type PlannedRound = {
+    peers: Map<string, PlannedPeer>;
+    failures: Outcome<ApplyReceipt>[];
+    peerStoreFailures: Set<Outcome<ApplyReceipt>>;
+  };
   function needsJoinedGlobal(round: PeerRound): boolean {
     const { required, cursor } = round;
     return round.changedStream || !!required && (!cursor || cursor.stream !== required.stream || cursor.through < required.through);
@@ -840,8 +845,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   }
   // All peers in one inventory round share a store barrier. A replica cannot race
   // the source pull, and a single-peer sync cannot release from cached observations.
-  async function syncPlanned(plan: Plan, round: Map<string, JsonObject | Error>): Promise<Map<string, PlannedPeer>> {
+  async function syncPlanned(plan: Plan, round: Map<string, JsonObject | Error>): Promise<PlannedRound> {
     const results = new Map<string, PlannedPeer>();
+    const failures: Outcome<ApplyReceipt>[] = [];
+    const peerStoreFailures = new Set<Outcome<ApplyReceipt>>();
     const ready = new Set<string>();
     function peerFor(holder: Pin): Peer {
       const peer = dispatchPeers(config).find(p => p.machineId === holder.machine), inventory = round.get(holder.machine);
@@ -881,12 +888,20 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db, transfer,
           exchange: step => exchangeSeed(peerFor(step.receiver), key, step) }, plan, key);
       } catch (error) {
-        for (const holder of holders) results.get(holder.machine)?.results.push(failure(error, holder.machine));
+        for (const holder of holders) {
+          const peer = results.get(holder.machine);
+          if (peer) {
+            const result = failure(error, holder.machine);
+            peer.results.push(result); peerStoreFailures.add(result);
+          }
+        }
+        const result = failure(error, "");
+        failures.push({ ...result, reason: `${result.reason} (${key})` });
       }
     }
-    return results;
+    return { peers: results, failures, peerStoreFailures };
   }
-  let plannedRound: Promise<Map<string, PlannedPeer>> | undefined;
+  let plannedRound: Promise<PlannedRound> | undefined;
   let inventoryRound: Promise<Map<string, JsonObject | Error>> | undefined;
   let localUngathered: UngatheredStore[] = [];
   function gatherInventories(): Promise<Map<string, JsonObject | Error>> {
@@ -929,11 +944,11 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       holder: plan?.holders.find(holder => holder.machine === peer.machineId && holder.key === "global") };
     const ready = plan ? (plannedRound ??= inventories.then(inventory => syncPlanned(plan, inventory))) : inventories.then(() => undefined);
     const work = ready.then(planned => queueSync(globalDb, async () => {
-      if (!admitted(peer) || planned && !planned.has(peer.machineId)) {
+      if (!admitted(peer) || planned && !planned.peers.has(peer.machineId)) {
         round.globalFailed = true;
         return [outcome(1, "Peer is not admitted", peer.machineId)];
       }
-      return peerSync(peer, inventories, round, planned?.get(peer.machineId));
+      return peerSync(peer, inventories, round, planned?.peers.get(peer.machineId));
     }, { background: backgroundSlots, machineId: peer.machineId }));
     let task: Promise<readonly Outcome<ApplyReceipt>[]>;
     const finish = () => {
@@ -1043,16 +1058,23 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     },
     async sync(machine) {
       if (!config.enabled || config.role !== "hub") return [outcome(1, "Hub synchronization is disabled", "")];
-      let peers: readonly Peer[];
+      let peers: readonly Peer[], plan: Plan | undefined;
       if (machine) peers = dispatchPeers(config).filter(peer => peer.machineId === machine);
       else {
         try {
-          const plan = upgradePlan(globalDb);
-          peers = plan ? dispatchPeers(config).filter(peer => plan.holders.some(p => p.key === "global" && p.machine === peer.machineId)) : dispatchPeers(config);
+          plan = upgradePlan(globalDb);
+          peers = plan ? dispatchPeers(config).filter(peer => plan!.holders.some(p => p.key === "global" && p.machine === peer.machineId)) : dispatchPeers(config);
         } catch { return [outcome(1, "Ledger admission plan unavailable", "")]; }
       }
       if (machine && peers.length !== 1) return [outcome(2, "Machine is not enrolled", "")];
-      return (await Promise.all(peers.map(run))).flat();
+      const runs = Promise.all(peers.map(run));
+      if (!plan) return (await runs).flat();
+      const round = plannedRound ??= gatherInventories().then(inventory => syncPlanned(plan!, inventory));
+      try {
+        const [results, planned] = await Promise.all([runs, trackScopedSync(round)]);
+        // A full sync replaces holder copies with one store-level outcome.
+        return [...results.flat().filter(result => !planned.peerStoreFailures.has(result)), ...planned.failures];
+      } finally { if (!inFlight.size && plannedRound === round) { inventoryRound = undefined; plannedRound = undefined; } }
     },
     async syncGlobal(peer) {
       if (!config.enabled || config.role !== "hub" || !dispatchPeers(config).some(row => row.machineId === peer.machineId))

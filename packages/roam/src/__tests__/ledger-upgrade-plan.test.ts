@@ -702,6 +702,176 @@ it.each(["role", "missing authorization", "missing install", "missing participan
   expect(plan().code).not.toBe(0);
 });
 
+it.each(["receiver links", "completed push"] as const)(
+  "holds an undo with no destination participant after %s", async evidence => {
+    const f = await movedInput("undone", "captured-only");
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const boxRows = box.journal!.tables.roam_operation_actions!.rows;
+      const incoming = boxRows.find(row => row.action === incomingMoveAction)!;
+      const links = JSON.parse(String(incoming.result_json)).links;
+      boxRows.length = 0;
+      box.journal!.tables.roam_operations!.rows.length = 0;
+      const rows = hub.journal!.tables.roam_operation_actions!.rows;
+      const last = rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+      const record = JSON.parse(String(last.result_json));
+      if (evidence === "completed push") {
+        record.checkpoint.completed = steps.slice(0, 5);
+        record.checkpoint.destinationCuts = record.checkpoint.captured.sourceCuts;
+        last.result_json = JSON.stringify(record);
+      } else {
+        const done = rows.find(row => row.action === "done")!;
+        rows.push({ ...done, action: "relocate-receiver-links", result_json: JSON.stringify({ links }) });
+        done.seq = Number(done.seq) + 1;
+      }
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.map(v => v.candidate)).not.toContain(true);
+    for (const verdict of affected) expect(verdict.unresolved).toContain("Missing move participant");
+    expect(plan().code).not.toBe(0);
+  });
+
+it.each(["receiver links", "completed push"] as const)(
+  "holds an undo with an empty destination operation after %s", async evidence => {
+    const f = await movedInput("undone", "captured-only");
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const boxRows = box.journal!.tables.roam_operation_actions!.rows;
+      const incoming = boxRows.find(row => row.action === incomingMoveAction)!;
+      const links = JSON.parse(String(incoming.result_json)).links;
+      boxRows.length = 0;
+      const rows = hub.journal!.tables.roam_operation_actions!.rows;
+      const last = rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+      const record = JSON.parse(String(last.result_json));
+      if (evidence === "completed push") {
+        record.checkpoint.completed = steps.slice(0, 5);
+        record.checkpoint.destinationCuts = record.checkpoint.captured.sourceCuts;
+        last.result_json = JSON.stringify(record);
+      } else {
+        const done = rows.find(row => row.action === "done")!;
+        rows.push({ ...done, action: "relocate-receiver-links", result_json: JSON.stringify({ links }) });
+        done.seq = Number(done.seq) + 1;
+      }
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.map(v => v.candidate)).not.toContain(true);
+    for (const verdict of affected) expect(verdict.unresolved).toContain("Unbound participant plan");
+    expect(plan().code).not.toBe(0);
+  });
+
+it("accepts a captured-only undo before the destination participates", async () => {
+  const f = await movedInput("undone", "captured-only");
+  const { inspection, plan } = fixture("first", f, undefined, 0, box => {
+    box.journal!.tables.roam_operation_actions!.rows.length = 0;
+    box.journal!.tables.roam_operations!.rows.length = 0;
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.every(v => v.candidate)).toBe(true);
+  expect(plan().code).toBe(0);
+});
+
+it.each(["transcript", "other action"] as const)(
+  "holds an undo with destination %s but no incoming authorization", async action => {
+    const f = await movedInput("undone");
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const rows = box.journal!.tables.roam_operation_actions!.rows;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].action === incomingMoveAction || rows[i].action === "relocate-installed") rows.splice(i, 1);
+      }
+      if (action === "other action") rows.find(row => row.action === transcriptReadyAction)!.action = "diagnostic";
+      const last = hub.journal!.tables.roam_operation_actions!.rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+      const record = JSON.parse(String(last.result_json));
+      record.checkpoint.completed = steps.slice(0, 4);
+      record.checkpoint.installed = null;
+      record.checkpoint.destinationCuts = [];
+      last.result_json = JSON.stringify(record);
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.map(v => v.candidate)).not.toContain(true);
+    for (const verdict of affected) expect(verdict.unresolved).toContain("Unbound participant plan");
+    expect(plan().code).not.toBe(0);
+  });
+
+it.each(["undone", "moved"] as const)(
+  "holds a %s move when retained hub receiver links name a different stream", async mode => {
+    const f = await movedInput(mode);
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const incoming = box.journal!.tables.roam_operation_actions!.rows.find(row => row.action === incomingMoveAction)!;
+      const links = JSON.parse(String(incoming.result_json)).links;
+      const outgoing = hub.journal!.tables.roam_operation_actions!.rows.find(row => row.action === "relocate-context-source")!;
+      links[0].streamId = JSON.parse(String(outgoing.result_json)).links[0].streamId;
+      const rows = hub.journal!.tables.roam_operation_actions!.rows;
+      const done = rows.find(row => row.action === "done")!;
+      rows.push({ ...done, action: "relocate-receiver-links", result_json: JSON.stringify({ links }) });
+      done.seq = Number(done.seq) + 1;
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.map(v => v.candidate)).not.toContain(true);
+    for (const verdict of affected) expect(verdict.unresolved).toContain("Conflicting receiver links");
+    expect(plan().code).not.toBe(0);
+  });
+
+it.each(["undone", "moved"] as const)(
+  "accepts a %s move when retained receiver links match the destination authorization", async mode => {
+    const f = await movedInput(mode);
+    const { inspection, plan } = fixture("first", f, undefined, 0, (box, hub) => {
+      const incoming = box.journal!.tables.roam_operation_actions!.rows.find(row => row.action === incomingMoveAction)!;
+      const links = JSON.parse(String(incoming.result_json)).links;
+      const rows = hub.journal!.tables.roam_operation_actions!.rows;
+      const done = rows.find(row => row.action === "done")!;
+      rows.push({ ...done, action: "relocate-receiver-links", result_json: JSON.stringify({ links }) });
+      done.seq = Number(done.seq) + 1;
+    }, false, false, true);
+    const affected = inspection.verdicts.filter(v => v.root === "parent");
+    expect(affected.length).toBeGreaterThan(0);
+    expect(affected.every(v => v.candidate)).toBe(true);
+    expect(plan().code).toBe(0);
+  });
+
+it("holds an undo recorded after commit-home", async () => {
+  const f = await movedInput("undone");
+  const { inspection, plan } = fixture("first", f, undefined, 0, (_box, hub) => {
+    const last = hub.journal!.tables.roam_operation_actions!.rows.filter(row => row.action === "relocate-checkpoint").at(-1)!;
+    const record = JSON.parse(String(last.result_json));
+    record.checkpoint.completed = steps.slice(0, 7);
+    last.result_json = JSON.stringify(record);
+  }, false, false, true);
+  const affected = inspection.verdicts.filter(v => v.root === "parent");
+  expect(affected.length).toBeGreaterThan(0);
+  expect(affected.map(v => v.candidate)).not.toContain(true);
+  for (const verdict of affected) expect(verdict.unresolved).toContain("Conflicting undo checkpoint");
+  expect(plan().code).not.toBe(0);
+});
+
+it("names an undischarged participant when confirmation refuses an otherwise ready inventory", async () => {
+  const f = await movedInput("undone"), extraId = "v0-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const { inspection, plan, manifest, output } = fixture("first", f, undefined, 0, box => {
+    const operations = box.journal!.tables.roam_operations!.rows;
+    const actions = box.journal!.tables.roam_operation_actions!.rows;
+    const incoming = actions.find(row => row.action === incomingMoveAction)!;
+    const value = JSON.parse(String(incoming.result_json));
+    const extra = structuredClone(value.plan);
+    extra.moveId = extraId;
+    extra.source.sessionId = "absent";
+    extra.sourcePlacement.sessionId = "absent";
+    extra.destinationPlacement.sessionId = "absent";
+    actions.push({ ...incoming, operation_id: extraId, result_json: JSON.stringify({ ...value, plan: extra }) });
+    operations.push({ ...operations[0], operation_id: extraId,
+      digest: evidenceDigest({ machineId: HUB, expectedEpoch: extra.source.epoch, kind: "relocate-v0", args: { plan: extra } }) });
+  }, false, false, true);
+  const roots = inspection.verdicts.filter(v => v.scope === "worktree");
+  expect(roots.length).toBeGreaterThan(0);
+  expect(roots.every(v => v.candidate)).toBe(true);
+  expect(inspection.impacts.every(impact => impact.status === "candidate" || impact.status === "context")).toBe(true);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const selected = confirmedManifest(manifest, output);
+  expect(() => confirmedFiles(selected, selected.cohort, planned.out, [])).toThrow("Undischarged participant operation");
+});
+
 it("rejects a home chain that undoes the move instead of arriving", async () => {
   const { parts } = fixture("first", await movedInput("moved"));
   const chain = originalChanges(parts[0].content.files.find(file => file.scope === "global")!.inventory!);

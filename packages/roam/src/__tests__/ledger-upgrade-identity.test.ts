@@ -39,7 +39,7 @@ function localParticipant(origin = MACHINE, standardPath = false) {
   openFreezeJournal(journal);
   const sources = { version: 1 as const, machine: MACHINE, globalRoot: global.root,
     projects: [{ path: workFile, project: work.root }], repos: [], transcriptRoots: [root], additional: [] };
-  const collect = () => collectOffline(sources, { cohort: "identity", scratchRoot: scratch + "-outside" });
+  const collect = (format: 1 | 2 = 1) => collectOffline(sources, { cohort: "identity", scratchRoot: scratch + "-outside", format });
   // Transcript root and scratch must be disjoint for offline evidence.
   mkdirSync(scratch + "-outside");
   onTestFinished(() => rmSync(scratch + "-outside", { recursive: true, force: true }));
@@ -57,6 +57,7 @@ it("accepts a local participant when the journal has been swept", () => {
   try { db.prepare("INSERT INTO roam_journal_sweep(id,completed_at,operation_id) VALUES (1,?,?)").run(Date.parse("2026-02-01T00:00:00Z"), "other"); }
   finally { db.close(); }
   expect(f.collect().errors).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: "location-origin-unproved", detail: SESSION })]));
+  expect(f.collect(2).errors).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: "location-origin-unproved", detail: SESSION })]));
 });
 
 it.each(["home", "freeze", "foreign-origin", "intent"] as const)("keeps a swept session held when %s shows a move", kind => {
@@ -75,6 +76,7 @@ it.each(["home", "freeze", "foreign-origin", "intent"] as const)("keeps a swept 
     } finally { db.close(); }
   }
   expect(f.collect().errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "location-origin-unproved", detail: SESSION })]));
+  expect(f.collect(2).errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "location-origin-unproved", detail: SESSION })]));
 });
 
 it.each([

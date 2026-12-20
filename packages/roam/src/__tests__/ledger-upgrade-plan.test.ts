@@ -359,15 +359,15 @@ it("rejects a new transcript discovery error after a partial global commit", () 
   try { expect(active.pragma("user_version")).toBe(14); } finally { active.close(); }
 });
 
-it.each(["symlink", "unreadable"] as const)(
-  "rejects a new %s transcript hold after a non-retired global commit", kind => {
-    const f = roamingInput("first"), transcripts = join(f.root, "box-transcripts");
-    mkdirSync(transcripts); f.sources[1].transcriptRoots.push(transcripts);
-    const { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+it.each([["symlink", "first"], ["unreadable", "first"], ["unreadable", "compact"]] as const)(
+  "rejects a new %s transcript hold after a non-retired global commit: %s", (kind, mode) => {
+    const f = roamingInput("first"), sessions = join(f.root, "box", "sessions"), transcripts = join(sessions, "project");
+    mkdirSync(transcripts, { recursive: true }); f.sources[1].transcriptRoots.push(sessions);
+    const { plan, apply, manifest, output } = fixture(mode, f), planned = plan();
     expect(planned.code, planned.err).toBe(0);
     const global = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
       .find(file => file.inventory.file.path === join(f.sources[1].globalRoot, "spider.db"))!;
-    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB);
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB, [], mode === "compact" ? 2 : 1);
     if (kind === "symlink") nodeFs.symlinkSync(join(transcripts, "missing"), join(transcripts, "unproved.jsonl"));
     else writeFileSync(join(transcripts, "2026-01-01T00-00-00-000Z_0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a.jsonl"), "not json\n");
     expect(readFileSync(global.inventory.file.path).readUInt32BE(60)).toBe(15);

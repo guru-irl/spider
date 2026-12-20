@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, linkSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
@@ -30,7 +30,11 @@ function fixture(step = "install") {
   const receipt: any = { version: 1, run: runId, ...intent, revision: 1, at: now - 100, digest, owner: null, reference, exit: 0 };
   const observed: any = { action, target, at: now - 50, job: "independent-job", digest, facts: { run: runId, step, revision: 1, specSha256: other, releaseSha256: digest, filesSha256: digest, launchSha256: digest, native: { ok: true, launchSha256: digest } } };
   receipt.digest = observed.digest = hash(observed.facts);
-  const write = () => writeFileSync(join(directory, "inbox", reference), JSON.stringify(receipt), { mode: 0o600 });
+  const write = () => {
+    const file = join(directory,"inbox",reference);
+    writeFileSync(`${file}.new`,JSON.stringify(receipt),{flag:"wx",mode:0o600});
+    renameSync(`${file}.new`,file);
+  };
   write();
   return { run, input, receipt, observed, write };
 }
@@ -242,4 +246,22 @@ test("rejects duplicate receipt keys, a BOM and malformed UTF-8", () => {
 test("an indeterminate worker exit cannot prove a failure", () => {
   const f = fixture(); f.receipt.exit = 11; f.write();
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({kind:"observe",reason:"unknown-effect"});
+});
+
+test("checks a restarted session without requiring the final hub session to be running yet", () => {
+  const f = adoption();
+  const pending = {...f.run.spec.homes[0],sessionId:"second",role:"controller",owner:{pid:42,birth:"earlier"}};
+  f.run.spec.homes.push(pending);
+  f.observed.facts.homes.push({...pending,owner:null}); reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"success"});
+  f.observed.facts.homes[1].owner = pending.owner; reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"hold"});
+});
+
+test("a restricted restore checks the original build only for affected sessions", () => {
+  const f = adoption();
+  f.run.targets[0].abort = {affected:["s1"]};
+  expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"hold",reason:"build-mismatch"});
+  f.observed.facts.homes[0].build = "old"; reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"success"});
 });

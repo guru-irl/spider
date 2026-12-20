@@ -1,3 +1,6 @@
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "vitest";
 import { actionId, artifactPath, encodeReceipt, encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, parseSession, type Request, type WireReceipt } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
@@ -52,4 +55,18 @@ test("the shared route exercises real wire bytes and distinguishes loss from fai
   const read = await f.route.inspect({...q,role:"observe",nonce:"00000000-0000-4000-8000-000000000004"});
   expect(parseReceipt(read.stdout).outcome).toBe("success");
   expect(f.effects).toEqual([action]);
+});
+
+test("artifact paths refuse links, including through an absent run root", ({onTestFinished}) => {
+  const root = mkdtempSync(join(tmpdir(),"deploy-artifacts-"));
+  onTestFinished(() => rmSync(root,{recursive:true,force:true}));
+  const site = {...deployFakes().site,runDir:root};
+  const file = artifactPath(site,parent,action,"a.json");
+  mkdirSync(join(root,parent,action),{recursive:true,mode:0o700});
+  writeFileSync(file,"a",{flag:"wx",mode:0o600});
+  expect(artifactPath(site,parent,action,"a.json")).toBe(file);
+  linkSync(file,join(root,"copy"));
+  expect(() => artifactPath(site,parent,action,"a.json")).toThrow();
+  symlinkSync(root,join(root,"redirect"));
+  expect(() => artifactPath({...site,runDir:join(root,"redirect","new")},parent,action,"a.json")).toThrow();
 });

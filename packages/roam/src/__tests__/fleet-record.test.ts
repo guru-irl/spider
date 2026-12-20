@@ -1,6 +1,6 @@
 import { actionId } from "../deploy-wire";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
@@ -8,6 +8,10 @@ import { closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
 
 vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 
+async function replace(file:string,data:string) {
+  await writeFile(`${file}.new`,data,{flag:"wx",mode:0o600});
+  await rename(`${file}.new`,file);
+}
 const machine = "00000000-0000-4000-8000-000000000001";
 
 const digest = "a".repeat(64);
@@ -80,7 +84,7 @@ test("read-only reopening does not create, repair or lock", async ({onTestFinish
   await openRun(dir);
   expect(await readFile(join(dir,"fleet.json"))).toEqual(before);
   expect(await readdir(dir)).toEqual(names);
-  await writeFile(join(dir,"fleet.json"),"{bad",{mode:0o600});
+  await replace(join(dir,"fleet.json"),"{bad");
   await expect(openRun(dir)).rejects.toThrow("record-invalid");
   expect(await readFile(join(dir,"fleet.json"),"utf8")).toBe("{bad");
 });
@@ -92,7 +96,7 @@ test("rejects a syntactically valid but impossible persisted history", async ({o
   const file = join(dir,"fleet.json");
   const saved = JSON.parse(await readFile(file,"utf8"));
   saved.journal[0].event.step = "install";
-  await writeFile(file,JSON.stringify(saved),{mode:0o600});
+  await replace(file,JSON.stringify(saved));
   await expect(openRun(dir)).rejects.toThrow("record-invalid");
 });
 
@@ -115,7 +119,7 @@ test("rejects duplicate keys and a BOM in a stored record", async ({onTestFinish
   const file = join(dir,"fleet.json"), raw = await readFile(file,"utf8");
   for (const invalid of [raw.replace('"revision":0', '"revision":0,"revision":0'), `\uFEFF${raw}`]) {
     expect(invalid).not.toBe(raw);
-    await writeFile(file,invalid,{mode:0o600});
+    await replace(file,invalid);
     await expect(openRun(dir)).rejects.toThrow("record-invalid");
   }
 });
@@ -158,7 +162,7 @@ test("gates phases on folded evidence, not just issued intents, including replay
   run = await succeed(run,machine,"pause");
   const file = join(dir,"fleet.json"), saved = JSON.parse(await readFile(file,"utf8"));
   [saved.journal[11],saved.journal[12]] = [saved.journal[12],saved.journal[11]];
-  await writeFile(file,JSON.stringify(saved));
+  await replace(file,JSON.stringify(saved));
   await expect(openRun(dir)).rejects.toThrow("record-invalid");
 });
 
@@ -244,4 +248,16 @@ test("reserves retry capacity, caps unpublished attempts and rejects stale or fo
   }
   expect(run.next).toEqual(["hold"]);
   await expect(succeed(run,machine,"preflight")).rejects.toThrow();
+});
+
+test("unknown replies remain observable, never become a known abort", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  let run = await openRun(dir,spec);
+  for (const step of ["preflight","stage"] as const) run = await succeed(run,machine,step);
+  const effect = planned(run,machine,"pause");
+  run = await transition(dir,run.revision,{...effect,kind:"intent"});
+  await expect(transition(dir,run.revision,{...effect,kind:"failed",reason:"unknown-effect"})).rejects.toThrow("transition-invalid");
+  run = await transition(dir,run.revision,{...effect,kind:"observe",reason:"unknown-effect"});
+  await expect(transition(dir,run.revision,{...effect,kind:"abort",digest,reason:"busy",affected:[]})).rejects.toThrow();
+  expect((await openRun(dir)).next).toEqual(["observe"]);
 });

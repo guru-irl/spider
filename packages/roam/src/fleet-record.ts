@@ -15,7 +15,7 @@ export type Digest = string;
 export type Ms = number;
 export type Owner = {pid:number;birth:string};
 export type Step = Phase;
-export type Reason = "missing-reply"|"unknown-effect"|"explicit-failure"|"receipt-invalid"|"evidence-conflict"|"observation-missing"|"stale"|"owner-drift"|"build-mismatch"|"settings-mismatch"|"health-failed"|"busy"|"clock-uncertain"|"reservation-lost"|"incompatible"|"not-authorized"|"unavailable";
+export type Reason = typeof reasons[number];
 export type Home = {sessionId:string;machine:MachineId;epoch:number|null;owner:Owner|null;role:"ordinary"|"router"|"controller";build:string|null};
 export type FleetSpec = Pick<Release,"readyAt"|"archiveSha256"|"releaseSha256"|"schema"|"build"> & {
   version:2; run:RunId; hub:MachineId; runtime:string; runtimeSha256:Digest; drainBudgetMs:120000;
@@ -41,7 +41,7 @@ type Stored = {spec:FleetSpec;specSha256:Digest;revision:number;start:Clock;jour
 type Target = Omit<TargetState,"history"> & {history:Entry[]};
 const RECORD_BYTES = 1024 * 1024;
 const MAX_ATTEMPTS = 3;
-export const reasons:readonly Reason[] = ["missing-reply","unknown-effect","explicit-failure","receipt-invalid","evidence-conflict","observation-missing","stale","owner-drift","build-mismatch","settings-mismatch","health-failed","busy","clock-uncertain","reservation-lost","incompatible","not-authorized","unavailable"];
+export const reasons = ["missing-reply","unknown-effect","explicit-failure","receipt-invalid","evidence-conflict","observation-missing","stale","owner-drift","build-mismatch","settings-mismatch","health-failed","busy","clock-uncertain","reservation-lost","incompatible","not-authorized","unavailable"] as const;
 const uuid = (x:unknown):x is string => typeof x === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
 const digest = (x:unknown):x is Digest => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
 const text = (x:unknown):x is string => typeof x === "string" && x.length > 0 && x.length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(x);
@@ -88,7 +88,8 @@ function validEvent(e:unknown):e is FleetEvent {
     case "success": return keys(e,...base,"digest") && digest(e.digest);
     case "abort": return keys(e,...base,"reason","affected","digest") && (e.reason === "busy" || e.reason === "explicit-failure") &&
       digest(e.digest) && Array.isArray(e.affected) && e.affected.every(uuid) && new Set(e.affected).size === e.affected.length;
-    case "failed": case "hold": case "observe": return keys(e,...base,"reason") && reasons.includes(e.reason as Reason);
+    case "failed": return keys(e,...base,"reason") && (e.reason === "explicit-failure" || (e.step === "pause" && e.reason === "busy"));
+    case "hold": case "observe": return keys(e,...base,"reason") && reasons.includes(e.reason as Reason);
     default: return false;
   }
 }
@@ -152,6 +153,7 @@ function apply(state:Stored,targets:Target[],row:Row,revision:number):void {
       if (t.abort || (t.target !== state.spec.hub && targets.some(site => site.target === state.spec.hub && site.history.some(entry => entry.intent.step === "pause"))) ||
         (e.step !== "pause" && e.step !== "stop") || (e.reason === "busy" && e.step !== "pause") ||
         (last.result?.kind !== "success" && last.result?.kind !== "failed") ||
+        (last.result.kind === "failed" && last.result.reason !== e.reason) ||
         (e.step === "pause" && e.affected.length) || (e.step === "stop" && last.result.kind === "success" && e.affected.length !== state.spec.homes.filter(h => h.machine === t.target).length) || e.affected.some(id => !state.spec.homes.some(h => h.machine === t.target && h.sessionId === id)) ||
         t.history.some(entry => entry.intent.step === "install")) throw Error("transition-invalid");
       t.abort = e;

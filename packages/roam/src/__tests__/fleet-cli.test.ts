@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { runFleet } from "../fleet-cli";
 import type { FleetSpec } from "../fleet-record";
 
+vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
+
 const target = "a1111111-1111-4111-8111-111111111111";
 const action = "c3333333-3333-4333-8333-333333333333";
 const runId = "d4444444-4444-4444-8444-444444444444";
@@ -16,7 +18,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "fleet-cli-")); roots.push(root);
   const directory = join(root, "run"); mkdirSync(directory, { mode: 0o700 });
   const spec = join(root, "input.json");
-  const value: FleetSpec = { version: 1, run: runId, readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "v1", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
+  const value: FleetSpec = { version: 2, hub: target, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run: runId, readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "v1", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
   writeFileSync(spec, JSON.stringify(value, null, 2), { mode: 0o600 });
   const out: string[] = [], err: string[] = [];
   const io = { out: (s: string) => out.push(s), err: (s: string) => err.push(s) };
@@ -36,7 +38,7 @@ it("reports closed start and resume as holds and status reads the real record", 
   const before = readFileSync(join(f.directory, "fleet.json"));
   chmodSync(f.directory, 0o500);
   expect(await runFleet(["status", "--run-dir", f.directory], f.io)).toBe(3);
-  expect(JSON.parse(f.out.pop()!)).toMatchObject({ run: runId, phase: "status", outcome: "pending" });
+  expect(JSON.parse(f.out.pop()!)).toMatchObject({ run: runId, phase: "status", outcome: "active" });
   expect(readFileSync(join(f.directory, "fleet.json"))).toEqual(before);
   chmodSync(f.directory, 0o700);
   expect(await runFleet(["resume", "--run-dir", f.directory], f.io)).toBe(1);
@@ -48,14 +50,14 @@ it("reports the original deadline consistently on resume and status", async () =
   const f = fixture(); await runFleet(["start", "--run-dir", f.directory, "--spec", f.spec], f.io);
   vi.mocked(Date.now).mockReturnValue(601000);
   expect(await runFleet(["resume", "--run-dir", f.directory], f.io)).toBe(1);
-  expect(JSON.parse(f.out.pop()!)).toMatchObject({ outcome: "hold", reason: "deadline" });
-  expect(await runFleet(["status", "--run-dir", f.directory], f.io)).toBe(1);
-  expect(JSON.parse(f.out.pop()!)).toMatchObject({ outcome: "hold", reason: "deadline" });
+  expect(JSON.parse(f.out.pop()!)).toMatchObject({ outcome: "hold", reason: "observation-missing" });
+  expect(await runFleet(["status", "--run-dir", f.directory], f.io)).toBe(3);
+  expect(JSON.parse(f.out.pop()!)).toMatchObject({ outcome: "active", deadline: 601000, overtime: true });
 });
 
 it("rejects duplicate keys, a BOM, and invalid UTF-8 in the input spec", async () => {
   const f = fixture(), json = JSON.stringify(f.value);
-  for (const bytes of [Buffer.from(json.replace('"version":1', '"version":1,"version":1')), Buffer.from(`\uFEFF${json}`), Buffer.concat([Buffer.from(json.slice(0, -1)), Buffer.from([0xff, 0x7d])])]) {
+  for (const bytes of [Buffer.from(json.replace('"version":2', '"version":2,"version":2')), Buffer.from(`\uFEFF${json}`), Buffer.concat([Buffer.from(json.slice(0, -1)), Buffer.from([0xff, 0x7d])])]) {
     writeFileSync(f.spec, bytes);
     expect(await runFleet(["start", "--run-dir", f.directory, "--spec", f.spec], f.io)).toBe(1);
     expect(f.err.pop()).toBe("record-invalid\n");

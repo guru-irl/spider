@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { FleetEvent, FleetRun, Reason } from "./fleet-record.js";
+import { jobExit } from "./deploy-wire.js";
 import { strictFleetJson, validJob, type Observation } from "./fleet-observe.js";
 import type { Job } from "./maintenance-jobs.js";
 
@@ -48,8 +49,8 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
     const home = run.spec.homes.find(h => h.machine === entry.intent.target && h.sessionId === entry.intent.session);
     if (!home || !sameOwner(receipt.owner, home.owner)) return event("hold", "receipt-invalid");
   }
-  if (receipt.exit === 10) return event("failed", "explicit-failure");
-  if (receipt.exit !== 0) return event("observe", "unknown-effect");
+  if (receipt.exit === jobExit.failed) return event("failed", "explicit-failure");
+  if (receipt.exit !== jobExit.success) return event("observe", "unknown-effect");
   if (!observed) return event("observe", "observation-missing");
   if (observed.target !== selection.target || observed.action !== selection.action || !Number.isSafeInteger(observed.at) || observed.at < entry.intentAt || receipt.digest !== observed.digest || !run.spec.machines.includes(entry.intent.target)) return event("hold", "evidence-conflict");
   const facts = observed.facts as Facts;
@@ -85,6 +86,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
     if (!Array.isArray(facts.homes) || facts.censusAt === undefined || (step === "verify" && !facts.health)) return event("observe", "observation-missing");
     if (!Number.isSafeInteger(facts.censusAt) || facts.censusAt < entry.intentAt || facts.censusAt > Date.now() || Date.now() - facts.censusAt > 120000) return event("hold", "stale");
     if (step === "verify" && (facts.health?.doctor !== "ok" || facts.health?.status !== "ok" || facts.health?.sync !== "ok")) return event("hold", "health-failed");
+    const site = run.targets.find(t => t.target === entry.intent.target)!;
     const expected = run.spec.homes.filter(h => h.machine === entry.intent.target);
     if (facts.homes.length !== expected.length || new Set(facts.homes.map(h => h?.sessionId)).size !== expected.length) return event("hold", "evidence-conflict");
     for (const home of expected) {
@@ -93,7 +95,16 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
       if (step === "verify") {
         if (current.build !== home.build || current.owner !== null) return event("hold", "evidence-conflict");
       } else {
-        if (current.build !== run.spec.build) return event("hold", "build-mismatch");
+        if (site.abort && !site.abort.affected.includes(home.sessionId)) {
+          if (!sameOwner(current.owner,home.owner) || current.build !== home.build) return event("hold","owner-drift");
+          continue;
+        }
+        if (entry.intent.session !== home.sessionId && !site.history.some(e => e.intent.step === "adoption" &&
+          e.intent.session === home.sessionId && e.result?.kind === "success")) {
+          if (current.owner !== null || current.build !== home.build) return event("hold","owner-drift");
+          continue;
+        }
+        if (current.build !== (site.abort ? home.build : run.spec.build)) return event("hold", "build-mismatch");
         if (home.owner !== null && !validOwner(home.owner) || !validOwner(current.owner)) return event("hold", "owner-drift");
         const retained = facts.retain?.sessionId === home.sessionId && facts.retain?.authoritySha256 === run.spec.authoritySha256 && facts.retain?.pid === current.owner.pid && facts.retain?.birth === current.owner.birth && home.build === run.spec.build && sameOwner(current.owner, home.owner);
         if (home.owner && (current.owner.pid === home.owner.pid || current.owner.birth === home.owner.birth) && !retained) return event("hold", "owner-drift");

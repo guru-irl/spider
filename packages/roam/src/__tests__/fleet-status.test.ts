@@ -1,6 +1,6 @@
 import { actionId } from "../deploy-wire";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fleetStatus } from "../fleet-status";
@@ -95,13 +95,20 @@ it("reports overtime even while an outstanding effect still needs observation", 
   expect(JSON.parse(result.out.join(""))).toMatchObject({ outcome: "active", deadline: 601000, overtime: true, next: [{ target: machine, next: "observe" }] });
 });
 
-it("does not report a clock adjustment or an unobserved interval as sleep", async () => {
-  const root = fixture();
+it("distinguishes corroborated sleep, clock adjustment and a different boot", async () => {
+  const root = fixture(), file = join(root,"fleet.json");
   const state = await openRun(root,spec);
   vi.mocked(Date.now).mockReturnValue(401200);
   await transition(root,0,{kind:"intent",step:"preflight",target:machine,action:actionId(run,machine,"preflight",state.specSha256,0)});
-  const result = output();
-  await fleetStatus(root,result.io);
-  expect(JSON.parse(result.out.join(""))).toMatchObject({elapsedMs:400200,sleepMs:0,unknownMs:expect.any(Number),recovery:`spider roam deploy --resume ${run}`});
-  expect(JSON.parse(result.out.join("")).unknownMs).toBeGreaterThan(200);
+  const stored = JSON.parse(readFileSync(file,"utf8"));
+  const boot = stored.start.boot;
+  Object.assign(stored.start,{mono:100,up:200});
+  for (const [up,id,sleepMs,unknownMs] of [[400200,boot,399000,200],[1200,boot,0,399200],[400200,machine,0,400200]]) {
+    Object.assign(stored.journal[0],{mono:1100,up,boot:id});
+    writeFileSync(`${file}.new`,JSON.stringify(stored),{flag:"wx",mode:0o600});
+    renameSync(`${file}.new`,file);
+    const result = output();
+    await fleetStatus(root,result.io);
+    expect(JSON.parse(result.out.join(""))).toMatchObject({elapsedMs:400200,sleepMs,unknownMs,recovery:`spider roam deploy --resume ${run}`});
+  }
 });

@@ -2,7 +2,22 @@ import { createHash } from "node:crypto";
 import type { ProbeFileRoute } from "../preflight-transfer";
 import { artifactPath, canonicalJson, encodeRequest, parseRequest, encodeReceipt, jobExit, type Artifact, type Provider, type Request, type Site, type WireReceipt } from "../deploy-wire";
 
-export function deployFakes() {
+export type DeployFakes = {
+  site:Site; provider:Provider;
+  route:{
+    start(q:Request):Promise<{exit:number;stdout:Buffer}>;
+    inspect(q:Request):Promise<{exit:number;stdout:Buffer}>;
+    transfer(direction:"put"|"get",run:string,action:string,ref:Artifact,file:string,limit:number):Promise<void>;
+    probe():Promise<ProbeFileRoute>;
+  };
+  processes:Map<number,{birth:string;running:boolean}>;
+  manager:{active:boolean;inhibited:boolean};
+  clock:{now():number;advance(ms:number):void;boot:string};
+  failure:{drop:boolean;outcome:WireReceipt["outcome"];offline:boolean};
+  effects:string[]; claims:Map<string,Artifact>; local:Map<string,Buffer>; remote:Map<string,Buffer>;
+};
+
+export function deployFakes():DeployFakes {
   const site:Site = {root:"/synthetic",agentDir:"/synthetic/agent",machine:"00000000-0000-4000-8000-000000000002",role:"box",runDir:"/synthetic/runs"};
   const processes = new Map<number,{birth:string;running:boolean}>();
   const manager = {active:true,inhibited:false};
@@ -20,7 +35,7 @@ export function deployFakes() {
       return ref;
     },
     async observe(_,q,nonce) {
-      const facts = {run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256,applied:effects.includes(q.action)};
+      const facts = {run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256};
       return {target:q.target,action:q.action,job:nonce,at:clock.now(),facts,digest:createHash("sha256").update(canonicalJson(facts)+"\n").digest("hex")};
     },
   };
@@ -35,7 +50,7 @@ export function deployFakes() {
         artifacts.push(ref); effectSha256 = ref.sha256;
       } else {
         const observation = await provider.observe(site,q,q.nonce);
-        if (observation.facts.applied) effectSha256 = observation.digest;
+        if (effects.includes(q.action)) effectSha256 = observation.digest;
         else outcome = "unknown";
       }
     }

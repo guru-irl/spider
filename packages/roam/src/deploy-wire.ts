@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isMachineId } from "./machine-id";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Digest, Home } from "./fleet-record";
@@ -114,6 +114,13 @@ export function jobArgv(node:string,entry:string,q:Request):readonly string[] {
 }
 export function artifactPath(site:Site,run:string,action:Digest,name:string):string {
   check(path(site.runDir) && uuid(run) && digest(action) && filename(name));
+  let ancestor = site.runDir;
+  while (!lstatSync(ancestor,{throwIfNoEntry:false})) {
+    const up = dirname(ancestor);
+    check(up !== ancestor);
+    ancestor = up;
+  }
+  check(realpathSync(ancestor) === ancestor);
   let current = site.runDir;
   for (const part of ["",run,action,name]) {
     current = join(current,part);

@@ -1,5 +1,5 @@
 import { actionId } from "../deploy-wire";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { managedReadback, observeAction } from "../fleet-observe";
 import { openRun, transition, type FleetSpec } from "../fleet-record";
 import { verifyReceipt } from "../fleet-evidence";
+
+vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 
 const run = "11111111-1111-4111-8111-111111111111";
 const action = "2".repeat(64);

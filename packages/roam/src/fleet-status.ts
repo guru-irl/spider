@@ -1,46 +1,55 @@
-import type { Step, TargetState } from "./fleet-record";
+import { deployPhases, type IO } from "./deploy-wire";
+import type { FleetRun, TargetState } from "./fleet-record";
 
-type IO = { out(text: string): void; err(text: string): void };
 type OpenRun = typeof import("./fleet-record").openRun;
-type Next = Step | "observe" | "hold" | "done";
+type Next = TargetState["next"];
+const states:readonly Next[] = [...deployPhases,"observe","hold","done","restored","cancelled"];
 
-const states: readonly Next[] = ["preflight", "backup", "delivery", "pause", "stop", "install", "verify", "resume", "adoption", "observe", "hold", "done"];
+function downtime(target:TargetState,now:number):number {
+  const paused = target.history.find(e => e.intent.step === "pause" && e.result?.kind !== "unpublished");
+  if (!paused) return 0;
+  const finished = target.history.find(e => e.intent.step === "finish" && e.result?.kind === "success");
+  return Math.max(0,(finished?.resultAt ?? now)-paused.intentAt);
+}
 
-/** Status is a snapshot, not an authorization to dispatch an action. */
-export async function fleetStatus(directory: string, io: IO, open?: OpenRun): Promise<number> {
-  let run: Awaited<ReturnType<OpenRun>>;
+/** A snapshot only. A late run retains its original deadline and may still make progress. */
+export async function fleetStatus(directory:string,io:IO,open?:OpenRun):Promise<number> {
+  let run:FleetRun;
   try {
     const read = open ?? (await import("./fleet-record")).openRun;
     run = await read(directory);
   } catch (error) {
     const reason = error instanceof Error && error.message === "record-invalid" ? "record-invalid" : "unavailable";
-    io.out(`${JSON.stringify({ version: 1, phase: "status", outcome: "hold", reason, counts: {} })}\n`);
+    io.out(`${JSON.stringify({version:2,phase:"status",outcome:"blocked",reason,counts:{}})}\n`);
     return 1;
   }
-
-  const now = Date.now();
-  const clockReason = now < run.lastAt ? "clock-uncertain" : now >= run.deadline ? "deadline" : null;
-  const counts = Object.fromEntries(states.map(state => [state, 0])) as Record<Next, number>;
-  let heldReason: string | undefined;
-  const next = run.targets.map((target: TargetState) => {
-    const last = target.history.at(-1);
-    let state: Next = target.next;
-    // Never present an unresolved or failed effect as a dispatchable action.
-    if (last && (last.result === null || last.result.kind === "observe")) state = "observe";
-    else if (last && (last.result?.kind === "failed" || last.result?.kind === "hold")) {
-      state = "hold";
-      heldReason ??= last.result.reason;
-    } else if (clockReason && state !== "done" && state !== "hold") {
-      state = "hold";
-    }
-    counts[state]++;
-    return { target: target.target, next: state };
+  const terminal = run.outcome !== "active" && run.outcome !== "blocked";
+  const now = terminal ? run.lastAt : Date.now();
+  const outcome = now < run.lastAt ? "blocked" : run.outcome;
+  const counts = Object.fromEntries(states.map(state => [state,0])) as Record<Next,number>;
+  let held:string|undefined;
+  const next = run.targets.map(t => {
+    counts[t.next]++;
+    const last = t.history.at(-1)?.result;
+    const reason = t.next === "hold" ? (last && "reason" in last ? last.reason : "unavailable") : t.abort?.reason;
+    if (t.next === "hold") held ??= reason;
+    return {target:t.target,next:t.next,reason,downtimeMs:downtime(t,now)};
   });
-  const clockBlocks = clockReason && counts.done !== run.targets.length;
-  const outcome = counts.hold || clockBlocks ? "hold" : counts.done === run.targets.length ? "complete" : "pending";
-  const reason = heldReason ?? (clockBlocks ? clockReason : counts.hold ? "unavailable" : counts.observe ? "unknown-effect" : "none");
-  const result = { version: 1, run: run.spec.run, phase: "status", outcome, reason, deadline: run.deadline,
-    advisory: true, counts, next: next.slice(0, 20), truncated: next.length > 20 };
+  const stages = run.targets.flatMap(t => t.history.filter(e => e.intent.step === "stage"));
+  const staged = stages.filter(e => e.result?.kind === "success");
+  const end = staged.length === run.targets.length ? Math.max(...staged.map(e => e.resultAt!)) : now;
+  const stagingMs = stages.length ? Math.max(0,end-Math.min(...stages.map(e => e.intentAt))) : 0;
+  const reason = now < run.lastAt ? "clock-uncertain" : held ?? (counts.cancelled ? "busy" : counts.restored ? "explicit-failure" : counts.observe ? "unknown-effect":"none");
+  const result = {
+    version:2,run:run.spec.run,phase:"status",outcome,reason,deadline:run.deadline,overtime:now >= run.deadline,
+    elapsedMs:Math.max(0,now-run.spec.readyAt),stagingMs,downtimeMs:Math.max(...next.map(t => t.downtimeMs)),
+    sleepMs:run.sleepMs,unknownMs:run.unknownMs+Math.max(0,now-run.lastAt),
+    recovery:terminal ? null : `spider roam deploy --resume ${run.spec.run}`,
+    advisory:true,counts,next:next.slice(0,20),truncated:next.length>20,
+  };
+  while (result.next.length && Buffer.byteLength(JSON.stringify(result)) >= 4096) {
+    result.next.pop(); result.truncated = true;
+  }
   io.out(`${JSON.stringify(result)}\n`);
-  return outcome === "hold" ? 1 : outcome === "pending" ? 3 : 0;
+  return outcome === "completed" ? 0 : outcome === "active" ? 3 : 1;
 }

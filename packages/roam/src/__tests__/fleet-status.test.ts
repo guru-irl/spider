@@ -1,14 +1,17 @@
+import { actionId } from "../deploy-wire";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fleetStatus } from "../fleet-status";
-import { openRun, transition, type FleetSpec } from "../fleet-record";
+import { closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
+
+vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const machine = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const digest = "a".repeat(64);
-const spec: FleetSpec = { version: 1, run, readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "v1", machines: [machine], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [machine]: digest } };
+const spec: FleetSpec = { version: 2, hub: machine, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run, readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "v1", machines: [machine], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [machine]: digest } };
 const roots: string[] = [];
 beforeEach(() => { vi.spyOn(Date, "now").mockReturnValue(1200); });
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) { chmodSync(root, 0o700); rmSync(root, { recursive: true, force: true }); } });
@@ -17,8 +20,8 @@ function output() { const out: string[] = [], err: string[] = []; return { out, 
 
 it("reports interrupted installation twice without changing a read-only run", async () => {
   const root = fixture(); let state = await openRun(root, spec);
-  for (const [i, step] of (["preflight", "backup", "delivery", "pause", "stop", "install"] as const).entries()) {
-    const effect = { target: machine, action: `cccccccc-cccc-4ccc-8ccc-${String(i).padStart(12, "0")}`, step };
+  for (const [i, step] of (["preflight", "stage", "pause", "stop", "install"] as const).entries()) {
+    const effect = { target: machine, action: actionId(run,machine,step,state.specSha256,i), step };
     state = await transition(root, state.revision, { ...effect, kind: "intent" });
     if (step !== "install") state = await transition(root, state.revision, { ...effect, kind: "success", digest });
   }
@@ -28,7 +31,7 @@ it("reports interrupted installation twice without changing a read-only run", as
   expect(await fleetStatus(root, first.io)).toBe(3);
   expect(await fleetStatus(root, second.io)).toBe(3);
   expect(second.out).toEqual(first.out);
-  expect(JSON.parse(first.out.join(""))).toMatchObject({ run, outcome: "pending", reason: "unknown-effect", next: [{ target: machine, next: "observe" }] });
+  expect(JSON.parse(first.out.join(""))).toMatchObject({ run, outcome: "active", reason: "unknown-effect", next: [{ target: machine, next: "observe" }] });
   expect(readdirSync(root)).toEqual(entries);
   expect(readFileSync(join(root, "fleet.json"))).toEqual(bytes);
 });
@@ -36,58 +39,69 @@ it("reports interrupted installation twice without changing a read-only run", as
 it("refuses missing and corrupt records without creating or changing files", async () => {
   const root = fixture(), absent = output();
   expect(await fleetStatus(join(root, "missing"), absent.io)).toBe(1);
-  expect(JSON.parse(absent.out.join(""))).toMatchObject({ outcome: "hold", reason: "record-invalid" });
+  expect(JSON.parse(absent.out.join(""))).toMatchObject({ outcome: "blocked", reason: "record-invalid" });
   expect(readdirSync(root)).toEqual([]);
   writeFileSync(join(root, "fleet.json"), "{broken", { mode: 0o600 }); chmodSync(root, 0o500);
   const corrupt = output(); expect(await fleetStatus(root, corrupt.io)).toBe(1);
-  expect(JSON.parse(corrupt.out.join(""))).toMatchObject({ outcome: "hold", reason: "record-invalid" });
+  expect(JSON.parse(corrupt.out.join(""))).toMatchObject({ outcome: "blocked", reason: "record-invalid" });
   expect(readFileSync(join(root, "fleet.json"), "utf8")).toBe("{broken");
 });
 
 it("holds failed effects and permits a completed record", async () => {
   const root = fixture(); let state = await openRun(root, spec);
-  const effect = { target: machine, action: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", step: "preflight" } as const;
+  const effect = { target: machine, action: actionId(run,machine,"preflight",state.specSha256,0), step: "preflight" } as const;
   state = await transition(root, state.revision, { ...effect, kind: "intent" });
   await transition(root, state.revision, { ...effect, kind: "failed", reason: "explicit-failure" });
   const held = output(); expect(await fleetStatus(root, held.io)).toBe(1);
-  expect(JSON.parse(held.out.join(""))).toMatchObject({ outcome: "hold", reason: "explicit-failure" });
+  expect(JSON.parse(held.out.join(""))).toMatchObject({ outcome: "blocked", reason: "explicit-failure" });
   const completedRoot = fixture(); state = await openRun(completedRoot, spec);
-  for (const [i, step] of (["preflight", "backup", "delivery", "pause", "stop", "install", "verify", "resume", "adoption"] as const).entries()) {
-    const next = { target: machine, action: `cccccccc-cccc-4ccc-8ccc-${String(i).padStart(12, "0")}`, step };
+  for (const [i, step] of (["preflight", "stage", "pause", "stop", "install", "verify", "resume", "health", "restart", "adoption", "finish"] as const).entries()) {
+    const next = { target: machine, action: actionId(run,machine,step,state.specSha256,i), step };
     state = await transition(completedRoot, state.revision, { ...next, kind: "intent" });
     state = await transition(completedRoot, state.revision, { ...next, kind: "success", digest });
   }
+  await closeRun(state,"completed");
   const complete = output(); expect(await fleetStatus(completedRoot, complete.io)).toBe(0);
-  expect(JSON.parse(complete.out.join(""))).toMatchObject({ outcome: "complete" });
+  expect(JSON.parse(complete.out.join(""))).toMatchObject({ outcome: "completed" });
 });
 
-it("holds dispatchable work at the deadline and on clock rewind", async () => {
+it("reports overtime but only blocks on clock rewind", async () => {
   const root = fixture(); await openRun(root, spec);
   vi.mocked(Date.now).mockReturnValue(601000);
-  const expired = output(); expect(await fleetStatus(root, expired.io)).toBe(1);
-  expect(JSON.parse(expired.out.join(""))).toMatchObject({ outcome: "hold", reason: "deadline" });
+  const expired = output(); expect(await fleetStatus(root, expired.io)).toBe(3);
+  expect(JSON.parse(expired.out.join(""))).toMatchObject({ outcome: "active", deadline: 601000, overtime: true });
   vi.mocked(Date.now).mockReturnValue(999);
   const rewound = output(); expect(await fleetStatus(root, rewound.io)).toBe(1);
-  expect(JSON.parse(rewound.out.join(""))).toMatchObject({ outcome: "hold", reason: "clock-uncertain" });
+  expect(JSON.parse(rewound.out.join(""))).toMatchObject({ outcome: "blocked", reason: "clock-uncertain" });
 });
 
 it("bounds output while counting the whole real fleet", async () => {
   const root = fixture();
-  // This fixture fits at 72 machines; 73 exceeds the completed-record bound.
-  const machines = Array.from({ length: 72 }, (_, i) => `dddddddd-dddd-4ddd-8ddd-${i.toString(16).padStart(12, "0")}`);
-  await openRun(root, { ...spec, machines, settings: Object.fromEntries(machines.map(m => [m, digest])) });
+  const machines = Array.from({ length: 22 }, (_, i) => `dddddddd-dddd-4ddd-8ddd-${i.toString(16).padStart(12, "0")}`);
+  await openRun(root, { ...spec, hub: machines[0], machines, settings: Object.fromEntries(machines.map(m => [m, digest])) });
   const result = output(); expect(await fleetStatus(root, result.io)).toBe(3);
   const text = result.out.join(""), parsed = JSON.parse(text);
   expect(Buffer.byteLength(text)).toBeLessThanOrEqual(4096);
-  expect(parsed).toMatchObject({ outcome: "pending", truncated: true, counts: { preflight: 72 } });
+  expect(parsed).toMatchObject({ outcome: "active", truncated: true, counts: { preflight: 22 } });
   expect(parsed.next).toHaveLength(20); expect(text).not.toContain(root);
 });
 
 
-it("reports deadline hold even while an outstanding effect still needs observation", async () => {
+it("reports overtime even while an outstanding effect still needs observation", async () => {
   const root = fixture(); let state = await openRun(root, spec);
-  state = await transition(root, state.revision, { target: machine, action: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", step: "preflight", kind: "intent" });
+  state = await transition(root, state.revision, { target: machine, action: actionId(run,machine,"preflight",state.specSha256,0), step: "preflight", kind: "intent" });
   vi.mocked(Date.now).mockReturnValue(601000);
-  const result = output(); expect(await fleetStatus(root, result.io)).toBe(1);
-  expect(JSON.parse(result.out.join(""))).toMatchObject({ outcome: "hold", reason: "deadline", next: [{ target: machine, next: "observe" }] });
+  const result = output(); expect(await fleetStatus(root, result.io)).toBe(3);
+  expect(JSON.parse(result.out.join(""))).toMatchObject({ outcome: "active", deadline: 601000, overtime: true, next: [{ target: machine, next: "observe" }] });
+});
+
+it("does not report a clock adjustment or an unobserved interval as sleep", async () => {
+  const root = fixture();
+  const state = await openRun(root,spec);
+  vi.mocked(Date.now).mockReturnValue(401200);
+  await transition(root,0,{kind:"intent",step:"preflight",target:machine,action:actionId(run,machine,"preflight",state.specSha256,0)});
+  const result = output();
+  await fleetStatus(root,result.io);
+  expect(JSON.parse(result.out.join(""))).toMatchObject({elapsedMs:400200,sleepMs:0,unknownMs:expect.any(Number),recovery:`spider roam deploy --resume ${run}`});
+  expect(JSON.parse(result.out.join("")).unknownMs).toBeGreaterThan(200);
 });

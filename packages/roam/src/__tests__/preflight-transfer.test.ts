@@ -203,7 +203,7 @@ it("rejects malformed matching machine and run identifiers", async () => {
     async read() { return Buffer.alloc(0); },
     async remove() { return true; },
   };
-  expect(await probeTransfer(route, { ...peer, machineId: "bad" }, { ...slot, machine: "bad" }, scratchRoot))
+  expect(await probeTransfer(route, { ...peer, machineId: "wrong.invalid" }, { ...slot, machine: "wrong.invalid" }, scratchRoot))
     .toEqual({ ok: false, reason: "transfer-slot" });
   expect(await probeTransfer(route, peer, { ...slot, run: "not-a-uuid" }, scratchRoot))
     .toEqual({ ok: false, reason: "transfer-slot" });

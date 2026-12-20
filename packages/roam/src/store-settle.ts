@@ -2,28 +2,77 @@ import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readlinkSync, readSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative } from "node:path";
+import { homedir } from "node:os";
 
 const MAIN_CHANGED = "main-changed: concurrent writer or unexpected write; run stopped";
 
-export type HoldReason = "wal-nonempty" | "hot-journal" | `held:${number}` | "not-regular" | "owner" | "symlink" | "multi-link";
+export type HoldReason = "wal-nonempty" | "hot-journal" | `held:${number}` | "not-regular" | "owner" | "symlink" | "multi-link" | "case-variant" | "holder-unknown" | "changed";
 export type SettleEntry = { path: string; kind: "clean" } | { path: string; kind: "settle" } | { path: string; kind: "hold"; reason: HoldReason };
-export type SettleDeps = { holders(paths: readonly string[]): Map<string, readonly number[]>; open?: (path: string) => { prepare(sql: string): { get(): unknown }; close(): void } };
-export type AfterHoldReason = HoldReason | "already-clean" | "sidecars-remain";
+type HolderScan = Map<string, readonly number[]> & { skippedUids?: Record<string, number>; requiresPrivate?: boolean };
+export type SettleDeps = { holders(paths: readonly string[]): HolderScan; open?: (path: string) => { prepare(sql: string): { get(): unknown }; close(): void } };
+export type AfterHoldReason = HoldReason | "already-clean" | "sidecars-remain" | "open-failed";
 export type SettleResult = { path: string; kind: "settled"; mainSha256: string } | { path: string; kind: "held-after"; reason: AfterHoldReason };
-export type SettleArtifact = { version: 1; settled: { path: string; mainSha256: string }[]; held: { path: string; reason: AfterHoldReason }[] };
+type StopCode = "main-changed" | "holder-scan-failed" | "holder-scan-invalid" | "sidecar-changed" | "invalid-input" | "open-failed" | "digest-mismatch";
+export type SettleArtifact = { version: 1; digest: string; settled: { path: string; mainSha256: string }[]; held: { path: string; reason: AfterHoldReason }[]; clean: string[]; stopped?: { path: string; code: StopCode } };
+
+function reasonCode(error: unknown): StopCode {
+  const message = error instanceof Error ? error.message : "";
+  if (message.startsWith("main-changed")) return "main-changed";
+  if (message === "holder-scan-invalid" || message === "holder-scan-unmapped") return "holder-scan-invalid";
+  if (message.startsWith("holder-scan-")) return "holder-scan-failed";
+  if (message === "sidecar-changed") return "sidecar-changed";
+  if (message === "digest-mismatch") return "digest-mismatch";
+  return "invalid-input";
+}
+
+export class SettleStopped extends Error {
+  readonly artifact: SettleArtifact;
+  constructor(artifact: SettleArtifact, cause: unknown) {
+    super(artifact.stopped?.code === "main-changed" ? MAIN_CHANGED : artifact.stopped?.code, { cause });
+    this.artifact = artifact;
+  }
+}
 
 export function settleStores(entries: readonly SettleEntry[], deps: SettleDeps): SettleArtifact {
-  const artifact: SettleArtifact = { version: 1, settled: [], held: [] };
+  const artifact: SettleArtifact = { version: 1, digest: settleDigest(entries), settled: [], held: [], clean: [] };
   const ordered = [...entries].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   checkPathSet(ordered.map(entry => entry.path));
-  for (let i = 0; i < ordered.length; i++) {
-    const entry = ordered[i];
+  for (const entry of ordered) {
     if (entry.kind === "hold") artifact.held.push({ path: entry.path, reason: entry.reason });
-    else if (entry.kind === "settle") {
-      const result = settleOne(entry.path, deps);
-      if (result.kind === "settled") artifact.settled.push({ path: entry.path, mainSha256: result.mainSha256 });
-      else artifact.held.push({ path: entry.path, reason: result.reason });
+    if (entry.kind === "clean") {
+      try {
+        const current = inspect(entry.path).entry;
+        if (current.kind === "clean") artifact.clean.push(entry.path);
+        else artifact.held.push({ path: entry.path, reason: current.kind === "hold" ? current.reason : "changed" });
+      } catch (error) {
+        if (error instanceof Error && error.message === "sidecar-changed") artifact.held.push({ path: entry.path, reason: "changed" });
+        else {
+          artifact.stopped = { path: entry.path, code: reasonCode(error) };
+          throw new SettleStopped(artifact, error);
+        }
+      }
+    }
+  }
+  const pending = ordered.filter(entry => entry.kind === "settle");
+  for (let i = 0; i < pending.length; i += 50) {
+    const chunk = pending.slice(i, i + 50);
+    let scanned: PlanEvidence;
+    try { scanned = planWithEvidence(chunk.map(entry => entry.path), deps); }
+    catch (error) {
+      artifact.stopped = { path: chunk[0].path, code: reasonCode(error) };
+      throw new SettleStopped(artifact, error);
+    }
+    for (const entry of scanned.entries) {
+      try {
+        const result = settleScanned(entry.path, deps, { entry, files: scanned.files.get(entry.path) ?? [], requiresPrivate: scanned.requiresPrivate });
+        if (result.kind === "settled") artifact.settled.push({ path: entry.path, mainSha256: result.mainSha256 });
+        else if (result.reason === "already-clean") artifact.clean.push(entry.path);
+        else artifact.held.push({ path: entry.path, reason: result.reason });
+      } catch (error) {
+        artifact.stopped = { path: entry.path, code: reasonCode(error) };
+        throw new SettleStopped(artifact, error);
+      }
     }
   }
   return artifact;
@@ -36,8 +85,10 @@ export function assertVisibleProcMounts(mounts: string): void {
   }
 }
 
-export function productionHolders(paths: readonly string[]): Map<string, readonly number[]> {
+export function productionHolders(paths: readonly string[], options: { platform?: NodeJS.Platform; procRoot?: string } = {}): HolderScan {
   const files = [...new Set(paths)], wanted = new Set(files);
+  const skippedUids: Record<string, number> = {};
+  let requiresPrivate = false;
   if (!files.length) return new Map();
   const found = new Map<string, Set<number>>();
   const add = (path: string, pid: number) => {
@@ -45,10 +96,23 @@ export function productionHolders(paths: readonly string[]): Map<string, readonl
     const pids = found.get(path) ?? new Set<number>();
     pids.add(pid); found.set(path, pids);
   };
-  if (process.platform === "darwin") {
+  if ((options.platform ?? process.platform) === "darwin") {
+    if (!process.getuid) throw new Error("holder-scan-failed");
+    const uid = process.getuid();
+    const processes = spawnSync("/bin/ps", ["-axo", "ruid="], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    if (processes.error || processes.signal || processes.status !== 0 || processes.stderr || !processes.stdout.trim()) throw new Error("holder-scan-failed");
+    for (const line of processes.stdout.trim().split("\n")) {
+      const text = line.trim();
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) throw new Error("holder-scan-invalid");
+      const other = Number(text);
+      if (other !== uid) skippedUids[other] = (skippedUids[other] ?? 0) + 1;
+    }
+    // lsof is scoped to this UID. Root is trusted; a new foreign user could
+    // appear after ps, so require private paths even if none was listed.
+    requiresPrivate = true;
     for (let i = 0; i < files.length; i += 200) {
       const chunk = files.slice(i, i + 200), requested = new Set(chunk);
-      const output = spawnSync("/usr/sbin/lsof", ["-F", "pn", "--", ...chunk], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+      const output = spawnSync("/usr/sbin/lsof", ["-a", "-u", String(uid), "-F", "pn", "--", ...chunk], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
       if (output.error || output.signal || ![0, 1].includes(output.status ?? -1) || output.stderr || (output.status === 0 && !output.stdout)) throw new Error("holder-scan-failed");
       let pid = 0, pendingName = false, fileSeen = false;
       for (const line of output.stdout.split("\n")) {
@@ -65,22 +129,62 @@ export function productionHolders(paths: readonly string[]): Map<string, readonl
       }
       if (pendingName || (pid && !fileSeen)) throw new Error("holder-scan-invalid");
     }
-  } else if (process.platform === "linux") {
-    assertVisibleProcMounts(readFileSync("/proc/mounts", "utf8"));
+  } else if ((options.platform ?? process.platform) === "linux") {
+    const proc = options.procRoot ?? "/proc";
     const vanished = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
-    for (const name of readdirSync("/proc")) {
+    let mounts: string, names: string[], locks: string;
+    try { mounts = readFileSync(join(proc, "mounts"), "utf8"); names = readdirSync(proc); }
+    catch { throw new Error("holder-scan-failed"); }
+    assertVisibleProcMounts(mounts);
+    for (const name of names) {
       if (!/^[1-9][0-9]*$/.test(name)) continue;
-      const dir = `/proc/${name}/fd`;
+      let status: string;
+      try { status = readFileSync(join(proc, name, "status"), "utf8"); }
+      catch (error) { if (vanished(error)) continue; throw new Error("holder-scan-failed"); }
+      const match = /^Uid:[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]*$/m.exec(status);
+      if (!match || !process.getuid) throw new Error("holder-scan-failed");
+      const uids = match.slice(1).map(Number), uid = uids[0];
+      if (uids.some(value => !Number.isSafeInteger(value))) throw new Error("holder-scan-failed");
+      if (!uids.includes(process.getuid())) {
+        skippedUids[uid] = (skippedUids[uid] ?? 0) + 1;
+        // Root is trusted. Other users are excluded only by private permissions.
+        if (uids.some(value => value !== 0)) requiresPrivate = true;
+        continue;
+      }
+      const dir = join(proc, name, "fd");
       let descriptors: string[];
       try { descriptors = readdirSync(dir); } catch (error) { if (vanished(error)) continue; throw new Error("holder-scan-failed"); }
       for (const descriptor of descriptors) {
         let target: string;
-        try { target = readlinkSync(`${dir}/${descriptor}`); } catch (error) { if (vanished(error)) continue; throw new Error("holder-scan-failed"); }
+        try { target = readlinkSync(join(dir, descriptor)); } catch (error) { if (vanished(error)) continue; throw new Error("holder-scan-failed"); }
         if (wanted.has(target)) add(target, Number(name));
       }
     }
+    try { locks = readFileSync(join(proc, "locks"), "utf8"); }
+    catch { throw new Error("holder-scan-failed"); }
+    const inodes = new Map<string, string[]>();
+    for (const file of files) {
+      try {
+        const stat = lstatSync(file, { bigint: true });
+        // Linux fs/locks.c prints MAJOR:MINOR in hex and inode in decimal.
+        // See proc_locks(5), field 6 and kernel fs/locks.c lock_get_status().
+        const major = ((stat.dev >> 8n) & 0xfffn) | ((stat.dev >> 32n) & 0xfffff000n);
+        const minor = (stat.dev & 0xffn) | ((stat.dev >> 12n) & 0xffffff00n);
+        const key = `${major}:${minor}:${stat.ino}`;
+        inodes.set(key, [...(inodes.get(key) ?? []), file]);
+      } catch (error) { if (!vanished(error)) throw new Error("holder-scan-failed"); }
+    }
+    for (const line of locks.split("\n")) {
+      if (!line.trim()) continue;
+      const match = /(?:^|\s)(-?\d+)\s+([0-9a-fA-F]+):([0-9a-fA-F]+):(\d+)(?=\s)/.exec(line);
+      if (!match) throw new Error("holder-scan-failed");
+      const key = `${BigInt(`0x${match[2]}`)}:${BigInt(`0x${match[3]}`)}:${BigInt(match[4])}`;
+      const pid = Number(match[1]);
+      if (!Number.isSafeInteger(pid)) throw new Error("holder-scan-failed");
+      for (const file of inodes.get(key) ?? []) add(file, pid);
+    }
   } else throw new Error("holder-scan-unsupported");
-  return new Map([...found].map(([path, pids]) => [path, [...pids].sort((a, b) => a - b)]));
+  return Object.assign(new Map([...found].map(([path, pids]) => [path, [...pids].sort((a, b) => a - b)])), { skippedUids, requiresPrivate });
 }
 
 type Candidate = { entry: SettleEntry; files: string[] };
@@ -97,7 +201,14 @@ function inspect(path: string): Candidate {
     throw error;
   }
   const name = basename(path);
-  const sidecars = names.filter(n => n === `${name}-wal` || n === `${name}-shm` || n === `${name}-journal` || n.startsWith(`${name}-mj`)).sort().map(n => join(dirname(path), n));
+  const sidecarName = (n: string) => n === `${name}-wal` || n === `${name}-shm` || n === `${name}-journal` || n.startsWith(`${name}-mj`);
+  const sidecarFolded = (n: string) => {
+    const lower = n.toLowerCase(), base = name.toLowerCase();
+    return lower === `${base}-wal` || lower === `${base}-shm` || lower === `${base}-journal` || lower.startsWith(`${base}-mj`);
+  };
+  if (names.some(n => sidecarFolded(n) && !sidecarName(n))) return hold("case-variant");
+  if (!names.includes(name)) return hold("not-regular");
+  const sidecars = names.filter(sidecarName).sort().map(n => join(dirname(path), n));
   const main = lstatSync(path, { throwIfNoEntry: false });
   if (!main) return hold("not-regular");
   if (main.isSymbolicLink()) return hold("symlink");
@@ -152,46 +263,106 @@ function assertMainIdentity(path: string, before: MainEvidence): void {
 }
 
 export function settleOne(path: string, deps: SettleDeps): SettleResult {
-  let entry = planSettle([path], deps)[0];
+  return settleScanned(path, deps);
+}
+
+function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: SettleEntry; files: readonly string[]; requiresPrivate: boolean }): SettleResult {
+  const initial = scanned ? undefined : planWithEvidence([path], deps);
+  let entry = scanned?.entry ?? initial!.entries[0];
+  let files = scanned?.files ?? initial!.files.get(path) ?? [];
+  let requiresPrivate = scanned?.requiresPrivate ?? initial?.requiresPrivate ?? false;
   if (entry.kind !== "settle") return { path, kind: "held-after", reason: entry.kind === "hold" ? entry.reason : "already-clean" };
   const before = mainEvidence(path);
-  try { entry = planSettle([path], deps)[0]; }
-  catch (error) { assertMainIdentity(path, before); throw error; }
+  try {
+    if (!scanned) {
+      const next = planWithEvidence([path], deps);
+      entry = next.entries[0]; files = next.files.get(path) ?? []; requiresPrivate ||= next.requiresPrivate;
+    }
+  } catch (error) { assertMainIdentity(path, before); throw error; }
   assertMainIdentity(path, before);
   if (entry.kind !== "settle") return { path, kind: "held-after", reason: entry.kind === "hold" ? entry.reason : "already-clean" };
-  try { entry = inspect(path).entry; }
-  catch (error) { assertMainIdentity(path, before); throw error; }
+  let current: Candidate;
+  try { current = inspect(path); entry = current.entry; }
+  catch (error) {
+    assertMainIdentity(path, before);
+    if (error instanceof Error && error.message === "sidecar-changed") return { path, kind: "held-after", reason: "changed" };
+    throw error;
+  }
   assertMainIdentity(path, before);
   if (entry.kind !== "settle") return { path, kind: "held-after", reason: entry.kind === "hold" ? entry.reason : "already-clean" };
-  let failed = false, failure: unknown;
+  if (JSON.stringify(files) !== JSON.stringify(current.files)) return { path, kind: "held-after", reason: "changed" };
+  if (requiresPrivate && !privateFromOtherUsers(current.files)) return { path, kind: "held-after", reason: "holder-unknown" };
+  let failed = false;
   try {
     const db = deps.open ? deps.open(path) : new Database(path, { fileMustExist: true });
     try { db.prepare("SELECT count(*) FROM sqlite_schema").get(); } finally { db.close(); }
-  } catch (error) { failed = true; failure = error; }
+  } catch { failed = true; }
   let after: MainEvidence;
   try { after = mainEvidence(path); } catch { throw new Error(MAIN_CHANGED); }
   if (before.sha256 !== after.sha256 || before.size !== after.size || before.dev !== after.dev || before.ino !== after.ino) throw new Error(MAIN_CHANGED);
-  if (failed) throw failure;
+  if (failed) return { path, kind: "held-after", reason: "open-failed" };
   const names = readdirSync(dirname(path)), name = basename(path);
-  if (names.some(n => n === `${name}-wal` || n === `${name}-shm` || n === `${name}-journal` || n.startsWith(`${name}-mj`))) {
+  if (names.some(n => {
+    const lower = n.toLowerCase(), base = name.toLowerCase();
+    return lower === `${base}-wal` || lower === `${base}-shm` || lower === `${base}-journal` || lower.startsWith(`${base}-mj`);
+  })) {
     return { path, kind: "held-after", reason: "sidecars-remain" };
   }
   return { path, kind: "settled", mainSha256: after.sha256 };
 }
 
-export function planSettle(paths: string[], deps: SettleDeps): SettleEntry[] {
+function privateFromOtherUsers(files: readonly string[]): boolean {
+  try {
+    if (files.some(file => (lstatSync(file).mode & 0o777) !== 0o600)) return false;
+    const home = realpathSync(homedir());
+    let dir = dirname(files[0]);
+    const rel = relative(home, dir);
+    if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return false;
+    for (;;) {
+      if ((lstatSync(dir).mode & 0o022) !== 0) return false;
+      if (dir === home) return true;
+      const parent = dirname(dir);
+      if (parent === dir) return false;
+      dir = parent;
+    }
+  } catch { return false; }
+}
+
+type PlanEvidence = { entries: SettleEntry[]; skippedUids: Record<string, number>; requiresPrivate: boolean; files: Map<string, readonly string[]> };
+
+function planWithEvidence(paths: string[], deps: SettleDeps): PlanEvidence {
   checkPathSet(paths);
-  const candidates = paths.map(inspect);
-  const allFiles = candidates.flatMap(candidate => candidate.files);
-  const holders = allFiles.length ? deps.holders(allFiles) : new Map<string, readonly number[]>();
-  return candidates.map<SettleEntry>(({ entry, files }) => {
-    if (entry.kind === "hold") return entry;
-    const current = inspect(entry.path);
-    if (current.entry.kind !== "settle") return current.entry;
-    if (entry.kind !== "settle" || JSON.stringify(files) !== JSON.stringify(current.files)) throw new Error("sidecar-changed");
-    const pids = new Set(files.flatMap(file => holders.get(file) ?? []));
-    return pids.size ? { path: entry.path, kind: "hold", reason: `held:${pids.size}` } : current.entry;
+  const candidates = paths.map(path => {
+    try { return inspect(path); }
+    catch (error) {
+      if (error instanceof Error && error.message === "sidecar-changed") return { entry: { path, kind: "hold", reason: "changed" } as SettleEntry, files: [] };
+      throw error;
+    }
   });
+  const allFiles = candidates.flatMap(candidate => candidate.files);
+  const holders: HolderScan = allFiles.length ? deps.holders(allFiles) : new Map();
+  const scannedFiles = new Map<string, readonly string[]>();
+  const entries = candidates.map<SettleEntry>(({ entry, files }) => {
+    if (entry.kind === "hold") return entry;
+    let current: Candidate;
+    try { current = inspect(entry.path); }
+    catch (error) {
+      if (error instanceof Error && error.message === "sidecar-changed") return { path: entry.path, kind: "hold", reason: "changed" };
+      throw error;
+    }
+    if (current.entry.kind !== "settle") return current.entry;
+    if (entry.kind !== "settle" || JSON.stringify(files) !== JSON.stringify(current.files)) return { path: entry.path, kind: "hold", reason: "changed" };
+    const pids = new Set(files.flatMap(file => holders.get(file) ?? []));
+    if (pids.size) return { path: entry.path, kind: "hold", reason: `held:${pids.size}` };
+    if (holders.requiresPrivate && !privateFromOtherUsers(files)) return { path: entry.path, kind: "hold", reason: "holder-unknown" };
+    scannedFiles.set(entry.path, current.files);
+    return current.entry;
+  });
+  return { entries, skippedUids: holders.skippedUids ?? {}, requiresPrivate: holders.requiresPrivate ?? false, files: scannedFiles };
+}
+
+export function planSettle(paths: string[], deps: SettleDeps): SettleEntry[] {
+  return planWithEvidence(paths, deps).entries;
 }
 
 export function settleDigest(entries: readonly SettleEntry[]): string {
@@ -251,7 +422,7 @@ function readPaths(file: string): string[] {
   } finally { closeSync(fd); }
 }
 
-function writePlan(file: string, value: unknown): void {
+function writePlan(file: string, produce: () => unknown): void {
   if (!canonicalPath(file)) throw new Error("invalid-output");
   const parent = dirname(file), stat = privateDirectory(parent);
   const dir = openSync(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -261,6 +432,9 @@ function writePlan(file: string, value: unknown): void {
     const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     try {
       fchmodSync(fd, 0o600);
+      const reserved = fstatSync(fd), reservedLeaf = lstatSync(file);
+      if (!reserved.isFile() || reserved.nlink !== 1 || reserved.dev !== reservedLeaf.dev || reserved.ino !== reservedLeaf.ino) throw new Error("invalid-output");
+      const value = produce();
       writeFileSync(fd, `${JSON.stringify(value)}\n`);
       fsyncSync(fd);
       const saved = fstatSync(fd), leaf = lstatSync(file);
@@ -287,32 +461,43 @@ function summary(entries: readonly SettleEntry[], digest: string, artifact?: Set
     const key = item.reason.startsWith("held:") ? "held" : item.reason;
     resultReasons[key] = (resultReasons[key] ?? 0) + 1;
   }
-  return `${JSON.stringify({ digest, counts, reasons, ...(artifact ? { results: { settled: artifact.settled.length, held: artifact.held.length, reasons: resultReasons } } : {}) })}\n`;
+  return `${JSON.stringify({ digest, counts, reasons, ...(artifact ? { results: { settled: artifact.settled.length, held: artifact.held.length, clean: artifact.clean.length, reasons: resultReasons } } : {}) })}\n`;
 }
 
 export function runSettleCli(args: readonly string[], io: { out(text: string): void; err(text: string): void }, deps: SettleDeps = { holders: productionHolders }): number {
   const options = new Map<string, string>();
-  if (args.length !== 4 && args.length !== 6) { io.err("Invalid settle arguments.\n"); return 2; }
+  if (args.length !== 4 && args.length !== 6) { io.err("Invalid settle arguments: invalid-input.\n"); return 2; }
   for (let i = 0; i < args.length; i += 2) {
     const key = args[i], value = args[i + 1];
-    if (!["--paths-file", "--out", "--confirm"].includes(key) || options.has(key) || !value || value.startsWith("--")) { io.err("Invalid settle arguments.\n"); return 2; }
+    if (!["--paths-file", "--out", "--confirm"].includes(key) || options.has(key) || !value || value.startsWith("--")) { io.err("Invalid settle arguments: invalid-input.\n"); return 2; }
     options.set(key, value);
   }
   const input = options.get("--paths-file"), output = options.get("--out"), confirm = options.get("--confirm");
   if (!input || !output || !canonicalPath(input) || !canonicalPath(output) || (confirm !== undefined && !/^[a-f0-9]{64}$/.test(confirm))) {
-    io.err("Invalid settle arguments.\n"); return 2;
+    io.err("Invalid settle arguments: invalid-input.\n"); return 2;
   }
   try {
     const paths = readPaths(input);
     if (paths.some(path => output === path || output === `${path}-wal` || output === `${path}-shm` || output === `${path}-journal` || output.startsWith(`${path}-mj`))) throw new Error("invalid-output");
-    const entries = planSettle(paths, deps), digest = settleDigest(entries);
-    writePlan(output, { version: 1, digest, entries });
-    if (confirm !== undefined && confirm !== digest) { io.err("Settle refused: digest-mismatch.\n"); return 1; }
-    const result = confirm === undefined ? undefined : settleStores(entries, deps);
+    const { entries, skippedUids } = planWithEvidence(paths, deps), digest = settleDigest(entries);
+    const plan = { version: 1, digest, entries, skippedUids };
+    let result: SettleArtifact | undefined, stopped: SettleStopped | undefined;
+    writePlan(output, () => {
+      if (confirm === undefined || confirm !== digest) return plan;
+      try { result = settleStores(entries, deps); }
+      catch (error) {
+        if (!(error instanceof SettleStopped)) throw error;
+        result = error.artifact; stopped = error;
+      }
+      return { plan, results: result };
+    });
+    if (confirm !== undefined && confirm !== digest) throw new Error("digest-mismatch");
+    if (stopped) throw stopped;
     io.out(summary(entries, digest, result));
     return 0;
   } catch (error) {
-    io.err(error instanceof Error && error.message === MAIN_CHANGED ? `Settle failed: ${MAIN_CHANGED}.\n` : "Settle refused.\n");
+    const code = error instanceof SettleStopped ? error.artifact.stopped!.code : reasonCode(error);
+    io.err(code === "main-changed" ? `Settle failed: ${MAIN_CHANGED}.\n` : `Settle refused: ${code}.\n`);
     return 1;
   }
 }

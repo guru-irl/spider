@@ -186,6 +186,105 @@ it("resumes a cutover after adding missing v14 session-row keys", () => {
   expect(readFileSync(source).equals(before)).toBe(true);
 });
 
+it.each(["decisions", "status_reports", "status_pull_requests"] as const)(
+  "resumes a retired target missing the v14 %s table after the global commit", table => {
+    const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+    try {
+      for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) if (trigger.name.includes(table)) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+      db.exec(`DROP TABLE "${table}"`);
+    } finally { db.close(); }
+    const { source, target, repo } = retiredWorktree(f), before = readFileSync(source);
+    const { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    const global = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+      .find(file => file.inventory.file.path === join(f.sources[1].globalRoot, "spider.db"))!;
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB);
+    const result = apply(planned.out);
+    expect(result.code, result.err).toBe(0);
+    const active = openDb(target, { fileMustExist: true });
+    try {
+      expect(active.pragma("user_version")).toBe(15);
+      expect(active.prepare(`SELECT count(*) FROM "${table}"`).pluck().get()).toBe(0);
+    } finally { active.close(); }
+    for (const path of [global.inventory.file.path, repo.target]) {
+      const file = openDb(path, { fileMustExist: true });
+      try { expect(file.pragma("user_version")).toBe(15); } finally { file.close(); }
+    }
+    expect(apply(planned.out).code).toBe(0);
+    expect(readFileSync(source).equals(before)).toBe(true);
+  },
+);
+
+it("directly applies a retired target missing all v14 session tables", () => {
+  const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try {
+    for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+    db.exec("DROP TABLE decisions; DROP TABLE status_reports; DROP TABLE status_pull_requests");
+  } finally { db.close(); }
+  const { target, repo } = retiredWorktree(f), { plan, apply } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  for (const path of [join(f.sources[1].globalRoot, "spider.db"), target, repo.target]) {
+    const file = openDb(path, { fileMustExist: true });
+    try { expect(file.pragma("user_version")).toBe(15); } finally { file.close(); }
+  }
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it.each(["view", "key-index", "answer-index"] as const)(
+  "refuses a conflicting %s before planning a retired target with a missing table", conflict => {
+    const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+    const table = conflict === "answer-index" ? "decisions" : "status_pull_requests";
+    try {
+      for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) if (trigger.name.includes(table)) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+      db.exec(`DROP TABLE "${table}"`);
+      if (conflict === "view") db.exec("CREATE VIEW status_pull_requests AS SELECT name FROM sessions");
+      if (conflict === "key-index") db.exec("CREATE INDEX idx_status_pull_requests_roam_key ON sessions(name)");
+      if (conflict === "answer-index") db.exec("CREATE INDEX idx_decisions_session_answer_seq ON sessions(name)");
+    } finally { db.close(); }
+    retiredWorktree(f);
+    const { plan } = fixture("first", f), result = plan();
+    expect(result.code).not.toBe(0);
+    expect(existsSync(join(f.sources[1].globalRoot, "roam", "backups"))).toBe(false);
+    for (const path of [join(f.sources[1].globalRoot, "spider.db"), ...f.workFiles]) {
+      const file = openDb(path, { fileMustExist: true });
+      try { expect(file.pragma("user_version")).toBe(14); } finally { file.close(); }
+    }
+  },
+);
+
+it.each(["decisions-row", "status_reports-row", "status_pull_requests-row", "schema", "extra-index", "missing-index", "missing-tables"] as const)(
+  "refuses %s in a newly introduced session table before continuing recovery", change => {
+    const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+    try {
+      for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+      db.exec("DROP TABLE decisions; DROP TABLE status_reports; DROP TABLE status_pull_requests");
+    } finally { db.close(); }
+    const { target } = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+      .find(file => file.inventory.file.path === target)!;
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([active], HUB);
+    const current = openDb(target, { fileMustExist: true });
+    try {
+      current.exec("UPDATE roam_meta SET capture_enabled=0");
+      if (change === "decisions-row") current.exec("INSERT INTO decisions(session_id,number,title,why,question,options_json,created_at,updated_at) VALUES ('unproved',1,'x','x','x','[]',1,1)");
+      if (change === "status_reports-row") current.exec("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES ('unproved',1,'{}',1)");
+      if (change === "status_pull_requests-row") current.exec("INSERT INTO status_pull_requests(session_id,key,url,generation) VALUES ('unproved','1','x','x')");
+      if (change === "schema") current.exec("ALTER TABLE status_pull_requests ADD COLUMN unproved TEXT");
+      if (change === "extra-index") current.exec("CREATE INDEX unproved_session_index ON status_pull_requests(url)");
+      if (change === "missing-index") current.exec("DROP INDEX idx_status_pull_requests_roam_key");
+      if (change === "missing-tables") current.exec("DROP TABLE decisions; DROP TABLE status_reports; DROP TABLE status_pull_requests");
+      current.exec("UPDATE roam_meta SET capture_enabled=1");
+    } finally { current.close(); }
+    const global = join(f.sources[1].globalRoot, "spider.db"), before = readFileSync(global);
+    expect(apply(planned.out).code).not.toBe(0);
+    expect(readFileSync(global).equals(before)).toBe(true);
+  },
+);
+
 it("refuses unproved newly created session rows during cutover recovery", () => {
   const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
   try {
@@ -255,6 +354,50 @@ it("rejects a new transcript discovery error after a partial global commit", () 
   expect(apply(planned.out).code).not.toBe(0);
   const active = openDb(pair.target, { fileMustExist: true });
   try { expect(active.pragma("user_version")).toBe(14); } finally { active.close(); }
+});
+
+it.each(["symlink", "unreadable"] as const)(
+  "rejects a new %s transcript hold after a non-retired global commit", kind => {
+    const f = roamingInput("first"), transcripts = join(f.root, "box-transcripts");
+    mkdirSync(transcripts); f.sources[1].transcriptRoots.push(transcripts);
+    const { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    const global = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+      .find(file => file.inventory.file.path === join(f.sources[1].globalRoot, "spider.db"))!;
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB);
+    if (kind === "symlink") nodeFs.symlinkSync(join(transcripts, "missing"), join(transcripts, "unproved.jsonl"));
+    else writeFileSync(join(transcripts, "2026-01-01T00-00-00-000Z_0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a.jsonl"), "not json\n");
+    const before = readFileSync(f.workFiles[1]);
+    expect(apply(planned.out).code).not.toBe(0);
+    expect(readFileSync(f.workFiles[1]).equals(before)).toBe(true);
+  },
+);
+
+it("resumes a non-retired committed worktree with confirmed child ancestry", () => {
+  const f = roamingInput("first"), run = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", child = "worker-only";
+  const root = join(f.root, "box-sessions"), dir = join(root, "subagent-sessions", run);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${run}.jsonl`), `${JSON.stringify({ type: "session", version: 3, id: child,
+    timestamp: "2026-01-01T00:00:00.000Z", cwd: f.sources[1].projects[0].project })}\n`);
+  f.sources[1].transcriptRoots.push(root);
+  const work = openDb(f.workFiles[1], { fileMustExist: true });
+  try {
+    work.exec("UPDATE roam_meta SET capture_enabled=0; UPDATE roam_sessions SET state='active' WHERE session_id='parent'");
+    work.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(child, BOX);
+    work.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES (?,'parent','worker','done',?)").run(run, BOX);
+    work.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,?,'parent',1,'child_transcript',?)")
+      .run("e".repeat(32), run, JSON.stringify({ version: 1, directory: dir }));
+    work.exec("UPDATE roam_sessions SET state='retired' WHERE session_id='parent'; UPDATE roam_meta SET capture_enabled=1");
+  } finally { work.close(); }
+  const { plan, apply, manifest, output, parts } = fixture("first", f), planned = plan();
+  expect(parts.find(part => part.content.machine === BOX)?.content.childBindings).toMatchObject([{ child, parent: "parent", run }]);
+  expect(planned.code, planned.err).toBe(0);
+  const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === f.workFiles[1])!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([active], HUB);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(apply(planned.out).code).toBe(0);
 });
 
 it.each(["source-fence", "source-inode", "target-history", "target-inode", "third-stream"] as const)(

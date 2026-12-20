@@ -1312,20 +1312,33 @@ it.each([0, 1])("reports a proven repo todo layout without holding its worktree,
   expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "candidate" });
 });
 
-it.each(["missing column", "null", "empty"] as const)("holds a repo row with %s UUID", async problem => {
+it.each(["missing column", "null", "empty", "malformed"] as const)("holds a repo row with %s UUID", async problem => {
   const f = nativeInput(false), repoFile = f.sources[0].repos[0].path;
   const repo = openDb(repoFile, { fileMustExist: true });
   repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
     ${problem === "missing column" ? "" : "uuid TEXT,"} text TEXT NOT NULL, done INTEGER NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER)`);
   if (problem === "missing column") repo.exec("INSERT INTO todos VALUES (1,'parent',1,'repo work',0,1,NULL)");
-  else repo.prepare("INSERT INTO todos VALUES (1,'parent',1,?,'repo work',0,1,NULL)").run(problem === "null" ? null : "");
+  else repo.prepare("INSERT INTO todos VALUES (1,'parent',1,?,'repo work',0,1,NULL)")
+    .run(problem === "null" ? null : problem === "empty" ? "" : "not-a-uuid");
   repo.close();
   const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
   const impact = result.impacts.find(item => item.file === repoFile)!;
   expect(impact).toMatchObject({ scope: "repo", status: "hold", mustStayIntact: true });
   expect(impact.reasons.join(" ")).toMatch(/todo.*layout|uuid/i);
   expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "hold" });
+});
+
+it("does not report unresolved sessions on a context repo with a legacy sessions table", async () => {
+  const f = nativeInput(false), repoFile = f.sources[0].repos[0].path;
+  const repo = openDb(repoFile, { fileMustExist: true });
+  repo.exec(`CREATE TABLE sessions (id TEXT, origin_machine TEXT, parent_session_id TEXT);
+    INSERT INTO sessions VALUES ('old-repo-session',NULL,NULL)`);
+  repo.close();
+  const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
+  const impact = result.impacts.find(item => item.file === repoFile)!;
+  expect(impact).toMatchObject({ scope: "repo", status: "context", unresolvedSessions: [] });
+  expect(impact.reasons.join(" ")).not.toMatch(/unresolved sessions/i);
 });
 
 it.each(["native", "roaming", "zero", "missing", "unhomed", "worker", "bound", "noPlacement", "shared"] as const)(

@@ -483,7 +483,11 @@ export function runSettleCli(args: readonly string[], io: { out(text: string): v
     const plan = { version: 1, digest, entries, skippedUids };
     let result: SettleArtifact | undefined, stopped: SettleStopped | undefined;
     writePlan(output, () => {
-      if (confirm === undefined || confirm !== digest) return plan;
+      if (confirm === undefined) return plan;
+      if (confirm !== digest) {
+        result = { version: 1, digest, settled: [], held: [], clean: [] };
+        return { plan, results: result, error: { code: "digest-mismatch" } };
+      }
       try { result = settleStores(entries, deps); }
       catch (error) {
         if (!(error instanceof SettleStopped)) throw error;

@@ -644,15 +644,15 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   });
   pi.on('agent_end', () => { turnActive = false; });
   pi.on("tool_call", () => ordinaryWorkAllowed() ? undefined : { block: true, reason: reason() });
-  pi.on("user_bash", () => ordinaryWorkAllowed() ? undefined : {
-    result: { output: reason(), exitCode: 1, cancelled: false, truncated: false },
+  pi.on("user_bash", () => hostWorkAllowed(gate) ? undefined : {
+    result: { output: ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : reason(), exitCode: 1, cancelled: false, truncated: false },
   });
-  pi.on("cache_warming_decision", () => ordinaryWorkAllowed() ? undefined : { action: "stop" });
-  pi.on("session_before_compact", () => ordinaryWorkAllowed() ? undefined : { cancel: true });
-  pi.on("session_before_tree", () => ordinaryWorkAllowed() ? undefined : { cancel: true });
-  pi.on("session_before_fork", () => ordinaryWorkAllowed() ? undefined : { cancel: true });
+  pi.on("cache_warming_decision", () => hostWorkAllowed(gate) ? undefined : { action: "stop" });
+  pi.on("session_before_compact", () => hostTurnAllowed(gate) ? undefined : { cancel: true });
+  pi.on("session_before_tree", () => hostWorkAllowed(gate) ? undefined : { cancel: true });
+  pi.on("session_before_fork", () => hostWorkAllowed(gate) ? undefined : { cancel: true });
 
-  return {
+  const gate: AdmissionGate = {
     inspect: () => admission,
     turnAdmitted: () => turnActive,
     async refreshInitialHome() {
@@ -741,6 +741,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       if (session !== current || !ordinaryWorkAllowed()) throw new Error(VERIFY);
     },
   };
+  return gate;
 }
 
 /** Admission validates and closes synchronously before intake can close. */

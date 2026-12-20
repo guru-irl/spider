@@ -151,25 +151,49 @@ it('forwards the consumed token only to the Herdr successor', async () => {
   expect(JSON.stringify(stored)).not.toContain(token);
   expect(process.env.SPIDER_DEPLOY_LAUNCH).toBeUndefined();
 });
-it('handles interactive input during maintenance instead of queuing it', async () => {
-  const root = fixture(), oldRoot = paths.globalRoot, notices: string[] = [];
+function interactiveHost(root: string, id = session) {
+  const oldRoot = paths.globalRoot, notices: string[] = [];
   paths.globalRoot = root;
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   onTestFinished(() => { paths.globalRoot = oldRoot; vi.unstubAllEnvs(); });
   const abort = vi.fn();
-  const host = createHostSessionFixture({ cwd: root, sessionId: session, sessionFile: join(root, 'session.jsonl'), notify: text => notices.push(text), abort });
+  const host = createHostSessionFixture({ cwd: root, sessionId: id, sessionFile: join(root, 'session.jsonl'), notify: text => notices.push(text), abort });
   const ports: AdmissionPorts = {
     expectedEpoch: null, localMachine: async () => 'origin.invalid', knownParticipant: () => false, warnOnce: () => {},
     load: async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }),
     lock: async () => async () => {},
   };
-  const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports);
+  const shutdown = vi.fn();
+  Object.assign(host.ctx, { shutdown });
+  const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports, undefined, null);
   onTestFinished(() => gate.close());
-  const emit = async (name: string, value: object) => {
+  const emit = async (name: string, value: object = {}) => {
     let result: unknown;
     for (const handler of host.hooks.get(name) ?? []) { const next = await handler(value, host.ctx); if (next !== undefined) result = next; }
     return result;
   };
+  return { gate, emit, abort, notices, shutdown };
+}
+it.each(['closed', 'pause'])('fences direct Pi actions during %s', async mode => {
+  const root = fixture(), { emit, abort } = interactiveHost(root);
+  await emit('session_start', { reason: 'startup' });
+  const bash = { command: 'pwd', excludeFromContext: false, cwd: root };
+  expect(await emit('user_bash', bash)).toBeUndefined();
+  await emit('before_agent_start');
+  if (mode === 'closed') await setAdmission(root, run, 'closed');
+  else await beginPause(root, run);
+  expect(await emit('session_before_compact')).toBeUndefined(); // Overflow in the admitted turn.
+  expect.soft(await emit('user_bash', bash)).toMatchObject({ result: { exitCode: 1, output: expect.stringContaining(run) } });
+  await emit('agent_end');
+  expect.soft(await emit('cache_warming_decision')).toEqual({ action: 'stop' });
+  for (const event of ['session_before_tree', 'session_before_fork', 'session_before_compact']) {
+    expect.soft(await emit(event), event).toEqual({ cancel: true });
+  }
+  await emit('turn_start');
+  expect(abort).toHaveBeenCalledOnce();
+});
+it('handles interactive input during maintenance instead of queuing it', async () => {
+  const root = fixture(), { emit, notices, abort } = interactiveHost(root);
   await emit('session_start', { reason: 'startup' });
   await setAdmission(root, run, 'closed');
   expect(await emit('input', { text: 'do work', source: 'interactive' })).toEqual({ action: 'handled' });

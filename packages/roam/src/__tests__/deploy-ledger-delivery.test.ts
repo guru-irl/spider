@@ -215,7 +215,7 @@ describe("final delivery",() => {
     const saved=JSON.parse((await complete.d.read(hub,proof)).toString());
     expect(saved.sync.ref.artifact.name).toBe("sync.json");
     expect(saved.cohortChecks).toHaveLength(2);
-    expect(saved.provisions).toHaveLength(2);
+    expect(saved.provisions).toHaveLength(3);
     expect(saved.samples.map((sample:unknown[]) => sample.length)).toEqual([3,3]);
   });
   it("does not synthesize a missing zero cursor",async () => {
@@ -272,7 +272,7 @@ describe("final delivery",() => {
   });
   it("does not close a sync job that was never launched",async () => {
     const f=fixture();let calls=0;
-    f.d.check=async () => {if (++calls===6) throw Error("gate closed");};
+    f.d.check=async () => {if (++calls===7) throw Error("gate closed");};
     await expect(withDeliveryPorts(f.ports,() => finalSync(f.d,f.backupA))).rejects.toThrow();
     expect(f.state.started).toBe(0);
     expect(f.state.closed).toBe(0);
@@ -280,6 +280,11 @@ describe("final delivery",() => {
   it("does not expose raw adapter errors",async () => {
     const f=fixture();f.ports.provision=async () => {throw Error("private-source-detail");};
     await expect(withDeliveryPorts(f.ports,() => finalSync(f.d,f.backupA))).rejects.toThrow(/^delivery-held$/);
+  });
+  it("rejects a pending local provision before starting sync",async () => {
+    const f=fixture();f.state.provisionBad=hub;
+    await expect(withDeliveryPorts(f.ports,() => finalSync(f.d,f.backupA))).rejects.toThrow();
+    expect(f.state.started).toBe(0);
   });
   it("rejects an unproved provision check before starting sync",async () => {
     const f=fixture();f.state.provisionBad=one;

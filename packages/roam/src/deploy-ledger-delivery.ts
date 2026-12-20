@@ -176,11 +176,11 @@ async function runFinalSync(d:Driver,backupA:Artifact):Promise<Artifact> {
   await freshAll(p,d,machines);
   const firstCohort=await cohort(p,d,c);
   const provisions:Pin[]=[];
-  for (const peer of peers) {
+  for (const machine of machines) {
     await d.check();
-    const pin=await p.provision(d,peer);
-    hold(pin.machine===peer && /^observe-[a-f0-9]{32}$/.test(pin.ref.from.slot));
-    hold(equal(decode(await readPin(p,d,pin)),{version:1,machine:peer,clear:true}));
+    const pin=await p.provision(d,machine);
+    hold(pin.machine===machine && /^observe-[a-f0-9]{32}$/.test(pin.ref.from.slot));
+    hold(equal(decode(await readPin(p,d,pin)),{version:1,machine,clear:true}));
     provisions.push(pin);
   }
   let result:Artifact, cleanupExit:Pin|undefined;

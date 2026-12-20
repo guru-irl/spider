@@ -520,6 +520,15 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
     const explained = explainInputs(home.inventory, inventory, root, authors);
     const dispositions = explained.filter(d => d.instance === inventory.file.instance);
     const own = groups.find(g => g.instance === inventory.file.instance && g.root === root);
+    if (home !== holder) {
+      const repoKey = `repo:${project.slice(9, project.lastIndexOf(":"))}`;
+      for (const peerRepo of files.filter(file => file.machine === machine && file.inventory.scope === "repo" &&
+          file.inventory.storeKey === repoKey)) {
+        const homeRepo = unique(files.filter(file => file.machine === home.machine && file.inventory.scope === "repo" &&
+          file.inventory.storeKey === repoKey), "home repo");
+        if (rowSets.get(peerRepo.inventory.file.instance) !== rowSets.get(homeRepo.inventory.file.instance)) throw new UnmatchedRepoRowError();
+      }
+    }
     for (const source of own?.sources ?? []) {
       if (source.session === root && source.instance === inventory.file.instance) continue;
       const match = selected?.sources.some(s => sameOriginal(s, source));
@@ -528,9 +537,6 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
         if (!match || !homeRepoRows.has(canonicalScopedJson([origin.inventory.storeKey, source.id, source.digest]))) {
           throw new UnmatchedRepoRowError();
         }
-        const homeRepo = unique(files.filter(file => file.machine === home.machine && file.inventory.scope === "repo" &&
-          file.inventory.storeKey === origin.inventory.storeKey), "home repo");
-        if (rowSets.get(origin.inventory.file.instance) !== rowSets.get(homeRepo.inventory.file.instance)) throw new UnmatchedRepoRowError();
         peerRepoSources.push(source);
       } else if (!match) throw new Error("Unexplained worker or repo contribution");
       origin.dispositions = [...origin.dispositions, disposition(source, home === holder ? "convert" : "replica")];

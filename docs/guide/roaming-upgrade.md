@@ -37,8 +37,10 @@ Create a JSON source list for the local machine. Use the machine UUID from `roam
 For each additional database, add an object with `path` and `scope` to `additional`. Use `worktree`, `repo`, or `global` as the scope. Run this command locally on the hub and each peer:
 
 ```text
-spider control migrate collect --cohort <name> --sources <source-list> --out <part>
+spider control migrate collect --cohort <name> --sources <source-list> --out <part> --format 2
 ```
+
+Use `--format 2` for large journal or event histories. Every part in a cohort must use the same format. Format 1 remains the default if you omit the flag.
 
 Save each part and the SHA-256 that `collect` prints. Check the reported holds before continuing.
 
@@ -67,6 +69,16 @@ spider control migrate plan --manifest <manifest> --limit <bytes> --out <plan>
 ```
 
 Check the plan's `bundleSha256` against the `sha256` from `inspect`. Review the hub, release, and size limit. Use the 64 lowercase hexadecimal characters printed by `plan` for `--confirm`. This digest covers the plan's canonical JSON without the final newline. It differs from the manifest digest and the hash of the file with its newline.
+
+### Check readiness on each machine
+
+Copy the unchanged manifest and plan to each machine. Run the read-only preflight locally while all writers remain stopped.
+
+```text
+spider control migrate preflight --manifest <manifest> --plan <plan> --cohort <name> --confirm <plan-sha256>
+```
+
+For a machine that needs a home proof, add `--home-proof <proof>`. Preflight checks current local evidence but does not reserve it; keep writers stopped through apply.
 
 ### Apply the same plan locally on each machine
 

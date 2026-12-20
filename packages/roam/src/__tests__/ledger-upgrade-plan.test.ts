@@ -708,7 +708,7 @@ it("upgrades a cutover copy with gaps in unprojected row identities", () => {
   finally { db.close(); }
 });
 
-it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty", "repo-empty-counter", "repo-empty-generation", "repo-conversation", "repo-counter", "repo-generation", "repo-schema"] as const)("resumes after the %s retired-copy targets commit first", completed => {
+it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty", "repo-empty-counter", "repo-empty-generation", "repo-empty-extra", "repo-conversation", "repo-counter", "repo-generation", "repo-schema"] as const)("resumes after the %s retired-copy targets commit first", completed => {
   const f = roamingInput("first");
   if (completed.startsWith("repo-")) {
     const db = openDb(f.sources[1].repos[0].path, { fileMustExist: true });
@@ -716,6 +716,7 @@ it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty",
       DROP TABLE IF EXISTS conversation_lease; DROP TABLE IF EXISTS conversation_messages;
       DROP TABLE IF EXISTS conversation_sessions; DROP TABLE IF EXISTS conversation_meta`);
       if (completed.startsWith("repo-empty")) db.exec(`${CONVERSATIONS_SCHEMA} DELETE FROM conversation_meta`);
+      if (completed === "repo-empty-extra") db.exec("ALTER TABLE conversation_meta ADD COLUMN extra TEXT DEFAULT 'default'");
       if (completed === "repo-old-content") db.exec(`${CONVERSATIONS_SCHEMA}
         INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('old',3,'now');
         INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,text)
@@ -732,12 +733,13 @@ it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty",
     : completed.startsWith("repo") ? [pair.repo.target] : [pair.target, pair.repo.target];
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
   upgradeLocal(files.filter(file => paths.includes(file.inventory.file.path)), HUB);
-  if (completed === "repo-conversation" || completed === "repo-counter" || completed === "repo-generation" || completed === "repo-schema" || completed === "repo-empty-counter" || completed === "repo-empty-generation") {
+  if (completed === "repo-conversation" || completed === "repo-counter" || completed === "repo-generation" || completed === "repo-schema" || completed === "repo-empty-counter" || completed === "repo-empty-generation" || completed === "repo-empty-extra") {
     const db = openDb(pair.repo.target, { fileMustExist: true });
     try {
       if (completed === "repo-conversation") db.exec("INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('unproved',1,'now')");
       else if (completed === "repo-counter" || completed === "repo-empty-counter") db.exec("UPDATE conversation_meta SET next_seq=next_seq+1");
       else if (completed === "repo-generation" || completed === "repo-empty-generation") db.exec("UPDATE conversation_meta SET generation='00000000000000000000000000000000'");
+      else if (completed === "repo-empty-extra") db.exec("UPDATE conversation_meta SET extra='unproved'");
       else db.exec("ALTER TABLE conversation_sessions ADD COLUMN unrelated TEXT");
     } finally { db.close(); }
     expect(apply(planned.out).code).not.toBe(0);
@@ -2510,7 +2512,7 @@ it.each([0, 1] as const)("refuses to plan with an empty owned peer repo and home
   expect(result.code).not.toBe(0);
   expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
   expect(existsSync(output)).toBe(false);
-  paths.forEach((path, i) => expect(readFileSync(path)).toEqual(before[i]));
+  paths.forEach((path, i) => expect(readFileSync(path).equals(before[i])).toBe(true));
 });
 
 it.each([0, 1] as const)("refuses to apply with an empty owned peer repo and home row done=%s", done => {
@@ -2530,7 +2532,7 @@ it.each([0, 1] as const)("refuses to apply with an empty owned peer repo and hom
     expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
     expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
   }
-  paths.forEach((path, i) => expect(readFileSync(path)).toEqual(before[i]));
+  paths.forEach((path, i) => expect(readFileSync(path).equals(before[i])).toBe(true));
 });
 
 it.each([0, 1] as const)("refuses to plan when a locally owned peer repo lacks a home row with done=%s", done => {

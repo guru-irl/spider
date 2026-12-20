@@ -19,6 +19,10 @@ import { assertPreservedCutover, coldDatabaseDigest, collectOffline, copyCommitt
 import { checkedPlan, UnsupportedResolutions, type RetiredCopy } from "./ledger-upgrade-replay";
 import { readLocalRoamIdentity } from "./local-identity";
 
+class MissingJournalError extends Error {
+  constructor() { super("Journal missing before writing"); }
+}
+
 type BindingConfig = { machineId: MachineId; hubMachineId: MachineId };
 type ReadBindingConfig = (root: string) => BindingConfig | undefined;
 
@@ -653,6 +657,16 @@ function preflightPlan(path: string, manifest: Manifest, cohort: string, confirm
     const { backup } = verifyCommittedFile(file, plan.hub, false, copy?.source.cutoverDigest, local.version);
     recovery.set(file.inventory.file.path, { inventory: file.inventory, ...backup });
   }
+  const checkJournal = () => {
+    if (!local.journal) throw new MissingJournalError();
+    try {
+      if (coldDatabaseDigest(local.journal.path) !== local.journal.sha256) throw new Error("Journal changed before writing");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new MissingJournalError();
+      throw error;
+    }
+  };
+  checkJournal();
   // Recollect every completed file from its verified v14 backup and recheck its live bytes.
   verifyCollectedSources(local, dirname(path), recovery);
   confirmedLocalBinding(localFiles, plan.hub);
@@ -663,9 +677,6 @@ function preflightPlan(path: string, manifest: Manifest, cohort: string, confirm
     const cutover = localContext.find(copy => copy.target.path === file.inventory.file.path)?.source.cutoverDigest;
     verifyCommittedFile(file, plan.hub, false, cutover, local.version);
   }
-  const checkJournal = () => {
-    if (!local.journal || coldDatabaseDigest(local.journal.path) !== local.journal.sha256) throw new Error("Journal changed before writing");
-  };
   checkJournal();
   return { localFiles, localContext, format: local.version, machine: local.machine, checkJournal,
     partDigest: entry.sha256, planDigest: confirmation, releaseDigest: plan.releaseDigest };
@@ -767,7 +778,7 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
     }
     return 0;
   } catch (error) {
-    io.err(error instanceof UnsupportedResolutions || error instanceof UnmatchedRepoRowError
+    io.err(error instanceof UnsupportedResolutions || error instanceof UnmatchedRepoRowError || error instanceof MissingJournalError
       ? `${error.message}\n` : "Ledger migration request refused.\n");
     return 1;
   }

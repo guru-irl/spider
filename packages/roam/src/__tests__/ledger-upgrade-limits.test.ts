@@ -8,7 +8,7 @@ import { openDb } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
-import { assertEvidenceBudget, assertPreservedCutover, collectOffline, copyCommittedDatabase, cutoverFileDigest, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
+import { assertEvidenceBudget, assertPreservedCutover, collectOffline, collectToFile, copyCommittedDatabase, cutoverFileDigest, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
 import { confirmedManifest, verifyCollectedSources } from "../ledger-upgrade";
 import { main } from "../cli";
 
@@ -909,4 +909,23 @@ it("names the manifest when a compact part exceeds its byte limit", () => {
     writeSync(fd, '"}}],"writers":[],"stores":[],"holders":[],"resolutions":[]}');
   } finally { closeSync(fd); }
   expect(() => inspectBundleFile(file)).toThrow(`Evidence part size exceeds limit: ${file}`);
+});
+
+
+it("names the output when collection exceeds the compact part limit", () => {
+  const f = fixture(), work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  work.db.exec(`ALTER TABLE sessions ADD COLUMN extra TEXT;
+    INSERT INTO sessions(id,started_at,origin_machine,extra) VALUES ('parent',1,'${MACHINE}',printf('%.*c',16777216,'x'))`);
+  work.db.close();
+  f.source.projects.push({ path, project: work.root });
+  const roam = join(f.global.root, "roam"); mkdirSync(roam);
+  const db = openDb(join(roam, "journal.db"));
+  db.exec(`CREATE TABLE evidence(body TEXT);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<15)
+    INSERT INTO evidence SELECT printf('%.*c',8388608,'x') FROM n`);
+  db.close();
+  const sources = join(f.outside, "sources.json"), output = join(f.outside, "part.json");
+  writeFileSync(sources, JSON.stringify(f.source), { mode: 0o600 });
+  expect(() => collectToFile("fixture", sources, output, 2)).toThrow(`Evidence part size exceeds limit: ${output}`);
+  expect(fs.existsSync(output)).toBe(false);
 });

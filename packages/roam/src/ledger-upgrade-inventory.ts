@@ -68,6 +68,10 @@ export type ManifestPart = { version: 1 | 2; cohort: string; machine: string; so
   transcriptDefects?: TranscriptDefect[]; transcriptDiscovery?: { skippedNonSessions: number } };
 type Tables = Record<string, { columns: string[]; rows: Record<string, unknown>[] } | null>;
 
+class EvidenceSizeLimitError extends Error {
+  constructor() { super("Evidence part size exceeds limit"); }
+}
+
 /** Bound canonical bytes before making another whole-part string. */
 export function assertEvidenceBudget(value: unknown, limit: number = EVIDENCE_PART_LIMIT): void {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid evidence limit");
@@ -75,7 +79,7 @@ export function assertEvidenceBudget(value: unknown, limit: number = EVIDENCE_PA
   const active = new Set<object>();
   const charge = (bytes: number) => {
     used += bytes;
-    if (!Number.isSafeInteger(used) || used > limit) throw new Error("Evidence part size exceeds limit");
+    if (!Number.isSafeInteger(used) || used > limit) throw new EvidenceSizeLimitError();
   };
   const walk = (item: unknown, depth: number): void => {
     if (depth > 128) throw new Error("Evidence nesting exceeds limit");
@@ -500,6 +504,8 @@ export function assertPreservedCutover(backup: Buffer | string, current: Buffer 
       .all() as { name: string; sql: string | null }[];
     const before = schema(old), after = schema(live), prior = new Map(before.map(table => [table.name, table.sql]));
     const now = new Map(after.map(table => [table.name, table.sql]));
+    const emptyConversationMeta = scope === "repo" && prior.has("conversation_meta") &&
+      Number(old.prepare("SELECT count(*) FROM conversation_meta").pluck().get()) === 0;
     const sessionTables = ["decisions", "status_reports", "status_pull_requests"];
     const template = openSqliteRaw(":memory:");
     try {
@@ -561,7 +567,8 @@ export function assertPreservedCutover(backup: Buffer | string, current: Buffer 
         if (pieces.length === 2 && pieces.join("") === table.sql) expectedSchema = currentSchema;
       }
       if (!now.has(table.name) || currentSchema !== expectedSchema) throw new Error("Retained table schema changed");
-      if (["roam_changes", "roam_versions", "roam_meta", "sqlite_sequence"].includes(table.name)) continue;
+      if (["roam_changes", "roam_versions", "roam_meta", "sqlite_sequence"].includes(table.name) ||
+          table.name === "conversation_meta" && emptyConversationMeta) continue;
       const info = old.prepare(`PRAGMA table_xinfo(${quotedName(table.name)})`).all() as { name: string; hidden: number }[];
       const projection = info.filter(column => column.hidden !== 1).map(column => column.name);
       if (!projection.length || retainedTableDigest(old, table.name, projection) !== retainedTableDigest(live, table.name, projection)) {
@@ -606,11 +613,11 @@ export function assertPreservedCutover(backup: Buffer | string, current: Buffer 
         throw new Error("Unproved post-upgrade rows");
       }
     }
-    if (!prior.has("conversation_meta") && now.has("conversation_meta")) {
-      const meta = live.prepare("SELECT id,next_seq,generation FROM conversation_meta").all() as { id: number; next_seq: number; generation: string }[];
+    if ((!prior.has("conversation_meta") || emptyConversationMeta) && now.has("conversation_meta")) {
+      const meta = live.prepare("SELECT * FROM conversation_meta").all() as Record<string, unknown>[];
       const next = live.prepare(`SELECT 1 + max(coalesce((SELECT max(seq) FROM conversation_messages),0),
         coalesce((SELECT max(rev) FROM conversation_sessions),0))`).pluck().get();
-      if (meta.length !== 1 || meta[0].id !== 1 || meta[0].next_seq !== next || meta[0].generation !== conversationGeneration) {
+      if (meta.length !== 1 || canonicalScopedJson(meta[0]) !== canonicalScopedJson({ id: 1, next_seq: next, generation: conversationGeneration })) {
         throw new Error("Unproved conversation metadata");
       }
     }
@@ -1305,7 +1312,12 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
       journal = { path: journalPath, sha256: snapshot.sha256, tables: captured.tables };
     }
   }
-  catch (error) { const problem = issue(journalPath, error); journalMissing = problem.code === "missing"; if (!journalMissing) errors.push({ ...problem, code: "journal-unavailable" }); }
+  catch (error) {
+    const problem = issue(journalPath, error); journalMissing = problem.code === "missing";
+    if (!journalMissing) errors.push({ ...problem, code: "journal-unavailable",
+      ...(format === 1 && problem.code === "evidence-limit"
+        ? { detail: `${problem.detail} Collect with --format 2 for large histories.` } : {}) });
+  }
   if (configuration.some(item => item.path.endsWith(`${sep}config.json`) && item.kind === "present")) {
     if (journalMissing) errors.push({ code: "journal-missing", path: journalPath });
     if (configuration.some(item => item.path.endsWith(`${sep}machine.json`) && item.kind === "missing")) errors.push({ code: "machine-identity-missing" });
@@ -1535,7 +1547,12 @@ export function collectToFile(cohort: string, sourceFile: string, output: string
   pathValue(sourceFile); pathValue(output); assertDirectory(dirname(output));
   const input = readBounded(sourceFile, JSON_LIMIT, true), sources = parseSourceList(json(input));
   const scratch = dirname(sourceFile);
-  const part = collectOffline(sources, { cohort, scratchRoot: scratch, format });
+  let part: ManifestPart;
+  try { part = collectOffline(sources, { cohort, scratchRoot: scratch, format }); }
+  catch (error) {
+    if (error instanceof EvidenceSizeLimitError) throw new Error(`${error.message}: ${output}`, { cause: error });
+    throw error;
+  }
   const sourceRoots = [sources.globalRoot, ...sources.transcriptRoots, ...sources.projects.map(p => p.project), ...sources.repos.map(p => p.project),
     ...sources.additional.flatMap(p => p.project ? [p.project] : []), ...part.files.map(f => dirname(f.path))];
   if (sourceRoots.some(root => inside(root, output) || inside(root, dirname(output)))) throw new Error("Output must be outside every source directory");
@@ -1574,7 +1591,7 @@ function checkTables(value: unknown, compactEvents = false): void {
   if (!record(value) || Object.keys(value).length > ENTRY_LIMIT) throw new Error("Invalid evidence tables");
   if (compactEvents) {
     const table = value.run_events;
-    if (!isEventTable(table) || table.projection.total > ROW_LIMIT || table.projection.owners?.some(pair => !pair.every(text))) {
+    if (!isEventTable(table) || table.projection.owners?.some(pair => !pair.every(text))) {
       throw new Error("Invalid event projection");
     }
     strings(table.columns);
@@ -1861,7 +1878,13 @@ export function inspectBundleFile(file: string, options: { compactBytes?: number
   };
   for (const entry of raw.parts) {
     shape(entry, ["sha256", "content"]);
-    if (record(entry.content) && entry.content.version === 2) assertEvidenceBudget(entry.content);
+    if (record(entry.content) && entry.content.version === 2) {
+      try { assertEvidenceBudget(entry.content); }
+      catch (error) {
+        if (error instanceof EvidenceSizeLimitError) throw new Error(`${error.message}: ${file}`, { cause: error });
+        throw error;
+      }
+    }
     if (!digestText(entry.sha256) || digests.has(entry.sha256) || hash(`${canonicalScopedJson(entry.content)}\n`) !== entry.sha256) throw new Error("Part digest mismatch or duplicate");
     checkPart(entry.content, raw.cohort);
     if (format !== undefined && format !== entry.content.version) throw new Error("Mixed evidence formats");

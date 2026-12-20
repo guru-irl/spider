@@ -1,7 +1,7 @@
-import { expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
 import childProcess, { execFileSync, type SpawnSyncOptions } from "node:child_process";
-import nodeFs, { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import nodeFs, { chmodSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -26,7 +26,21 @@ function fixtureParent(): string {
     dir = parent;
   }
 }
+let runtimeRoot: string | undefined;
+let fixtureNode: string;
+beforeAll(() => {
+  runtimeRoot = mkdtempSync(join(fixtureParent(), "launch-node-test-"));
+  fixtureNode = join(runtimeRoot, "node");
+  copyFileSync(process.execPath, fixtureNode, constants.COPYFILE_FICLONE);
+  chmodSync(fixtureNode, 0o700);
+  // Validate the copied executable before tests measure child deadlines.
+  execFileSync(fixtureNode, ["-e", ""], { env: { PATH: "/usr/bin:/bin", HOME: runtimeRoot, NODE_V8_COVERAGE: undefined }, stdio: "ignore" });
+});
+afterAll(() => { if (runtimeRoot) rmSync(runtimeRoot, { recursive: true, force: true }); });
+
 function fixture(pax = false, installedOnly = false): { root: string; input: LaunchInput; deps: string; files: { path: string; sha256: string }[]; evidence: DependencyDigest[] } {
+  const previousUmask = process.umask(0o077);
+  onTestFinished(() => { process.umask(previousUmask); });
   const root = mkdtempSync(join(fixtureParent(), "launch-probe-test-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "source", "package");
@@ -58,7 +72,7 @@ function fixture(pax = false, installedOnly = false): { root: string; input: Lau
   const digest = (path: string) => { const bytes = readFileSync(join(deps, path)); return { path, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length }; };
   const evidence: DependencyDigest[] = [...pairs.map(([path, name]) => ({ ...digest(path),
     version: JSON.parse(readFileSync(join(deps, name, "package.json"), "utf8")).version as string })), ...jsPaths.map(digest)].sort((a, b) => a.path < b.path ? -1 : 1);
-  return { root, deps, files, evidence, input: { node: process.execPath, path: dirname(process.execPath),
+  return { root, deps, files, evidence, input: { node: fixtureNode, path: dirname(fixtureNode),
     activeCli, stageDir, depsRoot: deps, archivePath, archiveSha256, role: "hub" } };
 }
 // These readback cases exercise the real native child, not runtime and help startup.
@@ -66,7 +80,7 @@ function bypassHelpChildren(): void {
   const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
   spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
     if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
-    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([process.execPath, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "", stderr: "", status: 0, signal: null };
   }) as typeof spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -110,6 +124,24 @@ it.each([
   }) as typeof spawn);
   syncBuiltinESMExports();
   expect(await probeLaunch(input)).toEqual({ ok: false, reason });
+});
+
+it("uses a private runtime while rejecting a group-writable runtime ancestor", async () => {
+  const { root, input, files, evidence } = fixture(false, true);
+  const dir = join(root, "unsafe-runtime"); mkdirSync(dir);
+  const node = join(dir, "node");
+  copyFileSync(process.execPath, node, constants.COPYFILE_FICLONE);
+  chmodSync(node, 0o700); chmodSync(dir, 0o775);
+  const request = { ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence };
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => ({
+    pid: 0, output: [], stdout: "", stderr: "", status: 1, signal: null,
+  }));
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await probeLaunch({ ...request, node, path: dir })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+  expect(await probeLaunch(request)).toEqual({ ok: false, reason: "runtime" });
+  expect(spy).toHaveBeenCalledTimes(1);
 });
 
 it("rejects a service PATH that cannot find node even when the parent can", async () => {
@@ -281,7 +313,7 @@ it("refuses a modified JavaScript wrapper before starting any readback child", a
   spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
     if (readback) attempts++;
     if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
-    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([process.execPath, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "", stderr: "", status: 0, signal: null };
   }) as typeof spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -324,7 +356,7 @@ it("refuses an incorrect recorded size before starting any readback child", asyn
   spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
     if (readback) attempts++;
     if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
-    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([process.execPath, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "", stderr: "", status: 0, signal: null };
   }) as typeof spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -467,7 +499,7 @@ it("does not start a help child when the runtime makes the active CLI directory 
   const { input, files, evidence } = fixture(false, true);
   const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
     chmodSync(dirname(input.activeCli), 0o777);
-    return { pid: 0, output: [], stdout: JSON.stringify([process.execPath, process.versions.node]), stderr: "", status: 0, signal: null };
+    return { pid: 0, output: [], stdout: JSON.stringify([input.node, process.versions.node]), stderr: "", status: 0, signal: null };
   });
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -479,7 +511,7 @@ it("does not start a help child when the runtime changes the staged tree", async
   const { input, files, evidence } = fixture(false, true);
   const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
     writeFileSync(join(input.stageDir, "dist", "roam", "cli.mjs"), "changed");
-    return { pid: 0, output: [], stdout: JSON.stringify([process.execPath, process.versions.node]), stderr: "", status: 0, signal: null };
+    return { pid: 0, output: [], stdout: JSON.stringify([input.node, process.versions.node]), stderr: "", status: 0, signal: null };
   });
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -506,7 +538,7 @@ it("refuses a plantable conditional import before it can execute", async () => {
   spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
     if (readback) attempts++;
     if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
-    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([process.execPath, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "", stderr: "", status: 0, signal: null };
   }) as typeof spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -605,7 +637,7 @@ it("does not start a help child when the runtime makes dependencies writable", a
   const { input, deps, files, evidence } = fixture(false, true);
   const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
     chmodSync(join(deps, "better-sqlite3"), 0o777);
-    return { pid: 0, output: [], stdout: JSON.stringify([process.execPath, process.versions.node]), stderr: "", status: 0, signal: null };
+    return { pid: 0, output: [], stdout: JSON.stringify([input.node, process.versions.node]), stderr: "", status: 0, signal: null };
   });
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -673,7 +705,7 @@ it("rejects a launcher whose actual Node executable differs from the pin", async
   const { root, input } = fixture();
   const bin = join(root, "bin"); mkdirSync(bin);
   const node = join(bin, "node");
-  writeFileSync(node, `#!/bin/sh\nexec '${process.execPath}' "$@"\n`, { mode: 0o700 });
+  writeFileSync(node, `#!/bin/sh\nexec '${input.node}' "$@"\n`, { mode: 0o700 });
   expect(await probeLaunch({ ...input, node, path: bin })).toEqual({ ok: false, reason: "runtime" });
 });
 it("rejects a vector table creation failure after loading the real extension", async () => {

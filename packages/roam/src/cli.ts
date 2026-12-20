@@ -100,6 +100,7 @@ const HELP = `Usage: spider <command>
   spider roam forget <machine> --confirm "destroyed <machine UUID>"
   spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
   spider roam stores prune [--confirm]
+  spider roam stores retire --expect <file> [--protect <file>] [--confirm <digest>]
   spider roam repo map <repo-key> <local-store>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
@@ -269,6 +270,25 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   if (argv[0] === "roam" && argv[1] === "fleet") {
     if (argv[2] !== "status") { io.err("Use spider roam fleet status --run-dir <dir>.\n"); return 2; }
     return (await import("./fleet-cli")).runFleet(argv.slice(2), io);
+  }
+  if (argv[0] === "roam" && argv[1] === "stores" && argv[2] === "retire") {
+    const use = "Use spider roam stores retire --expect <file> [--protect <file>] [--confirm <digest>].\n";
+    const flags = new Map<string, string>();
+    for (let i = 3; i < argv.length; i += 2) {
+      if (!["--expect", "--protect", "--confirm"].includes(argv[i]) || flags.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("-")) { io.err(use); return 2; }
+      flags.set(argv[i], argv[i + 1]);
+    }
+    if (!flags.has("--expect")) { io.err(use); return 2; }
+    try {
+      const { retireStores } = await import("./store-retire");
+      const result = await retireStores({ root, expectFile: flags.get("--expect")!, protectFile: flags.get("--protect"), confirm: flags.get("--confirm") });
+      io.out(`${JSON.stringify(result)}\n`);
+      return 0;
+    } catch (error) {
+      const message = error instanceof Error && /^[a-z][a-z0-9-]{0,80}$/.test(error.message) ? error.message : "retire-unavailable";
+      io.err(`Retirement refused: ${message}\n`);
+      return 1;
+    }
   }
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);

@@ -97,8 +97,8 @@ function entries(bytes) {
   return files;
 }
 
-function json(bytes) {
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes), value = JSON.parse(text), scopes = [];
+export function parseStrictJson(bytes, reviver) {
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes), value = JSON.parse(text, reviver), scopes = [];
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '{') scopes.push(new Set());
     else if (text[i] === '[') scopes.push(null);
@@ -125,7 +125,7 @@ export function inspectArchive(bytes) {
   const files = entries(bytes);
   const required = ['package.json', 'npm-shrinkwrap.json', 'dist/extension.js.ready', 'dist/roam/cli-main.mjs', ...RELEASE_ENTRIES];
   for (const name of required) if (!files.has(name)) throw new Error('release-entry-missing');
-  const pkg = json(files.get('package.json')), lock = json(files.get('npm-shrinkwrap.json'));
+  const pkg = parseStrictJson(files.get('package.json')), lock = parseStrictJson(files.get('npm-shrinkwrap.json'));
   if (pkg?.name !== '@guru-irl/spider' || typeof pkg.version !== 'string' || lock?.name !== pkg.name || lock?.version !== pkg.version ||
       !lock.packages || typeof lock.packages !== 'object') throw new Error('release-package-invalid');
   const header = files.get('dist/extension.js').subarray(0, 16384).toString('utf8');

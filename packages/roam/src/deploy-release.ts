@@ -11,19 +11,15 @@ import { isMachineId } from "./machine-id";
 import { recordParsedRelease } from "./release-record";
 import { syncStagingDirectory } from "./staging";
 
-export type PlatformEvidence = { node: string; abi: string; files: readonly { path: string; sha256: string }[];
-  deps: readonly { path: string; sha256: string; size: number; version?: string }[] };
 export type Release = { archiveSha256: string; releaseSha256: string; build: string; pi: string; lockSha256: string;
-  readyAt: number; schema: number; platforms?: Record<string, PlatformEvidence> };
-export type Approval = { version: 1; archiveSha256: string; manifestSha256: string; migration: string | null;
-  hub: string; peers: readonly { uuid: string; core: string }[]; controller: string; router: string;
-  window: { start: number; end: number }; platformPolicy: Record<string, { node: string; abi: string }>;
-  successorPolicySha256?: string };
+  readyAt: number; schema: number };
+export type Approval = { version: 1; attempt: string; archiveSha256: string; manifestSha256: string;
+  platformsSha256: string; hub: string; peers: readonly { uuid: string; core: string }[]; controller: string };
 
 type Archive = { archiveSha256: string; releaseSha256: string; build: string; pi: string; lockSha256: string;
   files: Map<string, Buffer>; header: string };
 const digest = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
-const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\u0000-\u001f\u007f]/.test(v);
+const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(v);
 const obj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const keys = (v: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []) =>
   required.every(key => Object.hasOwn(v, key)) && Object.keys(v).every(key => required.includes(key) || optional.includes(key));
@@ -80,15 +76,11 @@ export async function readApproval(root: string, sha: string): Promise<Approval>
     if (error instanceof Error && ["unsafe-input", "unsafe-state-path", "input-changed"].includes(error.message)) throw error;
     throw new Error("approval-invalid");
   }
-  if (!obj(raw) || !keys(raw, ["version", "archiveSha256", "manifestSha256", "migration", "hub", "peers", "controller", "router", "window", "platformPolicy"], ["successorPolicySha256"]) ||
-      raw.version !== 1 || raw.archiveSha256 !== sha || !digest(raw.manifestSha256) ||
-      !(raw.migration === null || text(raw.migration)) || !isMachineId(raw.hub) || !text(raw.controller) || !text(raw.router) ||
-      !obj(raw.window) || !keys(raw.window, ["start", "end"]) || !integer(raw.window.start) || !integer(raw.window.end) || raw.window.start >= raw.window.end ||
-      !Array.isArray(raw.peers) || !raw.peers.every(peer => obj(peer) && keys(peer, ["uuid", "core"]) && isMachineId(peer.uuid) && peer.uuid !== raw.hub && text(peer.core)) ||
-      new Set(raw.peers.map(peer => peer.uuid)).size !== raw.peers.length ||
-      !obj(raw.platformPolicy) || !Object.keys(raw.platformPolicy).length || !Object.entries(raw.platformPolicy).every(([platform, policy]) =>
-        text(platform) && obj(policy) && keys(policy, ["node", "abi"]) && text(policy.node) && text(policy.abi)) ||
-      (raw.successorPolicySha256 !== undefined && !digest(raw.successorPolicySha256))) throw new Error("approval-invalid");
+  if (!obj(raw) || !keys(raw, ["version", "attempt", "archiveSha256", "manifestSha256", "platformsSha256", "hub", "peers", "controller"]) ||
+      raw.version !== 1 || !isMachineId(raw.attempt) || raw.archiveSha256 !== sha || !digest(raw.manifestSha256) ||
+      !digest(raw.platformsSha256) || !isMachineId(raw.hub) || !text(raw.controller) ||
+      !Array.isArray(raw.peers) || !raw.peers.every(peer => obj(peer) && keys(peer, ["uuid", "core"]) && isMachineId(peer.uuid) && peer.uuid !== raw.hub && typeof peer.core === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(peer.core)) ||
+      new Set(raw.peers.map(peer => peer.uuid)).size !== raw.peers.length) throw new Error("approval-invalid");
   return raw as Approval;
 }
 
@@ -98,7 +90,7 @@ export async function readRelease(tgz: string, root: string): Promise<Release> {
     const reasons = ["unsafe-input", "unsafe-state-path", "input-changed", "manifest-invalid", "manifest-mismatch",
       "archive-mismatch", "archive-too-large", "invalid-archive", "release-entry-missing", "release-json-invalid",
       "release-package-invalid", "release-build-identity-unavailable", "release-ready-mismatch", "release-pi-unavailable",
-      "approval-invalid", "approval-missing", "archive-conflict", "release-conflict", "release-digest-mismatch", "readiness-conflict"];
+      "approval-invalid", "approval-missing", "platforms-missing", "platforms-mismatch", "archive-conflict", "release-conflict", "release-digest-mismatch", "readiness-conflict", "readiness-missing", "readiness-invalid"];
     if (error instanceof Error && reasons.includes(error.message)) throw error;
     throw new Error("release-unavailable");
   }
@@ -115,6 +107,23 @@ async function readApprovedRelease(tgz: string, root: string): Promise<Release> 
   if (sha256(archive) !== manifest.archiveSha256) throw new Error("archive-mismatch");
   const approval = await readApproval(root, manifest.archiveSha256);
   if (sha256(manifestBytes) !== approval.manifestSha256) throw new Error("manifest-mismatch");
+  let platforms: Buffer;
+  try { platforms = readBounded(`${tgz}.deploy.platforms.json`, 1024 * 1024) as Buffer; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("platforms-missing"); throw error; }
+  if (sha256(platforms) !== approval.platformsSha256) throw new Error("platforms-mismatch");
+  let first: unknown;
+  try {
+    const releases = join(root, "roam", "deploy", "releases");
+    checkPrivateDir(releases);
+    first = parse(readBounded(join(releases, `${manifest.archiveSha256}.json`), 4096) as Buffer);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("readiness-missing");
+    if (error instanceof Error && ["unsafe-input", "unsafe-state-path", "input-changed"].includes(error.message)) throw error;
+    throw new Error("readiness-invalid");
+  }
+  if (!obj(first) || !keys(first, ["version", "archiveSha256", "readyAt"]) || first.version !== 1 ||
+      first.archiveSha256 !== manifest.archiveSha256 || !integer(first.readyAt)) throw new Error("readiness-invalid");
+  if (first.readyAt !== manifest.readyAt) throw new Error("readiness-conflict");
   const parsed = inspectArchive(archive) as Archive;
   for (const key of ["archiveSha256", "releaseSha256", "build", "pi", "lockSha256"] as const) {
     if (parsed[key] !== manifest[key]) throw new Error("manifest-mismatch");

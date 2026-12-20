@@ -47,7 +47,7 @@ function validSpec(s:unknown): s is FleetSpec {
     if (h.owner !== null && (!object(h.owner) || !keys(h.owner,["pid","birth"]) || !uint(h.owner.pid) || h.owner.pid === 0 || !text(h.owner.birth))) return false;
     ids.add(h.sessionId);
   }
-  return true;
+  return completedRecordFits(s as unknown as FleetSpec);
 }
 // Reserve a full-size entry for each allowed unpublished attempt as well as
 // each success, using maximum-width integers and one adoption per home.
@@ -179,7 +179,6 @@ export async function openRun(path:string,spec?:FleetSpec):Promise<FleetRun> {
       const st = await lstat(join(dir,"fleet.json")).catch(e => { if (e.code === "ENOENT") return null; throw e; });
       if (st) throw error;
       if (Date.now() < spec.readyAt || Date.now() >= spec.readyAt + 600000) throw Error("transition-invalid");
-      if (!completedRecordFits(spec)) throw Error("record-invalid");
       state = {spec,specSha256:hash(spec),revision:0,lastAt:spec.readyAt,targets:spec.machines.map(target => ({target,history:[]}))};
       await sealSpec(dir,spec);
       await writePrivateJson(join(dir,"fleet.json"),state,undefined,RECORD_BYTES);

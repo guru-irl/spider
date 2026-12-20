@@ -73,12 +73,13 @@ it("holds dispatchable work at the deadline and on clock rewind", async () => {
 
 it("bounds output while counting the whole real fleet", async () => {
   const root = fixture();
-  const machines = Array.from({ length: 256 }, (_, i) => `dddddddd-dddd-4ddd-8ddd-${i.toString(16).padStart(12, "0")}`);
+  // This fixture fits at 72 machines; 73 exceeds the completed-record bound.
+  const machines = Array.from({ length: 72 }, (_, i) => `dddddddd-dddd-4ddd-8ddd-${i.toString(16).padStart(12, "0")}`);
   await openRun(root, { ...spec, machines, settings: Object.fromEntries(machines.map(m => [m, digest])) });
   const result = output(); expect(await fleetStatus(root, result.io)).toBe(3);
   const text = result.out.join(""), parsed = JSON.parse(text);
   expect(Buffer.byteLength(text)).toBeLessThanOrEqual(4096);
-  expect(parsed).toMatchObject({ outcome: "pending", truncated: true, counts: { preflight: 256 } });
+  expect(parsed).toMatchObject({ outcome: "pending", truncated: true, counts: { preflight: 72 } });
   expect(parsed.next).toHaveLength(20); expect(text).not.toContain(root);
 });
 

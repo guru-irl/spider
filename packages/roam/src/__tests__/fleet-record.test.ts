@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,6 +124,21 @@ test("a fitting run persists and reopens after every home is adopted", async ({o
     run = await transition(dir,run.revision,{...success,kind:"success",digest});
   }
   expect((await openRun(dir)).next).toEqual(["done"]);
+});
+
+test("rejects a stored spec whose completed fleet cannot fit", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  await openRun(dir,spec);
+  const file = join(dir,"fleet.json"), saved = JSON.parse(await readFile(file,"utf8"));
+  const machines = Array.from({length:73}, (_, id) => `dddddddd-dddd-4ddd-8ddd-${id.toString(16).padStart(12,"0")}`);
+  saved.spec = {...spec,machines,settings:Object.fromEntries(machines.map(id => [id,digest]))};
+  await expect(openRun(dir,saved.spec)).rejects.toThrow("record-invalid");
+  const canonical = (value:unknown):string => Array.isArray(value) ? `[${value.map(canonical).join(",")}]` :
+    value !== null && typeof value === "object" ? `{${Object.entries(value).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0).map(([key,item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(",")}}` : JSON.stringify(value);
+  saved.specSha256 = createHash("sha256").update(canonical(saved.spec)).digest("hex");
+  saved.targets = machines.map(target => ({target,history:[]}));
+  await writeFile(file,JSON.stringify(saved),{mode:0o600});
+  await expect(openRun(dir)).rejects.toThrow("record-invalid");
 });
 
 test("rejects a run whose completed home history exceeds the record limit before writing", async ({onTestFinished}) => {

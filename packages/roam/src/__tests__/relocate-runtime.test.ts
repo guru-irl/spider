@@ -8,6 +8,9 @@ import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as liveness from "../../../herdr/src/client/liveness";
 import * as hcApi from "@spider/herdr/client/hc";
 import * as launcherApi from "../launcher";
+import * as registry from "@spider/herdr/sessions/registry";
+import * as processIdentity from "../../../subagents/src/process-identity";
+import { beginPause, endPause } from "../maintenance";
 import type { CoreIdentity } from "@spider/herdr/contracts";
 import * as handoff from "@spider/herdr/jobs/handoff";
 import { claimIdLock, localBootId, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
@@ -49,6 +52,7 @@ afterEach(()=>{ vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); fo
 afterEach(assertSafeHistories);
 function runtimeFixture(machine = box) {
  const db = createReplica("global", machine);fixtures.push(db);
+ mkdirSync(join(db.root, "roam"), { recursive: true, mode: 0o700 });
  const home: RunningHome = {sessionId:id,machineId:machine,epoch:3,state:"running",destination:null,moveId:"v0-run" as RunningHome["moveId"],updatedAt:1};
  const placement: SessionPlacement = {sessionId:id,machineId:machine,repoKey:"repo",workspaceId:"workspace",repository:"/mapped",cwd:"/mapped/sub",file:"/sessions/exact.jsonl",stores:["global"],historyMachine:machine};
  let current: RelocateHome | null = home;
@@ -60,7 +64,7 @@ function runtimeFixture(machine = box) {
  let now = 0;
  const journal = openJournal(join(db.root,"journal.db"));
  const run: RelocateAdapterOptions["git"]["run"] = async()=>{throw new Error("unexpected git");};
- const io: LocalIO = {inspect:async()=>lock,probe:async()=>probe,claimFree:async()=>{},bootId:async()=>"boot",signal:async pid=>{signalled.push(pid);},shutdown:async()=>({ delivered: false }),pause:async()=>{now+=10;},terminals:async()=>terminals,tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async request=>{launches.push(request);return {terminal:"core:t"};}};
+ const io: LocalIO = {inspect:async()=>lock,probe:async()=>probe,claimFree:async()=>{},bootId:async()=>"boot",signal:async pid=>{signalled.push(pid);},shutdown:async()=>({ delivered: false }),pause:async()=>{now+=10;},terminals:async()=>terminals,tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async (request,_before,_remaining,admit)=>{const spawn=async()=>{launches.push(request);return {terminal:"core:t"};};return admit ? admit(spawn) : spawn();}};
  const options: RelocateAdapterOptions = {root:db.root,globalDb:db.db,homes:{read:async()=>current,list:async()=>current?[current]:[],initialize:async()=>home,compareAndSwap:async()=>({kind:"conflict",home:current})},journal,config:{enabled:false,role:machine === hub ? "hub" : "box",machineId:machine,hubMachineId:hub,peers:[],discoveryRoots:[],coreUnit:"core",syncMs:10000,limits:{...DEFAULT_LIMITS,readyMs:30},intercom:disabledIntercom()},sync:{start(){},stop(){},sync:async()=>[],barriers:async()=>true},transport:{resolve:async p=>p,bootstrapProbe:async()=>{throw new Error("unused");},exec:async()=>{throw new Error("unexpected remote");},run:async()=>({terminal:"t"}),read:async()=>Buffer.alloc(0),write:async()=>{}},clock:{now:()=>now,later:(_ms,_fn)=>()=>{}},git:{run,journal,limits:DEFAULT_LIMITS,scratch:join(db.root,"git"),worktreeCommand:null},workspaceImport:{run,journal,limits:DEFAULT_LIMITS,scratch:join(db.root,"git"),worktreeCommand:null,resolveCommonRepository:async()=>null,lastExportedSnapshot:async()=>null,verifiedArtifactPath:async()=>null},limits:{...DEFAULT_LIMITS,readyMs:30}};
  return {options,io,home,placement,launches,signalled,setHome:(v:typeof current)=>current=v,setLock:(v:typeof lock)=>lock=v,setProbe:(v:typeof probe)=>probe=v,setTerminals:(v:typeof terminals)=>terminals=v};
 }
@@ -408,6 +412,26 @@ describe("v0 local runtime",()=>{
   onTestFinished(()=>{answer.resolve({});});
   await entered.promise; isPi=true; answer.resolve({});
   expect(await pending).toMatchObject({ok:false,refusal:{code:"start-pending"}});
+  expect(runs.filter(args=>args[0]==="run")).toHaveLength(0);
+ });
+ it.each([false,true])("does not run a v0 native launch after pause during placement lookup (resume=%s)",async resume=>{
+  const {f,local,placement}=await launchGateFixture("new");
+  const pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const entered=deferred(), answer=placementAnswer();
+  const original=launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>{entered.resolve();return answer.promise;}}));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{if(argv[0]==="ls")return {terminals:[]}; runs.push([...argv]);return {address:"selected:t"};});
+  f.io.fileLease=async()=>null; f.io.launch=createLocalIO(f.options).launch;
+  const pending=local.start(f.home,placement);
+  onTestFinished(()=>answer.resolve({}));
+  await entered.promise;
+  const run="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  await beginPause(f.options.root,run); if(resume) await endPause(f.options.root,run);
+  answer.resolve({});
+  expect(await pending).toMatchObject({ok:false});
   expect(runs.filter(args=>args[0]==="run")).toHaveLength(0);
  });
  it("remembers a live session's changed placement after its terminal disappears",async()=>{
@@ -1309,6 +1333,29 @@ describe("v0 local runtime",()=>{
   } finally {
    finish.resolve(); await Promise.all([started, stopped]); vi.useRealTimers();
   }
+ });
+ it("does not spawn after a pause is published while start awaits its state lock", async () => {
+  const f = runtimeFixture();
+  mkdirSync(join(f.options.root, "roam"), { recursive: true, mode: 0o700 });
+  vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
+  vi.spyOn(process, "kill").mockImplementation(() => true);
+  const entered = deferred(), release = deferred(), waiting = deferred();
+  const realLock = registry.withProcessLock;
+  const held = realLock(join(f.options.root, "herdr"), `v0-state:${id}`, async () => { entered.resolve(); await release.promise; });
+  onTestFinished(async () => { release.resolve(); await held; });
+  await entered.promise;
+  const lock = vi.spyOn(registry, "withProcessLock").mockImplementation(((root, key, work, options) => {
+   if (key === `v0-state:${id}`) waiting.resolve();
+   return realLock(root, key, work, options);
+  }) as typeof registry.withProcessLock);
+  const pending = createLocalRuntime(f.options, f.io).start(f.home, f.placement);
+  await waiting.promise;
+  const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  await beginPause(f.options.root, run);
+  await endPause(f.options.root, run);
+  release.resolve();
+  try { expect(await pending).toMatchObject({ ok: false }); expect(f.launches).toHaveLength(0); }
+  finally { lock.mockRestore(); }
  });
  it("a destination cannot activate from a moving predecessor",async()=>{
   const f=runtimeFixture(),local=createLocalRuntime(f.options,f.io);

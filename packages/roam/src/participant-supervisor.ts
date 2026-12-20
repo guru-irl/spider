@@ -33,13 +33,13 @@ export async function stopParticipantWithExclusion(db: Db, sessionId: string, be
   return result;
 }
 export function createParticipantSupervisor(input: {
-  root: string; agent: AgentPorts; clock: Clock; identityCurrent?(): Promise<boolean>; paused?(): boolean;
+  root: string; agent: AgentPorts; clock: Clock; identityCurrent?(): Promise<boolean>; paused?(): boolean; pauseGeneration?(): number | null;
   connection?: SupervisorPorts["connection"]; events: { subscribe(listener: () => void): () => void };
   /** Refresh external stop evidence before reading authoritative intent. */
   beforeInspect?(sessionId: string): Promise<void>;
   owner(intent: HostIntent): Promise<Probe>;
   diagnostics(intent: HostIntent): Promise<readonly Diagnostic[]>;
-  launch(intent: HostIntent, operationId: string, mode: "initial" | "reconcile", beforeSpawn: LaunchInvocation["beforeSpawn"]): Promise<SupervisorLaunchOutcome>;
+  launch(intent: HostIntent, operationId: string, mode: "initial" | "reconcile", beforeSpawn: LaunchInvocation["beforeSpawn"], pauseGeneration?: number): Promise<SupervisorLaunchOutcome>;
   launch(intent: HostIntent, operationId: string, mode: "reconcile"): Promise<SupervisorLaunchOutcome>;
   stop(sessionId: string): Promise<Probe>;
   cancelStop?(sessionId: string): void;
@@ -89,14 +89,14 @@ export function createParticipantSupervisor(input: {
         observation.owner.kind === "absent" && !observation.unfinishedFreeze && !observation.diagnostics.some(row => row.severity === "block"));
     },
     async invoke(request: LaunchInvocation) {
-      return input.launch(request.intent, request.reservation.operationId, request.mode, request.beforeSpawn);
+      return input.launch(request.intent, request.reservation.operationId, request.mode, request.beforeSpawn, request.pauseGeneration);
     },
     operationId(intent) {
       const { launchId, entries } = restartHistory(intent);
       return entries.length ? `${launchId}-restart-${entries.length}` : launchId;
     },
   });
-  return createSupervisor({ connection: input.connection, paused: input.paused, clock: input.clock, journal: input.agent.journal, intents, runningIntents: trusted, events: input.events,
+  return createSupervisor({ connection: input.connection, paused: input.paused, pauseGeneration: input.pauseGeneration, clock: input.clock, journal: input.agent.journal, intents, runningIntents: trusted, events: input.events,
     inspect, launch,
     async hostingWarning(id, warning) { writeLocal(global, HOSTING_WARNING_CODE, id, warning ?? undefined); },
     async readHostingWarning(id) { const warning = readLocal<unknown>(global, HOSTING_WARNING_CODE, id); return validHostingWarning(warning) ? warning : undefined; },

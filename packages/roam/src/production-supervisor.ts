@@ -42,7 +42,16 @@ import { HerdrError, parseCore } from "@spider/herdr/client/parse";
 import { requireCoreAvailable } from "@spider/herdr/client/liveness";
 
 import { readSupervisorCorePin, supervisorCoreEnvironment, type SupervisorCorePin } from "./enrollment";
-import { readPause } from "./maintenance";
+import { readPause, readPauseGeneration, withAdmission } from "./maintenance";
+export async function withSupervisorSpawnAdmission<T>(root: string, generation: number, spawn: () => Promise<T>): Promise<T> {
+  const admitted = await withAdmission(root, async () => {
+    if (readPauseGeneration(root) !== generation) throw new HerdrError("maintenance-paused", "Maintenance generation changed");
+    return spawn();
+  });
+  if (!admitted.admitted) throw new HerdrError("maintenance-paused", "Maintenance is paused");
+  return admitted.value;
+}
+
 export interface SupervisorCore {
   pin: SupervisorCorePin; identity: import("@spider/herdr").CoreIdentity; pid: number; env: Readonly<NodeJS.ProcessEnv>;
 }
@@ -401,15 +410,20 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
       return observed;
     }
     const supervisor = createParticipantSupervisor({ root, agent: runtime.agent, clock, diagnostics, connection, paused: () => readPause(root) !== null,
+      pauseGeneration: () => readPauseGeneration(root),
       async identityCurrent() { const current = readLocalIdentity(root); return current.role === "box" && current.machineId === runtime.config.machineId && current.hubMachineId === runtime.config.hubMachineId && participantCaptureReady(root, current.machineId); },
       events: createSupervisorEvents(runtime.db.raw.name, eventClient),
       async beforeInspect(sessionId) { await observeHosting({ ...hosting, sessionId }); },
       owner: observeOwner,
-      async launch(intent, operationId, mode, beforeSpawn: LaunchInvocation["beforeSpawn"] = async () => "pending") {
+      async launch(intent, operationId, mode, beforeSpawn: LaunchInvocation["beforeSpawn"] = async () => "pending", pauseGeneration?: number) {
+        const generation = pauseGeneration ?? readPauseGeneration(root);
+        if (generation === null || readPause(root) !== null) return { code: 3, reason: "maintenance-paused", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: null };
         const currentCore = await hc.coreId(new AbortController().signal);
         const bytes = await readFile(intent.file), absolutePi = env.SPIDER_ROAM_PI;
         if (!absolutePi || !isAbsolute(absolutePi)) throw new HerdrError("provisioned-pi-unavailable", "The provisioned pi is unavailable");
-        const launchHc = withDurablePlacement(hc, runtime.db);
+        const durableHc = withDurablePlacement(hc, runtime.db);
+        const launchHc: LocalExactHc = { ...durableHc, run: (request, observer) =>
+          withSupervisorSpawnAdmission(root, generation, () => durableHc.run(request, observer)) };
         const adapter = createExactLaunchAdapter({ journal: runtime.journal, hc: launchHc,
           clock: { now: clock.now, async wait(ms, signal) { await new Promise<void>((done, reject) => { const timer = setTimeout(done, ms); signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true }); }); } },
           base: { leases: system.inventory.leases, processInventory: system.inventory, processIdentity: { pid: process.pid, startIdentity: identity.startIdentity },

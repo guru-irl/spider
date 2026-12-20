@@ -8,6 +8,7 @@ export type LocalHomeSupervisorPorts = HomeSupervisorPorts & { clearRefusal?(ses
 export type StopSupervisorPorts = LocalHomeSupervisorPorts & {
   catalog?: Db;
   paused?(): boolean;
+  pauseGeneration?(): number | null;
   stopStopped(home: StoppedHome): Promise<StopObservation>;
 };
 
@@ -83,6 +84,8 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         continue;
       }
       if (home.state !== "running" || ports.paused?.()) continue;
+      const generation = ports.pauseGeneration?.();
+      if (generation === null) continue;
       if (placementRefusal) { report(sessionId,placementRefusal); continue; }
       try {
         if (!placement) { report(sessionId, { code: "destination-copy-missing", message: "The local session copy is missing.", nextStep: "Restore a local copy before starting this session." }); continue; }
@@ -102,6 +105,7 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         if (ports.paused?.()) continue;
         if (!activated.ok) { report(sessionId, activated.refusal); continue; }
         if (owner.kind === "live") { clearRefusal(sessionId); continue; }
+        if (ports.pauseGeneration?.() !== generation) continue;
         const result = await ports.start(home, placement);
         if (!result.ok) report(sessionId, result.refusal);
         else clearRefusal(sessionId);

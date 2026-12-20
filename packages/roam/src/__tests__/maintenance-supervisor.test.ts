@@ -8,7 +8,7 @@ import type { IntentState, IntentStore, VersionedIntent } from "../intent";
 import { createSupervisor, type SupervisorPorts } from "../supervisor";
 import { createHomeSupervisor, type StopSupervisorPorts } from "../relocate/supervisor";
 import type { RunningHome, SessionId, SessionPlacement } from "../relocate/types";
-import { beginPause, endPause } from "../maintenance";
+import { beginPause, endPause, readPauseGeneration } from "../maintenance";
 
 const mocks = vi.hoisted(() => ({ startLegacy: vi.fn(), catalogNotice: () => {} }));
 vi.mock("../production-supervisor", () => ({ startProductionSupervisor: mocks.startLegacy }));
@@ -68,6 +68,29 @@ it.each(["idle", "launching"] as const)("skips a %s launch when pause arrives du
   expect(f.spawns).toEqual([kind === "idle" ? "fresh" : "reconcile"]);
 });
 
+it("does not launch if pause and resume cross a legacy owner check", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-supervisor")), "supervisor-"));
+  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  const f = legacy({ kind: "idle", nextAttemptAt: null });
+  const inspect = f.ports.inspect;
+  let enter!: () => void, release!: () => void, count = 0;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const ports = { ...f.ports, pauseGeneration: () => readPauseGeneration(root), async inspect(id: string) {
+    if (++count === 2) { enter(); await held; }
+    return inspect(id);
+  } };
+  const supervisor = createSupervisor(ports);
+  onTestFinished(async () => { release(); await supervisor.stop(); rmSync(root, { recursive: true, force: true }); });
+  const pending = supervisor.reconcile();
+  await entered;
+  await beginPause(root, run); await endPause(root, run);
+  release(); await pending;
+  expect(f.spawns).toEqual([]);
+  await supervisor.reconcile();
+  expect(f.spawns).toEqual(["fresh"]);
+});
+
 it("does not suspend intent when pause arrives during the post-launch state read", async () => {
   const f = legacy({ kind: "launching", operationId: "op", phase: "reserved" });
   let launched = false;
@@ -106,6 +129,37 @@ it("v0 skips a start if pause arrives during activation, then starts after resum
   expect(spawns).toEqual([]);
   paused = false; ports.activate = async () => ({ ok: true, value: undefined });
   await supervisor.tick(); expect(spawns).toEqual(["start"]);
+});
+
+it("does not start if pause and resume cross a v0 owner check", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-supervisor")), "supervisor-"));
+  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  const id = "s" as SessionId;
+  const home: RunningHome = { sessionId: id, machineId: machine, epoch: 1, moveId: null, updatedAt: 1, state: "running", destination: null };
+  const placement: SessionPlacement = { sessionId: id, machineId: machine, repoKey: "repo", workspaceId: "ws", repository: "/repo", cwd: "/repo", file: "/session", stores: [], historyMachine: machine };
+  const spawns: string[] = [];
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const ports: StopSupervisorPorts & { pauseGeneration(): number | null } = {
+    machineId: machine, paused: () => false, pauseGeneration: () => readPauseGeneration(root),
+    clock: { now: () => 0, later: () => () => {} },
+    async entries() { return [{ sessionId: id, home, placement }]; },
+    async owner() { enter(); await held; return { kind: "free" }; },
+    async activate() { return { ok: true, value: undefined }; },
+    async start() { spawns.push("start"); return { ok: true, value: { terminal: "core:terminal" } }; },
+    async stop() { return { ok: true, value: undefined }; },
+    async stopStopped(stopped) { return { sessionId: id, machineId: machine, home: stopped, bootId: "boot", observedAt: 1, evidence: { kind: "confirmed", owner: null } }; }, report() {},
+  };
+  const supervisor = createHomeSupervisor(ports, () => {});
+  onTestFinished(async () => { release(); await supervisor.stop(); rmSync(root, { recursive: true, force: true }); });
+  const pending = supervisor.tick();
+  await entered;
+  await beginPause(root, run); await endPause(root, run);
+  release(); await pending;
+  expect(spawns).toEqual([]);
+  await supervisor.tick();
+  expect(spawns).toEqual(["start"]);
 });
 
 it.each(["legacy", "v0"] as const)("%s entry rejects an unsafe marker and a genuine start error", async mode => {

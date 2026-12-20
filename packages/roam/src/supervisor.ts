@@ -47,14 +47,15 @@ export interface RunningIntentSource {
 export interface LaunchReservation { operationId: string }
 export type SupervisorLaunchOutcome = Outcome<HubOperationReadiness> & { launchExit?: LaunchExit };
 export interface LaunchInvocation {
-  intent: HostIntent; mode: "initial" | "reconcile"; reservation: LaunchReservation;
+  intent: HostIntent; mode: "initial" | "reconcile"; reservation: LaunchReservation; pauseGeneration?: number;
   /** Called only after the exact handoff is durable, immediately before spawn. */
   beforeSpawn(): Promise<ExactLaunchAdmission>;
 }
-export type SupervisorLaunch = { intent: HostIntent; mode: "fresh" } |
-  { intent: HostIntent; mode: "reconcile"; reservation: LaunchReservation };
+export type SupervisorLaunch = ({ intent: HostIntent; mode: "fresh" } |
+  { intent: HostIntent; mode: "reconcile"; reservation: LaunchReservation }) & { pauseGeneration?: number };
 export interface SupervisorPorts {
   paused?(): boolean;
+  pauseGeneration?(): number | null;
   clock: Clock;
   journal: Journal;
   intents: IntentStore;
@@ -123,7 +124,7 @@ export function createDurableLaunchPort(input: {
       if (!current || current.version !== row.version) return result(intent, "launch-intent-stale", pending.operationId);
     }
     const admitted = row;
-    const outcome = await input.invoke({ intent, mode,
+    const outcome = await input.invoke({ intent, mode, ...(request.pauseGeneration === undefined ? {} : { pauseGeneration: request.pauseGeneration }),
       reservation: { operationId: pending.operationId }, async beforeSpawn() {
         if (!await input.authorize(intent)) return "cancelled";
         const next: IntentState = { ...admitted.value, supervision: { ...pending, phase: "invoking" } };
@@ -218,6 +219,7 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
     return updated;
   }
   async function visit(id: string, attempt: { check: HostingCheck; launchResolved: boolean; earlyExit?: LaunchExit }): Promise<void> {
+    const generation = ports.pauseGeneration?.();
     const authoritative = await ports.runningIntents.get(id);
     if (!authoritative || authoritative.sessionId !== id || authoritative.desired === "running" && ports.paused?.()) return;
     attempt.check = "intent-view";
@@ -298,11 +300,11 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
     const check = await ports.inspect(id);
     attempt.check = "running-intent";
     const rechecked = await ports.runningIntents.get(id);
-    if (ports.paused?.()) return;
+    if (ports.paused?.() || generation === null || ports.pauseGeneration?.() !== generation) return;
     if (!rechecked || rechecked.suspended !== null || check.intent.suspended !== null || !sameAuthority(state.intent, rechecked) || !sameAuthority(state.intent, check.intent) || check.owner.kind === "uncertain" || request.mode === "fresh" && check.owner.kind !== "absent" ||
         check.unfinishedFreeze || check.diagnostics.some(item => item.severity === "block") || !permitted(check, id)) return;
     attempt.check = "launch";
-    const outcome = await ports.launch(request);
+    const outcome = await ports.launch(generation === undefined ? request : { ...request, pauseGeneration: generation });
     if (ports.paused?.()) return;
     attempt.check = "intent-view";
     const latest = await ports.intents.get(id);

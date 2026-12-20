@@ -129,16 +129,16 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
   expect(await channel.running(42,"linux:123")).toBe(true);
   expect(await channel.running(42,"linux:124")).toBe(false);
   const slot = `${peer.globalRoot}/roam/deploy/runs/${run}/${action}/in`, path = `${slot}/pack.bin`;
-  expect((await channel.runShort(["/bin/dd",`if=${path}`,"iflag=skip_bytes,count_bytes","skip=0","count=4","bs=4"])).stdout.toString()).toBe("test");
+  expect((await channel.runShort(["/bin/dd",`if=${path}`,"iflag=skip_bytes,count_bytes","skip=0","count=4","bs=1M"])).stdout.toString()).toBe("test");
   await channel.runShort(["/bin/mkdir","-m","700",slot]);
   await channel.write(path,Buffer.alloc(0));
-  await channel.runShort(["/bin/dd",`of=${path}`,"oflag=append","conv=notrunc"],Buffer.from("test"));
+  await channel.runShort(["/bin/dd",`of=${path}`,"oflag=append","conv=notrunc","bs=1M"],Buffer.from("test"));
   await expect(channel.runShort(["/bin/chmod","600",`${slot}/other.bin`])).rejects.toThrow();
   expect(chunks).toEqual([{maxStdout:5},{maxStdout:4096,stdin:Buffer.from("test")}]);
   const denied = {code:"invalid-argv"};
   await expect(channel.runShort(["/bin/mkdir","-m","700",`${peer.globalRoot}/other`])).rejects.toMatchObject(denied);
-  await expect(channel.runShort(["/bin/dd",`if=${path}`,"iflag=skip_bytes,count_bytes","skip=0","count=4194305","bs=4194305"])).rejects.toMatchObject(denied);
-  await expect(channel.runShort(["/bin/dd",`of=${path}`,"oflag=append","conv=notrunc"],Buffer.alloc(4*1024*1024+1))).rejects.toMatchObject(denied);
+  await expect(channel.runShort(["/bin/dd",`if=${path}`,"iflag=skip_bytes,count_bytes","skip=0","count=4194305","bs=1M"])).rejects.toMatchObject(denied);
+  await expect(channel.runShort(["/bin/dd",`of=${path}`,"oflag=append","conv=notrunc","bs=1M"],Buffer.alloc(4*1024*1024+1))).rejects.toMatchObject(denied);
   const probeSlot = `${peer.globalRoot}/roam/preflight/${run}/${peer.machineId}`, nonce = `${probeSlot}/nonce`;
   await channel.runShort(["/bin/mkdir","-m","700",probeSlot]);
   await channel.write(nonce,Buffer.alloc(32,255));
@@ -182,7 +182,7 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
   for (const name of ["request.json","started.json","receipt.json"]) {
     const file = `${act}/${name}`;
     await channel.write(file,name === "request.json" ? encodeRequest(q) : Buffer.alloc(0));
-    await expect(channel.runShort(["/bin/dd",`of=${file}`,"oflag=append","conv=notrunc"],Buffer.from("test"))).rejects.toMatchObject(denied);
+    await expect(channel.runShort(["/bin/dd",`of=${file}`,"oflag=append","conv=notrunc","bs=1M"],Buffer.from("test"))).rejects.toMatchObject(denied);
   }
   procUid = 1001;
   expect(await channel.running(42,"linux:123")).toBe(false);
@@ -365,11 +365,11 @@ test("transfers and reads back binary data in bounded ordered chunks", async ({ 
     `${f.site.runDir}/${run}/${f.q.action}`,`${f.site.runDir}/${run}`,f.site.runDir]});
   const writes = f.events.filter(e => e.argv?.[0] === "/bin/dd" && e.argv[1]?.startsWith("of="));
   expect(writes.map(e => e.bytes)).toEqual([4*1024*1024,113]);
-  expect(writes.map(e => e.argv)).toEqual(Array(2).fill(["/bin/dd",`of=${target}`,"oflag=append","conv=notrunc"]));
+  expect(writes.map(e => e.argv)).toEqual(Array(2).fill(["/bin/dd",`of=${target}`,"oflag=append","conv=notrunc","bs=1M"]));
   const reads = f.events.filter(e => e.argv?.[0] === "/bin/dd" && e.argv[1]?.startsWith("if="));
   expect(reads.map(e => e.argv)).toEqual([
-    ["/bin/dd",`if=${target}`,"iflag=skip_bytes,count_bytes","skip=0","count=4194304","bs=4194304"],
-    ["/bin/dd",`if=${target}`,"iflag=skip_bytes,count_bytes","skip=4194304","count=113","bs=113"],
+    ["/bin/dd",`if=${target}`,"iflag=skip_bytes,count_bytes","skip=0","count=4194304","bs=1M"],
+    ["/bin/dd",`if=${target}`,"iflag=skip_bytes,count_bytes","skip=4194304","count=113","bs=1M"],
   ]);
 });
 

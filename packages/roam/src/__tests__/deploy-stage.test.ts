@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import childProcess, { spawnSync, type SpawnSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
+import nodeFs, {
+  chmodSync, copyFileSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
   renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -18,6 +19,10 @@ import { stagingChannel } from "../transport";
 import { deployFakes } from "./deploy-fakes";
 
 const hash = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+// GNU tar -tvzf --numeric-owner --quoting-style=escape --absolute-names.
+// Fixed mode, uid/gid, one byte and --mtime=@1577836800 in UTC. Compare
+// the fields against GNU tar in the Linux test below (padding varies).
+const gnuListing = "-rw------- 0/0               1 2020-01-01 00:00 package/dist/roam/cli.mjs\n";
 function box(mode = "move") {
   const { site, manager, effects } = deployFakes();
   const archive = mode === "partial" ? Buffer.alloc(4 * 1024 * 1024 + 1) : Buffer.from("release"), pack = Buffer.from("locked"), sha = hash(archive);
@@ -32,9 +37,9 @@ function box(mode = "move") {
     files.set(`${dir}/${path}`, Buffer.from("x"));
   }
   for (const path of [site.root, site.root + "/roam", site.root + "/roam/deploy", base]) dirs.set(path, 1);
-  if (mode === "skip" || mode === "empty") {
+  if (mode === "skip" || mode === "skip-swap" || mode === "empty") {
     dirs.set(dest, 22);
-    if (mode === "skip") {
+    if (mode !== "empty") {
       dirs.set(dest + "/package", 9); unpack(dest + "/package", cli); unpack(dest + "/package", dep);
       files.set(dest + "/package.tgz", archive); files.set(dest + "/locked.deps", pack);
     }
@@ -46,12 +51,15 @@ function box(mode = "move") {
     if (cmd === "/usr/bin/stat") {
       const paths = a.slice(a.indexOf("--") + 1);
       if (paths.some(p => p !== "/proc/self/." && !dirs.has(p) && !files.has(p))) return reply("", 1);
-      return reply(paths.map(p => `1:${p === "/node" ? "81c0" : files.has(p) ? "8180" : mode === "symlink" && p === base ? "a1ff" : "41c0"}:1:${files.get(p)?.length ?? 0}:7:${dirs.get(p) ?? 3}\n`).join(""));
+      const links = mode === "linked" ? 2 : 1;
+      const inode = (p: string) => mode === "swapped" && files.get(p)?.length ? 4 : 3;
+      return reply(paths.map(p => `1:${p === "/node" ? "81c0" : files.has(p) ? "8180" : mode === "symlink" && p === base ? "a1ff" : "41c0"}:${links}:${files.get(p)?.length ?? 0}:7:${dirs.get(p) ?? inode(p)}\n`).join(""));
     }
     if (cmd === "/bin/mkdir") { if (dirs.has(last)) return reply("", 1); dirs.set(last, 42); return reply(); }
     if (cmd === "/bin/dd") {
       const path = a[0].slice(3);
       if (a[0].startsWith("if=")) return { exit: 0, signal: null, stdout: files.get(path)! };
+      if (input!.length) expect(a).toContain("bs=1M");
       expect(input!.length).toBeLessThanOrEqual(4 * 1024 * 1024);
       const chunk = mode === "partial" && input!.length === 1 ? Buffer.alloc(0) : input!;
       files.set(path, Buffer.concat([files.get(path) ?? Buffer.alloc(0), chunk])); return reply();
@@ -68,20 +76,22 @@ function box(mode = "move") {
         return reply();
       }
       const path = a[1].endsWith(".deps") ? dep : cli;
+      if (a[0] === "-tvzf" && mode === "move" && path === cli) return reply(gnuListing);
       if (a[0] === "-tvzf" && mode === "device") return reply("crw------- 0/0 1,3 2020-01-01 00:00 package/device\n");
       if (a[0] === "-tvzf" && mode === "absolute") return reply("-rw------- 0/0 1 2020-01-01 00:00 /package/file\n");
       if (a[0] === "-tvzf") return reply(mode === "link" ? "lrwxrwxrwx 0/0 0 2020-01-01 00:00 package/link -> /bad\n" :
         `-rw------- 0/0 1 2020-01-01 00:00 package/${mode === "traversal" ? "../a" : path}\n`);
-      if (a[0] === "-xzf") { unpack(a[a.indexOf("-C") + 1], path); return reply(); }
+      if (a[0] === "-xzf") { expect(a).toContain("--keep-old-files"); unpack(a[a.indexOf("-C") + 1], path); return reply(); }
       const parent = a[a.indexOf("-C") + 1];
       return reply("./\n" + [...dirs.keys(), ...files.keys()].filter(p => p.startsWith(parent + "/")).map(p => "." + p.slice(parent.length) + (dirs.has(p) ? "/" : "") + "\n").join(""));
     }
-    if (cmd === "/bin/sync") return reply("", mode === "sync" || mode === "tree-sync" && a.some(path => path.endsWith("/cli.mjs")) ? 1 : 0);
+    if (cmd === "/bin/sync") return reply("", mode === "sync" || mode === "publish-sync" && a[0] === dest || mode === "tree-sync" && a.some(path => path.endsWith("/cli.mjs")) ? 1 : 0);
     if (cmd === "/bin/chmod") return reply();
     if (cmd === "/bin/mv") {
       expect(a.slice(0, 2)).toEqual(["-T", "-n"]);
-      if (dirs.has(last)) return reply();
       const tmp = a.at(-2)!;
+      if (mode === "skip-swap") dirs.set(tmp, 99);
+      if (dirs.has(last)) return reply();
       for (const [p, id] of [...dirs]) if (p.startsWith(tmp)) { dirs.delete(p); dirs.set(p.replace(tmp, last), mode === "replace" ? 99 : id); }
       for (const [p, data] of [...files]) if (p.startsWith(tmp)) { files.delete(p); files.set(p.replace(tmp, last), data); }
       return reply("", 1);
@@ -89,7 +99,7 @@ function box(mode = "move") {
     throw Error("unexpected program");
   };
   const channel = stagingChannel(site.root, exec, async p => !dirs.has(p) && !files.has(p));
-  return { channel, dirs, dest, files, effects, manager, exec, run: () => publishStage(channel, archive, pack, tree) };
+  return { channel, dirs, dest, files, effects, manager, exec, archive, pack, tree, run: () => publishStage(channel, archive, pack, tree) };
 }
 
 it("stage has no live effects and verifies a move despite a lost result", async () => {
@@ -101,9 +111,110 @@ it("verifies a skipped move without overwriting the destination", async () => {
   const b = box("skip"); await b.run(); expect(b.dirs.get(b.dest)).toBe(22);
   expect([...b.dirs.keys()].some(p => p.includes("/.tmp-"))).toBe(true);
 });
-it.each(["empty", "replace", "sync", "tree-sync", "link", "traversal", "symlink", "device", "absolute"])("holds on %s", async mode => {
+it.each(["linked", "swapped", "skip-swap", "publish-sync", "empty", "replace", "sync", "tree-sync", "link", "traversal", "symlink", "device", "absolute"])("holds on %s", async mode => {
   const b = box(mode); await expect(b.run()).rejects.toThrow();
-  if (!["empty", "replace"].includes(mode)) expect(b.effects).not.toContain("/bin/mv");
+  if (!["empty", "replace", "skip-swap", "publish-sync"].includes(mode)) expect(b.effects).not.toContain("/bin/mv");
+});
+it("requires a reservation, uploaded bytes and both extractions before sealing", async () => {
+  const { channel, dirs, files, archive, pack, tree } = box();
+  const tmp = `${channel.base}/.tmp-${hash(archive)}-${"1".repeat(32)}`;
+  dirs.set(tmp, 42);
+  await expect(channel.put(tmp, "package.tgz", archive, hash(archive))).rejects.toThrow("stage-unverified");
+  expect(files.size).toBe(0);
+  dirs.delete(tmp);
+  await channel.reserve(tmp);
+  files.set(`${tmp}/package.tgz`, archive);
+  await expect(channel.unpack(tmp, "package.tgz", hash(archive), [tree[0].path])).rejects.toThrow("stage-unverified");
+  files.delete(`${tmp}/package.tgz`);
+  await channel.put(tmp, "package.tgz", archive, hash(archive));
+  await channel.put(tmp, "locked.deps", pack, hash(pack));
+  await channel.unpack(tmp, "package.tgz", hash(archive), [tree[0].path]);
+  // A matching tree on disk does not prove the dependency archive was extracted.
+  const pkg = `${tmp}/package`;
+  dirs.set(`${pkg}/node_modules`, 11); dirs.set(`${pkg}/node_modules/sqlite`, 12);
+  files.set(`${pkg}/${tree[1].path}`, Buffer.from("x"));
+  await channel.verify(tmp, tree, hash(pack));
+  await expect(channel.verify(tmp, tree, hash(pack), true)).rejects.toThrow("stage-unverified");
+});
+// The channel requires /proc, GNU tar and GNU coreutils. The Mac has BSD tools.
+it.runIf(process.platform === "linux")("stages and reconciles archives with GNU tar and coreutils", async () => {
+  // The channel rejects writable ancestors, including the system temp directory.
+  const root = mkdtempSync(join(realpathSync(dirname(process.cwd())), "gnu-stage-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "roam/deploy"), { recursive: true, mode: 0o700 });
+  const listings: string[] = [], chunks: number[] = [];
+  let extracts = 0;
+  const channel = stagingChannel(root, async ([cmd, ...args], input, maxBuffer) => {
+    if (cmd === "/bin/dd" && input?.length) chunks.push(input.length);
+    if (cmd === "/bin/tar" && args[0] === "-xzf") extracts++;
+    const result = spawnSync(cmd, args, { env: {}, input, maxBuffer });
+    if (result.error) throw result.error;
+    if (cmd === "/bin/tar" && args[0] === "-tvzf") listings.push(result.stdout.toString());
+    return { exit: result.status, signal: result.signal, stdout: result.stdout };
+  }, async file => !lstatSync(file, { throwIfNoEntry: false }));
+  const cli = "dist/roam/cli.mjs", dep = "node_modules/dep.js", data = Buffer.from("x");
+  const tree = [cli, dep].map(path => ({ path, size: data.length, sha256: hash(data) }));
+  const source = join(root, "package");
+  for (const { path } of tree) {
+    mkdirSync(dirname(join(source, path)), { recursive: true, mode: 0o700 });
+    writeFileSync(join(source, path), data, { mode: 0o600 });
+  }
+  const tar = (...args: string[]) => {
+    const result = spawnSync("/bin/tar", ["--format=gnu", "--owner=0", "--group=0", "--mtime=@1577836800",
+      "--absolute-names", "-czf", "-", ...args], { cwd: root, env: {} });
+    expect(result.status, result.stderr.toString()).toBe(0);
+    return result.stdout;
+  };
+  const archive = tar(`package/${cli}`), pack = tar(`package/${dep}`);
+  const dest = join(channel.base, hash(archive));
+  await publishStage(channel, archive, pack, tree);
+  expect(listings[0].trim().split(/\s+/)).toEqual(gnuListing.trim().split(/\s+/));
+  for (const { path } of tree) expect(readFileSync(join(dest, "package", path))).toEqual(data);
+  const published = lstatSync(dest).ino;
+  await publishStage(channel, archive, pack, tree);
+  expect(lstatSync(dest).ino).toBe(published);
+  renameSync(dest, join(root, "published")); mkdirSync(dest, { mode: 0o700 });
+  await expect(publishStage(channel, archive, pack, tree)).rejects.toThrow("stage-unverified");
+  expect(readdirSync(dest)).toEqual([]);
+
+  let ordinal = 0;
+  const reserve = async (bytes: Buffer) => {
+    const tmp = `${channel.base}/.tmp-${hash(bytes)}-${String(++ordinal).padStart(32, "0")}`;
+    await channel.reserve(tmp);
+    await channel.put(tmp, "package.tgz", bytes, hash(bytes));
+    return tmp;
+  };
+  const large = Buffer.alloc(4 * 1024 * 1024 + 13, 7);
+  const partial = await reserve(large);
+  expect(chunks.slice(-2)).toEqual([4 * 1024 * 1024, 13]);
+  expect(readFileSync(join(partial, "package.tgz")).equals(large)).toBe(true);
+
+  linkSync(join(source, cli), join(source, "hard"));
+  symlinkSync(cli, join(source, "inside")); symlinkSync("../outside", join(source, "outside"));
+  const renamed = (name: string) => tar(`--transform=s|^.*$|${name}|`, `package/${cli}`);
+  const unsafe = [
+    tar(`package/${cli}`, "package/hard"), tar("package/inside"), tar("package/outside"),
+    renamed("package/../outside"), renamed("/package/absolute"), renamed(`package/${"long/".repeat(420)}file`),
+    // Archive only the device metadata. No mknod privilege is needed.
+    tar("--transform=s|^null$|package/device|", "-C", "/dev", "null"),
+  ];
+  for (const bytes of unsafe) {
+    const tmp = await reserve(bytes), before = extracts;
+    await expect(channel.unpack(tmp, "package.tgz", hash(bytes), [cli])).rejects.toThrow("stage-unverified");
+    expect(extracts).toBe(before);
+  }
+  // The first archive must not supply dependencies, even with identical bytes.
+  await expect(publishStage(channel, tar(`package/${cli}`, `package/${dep}`), pack, tree)).rejects.toThrow("stage-unverified");
+  // Also exercise GNU tar's no-overwrite rule independently of the listing gate.
+  const tmp = await reserve(archive);
+  await channel.unpack(tmp, "package.tgz", hash(archive), [cli]);
+  await channel.put(tmp, "locked.deps", pack, hash(pack));
+  const existing = join(tmp, "package", dep);
+  mkdirSync(dirname(existing), { mode: 0o700 }); writeFileSync(existing, "prior", { mode: 0o600 });
+  const before = extracts;
+  await expect(channel.unpack(tmp, "locked.deps", hash(pack), [dep])).rejects.toThrow("stage-unverified");
+  expect(extracts).toBe(before + 1);
+  expect(readFileSync(existing, "utf8")).toBe("prior");
 });
 it("refuses paths outside staged before executing", async () => {
   const b = box();
@@ -177,13 +288,32 @@ function probeFixture() {
 }
 it("opens only a private reverified probe copy and removes it after use", async () => {
   const { pkg, deps, row } = probeFixture(); let copy = "";
+  const commands = vi.spyOn(childProcess, "spawnSync");
+  onTestFinished(() => { commands.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
   await withVerifiedProbe(pkg, deps, [row], [row], async dir => {
     copy = dir; expect(dir).not.toEqual(pkg); expect(lstatSync(dir).mode & 0o777).toBe(0o700);
+    if (process.platform === "darwin") {
+      const cleared = commands.mock.calls.filter(([cmd, args]) => cmd === "/bin/chmod" && Array.isArray(args) && args[0] === "-N").flatMap(([, args]) => Array.isArray(args) ? args.slice(1) : []);
+      expect(cleared).toEqual(expect.arrayContaining([copy, join(copy, "index.js"), join(copy, "node_modules/index.js")]));
+    }
     writeFileSync(join(pkg, "index.js"), "changed");
     expect(readFileSync(join(dir, "index.js"), "utf8")).toBe("verified");
     expect(readFileSync(join(dir, "node_modules/index.js"), "utf8")).toBe("verified");
   });
   expect(existsSync(copy)).toBe(false);
+});
+it("rechecks copied bytes before handing the directory to the loader", async () => {
+  const { pkg, deps, row } = probeFixture(), write = nodeFs.writeFileSync;
+  const spy = vi.spyOn(nodeFs, "writeFileSync").mockImplementation((file, data, options) => {
+    write(file, data, options);
+    if (String(file).includes("/.probe-") && String(file).endsWith("/index.js")) write(file, "modified");
+  });
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  const use = vi.fn(async () => true);
+  await expect(withVerifiedProbe(pkg, deps, [row], [row], use)).rejects.toThrow("stage-digest");
+  expect(use).not.toHaveBeenCalled();
 });
 it.each(["link", "extra", "changed"])("never calls the probe after a %s dependency", async mode => {
   const { pkg, deps, row } = probeFixture(); let called = false;
@@ -236,7 +366,7 @@ const transport = vi.hoisted(() => ({ channel: undefined as unknown, stage: unde
 vi.mock("../transport", async original => ({
   ...await original<typeof import("../transport")>(), openDeployChannel: async () => transport.channel, openStagingChannel: async () => transport.stage,
 }));
-it("re-reads the pinned manifest and the whole worker before each launch", async () => {
+it.each(["active", "retired", "retired during verification"])("re-reads the pinned manifest and the whole worker before each launch: %s", async state => {
   const b = box("integration"), { tgz, index, release, at, seal } = local();
   at.hub.machine = "00000000-0000-4000-8000-000000000001";
   const site = deployFakes().site; site.runDir = site.root + "/roam/deploy/runs";
@@ -269,6 +399,20 @@ it("re-reads the pinned manifest and the whole worker before each launch", async
     nonce: "00000000-0000-4000-8000-000000000002", specSha256: "9".repeat(64), workerSha256: input.sha256, input
   };
   const initial: JobState = await route.readReceipt(site, q, "act"); expect(initial).toEqual({ state: "absent" });
+  if (state !== "active") {
+    const retire = () => writeFileSync(join(at.hub.runDir, run, `${q.action}.revoked`), "", { flag: "wx", mode: 0o600 });
+    if (state === "retired") retire();
+    const outcome = await route.startJob(site, q, worker, async (...args) => {
+      const checked = await verifyStage(...args);
+      if (state !== "retired") retire();
+      return checked;
+    });
+    expect(outcome.state).toBe("unknown");
+    expect(b.files.has(artifactPath(site, run, q.action, "act", "request.json"))).toBe(state !== "retired");
+    expect(launches).toEqual([]);
+    return;
+  }
+  expect(await verifyStage(route, peer, site, { ...worker, archiveSha256: "f".repeat(64) })).toMatchObject({ ok: false });
   expect((await route.startJob(site, q, worker, verifyStage)).state).toBe("unknown");
   expect(launches[0]?.slice(0, 4)).toEqual(["/usr/bin/env", "-i", peer.node, `${pkg}/dist/roam/cli.mjs`]);
   expect((await route.readReceipt(site, q, "act")).state).toBe("unknown");
@@ -366,7 +510,7 @@ it("refuses a locally consistent active digest not covered by the mixed-version 
   await expect(prepare()).rejects.toThrow();
 });
 
-it("runs the real native probe with a package-owned dependency directory and only the copied CLI", async () => {
+function pinnedProbe() {
   // Keep the checkout’s node_modules out of the probe’s ancestor search, as in preflight-launch.test.ts.
   const { root, work } = nativeFixture(realpathSync(dirname(process.cwd()))), node = join(root, "node"), activeCli = join(root, "active/cli.mjs"), trace = join(root, "launched");
   copyFileSync(process.execPath, node); chmodSync(node, 0o700);
@@ -380,12 +524,42 @@ it("runs the real native probe with a package-owned dependency directory and onl
     return { path, sha256: hash(bytes), size: bytes.length };
   });
   const expectedDeps = evidence(depsRoot, readdirSync(depsRoot, { recursive: true, encoding: "utf8" }).filter(p => lstatSync(join(depsRoot, p)).isFile()));
-  const result = await probeLaunch({
-    node: realpathSync(node), path: root, activeCli, stageDir: work, depsRoot, role: "hub", archiveSha256: "a".repeat(64),
+  const input = {
+    node: realpathSync(node), path: root, activeCli, stageDir: work, depsRoot, role: "hub" as const, archiveSha256: "a".repeat(64),
     expectedFiles: evidence(work, ["dist/roam/cli.mjs", "package.json"]), expectedDeps,
     deployPin: { activeSha256: hash(readFileSync(activeCli)), nodeSha256: hash(readFileSync(node)), nodeVersion: process.versions.node, abi: process.versions.modules }
-  });
+  };
+  return { input, trace };
+}
+it.each(["activeSha256", "nodeSha256", "nodeVersion", "abi"] as const)("rejects a changed probe pin: %s", async key => {
+  const { input, trace } = pinnedProbe();
+  input.deployPin[key] = key.endsWith("Sha256") ? "b".repeat(64) : "0";
+  expect(await probeLaunch(input)).toEqual({ ok: false, reason: key === "activeSha256" ? "cli" : "runtime" });
+  expect(existsSync(trace)).toBe(false);
+});
+it("refuses a replacement runtime between probe children", async () => {
+  const { input, trace } = pinnedProbe(), spawn = childProcess.spawnSync;
+  const spy = vi.spyOn(childProcess, "spawnSync");
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  spy.mockImplementation(((cmd: string, args: readonly string[], opts: SpawnSyncOptions) => {
+    const result = spawn(cmd, args, opts);
+    if (cmd === input.node && args[0] === "-e") {
+      renameSync(cmd, cmd + ".old"); copyFileSync(cmd + ".old", cmd);
+    }
+    return result;
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  expect(await probeLaunch(input)).toEqual({ ok: false, reason: "runtime" });
+  expect(existsSync(trace)).toBe(false);
+});
+it("runs the real native probe with a package-owned dependency directory and only the copied CLI", async () => {
+  const { input, trace } = pinnedProbe();
+  const opens = vi.spyOn(nodeFs, "openSync");
+  onTestFinished(() => { opens.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  const result = await probeLaunch(input);
   expect(result.ok ? "ok" : result.reason).toBe("ok");
+  expect(opens.mock.calls.filter(([file]) => file === input.node)).toHaveLength(1);
   const launched = readFileSync(trace, "utf8"); expect(launched).toContain("/.probe-"); expect(existsSync(launched)).toBe(false);
 });
 

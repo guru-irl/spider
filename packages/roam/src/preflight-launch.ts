@@ -489,6 +489,14 @@ async function launch(input: LaunchInput): Promise<LaunchCheck> {
   } catch { return fail("cli"); }
   const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(stage, !!input.deployPin)); } catch { return false; } };
   const installedUnchanged = () => { try { return JSON.stringify(activeFiles) === JSON.stringify(installedFiles(activePackage)); } catch { return false; } };
+  // Hash once per probe. Recheck the same file before each spawn; a same-uid
+  // replacement between this check and the OS opening Node remains possible.
+  const runtimeIdentity = () => {
+    const stat = lstatSync(node, { bigint: true });
+    if (!stat.isFile() || realpathSync(node) !== node) throw Error();
+    return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+  };
+  let pinnedRuntime: string | undefined;
   const beforeChild = (): LaunchCheck | undefined => {
     try {
       const paths: { path: string; kind: "tree" | "node-dir" | "node-file" }[] = [
@@ -509,10 +517,6 @@ async function launch(input: LaunchInput): Promise<LaunchCheck> {
       for (const path of moduleRoots) paths.push({ path, kind: "tree" });
       assertNotPlantable(paths);
     } catch { return fail("deps-permissions"); }
-    if (input.deployPin) {
-      try { if (node !== input.node || hash(readBounded(node, MAX_BYTES)) !== input.deployPin.nodeSha256) return fail("runtime"); }
-      catch { return fail("runtime"); }
-    }
     if (!dependenciesUnchanged()) return fail("deps-digest");
     if (!unchanged()) return fail("stage-digest");
     try { if (hash(readBounded(active, MAX_BYTES)) !== activeHash) return fail("cli"); }
@@ -544,6 +548,13 @@ async function launch(input: LaunchInput): Promise<LaunchCheck> {
       // these two variables before the requested program starts.
       const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1", NODE_V8_COVERAGE: undefined,
         NODE_OPTIONS: `--require=${JSON.stringify(preload)}`, SPIDER_PREFLIGHT_GUARD: config };
+      if (input.deployPin) {
+        if (pinnedRuntime === undefined) {
+          pinnedRuntime = runtimeIdentity();
+          if (node !== input.node || hash(readBounded(node, MAX_BYTES)) !== input.deployPin.nodeSha256) return { refusal: fail("runtime") };
+        }
+        if (runtimeIdentity() !== pinnedRuntime) return { refusal: fail("runtime") };
+      }
       const result = spawnSync(node, args, { cwd: home, env, input: stdin, encoding: "utf8", stdio: silent ? "ignore" : "pipe", timeout: 5000, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
       try {
         const report = JSON.parse(readBounded(output, MAX_BYTES).toString("utf8")) as { refused: boolean; records: DependencyDigest[] };

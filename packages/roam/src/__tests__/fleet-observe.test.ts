@@ -2,10 +2,10 @@ import { deployFakes } from "./deploy-fakes";
 import { actionId, type Request, canonicalJson } from "../deploy-wire";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { captureReadback, pinReadback, managedReadback, observeAction } from "../fleet-observe";
+import { pendingReadback, captureReadback, pinReadback, managedReadback, observeAction } from "../fleet-observe";
 import { openRun, transition, type FleetSpec } from "../fleet-record";
 import { pinnedRequest } from "../fleet-step";
 import { verifyReceipt } from "../fleet-evidence";
@@ -20,7 +20,7 @@ const digest = "a".repeat(64);
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
-async function fixture(step:Request["step"]="install") {
+async function fixture(step:Request["step"]="install", captured=true) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "fleet-observe-")); roots.push(root);
   mkdirSync(join(root, "inbox"), { mode: 0o700 });
   const spec = canonicalJson({ version: 2, run, machines: [target], releaseSha256: digest, runtimeSha256:digest });
@@ -40,7 +40,7 @@ async function fixture(step:Request["step"]="install") {
     file(capture,raw);
     file(`observations/${action}/${nonce}.end`,canonicalJson({received:Date.now(),sha256:hash(raw)}));
   };
-  record(encode(facts));
+  if (captured) record(encode(facts));
   return {root,spec,facts,pin,file,q,nonce,action,capture,record,encode};
 }
 describe("independent observation", () => {
@@ -184,4 +184,18 @@ it("rejects an unbound legacy pin even with a recent capture",async()=>{
   f.file(`observations/${action}.pin.json`,JSON.stringify({version:1,run,action,target,job:"job-1",intentAt:1}));
   f.file(`observations/${action}.capture`,JSON.stringify(f.facts));
   await expect(observeAction(target,action,1,managedReadback(f.root))).rejects.toThrow();
+});
+
+it("does not publish valid bytes under a different capture nonce", async () => {
+  const f = await fixture("install", false);
+  await expect(captureReadback(f.root, f.q, other, f.encode(f.facts))).rejects.toThrow("evidence-conflict");
+  for (const suffix of ["capture", "end"]) expect(existsSync(join(f.root, "observations", f.action, `${other}.${suffix}`))).toBe(false);
+  expect(pendingReadback(f.root, f.q)).toBe(f.nonce);
+});
+
+it("retires a pending read after the capture window", async () => {
+  const f = await fixture("install", false);
+  expect(pendingReadback(f.root, f.q)).toBe(f.nonce);
+  f.file(f.pin, canonicalJson({ q: f.q, requested: Date.now() - 120001, nonce: f.nonce }));
+  expect(pendingReadback(f.root, f.q)).toBeNull();
 });

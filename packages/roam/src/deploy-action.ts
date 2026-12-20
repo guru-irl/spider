@@ -236,13 +236,15 @@ export function localJobs(verifyLocal:(site:Site,stage:Stage)=>Promise<Check>):L
         const file = path(site,q,"request.json"), dir = dirname(file);
         if (publishing.has(file) || !/^[0-9a-f]{64}$/.test(stage.archiveSha256) || stage.workerSha256 !== q.workerSha256) return unknown();
         publishing.add(file); held = file;
+        const revoked = join(site.runDir,q.run,`${q.action}.revoked`);
+        if (lstatSync(revoked,{throwIfNoEntry:false})) return unknown();
         privateDirectory(dirname(dir)); privateDirectory(dir,true);
         const bytes = encodeRequest(q);
         publishEvidence(file,bytes);
         if (!(await verifyLocal({...site},structuredClone(stage))).ok) return unknown();
         await checkNode(stage.node);
         if (!privateBytes(path(site,q,"request.json"),65536).equals(bytes) ||
-            lstatSync(join(site.runDir,q.run,`${q.action}.revoked`),{throwIfNoEntry:false})) return unknown();
+            lstatSync(revoked,{throwIfNoEntry:false})) return unknown();
         launch(site,q,stage);
       } catch { return unknown(); }
       finally { if (held) publishing.delete(held); }

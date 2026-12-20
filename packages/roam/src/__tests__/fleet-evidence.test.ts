@@ -84,8 +84,8 @@ test("does not promote missing replies, observations or failed installs", () => 
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "failed", reason: "explicit-failure" });
 });
 
-test.each(["target", "action", "revision", "reference", "run", "step"])("rejects a receipt with changed %s", key => {
-  const f = fixture(); f.receipt[key] = "wrong"; f.write();
+test.each(["target", "action", "revision", "reference", "run", "step", "nonce"])("rejects a receipt with changed %s", key => {
+  const f = fixture(); f.receipt[key] = key === "nonce" ? "22222222-2222-4222-8222-222222222222" : "wrong"; f.write();
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
 });
 
@@ -329,4 +329,14 @@ test("a future census cannot pass adoption",()=>{
 test("rejects extra fields on an otherwise genuine receipt",()=>{
   const f = fixture(); f.receipt.unrecognized = true; f.write();
   expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"hold",reason:"receipt-invalid"});
+});
+
+test.each(["archiveSha256", "workerSha256"])("requires stage %s to match the spec even when both jobs agree", key => {
+  const f = fixture("stage");
+  Object.assign(f.observed.facts, { archiveSha256: digest, workerSha256: digest });
+  reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed).kind).toBe("success");
+  f.observed.facts[key] = other;
+  reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
 });

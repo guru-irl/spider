@@ -164,8 +164,13 @@ export type CensusResult = {homes:Home[];writers:Artifact;unknown:number;turns:r
 function checkStrictness(strict:CensusStrictness):void {
   if (strict !== 'compatible' && strict !== 'migration') invalid();
 }
+// A compatible deploy drains the owners, not child or write activity.
+// Both stay in the census evidence. Migration also requires neither to be present.
+function ownersStopped(current:CensusResult):boolean {
+  return current.valid && current.homes.every(home => home.owner === null) && current.turns.every(turn => turn.state === 'stopped');
+}
 export function requireMigrationQuiet(result:CensusResult):void {
-  if (result.strictness !== 'migration' || !result.valid || result.unknown !== 0 || result.homes.some(home => home.owner !== null) || result.busy.length || result.turns.some(turn => turn.state !== 'stopped')) throw Error('migration-quiet-required');
+  if (result.strictness !== 'migration' || !ownersStopped(result) || result.unknown !== 0 || result.busy.length) throw Error('migration-quiet-required');
 }
 type ActionLocation = {run:string;action:Digest;slot:string};
 type RosterSources = {external:ActionLocation;writers:ActionLocation};
@@ -300,7 +305,7 @@ export async function assertQuiet(site:Site, saved:Roster, from:RosterSources, a
     let writers:Artifact;
     if (strict === 'compatible') {
       const current = await census(site,saved,from,at,strict);
-      if (!current.valid || current.homes.some(home => home.owner !== null) || current.turns.some(turn => turn.state !== 'stopped')) throw Error('busy');
+      if (!ownersStopped(current)) throw Error('busy');
       writers = current.writers;
     } else {
       for (const session of saved.sessions) parseSession(session);

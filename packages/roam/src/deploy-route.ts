@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, lstatSync } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -146,12 +146,15 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
         const key = dispatchKey(owner.root,request.run,request.target,request.action,slot);
         if (publishing.has(key)) return {state:"unknown",reason:"pending"};
         publishing.add(key); held = key;
+        const revoked = posix.join(owner.root,"roam","deploy","runs",request.run,`${request.action}.revoked`);
+        if (lstatSync(revoked,{throwIfNoEntry:false})) return {state:"unknown",reason:"pending"};
         const rootIdentity = await publishRequest(channel,site,request,slot,bytes);
         if (!(await verify(route,peer,{...site},structuredClone(stage))).ok) return {state:"unknown",reason:"stage-unverified"};
         const nodeBefore = await nodePathIdentity(channel,stage.node.path);
         await verifyHash(channel,stage.node.path,stage.node.sha256);
         if (await nodePathIdentity(channel,stage.node.path) !== nodeBefore || await nodePathIdentity(channel,site.root,false) !== rootIdentity) throw Error("unsafe-node");
         const entry = posix.join(site.root,"roam","deploy","staged",stage.archiveSha256,"package","dist","roam","cli.mjs");
+        if (lstatSync(revoked,{throwIfNoEntry:false})) return {state:"unknown",reason:"pending"};
         await channel.run(["/usr/bin/env","-i",...jobArgv(stage.node.path,entry,request,site.root,slot)],request.action);
         return {state:"unknown",reason:"pending"};
       } catch { return {state:"unknown",reason:"unavailable"}; }
@@ -240,7 +243,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
             }
             hash.update(chunk);
             if (await requireOwned(channel,target,"file",offset) !== identity) throw Error("unsafe-path");
-            const result = await channel.runShort(["/bin/dd",`of=${target}`,"oflag=append","conv=notrunc"],chunk);
+            const result = await channel.runShort(["/bin/dd",`of=${target}`,"oflag=append","conv=notrunc","bs=1M"],chunk);
             if (!success(result)) throw Error("transfer-unknown");
             if (await requireOwned(channel,target,"file",offset+length) !== identity) throw Error("unsafe-path");
             offset += length;
@@ -270,7 +273,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
           const hash = createHash("sha256");
           for (let offset=0;offset<ref.bytes;) {
             const length = Math.min(max,ref.bytes-offset);
-            const result = await channel.runShort(["/bin/dd",`if=${target}`,"iflag=skip_bytes,count_bytes",`skip=${offset}`,`count=${length}`,`bs=${length}`]);
+            const result = await channel.runShort(["/bin/dd",`if=${target}`,"iflag=skip_bytes,count_bytes",`skip=${offset}`,`count=${length}`,"bs=1M"]);
             if (!success(result) || result.stdout.length !== length) throw Error("transfer-short");
             hash.update(result.stdout);
             let written = 0;
@@ -339,7 +342,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
           if (path !== nonce || !attempted || removed || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 33) throw Error("invalid-input");
           await checkRoot();
           const identity = await requireOwned(channel,path,"file",32);
-          const result = await channel.runShort(["/bin/dd",`if=${path}`,"iflag=skip_bytes,count_bytes","skip=0",`count=${maxBytes}`,`bs=${maxBytes}`]);
+          const result = await channel.runShort(["/bin/dd",`if=${path}`,"iflag=skip_bytes,count_bytes","skip=0",`count=${maxBytes}`,"bs=1M"]);
           if (!success(result) || result.stdout.length > maxBytes) throw Error("transfer-unknown");
           if (await requireOwned(channel,path,"file",32) !== identity) throw Error("unsafe-path");
           await checkRoot();
@@ -412,7 +415,7 @@ export async function readStageManifest(route: DeployRoute, peer: Peer, site: Si
     dir = posix.join(dir, name); await requireOwned(channel, dir, "directory");
   }
   const file = posix.join(dir, artifact.name), id = await requireOwned(channel, file, "file", artifact.bytes);
-  const bytes = await checked(channel, ["/bin/dd", `if=${file}`, "iflag=skip_bytes,count_bytes", "skip=0", `count=${artifact.bytes}`, `bs=${artifact.bytes}`]);
+  const bytes = await checked(channel, ["/bin/dd", `if=${file}`, "iflag=skip_bytes,count_bytes", "skip=0", `count=${artifact.bytes}`, "bs=1M"]);
   if (bytes.length !== artifact.bytes || createHash("sha256").update(bytes).digest("hex") !== artifact.sha256 ||
     await requireOwned(channel, file, "file", artifact.bytes) !== id || await nodePathIdentity(channel, site.root, false) !== before) throw Error("stage-unverified");
   return bytes;

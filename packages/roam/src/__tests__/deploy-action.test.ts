@@ -1,11 +1,14 @@
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { createHash,randomUUID } from "node:crypto";
-import { existsSync,readFileSync,watch,mkdtempSync,mkdirSync,realpathSync,rmSync,writeFileSync } from "node:fs";
+import { chmodSync,existsSync,readFileSync,watch,mkdtempSync,mkdirSync,realpathSync,renameSync,rmSync,writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname,join } from "node:path";
 import { expect,onTestFinished,test,vi } from "vitest";
 import { deployFakes } from "./deploy-fakes";
 import { journalStep,jobEffect,localJobs,execute,settle,type LocalJobs,type SettleContext } from "../deploy-action";
 import { actionId,artifactPath,canonicalJson,encodeRequest,encodeReceipt,parseReceipt,type Request,type Site,type WireReceipt,type JobState } from "../deploy-wire";
+import * as admission from "../deploy-admission";
 import type { DeployRoute } from "../deploy-route";
 import { openRun,transition,type FleetSpec } from "../fleet-record";
 import { expectedEffect,pinExpected } from "../fleet-evidence";
@@ -115,14 +118,14 @@ test("a prepared single writer rejects a late grant and an altered input",async(
 });
 
 // Exercise the actual pipes. The process emits bytes only in its private slot.
-test.each(["clean","noisy","wrong-exit"])("local job publication and bounded streams: %s",async mode=>{
+test.each(["clean","noisy","wrong-exit","wrong-boot"])("local job publication and bounded streams: %s",async mode=>{
   const {ctx,q,wire} = await setup("hub"), {site,stage} = ctx;
   const node = realpathSync(process.execPath);
   stage.node = {path:node,sha256:sha(readFileSync(node))};
   const request = {...q,role:"observe" as const,nonce:randomUUID()};
   const slot = `observe-${request.nonce.replaceAll("-","")}`;
   const dir = dirname(artifactPath(site,q.run,q.action,slot,"request.json"));
-  const receipt = encodeReceipt(wire(request));
+  const receipt = encodeReceipt({...wire(request),boot:mode === "wrong-boot" ? "old" : "boot-1"});
   const entry = join(site.root,"roam/deploy/staged",stage.archiveSha256,"package/dist/roam/cli.mjs");
   put(entry,Buffer.from(`import {writeFileSync} from 'node:fs';
     const dir = ${JSON.stringify(dir)};
@@ -169,26 +172,30 @@ test("rechecks the same detached observation without a second launch",async()=>{
   expect(f.fake.remote.size).toBe(1);
 });
 
-test.each(["boot","workerSha256","nonce"] as const)("cannot mix wire receipts with a different %s",async field=>{
+test.each(["boot","workerSha256","nonce","effectSha256"] as const)("cannot mix wire receipts with a different %s",async field=>{
   const f = await setup("box"), jobs = f.route!, read = jobs.readReceipt;
   f.set({state:"receipt",receipt:f.wire(f.q)});
   jobs.readReceipt = async (site,q,slot)=>{
     const result = await read(site,q,slot);
-    if (q.role === "observe" && result.state === "receipt") result.receipt[field] = field === "workerSha256" ? sha("changed") : randomUUID();
+    if (q.role === "observe" && result.state === "receipt") result.receipt[field] = field === "workerSha256" || field === "effectSha256" ? sha("changed") : randomUUID();
     return result;
   };
   expect((await f.check()).kind).not.toBe("success");
 });
 
-test("the observer is a different job and reconstructs the stable digest without a claim",async()=>{
+test.each([true,false])("independent observer reconstructs the digest only for a different writer: same=%s",async same=>{
   const {ctx,q,fake} = await setup("hub"), {site} = ctx;
   const read = {...q,role:"observe" as const,nonce:randomUUID()}, slot = `observe-${read.nonce.replaceAll("-","")}`;
   const save = (slot:string,name:string,bytes:Buffer)=>put(artifactPath(site,q.run,q.action,slot,name),bytes);
   save("in","spec.json",readFileSync(join(site.runDir,q.run,"spec.json")));
   save("act","request.json",encodeRequest(q));
-  save("act","started.json",Buffer.from(canonicalJson({pid:47,birth:"old"})));
+  save("act","started.json",Buffer.from(canonicalJson(same ? {pid:process.pid,birth:"fixture"} : {pid:47,birth:"old"})));
   save(slot,"request.json",encodeRequest(read));
   save(slot,"started.json",Buffer.from(canonicalJson({pid:process.pid,birth:"fixture"})));
+  if (same) {
+    await expect(execute(site,read,fake.provider)).rejects.toThrow("owner-drift");
+    return;
+  }
   const artifact = await execute(site,read,fake.provider);
   expect(artifact.name).toBe("observation.json");
   expect(jobEffect(site,read,artifact)).toBe(sha(canonicalJson({run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256})+"\n"));
@@ -243,4 +250,97 @@ test("expected values are immutable and bound to the complete grant",async()=>{
   expect(()=>pinExpected(run.directory,q,{...expected,generation:8})).toThrow();
   expect(()=>expectedEffect(run.directory,{...q,nonce:randomUUID()})).toThrow();
   expect(expectedEffect(run.directory,q)).toEqual(expected);
+});
+
+test.each(["before publication","during verification"])("hub refuses retirement %s",async when=>{
+  const f = await setup("hub"), {q,ctx,run} = f, {site,stage} = ctx;
+  const node = join(site.root,"node"), bytes = Buffer.from("fixture");
+  put(node,bytes); chmodSync(node,0o700);
+  stage.node = {path:node,sha256:sha(bytes)};
+  const early = when === "before publication";
+  if (early) {
+    f.set({state:"absent"});
+    expect((await f.check()).kind).toBe("unpublished");
+  }
+  const jobs = localJobs(async()=>{
+    if (!early) put(join(run.directory,`${q.action}.revoked`),encodeRequest(q));
+    return {ok:true};
+  });
+  const spawn = vi.spyOn(childProcess,"spawn").mockImplementation(()=>{throw Error("unexpected launch");});
+  onTestFinished(()=>{spawn.mockRestore();syncBuiltinESMExports();});
+  syncBuiltinESMExports();
+  expect((await jobs.startJob(site,q,stage,ctx.verify)).state).toBe("unknown");
+  expect(existsSync(artifactPath(site,q.run,q.action,"act","request.json"))).toBe(!early);
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+async function writer(birth="fixture") {
+  const f = await setup("hub"), {q,ctx:{site}} = f;
+  const file = (name:string)=>artifactPath(site,q.run,q.action,"act",name);
+  put(file("request.json"),encodeRequest(q));
+  put(file("started.json"),Buffer.from(canonicalJson({pid:process.pid,birth})));
+  put(artifactPath(site,q.run,q.action,"in","spec.json"),Buffer.from(canonicalJson(f.run.spec)));
+  const act = vi.fn(async()=>{put(file("claim.json"),f.claim);return f.result;});
+  const run = (before?:()=>Promise<void>)=>execute(site,q,{...f.fake.provider,async act(){await before?.();return act();}});
+  const work = vi.fn(async()=>true);
+  const step = (n:number)=>journalStep(site,q,n,sha("expected"),work);
+  return {f,file,act,run,step,work};
+}
+
+test.each(["reused pid","retired","closed","after prepare"])("refuses the writer before effects: %s",async mode=>{
+  const {f,run,file,act} = await writer(mode === "reused pid" ? "previous" : "fixture");
+  if (mode === "retired") put(join(f.run.directory,`${f.q.action}.revoked`),encodeRequest(f.q));
+  if (mode === "closed" || mode === "after prepare") {
+    const read = vi.spyOn(admission,"readAdmission").mockImplementation(async()=>({state:"valid",mode:mode === "closed" ? "closed" : "normal",
+      run:f.q.run,generation:mode === "after prepare" && existsSync(file("prepared.json")) ? 2 : 1}));
+    onTestFinished(()=>{read.mockRestore();});
+  }
+  await expect(run()).rejects.toThrow(mode === "reused pid" ? "owner-drift" : "not-authorized");
+  expect(act).not.toHaveBeenCalled();
+});
+
+test.each(["prepared","step"])("rejects a changed admission generation after the %s record",async record=>{
+  const {file,run,step,work} = await writer();
+  let enteringStep = false;
+  const read = vi.spyOn(admission,"readAdmission").mockImplementation(async()=>({state:"valid",mode:"normal",run:null,
+    generation:(record === "prepared" ? enteringStep : existsSync(file("step-0.json"))) ? 2 : 1}));
+  onTestFinished(()=>{read.mockRestore();});
+  await expect(run(async()=>{enteringStep=true;await step(0);})).rejects.toThrow("not-authorized");
+  expect(work).not.toHaveBeenCalled();
+  expect(existsSync(file("step-0.json"))).toBe(record === "step");
+});
+
+test("an interrupted step blocks the next step and result publication",async()=>{
+  const {f,file,run,step,work} = await writer();
+  await expect(run(async()=>{
+    await expect(journalStep(f.ctx.site,f.q,0,sha("expected"),async()=>{throw Error("interrupted");})).rejects.toThrow("interrupted");
+  })).rejects.toThrow();
+  expect(existsSync(file("claim.json"))).toBe(true);
+  expect(existsSync(file("result.json"))).toBe(false);
+  await expect(step(1)).rejects.toThrow();
+  expect(work).not.toHaveBeenCalled();
+});
+
+test("a completed result closes the step journal",async()=>{
+  const {run,step,work} = await writer();
+  await run(async()=>{await step(0);});
+  await expect(step(1)).rejects.toThrow("not-authorized");
+  expect(work).toHaveBeenCalledTimes(1);
+});
+
+test("rechecks absence after retirement",async()=>{
+  const f = await setup("box");
+  f.route!.readReceipt = async()=>existsSync(join(f.run.directory,`${f.q.action}.revoked`)) ? {state:"unknown",reason:"pending"} : {state:"absent"};
+  expect((await f.check()).kind).toBe("observe");
+});
+
+test("settlement requires the grant nonce and exact outbox request",async()=>{
+  const f = await setup("box"), changed = {...f.q,nonce:randomUUID()};
+  await expect(settle(f.run,changed,f.route,f.ctx)).rejects.toThrow("invalid-input");
+  const outbox = join(f.run.directory,"outbox",`${f.q.action}.json`);
+  put(`${outbox}.new`,encodeRequest(changed));
+  renameSync(`${outbox}.new`,outbox);
+  f.set({state:"receipt",receipt:f.wire(f.q)});
+  expect((await f.check()).kind).toBe("observe");
+  expect(f.fake.remote.size).toBe(0);
 });

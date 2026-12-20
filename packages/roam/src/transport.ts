@@ -484,16 +484,16 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       function allowed(argv:readonly string[],stdin?:Buffer):boolean {
         if (!argv.length || argv.length > 16 || !argv.every(literal)) return false;
         if (argv[0] === '/bin/dd') {
-          if (argv.length === 4 && argv[1].startsWith('of=') && argv[2] === 'oflag=append' && argv[3] === 'conv=notrunc') {
+          if (argv.length === 5 && argv[4] === 'bs=1M' && argv[1].startsWith('of=') && argv[2] === 'oflag=append' && argv[3] === 'conv=notrunc') {
             const path = argv[1].slice(3);
             return !!stdin && stdin.length > 0 && stdin.length <= 4*1024*1024 && file(path) &&
               reserved.has(posix.dirname(path)) && written.has(path) && !['request.json','started.json','receipt.json'].includes(posix.basename(path));
           }
           if (argv.length === 6 && argv[1].startsWith('if=') && argv[2] === 'iflag=skip_bytes,count_bytes' &&
-              /^skip=(0|[1-9][0-9]*)$/.test(argv[3]) && /^count=[1-9][0-9]*$/.test(argv[4]) && /^bs=[1-9][0-9]*$/.test(argv[5])) {
+              /^skip=(0|[1-9][0-9]*)$/.test(argv[3]) && /^count=[1-9][0-9]*$/.test(argv[4]) && argv[5] === 'bs=1M') {
             const skip = Number(argv[3].slice(5)), count = Number(argv[4].slice(6));
             return stdin === undefined && file(argv[1].slice(3)) && Number.isSafeInteger(skip) && Number.isSafeInteger(count) &&
-              Number.isSafeInteger(skip+count) && count <= 4*1024*1024 && argv[5] === `bs=${count}`;
+              Number.isSafeInteger(skip+count) && count <= 4*1024*1024;
           }
           return false;
         }
@@ -1210,7 +1210,7 @@ export function stagingChannel(root: string, exec: StageExec, absent: (path: str
       }
       for (let offset = 0; offset < bytes.length;) {
         const chunk = bytes.subarray(offset, offset + 4 * 1024 * 1024); await size(offset);
-        await run(['/bin/dd', `of=${path}`, 'oflag=append', 'conv=notrunc'], chunk);
+        await run(['/bin/dd', `of=${path}`, 'oflag=append', 'conv=notrunc', 'bs=1M'], chunk);
         offset += chunk.length; await size(offset);
       }
       await run(['/bin/sync', path, dir, base]); check((await hashes([path]))[0] === sha);

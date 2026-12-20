@@ -135,9 +135,13 @@ it('forwards the consumed token only to the Herdr successor', async () => {
     await ports.spawnPi({ ...request, argv: ['/fixture/pi', '--session', file], env: { SPIDER_DEPLOY_LAUNCH: 'inherited-untrusted' } });
     return { pid: 202020, startIdentity: 'fixture-birth', sessionFile: file, sessionId: request.sessionId, cwd: root, token: 'lease' };
   });
-  const production = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root });
+  const unmarked = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root });
+  onTestFinished(() => unmarked.dispose());
+  const production = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: String(generation) });
   onTestFinished(async () => { await production.dispose(); launcher.mockRestore(); spawn.mockRestore(); syncBuiltinESMExports(); });
   const request = { config: { globalRoot: root, agentDirectory: root, core: { binary: '/fixture/hc' } }, configPath: join(root, 'config.json') } as never;
+  await expect(unmarked.resume!(request, { sessionId: session, file, cwd: root } as never)).rejects.toMatchObject({ code: 'maintenance-paused' });
+  expect(childEnv).toBeUndefined();
   await production.resume!(request, { sessionId: session, file, cwd: root } as never);
   const credential = childEnv?.SPIDER_DEPLOY_LAUNCH;
   expect(credential).toMatch(new RegExp(`^${action}\\.[a-f0-9]{64}$`));

@@ -1658,10 +1658,13 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     },
     resume: async (request, selection) => {
       const globalRoot = request.config.globalRoot;
-      if (deployEnrolled(globalRoot)) await prepareMaintenance(globalRoot);
       const issued = env.SPIDER_HERDR_RESUME_GENERATION;
+      if (deployEnrolled(globalRoot)) {
+        if (issued === undefined) throw new HerdrError('maintenance-paused', 'Resume offer has no generation');
+        await prepareMaintenance(globalRoot);
+      }
       if (issued !== undefined && (!/^(0|[1-9][0-9]*)$/.test(issued) || !Number.isSafeInteger(Number(issued)))) throw new HerdrError('maintenance-paused', 'Resume offer is invalid');
-      const generation = issued === undefined ? readPauseGeneration(globalRoot) : Number(issued);
+      const generation = issued === undefined ? 0 : Number(issued);
       if (generation === null || generation !== readPauseGeneration(globalRoot) || !admitDeploy(globalRoot, 'resume', selection.sessionId)) throw new HerdrError('maintenance-paused', 'Resume unavailable during maintenance');
       const launchEnv = { ...env }; delete launchEnv.SPIDER_HERDR_RESUME_GENERATION;
       const root = join(globalRoot, 'herdr'), rawInventory = createProcessInventory(root);

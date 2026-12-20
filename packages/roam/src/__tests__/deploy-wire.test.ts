@@ -11,22 +11,24 @@ const action = "317f35a3014f9794de9fa720713c27e3c904fb26436924fd1ccb2f6898e9d316
 const input = {name:"a.json",sha256:zero,bytes:1};
 const q:Request = {version:1,run:parent,parent,target:machine,action,ordinal:0,revision:1,intentAt:2,step:"stage",verb:"stage",role:"act",nonce,specSha256:zero,workerSha256:zero,input};
 const r:WireReceipt = {version:1,run:parent,action,role:"act",nonce,machine,boot:"b",workerSha256:zero,outcome:"success",effectSha256:zero,artifacts:[input]};
-const stdin = `{"action":"${action}","input":{"bytes":1,"name":"a.json","sha256":"${zero}"},"intentAt":2,"nonce":"${nonce}","ordinal":0,"parent":"${parent}","revision":1,"role":"act","run":"${parent}","specSha256":"${zero}","step":"stage","target":"${machine}","verb":"stage","version":1,"workerSha256":"${zero}"}`;
+const requestFile = `{"action":"${action}","input":{"bytes":1,"name":"a.json","sha256":"${zero}"},"intentAt":2,"nonce":"${nonce}","ordinal":0,"parent":"${parent}","revision":1,"role":"act","run":"${parent}","specSha256":"${zero}","step":"stage","target":"${machine}","verb":"stage","version":1,"workerSha256":"${zero}"}`;
 const stdout = `{"action":"${action}","artifacts":[{"bytes":1,"name":"a.json","sha256":"${zero}"}],"boot":"b","effectSha256":"${zero}","machine":"${machine}","nonce":"${nonce}","outcome":"success","role":"act","run":"${parent}","version":1,"workerSha256":"${zero}"}\n`;
 
 test("pins both generations, arguments, streams and exits", () => {
   expect(actionId(parent,machine,"stage",zero,0)).toBe(action);
   expect(actionId(action,machine,"stage",zero,1)).toBe("9a0d26d38b5458f140b295b1ae6c6508101fed9e04d9cee1218b5e9a3609f319");
+  const requestDigests = {act:"a9a2e21b3aaade4c479c2c65bbd0120d6f709b54d839b794bee488e739c17024",observe:"30cf567ec9275bda36adfa26ab92749caacdfd57d43ee5e169fed889bdfa4eb7"};
   for (const role of ["act","observe"] as const) {
-    expect(jobArgv("/node","/entry",{...q,role})).toEqual(["/node","/entry","roam","deploy-job","--role",role,"--run",parent,"--action",action]);
+    expect(jobArgv("/node","/entry",{...q,role},"/box/root")).toEqual(["/node","/entry","roam","deploy-job","--role",role,"--run",parent,"--action",action,"--root","/box/root","--request",requestDigests[role]]);
   }
-  expect(encodeRequest(q)).toEqual(Buffer.from(stdin)); expect(parseRequest(Buffer.from(stdin))).toEqual(q);
+  expect(() => jobArgv("/node","/entry",q,"/box/../root")).toThrow();
+  expect(encodeRequest(q)).toEqual(Buffer.from(requestFile)); expect(parseRequest(Buffer.from(requestFile))).toEqual(q);
   expect(encodeReceipt(r)).toEqual(Buffer.from(stdout)); expect(parseReceipt(Buffer.from(stdout))).toEqual(r);
   expect(jobExit).toEqual({success:0,failed:10,unknown:11,invalid:12});
 });
 
 test("rejects ambiguous, oversized or misbound bytes in either direction", () => {
-  for (const [body,parse] of [[stdin,parseRequest],[stdout,parseReceipt]] as const) {
+  for (const [body,parse] of [[requestFile,parseRequest],[stdout,parseReceipt]] as const) {
     for (const bad of [body+"\n","\uFEFF"+body,body.replace('{','{"action":"x",'),body.replace('{','{"a":0,'),body.replace(':1,',':-0,'),body.replace(nonce,"bad"),body.replace('"bytes":1','"bytes":9007199254740992')]) expect(() => parse(Buffer.from(bad))).toThrow();
     expect(() => parse(Buffer.concat([Buffer.from([255]),Buffer.from(body)]))).toThrow();
   }

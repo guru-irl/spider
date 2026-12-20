@@ -30,6 +30,8 @@ export type WireReceipt = {
   version:1; run:string; action:Digest; role:Role; nonce:string; machine:MachineId; boot:string; workerSha256:Digest;
   outcome:"success"|"failed"|"unknown"; effectSha256?:Digest; artifacts:readonly Artifact[];
 };
+export type JobState = {state:"receipt";receipt:WireReceipt} | {state:"in-flight";started:{pid:number;birth:string}} |
+  {state:"absent"} | {state:"unknown";reason:string};
 export const jobExit = {success:0,failed:10,unknown:11,invalid:12} as const;
 const limit = 65536;
 const uuid = (v:unknown):v is string => typeof v === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
@@ -107,10 +109,10 @@ export function encodeRequest(q:Request):Buffer {return encode(request(q),"");}
 export function parseRequest(bytes:Buffer):Request {return decode(bytes,request,"");}
 export function encodeReceipt(r:WireReceipt):Buffer {return encode(receipt(r),"\n");}
 export function parseReceipt(bytes:Buffer):WireReceipt {return decode(bytes,receipt,"\n");}
-export function jobArgv(node:string,entry:string,q:Request):readonly string[] {
-  check(path(node) && path(entry));
-  request(q);
-  return [node,entry,"roam","deploy-job","--role",q.role,"--run",q.run,"--action",q.action];
+export function jobArgv(node:string,entry:string,q:Request,root:string):readonly string[] {
+  check(path(node) && path(entry) && path(root));
+  const requestSha256 = createHash("sha256").update(encodeRequest(q)).digest("hex");
+  return [node,entry,"roam","deploy-job","--role",q.role,"--run",q.run,"--action",q.action,"--root",root,"--request",requestSha256];
 }
 export function artifactPath(site:Site,run:string,action:Digest,name:string):string {
   check(path(site.runDir) && uuid(run) && digest(action) && filename(name));

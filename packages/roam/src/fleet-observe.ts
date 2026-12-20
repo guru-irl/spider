@@ -1,7 +1,7 @@
-import { strictFleetJson, isPhase } from "./deploy-wire";
-import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { strictFleetJson, isPhase, canonicalJson, encodeRequest, parseRequest, type Request } from "./deploy-wire";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, fsyncSync, mkdirSync, readdirSync, writeFileSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { isMachineId } from "./machine-id";
 
@@ -22,12 +22,14 @@ function parse(bytes: Buffer): unknown {
   try { return strictFleetJson(bytes); }
   catch { return fail("evidence-conflict"); }
 }
-function directory(path: string): void {
+function directory(path: string) {
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(path) !== path ||
       (process.getuid && stat.uid !== process.getuid()) || (stat.mode & 0o7777) !== 0o700) fail("evidence-conflict");
+  return stat;
 }
-function readFile(path: string, maximum: number): {bytes: Buffer; at: number} {
+export function privateBytes(path: string, maximum: number): Buffer {
+  const parent = directory(dirname(path));
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const s = fstatSync(fd);
@@ -36,42 +38,28 @@ function readFile(path: string, maximum: number): {bytes: Buffer; at: number} {
     const buf = Buffer.alloc(s.size + 1); let pos = 0;
     while (pos < buf.length) { const n = readSync(fd, buf, pos, buf.length - pos, pos); if (!n) break; pos += n; }
     const end = fstatSync(fd);
-    if (pos !== s.size || end.size !== s.size || end.mtimeMs !== s.mtimeMs || end.ctimeMs !== s.ctimeMs) fail("evidence-conflict");
-    return { bytes: buf.subarray(0, pos), at: Math.floor(s.mtimeMs) };
+    const named = lstatSync(path), after = directory(dirname(path));
+    if (parent.dev !== after.dev || parent.ino !== after.ino || named.dev !== end.dev || named.ino !== end.ino || end.nlink !== 1 || pos !== s.size || end.size !== s.size || end.mtimeMs !== s.mtimeMs || end.ctimeMs !== s.ctimeMs) fail("evidence-conflict");
+    return buf.subarray(0, pos);
   } finally { closeSync(fd); }
 }
 function reason(error: unknown): never {
   if (error instanceof Error && ["observation-missing", "evidence-conflict", "stale"].includes(error.message)) throw error;
   if (obj(error) && error.code === "ENOENT") fail("observation-missing");
-  if (obj(error) && ["ELOOP", "ENOTDIR"].includes(error.code as string)) fail("evidence-conflict");
+  if (obj(error) && ["ELOOP", "ENOTDIR"].includes(error.code as string) || error instanceof Error && error.message === "invalid-input") fail("evidence-conflict");
   fail("unavailable");
 }
 
-/** The detached controller must publish the pin before starting the capture job. */
+/** Resolve only the latest independently pinned job. */
 export function managedReadback(directoryPath: string): ManagedReadback {
   return { async read(target, id, intentAt) {
     try {
       if (!isAbsolute(directoryPath) || resolve(directoryPath) !== directoryPath || !isMachineId(target) || !digest(id) || !integer(intentAt)) fail("evidence-conflict");
-      const observations = join(directoryPath, "observations");
-      directory(directoryPath); directory(observations);
-      const specBytes = readFile(join(directoryPath, "spec.json"), 1024 * 1024).bytes;
-      const spec = parse(specBytes);
-      if (!obj(spec) || spec.version !== 2 || !uuid(spec.run) || !digest(spec.releaseSha256) ||
-          !Array.isArray(spec.machines) || !spec.machines.every(isMachineId) ||
-          new Set(spec.machines).size !== spec.machines.length || !spec.machines.includes(target)) fail("evidence-conflict");
-      const pin = parse(readFile(join(observations, `${id}.pin.json`), 16384).bytes);
-      if (!shape(pin, ["version", "run", "action", "target", "job", "intentAt"]) || pin.version !== 1 ||
-          pin.run !== spec.run || pin.action !== id || pin.target !== target || pin.intentAt !== intentAt || !text(pin.job)) fail("evidence-conflict");
-      const capture = readFile(join(observations, `${id}.capture`), 1024 * 1024);
-      if (capture.at < intentAt) fail("stale");
-      const captured = parse(capture.bytes);
-      if (!obj(captured) || captured.run !== spec.run) fail("evidence-conflict");
-      return { job: pin.job as string, bytes: capture.bytes, sha256: hash(capture.bytes),
-        spec: { sha256: hash(specBytes), releaseSha256: spec.releaseSha256, roster: spec.machines as MachineId[] } };
+      return currentRead(directoryPath,id,target,intentAt);
     } catch (error) { return reason(error); }
   } };
 }
-const fields = ["releaseSha256", "settingsSha256", "filesSha256", "shimSha256", "pointerSha256", "launchSha256"];
+const fields = ["releaseSha256", "settingsSha256", "filesSha256", "shimSha256", "pointerSha256", "launchSha256", "archiveSha256", "workerSha256", "rosterSha256", "selectionSha256"];
 function validOwner(x: unknown): boolean { return x === null || (shape(x, ["pid", "birth"]) && integer(x.pid) && x.pid > 0 && text(x.birth)); }
 function validHome(x: unknown, machines: readonly MachineId[]): boolean {
   return shape(x, ["sessionId", "machine", "epoch", "owner", "role", "build"]) && text(x.sessionId) &&
@@ -85,7 +73,7 @@ export function validJob(x: unknown): x is import("./maintenance-jobs").Job {
     (x.active === false ? x.pid === null && x.birth === null : x.active === true && integer(x.pid) && x.pid > 0 && text(x.birth));
 }
 function facts(input: unknown, spec: {sha256: string; roster: readonly MachineId[]}): Record<string, unknown> {
-  if (!shape(input, ["run", "step", "revision"], [...fields, "native", "health", "censusAt", "homes", "jobs", "retain"]) ||
+  if (!shape(input, ["run", "step", "revision"], [...fields, "native", "health", "censusAt", "homes", "jobs", "generation", "compatible", "quiet", "restored"]) ||
       !uuid(input.run) || !isPhase(input.step) || !integer(input.revision)) fail("evidence-conflict");
   for (const field of fields) if (Object.hasOwn(input, field) && !digest(input[field])) fail("evidence-conflict");
   if (Object.hasOwn(input, "native") && (!shape(input.native, ["ok", "launchSha256"]) || typeof input.native.ok !== "boolean" || !digest(input.native.launchSha256))) fail("evidence-conflict");
@@ -94,11 +82,9 @@ function facts(input: unknown, spec: {sha256: string; roster: readonly MachineId
   if (Object.hasOwn(input, "censusAt") && !integer(input.censusAt)) fail("evidence-conflict");
   if (Object.hasOwn(input, "homes") && (!Array.isArray(input.homes) || !input.homes.every(x => validHome(x, spec.roster)))) fail("evidence-conflict");
   if (Object.hasOwn(input, "jobs") && (!Array.isArray(input.jobs) || !input.jobs.every(validJob))) fail("evidence-conflict");
-  if (Object.hasOwn(input, "retain") && (!shape(input.retain, ["sessionId", "pid", "birth", "authoritySha256"]) || !text(input.retain.sessionId) || !integer(input.retain.pid) || input.retain.pid === 0 || !text(input.retain.birth) || !digest(input.retain.authoritySha256))) fail("evidence-conflict");
+  if (Object.hasOwn(input,"generation") && !integer(input.generation)) fail("evidence-conflict");
+  for (const k of ["compatible","quiet","restored"]) if (Object.hasOwn(input,k) && typeof input[k] !== "boolean") fail("evidence-conflict");
   return { ...input, specSha256: spec.sha256 };
-}
-function canonical(value: unknown): string {
-  return JSON.stringify(value, (_key, item) => obj(item) ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 }
 export async function observeAction(target: MachineId, action: string, intentAt: number, source: ManagedReadback): Promise<Observation> {
   try {
@@ -108,9 +94,119 @@ export async function observeAction(target: MachineId, action: string, intentAt:
     if (!spec || !digest(spec.sha256) || !digest(spec.releaseSha256) || !Array.isArray(spec.roster) ||
         !spec.roster.every(isMachineId) || new Set(spec.roster).size !== spec.roster.length || !spec.roster.includes(target) || !text(result.job) ||
         !Buffer.isBuffer(result.bytes) || result.bytes.length > 1024 * 1024 || !digest(result.sha256) || hash(result.bytes) !== result.sha256) fail("evidence-conflict");
-    const at = Date.now();
+    const at = "received" in result ? result.received : Date.now();
     if (!integer(at) || at < intentAt) fail("stale");
     const normalized = facts(parse(result.bytes), spec);
-    return { target, action, at, job: result.job, facts: normalized, digest: hash(canonical(normalized) + "\n") };
+    return { target, action, at, job: result.job, facts: normalized, digest: hash(canonicalJson(normalized) + "\n") };
   } catch (error) { return reason(error); }
+}
+
+
+function syncDirectory(path:string) {
+  const fd = openSync(path,constants.O_DIRECTORY|constants.O_RDONLY|constants.O_NOFOLLOW);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+export function privateDirectory(path:string,exclusive=false):void {
+  directory(dirname(path));
+  if (exclusive || !lstatSync(path,{throwIfNoEntry:false})) mkdirSync(path,{mode:0o700});
+  directory(path);
+  syncDirectory(dirname(path));
+}
+export function publishEvidence(path:string,bytes:Buffer):void {
+  const parent = directory(dirname(path));
+  const fd = openSync(path,constants.O_WRONLY|constants.O_EXCL|constants.O_CREAT|constants.O_NOFOLLOW,0o600);
+  try {
+    writeFileSync(fd,bytes); fsyncSync(fd);
+    const st = fstatSync(fd), named = lstatSync(path), after = directory(dirname(path));
+    if (parent.dev !== after.dev || parent.ino !== after.ino || st.dev !== named.dev || st.ino !== named.ino ||
+        !privateBytes(path,bytes.length).equals(bytes)) fail("evidence-conflict");
+    syncDirectory(dirname(path));
+  } finally { closeSync(fd); }
+}
+
+// The ordinal, not a file timestamp, invalidates every earlier attempt, even
+// if the newest process never returns. Never reuse a partial publication.
+function attempts(dir:string,id:string) {
+  if (!digest(id)) fail("evidence-conflict");
+  const path = join(dir,"observations",id);
+  directory(dir); directory(dirname(path)); directory(path);
+  const count = readdirSync(path).filter(n=>/^\d+\.pin$/.test(n)).length;
+  return {path,count};
+}
+export async function pinReadback(dir:string,q:Request):Promise<string> {
+  const requested = Date.now();
+  parseRequest(encodeRequest(q));
+  if (q.role !== "act" || requested < q.intentAt || hash(privateBytes(join(dir,"spec.json"),1048576)) !== q.specSha256) fail("evidence-conflict");
+  privateDirectory(join(dir,"observations"));
+  privateDirectory(join(dir,"observations",q.action));
+  const {path,count} = attempts(dir,q.action), nonce = randomUUID();
+  publishEvidence(join(path,`${count+1}.pin`),Buffer.from(canonicalJson({q,requested,nonce})));
+  return nonce;
+}
+function pin(dir:string,id:string) {
+  const {path,count} = attempts(dir,id);
+  if (!count) fail("observation-missing");
+  const saved = parse(privateBytes(join(path,`${count}.pin`),131072));
+  if (!shape(saved,["q","requested","nonce"]) || !integer(saved.requested) || !uuid(saved.nonce)) fail("evidence-conflict");
+  let q:Request;
+  try { q = parseRequest(Buffer.from(canonicalJson(saved.q))); } catch { return fail("evidence-conflict"); }
+  if (lstatSync(join(path,`${saved.nonce}.absent`),{throwIfNoEntry:false})) fail("observation-missing");
+  if (q.action !== id || q.role !== "act" || q.nonce === saved.nonce || saved.requested < q.intentAt) fail("evidence-conflict");
+  return {q,path,nonce:saved.nonce,requested:saved.requested};
+}
+function decodeCapture(bytes:Buffer,p:ReturnType<typeof pin>,received:number) {
+  if (bytes.length > 1048576 || !integer(received) || received < p.requested || received > Date.now() || Date.now()-p.requested > 120000) fail("stale");
+  const value = parse(bytes);
+  if (!shape(value,["request","boot","facts"]) || !text(value.boot) || !obj(value.facts) || !bytes.equals(Buffer.from(canonicalJson(value))) ||
+      canonicalJson(value.request) !== encodeRequest({...p.q,role:"observe",nonce:p.nonce}).toString() ||
+      value.facts.run !== p.q.run || value.facts.revision !== p.q.revision || value.facts.step !== p.q.step) fail("evidence-conflict");
+  const data = {...value.facts};
+  // A remote census supplies its age at sampling, never a foreign wall clock.
+  if (Object.hasOwn(data,"censusAt")) fail("evidence-conflict");
+  if (Object.hasOwn(data,"censusAgeMs")) {
+    if (!integer(data.censusAgeMs) || data.censusAgeMs > 120000) fail("stale");
+    data.censusAt = p.requested; delete data.censusAgeMs;
+  }
+  return {boot:value.boot,data};
+}
+function currentRead(dir:string,id:string,target:MachineId,intentAt:number) {
+  const p = pin(dir,id), q = p.q;
+  const specBytes = privateBytes(join(dir,"spec.json"),1048576), spec = parse(specBytes);
+  if (q.target !== target || q.intentAt !== intentAt || hash(specBytes) !== q.specSha256 || !obj(spec) || spec.version !== 2 || spec.run !== q.run || spec.runtimeSha256 !== q.workerSha256 ||
+      !digest(spec.releaseSha256) || !Array.isArray(spec.machines) || !spec.machines.includes(target) || !spec.machines.every(isMachineId)) fail("evidence-conflict");
+  const raw = privateBytes(join(p.path,`${p.nonce}.capture`),1048576);
+  const end = parse(privateBytes(join(p.path,`${p.nonce}.end`),1024));
+  if (!shape(end,["received","sha256"]) || !integer(end.received) || end.sha256 !== hash(raw)) fail("evidence-conflict");
+  const {boot,data} = decodeCapture(raw,p,end.received), bytes = Buffer.from(canonicalJson(data));
+  return {job:p.nonce,bytes,sha256:hash(bytes),received:end.received,boot,q,
+    spec:{sha256:q.specSha256,releaseSha256:spec.releaseSha256,roster:spec.machines}};
+}
+export function matchesReadback(dir:string,q:Request,observation:Observation,boot:string):boolean {
+  const r = currentRead(dir,q.action,q.target,q.intentAt);
+  return r.boot === boot && r.job === observation.job && r.received === observation.at && encodeRequest(q).equals(encodeRequest(r.q)) &&
+    canonicalJson(facts(parse(r.bytes),r.spec)) === canonicalJson(observation.facts);
+}
+export async function captureReadback(dir:string,q:Request,nonce:string,bytes:Buffer):Promise<Observation> {
+  const p = pin(dir,q.action), received = Date.now();
+  if (nonce !== p.nonce || !encodeRequest(p.q).equals(encodeRequest(q))) fail("evidence-conflict");
+  decodeCapture(bytes,p,received);
+  publishEvidence(join(p.path,`${nonce}.capture`),bytes);
+  publishEvidence(join(p.path,`${nonce}.end`),Buffer.from(canonicalJson({received,sha256:hash(bytes)})));
+  const observed = await observeAction(q.target,q.action,q.intentAt,managedReadback(dir));
+  if (observed.job !== nonce) fail("evidence-conflict");
+  return observed;
+}
+
+/** Recheck a detached observation without publishing another request. */
+export function pendingReadback(dir:string,q:Request):string|null {
+  if (!digest(q.action)) fail("evidence-conflict");
+  if (!lstatSync(join(dir,"observations",q.action),{throwIfNoEntry:false})) return null;
+  let p:ReturnType<typeof pin>;
+  try { p = pin(dir,q.action); } catch (error) {
+    if (error instanceof Error && error.message === "observation-missing") return null;
+    throw error;
+  }
+  if (!encodeRequest(p.q).equals(encodeRequest(q))) fail("evidence-conflict");
+  return Date.now() >= p.requested && Date.now()-p.requested <= 120000 &&
+    !lstatSync(join(p.path,`${p.nonce}.capture`),{throwIfNoEntry:false}) ? p.nonce : null;
 }

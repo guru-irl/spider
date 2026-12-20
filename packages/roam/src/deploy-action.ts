@@ -1,0 +1,305 @@
+import {createHash,randomUUID} from "node:crypto";
+import {spawn} from "node:child_process";
+import {open} from "node:fs/promises";
+import {constants,readdirSync,lstatSync,realpathSync} from "node:fs";
+import {dirname,join} from "node:path";
+import {localBootId} from "@spider/herdr/sessions/id-lock";
+import {processStartIdentity} from "@spider/herdr/jobs/handoff";
+import {deployEnv} from "./deploy-owner";
+import {readAdmission} from "./deploy-admission";
+import {jobArgv,type Check,artifactPath,canonicalJson,encodeRequest,parseRequest,encodeReceipt,parseReceipt,strictFleetJson,jobExit,type WireReceipt,type JobState} from "./deploy-wire";
+import {privateBytes,privateDirectory,publishEvidence,pinReadback,pendingReadback,captureReadback} from "./fleet-observe";
+import {verifyReceipt,effectDigest,type Receipt} from "./fleet-evidence";
+import type {DeployRoute} from "./deploy-route";
+import type {Site,Stage,VerifyStage,Request,Artifact,Provider} from "./deploy-wire";
+import type {FleetRun,FleetEvent} from "./fleet-record";
+export type LocalJobs = Pick<DeployRoute,"startJob"|"readReceipt">;
+export type SettleContext = {site:Site; stage:Stage; verify:VerifyStage; local:LocalJobs|null};
+
+const limit = 1048576;
+const hash = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
+const json = (value:unknown) => Buffer.from(canonicalJson(value));
+const slot = (q:Request) => q.role === "act" ? "act" : `observe-${q.nonce.replaceAll("-","")}`;
+function path(site:Site,q:Request,name:string) { return artifactPath(site,q.run,q.action,slot(q),name); }
+function checked(file:string,ref:Artifact) {
+  const bytes = privateBytes(file,limit);
+  if (bytes.length !== ref.bytes || hash(bytes) !== ref.sha256) throw Error("evidence-conflict");
+  return bytes;
+}
+function save(file:string,value:unknown) {
+  const bytes = json(value);
+  if (bytes.length > limit) throw Error("invalid-input");
+  publishEvidence(file,bytes);
+}
+function started(site:Site,q:Request) {
+  const owner = strictFleetJson(privateBytes(path(site,q,"started.json"),4096)) as {pid:number;birth:string};
+  if (!owner || Object.keys(owner).sort().join() !== "birth,pid" || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 ||
+      typeof owner.birth !== "string" || !owner.birth) throw Error("owner-drift");
+  return owner;
+}
+function instruction(site:Site,q:Request) {
+  if (site.machine !== q.target || q.input.name !== "spec.json" || q.specSha256 !== q.input.sha256 ||
+      !privateBytes(path(site,q,"request.json"),65536).equals(encodeRequest(q))) throw Error("invalid-input");
+  const spec = strictFleetJson(checked(artifactPath(site,q.run,q.action,"in",q.input.name),q.input)) as FleetRun["spec"];
+  if (spec.version !== 2 || spec.run !== q.run || !spec.machines.includes(q.target) || spec.runtimeSha256 !== q.workerSha256 ||
+      (spec.hub === q.target) !== (site.role === "hub")) throw Error("invalid-input");
+}
+async function fence(site:Site,q:Request) {
+  const state = await readAdmission(site.root);
+  if (state.state !== "valid") throw Error("not-authorized");
+  const modes:Record<Request["step"],readonly string[]> = {
+    preflight:["normal"],stage:["normal"],pause:["normal"],stop:["closed"],install:["closed"],verify:["closed"],
+    resume:["closed"],health:["services"],restart:["services","roster"],adoption:["roster"],finish:["services","roster"],
+  };
+  if (!modes[q.step].includes(state.mode) || state.mode !== "normal" && state.run !== q.run) throw Error("not-authorized");
+  return state;
+}
+/** The worker authenticates the grant and exclusively creates started.json first. */
+export async function execute(site:Site,q:Request,p:Provider):Promise<Artifact> {
+  q = parseRequest(encodeRequest(q)); site = {...site};
+  const owner = started(site,q), boot = await localBootId();
+  if (!boot || owner.pid !== process.pid || owner.birth !== processStartIdentity(process.pid)) throw Error("owner-drift");
+  instruction(site,q);
+  if (q.role === "observe") {
+    const act = parseRequest(privateBytes(artifactPath(site,q.run,q.action,"act","request.json"),65536));
+    if (act.role !== "act" || act.nonce === q.nonce || !encodeRequest({...act,role:"observe",nonce:q.nonce}).equals(encodeRequest(q))) throw Error("invalid-input");
+    const writer = started(site,act);
+    if (writer.pid === owner.pid && writer.birth === owner.birth) throw Error("owner-drift");
+    const began = Date.now();
+    const result = await p.observe({...site},structuredClone(q),q.nonce);
+    if (result.job !== q.nonce || result.target !== q.target || result.action !== q.action) throw Error("evidence-conflict");
+    const {specSha256,censusAt,...sample} = result.facts;
+    const facts:Record<string,unknown> = {...sample};
+    if (specSha256 !== undefined && specSha256 !== q.specSha256 || Object.hasOwn(facts,"censusAgeMs")) throw Error("evidence-conflict");
+    if (censusAt !== undefined) {
+      const now = Date.now();
+      if (typeof censusAt !== "number" || !Number.isSafeInteger(censusAt) || censusAt < began || censusAt > now || now-censusAt > 120000) throw Error("stale");
+      facts.censusAgeMs = now-censusAt;
+    }
+    const bytes = json({request:q,boot,facts}), name = "observation.json";
+    if (bytes.length > limit) throw Error("evidence-conflict");
+    publishEvidence(path(site,q,name),bytes);
+    return {name,bytes:bytes.length,sha256:hash(bytes)};
+  }
+  if (lstatSync(join(site.runDir,q.run,`${q.action}.revoked`),{throwIfNoEntry:false})) throw Error("not-authorized");
+  const admission = await fence(site,q);
+  save(path(site,q,"prepared.json"),{request:q,owner,boot,admission});
+  if (canonicalJson(await fence(site,q)) !== canonicalJson(admission)) throw Error("not-authorized");
+  instruction(site,q);
+  const claim = await p.act({...site},structuredClone(q));
+  for (const name of readdirSync(dirname(path(site,q,"prepared.json")))) {
+    if (/^step-[0-9]+\.json$/.test(name)) {
+      const step = privateBytes(path(site,q,name),4096);
+      if (!privateBytes(path(site,q,name.replace("step-","done-")),1024).equals(json({step:hash(step)}))) throw Error("unknown-effect");
+    }
+  }
+  if (claim.name !== "claim.json") throw Error("evidence-conflict");
+  const bytes = checked(path(site,q,claim.name),claim);
+  const facts = strictFleetJson(bytes) as Record<string,unknown>;
+  if (facts.run !== q.run || facts.step !== q.step || facts.revision !== q.revision || facts.specSha256 !== q.specSha256 ||
+      effectDigest(facts) !== claim.sha256) throw Error("evidence-conflict");
+  save(path(site,q,"result.json"),{claim,owner,boot});
+  return claim;
+}
+function bound(q:Request,value:WireReceipt) {
+  const r = parseReceipt(encodeReceipt(value));
+  if (r.run !== q.run || r.action !== q.action || r.role !== q.role || r.machine !== q.target || r.nonce !== q.nonce ||
+      r.workerSha256 !== q.workerSha256) throw Error("receipt-invalid");
+  return r;
+}
+async function artifact(dir:string,route:DeployRoute|null,site:Site,q:Request,r:WireReceipt,name:string) {
+  const ref = r.artifacts.find(a=>a.name === name);
+  if (!ref || ref.bytes > limit) throw Error("receipt-invalid");
+  if (!route) return checked(path(site,q,name),ref);
+  const file = join(dir,`${randomUUID()}.download`);
+  await route.transfer("get",q.run,q.action,slot(q),ref,file,limit);
+  return checked(file,ref);
+}
+function checkGrant(run:FleetRun,q:Request,ctx:SettleContext) {
+  const entry = run.targets.find(t=>t.target === q.target)?.history.at(-1);
+  if (!entry || entry.result && entry.result.kind !== "observe" || entry.intent.action !== q.action || entry.intent.step !== q.step ||
+      entry.intent.session !== q.session || entry.revision !== q.revision || entry.ordinal !== q.ordinal || entry.intentAt !== q.intentAt ||
+      entry.nonce !== q.nonce || q.role !== "act" || q.parent !== run.spec.run || q.run !== run.spec.run || q.specSha256 !== run.specSha256 ||
+      q.workerSha256 !== run.spec.runtimeSha256 || q.input.name !== "spec.json" || q.input.sha256 !== run.specSha256 || q.input.bytes !== json(run.spec).length ||
+      ctx.site.machine !== q.target || (ctx.site.role === "hub") !== (q.target === run.spec.hub) || ctx.stage.workerSha256 !== q.workerSha256 ||
+      ctx.stage.archiveSha256 !== run.spec.archiveSha256 || ctx.stage.manifest.from.run !== q.run || !checked(join(run.directory,"spec.json"),q.input).equals(json(run.spec))) throw Error("invalid-input");
+  return entry;
+}
+
+/** Only the original act can be queried here. Never send it, even on timeout. */
+export async function settle(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext):Promise<FleetEvent> {
+  q = parseRequest(encodeRequest(q));
+  const entry = checkGrant(run,q,ctx), site = {...ctx.site}, jobs = route ?? ctx.local;
+  const pending: FleetEvent = {...entry.intent,kind:"observe",reason:"unknown-effect"};
+  if (!jobs || (route === null) !== (site.role === "hub")) return {...entry.intent,kind:"hold",reason:"unavailable"};
+  try {
+    const revoked = join(run.directory,`${q.action}.revoked`);
+    const act = await jobs.readReceipt(site,q,"act");
+    if (act.state !== "absent" && lstatSync(revoked,{throwIfNoEntry:false})) return {...entry.intent,kind:"hold",reason:"evidence-conflict"};
+    if (act.state === "absent" && !entry.result) {
+      // Only the single run owner may retire an unpublished instruction.
+      if (!lstatSync(revoked,{throwIfNoEntry:false})) publishEvidence(revoked,encodeRequest(q));
+      if (privateBytes(revoked,65536).equals(encodeRequest(q)) && (await jobs.readReceipt(site,q,"act")).state === "absent")
+        return {...entry.intent,kind:"unpublished"};
+      return pending;
+    }
+    if (act.state !== "receipt" || !privateBytes(join(run.directory,"outbox",`${q.action}.json`),65536).equals(encodeRequest(q))) return pending;
+    const claim = bound(q,act.receipt);
+    if (claim.outcome === "unknown") return pending;
+    const inbox = join(run.directory,"inbox"); privateDirectory(inbox);
+    const outcome = join(inbox,`${q.action}.outcome`), digest = hash(encodeReceipt(claim));
+    if (!lstatSync(outcome,{throwIfNoEntry:false})) save(outcome,{at:Date.now(),digest});
+    const saved = strictFleetJson(privateBytes(outcome,1024)) as {at:number;digest:string};
+    if (saved.digest !== digest || !Number.isSafeInteger(saved.at) || saved.at < entry.intentAt || saved.at > Date.now()) throw Error("evidence-conflict");
+    if (claim.outcome === "failed") return {...entry.intent,kind:"failed",reason:"explicit-failure"};
+    if (!claim.effectSha256) return pending;
+    const prior = pendingReadback(run.directory,q);
+    const nonce = prior ?? await pinReadback(run.directory,q);
+    const read:Request = {...q,role:"observe",nonce};
+    if (!prior) await jobs.startJob(site,read,ctx.stage,ctx.verify);
+    const state = await jobs.readReceipt(site,read,slot(read));
+    if (state.state === "absent") save(join(run.directory,"observations",q.action,`${nonce}.absent`),{nonce});
+    if (state.state !== "receipt") return pending;
+    const reply = bound(read,state.receipt);
+    if (reply.outcome !== "success" || reply.boot !== claim.boot || reply.effectSha256 !== claim.effectSha256) throw Error("evidence-conflict");
+    const claimBytes = await artifact(inbox,route,site,q,claim,"claim.json");
+    if (hash(claimBytes) !== claim.effectSha256) throw Error("evidence-conflict");
+    const stable = strictFleetJson(claimBytes) as {homes?:FleetRun["spec"]["homes"]};
+    const bytes = await artifact(inbox,route,site,read,reply,"observation.json");
+    const observation = await captureReadback(run.directory,q,nonce,bytes);
+    const reference = `${q.target}.${q.action}.json`, file = join(inbox,reference);
+    const owner = q.session ? stable.homes?.find(h=>h.sessionId === q.session)?.owner ?? null : null;
+    const receipt:Receipt = {version:1,...entry.intent,run:q.run,revision:q.revision,at:saved.at,owner,reference,exit:jobExit.success,
+      digest:claim.effectSha256,nonce:q.nonce,workerSha256:q.workerSha256,boot:claim.boot};
+    if (!lstatSync(file,{throwIfNoEntry:false})) save(file,receipt);
+    if (!privateBytes(file,65536).equals(json(receipt))) throw Error("receipt-invalid");
+    save(join(inbox,`${nonce}.proof`),{claim:digest,read:hash(encodeReceipt(reply)),capture:hash(bytes),effect:claim.effectSha256,observation:observation.digest});
+    return verifyReceipt(run,{target:q.target,action:q.action,reference},observation);
+  } catch (e) {
+    if (e instanceof Error && ["receipt-invalid","evidence-conflict"].includes(e.message)) return {...entry.intent,kind:"hold",reason:"evidence-conflict"};
+    return pending;
+  }
+}
+
+const unknown = ():JobState => ({state:"unknown",reason:"pending"});
+const publishing = new Set<string>();
+function hubRequest(site:Site,q:Request) {
+  const request = parseRequest(encodeRequest(q));
+  if (site.role !== "hub" || site.machine !== request.target || site.runDir !== join(site.root,"roam/deploy/runs")) throw Error("invalid-input");
+  return request;
+}
+async function checkNode(node:Stage["node"]) {
+  const before = lstatSync(node.path);
+  if (!before.isFile() || realpathSync(node.path) !== node.path || (before.mode & 0o022) || !(before.mode & 0o111) ||
+      before.uid !== 0 && before.uid !== process.getuid?.()) throw Error("stage-unverified");
+  const h = createHash("sha256");
+  const handle = await open(node.path,constants.O_RDONLY|constants.O_NOFOLLOW);
+  try {
+    const opened = await handle.stat();
+    if (opened.dev !== before.dev || opened.ino !== before.ino) throw Error("stage-unverified");
+    for await (const chunk of handle.createReadStream({autoClose:false})) h.update(chunk);
+  } finally { await handle.close(); }
+  const after = lstatSync(node.path);
+  if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeMs !== after.ctimeMs ||
+      realpathSync(node.path) !== node.path || h.digest("hex") !== node.sha256) throw Error("stage-unverified");
+}
+function launch(site:Site,q:Request,stage:Stage) {
+  const env = Object.entries(deployEnv(site)).map(([key,value])=>`${key}=${value}`);
+  const entry = join(site.root,"roam/deploy/staged",stage.archiveSha256,"package/dist/roam/cli.mjs");
+  const args = jobArgv(stage.node.path,entry,q,site.root,slot(q));
+  const child = spawn("/usr/bin/env",["-i",...env,...args],{cwd:dirname(path(site,q,"request.json")),env:{},detached:true,stdio:["ignore","pipe","pipe"]});
+  const stdout = createHash("sha256");
+  let size = 0, error = false;
+  child.stdout.on("data",(bytes:Buffer)=>{
+    size += bytes.length;
+    if (size <= 65536) stdout.update(bytes);
+  });
+  child.stderr.resume();
+  const failed = () => { error = true; };
+  child.on("error",failed); child.stdout.on("error",failed); child.stderr.on("error",failed);
+  child.once("close",(exit,signal)=>{
+    try {
+      const digest = !error && !signal && size <= 65536 ? stdout.digest("hex") : null;
+      save(path(site,q,"exit.json"),{pid:child.pid ?? null,exit,digest});
+    } catch { /* Missing exit evidence stays unknown. */ }
+  });
+  child.unref();
+}
+
+/** Local verification uses local files, not a fabricated remote peer. */
+export function localJobs(verifyLocal:(site:Site,stage:Stage)=>Promise<Check>):LocalJobs {
+  return {
+    async startJob(site,q,stage) {
+      let held:string|undefined;
+      try {
+        site = {...site}; q = hubRequest(site,q); stage = structuredClone(stage);
+        const file = path(site,q,"request.json"), dir = dirname(file);
+        if (publishing.has(file) || !/^[0-9a-f]{64}$/.test(stage.archiveSha256) || stage.workerSha256 !== q.workerSha256) return unknown();
+        publishing.add(file); held = file;
+        privateDirectory(dirname(dir)); privateDirectory(dir,true);
+        const bytes = encodeRequest(q);
+        publishEvidence(file,bytes);
+        if (!(await verifyLocal({...site},structuredClone(stage))).ok) return unknown();
+        await checkNode(stage.node);
+        if (!privateBytes(path(site,q,"request.json"),65536).equals(bytes) ||
+            lstatSync(join(site.runDir,q.run,`${q.action}.revoked`),{throwIfNoEntry:false})) return unknown();
+        launch(site,q,stage);
+      } catch { return unknown(); }
+      finally { if (held) publishing.delete(held); }
+      return unknown();
+    },
+    async readReceipt(site,q,expectedSlot) {
+      try {
+        site = {...site}; q = hubRequest(site,q);
+        const file = path(site,q,"request.json");
+        if (expectedSlot !== slot(q) || publishing.has(file)) return unknown();
+        if (!lstatSync(file,{throwIfNoEntry:false})) return {state:"absent"};
+        const bytes = privateBytes(file,65536);
+        try { parseRequest(bytes); } catch { return {state:"absent"}; }
+        if (!bytes.equals(encodeRequest(q))) return unknown();
+        const owner = started(site,q);
+        if (!lstatSync(path(site,q,"exit.json"),{throwIfNoEntry:false})) {
+          return processStartIdentity(owner.pid) === owner.birth ? {state:"in-flight",started:owner} : unknown();
+        }
+        const exit = strictFleetJson(privateBytes(path(site,q,"exit.json"),1024)) as {pid:number;exit:number;digest:string};
+        const raw = privateBytes(path(site,q,"receipt.json"),65536), receipt = bound(q,parseReceipt(raw));
+        if (exit.pid !== owner.pid || exit.exit !== jobExit[receipt.outcome] || exit.digest !== hash(raw) || receipt.outcome === "unknown" ||
+            receipt.boot !== await localBootId()) return unknown();
+        return {state:"receipt",receipt};
+      } catch { return unknown(); }
+    },
+  };
+}
+
+/** WireReceipt.effectSha256 covers the stable facts, not capture metadata. */
+export function jobEffect(site:Site,q:Request,ref:Artifact):string {
+  if (ref.name !== (q.role === "act" ? "claim.json" : "observation.json")) throw Error("invalid-input");
+  const bytes = checked(path(site,q,ref.name),ref);
+  if (q.role === "act") return ref.sha256;
+  const capture = strictFleetJson(bytes) as {request:Request;facts:Record<string,unknown>};
+  if (!encodeRequest(capture.request).equals(encodeRequest(q))) throw Error("evidence-conflict");
+  const {censusAgeMs,...facts} = capture.facts;
+  return effectDigest({...facts,specSha256:q.specSha256});
+}
+
+/** Providers call this before each file, permit or manager change. An
+ * interrupted step has no completion record and cannot be replayed. */
+export async function journalStep<T>(site:Site,q:Request,ordinal:number,expectedSha256:string,work:()=>Promise<T>):Promise<T> {
+  q = parseRequest(encodeRequest(q)); site = {...site};
+  if (q.role !== "act" || !Number.isSafeInteger(ordinal) || ordinal < 0 || !/^[0-9a-f]{64}$/.test(expectedSha256)) throw Error("invalid-input");
+  const owner = started(site,q), boot = await localBootId(), admission = await fence(site,q);
+  const prepared = privateBytes(path(site,q,"prepared.json"),131072);
+  if (!boot || owner.pid !== process.pid || owner.birth !== processStartIdentity(process.pid) ||
+      !prepared.equals(json({request:q,owner,boot,admission})) || lstatSync(path(site,q,"result.json"),{throwIfNoEntry:false})) throw Error("not-authorized");
+  if (ordinal > 0) {
+    const prior = privateBytes(path(site,q,`step-${ordinal-1}.json`),4096);
+    if (!privateBytes(path(site,q,`done-${ordinal-1}.json`),1024).equals(json({step:hash(prior)}))) throw Error("unknown-effect");
+  }
+  const intent = json({prepared:hash(prepared),ordinal,expectedSha256});
+  publishEvidence(path(site,q,`step-${ordinal}.json`),intent);
+  if (canonicalJson(await fence(site,q)) !== canonicalJson(admission)) throw Error("not-authorized");
+  instruction(site,q);
+  const result = await work();
+  save(path(site,q,`done-${ordinal}.json`),{step:hash(intent)});
+  return result;
+}

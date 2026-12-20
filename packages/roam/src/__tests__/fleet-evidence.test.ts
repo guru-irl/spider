@@ -2,10 +2,16 @@ import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, onTestFinished, test } from "vitest";
+import { vi, expect, onTestFinished, test } from "vitest";
+import { deployFakes } from "./deploy-fakes";
 import { verifyReceipt } from "../fleet-evidence.js";
 
-const target = "11111111-1111-4111-8111-111111111111";
+// These tests isolate comparison against an authenticated read. The action
+// tests exercise the real pin, capture, request, and receipt together.
+vi.mock("../fleet-observe.js",async importOriginal=>({
+  ...await importOriginal<typeof import("../fleet-observe.js")>(), matchesReadback:()=>true,
+}));
+const target = deployFakes().site.machine;
 const action = "2".repeat(64);
 const runId = "33333333-3333-4333-8333-333333333333";
 const digest = "a".repeat(64);
@@ -24,13 +30,19 @@ function fixture(step = "install") {
   mkdirSync(join(directory, "inbox"), { mode: 0o700 });
   const now = Date.now();
   const intent = { target, action, step };
-  const run: any = { directory, specSha256: other, spec: { version: 2, hub: target, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run: runId, readyAt: now - 2000, releaseSha256: digest, schema: 1, runtime: "node", build: "new", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } }, revision: 1, deadline: now + 598000, lastAt: now, targets: [{ target, history: [{ intent, intentAt: now - 1000, revision: 1, result: null }], next: "observe" }], next: ["observe"] };
+  const run: any = { directory, specSha256: other, spec: { version: 2, hub: target, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run: runId, readyAt: now - 2000, releaseSha256: digest, schema: 1, runtime: "node", build: "new", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } }, revision: 1, deadline: now + 598000, lastAt: now, targets: [{ target, history: [{ intent, intentAt: now - 1000, nonce:runId, ordinal:0, revision: 1, result: null }], next: "observe" }], next: ["observe"] };
   const reference = `${target}.${action}.json`;
   const input = { target, action, reference };
-  const receipt: any = { version: 1, run: runId, ...intent, revision: 1, at: now - 100, digest, owner: null, reference, exit: 0 };
-  const observed: any = { action, target, at: now - 50, job: "independent-job", digest, facts: { run: runId, step, revision: 1, specSha256: other, releaseSha256: digest, filesSha256: digest, launchSha256: digest, native: { ok: true, launchSha256: digest } } };
+  const receipt: any = { version: 1, boot:"boot-1",workerSha256:digest,nonce:runId,run: runId, ...intent, revision: 1, at: now - 100, digest, owner: null, reference, exit: 0 };
+  const observed: any = { action, target, at: now - 50, job: "independent-job", digest, facts: { generation:1,selectionSha256:digest,run: runId, step, revision: 1, specSha256: other, releaseSha256: digest, settingsSha256: digest, shimSha256: digest, pointerSha256: digest, filesSha256: digest, launchSha256: digest, native: { ok: true, launchSha256: digest } } };
   receipt.digest = observed.digest = hash(observed.facts);
   const write = () => {
+    const e = run.targets[0].history[0];
+    const q = {version:1,...e.intent,run:runId,parent:runId,ordinal:0,role:"act",verb:step,nonce:e.nonce,revision:1,intentAt:e.intentAt,
+      specSha256:other,workerSha256:digest,input:{name:"spec.json",sha256:other,bytes:Buffer.byteLength(canonical(run.spec))}};
+    const expected = {generation:1,selectionSha256:digest,filesSha256:digest,pointerSha256:digest,shimSha256:digest,launchSha256:digest};
+    const pin = join(directory,`${action}.expected`);
+    writeFileSync(`${pin}.new`,JSON.stringify({q,expected}),{flag:"wx",mode:0o600}); renameSync(`${pin}.new`,pin);
     const file = join(directory,"inbox",reference);
     writeFileSync(`${file}.new`,JSON.stringify(receipt),{flag:"wx",mode:0o600});
     renameSync(`${file}.new`,file);
@@ -47,7 +59,8 @@ test("only independent matching install evidence yields success", () => {
 });
 
 function reseal(f: ReturnType<typeof fixture>) {
-  f.receipt.digest = f.observed.digest = hash(f.observed.facts);
+  const {censusAt,...stable} = f.observed.facts;
+  f.receipt.digest = hash(stable); f.observed.digest = hash(f.observed.facts);
   f.write();
 }
 
@@ -123,11 +136,11 @@ test.each([
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason });
 });
 
-test("retention requires explicit authority and an already-current build", () => {
+test("retention is forbidden even with explicit authority and a current build", () => {
   const f = adoption(); f.run.spec.homes[0].build = "new";
   f.observed.facts.homes[0].owner = { pid: 10, birth: "old" }; f.receipt.owner = { pid: 10, birth: "old" };
   f.observed.facts.retain = { sessionId: "s1", pid: 10, birth: "old", authoritySha256: digest }; reseal(f);
-  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold" });
   f.observed.facts.retain.authoritySha256 = other; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
 });
@@ -176,13 +189,14 @@ test("receipt comparison rejects missing, extra, changed or unexpectedly active 
   }
 });
 
-test("verify needs a fresh matching census and clean structured health", () => {
+test("offline verification needs no live health; health checks run separately", () => {
   const f = fixture("verify");
   f.observed.facts.censusAt = f.observed.at; f.observed.facts.homes = [];
-  f.observed.facts.health = { doctor: "ok", status: "ok", sync: "ok" }; reseal(f);
+  reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
-  f.observed.facts.health.doctor = "warn"; reseal(f);
-  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "health-failed" });
+  const h = fixture("health");
+  h.observed.facts.health = {doctor:"warn",status:"ok",sync:"ok"}; reseal(h);
+  expect(verifyReceipt(h.run, h.input, h.observed)).toMatchObject({ kind: "hold", reason: "health-failed" });
 });
 
 test("verify requires absent owners, including for a session receipt", () => {
@@ -193,7 +207,7 @@ test("verify requires absent owners, including for a session receipt", () => {
   f.receipt.session = "s1"; f.receipt.owner = null;
   f.observed.facts.censusAt = f.observed.at;
   f.observed.facts.homes = [{ ...home, owner: null }];
-  f.observed.facts.health = { doctor: "ok", status: "ok", sync: "ok" }; reseal(f);
+  reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
   f.observed.facts.homes[0].owner = home.owner; f.receipt.owner = home.owner; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold" });
@@ -201,7 +215,7 @@ test("verify requires absent owners, including for a session receipt", () => {
 
 test("adoption accepts a new owner for a previously absent home", () => {
   const f = adoption();
-  f.run.spec.homes[0].owner = null;
+  f.run.spec.homes[0].owner = null; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
   f.observed.facts.homes[0].owner = null; f.receipt.owner = null; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
@@ -272,4 +286,47 @@ test("a restricted restore checks the original build only for affected sessions"
   expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"hold",reason:"build-mismatch"});
   f.observed.facts.homes[0].build = "old"; reseal(f);
   expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"success"});
+});
+
+test("a genuine claim cannot certify itself", () => {
+  const f = fixture();
+  expect(verifyReceipt(f.run,f.input,null).kind).toBe("observe");
+  delete f.observed.facts.shimSha256; reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).not.toBe("success");
+});
+
+test("a later census can confirm the same stable effect, never a different owner", () => {
+  const f = adoption();
+  f.observed.facts.censusAt++;
+  f.observed.digest = hash(f.observed.facts);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).toBe("success");
+  f.observed.facts.homes[0].owner.birth = "different";
+  f.observed.digest = hash(f.observed.facts);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).not.toBe("success");
+});
+
+test.each(["filesSha256","shimSha256","pointerSha256","generation"])("cannot replace a pinned %s with matching claim and observation",field=>{
+  const f = fixture(); f.observed.facts[field] = field === "generation" ? 2 : other; reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).toBe("hold");
+});
+
+test("rejects a replacement selection even when claim and census agree",()=>{
+  const f = adoption(); f.observed.facts.selectionSha256 = other; reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).toBe("hold");
+});
+
+test.each(["preflight","stage","pause","stop","install","verify","resume","health","restart","adoption","finish"])("%s needs its own facts",step=>{
+  const f = fixture(step);
+  f.observed.facts = {run:runId,step,revision:1,specSha256:other,settingsSha256:digest,generation:1}; reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).toBe("observe");
+});
+
+test("a future census cannot pass adoption",()=>{
+  const f = adoption(); f.observed.facts.censusAt += 300000; reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"hold",reason:"stale"});
+});
+
+test("rejects extra fields on an otherwise genuine receipt",()=>{
+  const f = fixture(); f.receipt.unrecognized = true; f.write();
+  expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"hold",reason:"receipt-invalid"});
 });

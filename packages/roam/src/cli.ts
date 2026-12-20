@@ -43,6 +43,7 @@ import { dispatchArtifactCommand, handleAgentOperation } from "./agent";
 import { openLocalCore, openLocalRuntime, readLocalIdentity } from "./runtime";
 import { listStoreKeys } from "./store-inventory";
 import { pruneMissingStores, StorePruneError } from "./store-prune";
+import { runSettleCli } from "./store-settle";
 import { createStorePort } from "./stores";
 import { loadHerdrConfig, startProductionHub } from "./production-hub";
 export { startProductionHub } from "./production-hub";
@@ -94,6 +95,7 @@ const HELP = `Usage: spider <command>
   spider roam forget <machine> --confirm "destroyed <machine UUID>"
   spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
   spider roam stores prune [--confirm]
+  spider roam stores settle --paths-file <file> --out <file> [--confirm <digest>]
   spider roam repo map <repo-key> <local-store>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
@@ -209,6 +211,7 @@ function setupPendingCause(error: unknown): { code: string } {
 }
 
 export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
+  if (argv[0] === "roam" && argv[1] === "stores" && argv[2] === "settle") return runSettleCli(argv.slice(3), io);
   if (options?.ledgerUpgrade && argv[0] === "control" && argv[1] === "migrate") return runLedgerUpgradeCli(argv.slice(2), io, options.ledgerUpgrade);
   if (argv[0] === "control" && argv[1] === "migrate" && argv[2] === "collect") {
     const use = "Use spider control migrate collect --cohort <name> --sources <file> --out <file> [--format 1|2].\n";

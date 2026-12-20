@@ -312,3 +312,8 @@ for (const fault of ["clock reversal","nonce reuse","changed seal","v1 spec","fi
   if (fault === "file mode") await chmod(file,0o644);
   await expect(openRun(dir)).rejects.toThrow("record-invalid");
 });
+
+test("rejects direction overrides in the pinned build", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  await expect(openRun(dir,{...spec,build:"build\u20661"})).rejects.toThrow("record-invalid");
+});

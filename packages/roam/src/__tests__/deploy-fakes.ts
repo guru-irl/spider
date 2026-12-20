@@ -39,9 +39,12 @@ export function deployFakes():DeployFakes {
       return {target:q.target,action:q.action,job:nonce,at:clock.now(),facts,digest:createHash("sha256").update(canonicalJson(facts)+"\n").digest("hex")};
     },
   };
+  const nonces = new Set<string>();
   async function send(input:Request,role:Request["role"]) {
     const q = parseRequest(encodeRequest(input));
     if (failure.offline || q.role !== role || site.machine !== q.target) throw Error("unavailable");
+    if (role === "observe" && nonces.has(q.nonce)) throw Error("nonce-reuse");
+    nonces.add(q.nonce);
     const artifacts:Artifact[] = [];
     let outcome = failure.outcome, effectSha256:string|undefined;
     if (outcome === "success") {

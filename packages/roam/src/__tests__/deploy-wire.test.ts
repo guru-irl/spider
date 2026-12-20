@@ -127,3 +127,25 @@ test("requires private artifact files and directories owned by the caller", ({on
   vi.spyOn(process,"getuid").mockReturnValue(uid+1);
   expect(resolve).toThrow();
 });
+
+test("canonical integers may be signed but lengths and times may not", () => {
+  expect(canonicalJson({delta:-3})).toBe('{"delta":-3}');
+  for (const number of [-0,1.5,Number.MIN_SAFE_INTEGER-1]) expect(() => canonicalJson(number)).toThrow();
+  expect(() => encodeRequest({...q,intentAt:-1})).toThrow();
+  expect(() => encodeReceipt({...r,artifacts:[{...input,bytes:-1}]})).toThrow();
+});
+
+test("rejects direction overrides in receipt text", () => {
+  expect(() => encodeReceipt({...r,boot:"boot\u202e1"})).toThrow();
+});
+
+test("the fake requires a fresh read nonce even after a lost act reply", async () => {
+  const f = deployFakes();
+  f.failure.drop = true;
+  await expect(f.route.start(q)).rejects.toThrow("missing-reply");
+  f.failure.drop = false;
+  await expect(f.route.inspect({...q,role:"observe"})).rejects.toThrow("nonce-reuse");
+  const read = {...q,role:"observe" as const,nonce:"00000000-0000-4000-8000-000000000004"};
+  await f.route.inspect(read);
+  await expect(f.route.inspect(read)).rejects.toThrow("nonce-reuse");
+});

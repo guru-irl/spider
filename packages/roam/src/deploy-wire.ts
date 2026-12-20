@@ -35,7 +35,7 @@ const limit = 65536;
 const uuid = (v:unknown):v is string => typeof v === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
 const digest = (v:unknown):v is Digest => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const uint = (v:unknown):v is number => Number.isSafeInteger(v) && !Object.is(v,-0) && (v as number) >= 0;
-const text = (v:unknown,max=256):v is string => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(v);
+const text = (v:unknown,max=256):v is string => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(v);
 const path = (v:unknown):v is string => text(v,4096) && isAbsolute(v) && resolve(v) === v;
 const filename = (v:unknown):v is string => typeof v === "string" && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(v);
 export const isPhase = (v:unknown):v is Phase => deployPhases.some(p => p === v);
@@ -66,7 +66,7 @@ export function canonicalJson(value:unknown):string {
   if (Array.isArray(value)) return `[${Array.from(value,canonicalJson).join(",")}]`;
   if (value && typeof value === "object") return `{${Object.keys(value).sort().map(k =>
     `${JSON.stringify(k)}:${canonicalJson((value as Record<string,unknown>)[k])}`).join(",")}}`;
-  check(value === null || typeof value === "boolean" || typeof value === "string" || uint(value));
+  check(value === null || typeof value === "boolean" || typeof value === "string" || (Number.isSafeInteger(value) && !Object.is(value,-0)));
   return JSON.stringify(value);
 }
 export function actionId(parent:string,machine:MachineId,verb:Verb,inputSha256:Digest,ordinal:number):Digest {

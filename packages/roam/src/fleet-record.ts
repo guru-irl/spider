@@ -44,7 +44,7 @@ const MAX_ATTEMPTS = 3;
 export const reasons = ["missing-reply","unknown-effect","explicit-failure","receipt-invalid","evidence-conflict","observation-missing","stale","owner-drift","build-mismatch","settings-mismatch","health-failed","busy","clock-uncertain","reservation-lost","incompatible","not-authorized","unavailable"] as const;
 const uuid = (x:unknown):x is string => typeof x === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
 const digest = (x:unknown):x is Digest => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
-const text = (x:unknown):x is string => typeof x === "string" && x.length > 0 && x.length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(x);
+const text = (x:unknown):x is string => typeof x === "string" && x.length > 0 && x.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(x);
 const uint = (x:unknown):x is number => Number.isSafeInteger(x) && !Object.is(x,-0) && (x as number) >= 0;
 const object = (x:unknown):x is Record<string,unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 const keys = (x:Record<string,unknown>,...names:string[]) => Object.keys(x).length === names.length && names.every(k => Object.hasOwn(x,k));

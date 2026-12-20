@@ -174,7 +174,7 @@ async function verify(d:Driver,p:RestorePorts,state:SiteState,final:boolean) {
 }
 
 type Restored = Sample & {finish:Pin; observation:Pin};
-type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[]};
+type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[];retirement?:'not-reversed'};
 const name = 'trial.json';
 
 function hubSite(root:string,machine:MachineId):Site {
@@ -301,7 +301,8 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
     restored.push({...s,observation});
   }
   await d.check();
-  return publish(d,{version:1,cut,from:states[0].prior.at,plan,restored});
+  return publish(d,{version:1,cut,from:states[0].prior.at,plan,restored,
+    ...(spec.version===3 && spec.retirement===1 ? {retirement:'not-reversed' as const} : {})});
 }
 
 // The driver supplies records reopened through B00d's authenticated cut reader.
@@ -325,6 +326,7 @@ export async function readTrialEvidence(root:string,approval:Approval,cut:Cut,bi
   check(trial.version===1 && trial.plan && previous.attempt!==cut.attempt && previous.window.end<=cut.window.start);
   equal(previous,{...cut,mode:'trial',scope:previous.scope,attempt:previous.attempt,approval:previous.approval,window:previous.window});
   const trialScope = parseScopeDocument(scope), applyScope = parseScopeDocument(requested);
+  if (Object.keys(trialScope.retire ?? {}).length) check(trial.retirement==='not-reversed');
   check(hash(encode(trialScope))===previous.scope && hash(encode(applyScope))===cut.scope);
   const {window:trialWindow,...before} = trialScope;
   const {window:applyWindow,...after} = applyScope;
@@ -354,8 +356,8 @@ function matches(pin:Pin,value:unknown,machine:string,run:string) {
   check(pin.ref.from.slot.startsWith('observe-') && pin.ref.artifact.bytes===data.length && pin.ref.artifact.sha256===hash(data));
 }
 function validateReceipt(trial:Receipt,original:Approval) {
-  keys(trial,'version cut from plan restored');
-  check(trial.version===1 && trial.cut.mode==='trial');
+  keys(trial,Object.hasOwn(trial,'retirement')?'version cut from plan restored retirement':'version cut from plan restored');
+  check(trial.version===1 && trial.cut.mode==='trial' && (trial.retirement===undefined || trial.retirement==='not-reversed'));
   const {cut,from:{run}} = trial;
   equal(trial.restored.map(s=>s.prior.machine).sort(),Object.keys(cut.old).sort());
   const rows:Session[] = [], used = new Set<string>();

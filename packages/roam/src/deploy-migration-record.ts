@@ -76,7 +76,7 @@ export function replayTrial(cut:Cut,events:readonly TrialEvent[]):TrialState {
   }
   return parseTrial({cut:trusted,firstApply:null,permits,plan,restored});
 }
-const allowed = new Set<DbVerb>(["db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]);
+const allowed = new Set<DbVerb>(["catalog:retire","db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]);
 function validChild(v:unknown,cut:Cut):v is Child {
   return shape(v,["parent","step","verb","target","ordinal","inputsSha256"]) && digest(v.parent) && v.step === "prepare" &&
     typeof v.verb === "string" && allowed.has(v.verb as DbVerb) && isMachineId(v.target) && Object.hasOwn(cut.old,v.target) &&

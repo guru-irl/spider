@@ -12,7 +12,7 @@ import { canonicalJson } from "../deploy-wire";
 import { setAdmission } from "../deploy-admission";
 import { collectOffline } from "../ledger-upgrade-inventory";
 import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
-import { createRetireHolderPort, parseRetireLsof, parseRetireProcessTable, retireStores, verifyRetireCoverage } from "../store-retire";
+import { createRetireHolderPort, parseRetireLsof, parseRetireProcessTable, retireStores, selectRetireCandidates, verifyRetireAudit, verifyRetireCoverage } from "../store-retire";
 import { main as cliMain } from "../cli";
 
 const noHolders = { inspect: async () => ({ sessions: [] as string[], cwds: [] as string[] }) };
@@ -57,6 +57,25 @@ function fixture(kind: "absent-registration" | "stub-store" = "absent-registrati
   };
   return { root: global.root, anchor, project, dbPath, expectFile, protectFile, entry, edit, rows, holders: noHolders };
 }
+
+it("holds unknown binding transcripts and their dependent projects before approving other entries", async () => {
+  const f=fixture(), other=join(f.anchor,"other"), otherDb=join(other,".spider","project.db");
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)",other,other,otherDb);
+  f.edit("INSERT INTO session_bindings VALUES (?,?,1)","missing-session",f.project);
+  const bindingRow=f.rows("SELECT * FROM session_bindings WHERE session_id=?","missing-session")[0];
+  const otherRow=f.rows("SELECT * FROM projects WHERE project_key=?",other)[0];
+  const binding={kind:"stale-binding",sessionId:"missing-session",worktreeRoot:f.project,rowDigest:rowHash(bindingRow)};
+  const independent={kind:"absent-registration",projectKey:other,realPath:other,dbPath:otherDb,rowDigest:rowHash(otherRow)};
+  writeFileSync(f.expectFile,canonicalJson([f.entry,binding,independent]),{mode:0o600});
+  const selectedFile=join(f.root,"selected.json"), before=readFileSync(join(f.root,"spider.db"));
+  const selected=selectRetireCandidates(f.root,f.expectFile,selectedFile);
+  expect(selected.held).toEqual([{entry:f.entry,reason:"binding-reference"},{entry:binding,reason:"transcript-unknown"}]);
+  expect(selected.entries).toEqual([independent]);
+  expect(selected.counts).toEqual({absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0});
+  expect(readFileSync(selectedFile,"utf8")).toBe(canonicalJson([independent]));
+  expect(readFileSync(join(f.root,"spider.db"))).toEqual(before);
+  await expect(retireStores({...f,expectFile:selectedFile})).resolves.toMatchObject({entries:[independent]});
+});
 
 it("previews an absent project without changing the catalog", async () => {
   const f = fixture(), catalog = join(f.root, "spider.db");
@@ -190,6 +209,48 @@ it("refuses a changed row or an incorrect plan digest at confirmation", async ()
   f.edit("UPDATE projects SET name='changed' WHERE project_key=?", f.project);
   await expect(retireStores({ ...f, confirm: preview.digest })).rejects.toThrow();
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+
+it("binds the audit to the action and rejects artifact, admission, and post-state drift",async()=>{
+  const f=fixture(),action="a".repeat(64),runDir=join(f.root,"deploy-runs"),slot=join(runDir,run,action,"act");
+  mkdirSync(slot,{recursive:true,mode:0o700});
+  const authorization={site:{root:f.root,agentDir:f.root,machine,role:"hub" as const,runDir},run,action,inputsSha256:"b".repeat(64),
+    expectSha256:createHash("sha256").update(readFileSync(f.expectFile)).digest("hex"),protectSha256:createHash("sha256").update(readFileSync(f.protectFile)).digest("hex")};
+  const preview=await retireStores({...f,authorization});
+  await setAdmission(f.root,run,"closed");
+  await expect(retireStores({...f,authorization:{...authorization,protectSha256:"c".repeat(64)},confirm:preview.digest})).rejects.toThrow();
+  await expect(retireStores({...f,authorization:{...authorization,run:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},confirm:preview.digest})).rejects.toThrow();
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+  const result=await retireStores({...f,authorization,confirm:preview.digest});
+  expect(result.audit).toBe(join(slot,"retire-audit.json"));
+  expect(verifyRetireAudit(f.root,authorization)).toBe("committed");
+  expect(()=>verifyRetireAudit(f.root,{...authorization,inputsSha256:"d".repeat(64)})).toThrow();
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)",join(f.anchor,"new"),join(f.anchor,"new"),join(f.anchor,"new","p.db"));
+  expect(verifyRetireAudit(f.root,authorization)).toBe("drift");
+});
+
+it("a prepared audit classifies a pre-commit interruption and rejects a corrupt rollback marker",async()=>{
+  const f=fixture(),action="a".repeat(64),runDir=join(f.root,"deploy-runs"),slot=join(runDir,run,action,"act");
+  mkdirSync(slot,{recursive:true,mode:0o700});
+  const authorization={site:{root:f.root,agentDir:f.root,machine,role:"hub" as const,runDir},run,action,inputsSha256:"b".repeat(64),
+    expectSha256:createHash("sha256").update(readFileSync(f.expectFile)).digest("hex"),protectSha256:createHash("sha256").update(readFileSync(f.protectFile)).digest("hex")};
+  const preview=await retireStores({...f,authorization});await setAdmission(f.root,run,"closed");
+  const audit=join(slot,"retire-audit.json"),marker=join(slot,"retire-audit.rolled-back.json"),original=fs.fsyncSync;
+  let interrupted=false;
+  vi.spyOn(fs,"fsyncSync").mockImplementation(fd=>{
+    const descriptor=fs.fstatSync(fd);
+    if (!interrupted && existsSync(audit)) {const st=statSync(audit);if(st.dev===descriptor.dev && st.ino===descriptor.ino){original(fd);interrupted=true;throw Error("interrupted-before-commit");}}
+    original(fd);
+  });
+  syncBuiltinESMExports();onTestFinished(()=>{vi.restoreAllMocks();syncBuiltinESMExports();});
+  await expect(retireStores({...f,authorization,confirm:preview.digest})).rejects.toThrow("interrupted-before-commit");
+  expect(interrupted).toBe(true);
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+  expect(verifyRetireAudit(f.root,authorization)).toBe("not-committed");
+  const saved=readFileSync(marker);writeFileSync(marker,"{}");
+  expect(()=>verifyRetireAudit(f.root,authorization)).toThrow();
+  writeFileSync(marker,saved);
+  expect(verifyRetireAudit(f.root,authorization)).toBe("not-committed");
 });
 
 it("requires closed enrolled admission before confirmation", async () => {

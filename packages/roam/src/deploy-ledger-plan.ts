@@ -2,7 +2,7 @@ import type { At, Pin } from './deploy-migration';
 export type { Pin } from './deploy-migration';
 import type { Inventory } from './deploy-ledger-sources';
 export type { Inventory } from './deploy-ledger-sources';
-import type { PlanScope } from './deploy-cut-approval';
+import { validRetireScopes, type PlanScope } from './deploy-cut-approval';
 export type { PlanScope } from './deploy-cut-approval';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync, readSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -56,9 +56,11 @@ function scopeData(scope: PlanScope, run?: string) {
     limits[machine] = { partBytes: limit.partBytes, planBytes: limit.planBytes };
     backups[machine] = structuredClone({ a: pins.a, b: pins.b });
   }
-  return { cohort: machines, limits, backups };
+  if (Object.hasOwn(scope,"retire")) insist(validRetireScopes(scope.retire,machines));
+  return { cohort: machines, limits, backups, ...(Object.hasOwn(scope,"retire") ? {retire:structuredClone(scope.retire)} : {}) };
 }
 function scopeHash(scope: ReturnType<typeof scopeData>): Digest { return digest(canonicalScopedJson(scope)); }
+export function planScopeSha256(scope:PlanScope):Digest { return scopeHash(scopeData(scope)); }
 function backupDigests(scope: ReturnType<typeof scopeData>): Record<string, {a:Digest;b:Digest}> {
   return Object.fromEntries(scope.cohort.map(machine => [machine, {
     a: scope.backups[machine].a.artifact.sha256, b: scope.backups[machine].b.artifact.sha256,

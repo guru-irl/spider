@@ -30,7 +30,7 @@ export type DriverEffects = {
   dispatch(child:Saved,site:Site):Promise<void>;
   settle(child:Saved,route:DeployRoute|null,ctx:SettleContext):Promise<Result>;
 };
-export type DriverJournal = Pick<MigrationJournal,"fleet"|"progress"|"stopped"|"trial"|"begin"|"finish"|"close"|"firstApply"|"pending"|"producers"> &
+export type DriverJournal = Pick<MigrationJournal,"retirement"|"fleet"|"progress"|"stopped"|"trial"|"begin"|"finish"|"close"|"firstApply"|"pending"|"producers"> &
   Pick<DriverEffects,"check"|"read"|"copy"|"inputs"|"observe"> & {
     cold(parent:Digest,site:Site,nonce:string):Promise<Cold & {writers:Pin["ref"]}>;
     restore(run:FleetRun,plan:Pin,parent:Digest):Promise<readonly Pin[]>;
@@ -63,7 +63,7 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
     return {state,c};
   }
   return {
-    fleet:record.fleet,progress:record.progress,stopped:record.stopped,trial:record.trial,close:record.close,firstApply:record.firstApply,
+    retirement:record.retirement,fleet:record.fleet,progress:record.progress,stopped:record.stopped,trial:record.trial,close:record.close,firstApply:record.firstApply,
     pending,producers:record.producers,
     check:(run,parent)=>effects.check(run,parent),read:pin=>effects.read(pin),
     async begin(run,phase) {

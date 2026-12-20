@@ -15,8 +15,10 @@ import { isMachineId } from "./machine-id";
 export type Window = { start:number; end:number };
 
 export type Limits = Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>;
-export type Scope = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated";limits:Limits};
-export type ScopeDocument = {cohort:readonly {id:MachineId;core:string}[];limits:Limits;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:Window};
+export type RetireScope = {expectSha256:Digest;protectSha256:Digest;counts:{absent:number;stub:number;legacy:number;staleBinding:number;orphanBinding:number}};
+export type RetireScopes = Readonly<Partial<Record<MachineId,RetireScope>>>;
+export type Scope = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated";limits:Limits;retire?:RetireScopes};
+export type ScopeDocument = {cohort:readonly {id:MachineId;core:string}[];limits:Limits;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:Window;retire?:RetireScopes};
 export type Context = {controller:string;router:string;command:Digest;successor:Digest|null};
 export type CutPin = {attempt:string;sha256:Digest;bytes:number};
 export type ApprovalBinding = {approval:Approval;release:Digest;operation:"trial"|"migration"|"compatible";scope:Digest;context:Digest;environment:"live"|"isolated";used:boolean};
@@ -24,7 +26,7 @@ export type ApprovalBinding = {approval:Approval;release:Digest;operation:"trial
 // The two hashes must be explicitly approved, not derived after the answer.
 export type CutPorts = {withApproval<T>(root:string,a:Approval,fn:(binding:ApprovalBinding)=>Promise<T>):Promise<T>;checkSuccessor(scope:Scope):Promise<void>};
 export type BackupProducer = {machine:MachineId;verb:"db:backup-a"|"db:backup-b";action:Digest;ref:Ref};
-export type PlanScope = {cohort:readonly MachineId[];limits:Limits;backups:Readonly<Record<MachineId,{a:Ref;b:Ref}>>};
+export type PlanScope = {cohort:readonly MachineId[];limits:Limits;backups:Readonly<Record<MachineId,{a:Ref;b:Ref}>>;retire?:RetireScopes};
 // Both methods are backed by the authenticated run journal and independent readback.
 export type PlanPorts = {producers():Promise<readonly BackupProducer[]>;verify(machine:MachineId,verb:BackupProducer["verb"],ref:Ref):Promise<void>};
 export type RetainedCut = {cut:Cut;scope:ScopeDocument;context:Context;archive:Digest};
@@ -47,12 +49,18 @@ function validWindow(w:unknown):w is Window {
 function validContext(c:unknown):c is Context {
   return shape(c,["controller","router","command","successor"]) && isMachineId(c.controller) && isMachineId(c.router) && digest(c.command) && (c.successor === null || digest(c.successor));
 }
+export function validRetireScopes(value:unknown,ids:readonly string[]):value is RetireScopes {
+  if (!obj(value) || Object.keys(value).some(id=>!ids.includes(id))) return false;
+  return Object.values(value).every(row=>shape(row,["expectSha256","protectSha256","counts"]) && digest(row.expectSha256) && digest(row.protectSha256) &&
+    shape(row.counts,["absent","stub","legacy","staleBinding","orphanBinding"]) && Object.values(row.counts).every(uint));
+}
 function validScope(s:unknown):s is ScopeDocument {
-  if (!shape(s,["cohort","limits","release","old","helper","policy","window"]) || !Array.isArray(s.cohort) || !s.cohort.length || s.cohort.length > 256 ||
+  if (!(shape(s,["cohort","limits","release","old","helper","policy","window"]) || shape(s,["cohort","limits","release","old","helper","policy","window","retire"])) || !Array.isArray(s.cohort) || !s.cohort.length || s.cohort.length > 256 ||
       !obj(s.limits) || !obj(s.old) || !digest(s.release) || !digest(s.helper) || !digest(s.policy) || !validWindow(s.window)) return false;
   if (!s.cohort.every(m=>shape(m,["id","core"]) && isMachineId(m.id) && typeof m.core === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(m.core))) return false;
   const ids = s.cohort.map(m=>m.id as string);
-  if (new Set(ids).size !== ids.length || !equal(ids,[...ids].sort(order)) || !equal(Object.keys(s.limits).sort(order),ids) || !equal(Object.keys(s.old).sort(order),ids)) return false;
+  if (new Set(ids).size !== ids.length || !equal(ids,[...ids].sort(order)) || !equal(Object.keys(s.limits).sort(order),ids) || !equal(Object.keys(s.old).sort(order),ids) ||
+      Object.hasOwn(s,"retire") && !validRetireScopes(s.retire,ids)) return false;
   return ids.every(id=>digest((s.old as Record<string,unknown>)[id]) && shape((s.limits as Record<string,unknown>)[id],["partBytes","planBytes"]) &&
     uint(((s.limits as Record<string,Record<string,unknown>>)[id]).partBytes) && ((s.limits as Record<string,Record<string,number>>)[id]).partBytes > 0 &&
     uint(((s.limits as Record<string,Record<string,unknown>>)[id]).planBytes) && ((s.limits as Record<string,Record<string,number>>)[id]).planBytes > 0);
@@ -66,11 +74,13 @@ export function parseCutContext(value:unknown):Context {
   return value;
 }
 function makeScope(scope:Scope,window:Window):{scope:ScopeDocument;context:Context} {
-  insist(shape(scope,["machines","controller","router","command","helper","successor","policy","release","environment","limits"]) && Array.isArray(scope.machines));
+  insist((shape(scope,["machines","controller","router","command","helper","successor","policy","release","environment","limits"]) ||
+    shape(scope,["machines","controller","router","command","helper","successor","policy","release","environment","limits","retire"])) && Array.isArray(scope.machines));
   insist(scope.machines.every(m=>shape(m,["id","core","build"]) && digest(m.build)));
   const machines = [...scope.machines].sort((a,b)=>order(a.id,b.id));
   const value:ScopeDocument = {cohort:machines.map(({id,core})=>({id,core})),limits:structuredClone(scope.limits),release:scope.release,
-    old:Object.fromEntries(machines.map(({id,build})=>[id,build])),helper:scope.helper,policy:scope.policy,window:structuredClone(window)};
+    old:Object.fromEntries(machines.map(({id,build})=>[id,build])),helper:scope.helper,policy:scope.policy,window:structuredClone(window),
+    ...(Object.hasOwn(scope,"retire") ? {retire:structuredClone(scope.retire)} : {})};
   const context = {controller:scope.controller,router:scope.router,command:scope.command,successor:scope.successor};
   insist(validScope(value) && validContext(context) && (scope.environment === "live" || scope.environment === "isolated"));
   return {scope:value,context};
@@ -205,7 +215,8 @@ export async function planScope(root:string,a:Approval,pin:CutPin,run:string,cut
     backups[machine]={a:first.ref,b:second.ref};
   }
   insist(equal(readRetainedCut(root,a,pin,run,cut),document));
-  return {cohort:machines,limits:structuredClone(document.scope.limits),backups};
+  return {cohort:machines,limits:structuredClone(document.scope.limits),backups,
+    ...(Object.hasOwn(document.scope,"retire") ? {retire:structuredClone(document.scope.retire)} : {})};
 }
 function withoutWindow(scope:ScopeDocument):Omit<ScopeDocument,"window"> {
   const {window:_,...rest}=scope;return rest;

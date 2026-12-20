@@ -18,10 +18,11 @@ import { nextActions, type Action } from "./fleet-order";
 import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
 import { openRun, transition, closeRun, type Digest, type Entry, type FleetRun, type FleetEvent } from "./fleet-record";
 import { createRestoreBeforePublication, type AbortAnswer } from "./deploy-abort-driver";
+import { verifyRetirementDocument, verifyRetirementInputs } from "./deploy-retirement";
 
 // Structural ports for the joined migration wire and journal. A v2 run has
 // neither child grants nor an all-site stop itinerary.
-const trialVerbs = ["db:settle", "db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
+const trialVerbs = ["catalog:retire", "db:settle", "db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
 export type Driver = MigrationDriver & {
   inputs(target: MachineId, verb: DbVerb | "pin:backup-a" | "pin:backup-b", doc: unknown): Promise<Ref>;
   cold(target: MachineId): Promise<{ census: CensusResult; restarters: RestarterCheck }>;
@@ -158,7 +159,9 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
     }
     for (const child of Object.values(value)) verifyReferences(target,child);
   }
+  const retirementSpec = () => ({run:run.spec.run,machines:run.spec.machines,cut});
   function permit(verb: DbVerb) {
+    if (verb === "catalog:retire") authorized(journal.retirement);
     const allowed = phase === "prepare" ? trialVerbs.some(v => v === verb) || cut.mode === "apply" && verb === "db:distribute" :
       phase === "convert" && cut.mode === "apply" && ["db:inventory", "db:repeat", "db:preflight", "db:apply", "db:export", "db:proof", "db:committed"].includes(verb);
     authorized(allowed);
@@ -166,7 +169,6 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
     authorized(typeof provider?.act === "function" && typeof provider.observe === "function");
   }
   async function effect(target: MachineId, verb: DbVerb | "pin:backup-a" | "pin:backup-b", ref: Ref, sample = 0) {
-    authorized(verb !== "catalog:retire");
     authorized((phase === "prepare" || phase === "convert") && Number.isSafeInteger(sample) && sample >= 0);
     if (verb === "db:distribute") sample = 0;
     if (verb === "pin:backup-a" || verb === "pin:backup-b") authorized(target === hub && phase === "prepare");
@@ -179,6 +181,10 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
       output(pending.pin, target, "inputs");
     }
     if (input.ref.from.slot === "inputs") verified(pending && canonicalJson(input) === canonicalJson(pending.pin));
+    if (verb === "catalog:retire") {
+      authorized(journal.retirement && pending && input.ref.from.slot === "inputs");
+      verifyRetirementInputs(retirementSpec(),target,input.ref,journal.retirement);
+    }
     if (["db:export", "db:proof", "db:committed"].includes(verb)) authorized(await journal.firstApply(run));
     const intent: ChildIntent = { parent, step: phase, target, verb, input, inputsSha256: pending?.pin.ref.artifact.sha256 ?? null, sample };
     const { action, fresh, ordinal } = await journal.intent(intent);
@@ -198,14 +204,16 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
   const driver: Driver = {
     run, cut: structuredClone(cut), sites: [...sites], check, effect,
     async inputs(target, verb, doc) {
-      authorized(verb!=="catalog:retire");
       if (verb==="pin:backup-a" || verb==="pin:backup-b") authorized(target===hub && phase==="prepare");
       else permit(verb);
       site(target);
       const bytes = Buffer.from(canonicalJson(doc));
       verified(bytes.length <= 1048576);
       await check();
-      verifyReferences(target,doc);
+      if (verb === "catalog:retire") {
+        authorized(journal.retirement);
+        verifyRetirementDocument(retirementSpec(),target,doc,journal.retirement);
+      } else verifyReferences(target,doc);
       const expected = createHash("sha256").update(bytes).digest("hex");
       const prior = journal.pending(parent, target);
       verified(!prior || prior.verb === verb && prior.pin.ref.artifact.sha256 === expected);
@@ -213,6 +221,10 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
       const ref = output(pin, target, "inputs"), pending = journal.pending(parent, target);
       verified(ref.artifact.name === "inputs.json" && ref.artifact.bytes === bytes.length && ref.artifact.sha256 === expected &&
         pending?.verb === verb && canonicalJson(pending.pin) === canonicalJson(pin));
+      if (verb === "catalog:retire") {
+        authorized(journal.retirement);
+        verifyRetirementInputs(retirementSpec(),target,ref,journal.retirement);
+      }
       return ref;
     },
     async cold(target) {
@@ -291,6 +303,7 @@ async function boundary(run: FleetRun, ports: DriverPorts & MigrationBinding, ph
 // abort, service resume or install is a substitute for an authorized restore.
 async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBinding): Promise<Phase | "again" | "trial-complete" | null> {
   const { cut, migration, journal } = ports;
+  if (run.spec.version === 3) authorized(run.spec.retirement === 1 && journal.retirement);
   authorized(cut.id === "ledger-v15" && cut.id === migration.id && (cut.mode === "trial" || cut.mode === "apply"));
   verified([cut.approval, cut.scope, cut.release, cut.helper, cut.policy].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
     cut.release === run.spec.releaseSha256 && (cut.environment === "isolated" || cut.environment === "live") &&

@@ -17,6 +17,7 @@ import { writePrivateJson } from "@spider/herdr/sessions/registry";
 import { pinExpected } from "../fleet-evidence";
 import { advance } from "../fleet-step";
 import type { LocalJobs } from "../deploy-action";
+import { retireStep } from "../deploy-retirement";
 
 vi.mock("@spider/herdr/sessions/id-lock", async importOriginal => ({
   ...await importOriginal<typeof import("@spider/herdr/sessions/id-lock")>(),
@@ -549,6 +550,18 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
   return { ...f, pins, progress, journal, migration, ports, fault, trace, artifact, publishedThrough, run: () => drive(run.directory, ports) };
 }
 
+test("a v3 migration cannot prepare without the retirement protocol and authority",async()=>{
+  const f=await migrationFleet(),open=f.journal.fleet.openRun;
+  f.journal.fleet.openRun=async (...args)=>{
+    const state=await open(...args);
+    state.spec={...state.spec,version:3,cut:f.ports.cut!,cutPin:{attempt:f.ports.cut!.attempt,sha256:d,bytes:1},
+      generations:Object.fromEntries(f.machines.map(id=>[id,1]))};
+    return state;
+  };
+  await expect(f.run()).rejects.toThrow("not-authorized");
+  expect(f.trace).toEqual([]);
+});
+
 test("migration waits for the eighth verified stop and restores v14 without publication", async () => {
   const f = await migrationFleet("trial", 7);
   f.providers.delete("install");
@@ -646,6 +659,28 @@ test.each(["machine", "slot", "ambiguity", "bytes", "cut", "latch"])("migration 
   await expect(f.run()).rejects.toThrow(/evidence-conflict|not-authorized/);
   expect(f.trace).not.toContain("v14");
   expect(f.effects.every(q => q.step === "stop")).toBe(true);
+});
+
+test("the driver grants only an authenticated retirement skip",async()=>{
+  const f=await migrationFleet(),hub=f.machines[0],root=f.ports.cut!;
+  const machines=[...f.machines].sort(),scope={cohort:machines.map(id=>({id,core:`core-${id}`})),limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1,planBytes:1}])),
+    release:d,old:root.old,helper:d,policy:d,window:root.window};
+  root.scope=sha(canonicalJson(scope));f.progress.cut.scope=root.scope;
+  for(const site of f.ports.sites.values()) site.cut=structuredClone(root);
+  const docs=new Map<string,Buffer>(),input=f.journal.inputs;
+  f.journal.inputs=async (parent,target,verb,bytes)=>{const pin=await input(parent,target,verb,bytes);docs.set(canonicalJson(pin.ref),Buffer.from(bytes));return pin;};
+  f.migration.providers=new Map([...f.migration.providers,["catalog:retire",deployFakes().provider]]);
+  const skip={version:1,verb:"catalog:retire",mode:"skip"};
+  f.migration.prepare=async driver=>{
+    await expect(driver.inputs(hub,"catalog:retire",skip)).rejects.toThrow("not-authorized");
+    f.journal.retirement={scope:()=>scope,read:(_spec,_target,ref)=>{const b=docs.get(canonicalJson(ref));if(!b)throw Error("missing");return b;}};
+    await expect(driver.inputs(hub,"catalog:retire",{...skip,mode:"retire"})).rejects.toThrow();
+    const result=await retireStep(hub,driver,null);
+    expect(result.artifact.name).toBe("result.json");
+    return f.pins[0].ref;
+  };
+  expect((await f.run()).outcome).toBe("trial-complete");
+  expect(f.trace.filter(s=>s==="catalog:retire")).toHaveLength(1);
 });
 
 test("migration binds canonical inputs once and observes the hub pin independently", async () => {

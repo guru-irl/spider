@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openSqliteRaw } from "@spider/db-core";
 import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import type Database from "better-sqlite3";
-import { canonicalJson, strictFleetJson } from "./deploy-wire";
+import { artifactPath, canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
 import { deployEnrolled, readAdmission } from "./deploy-admission";
 import { withMaintenanceLock } from "./maintenance";
 import { databaseBytes } from "./ledger-upgrade-inventory";
@@ -241,7 +241,9 @@ const localRetireHolders = createRetireHolderPort({
   async probe(pid) { return (await probeLocalProcess(pid)).kind; },
   async birth(pid) { const state = await probeLocalProcess(pid); return state.kind === "live" && state.startIdentity ? state.startIdentity : null; },
 });
-export type RetireOptions = { root: string; expectFile: string; protectFile: string; confirm?: string; holders?: RetireHolderPort };
+export const RETIRE_AUDIT_LIMIT:number=60*1024*1024;
+export type RetireAuthorization = {site:Site;run:string;action:string;inputsSha256:string;expectSha256:string;protectSha256:string};
+export type RetireOptions = { root: string; expectFile: string; protectFile: string; confirm?: string; holders?: RetireHolderPort; authorization?:RetireAuthorization; beforeCommit?:()=>Promise<void> };
 type ProjectEntry = { kind: "absent-registration" | "stub-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; evidenceDigest?: string } |
   { kind: "legacy-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; fileSha256: string; userVersion: number };
 type BindingEntry = { kind: "stale-binding" | "orphan-binding"; sessionId: string; worktreeRoot: string; rowDigest: string };
@@ -278,8 +280,9 @@ function readInput(file: string, limit: number): Buffer {
     return bytes;
   } finally { closeSync(fd); }
 }
-function expected(file: string): RetireEntry[] {
+function expected(file: string,sha256?:string): RetireEntry[] {
   const bytes = readInput(file, 4 * 1024 * 1024), input = strictFleetJson(bytes);
+  if (sha256!==undefined && hash(bytes)!==sha256) throw Error("input-changed");
   if (!Array.isArray(input) || !input.length || input.length > 10000 || bytes.toString("utf8") !== canonicalJson(input)) throw Error("expect-invalid");
   const entries = input.map((item): RetireEntry => {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw Error("expect-invalid");
@@ -351,9 +354,10 @@ function pathRelations(base: string): { contains(value: unknown): boolean; equal
     overlaps(value) { const other = checked(value); return other !== null && (inside(left, other) || inside(other, left)); },
   };
 }
-function protection(file: string, entries: readonly RetireEntry[]): Plan["protection"] {
+function protection(file: string, entries: readonly RetireEntry[], sha256?:string): Plan["protection"] {
   if (!file) throw Error("protect-required");
   const bytes = readInput(file, 4 * 1024 * 1024);
+  if (sha256!==undefined && hash(bytes)!==sha256) throw Error("input-changed");
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   const raw = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
   if (raw.some(item => !path(item))) throw Error("protect-invalid");
@@ -529,6 +533,45 @@ function catalogSnapshot(file: string): { source: CatalogSource; bytes: Buffer; 
   if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw Error("catalog-changed");
   return { source: { path: file, dev: String(before.dev), ino: String(before.ino), size: bytes.length, sha256: hash(bytes) }, bytes, stat: before };
 }
+export type RetireCounts = {absent:number;stub:number;legacy:number;staleBinding:number;orphanBinding:number};
+export type RetireSelection = {entries:readonly RetireEntry[];held:readonly {entry:RetireEntry;reason:"transcript-unknown"|"binding-reference"}[];counts:RetireCounts;expectSha256:string|null};
+export function retireCounts(entries:readonly RetireEntry[]):RetireCounts {
+  const counts:RetireCounts={absent:0,stub:0,legacy:0,staleBinding:0,orphanBinding:0};
+  const kinds={"absent-registration":"absent","stub-store":"stub","legacy-store":"legacy","stale-binding":"staleBinding","orphan-binding":"orphanBinding"} as const;
+  for (const entry of entries) counts[kinds[entry.kind]]++;
+  return counts;
+}
+
+/** Select before approval; confirmation always uses the complete selected file. */
+export function selectRetireCandidates(root:string,expectFile:string,outFile:string):RetireSelection {
+  if (!path(root) || realpathSync(root)!==root || !path(outFile)) throw Error("input-invalid");
+  const candidates=expected(expectFile), snapshot=catalogSnapshot(join(root,"spider.db")), db=memoryDb(snapshot.bytes);
+  let bindings:SavedRow[];
+  try { bindings=capture(db).session_bindings?.rows ?? []; } finally { db.close(); }
+  if (bindings.some(row=>!path(row.row.worktree_root))) throw Error("binding-invalid");
+  const entries:RetireEntry[]=[],held:Array<{entry:RetireEntry;reason:"transcript-unknown"|"binding-reference"}>=[];
+  for (const entry of candidates) {
+    if (isBinding(entry)) { held.push({entry,reason:"transcript-unknown"}); continue; }
+    const roots=[pathRelations(entry.projectKey),pathRelations(entry.realPath)], dbPath=pathRelations(entry.dbPath);
+    if (bindings.some(({row})=>roots.some(root=>root.contains(row.worktree_root)) || dbPath.equal(row.worktree_root))) {
+      held.push({entry,reason:"binding-reference"}); continue;
+    }
+    entries.push(entry);
+  }
+  const latest=catalogSnapshot(join(root,"spider.db"));
+  if (canonicalJson(latest.source)!==canonicalJson(snapshot.source)) throw Error("catalog-changed");
+  const counts=retireCounts(entries);
+  if (!entries.length) return {entries,held,counts,expectSha256:null};
+  const dir=dirname(outFile), parent=lstatSync(dir);
+  if (!parent.isDirectory() || parent.isSymbolicLink() || realpathSync(dir)!==dir || parent.uid!==process.getuid?.() || (parent.mode & 0o7777)!==0o700) throw Error("out-directory-unsafe");
+  const bytes=Buffer.from(canonicalJson(entries));
+  const fd=openSync(outFile,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
+  try { writeFileSync(fd,bytes); fsyncSync(fd); } finally { closeSync(fd); }
+  syncDir(dir);
+  if (!readInput(outFile,4*1024*1024).equals(bytes)) throw Error("out-changed");
+  return {entries,held,counts,expectSha256:hash(bytes)};
+}
+
 async function plan(root: string, source: CatalogSource, entries: RetireEntry[], protect: Plan["protection"], db: Database.Database, holders: RetireHolderPort): Promise<Plan> {
   const catalog = capture(db), get = (name: string) => catalog[name]?.rows ?? [];
   entries = entries.map(e => {
@@ -814,18 +857,23 @@ export function writeRetirePlan(file: string, result: RetireResult): void {
     unchanged();
   } finally { closeSync(fd); }
 }
-function audit(root: string, plan: Plan, planDigest: string, state: "prepared" | "rolled-back" = "prepared", prepared?: string, created?: (file: string) => void): string {
-  const parent = join(root, "roam"), dir = join(parent, "store-retire-audit");
-  try { mkdirSync(dir, { mode: 0o700 }); syncDir(parent); }
+type AuditPost = {schema:string;catalog:Record<string,string>};
+function audit(root: string, plan: Plan, planDigest: string, state: "prepared" | "rolled-back" = "prepared", prepared?: string, created?: (file: string) => void,
+  binding?:RetireAuthorization,post?:AuditPost): string {
+  const actionFile=binding && artifactPath(binding.site,binding.run,binding.action,"act","retire-audit.json");
+  const parent = join(root, "roam"), dir = actionFile ? dirname(actionFile) : join(parent, "store-retire-audit");
+  if (!actionFile) try { mkdirSync(dir, { mode: 0o700 }); syncDir(parent); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   const st = lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || realpathSync(dir) !== dir || st.uid !== process.getuid?.() || (st.mode & 0o7777) !== 0o700) throw Error("audit-directory-unsafe");
-  const file = state === "rolled-back" && prepared ? prepared.replace(/\.json$/, ".rolled-back.json") : join(dir, `${randomUUID()}.json`);
+  const file = state === "rolled-back" && prepared ? prepared.replace(/\.json$/, ".rolled-back.json") : actionFile ?? join(dir, `${randomUUID()}.json`);
   const fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
     created?.(file);
     // A prepared record is not a commit receipt; recovery checks the catalog.
-    const bytes = Buffer.from(canonicalJson({ version: 1, state, digest: planDigest, plan, ...(prepared ? { prepared } : {}) }));
+    const bytes = Buffer.from(canonicalJson({ version: 1, state, digest: planDigest, plan, ...(prepared ? { prepared } : {}),
+      ...(binding ? {binding:{run:binding.run,action:binding.action,inputsSha256:binding.inputsSha256,expectSha256:binding.expectSha256,protectSha256:binding.protectSha256},post} : {}) }));
+    if (binding && bytes.length>RETIRE_AUDIT_LIMIT) throw Error("audit-too-large");
     writeFileSync(fd, bytes);
     const written = fstatSync(fd, { bigint: true });
     const unchanged = () => {
@@ -859,9 +907,45 @@ function remove(db: Database.Database, p: Plan): void {
     for (const row of p.removed[name]) if (del.run(row.id).changes !== 1) throw Error("catalog-drift");
   }
 }
+/** A prepared audit is not a receipt: compare the cold catalog with both states. */
+export function verifyRetireAudit(root:string,authorization:RetireAuthorization):"committed"|"not-committed"|"drift" {
+  if (!path(root) || realpathSync(root)!==root || authorization.site.root!==root) throw Error("authorization-invalid");
+  const file=artifactPath(authorization.site,authorization.run,authorization.action,"act","retire-audit.json"), raw=readInput(file,RETIRE_AUDIT_LIMIT), record:unknown=strictFleetJson(raw);
+  if (!record || typeof record!=="object" || Array.isArray(record) || !raw.equals(Buffer.from(canonicalJson(record)))) throw Error("audit-invalid");
+  const row=record as {version:unknown;state:unknown;digest:unknown;plan:Plan;binding:unknown;post:AuditPost};
+  const expectedBinding={run:authorization.run,action:authorization.action,inputsSha256:authorization.inputsSha256,expectSha256:authorization.expectSha256,protectSha256:authorization.protectSha256};
+  if (Object.keys(row).sort().join()!=="binding,digest,plan,post,state,version" || row.version!==1 || row.state!=="prepared" ||
+      canonicalJson(row.binding)!==canonicalJson(expectedBinding) || !row.plan || digest(row.plan)!==row.digest ||
+      row.plan.source?.path!==join(root,"spider.db") || row.plan.protection?.sha256!==authorization.protectSha256 ||
+      !row.post || row.post.schema!==row.plan.schema || !row.post.catalog ||
+      canonicalJson(Object.keys(row.post.catalog).sort())!==canonicalJson([...tables].sort()) ||
+      Object.values(row.post.catalog).some(value=>typeof value!=="string" || !/^[a-f0-9]{64}$/.test(value))) throw Error("audit-invalid");
+  const snapshot=catalogSnapshot(join(root,"spider.db"));
+  if (snapshot.source.dev!==row.plan.source.dev || snapshot.source.ino!==row.plan.source.ino) return "drift";
+  const db=memoryDb(snapshot.bytes);
+  let current:AuditPost;
+  try {
+    const data=capture(db), schemaRows=db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Row[];
+    current={schema:digest(schemaRows),catalog:Object.fromEntries(tables.map(name=>[name,digest(data[name])]))};
+  } finally {db.close();}
+  const rollbackFile=file.replace(/\.json$/, ".rolled-back.json"), rollback=lstatSync(rollbackFile,{throwIfNoEntry:false});
+  if (rollback) {
+    const marker=readInput(rollbackFile,RETIRE_AUDIT_LIMIT), expected=Buffer.from(canonicalJson({...row,state:"rolled-back",prepared:file}));
+    if (!marker.equals(expected)) throw Error("audit-invalid");
+  }
+  if (!rollback && canonicalJson(current)===canonicalJson(row.post)) return "committed";
+  if (current.schema===row.plan.schema && canonicalJson(current.catalog)===canonicalJson(row.plan.catalog)) return "not-committed";
+  return "drift";
+}
+
 export async function retireStores(options: RetireOptions): Promise<RetireResult> {
   if (!path(options.root) || realpathSync(options.root) !== options.root) throw Error("root-invalid");
-  const entries = expected(options.expectFile), protect = protection(options.protectFile, entries), file = join(options.root, "spider.db");
+  const binding=options.authorization && structuredClone(options.authorization);
+  if (binding) {
+    if (binding.site.root!==options.root || ![binding.inputsSha256,binding.expectSha256,binding.protectSha256].every(value=>/^[a-f0-9]{64}$/.test(value))) throw Error("authorization-invalid");
+    artifactPath(binding.site,binding.run,binding.action,"act","retire-audit.json");
+  }
+  const entries = expected(options.expectFile,binding?.expectSha256), protect = protection(options.protectFile, entries,binding?.protectSha256), file = join(options.root, "spider.db");
   if (options.confirm === undefined) {
     const snapshot = catalogSnapshot(file), db = memoryDb(snapshot.bytes);
     try { const p = await plan(options.root, snapshot.source, entries, protect, db, options.holders ?? localRetireHolders); return { entries: p.entries, plan: p, digest: digest(p) }; }
@@ -871,10 +955,10 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
   if (!deployEnrolled(options.root)) throw Error("admission-not-enrolled");
   return withMaintenanceLock(options.root, async () => {
     const closed = await readAdmission(options.root);
-    if (closed.state !== "valid" || closed.mode !== "closed" || !closed.run) throw Error("admission-not-closed");
+    if (closed.state !== "valid" || closed.mode !== "closed" || !closed.run || binding && closed.run!==binding.run) throw Error("admission-not-closed");
     const snapshot = catalogSnapshot(file), before = snapshot.stat;
     const db = openSqliteRaw(file, { fileMustExist: true });
-    let transaction = false, preparedFile: string | undefined, preparedPlan: Plan | undefined, preparedDigest: string | undefined;
+    let transaction = false, preparedFile: string | undefined, preparedPlan: Plan | undefined, preparedDigest: string | undefined, post:AuditPost|undefined;
     try {
       const after = lstatSync(file, { bigint: true });
       if (after.dev !== before.dev || after.ino !== before.ino || after.nlink !== 1n) throw Error("catalog-changed");
@@ -891,19 +975,25 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       if (!image.equals(snapshot.bytes)) throw Error("catalog-changed");
       const stillClosed = await readAdmission(options.root);
       if (canonicalJson(stillClosed) !== canonicalJson(closed)) throw Error("admission-changed");
-      const currentEntries = expected(options.expectFile), currentProtect = protection(options.protectFile, currentEntries);
+      const currentEntries = expected(options.expectFile,binding?.expectSha256), currentProtect = protection(options.protectFile, currentEntries,binding?.protectSha256);
       const p = await plan(options.root, snapshot.source, currentEntries, currentProtect, db, options.holders ?? localRetireHolders), currentDigest = digest(p);
       if (currentDigest !== options.confirm) throw Error("plan-drift");
       remove(db, p);
+      if (binding) {
+        const after=capture(db);
+        post={schema:p.schema,catalog:Object.fromEntries(tables.map(name=>[name,digest(after[name])]))};
+      }
       preparedPlan = p; preparedDigest = currentDigest;
-      const auditFile = audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; });
+      const auditFile = audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; },binding,post);
+      if (options.beforeCommit) await options.beforeCommit();
+      if (canonicalJson(await readAdmission(options.root))!==canonicalJson(closed)) throw Error("admission-changed");
       db.exec("COMMIT"); transaction = false;
       return { entries: p.entries, plan: p, digest: currentDigest, audit: auditFile };
     } catch (error) {
       if (transaction) {
         db.exec("ROLLBACK"); transaction = false;
         if (preparedFile && preparedPlan && preparedDigest) {
-          try { audit(options.root, preparedPlan, preparedDigest, "rolled-back", preparedFile); }
+          try { audit(options.root, preparedPlan, preparedDigest, "rolled-back", preparedFile,undefined,binding,post); }
           catch { throw Error("rollback-audit-failed", { cause: error }); }
         }
       }

@@ -366,6 +366,19 @@ it("uses the canonical confirmation rather than the newline-terminated file hash
   expect(content.bundleSha256).toBe(inspectBundleFile(manifestPath).sha256);
 });
 
+it("binds the approved retirement digests into the apply plan", async () => {
+  const f = fixture("first"); realCli(f);
+  const machine=f.site.machine, retirement={expectSha256:"a".repeat(64),protectSha256:"b".repeat(64),
+    counts:{absent:2,stub:1,legacy:0,staleBinding:0,orphanBinding:0}};
+  const scope={...f.scope,retire:{[machine]:retirement}};
+  const result=await makePlan(f.site,f.parts,16*1024*1024,f.io,at,scope);
+  const expected={cohort:[...scope.cohort].sort(),limits:scope.limits,backups:scope.backups,retire:scope.retire};
+  expect(result.scopeSha256).toBe(hash(Buffer.from(canonicalScopedJson(expected))));
+  expect(()=>comparePlans(result,result,scope)).not.toThrow();
+  const changed={...scope,retire:{[machine]:{...retirement,protectSha256:"c".repeat(64)}}};
+  expect(()=>comparePlans(result,result,changed)).toThrow();
+});
+
 it("rejects a missing cohort machine, duplicate peer, and changed backup pin", async () => {
   const f = fixture("first"), pkg = realCli(f);
   void pkg;

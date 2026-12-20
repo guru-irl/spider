@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test, vi } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { captureReadback, pinReadback } from "../fleet-observe";
 import { pinnedRequest } from "../fleet-step";
 import { bindMigrationJournal, driverJournal, type DriverEffects } from "../fleet-driver-journal";
@@ -11,7 +13,7 @@ import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { actionId, canonicalJson, strictFleetJson, type Phase } from "../deploy-wire";
 import { eligible as compatibleGrant, openRun, transition, workerPins, type FleetSpec } from "../fleet-record";
 import { nextActions } from "../fleet-order";
-import { backupProducers, migrationJournal, migrationOrdinal, replayMigration, trialView,
+import { backupProducers, currentHead, migrationJournal, migrationOrdinal, replayMigration, revokeJournal, trialView, validMigrationSpec,
   type MigrationSpec, type MigrationLog, type MigrationEvent, type MigrationPorts, type ChildVerb, type Pin } from "../fleet-migration";
 
 vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
@@ -30,7 +32,7 @@ const spec:MigrationSpec = {...base,version:3,schema:15,generations:map((_,i)=>i
     window:{start:1000,end:Number.MAX_SAFE_INTEGER},environment:"isolated"}};
 const ports:MigrationPorts = {
   actionId:(parent,machine,verb,inputSha256,ordinal) => sha({parent,machine,verb,inputSha256,ordinal}),
-  verify:()=>true, beforeIntent:async()=>true,
+  verify:()=>true, beforeIntent:async()=>true, confirmedRevocations:()=>machines,
 };
 const clock = (at:number) => ({at,mono:at,up:at,boot:uuid(100)});
 const pin = (machine:string,action:string,slot="act"):Pin => ({machine,ref:{from:{run,action,slot},artifact:{name:"proof.json",sha256:sha([action,slot]),bytes:1}}});
@@ -131,6 +133,72 @@ test('trial policy admits a reserved settlement child after the stop barrier',as
   s.add({kind:'reserve',parent,target,verb:'db:settle',step:'prepare',input,inputsSha256:input.ref.artifact.sha256,sample:0,ordinal,action});
   const state=replay(s.log), policy=bindTrialPolicy(ports,{async stopDriver(){throw Error('unused');},async authorizePin(){return true;},async authorize(){return true;}});
   expect(await policy.beforeIntent(state,{kind:'child',action},1000+s.log.revision)).toBe(true);
+});
+
+test("an early durable revoke blocks every later stop while a post-plan revoke remains valid",()=>{
+  const early=scenario();early.pause();early.add({kind:"revoke-permits"});
+  const stopped=replay(early.log);expect(stopped.events.at(-1)?.kind).toBe("revoke-permits");
+  expect(stopped.progress.plan).toBeNull();
+  const home=base.homes[0]!;early.root(home.machine,"stop",home.sessionId);
+  expect(()=>replay(early.log)).toThrow("record-invalid");
+  const late=scenario();late.prepare();late.add({kind:"revoke-permits"});
+  const saved=replay(late.log);expect(saved.progress.plan).not.toBeNull();expect(saved.events.at(-1)?.kind).toBe("revoke-permits");
+  late.begin("restore");
+  expect(()=>replayMigration(late.log,spec,{...ports,confirmedRevocations:undefined})).toThrow("record-invalid");
+  expect(()=>replayMigration(late.log,spec,{...ports,confirmedRevocations:()=>machines.slice(1)})).toThrow("record-invalid");
+  expect(()=>replayMigration(late.log,spec,{...ports,confirmedRevocations:()=>machines.map(()=>hub)})).toThrow("record-invalid");
+  expect(()=>replayMigration(late.log,spec,{...ports,confirmedRevocations:(approved,request)=>{
+    expect(approved).toEqual(spec);expect(request.sites.map(s=>s.machine)).toEqual(machines);
+    expect(request.sites.every(s=>s.generation===spec.generations[s.machine] && /^[a-f0-9]{64}$/.test(s.pause))).toBe(true);
+    return machines;
+  }})).not.toThrow();
+});
+
+test("a retirement-aware run cannot bypass missing authorization or skip records",()=>{
+  const header={...spec,retirement:1} as MigrationSpec;
+  expect(validMigrationSpec(header)).toBe(true);
+  const s=scenario(header);s.stop();const parent=s.begin("prepare");s.child(parent,hub,"db:settle");
+  expect(()=>replayMigration(s.log,header,ports)).toThrow("record-invalid");
+  const retirement={scope:()=>{throw Error("missing scope");},read:()=>{throw Error("missing input");}};
+  expect(()=>replayMigration(s.log,header,{...ports,retirement})).toThrow("record-invalid");
+});
+
+test("retirement inputs and per-site skips replay against the retained scope before settlement",async()=>{
+  const expectBytes=Buffer.from(canonicalJson([{kind:"absent-registration"}])),protectBytes=Buffer.from("/protected\n");
+  const byteHash=(b:Buffer)=>createHash("sha256").update(b).digest("hex");
+  const scope={cohort:machines.map((id,i)=>({id,core:`core-${i}`})),limits:map(()=>({partBytes:1,planBytes:1})),release:digest,old:workers,
+    helper:digest,policy:digest,window:spec.cut.window,retire:{[hub]:{expectSha256:byteHash(expectBytes),protectSha256:byteHash(protectBytes),
+      counts:{absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0}}}};
+  const header:MigrationSpec={...spec,retirement:1,cut:{...spec.cut,scope:sha(scope)}};
+  const files=new Map<string,Buffer>();
+  const mkref=(name:string,b:Buffer,slot:string,action:string)=>({artifact:{name,sha256:byteHash(b),bytes:b.length},from:{run,action,slot}});
+  const er=mkref("expect.json",expectBytes,"in",sha("expect")),pr=mkref("protect.txt",protectBytes,"in",sha("protect"));
+  files.set(canonicalJson(er),expectBytes);files.set(canonicalJson(pr),protectBytes);
+  const auth={scope:()=>scope,read:(_spec:unknown,_target:string,ref:unknown)=>{const b=files.get(canonicalJson(ref));if(!b)throw Error("missing");return b;}};
+  const checked={...ports,retirement:auth},s=scenario(header);s.stop();const parent=s.begin("prepare");
+  for (const [i,target] of machines.entries()) {
+    const doc=target===hub?{version:1,verb:"catalog:retire",mode:"retire",expect:er,protect:pr}:{version:1,verb:"catalog:retire",mode:"skip"};
+    const body=Buffer.from(canonicalJson(doc)),input={machine:target,ref:mkref("inputs.json",body,"inputs",sha(`input-${i}`))};
+    files.set(canonicalJson(input.ref),body);
+    const verb="catalog:retire" as ChildVerb,ordinal=migrationOrdinal("prepare",verb,0),action=ports.actionId(parent,target,verb,s.log.specSha256,ordinal);
+    s.add({kind:"inputs",parent,verb,pin:input});
+    s.add({kind:"reserve",parent,target,verb,step:"prepare",input,inputsSha256:input.ref.artifact.sha256,sample:0,ordinal,action});
+    const state=replayMigration(s.log,header,checked);
+    const policy=bindTrialPolicy(checked,{async stopDriver(){throw Error("unused");},async authorizePin(){return true;},async authorize(){return true;}});
+    expect(await policy.beforeIntent(state,{kind:"child",action},1000+s.log.revision)).toBe(true);
+    const result=pin(target,action);result.ref.artifact.name="retirement.json";
+    s.add({kind:"child",action});s.add({kind:"result",action,outcome:"success",pin:result,observation:observation(target,action)});
+  }
+  const state=replayMigration(s.log,header,checked);
+  expect(state.children.filter(child=>child.verb==="catalog:retire")).toHaveLength(8);
+  expect(trialView(state).trial.children.map(child=>child.child.verb)).toEqual(Array(8).fill("catalog:retire"));
+  const wrongResult=structuredClone(s.log),last=wrongResult.journal.at(-1)!.event;
+  if(last.kind!=="result" || last.outcome!=="success") throw Error("fixture");
+  last.pin.ref.artifact.name="other.json";
+  expect(()=>replayMigration(wrongResult,header,checked)).toThrow("record-invalid");
+  files.set(canonicalJson(pr),Buffer.from("changed"));
+  expect(()=>replayMigration(s.log,header,checked)).toThrow("record-invalid");
+  expect(()=>replayMigration(s.log,header,ports)).toThrow("record-invalid");
 });
 
 test("trial slots are fixed and disjoint even when providers reuse sample zero",()=>{
@@ -239,6 +307,62 @@ test("durable append reopens an interrupted root without a second dispatch; v2 c
   await expect(transition(dir,1,event)).rejects.toThrow();
   await expect(migrationJournal(dir,{...spec,generations:map(()=>9)},ports).open()).rejects.toThrow();
   expect(await readFile(join(dir,"spec.json"),"utf8")).toBe(canonicalJson(spec));
+});
+
+test.each(["throw","allow"] as const)("a failed stop records revocation under the held lock and survives reopening (%s)",async decision=>{
+  const dir=await mkdtemp(join(tmpdir(),"migration-revoke-"));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  const s=scenario();s.pause();await seed(dir,s.log);
+  let journal:ReturnType<typeof migrationJournal>,inside=false;
+  journal=migrationJournal(dir,spec,{...ports,beforeIntent:async(state,event)=>{
+    if(event.kind!=="intent" || event.step!=="stop") return true;
+    inside=true;expect(await currentHead(journal)).toEqual({revision:state.revision,specSha256:state.specSha256,revoked:false});
+    await Promise.all([revokeJournal(journal,state),revokeJournal(journal,state)]);
+    expect(await currentHead(journal)).toEqual({revision:state.revision+1,specSha256:state.specSha256,revoked:true});
+    if (decision==="throw") throw Error("site-revocation-unconfirmed");
+    return true; // A late or mistaken allow cannot overwrite the revocation.
+  }});
+  const before=await journal.open(),op=journal.fleet.nextActions(before,base.homes,before.lastAt).find(a=>a.step==="stop")!;
+  expect(op).toBeDefined();const event={kind:"intent" as const,step:"stop" as const,target:op.target,session:op.session,action:op.operationId,inputsSha256:digest};
+  await expect(journal.fleet.transition(dir,before.revision,event)).rejects.toThrow();expect(inside).toBe(true);
+  const reopened=migrationJournal(dir,spec,ports),after=await reopened.open();
+  expect(await currentHead(reopened)).toEqual({revision:before.revision+1,specSha256:before.specSha256,revoked:true});
+  expect(after.events.filter(e=>e.kind==="revoke-permits")).toHaveLength(1);
+  expect(after.targets.flatMap(t=>t.history).some(e=>e.intent.step==="stop")).toBe(false);
+  await expect(reopened.fleet.transition(dir,after.revision,event)).rejects.toThrow();
+});
+
+test("worker death after revocation cannot publish the proposed stop",async({onTestFinished})=>{
+  const dir=await mkdtemp(join(tmpdir(),"migration-revoke-crash-"));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  const s=scenario();s.pause();await seed(dir,s.log);
+  const journal=migrationJournal(dir,spec,ports),before=await journal.open();
+  const op=journal.fleet.nextActions(before,base.homes,before.lastAt).find(a=>a.step==="stop")!;expect(op).toBeDefined();
+  const event={kind:"intent" as const,step:"stop" as const,target:op.target,session:op.session,action:op.operationId,inputsSha256:digest};
+  const script=String.raw`
+    import {createServer} from 'vite';
+    const chunks=[];for await(const chunk of process.stdin)chunks.push(chunk);
+    const {dir,spec,event,revision}=JSON.parse(Buffer.concat(chunks).toString());
+    const server=await createServer({configFile:false,logLevel:'silent',server:{middlewareMode:true,watch:null},ssr:{noExternal:['@spider/db-core','@spider/herdr']}});
+    try {
+      const {migrationJournal,currentHead,revokeJournal}=await server.ssrLoadModule('/packages/roam/src/fleet-migration.ts');
+      let journal;const ports={actionId:()=>'',verify:()=>true,beforeIntent:async(state,q)=>{
+        if(q.kind!=='intent'||q.step!=='stop')return true;
+        if((await currentHead(journal)).revoked)process.exit(41);
+        await revokeJournal(journal,state);
+        if(!(await currentHead(journal)).revoked)process.exit(42);
+        process.kill(process.pid,'SIGKILL');
+      }};
+      journal=migrationJournal(dir,spec,ports);await journal.fleet.transition(dir,revision,event);process.exitCode=43;
+    } catch(error){console.error(String(error));process.exitCode=44;}finally{await server.close();}
+  `;
+  const child=spawn(process.execPath,["--input-type=module","-e",script],{cwd:process.cwd(),stdio:["pipe","ignore","pipe"]});
+  onTestFinished(async()=>{if(child.exitCode===null && child.signalCode===null){child.kill("SIGKILL");await once(child,"exit");}});
+  let stderr="";child.stderr.on("data",data=>{stderr+=String(data).slice(0,4096);});
+  const exited=once(child,"exit");child.stdin.end(JSON.stringify({dir,spec,event,revision:before.revision}));
+  const [code,signal]=await exited;expect([code,signal],stderr).toEqual([null,"SIGKILL"]);
+  const recovered=await migrationJournal(dir,spec,ports).open();
+  expect(recovered.revision).toBe(before.revision+1);expect(recovered.events.at(-1)?.kind).toBe("revoke-permits");
+  expect(recovered.targets.flatMap(t=>t.history).some(e=>e.intent.step==="stop")).toBe(false);
+  await expect(journal.fleet.transition(dir,recovered.revision,event)).rejects.toThrow();
 });
 
 test("compatible v2 stays readable but cannot contain a cut or start prepare",async({onTestFinished})=>{

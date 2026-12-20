@@ -165,6 +165,16 @@ test('journal restoration certifies each missing site after the verified trial r
   expect(await restore(resumed,f.plan,roots[0].intent.action)).toHaveLength(6);
   expect(f.effects.filter(e=>e.startsWith('launch'))).toHaveLength(8);
 });
+test('a retirement-aware trial certificate says retirement is not reversed',async()=>{
+  const f=fixture(),spec=f.driver.run.spec;
+  f.driver.run.spec={...spec,version:3,retirement:1,cut:f.driver.cut,cutPin:{attempt:f.driver.cut.attempt,sha256:hash('cut'),bytes:1},
+    generations:Object.fromEntries(f.driver.sites.map(site=>[site,2]))};
+  const ref=await f.restore();
+  expect(JSON.parse(readFileSync(f.file,'utf8')).retirement).toBe('not-reversed');
+  f.select(ref);
+  await expect(f.checkTrial()).resolves.toEqual(ref);
+});
+
 test('trial stops at first plan and restores the controller last',async()=>{
   const f = fixture();
   const artifact = await f.restore();

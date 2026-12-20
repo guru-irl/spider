@@ -58,6 +58,25 @@ test("the approval preview covers all static inputs without run evidence",({onTe
   expect(()=>describeCutScope({...f.scope,limits},window)).toThrow();
 });
 
+test("retirement digests and counts are part of the approved retained scope",async ({onTestFinished})=>{
+  const root=setup(onTestFinished),f=fixture(root);
+  const retire={ [machines[0].id]:{expectSha256:h("a"),protectSha256:h("b"),counts:{absent:2,stub:1,legacy:3,staleBinding:4,orphanBinding:5}} };
+  const input={...f.scope,retire}, preview=describeCutScope(input,window);
+  expect(preview.scope).toMatchObject({retire});
+  expect(preview.scopeSha256).not.toBe(f.claim.scope);
+  await expect(bindCut(root,f.a,input,window,"trial",f.ports)).rejects.toThrow();
+  f.claim.scope=preview.scopeSha256;
+  const pin=await bindCut(root,f.a,input,window,"trial",f.ports),cut=await readCut(root,f.a,pin);
+  mkdirSync(join(root,"roam/deploy/runs",run),{recursive:true,mode:0o700});
+  await retainCut(root,f.a,pin,run);
+  expect(readRetainedCut(root,f.a,pin,run,cut).scope).toMatchObject({retire});
+  const rows=producers();
+  const planned=await planScope(root,f.a,pin,run,cut,{producers:async()=>rows,verify:async()=>{}});
+  expect(planned).toMatchObject({retire});
+  expect(()=>describeCutScope({...input,retire:{[id(99)]:retire[machines[0].id]}},window)).toThrow();
+  expect(()=>describeCutScope({...input,retire:{[machines[0].id]:{...retire[machines[0].id],counts:{...retire[machines[0].id].counts,stub:-1}}}},window)).toThrow();
+});
+
 test("an approved trial round trips its pinned private bytes and cannot replay",async ({onTestFinished})=>{
   const root=setup(onTestFinished), f=fixture(root);
   const pin=await bindCut(root,f.a,f.scope,window,undefined,f.ports);

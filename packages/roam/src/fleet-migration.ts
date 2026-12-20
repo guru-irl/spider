@@ -1,5 +1,6 @@
 import { validSnapshots, type SnapshotMap } from "./deploy-snapshot-map";
 import { createHash, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
@@ -8,6 +9,7 @@ import { actionId, canonicalJson, isArtifact, strictFleetJson, type Phase, type 
 import { recordIO, type CompatibleSpec, type Digest, type Entry, type FleetEvent, type FleetRun, type FleetSpec, type Home, type TargetState } from "./fleet-record";
 import { scheduledActions, type Action } from "./fleet-order";
 import { isMachineId } from "./machine-id";
+import { verifyRetirementInputs, type RetirementAuthority } from "./deploy-retirement";
 
 export type Cut = {
   id:"ledger-v15"; mode:"trial"|"apply"; attempt:string; approval:Digest; scope:Digest; release:Digest;
@@ -16,7 +18,7 @@ export type Cut = {
 };
 export type MigrationSpec = Omit<CompatibleSpec,"version"> & {
   snapshots?:SnapshotMap;
-  version:3; cut:Cut; cutPin:{attempt:string;sha256:Digest;bytes:number}; generations:Readonly<Record<MachineId,number>>;
+  version:3; cut:Cut; cutPin:{attempt:string;sha256:Digest;bytes:number}; generations:Readonly<Record<MachineId,number>>; retirement?:1;
 };
 type Ref = Stage["manifest"];
 export type Pin = {machine:MachineId;ref:Ref};
@@ -24,7 +26,7 @@ type Boundary = "prepare"|"restore"|"convert"|"ready";
 type Parent = "prepare"|"convert";
 const preparation = {
   "db:inventory":[0,5], "db:backup-a":[1], "db:sync":[2], "db:streams":[3,4], "db:backup-b":[6],
-  "db:collect":[7], "db:plan":[8], "db:settle":[9], "pin:backup-a":[10], "pin:backup-b":[11], "db:distribute":[12],
+  "db:collect":[7], "db:plan":[8], "db:settle":[9], "pin:backup-a":[10], "pin:backup-b":[11], "db:distribute":[12], "catalog:retire":[13],
 } as const;
 const conversion = ["db:inventory","db:repeat","db:preflight","db:apply","db:export","db:proof","db:committed"] as const;
 export type ChildVerb = keyof typeof preparation | typeof conversion[number];
@@ -65,12 +67,16 @@ export type MigrationState = Omit<FleetRun,"spec"|"outcome"> & {
   roots:readonly Root[];planned:readonly Reservation[];children:readonly Child[];proofs:readonly TrialProof[];events:readonly TrialEvent[];
   firstApply:Pin|null;pendingInputs:readonly Inputs[];producers:readonly Pin[];transfers:readonly Evidence[];
 };
+export type RevocationRequest = {revision:number;at:number;sites:readonly {machine:MachineId;pause:Digest;generation:number}[]};
 export type MigrationPorts = {
+  // Return only sites with authenticated revocation of this pause and generation.
+  confirmedRevocations?(spec:MigrationSpec,request:RevocationRequest):readonly MachineId[];
   // Use the extended wire codec. The compatible wire only accepts ordinary phases.
   actionId(parent:string,machine:MachineId,verb:ChildVerb|Boundary,inputSha256:Digest,ordinal:number):Digest;
   // Authenticate the retained evidence, including the independent observation and its validity interval.
   verify(spec:MigrationSpec,row:Row,source:Entry|Root|Child|Reservation|null):boolean;
   beforeIntent(state:MigrationState,event:Extract<MigrationEvent,{kind:"intent"|"begin"|"child"}>,at:number):Promise<boolean>;
+  retirement?:RetirementAuthority;
 };
 const hash = (value:unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 const same = (x:unknown,y:unknown) => canonicalJson(x) === canonicalJson(y);
@@ -82,8 +88,8 @@ function requireRow(ok:unknown):asserts ok { if (!ok) throw Error("transition-in
 
 export function validMigrationSpec(value:unknown):value is MigrationSpec {
   if (!obj(value) || value.version!==3) return false;
-  const {cut,cutPin,generations,snapshots,...fields} = value, base = {...fields,version:2};
-  if (!recordIO.validSpec(base) || base.schema!==15 || base.machines.length!==8) return false;
+  const {cut,cutPin,generations,retirement,snapshots,...fields} = value, base = {...fields,version:2};
+  if (retirement!==undefined && retirement!==1 || !recordIO.validSpec(base) || base.schema!==15 || base.machines.length!==8) return false;
   if (Object.hasOwn(value,"snapshots") && !validSnapshots(snapshots,base.run,base.machines)) return false;
   return obj(cut) && exact(cut,["id","mode","attempt","approval","scope","release","old","helper","policy","window","environment"]) &&
     cut.id==="ledger-v15" && (cut.mode==="trial" || cut.mode==="apply") && isMachineId(cut.attempt) &&
@@ -174,7 +180,7 @@ function eligible(state:MigrationState,site:TargetState,now:number):Unit|undefin
   }
 }
 
-function requireChild(state:MigrationState,r:Reservation,at:number) {
+function requireChild(state:MigrationState,r:Reservation,at:number,retirement:boolean) {
   const {spec,roots,children,events,proofs,planned} = state, {step,verb,target,parent,ordinal,sample} = r;
   const active = roots.find(root=>root.intent.action===parent);
   requireRow(active && !active.result && active.intent.step===step && (step==="prepare" || step==="convert") &&
@@ -197,7 +203,13 @@ function requireChild(state:MigrationState,r:Reservation,at:number) {
   const hub = spec.hub;
   if (has("db:plan",hub)) requireRow(verb==="db:distribute" && spec.cut.mode==="apply");
   switch (verb) {
-    case "db:settle": case "db:inventory":
+    case "catalog:retire":
+      requireRow(retirement && sample===0 && !children.some(c=>c.parent===parent && (c.verb==="db:settle" || c.verb==="db:backup-a")));
+      break;
+    case "db:settle":
+      if (retirement) requireRow(all("catalog:retire"));
+      break;
+    case "db:inventory":
       if (sample===1) requireRow(all("db:streams",1));
       break;
     case "db:backup-a": requireRow(all("db:settle") && all("db:inventory")); break;
@@ -217,6 +229,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
   requireRow(exact(raw,["spec","specSha256","revision","start","journal"]) && validMigrationSpec(expected));
   const log = raw as MigrationLog;
   const {spec,specSha256,start,journal} = log;
+  requireRow(spec.retirement!==1 || !!ports.retirement);
   requireRow(same(spec,expected) && specSha256===hash(expected) && exact(start,["at","mono","up","boot"]) &&
     recordIO.validClock(start) && start.at>=spec.readyAt && Array.isArray(journal) && log.revision===journal.length);
   const {hub,cut,run,machines} = spec;
@@ -268,8 +281,17 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         const ordinal = t.history.length+roots.filter(r=>r.intent.target===target).length;
         requireRow(exact(e,["kind","target","step","action"]) && !roots.some(r=>r.intent.target===target && r.intent.step===step) &&
           targets.every(t=>!pending(t) && t.next!=="hold") && settled());
-        if (step==="restore") requireRow(cut.mode==="trial" && progress.plan && events.some(e=>e.kind==="revoke-permits"));
-        else {
+        if (step==="restore") {
+          const revoked=events.find(e=>e.kind==="revoke-permits");
+          requireRow(cut.mode==="trial" && progress.plan && revoked);
+          const sites=machines.map(machine=>{
+            const pause=site(machine).history.findLast(h=>h.intent.step==="pause" && h.result?.kind==="success");
+            requireRow(pause);
+            return {machine,pause:pause.intent.action,generation:spec.generations[machine]!};
+          });
+          const confirmed=ports.confirmedRevocations?.(structuredClone(spec),{revision:revoked.revision,at:revoked.at,sites});
+          requireRow(Array.isArray(confirmed) && confirmed.length===machines.length && new Set(confirmed).size===machines.length && machines.every(m=>confirmed.includes(m)));
+        } else {
           requireRow(target===hub && roots.every(r=>r.result));
           if (step==="prepare") requireRow(!roots.length && stopBarrier(state,at));
           else if (step==="convert") requireRow(cut.mode==="apply" && progress.plan);
@@ -288,11 +310,15 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         if (e.kind==="inputs") {
           const step = root.intent.step;
           requireRow(exact(e,["kind","parent","verb","pin"]) && (step==="prepare" || step==="convert") &&
-            typeof e.verb==="string" && (e.verb.startsWith("db:") || (step==="prepare" && pin.machine===hub && (e.verb==="pin:backup-a" || e.verb==="pin:backup-b"))) &&
+            typeof e.verb==="string" && (e.verb.startsWith("db:") || (step==="prepare" && e.verb==="catalog:retire") || (step==="prepare" && pin.machine===hub && (e.verb==="pin:backup-a" || e.verb==="pin:backup-b"))) &&
             (cut.mode==="apply" || e.verb!=="db:distribute") &&
             from.slot==="inputs" && artifact.name==="inputs.json" && artifact.bytes<=1048576 &&
             !pendingInputs.some(p=>p.parent===e.parent && p.pin.machine===pin.machine) && planned.length===children.length);
           migrationOrdinal(step,e.verb,0);
+          if (e.verb==="catalog:retire") {
+            requireRow(spec.retirement===1 && ports.retirement);
+            verifyRetirementInputs(spec,pin.machine,pin.ref,ports.retirement);
+          }
           pendingInputs.push(e);
         } else {
           requireRow(exact(e,["kind","parent","source","pin"]) && producers.some(p=>same(p,e.source)));
@@ -308,7 +334,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
       case "reserve": {
         requireRow(exact(e,["kind","parent","step","target","verb","sample","ordinal","action","input","inputsSha256"]) &&
           digest(e.parent) && (e.inputsSha256===null || digest(e.inputsSha256)) && planned.length===children.length);
-        requireChild(state,e,at);
+        requireChild(state,e,at,spec.retirement===1);
         checkPin(e.input,spec,e.target,e.input.ref.from.action,"input");
         requireRow(producers.filter(p=>same(p,e.input)).length===1);
         const inputs = pendingInputs.find(p=>p.parent===e.parent && p.pin.machine===e.target);
@@ -322,7 +348,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
       case "child": {
         const r = planned[children.length];
         requireRow(exact(e,["kind","action"]) && r && r.action===e.action);
-        requireChild(state,r,at);
+        requireChild(state,r,at,spec.retirement===1);
         const i = pendingInputs.findIndex(p=>p.parent===r.parent && p.pin.machine===r.target);
         const document = i<0 ? null : pendingInputs.splice(i,1)[0]!.pin;
         const inputs = (document ?? r.input).ref.artifact;
@@ -338,6 +364,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         requireRow(exact(e,["kind","action","outcome","pin","observation"]) && c && !c.result && c.action===e.action);
         if (e.outcome==="success") {
           checkPin(e.pin,spec,c.target,c.action);
+          if (c.verb==="catalog:retire") requireRow(e.pin.ref.artifact.name==="retirement.json");
           checkRef(e.observation,run,c.action,"observe");
         } else {
           requireRow(["failed","unknown","unpublished"].includes(e.outcome) && e.pin===null);
@@ -376,11 +403,11 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
       }
       case "permit":
         requireRow(exact(e,["kind","pin"]) && fresh("permit",e.pin,at) && !roots.length &&
-          !events.some(v=>v.kind==="permit" && v.pin.machine===e.pin.machine));
+          !events.some(v=>v.kind==="revoke-permits" || v.kind==="permit" && v.pin.machine===e.pin.machine));
         events.push({...e,revision,at}); break;
       case "revoke-permits":
-        requireRow(exact(e,["kind"]) && cut.mode==="trial" && progress.plan && !events.some(v=>v.kind==="revoke-permits"));
-        verify(null); events.push({...e,revision,at}); break;
+        requireRow(exact(e,["kind"]) && cut.mode==="trial" && !events.some(v=>v.kind==="revoke-permits"));
+        events.push({...e,revision,at}); break;
       case "finish": {
         const root = roots.find(r=>r.intent.action===e.action);
         requireRow(exact(e,["kind","action","pin"]) && root && !root.result && settled());
@@ -470,8 +497,8 @@ export function trialView(state:MigrationState):Omit<MigrationState,"targets"> &
   const trial:TrialJournal = {
     version:3,run:spec.run,cut:{...spec.cut,mode:"trial"},workers:spec.workers,generations:spec.generations,
     bindings:targets.flatMap(t=>t.history.map(h=>({action:h.intent.action,parent:spec.run,...binding(spec,t.target)}))),
-    proofs,events,planned:planned.filter(r=>r.verb.startsWith("db:")).map(dbPlan),
-    children:children.filter(c=>c.verb.startsWith("db:")).map(c=>({action:c.action,child:dbPlan(c),revision:c.revision,
+    proofs,events,planned:planned.filter(r=>r.verb.startsWith("db:") || r.verb==="catalog:retire").map(dbPlan),
+    children:children.filter(c=>c.verb.startsWith("db:") || c.verb==="catalog:retire").map(c=>({action:c.action,child:dbPlan(c),revision:c.revision,
       intentAt:c.intentAt,worker:c.worker,generation:c.generation,result:c.result && {kind:c.result.outcome,at:c.result.at,observation:c.result.observation}})),
   };
   return {...state,targets,trial};
@@ -493,9 +520,11 @@ const intentKind = (e:MigrationEvent):e is Extract<MigrationEvent,{kind:"intent"
   e.kind==="intent" || e.kind==="begin" || e.kind==="child";
 
 export type MigrationJournal = {
+  retirement?:RetirementAuthority;
   open():Promise<MigrationState>;
   read():Promise<MigrationState>;
   append(revision:number,event:MigrationEvent):Promise<MigrationState>;
+  revoke(state:MigrationState):Promise<MigrationState>;
   fleet:{
     openRun(directory:string,initial?:FleetSpec):Promise<FleetRun>;
     transition(directory:string,revision:number,event:FleetEvent):Promise<FleetRun>;
@@ -513,6 +542,15 @@ export type MigrationJournal = {
   close(run:FleetRun|MigrationState,outcome:"trial-complete"|"completed"):Promise<void>;
 };
 
+export type MigrationHead = {revision:number;specSha256:string;revoked:boolean};
+/** Read the verified head without acquiring a second journal lock. */
+export async function currentHead(journal:MigrationJournal):Promise<MigrationHead> {
+  const state=await journal.read();
+  return {revision:state.revision,specSha256:state.specSha256,revoked:state.events.some(e=>e.kind==="revoke-permits")};
+}
+/** Record the local refusal; site revocation confirmation remains a separate requirement. */
+export async function revokeJournal(journal:MigrationJournal,state:MigrationState):Promise<void> {await journal.revoke(state);}
+
 /** Bind a single approved cut. A reopen never infers the expected cut from the mutable log. */
 export function migrationJournal(directory:string,approved:MigrationSpec,ports:MigrationPorts):MigrationJournal {
   const spec = structuredClone(approved);
@@ -523,6 +561,8 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
   // Synchronous driver queries refer to the latest verified revision under the single-driver lock.
   let latest:Pick<MigrationState,"revision"|"pendingInputs"|"producers">|undefined;
   const projections = new WeakMap<MigrationSpec,MigrationState>();
+  type Lease = {accepting:boolean;baseRevision:number;pending?:Promise<MigrationState>};
+  const held=new AsyncLocalStorage<Lease>();
   function publish(state:MigrationState) {
     projections.set(state.spec,state);
     const {revision,pendingInputs,producers} = state;
@@ -553,23 +593,47 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
   async function append(revision:number,change:MigrationEvent) {
     const event = structuredClone(change);
     return recordIO.locked(await recordIO.directory(directory,true),async()=>{
-      const {log,state} = await load();
-      if (!intentKind(event) && log.journal.some(r=>same(r.event,event))) return state;
-      if (revision!==log.revision) throw Error("revision-conflict");
-      const clock = await recordIO.sample();
-      log.journal.push({...clock,event,...(intentKind(event)?{nonce:randomUUID()}:{})});
-      log.revision++;
-      if (intentKind(event)) {
-        // Validate the proposed row before invoking the locked authorization callback. Sample again
-        // after it returns so elapsed verification time cannot extend a permit or a cut window.
-        decode(log);
-        requireRow(await ports.beforeIntent(state,structuredClone(event),clock.at)===true);
-        Object.assign(log.journal.at(-1)!,await recordIO.sample());
-      }
-      const next = decode(log);
+      const lease:Lease={accepting:false,baseRevision:revision};
+      return held.run(lease,async()=>{
+        const {log,state} = await load();
+        if (!intentKind(event) && log.journal.some(r=>same(r.event,event))) return state;
+        if (revision!==log.revision) throw Error("revision-conflict");
+        const clock = await recordIO.sample();
+        log.journal.push({...clock,event,...(intentKind(event)?{nonce:randomUUID()}:{})});
+        log.revision++;
+        if (intentKind(event)) {
+          // A refusal may be recorded while this lock is held. Never overwrite it with
+          // the proposed intent, even if the policy later returns true or throws.
+          decode(log);
+          let allowed:boolean;
+          lease.accepting=true;
+          try {allowed=await ports.beforeIntent(state,structuredClone(event),clock.at);}
+          finally {lease.accepting=false;if (lease.pending) await lease.pending;}
+          const current=await load();
+          if (current.state.revision!==state.revision) throw Error("revision-conflict");
+          requireRow(allowed===true);
+          Object.assign(log.journal.at(-1)!,await recordIO.sample());
+        }
+        const next = decode(log);
+        await writePrivateJson(file,log,undefined,maximum);
+        return publish(next);
+      });
+    });
+  }
+  async function revoke(run:MigrationState):Promise<MigrationState> {
+    const expected=checked(run),lease=held.getStore();
+    if (!lease) return append(expected.revision,{kind:"revoke-permits"});
+    requireRow(lease.accepting && lease.baseRevision===expected.revision);
+    if (!lease.pending) lease.pending=(async()=>{
+      const {log,state}=await load();
+      if (state.events.some(e=>e.kind==="revoke-permits")) return state;
+      if (state.revision!==expected.revision) throw Error("revision-conflict");
+      log.journal.push({...await recordIO.sample(),event:{kind:"revoke-permits"}});log.revision++;
+      const next=decode(log);
       await writePrivateJson(file,log,undefined,maximum);
       return publish(next);
-    });
+    })();
+    return lease.pending;
   }
   function checked(run:FleetRun|MigrationState):MigrationState {
     guard(run.directory);
@@ -630,7 +694,7 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
   async function close(run:FleetRun|MigrationState,outcome:"trial-complete"|"completed") {
     await append(checked(run).revision,{kind:"close",outcome});
   }
-  return {open,append,fleet,begin,finish,intent,close,progress:(run:FleetRun|MigrationState)=>checked(run).progress,
+  return {retirement:ports.retirement,open,append,revoke,fleet,begin,finish,intent,close,progress:(run:FleetRun|MigrationState)=>checked(run).progress,
     read:async()=>(await load()).state,
     stopped:(run,at)=>stopBarrier(checked(run),at),trial:run=>trialView(checked(run)),
     async firstApply(run) { checked(run); return (await load()).state.firstApply; },

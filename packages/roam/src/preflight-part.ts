@@ -7,14 +7,17 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import { isMachineId } from "./machine-id";
 import type { ManifestPart, SourceList } from "./ledger-upgrade-inventory";
 import type { CohortEvidence } from "./ledger-upgrade-contracts";
-import type { RehearsalPart } from "./preflight-inventory";
+import { backupStores } from "./preflight-backup";
+import { createBackupGuard } from "./preflight-guard";
+
+type RehearsalPart = { kind: "rehearsal"; machine: MachineId; cohort: string; content: ManifestPart };
 
 export type LocalRequest = { run: string; releaseSha256: string; cohort: string; machines: readonly MachineId[]; sources: readonly SourceList[]; metadataSha256: string; scratch: string };
 export type RehearsalRequest = LocalRequest & Pick<CohortEvidence, "writers" | "stores" | "holders">;
 export type BoundPart = RehearsalPart & { run: string; releaseSha256: string; digest: string };
 export type PartProviders = {
-  sealInventory: typeof import("./preflight-inventory").sealInventory;
-  collectRehearsal: typeof import("./preflight-inventory").collectRehearsal;
+  sealInventory(sources: SourceList, scratch: string): { metadataSha256: string; databases: readonly string[] };
+  collectRehearsal(sources: SourceList, cohort: string, scratch: string, copies: ReadonlyMap<string, string>): RehearsalPart;
   backupStores: typeof import("./preflight-backup").backupStores;
   createBackupGuard: typeof import("./preflight-guard").createBackupGuard;
 };
@@ -35,14 +38,10 @@ function sameRoot(root: string, initial: { dev: number; ino: number }) {
   const now = rootIdentity(root);
   if (now.dev !== initial.dev || now.ino !== initial.ino) throw new Error("unavailable");
 }
-async function defaults(): Promise<PartProviders> {
-  const [inventory, backup, guard] = await Promise.all([import("./preflight-inventory"), import("./preflight-backup"), import("./preflight-guard")]);
-  return { sealInventory: inventory.sealInventory, collectRehearsal: inventory.collectRehearsal,
-    backupStores: backup.backupStores, createBackupGuard: guard.createBackupGuard };
-}
+type InventoryPorts = Pick<PartProviders, "sealInventory" | "collectRehearsal"> & Partial<Pick<PartProviders, "backupStores" | "createBackupGuard">>;
 
 /** A rehearsal part is advisory; it is never a cold migration manifest. */
-export async function makePart(request: LocalRequest, machine: MachineId, injected?: PartProviders): Promise<BoundPart> {
+export async function makePart(request: LocalRequest, machine: MachineId, injected?: InventoryPorts): Promise<BoundPart> {
   try {
     if (!request || !isMachineId(machine) || !isMachineId(request.run) || !digest(request.releaseSha256) ||
         !digest(request.metadataSha256) || typeof request.cohort !== "string" || !request.cohort.trim() ||
@@ -55,7 +54,8 @@ export async function makePart(request: LocalRequest, machine: MachineId, inject
     const source = request.sources.find(s => s.machine === machine)!;
     const requestSeal = canonicalScopedJson(request);
     const root = rootIdentity(request.scratch);
-    const providers = injected ?? await defaults();
+    if (!injected) throw new Error("unavailable");
+    const providers: PartProviders = { backupStores, createBackupGuard, ...injected };
     const seal = () => {
       if (canonicalScopedJson(request) !== requestSeal) throw new Error("source-mismatch");
       sameRoot(request.scratch, root);

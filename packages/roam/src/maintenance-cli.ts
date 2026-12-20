@@ -113,15 +113,23 @@ export async function savePause(root: string, state: SavedPause, prior: SavedPau
   });
 }
 const defaultPorts: MaintenancePorts = {
-  authority: async () => ({ ok: true }), loaderCapability: async () => fail, externalInhibition: async () => fail,
-  observeJobs: async root => { const name = "./maintenance-jobs"; return (await import(name)).observeJobs(root); },
-  drainJobs: async (root, jobs) => { const name = "./maintenance-jobs"; return (await import(name)).drainJobs(root, jobs); },
-  readPreflight: async (file, expected) => { const name = "./preflight"; return (await import(name)).readPreflight(file, expected); },
+  authority: async () => fail, loaderCapability: async () => fail, externalInhibition: async () => fail,
+  observeJobs: async root => (await import("./maintenance-jobs")).observeJobs(root),
+  drainJobs: async (root, jobs) => (await import("./maintenance-jobs")).drainJobs(root, jobs),
+  readPreflight: async (file, expected) => {
+    const { version, run, machine, releaseSha256, rosterSha256, observedAt, expiresAt } = expected;
+    if (!isMachineId(machine)) throw Error("binding-mismatch");
+    return (await import("./preflight")).readPreflight(file, { version, run, machine, releaseSha256, rosterSha256, observedAt, expiresAt });
+  },
 };
 function output(io: IO, run: string, machine: string | null, phase: string, outcome: string, reason: string, checks: Record<string, string>, count: number): void {
   io.out(JSON.stringify({ version: 1, run, machine, phase, outcome, reason, checks, count }) + "\n");
 }
 export async function runMaintenance(root: string, args: readonly string[], io: IO): Promise<number> {
+  if (args[0] === "resume") {
+    if (args.length !== 5 || args[1] !== "--run" || !uuid.test(args[2] ?? "") || args[3] !== "--record" || !args[4] || args[4].startsWith("--")) return 2;
+    return (await import("./maintenance-resume")).resumeMaintenance(root, args[2], args[4], io);
+  }
   return runMaintenanceWithPorts(root, args, io, defaultPorts);
 }
 export async function runMaintenanceWithPorts(root: string, args: readonly string[], io: IO, ports: MaintenancePorts): Promise<number> {
@@ -140,7 +148,7 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
       let stored = load(dir, run);
       if (op === "pause") {
         const bytes = privateBytes(dir, file!), record = parseRecord(bytes, run); machine = record.machine;
-        if (dirname(record.preflight) !== dir || resolve(record.preflight) !== record.preflight) throw Error("record-invalid");
+        if (record.preflight !== join(dir, "preflight", run, record.machine, "proof.json")) throw Error("record-invalid");
         if (stored?.file && (stored.file !== file || stored.sha256 !== hash(bytes))) throw Error("phase-conflict");
         if (!stored || !stored.file) {
           if (stored && (stored.attempted || stored.failed || stored.state.phase !== "fenced" ||
@@ -164,7 +172,7 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
       ].map(p => p.catch(() => fail)));
       pinned();
       ["authority", "loaderCapability", "externalInhibition"].forEach((key, i) => { checks[key] = results[i]?.ok === true ? "verified" : "unverified"; });
-      if (results[0]?.ok !== true || results[1]?.ok !== true || op === "status" && results[2]?.ok !== true) { output(io, run, machine, phase, "hold", "unverified", checks, count); return 1; }
+      if (results.some(result => result?.ok !== true)) { output(io, run, machine, phase, "hold", "unverified", checks, count); return 1; }
       if (!sameJobs(state.jobs, current, stored.attempted)) throw Error("job-drift");
       const marker = readPause(root);
       if (marker && "closed" in marker) throw Error("pause-closed");

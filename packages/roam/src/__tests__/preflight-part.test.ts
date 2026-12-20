@@ -1,10 +1,12 @@
-import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { onTestFinished, test, expect } from "vitest";
+import { onTestFinished, test, expect, vi } from "vitest";
 import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
 import type { ManifestPart, SourceList } from "../ledger-upgrade-inventory";
 import { makePart, type LocalRequest, type PartProviders } from "../preflight-part";
+import * as backup from "../preflight-backup";
+import * as guard from "../preflight-guard";
 
 const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -41,6 +43,34 @@ test("publishes a bound advisory part using the content digest", async () => {
   expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(part);
   expect(lstatSync(path).mode & 0o777).toBe(0o600);
   expect(lstatSync(path).nlink).toBe(1);
+});
+
+test("holds without an inventory provider and publishes nothing", async () => {
+  const { request, scratch } = fixture();
+  await expect(makePart(request, machine)).rejects.toThrow("unavailable");
+  expect(readdirSync(scratch)).toEqual([]);
+});
+
+test("uses guarded backup providers with an injected inventory", async () => {
+  const { request, providers } = fixture();
+  onTestFinished(() => vi.restoreAllMocks());
+  vi.spyOn(guard, "createBackupGuard").mockImplementation(providers.createBackupGuard);
+  vi.spyOn(backup, "backupStores").mockImplementation(providers.backupStores);
+  const inventory = { sealInventory: providers.sealInventory, collectRehearsal: providers.collectRehearsal };
+  expect((await makePart(request, machine, inventory)).kind).toBe("rehearsal");
+});
+
+test("preserves the real unsupported guard refusal through part production", async () => {
+  const { request, providers, scratch } = fixture();
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "part-source-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "store.db"); writeFileSync(file, Buffer.alloc(100), { mode: 0o600 });
+  await expect(makePart(request, machine, {
+    sealInventory: () => ({ metadataSha256: metadata, databases: [file] }),
+    collectRehearsal: providers.collectRehearsal,
+    createBackupGuard: () => guard.createBackupGuard("win32"),
+  })).rejects.toThrow("guard-unavailable");
+  expect(readdirSync(scratch)).not.toContain("part.json");
 });
 
 test("refuses a request changed while the backup is in flight", async () => {

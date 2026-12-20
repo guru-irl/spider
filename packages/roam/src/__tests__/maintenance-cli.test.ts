@@ -7,7 +7,9 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import * as processIdentity from "../../../subagents/src/process-identity";
 import * as registry from "@spider/herdr/sessions/registry";
 import { beginPause, readPause, withAdmission } from "../maintenance";
-import { readSavedPause, runMaintenanceWithPorts, savePause } from "../maintenance-cli";
+import { readSavedPause, runMaintenance, runMaintenanceWithPorts, savePause } from "../maintenance-cli";
+import * as preflight from "../preflight";
+import * as jobs from "../maintenance-jobs";
 
 const run = "a1111111-1111-4111-8111-111111111111";
 const machine = "b2222222-2222-4222-8222-222222222222";
@@ -29,7 +31,7 @@ function fixture(failed?: "authority" | "loaderCapability" | "externalInhibition
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   const file = join(root, "roam", "record.json");
   const record = { version: 1, run, machine, action: run, releaseSha256: digest, rosterSha256: digest,
-    observedAt: Date.now() - 1000, expiresAt: Date.now() + 60000, preflight: join(root, "roam", "proof.json"),
+    observedAt: Date.now() - 1000, expiresAt: Date.now() + 60000, preflight: join(root, "roam", "preflight", run, machine, "proof.json"),
     authoritySha256: digest, loadersSha256: digest, inhibitionSha256: digest };
   writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
   const job = { mode: "hub" as const, label: "test", definitionSha256: digest, node: "/node", path: "/path",
@@ -136,6 +138,34 @@ it("preserves a preflight cleanup refusal without publishing the fence", async (
   expect(readPause(f.root)).toBeNull();
 });
 
+it("accepts the run and machine scoped compatible proof location", async () => {
+  const f = fixture();
+  const record = { ...f.record, preflight: join(f.root, "roam", "preflight", run, machine, "proof.json") };
+  writeFileSync(f.file, JSON.stringify(record));
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(0);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "stop-permitted" });
+});
+
+it("passes only the compatible binding to the real preflight boundary", async () => {
+  const f = fixture();
+  const read = vi.spyOn(preflight, "readPreflight").mockRejectedValue(new Error("binding-mismatch"));
+  expect(await runMaintenance(f.root, ["pause", "--run", run, "--record", f.file], f.io)).toBe(1);
+  expect(read).toHaveBeenCalledWith(f.record.preflight, {
+    version: 1, run, machine, releaseSha256: digest, rosterSha256: digest,
+    observedAt: f.record.observedAt, expiresAt: f.record.expiresAt,
+  });
+  expect(readPause(f.root)).toBeNull();
+});
+
+it("does not claim authority is verified without an independent provider", async () => {
+  const f = fixture();
+  vi.spyOn(preflight, "readPreflight").mockImplementation(async () => await f.ports.readPreflight() as Awaited<ReturnType<typeof preflight.readPreflight>>);
+  vi.spyOn(jobs, "observeJobs").mockResolvedValue([f.job]);
+  expect(await runMaintenance(f.root, ["pause", "--run", run, "--record", f.file], f.io)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", checks: { authority: "unverified" } });
+  expect(readPause(f.root)).toBeNull();
+});
+
 it("permits stop only when the independently supplied checks all pass and owners drain", async () => {
   const f = fixture();
   expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(0);
@@ -146,6 +176,14 @@ it.each(["authority", "loaderCapability", "externalInhibition"] as const)("repor
   const f = fixture(failed);
   expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).not.toBe(0);
   expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ run, outcome: "hold", checks: { [failed]: "unverified" } });
+});
+
+it("does not drain or publish a fence when external inhibition is unverified", async () => {
+  const f = fixture("externalInhibition"); let drains = 0;
+  const ports = { ...f.ports, drainJobs: async () => { drains++; return f.ports.drainJobs(); } };
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports)).toBe(1);
+  expect(drains).toBe(0);
+  expect(readPause(f.root)).toBeNull();
 });
 
 it("status only reads the snapshot and reports revoked inhibition", async () => {

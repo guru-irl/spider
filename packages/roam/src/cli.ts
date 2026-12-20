@@ -68,6 +68,10 @@ const HELP = `Usage: spider <command>
   spider roam setup [--hc <absolute path>] [--json]
   spider roam status [--json]
   spider roam sync [machine]
+  spider roam preflight --request <file>
+  spider roam maintenance pause|resume --run <uuid> --record <file>
+  spider roam maintenance status --run <uuid>
+  spider roam fleet start|status|resume --run-dir <dir> [--spec <file> | --receipt <file>]
   spider roam enable|disable
   spider roam doctor [machine]
   spider roam enroll <alias> --node <path> --hc <path> --box-root <path>
@@ -250,6 +254,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     io.out(HELP);
     return 0;
   }
+  if (argv[0] === "roam" && argv[1] === "preflight") return (await import("./preflight")).runPreflight(argv.slice(2), io);
+  if (argv[0] === "roam" && argv[1] === "maintenance") return (await import("./maintenance-cli")).runMaintenance(root, argv.slice(2), io);
+  if (argv[0] === "roam" && argv[1] === "fleet") return (await import("./fleet-cli")).runFleet(argv.slice(2), io);
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
     const use = "Use spider roam setup [--hc <absolute path>] [--json].\n";

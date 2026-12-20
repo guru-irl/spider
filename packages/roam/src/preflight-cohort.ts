@@ -17,7 +17,7 @@ type Ports = {
   makePart?: typeof import("./preflight-part").makePart;
   withParts?: typeof import("./preflight-parts").withParts;
   inspectBundleFile?: typeof import("./ledger-upgrade-inventory").inspectBundleFile;
-  migrationHeld?: typeof import("./migration-holds").migrationHeld;
+  migrationHeld?: (result: ReturnType<typeof import("./ledger-upgrade-inventory").inspectBundleFile>) => boolean;
 };
 export type RehearsalOp =
   | { mode: "rehearsal"; op: "part"; machine: MachineId; request: LocalRequest }
@@ -79,6 +79,8 @@ export async function inspectRehearsal(request: RehearsalRequest, ports?: Ports)
     if (!ports) fail("unavailable");
     validate(request, ports.site);
     if (![request.writers, request.stores, request.holders].every(Array.isArray)) fail("request-invalid");
+    if (!ports.migrationHeld) fail("unavailable");
+    const migrationHeld = ports.migrationHeld;
     const withParts = ports.withParts ?? (await import("./preflight-parts")).withParts;
     return await withParts(request, ports.transportFactory(ports.site), async (parts, directory) => {
       pathWithin(request.scratch, directory); privateDirectory(directory);
@@ -94,8 +96,7 @@ export async function inspectRehearsal(request: RehearsalRequest, ports?: Ports)
         let result: ReturnType<typeof import("./ledger-upgrade-inventory").inspectBundleFile>;
         try { result = (ports.inspectBundleFile ?? (await import("./ledger-upgrade-inventory")).inspectBundleFile)(file); }
         catch { return { ok: false, reason: "inspection-failed" } as const; }
-        const held = ports.migrationHeld ?? (await import("./migration-holds")).migrationHeld;
-        return held(result) ? { ok: false, reason: "migration-holds" } as const : { ok: true } as const;
+        return migrationHeld(result) ? { ok: false, reason: "migration-holds" } as const : { ok: true } as const;
       } finally { rmSync(temporary, { recursive: true }); }
     });
   } catch (error) { return { ok: false, reason: reason(error) }; }

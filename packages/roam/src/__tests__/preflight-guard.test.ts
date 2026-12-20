@@ -114,7 +114,7 @@ it.skipIf(!hasBarrierTool)("backs up idle WAL through the real barrier (requires
 it("holds an unsupported platform and a writable alias without publishing", async () => {
   const f = fixture(), db = new Database(f.file); db.close();
   const before = snapshot(f.source);
-  await expect(backupStores([f.file], f.scratch, createBackupGuard("win32"))).rejects.toThrow();
+  await expect(backupStores([f.file], f.scratch, createBackupGuard("win32"))).rejects.toThrow("guard-unavailable");
   const alias = join(f.scratch, "alias"); linkSync(f.file, alias);
   await expect(createBackupGuard(process.platform).run({ sources: [f.file], output: f.scratch, budgetMs: 1000 })).rejects.toThrow();
   expect(readFileSync(f.file)).toEqual(readFileSync(alias));

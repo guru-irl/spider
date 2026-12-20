@@ -33,7 +33,7 @@ export function backupSandboxPolicy(node: string, pkg: string, output: string, s
 /** Fail closed on platforms whose isolation has not been proved on the target runner. */
 export function createBackupGuard(platform: NodeJS.Platform): BackupGuard {
   return { async run(request) {
-    if (platform !== "darwin" || process.platform !== "darwin") throw new Error("Backup isolation unavailable");
+    if (platform !== "darwin" || process.platform !== "darwin") throw new Error("guard-unavailable");
     const node = realpathSync(process.execPath);
     const sqlite = realpathSync(require.resolve("better-sqlite3"));
     const binding = realpathSync(require.resolve("better-sqlite3/build/Release/better_sqlite3.node"));

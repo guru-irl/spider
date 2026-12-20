@@ -33,6 +33,17 @@ it("holds when inspection finds an impact despite evidence output", async () => 
   expect(readdirSync(f.scratch)).toEqual([]);
 });
 
+it("holds when no migration verdict provider is supplied", async () => {
+  const f = fixture();
+  const { migrationHeld: _omitted, ...ports } = f.ports;
+  let consumed = false;
+  const withParts = ports.withParts;
+  ports.withParts = async (...args) => { consumed = true; return withParts(...args); };
+  expect(await inspectRehearsal(f.request, ports as never)).toEqual({ ok: false, reason: "unavailable" });
+  expect(consumed).toBe(false);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
 it("rejects a missing peer before inspecting or writing a bundle", async () => {
   const f = fixture(); let inspected = false;
   f.parts.pop(); f.ports.inspectBundleFile = () => { inspected = true; return { verdicts: [], impacts: [] }; };

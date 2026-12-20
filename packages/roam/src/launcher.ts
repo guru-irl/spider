@@ -42,7 +42,7 @@ export function createLaunchTracker(input: { journal: Journal; machineId: string
   const { journal, machineId, coreId, bootId, sessionId } = input;
   if (!text(coreId) || !text(bootId)) throw new Error("Launch identity is unavailable");
   return {
-    begin(operationId: string, epoch: number, attempt?: { attemptId: string; resume: boolean }): boolean {
+    begin(operationId: string, epoch: number | null, attempt?: { attemptId: string; resume: boolean }): boolean {
       const begun = journal.begin({ id: operationId, machineId, expectedEpoch: epoch, kind: "exact-session-launch", args: sessionId === undefined ? {} : { sessionId } });
       if (begun.kind !== "new" && !(attempt?.resume && begun.kind === "pending")) return false;
       if (attempt) {
@@ -155,6 +155,7 @@ export function createLocalExactHc(input: {
       } catch { return {}; }
     },
     async run(request, observer) {
+      if (request.env.SPIDER_DEPLOY_LAUNCH_FILE !== undefined) throw new HerdrError("launch-environment-invalid", "The local launch transport cannot forward the deploy file");
       const terminal = request.terminal;
       if (!terminal || !terminal.background || !terminal.noNotify || !terminal.outliveParent || terminal.parent !== null) {
         throw new HerdrError("launch-environment-invalid", "A detached local terminal is required");
@@ -337,7 +338,7 @@ export function createExactLaunchAdapter(input: {
   journal: Journal;
   hc: LocalExactHc;
   clock: LaunchReconcilePorts["clock"];
-}): { launch(request: ExactSessionLaunchRequest, options?: { mode: "fresh" | "reconcile"; beforeSpawn?(): Promise<ExactLaunchAdmission> }): Promise<ExactLaunchResult> } {
+}): { launch(request: ExactSessionLaunchRequest | (Omit<ExactSessionLaunchRequest, "selection"> & { selection?: undefined }), options?: { mode: "fresh" | "reconcile"; beforeSpawn?(): Promise<ExactLaunchAdmission> }): Promise<ExactLaunchResult> } {
   const { base, journal, hc, clock } = input;
   return {
     async launch(request, options = { mode: "fresh" }) {

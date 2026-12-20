@@ -12,3 +12,10 @@ it('the exact command pins Pi inside the child, not only the hc client environme
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout.trim().split('\n')).toEqual(['/bin/sh', '/fixture/global', '/fixture/agent', '/fixture/handoff.json']);
 });
+
+it('builds exact selection as distinct argv entries, including a virtual router model', () => {
+  const paths = {globalRoot:'/fixture/global',agentDirectory:'/fixture/agent',handoffFile:'/fixture/handoff.json'};
+  const selection = {provider:'virtual',model:'router/model',thinking:'high' as const};
+  const argv = exactLaunchArgv('/bin/sh','/fixture/pi','/fixture/session with space.jsonl',{soft:1024,hard:65536},paths,selection);
+  expect(argv.slice(-9)).toEqual(['/fixture/pi','--session','/fixture/session with space.jsonl','--provider','virtual','--model','router/model','--thinking','high']);
+});

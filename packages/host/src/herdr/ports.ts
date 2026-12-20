@@ -401,7 +401,8 @@ function pendingNativeKeys(release: string, bytes: Buffer | null): KeySections {
   }));
 }
 
-export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly<NodeJS.ProcessEnv> = process.env, additionalPatches: AdditionalLookPatches = {}, reports: Pick<ReportAdapters, 'openPreview'> = {}): HerdrCliPorts & { spacePorts(request: SetupRequest): SpaceSetupPorts; roamPresentations(): Promise<RoamPresentationPorts>; dispose(): Promise<void> } {
+export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly<NodeJS.ProcessEnv> = process.env, additionalPatches: AdditionalLookPatches = {}, reports: Pick<ReportAdapters, 'openPreview'> = {},
+  resumePorts: { processInventory?: typeof createProcessInventory } = {}): HerdrCliPorts & { spacePorts(request: SetupRequest): SpaceSetupPorts; roamPresentations(): Promise<RoamPresentationPorts>; dispose(): Promise<void> } {
   const globalRoot = env.SPIDER_GLOBAL_ROOT ?? paths.globalRoot;
   let panes: Promise<PaneRuntime> | undefined;
   const paneRuntime = () => panes ??= (async () => {
@@ -1637,7 +1638,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         return await withMaintenanceLock(globalRoot, async () => {
           const generation = readPauseGeneration(globalRoot);
           if (generation === null || readPause(globalRoot) !== null) return watch;
-          const ports = { registry: createTerminalRegistry(root), refusalRoot: root, processInventory: createProcessInventory(root), coreStartedAt: () => coreStartedAt(request.config.core.binary, env) };
+          const ports = { registry: createTerminalRegistry(root), refusalRoot: root, processInventory: (resumePorts.processInventory ?? createProcessInventory)(root), coreStartedAt: () => coreStartedAt(request.config.core.binary, env) };
           let offer = await offerResume(identity, ports);
           if (!offer || !admitDeploy(globalRoot, 'resume', offer.sessionId)) return watch;
           if (mode === 'auto') {
@@ -1667,17 +1668,16 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const generation = issued === undefined ? 0 : Number(issued);
       if (generation === null || generation !== readPauseGeneration(globalRoot) || !admitDeploy(globalRoot, 'resume', selection.sessionId)) throw new HerdrError('maintenance-paused', 'Resume unavailable during maintenance');
       const launchEnv = { ...env }; delete launchEnv.SPIDER_HERDR_RESUME_GENERATION;
-      const root = join(globalRoot, 'herdr'), rawInventory = createProcessInventory(root);
+      const root = join(globalRoot, 'herdr'), rawInventory = (resumePorts.processInventory ?? createProcessInventory)(root);
       const inventory = selection.cutover ? selectedProcessInventory({ ...request.config, spaces: [{ name: selection.sessionId, sessions: [{ file: selection.file }] }] }, rawInventory, [{ file: selection.file, sessionId: selection.sessionId as SessionId }]) : rawInventory;
       const identity = { pid: process.pid, startIdentity: processStartTime(process.pid) ?? '' }; if (!identity.startIdentity) throw new HerdrError('process-identity-unavailable', 'Cannot claim a launch lease');
       let childExit: Promise<{ code: number | null; signal?: NodeJS.Signals | null; error?: Error }> | undefined;
       const file = await canonicalSessionFile(selection.file);
       const resume = !selection.cutover && env.HC_TERMINAL_ID && env.HC_TERMINAL_SOCKET ? { registry: createTerminalRegistry(root), terminal: await client(request).caller(env) } : undefined;
       await withProcessLock(root, `resume-launch:${file}`, () => launchSession({ sessionFile: file, sessionId: selection.sessionId as SessionId, cwd: selection.cwd, environment: { agentDirectory: request.config.agentDirectory, extensionArguments: [] } }, { leases: inventory.leases, processInventory: inventory, processIdentity: identity, env: launchEnv, resume, leasePolicy: selection.cutover ? { mode: 'cutover' } : { mode: 'switch', sessionId: selection.sessionId as SessionId },
-        spawnPi: async spawnRequest => withDeploySpawn(globalRoot, selection.sessionId, generation, async claim => {
+        spawnPi: async spawnRequest => withDeploySpawn(globalRoot, selection.sessionId, generation, async () => {
           const childEnv = { ...spawnRequest.env };
-          delete childEnv.SPIDER_DEPLOY_LAUNCH;
-          if (claim) childEnv.SPIDER_DEPLOY_LAUNCH = `${claim.permit.action}.${claim.token}`;
+          delete childEnv.SPIDER_DEPLOY_LAUNCH_FILE;
           const child = spawn(spawnRequest.argv[0], spawnRequest.argv.slice(1), { cwd: spawnRequest.cwd, env: childEnv, stdio: 'inherit' });
           // Subscribe before any await: startup failure can precede lease transfer or owner activation.
           childExit = new Promise(resolve => { child.once('exit', (code, signal) => resolve({ code, signal })); child.once('error', error => resolve({ code: null, error })); });

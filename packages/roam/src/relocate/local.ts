@@ -17,6 +17,7 @@ import { localRecordRows, readManagedPlacementValue, safePid, writeLocalRecord }
 import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { inspectSession, SessionNoteError } from "../session-file";
 import { readPause, readPauseGeneration, withAdmission } from "../maintenance";
+import { readAdmission } from "../deploy-admission";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { createStorePort } from "../stores";
 import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
@@ -1014,6 +1015,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     return ready;
   }
   async function start(home: RunningHome, placement: SessionPlacement, mode?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>> {
+    let admissionRefused = false;
     const generation = readPauseGeneration(options.root);
     if (generation === null || readPause(options.root) !== null) return refusal("start-pending", "Maintenance prevents a new session start.");
     async function launch(time?: ReadinessDeadline): Promise<V0Result<{ terminal: string }>> {
@@ -1055,6 +1057,11 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         }, time?.remaining, async spawn => {
           const admitted = await withAdmission(options.root, async () => {
             if (readPauseGeneration(options.root) !== generation) throw new Error("Maintenance generation changed");
+            const admission = await readAdmission(options.root);
+            if (admission.state !== "valid" || admission.mode !== "normal") {
+              admissionRefused = true;
+              throw new Error("Maintenance prevents a new session start");
+            }
             return spawn();
           });
           if (!admitted.admitted) throw new Error("Maintenance is paused");
@@ -1109,7 +1116,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         if (!checked?.ok) return checked ?? first;
         return await launch(time);
       } finally { time.close(); }
-    } catch { return refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
+    } catch { return admissionRefused ? refusal("start-pending", "Maintenance prevents a new session start.")
+      : refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
   }
   async function locate(machineId: string,id: SessionId): Promise<V0Result<SessionPlacement>> {
     if (options.cutover?.sessionBlockers[id]) return refusal("legacy-record-unconverted", "The saved local session records must be settled or converted first.");

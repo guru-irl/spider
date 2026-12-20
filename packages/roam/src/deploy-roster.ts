@@ -12,7 +12,7 @@ import type { Digest, Home } from "./fleet-record";
 
 type Selection = Pick<Session,"provider"|"model"|"thinking">;
 type Entry = { id:string; parent:string|null; type:string; provider?:unknown; modelId?:unknown; thinkingLevel?:unknown };
-type Transcript = { selection:Selection; leaf:string; bytes:number; sha256:string; parents:ReadonlyMap<string,string|null> };
+type Transcript = { selection:Partial<Selection>; leaf:string; bytes:number; sha256:string; parents:ReadonlyMap<string,string|null> };
 const wanted = new Set(["id","parentId","type","provider","modelId","thinkingLevel"]);
 function invalid():never { throw Error("invalid-session"); }
 
@@ -149,12 +149,22 @@ function transcript(file:string, prior?:Pin):Transcript {
       }
       id = entry.parent;
     }
-    if (!provider || !model || !thinking || !/^[A-Za-z0-9._/:-]{1,128}$/.test(provider) || !/^[A-Za-z0-9._/:-]{1,128}$/.test(model)) invalid();
-    return {selection:{provider,model,thinking},leaf,bytes:size,sha256:digest,parents:new Map([...entries].map(([id,e]) => [id,e.parent]))};
+    if (provider !== undefined && (!/^[A-Za-z0-9._/:-]{1,128}$/.test(provider) || !model || !/^[A-Za-z0-9._/:-]{1,128}$/.test(model))) invalid();
+    const selection:Partial<Selection> = {...(provider === undefined ? {} : {provider,model}),...(thinking === undefined ? {} : {thinking})};
+    return {selection,leaf,bytes:size,sha256:digest,parents:new Map([...entries].map(([id,e]) => [id,e.parent]))};
   } finally { closeSync(fd); }
 }
 
-export function readSelection(file:string):Selection { return transcript(file).selection; }
+function selectedSelection(recorded:Partial<Selection>, live?:Readonly<{provider:string;model:string;thinking:string}>):Selection {
+  const chosen = live ?? recorded;
+  if (typeof chosen.provider !== 'string' || !/^[A-Za-z0-9._/:-]{1,128}$/.test(chosen.provider) ||
+      typeof chosen.model !== 'string' || !/^[A-Za-z0-9._/:-]{1,128}$/.test(chosen.model) ||
+      typeof chosen.thinking !== 'string' || !['off','minimal','low','medium','high','xhigh','max'].includes(chosen.thinking) ||
+      recorded.provider !== undefined && recorded.provider !== chosen.provider || recorded.model !== undefined && recorded.model !== chosen.model ||
+      recorded.thinking !== undefined && recorded.thinking !== chosen.thinking) invalid();
+  return {provider:chosen.provider,model:chosen.model,thinking:chosen.thinking as Selection['thinking']};
+}
+export function readSelection(file:string, live?:Selection):Selection { return selectedSelection(transcript(file).selection,live); }
 
 export type TurnObservation = {session:string;state:"idle"|"busy"|"unknown"|"stopped";ageMs:number|null;seq:number|null;since:number|null;renewedAt:number|null;observedAt:number;boot:string;owner:{pid:number;birth:string}};
 export type CensusStrictness = 'compatible'|'migration';
@@ -268,10 +278,10 @@ async function collect(site:Site, external:Artifact, from:ActionLocation, at:Act
     const header = await readSessionHeader(file);
     if (header.id !== presence.sessionId || header.cwd !== cwd) invalid();
     const saved = transcript(file,pin);
-    if (presence.selection && (presence.selection.provider !== saved.selection.provider || presence.selection.model !== saved.selection.model || presence.selection.thinking !== saved.selection.thinking)) invalid();
+    const selection = selectedSelection(saved.selection,presence.selection);
     const role = old?.home.role ?? (presence.sessionId === controller ? "controller" : home.role === "router" ? "router" : "ordinary");
     const session = parseSession({home:{...home,role},kind:home.epoch === null ? "resident" : "managed",launcher:terminal.pid === owner.pid ? "herdr-pane" : "herdr-shell-child",
-      uid:snapshot.uid,createdAt:terminal.createdAt,boot:snapshot.boot,core:terminal.core,terminal:terminal.id,cwd,file,...saved.selection});
+      uid:snapshot.uid,createdAt:terminal.createdAt,boot:snapshot.boot,core:terminal.core,terminal:terminal.id,cwd,file,...selection});
     if (old && !isDeepStrictEqual(old,session)) invalid();
     sessions.push(session);
     const turn = turnReading(session,presence.turn,Date.now());
@@ -355,7 +365,7 @@ export async function census(site:Site, saved:Roster, from:RosterSources, at:Act
       const pin = prior.bySession.get(session.home.sessionId);
       if (!pin) invalid();
       const drained = transcript(session.file,pin);
-      if (!isDeepStrictEqual(drained.selection,{provider:session.provider,model:session.model,thinking:session.thinking})) invalid();
+      selectedSelection(drained.selection,session);
       candidates.push({session:session.home.sessionId,leaf:drained.leaf,bytes:drained.bytes,sha256:drained.sha256});
       homes.push({...session.home,owner:null});
     }

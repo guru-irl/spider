@@ -43,9 +43,12 @@ import { requireCoreAvailable } from "@spider/herdr/client/liveness";
 
 import { readSupervisorCorePin, supervisorCoreEnvironment, type SupervisorCorePin } from "./enrollment";
 import { readPause, readPauseGeneration, withAdmission } from "./maintenance";
+import { admitDeploy, readAdmission } from "./deploy-admission";
 export async function withSupervisorSpawnAdmission<T>(root: string, generation: number, spawn: () => Promise<T>): Promise<T> {
   const admitted = await withAdmission(root, async () => {
     if (readPauseGeneration(root) !== generation) throw new HerdrError("maintenance-paused", "Maintenance generation changed");
+    const state = await readAdmission(root);
+    if (state.state !== "valid" || state.mode !== "normal") throw new HerdrError("maintenance-paused", "Maintenance admission is restricted");
     return spawn();
   });
   if (!admitted.admitted) throw new HerdrError("maintenance-paused", "Maintenance is paused");
@@ -409,7 +412,7 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
       } catch { /* Placement is best effort; a failed lookup must not change owner liveness. */ }
       return observed;
     }
-    const supervisor = createParticipantSupervisor({ root, agent: runtime.agent, clock, diagnostics, connection, paused: () => readPause(root) !== null,
+    const supervisor = createParticipantSupervisor({ root, agent: runtime.agent, clock, diagnostics, connection, paused: () => !admitDeploy(root, "work"),
       pauseGeneration: () => readPauseGeneration(root),
       async identityCurrent() { const current = readLocalIdentity(root); return current.role === "box" && current.machineId === runtime.config.machineId && current.hubMachineId === runtime.config.hubMachineId && participantCaptureReady(root, current.machineId); },
       events: createSupervisorEvents(runtime.db.raw.name, eventClient),

@@ -1,8 +1,10 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
+import * as processIdentity from "../../../subagents/src/process-identity";
 import { beginPause, endPause, readPauseGeneration } from "../maintenance";
+import { setAdmission } from "../deploy-admission";
 import { withSupervisorSpawnAdmission } from "../production-supervisor";
 import { createDurableLaunchPort } from "../supervisor";
 import type { HostIntent } from "../contracts";
@@ -63,4 +65,19 @@ it.each([false, true])("carries the generation through legacy authorization (pau
   else expect((await pending).reason).toBe("pending");
   expect(observedGeneration).toBe(0);
   expect(spawns).toBe(pause ? 0 : 1);
+});
+
+it.each(["services", "roster"] as const)("parks an ordinary box retry in %s mode", async mode => {
+  const identity = vi.spyOn(processIdentity,"processStartTime").mockReturnValue("fixture-start");
+  onTestFinished(() => identity.mockRestore());
+  const root = mkdtempSync(join(dirname(scratchDbPath("legacy-admission")), "supervisor-"));
+  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  await beginPause(root, run); await setAdmission(root, run, mode); await endPause(root, run);
+  const generation = readPauseGeneration(root);
+  if (generation === null) throw Error("missing generation");
+  let spawns = 0;
+  await expect(withSupervisorSpawnAdmission(root, generation, async () => { spawns++; })).rejects.toMatchObject({code:"maintenance-paused"});
+  expect(spawns).toBe(0);
 });

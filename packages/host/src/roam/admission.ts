@@ -2,7 +2,7 @@ import { backgroundWarning } from "../warnings/index.js";
 import { recordMoveSetupFailure } from "@spider/roam/setup-diagnostics";
 import { moveSetupFailure, moveSetupMessage, type MoveSetupFailure, type MoveSetupStage } from "@spider/roam/setup-failure";
 import { rollbackMoveId } from "@spider/roam/move-recovery";
-import { admitDeploy, bindLaunch, deployAdmissionNotice, deployEnrolled, deployGeneration as readPauseGeneration, withDeployAdmission as withMaintenanceLock } from "@spider/roam/deploy-admission";
+import { admitDeploy, bindLaunch, takeLaunchFile, deployAdmissionNotice, deployEnrolled, deployGeneration as readPauseGeneration, withDeployAdmission as withMaintenanceLock } from "@spider/roam/deploy-admission";
 import { processStartTime } from "../../../subagents/src/process-identity";
 import { prepareMaintenanceSync } from "@spider/roam/maintenance";
 import type { ExtensionAPI, ExtensionContext, SessionHeader } from "@earendil-works/pi-coding-agent";
@@ -114,9 +114,9 @@ const reloadState = globalThis as typeof globalThis & {
   [RELOAD_ADMISSION]?: { root: string; pid: number; birth: string; id: string; file: string; home: Home | null };
 };
 
-export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, requestStop: StopIntent["request"] = createStopIntent().request, suppliedDeployLaunch?: string | null): AdmissionGate {
-  let deployLaunch = suppliedDeployLaunch === undefined ? process.env.SPIDER_DEPLOY_LAUNCH : suppliedDeployLaunch;
-  delete process.env.SPIDER_DEPLOY_LAUNCH;
+export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, requestStop: StopIntent["request"] = createStopIntent().request, suppliedLaunchFile?: string | null): AdmissionGate {
+  let launchFile = suppliedLaunchFile === undefined ? process.env.SPIDER_DEPLOY_LAUNCH_FILE : suppliedLaunchFile;
+  delete process.env.SPIDER_DEPLOY_LAUNCH_FILE;
   let initialLaunch = consumeManagedLaunch();
   let reloadLaunch = reloadState[RELOAD_LAUNCH];
   delete reloadState[RELOAD_LAUNCH];
@@ -566,11 +566,13 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     };
     try {
       if (deployEnrolled(root)) prepareMaintenanceSync(root);
-      const credential = deployLaunch; deployLaunch = undefined;
+      const file = launchFile; launchFile = undefined;
+      const hasLaunchFile = typeof file === 'string';
+      if (hasLaunchFile && admitDeploy(root, 'work')) { deny(); return; }
       if (!admitDeploy(root, 'work')) {
-        if (!credential && admitDeploy(root, 'session', current.id)) return begin();
+        if (!hasLaunchFile && admitDeploy(root, 'session', current.id)) return begin();
         const birth = processStartTime(process.pid);
-        if (!credential) {
+        if (!hasLaunchFile) {
           if (event?.reason !== 'reload' || !prior || prior.root !== root || prior.pid !== process.pid ||
               prior.birth !== birth || prior.id !== current.id || prior.file !== current.file) { deny(); return; }
           // Reload retains the process locks. Do not reopen writers while admission is closed.
@@ -581,8 +583,9 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           return;
         }
         if (!birth) { deny(); return; }
+        const credential = takeLaunchFile(root, file);
         publish('pending', null);
-        return bindLaunch(paths.globalRoot, current.id, credential, { pid: process.pid, birth }).then(bound => {
+        return bindLaunch(root, current.id, credential, { pid: process.pid, birth }).then(bound => {
           if (!bound || session !== current || !admitDeploy(paths.globalRoot, 'session', current.id)) { deny(); return; }
           return begin();
         }).catch(() => { deny(); });

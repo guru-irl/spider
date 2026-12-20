@@ -1,8 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { link, mkdir, readdir, rename, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { syncStateDirectory, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { strictFleetJson } from './deploy-wire';
 import { maintenanceEnrolled as deployEnrolled, publishNextMaintenanceGeneration, readPause, readPauseGeneration, withMaintenanceLock } from './maintenance';
@@ -12,7 +12,8 @@ import { processStartTime } from '../../subagents/src/process-identity';
 
 export type LaunchPermit = { run: string; generation: number; session: string; action: string };
 export type LaunchClaim = { permit: LaunchPermit; token: string };
-type ConsumedLaunch = { permit: LaunchPermit; tokenSha256: string };
+type LaunchGrant = { permit: LaunchPermit; secretSha256: string };
+type ConsumedLaunch = { permit: LaunchPermit; tokenSha256: string; revoked?: true };
 export type BoundLaunch = { permit: LaunchPermit; tokenSha256: string; pid: number; birth: string; session: string };
 export type ServicePermit = { run: string; generation: number; mode: Job['mode']; label: string; definitionSha256: string };
 type Mode = 'closed' | 'services' | 'roster' | 'normal';
@@ -91,13 +92,7 @@ export function admitDeploy(root: string, kind: 'service' | 'session' | 'work' |
     if (s.generation !== generation || !id) return false;
     if (kind === 'service') return readServicePermit(root, id) !== null;
     if (s.mode !== 'roster' || !uuid.test(id)) return false;
-    if (kind === 'resume') {
-      const dirs = checkedPermitDirs(root);
-      const value = readPrivate(join(dirs.permits, permitName(id)));
-      if (value === undefined) return false;
-      const p = parsePermit(value);
-      return p.run === s.run && p.generation === generation && p.session === id;
-    }
+    if (kind === 'resume') return false;
     if (kind === 'session') {
       const birth = processStartTime(process.pid);
       if (!birth) return false;
@@ -121,11 +116,18 @@ function parsePermit(value: unknown): LaunchPermit {
   if (!uuid.test(p.run) || !uuid.test(p.session) || !digest.test(p.action) || !Number.isSafeInteger(p.generation) || p.generation < 0) throw Error('permit-invalid');
   return p;
 }
+function parseGrant(value: unknown): LaunchGrant {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'permit,secretSha256') throw Error('permit-invalid');
+  const row = value as LaunchGrant;
+  if (typeof row.secretSha256 !== 'string' || !digest.test(row.secretSha256)) throw Error('permit-invalid');
+  return { permit: parsePermit(row.permit), secretSha256: row.secretSha256 };
+}
 function parseConsumed(value: unknown): ConsumedLaunch {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'permit,tokenSha256') throw Error('permit-invalid');
-  const row = value as ConsumedLaunch;
-  if (!digest.test(row.tokenSha256)) throw Error('permit-invalid');
-  return { permit: parsePermit(row.permit), tokenSha256: row.tokenSha256 };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('permit-invalid');
+  const row = value as ConsumedLaunch, keys = Object.keys(value).sort().join(',');
+  if ((keys !== 'permit,tokenSha256' && keys !== 'permit,revoked,tokenSha256') ||
+      typeof row.tokenSha256 !== 'string' || !digest.test(row.tokenSha256) || (row.revoked !== undefined && row.revoked !== true)) throw Error('permit-invalid');
+  return { permit: parsePermit(row.permit), tokenSha256: row.tokenSha256, ...(row.revoked ? { revoked: true } : {}) };
 }
 function parseBound(value: unknown): BoundLaunch {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'birth,permit,pid,session,tokenSha256') throw Error('permit-invalid');
@@ -197,8 +199,9 @@ export async function grantService(root: string, input: ServicePermit): Promise<
     await writePrivateJson(file, permit, async (source, target) => { await link(source, target); await unlink(source); });
   });
 }
-export async function grantLaunch(root: string, input: LaunchPermit): Promise<void> {
+export async function grantLaunch(root: string, input: LaunchPermit, secretSha256: string): Promise<void> {
   if (!deployEnrolled(root)) throw Error('admission-not-enrolled');
+  if (typeof secretSha256 !== 'string' || !digest.test(secretSha256)) throw Error('permit-invalid');
   const permit = parsePermit(input);
   await withMaintenanceLock(root, async () => {
     const s = state(root), pause = readPause(root);
@@ -217,7 +220,7 @@ export async function grantLaunch(root: string, input: LaunchPermit): Promise<vo
       if (old.run === permit.run && old.session === permit.session) throw Error('permit-already-consumed');
     }
     const file = join(dirs.permits, permitName(permit.session));
-    await writePrivateJson(file, permit, async (source, target) => { await link(source, target); await unlink(source); });
+    await writePrivateJson(file, { permit, secretSha256 }, async (source, target) => { await link(source, target); await unlink(source); });
   });
 }
 export function readBoundLaunch(root: string, action: string): BoundLaunch | null {
@@ -231,6 +234,76 @@ export function readBoundLaunch(root: string, action: string): BoundLaunch | nul
     return bound.permit.action === action && bound.permit.run === s.run && bound.permit.generation === generation ? bound : null;
   } catch { return null; }
 }
+function launchDirectory(root: string, run: string, action: string): string {
+  if (resolve(root) !== root || realpathSync(root) !== root || !uuid.test(run) || !digest.test(action)) throw Error('launch-file-invalid');
+  const dirs = [root, join(root, 'roam'), join(root, 'roam', 'deploy'), join(root, 'roam', 'deploy', 'runs'),
+    join(root, 'roam', 'deploy', 'runs', run), join(root, 'roam', 'deploy', 'runs', run, action), join(root, 'roam', 'deploy', 'runs', run, action, 'act')];
+  for (const dir of dirs) {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() ||
+        (dir === root ? (st.mode & 0o022) !== 0 : (st.mode & 0o7777) !== 0o700) || realpathSync(dir) !== dir) throw Error('launch-file-invalid');
+  }
+  return dirs[dirs.length - 1];
+}
+function removeLaunchFiles(root: string, run: string, action: string): void {
+  const path = join(root, 'roam', 'deploy', 'runs', run, action, 'act');
+  if (!lstatSync(path, { throwIfNoEntry: false })) return;
+  const dir = launchDirectory(root, run, action);
+  let changed = false;
+  for (const name of readdirSync(dir)) {
+    if (!/^launch-[a-f0-9]{32}\.token$/.test(name)) continue;
+    const file = join(dir, name), st = lstatSync(file);
+    if (st.uid !== process.getuid?.() || (!st.isFile() && !st.isSymbolicLink()) || st.nlink !== 1) throw Error('launch-file-invalid');
+    unlinkSync(file); changed = true;
+  }
+  if (changed) {
+    const fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  }
+}
+/** Remove the one-use file durably before any credential can be bound. */
+export function takeLaunchFile(root: string, file: string): string {
+  const parts = relative(join(root, 'roam', 'deploy', 'runs'), file).split('/');
+  if (resolve(file) !== file || parts.length !== 4 || parts[2] !== 'act' || !/^launch-[a-f0-9]{32}\.token$/.test(parts[3])) throw Error('launch-file-invalid');
+  const [run, action] = parts, dir = launchDirectory(root, run, action);
+  if (file !== join(dir, basename(file))) throw Error('launch-file-invalid');
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.uid !== BigInt(process.getuid?.() ?? -1) || before.nlink !== 1n || (before.mode & 0o7777n) !== 0o600n || before.size !== 129n) throw Error('launch-file-invalid');
+    const bytes = Buffer.alloc(130); let used = 0;
+    while (used < bytes.length) { const n = readSync(fd, bytes, used, bytes.length - used, used); if (!n) break; used += n; }
+    const after = fstatSync(fd, { bigint: true }), named = lstatSync(file, { bigint: true });
+    if (used !== 129 || after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs ||
+        named.dev !== before.dev || named.ino !== before.ino || named.mode !== before.mode || named.uid !== before.uid || named.nlink !== 1n) throw Error('launch-file-invalid');
+    const value = bytes.subarray(0, used).toString('utf8');
+    if (!/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(value) || value.slice(0, 64) !== action) throw Error('launch-file-invalid');
+    unlinkSync(file);
+    const directory = openSync(dirname(file), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(directory); } finally { closeSync(directory); }
+    return value;
+  } finally { closeSync(fd); }
+}
+export function findBoundLaunch(root:string, run:string, generation:number, session:string):BoundLaunch | null {
+  try {
+    if (!uuid.test(run) || !uuid.test(session) || !Number.isSafeInteger(generation) || generation < 0 || readPause(root) !== null) return null;
+    const s = state(root);
+    if (!s || s.mode !== 'roster' || s.run !== run || s.generation !== generation || readPauseGeneration(root) !== generation) return null;
+    const dirs = checkedPermitDirs(root), names = readdirSync(dirs.bound);
+    let found:BoundLaunch | null = null;
+    for (const name of names) {
+      if (!/^[0-9a-f]{64}\.json$/.test(name)) throw Error('permit-invalid');
+      const bound = parseBound(readPrivate(join(dirs.bound, name)));
+      if (name !== bound.permit.action + '.json') throw Error('permit-invalid');
+      if (bound.permit.run === run && bound.permit.generation === generation && bound.session === session) {
+        if (found) throw Error('permit-conflict');
+        found = bound;
+      }
+    }
+    if (readPause(root) !== null || readPauseGeneration(root) !== generation || JSON.stringify(state(root)) !== JSON.stringify(s)) return null;
+    return found;
+  } catch { return null; }
+}
 export async function bindLaunch(root: string, session: string, credential: string, identity: { pid: number; birth: string }): Promise<BoundLaunch | null> {
   if (!deployEnrolled(root) || !uuid.test(session) || typeof credential !== 'string' || !/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(credential)) return null;
   const [action, token] = credential.split('.');
@@ -242,7 +315,7 @@ export async function bindLaunch(root: string, session: string, credential: stri
     if (value === undefined) return null;
     const consumed = parseConsumed(value), p = consumed.permit;
     if (readPrivate(target) !== undefined) return null;
-    if (p.action !== action || p.session !== session || p.run !== s.run || p.generation !== generation) return null;
+    if (consumed.revoked || p.action !== action || p.session !== session || p.run !== s.run || p.generation !== generation) return null;
     const supplied = createHash('sha256').update(Buffer.from(token, 'hex')).digest();
     if (!timingSafeEqual(supplied, Buffer.from(consumed.tokenSha256, 'hex'))) return null;
     const bound = parseBound({ ...consumed, pid: identity.pid, birth: identity.birth, session });
@@ -253,15 +326,43 @@ export async function bindLaunch(root: string, session: string, credential: stri
     return bound;
   });
 }
-const spawnLock = new AsyncLocalStorage<{ root: string; active: boolean }>();
-async function consumeLocked(root: string, session: string): Promise<LaunchClaim | null> {
+const spawnLock = new AsyncLocalStorage<{ root: string; active: boolean; published: boolean }>();
+/** Publish only while the same maintenance lock still guards the spawn. */
+export function publishLaunchFile(root: string, claim: LaunchClaim): string {
+  const held = spawnLock.getStore();
+  if (!held?.active || held.root !== root || held.published) throw Error('admission-refused');
+  held.published = true;
+  const permit = parsePermit(claim.permit), s = state(root);
+  if (!s || s.mode !== 'roster' || s.run !== permit.run || s.generation !== permit.generation || readPauseGeneration(root) !== permit.generation || readPause(root) !== null ||
+      typeof claim.token !== 'string' || !digest.test(claim.token)) throw Error('admission-refused');
+  const dirs = checkedPermitDirs(root), consumed = parseConsumed(readPrivate(join(dirs.consumed, permit.action + '.json')));
+  if (consumed.revoked || JSON.stringify(consumed.permit) !== JSON.stringify(permit) ||
+      !timingSafeEqual(createHash('sha256').update(Buffer.from(claim.token, 'hex')).digest(), Buffer.from(consumed.tokenSha256, 'hex'))) throw Error('admission-refused');
+  const dir = launchDirectory(root, permit.run, permit.action);
+  const file = join(dir, `launch-${randomBytes(16).toString('hex')}.token`);
+  const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== process.getuid?.() || st.nlink !== 1 || (st.mode & 0o7777) !== 0o600) throw Error('launch-file-invalid');
+    writeFileSync(fd, `${permit.action}.${claim.token}`);
+    fsyncSync(fd);
+    const named = lstatSync(file), after = fstatSync(fd);
+    if (!named.isFile() || named.dev !== st.dev || named.ino !== st.ino || after.dev !== st.dev || after.ino !== st.ino ||
+        named.uid !== st.uid || named.nlink !== 1 || (named.mode & 0o7777) !== 0o600 || after.size !== 129) throw Error('launch-file-invalid');
+  } finally { closeSync(fd); }
+  const parent = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(parent); } finally { closeSync(parent); }
+  return file;
+}
+async function consumeLocked(root: string, session: string, secret: Buffer): Promise<LaunchClaim | null> {
   const s = state(root), generation = readPauseGeneration(root);
   if (!s || s.mode !== 'roster' || generation === null || s.generation !== generation || readPause(root) !== null) return null;
   const dirs = await permitDirs(root), file = join(dirs.permits, permitName(session));
   const value = readPrivate(file);
   if (value === undefined) return null;
-  const permit = parsePermit(value);
-  if (permit.run !== s.run || permit.generation !== generation || permit.session !== session) return null;
+  const grant = parseGrant(value), permit = grant.permit;
+  const supplied = createHash('sha256').update(secret).digest();
+  if (!timingSafeEqual(supplied, Buffer.from(grant.secretSha256, 'hex')) || permit.run !== s.run || permit.generation !== generation || permit.session !== session) return null;
   const target = join(dirs.consumed, permit.action + '.json');
   if (readPrivate(target) !== undefined || readPrivate(join(dirs.bound, permit.action + '.json')) !== undefined) throw Error('permit-already-consumed');
   const token = randomBytes(32).toString('hex');
@@ -272,22 +373,22 @@ async function consumeLocked(root: string, session: string): Promise<LaunchClaim
   await syncStateDirectory(dirs.permits);
   return { permit, token };
 }
-export async function consumeLaunch(root: string, session: string): Promise<LaunchClaim | null> {
-  if (!deployEnrolled(root) || !uuid.test(session)) return null;
+export async function consumeLaunch(root: string, session: string, secret: Buffer): Promise<LaunchClaim | null> {
+  if (!deployEnrolled(root) || !uuid.test(session) || !Buffer.isBuffer(secret) || secret.length !== 32) return null;
   const held = spawnLock.getStore();
-  return held?.active && held.root === root ? consumeLocked(root, session) : withMaintenanceLock(root, () => consumeLocked(root, session));
+  return held?.active && held.root === root ? consumeLocked(root, session, secret) : withMaintenanceLock(root, () => consumeLocked(root, session, secret));
 }
-export async function withDeploySpawn<T>(root: string, session: string, generation: number, spawn: (claim: LaunchClaim | null) => Promise<T>): Promise<T> {
+export async function withDeploySpawn<T>(root: string, session: string, generation: number, spawn: (claim: LaunchClaim | null) => Promise<T>, secret?: Buffer): Promise<T> {
   if (!deployEnrolled(root)) return spawn(null);
   return withMaintenanceLock(root, async () => {
     if (readPause(root) !== null || readPauseGeneration(root) !== generation) throw Error('admission-refused');
     const s = state(root);
     if (s && s.mode !== 'normal') {
       if (s.mode !== 'roster' || s.generation !== generation) throw Error('admission-refused');
-      const held = { root, active: true };
+      const held = { root, active: true, published: false };
       try {
         return await spawnLock.run(held, async () => {
-          const claim = await consumeLaunch(root, session);
+          const claim = secret ? await consumeLaunch(root, session, secret) : null;
           if (!claim) throw Error('admission-refused');
           return spawn(claim);
         });
@@ -308,7 +409,7 @@ export async function revokePermits(root: string, run: string): Promise<number> 
       if (!/^[0-9a-f]{64}\.json$/.test(name)) throw Error('permit-invalid');
       const file = join(dirs.permits, name), value = readPrivate(file);
       let permit: LaunchPermit;
-      try { permit = parsePermit(value); }
+      try { permit = parseGrant(value).permit; }
       catch {
         permit = parseConsumed(value).permit;
         if (readPrivate(join(dirs.consumed, permit.action + '.json')) !== undefined || readPrivate(join(dirs.bound, permit.action + '.json')) !== undefined) throw Error('permit-invalid');
@@ -317,6 +418,20 @@ export async function revokePermits(root: string, run: string): Promise<number> 
       if (permit.run === run) { await unlink(file); removed++; }
     }
     if (removed) await syncStateDirectory(dirs.permits);
+    for (const name of await readdir(dirs.consumed)) {
+      if (!/^[0-9a-f]{64}\.json$/.test(name)) throw Error('permit-invalid');
+      const file = join(dirs.consumed, name), consumed = parseConsumed(readPrivate(file));
+      if (name !== consumed.permit.action + '.json') throw Error('permit-invalid');
+      if (consumed.permit.run !== run) continue;
+      if (!consumed.revoked) await writePrivateJson(file, { ...consumed, revoked: true });
+      removeLaunchFiles(root, run, consumed.permit.action);
+    }
+    for (const name of await readdir(dirs.bound)) {
+      if (!/^[0-9a-f]{64}\.json$/.test(name)) throw Error('permit-invalid');
+      const bound = parseBound(readPrivate(join(dirs.bound, name)));
+      if (name !== bound.permit.action + '.json') throw Error('permit-invalid');
+      if (bound.permit.run === run) removeLaunchFiles(root, run, bound.permit.action);
+    }
     let servicesRemoved = 0;
     for (const name of await readdir(dirs.services)) {
       if (!/^[0-9a-f]{64}\.json$/.test(name)) throw Error('permit-invalid');

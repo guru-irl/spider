@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, onTestFinished, test, vi } from "vitest";
@@ -653,4 +653,71 @@ test("shell PID is not the Pi owner", async () => {
   appendFileSync(file,JSON.stringify({type:'message',id:'sibling',parentId:'b',timestamp:'2026-01-01T00:00:04.000Z',message:{role:'assistant',content:[]}})+'\n');
   await expect(assertQuiet(hub,hubRoster,from,{run,action:nextAction,slot:"act"}, 'migration')).rejects.toThrow();
   expect((await census(hub,hubRoster,from,{run,action:nextAction,slot:"act"}, 'migration')).unknown).toBe(1);
+});
+
+function selectionCaptureFixture(mode:'none'|'matching'|'different', live:boolean) {
+  const dir = mkdtempSync(join(tmpdir(),'roster-selection-'));
+  onTestFinished(() => {observation.read.mockReset(); rmSync(dir,{recursive:true,force:true});});
+  const sessionId = '00000000-0000-4000-8000-000000000001', run = '00000000-0000-4000-8000-000000000003', action = 'a'.repeat(64);
+  const site = {...deployFakes().site,root:dir,agentDir:dir,runDir:join(dir,'runs')}, file = join(dir,'session.jsonl');
+  const from = {run,action,slot:'in'}, at = {run,action,slot:'act'};
+  mkdirSync(join(site.runDir,run,action,'in'),{recursive:true,mode:0o700}); mkdirSync(join(site.runDir,run,action,'act'),{mode:0o700});
+  const header = {type:'session',version:3,id:sessionId,timestamp:'2026-01-01T00:00:00.000Z',cwd:dir};
+  const entries = mode === 'none' ? [] : [
+    {type:'model_change',id:'a',parentId:null,timestamp:'2026-01-01T00:00:01.000Z',provider:'virtual',modelId:mode === 'matching' ? 'router/model' : 'different'},
+    {type:'thinking_level_change',id:'b',parentId:'a',timestamp:'2026-01-01T00:00:02.000Z',thinkingLevel:'high'},
+  ];
+  const leaf = {type:'message',id:'leaf',parentId:mode === 'none' ? null : 'b',timestamp:'2026-01-01T00:00:03.000Z',message:{role:'assistant',provider:'physical',model:'physical',content:[],timestamp:1}};
+  writeFileSync(file,[header,...entries,leaf].map(row=>JSON.stringify(row)).join('\n')+'\n',{mode:0o600});
+  const bytes = Buffer.from('{}'), external = {name:'external.json',sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length};
+  writeFileSync(join(site.runDir,run,action,'in',external.name),bytes,{mode:0o600});
+  const selection = {provider:'virtual',model:'router/model',thinking:'high'};
+  const owner = {pid:11,birth:'pi-birth'}, build = {sha:'abcdef0',builtAt:'2026-01-01T00:00:00.000Z',version:'1.0.0',dirty:false};
+  const home = {sessionId,machine:site.machine,epoch:1,owner,role:'ordinary',build:'abcdef0@2026-01-01T00:00:00.000Z v1.0.0'};
+  const snapshot = {boot:'boot',uid:process.getuid!(),jobs:[],busy:[],details:[],auxiliaries:[],holders:[],unknown:0,absent:[],rows:[{
+    presence:{version:1,sessionId,pid:11,startIdentity:'pi-birth',sessionFile:file,sessionName:null,kind:'top-level',hcAddress:'terminal',mode:'tui',extensionArguments:[],build,...(live?{selection}:{})},
+    lock:{identity:{pid:11,startIdentity:'pi-birth'},bootId:'boot',pendingOperationId:null,operationId:null},
+    process:{kind:'live',pid:11,birth:'pi-birth',uid:process.getuid!(),pi:true,executable:'/fixture/node'},
+    terminal:{id:'terminal',address:'terminal',core:'core',createdAt:100,pid:11,birth:'pi-birth',cwd:dir,members:[]},home,
+  }]};
+  observation.read.mockResolvedValue(snapshot);
+  return {site,external,from,at,selection,sessionId,run,action,file,snapshot,owner};
+}
+
+test('capture uses live router selection when the transcript has no selection and still pins the leaf', async () => {
+  const f = selectionCaptureFixture('none',true);
+  const result = await captureRoster(f.site,f.external,f.from,f.at,null,'compatible');
+  expect(result.sessions[0]).toMatchObject(f.selection);
+  const evidence = JSON.parse(readFileSync(join(f.site.runDir,f.run,f.action,'act',result.writers.name),'utf8'));
+  expect(evidence.sessions).toMatchObject([{session:f.sessionId,leaf:'leaf'}]);
+  observation.read.mockResolvedValue({...f.snapshot,rows:[],absent:[f.owner]});
+  const stopped = await census(f.site,result,{external:f.from,writers:f.at},f.at,'compatible');
+  expect(stopped.valid).toBe(true);
+  const final = JSON.parse(readFileSync(join(f.site.runDir,f.run,f.action,'act',stopped.writers.name),'utf8'));
+  expect(final.final).toMatchObject([{session:f.sessionId,leaf:'leaf'}]);
+});
+
+test('capture requires live and transcript selections to agree', async () => {
+  const matching = selectionCaptureFixture('matching',true);
+  expect((await captureRoster(matching.site,matching.external,matching.from,matching.at,null,'compatible')).sessions[0]).toMatchObject(matching.selection);
+  const different = selectionCaptureFixture('different',true);
+  await expect(captureRoster(different.site,different.external,different.from,different.at,null,'compatible')).rejects.toThrow('invalid-session');
+});
+
+test('capture holds when neither live nor transcript selection exists', async () => {
+  const f = selectionCaptureFixture('none',false);
+  await expect(captureRoster(f.site,f.external,f.from,f.at,null,'compatible')).rejects.toThrow('invalid-session');
+});
+
+
+test('partial transcript selection may supplement live data but cannot contradict it', async () => {
+  const f = selectionCaptureFixture('matching',true);
+  const rows = readFileSync(f.file,'utf8').trimEnd().split('\n').map(line=>JSON.parse(line));
+  const header = rows[0], model = rows[1], leaf = {...rows[3],parentId:'a'};
+  const replace = () => { const next = `${f.file}.next`; writeFileSync(next,[header,model,leaf].map(row=>JSON.stringify(row)).join('\n')+'\n',{mode:0o600}); renameSync(next,f.file); };
+  replace();
+  expect((await captureRoster(f.site,f.external,f.from,f.at,null,'compatible')).sessions[0]).toMatchObject(f.selection);
+  model.modelId = 'different';
+  replace();
+  await expect(captureRoster(f.site,f.external,f.from,f.at,null,'compatible')).rejects.toThrow('invalid-session');
 });

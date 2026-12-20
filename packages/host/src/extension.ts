@@ -1317,8 +1317,8 @@ async function dispatchWithDoctorSnapshot(
 type LinkIntercomFactory = { hasConfig(root: string): boolean; create: typeof createHostIntercomLink };
 
 export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; linkIntercom?: LinkIntercomFactory; decisions?: DecisionSessionPorts; reports?: Pick<ReportAdapters, "deliver" | "readQueued">; ledger?: ParentLedgerPorts; ledgerCurrent?: SearchHost["current"] } = {}): Promise<void> {
-  const deployLaunch = process.env.SPIDER_DEPLOY_LAUNCH ?? null;
-  delete process.env.SPIDER_DEPLOY_LAUNCH;
+  const launchFile = process.env.SPIDER_DEPLOY_LAUNCH_FILE ?? null;
+  delete process.env.SPIDER_DEPLOY_LAUNCH_FILE;
   // Admission must be the first session_start registration, before any producer opens a writer.
   const stopIntent = createStopIntent();
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {}, stopIntent.request);
@@ -1327,7 +1327,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   let conversations: ReturnType<typeof registerConversations> = false;
   const setAdmissionContext = admissionPorts.setContext.bind(admissionPorts), lockAdmission = admissionPorts.lock.bind(admissionPorts), readyAdmission = admissionPorts.ready?.bind(admissionPorts);
   admissionPorts.setContext = ctx => { activationContext = ctx; setAdmissionContext(ctx); };
-  const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request, deployLaunch);
+  const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request, launchFile);
   const accounting = new UsageAccounting();
   const ledger = process.env.PI_SUBAGENT_CHILD === "1" ? undefined
     : createParentLedger(() => activationContext, admission,

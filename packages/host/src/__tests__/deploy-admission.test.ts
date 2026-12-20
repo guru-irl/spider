@@ -1,15 +1,12 @@
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
-import childProcess from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
+import { createHash, randomBytes } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { registerAutoReload } from '../auto-reload';
 import { createProductionHerdrCliPorts } from '../herdr/ports';
 import * as resumeApi from '@spider/herdr/sessions/resume';
-import * as launchApi from '@spider/herdr/sessions/launcher';
 import * as hcApi from '@spider/herdr/client/hc';
 import * as processIdentity from '../../../subagents/src/process-identity';
 import * as hostAdmission from '../roam/admission';
@@ -27,11 +24,14 @@ import { createTimeMath } from '../loop/time-math';
 import { deployFakes } from '../../../roam/src/__tests__/deploy-fakes';
 import * as maintenance from '@spider/roam/maintenance';
 import { beginPause, endPause, readPauseGeneration } from '@spider/roam/maintenance';
+import * as deployAdmissionApi from '@spider/roam/deploy-admission';
 import { admitDeploy, bindLaunch, consumeLaunch, grantLaunch, grantService, readBoundLaunch, readServicePermit, revokePermits, setAdmission, withDeploySpawn } from '@spider/roam/deploy-admission';
 
 const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const session = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const action = 'c'.repeat(64);
+const jobSecret = Buffer.alloc(32, 7);
+const jobHash = createHash('sha256').update(jobSecret).digest('hex');
 beforeEach(() => {
   const birth = vi.spyOn(processIdentity, 'processStartTime').mockReturnValue('fixture-birth');
   onTestFinished(() => birth.mockRestore());
@@ -74,10 +74,10 @@ it('closes work and invalidates a prior resume offer across generations', async 
   await setAdmission(root, run, 'roster');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action });
+  await grantLaunch(root, { run, generation, session, action }, jobHash);
   expect(admitDeploy(root, 'resume', session)).toBe(false);
   await endPause(root, run);
-  expect(admitDeploy(root, 'resume', session)).toBe(true);
+  expect(admitDeploy(root, 'resume', session)).toBe(false);
   expect(admitDeploy(root, 'work')).toBe(false);
   await beginPause(root, run);
   await endPause(root, run);
@@ -99,7 +99,8 @@ it('rejects a Herdr offer generated before a completed pause', async () => {
   const terminal = { coreId: 'core', terminalId: 'term', address: 'term', socket: join(root, 'socket'), sessionNamespace: 'fixture' };
   const hc = vi.spyOn(hcApi, 'createHcClient').mockReturnValue({ caller: async () => terminal, dispose: async () => {} } as never);
   const offer = vi.spyOn(resumeApi, 'offerResume').mockResolvedValue({ terminal, sessionId: session, sessionFile: join(root, 'session.jsonl'), cwd: root, name: null, argv: [], environment: { agentDirectory: root, extensionArguments: [] } } as never);
-  const original = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root });
+  const isolated = { processInventory: () => ({} as ReturnType<typeof import('../herdr/process-inventory').createProcessInventory>) };
+  const original = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root }, {}, {}, isolated);
   let stale: ReturnType<typeof createProductionHerdrCliPorts> | undefined;
   onTestFinished(async () => { await original.dispose(); await stale?.dispose(); hc.mockRestore(); offer.mockRestore(); });
   const request = { config: { globalRoot: root, agentDirectory: root, core: { binary: '/fixture/hc' }, resume: 'offer' }, configPath: join(root, 'config.json') } as never;
@@ -110,47 +111,30 @@ it('rejects a Herdr offer generated before a completed pause', async () => {
   expect(await original.resumeOffer!(request)).toBe(resumeApi.resumeWatchShell(join(root, 'herdr'), terminal as never));
   await setAdmission(root, run, 'normal');
   await beginPause(root, run); await endPause(root, run);
-  stale = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: captured });
+  stale = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: captured }, {}, {}, isolated);
   await expect(stale.resume!(request, { sessionId: session, file: join(root, 'session.jsonl'), cwd: root } as never)).rejects.toThrow(/maintenance|resume/i);
 });
-it('forwards the consumed token only to the Herdr successor', async () => {
+it('refuses ordinary shell resume without consuming a deploy grant', async () => {
   const root = fixture(), file = join(root, 'session.jsonl');
   writeFileSync(file, 'fixture', { mode: 0o600 });
-  await beginPause(root, run); await setAdmission(root, run, 'roster');
-  const generation = readPauseGeneration(root);
-  if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action }); await endPause(root, run);
-  let childEnv: NodeJS.ProcessEnv | undefined;
-  const nativeSpawn = childProcess.spawn;
-  const spawn = vi.spyOn(childProcess, 'spawn').mockImplementation(((program: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
-    if (program !== '/fixture/pi') return nativeSpawn(program, args, options as never);
-    childEnv = options.env;
-    const child = new EventEmitter() as EventEmitter & { pid: number };
-    child.pid = 202020;
-    queueMicrotask(() => { child.emit('spawn'); child.emit('exit', 0, null); });
-    return child as never;
-  }) as typeof childProcess.spawn);
-  syncBuiltinESMExports();
-  const launcher = vi.spyOn(launchApi, 'launchSession').mockImplementation(async (request, ports) => {
-    await ports.spawnPi({ ...request, argv: ['/fixture/pi', '--session', file], env: { SPIDER_DEPLOY_LAUNCH: 'inherited-untrusted' } });
-    return { pid: 202020, startIdentity: 'fixture-birth', sessionFile: file, sessionId: request.sessionId, cwd: root, token: 'lease' };
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  const production = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: '0' }, {}, {}, {
+    processInventory: () => { throw new Error('unexpected fixture inventory access'); },
   });
-  const unmarked = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root });
-  onTestFinished(() => unmarked.dispose());
-  const production = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: String(generation) });
-  onTestFinished(async () => { await production.dispose(); launcher.mockRestore(); spawn.mockRestore(); syncBuiltinESMExports(); });
+  onTestFinished(() => production.dispose());
   const request = { config: { globalRoot: root, agentDirectory: root, core: { binary: '/fixture/hc' } }, configPath: join(root, 'config.json') } as never;
-  await expect(unmarked.resume!(request, { sessionId: session, file, cwd: root } as never)).rejects.toMatchObject({ code: 'maintenance-paused' });
-  expect(childEnv).toBeUndefined();
-  await production.resume!(request, { sessionId: session, file, cwd: root } as never);
-  const credential = childEnv?.SPIDER_DEPLOY_LAUNCH;
-  expect(credential).toMatch(new RegExp(`^${action}\\.[a-f0-9]{64}$`));
-  const token = credential!.split('.')[1];
-  const stored = JSON.parse(readFileSync(join(root, 'roam', 'deploy-admission', 'consumed', action + '.json'), 'utf8'));
-  expect(stored.tokenSha256).toBe(createHash('sha256').update(Buffer.from(token, 'hex')).digest('hex'));
-  expect(JSON.stringify(stored)).not.toContain(token);
-  expect(process.env.SPIDER_DEPLOY_LAUNCH).toBeUndefined();
+  await expect(production.resume!(request, { sessionId: session, file, cwd: root } as never)).rejects.toMatchObject({ code: 'maintenance-paused' });
+  expect(await consumeLaunch(root, session, jobSecret)).toMatchObject({ permit: { run, generation: 0, session, action } });
 });
+
+function credentialFile(root: string, value: string): string {
+  const dir = join(root, 'roam', 'deploy', 'runs', run, action, 'act');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `launch-${randomBytes(16).toString('hex')}.token`);
+  writeFileSync(file, value, { mode: 0o600, flag: 'wx' });
+  return file;
+}
 function interactiveHost(root: string, id = session) {
   const oldRoot = paths.globalRoot, notices: string[] = [];
   paths.globalRoot = root;
@@ -202,8 +186,8 @@ it.each(['birth', 'session', 'startup'])('does not transfer reload admission to 
 it('admits a roster reload by its bound process without a new launch token', async () => {
   const root = fixture();
   await setAdmission(root, run, 'roster');
-  await grantLaunch(root, { run, generation: 0, session, action });
-  const claim = await consumeLaunch(root, session);
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  const claim = await consumeLaunch(root, session, jobSecret);
   if (!claim) throw Error('missing launch');
   await bindLaunch(root, session, `${action}.${claim.token}`, { pid: process.pid, birth: 'fixture-birth' });
   const next = interactiveHost(root);
@@ -592,7 +576,7 @@ it('refuses a session grant while admission is closed', async () => {
   await setAdmission(root, run, 'closed');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await expect(grantLaunch(root, { run, generation, session, action })).rejects.toThrow();
+  await expect(grantLaunch(root, { run, generation, session, action }, jobHash)).rejects.toThrow();
 });
 it('refuses launch and service grants if the maintenance marker is malformed', async () => {
   const root = fixture();
@@ -601,7 +585,7 @@ it('refuses launch and service grants if the maintenance marker is malformed', a
   if (generation === null) throw new Error('generation unavailable');
   const marker = join(root, 'roam', 'maintenance.json');
   writeFileSync(marker + '.new', '{', { mode: 0o600, flag: 'wx' }); renameSync(marker + '.new', marker);
-  await expect(grantLaunch(root, { run, generation, session, action })).rejects.toThrow();
+  await expect(grantLaunch(root, { run, generation, session, action }, jobHash)).rejects.toThrow();
   await expect(grantService(root, { run, generation, mode: 'supervisor', label: 'spider.service', definitionSha256: 'd'.repeat(64) })).rejects.toThrow();
 });
 it('consumes a named session grant only once', async () => {
@@ -611,17 +595,17 @@ it('consumes a named session grant only once', async () => {
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
   const permit = { run, generation, session, action };
-  await grantLaunch(root, permit);
+  await grantLaunch(root, permit, jobHash);
   await endPause(root, run);
   expect(admitDeploy(root, 'session', session)).toBe(false);
-  const claim = await consumeLaunch(root, session) as unknown as { permit: typeof permit; token: string };
+  const claim = await consumeLaunch(root, session, jobSecret) as unknown as { permit: typeof permit; token: string };
   expect(claim.permit).toEqual(permit);
   expect(claim.token).toMatch(/^[a-f0-9]{64}$/);
   const stored = readFileSync(join(root, 'roam', 'deploy-admission', 'consumed', action + '.json'), 'utf8');
   expect(stored).not.toContain(claim.token);
   expect(admitDeploy(root, 'session', session)).toBe(false);
-  expect(await consumeLaunch(root, session)).toBeNull();
-  await expect(grantLaunch(root, permit)).rejects.toThrow();
+  expect(await consumeLaunch(root, session, jobSecret)).toBeNull();
+  await expect(grantLaunch(root, permit, jobHash)).rejects.toThrow();
 });
 it('binds one token to its intended process and refuses missing, wrong and replayed tokens', async () => {
   const root = fixture(), oldRoot = paths.globalRoot;
@@ -630,18 +614,18 @@ it('binds one token to its intended process and refuses missing, wrong and repla
   await beginPause(root, run); await setAdmission(root, run, 'roster');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action }); await endPause(root, run);
-  const claim = await consumeLaunch(root, session) as unknown as { permit: unknown; token: string };
+  await grantLaunch(root, { run, generation, session, action }, jobHash); await endPause(root, run);
+  const claim = await consumeLaunch(root, session, jobSecret) as unknown as { permit: unknown; token: string };
   const ports: AdmissionPorts = { expectedEpoch: null, localMachine: async () => 'origin.invalid', knownParticipant: () => false, warnOnce: () => {},
     load: async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }), lock: async () => async () => {} };
   const start = async (id: string, value?: string) => {
-    if (value === undefined) delete process.env.SPIDER_DEPLOY_LAUNCH; else process.env.SPIDER_DEPLOY_LAUNCH = value;
+    if (value === undefined) delete process.env.SPIDER_DEPLOY_LAUNCH_FILE; else process.env.SPIDER_DEPLOY_LAUNCH_FILE = credentialFile(root, value);
     const notices: string[] = [], shutdown = vi.fn();
     const host = createHostSessionFixture({ cwd: root, sessionId: id, sessionFile: join(root, 'session.jsonl'), notify: text => notices.push(text) });
     Object.assign(host.ctx, { shutdown });
     const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports);
     onTestFinished(() => gate.close());
-    expect(process.env.SPIDER_DEPLOY_LAUNCH).toBeUndefined();
+    expect(process.env.SPIDER_DEPLOY_LAUNCH_FILE).toBeUndefined();
     for (const handler of host.hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, host.ctx);
     return { gate, shutdown, notices };
   };
@@ -668,8 +652,8 @@ it('binds a consumed token to only one concurrent claimant', async () => {
   await beginPause(root, run); await setAdmission(root, run, 'roster');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action }); await endPause(root, run);
-  const claim = await consumeLaunch(root, session);
+  await grantLaunch(root, { run, generation, session, action }, jobHash); await endPause(root, run);
+  const claim = await consumeLaunch(root, session, jobSecret);
   if (!claim) throw new Error('claim unavailable');
   const credential = `${action}.${claim.token}`;
   const results = await Promise.all([
@@ -685,8 +669,8 @@ it('fails closed if a bound-owner move is interrupted', async () => {
   await beginPause(root, run); await setAdmission(root, run, 'roster');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action }); await endPause(root, run);
-  const claim = await consumeLaunch(root, session);
+  await grantLaunch(root, { run, generation, session, action }, jobHash); await endPause(root, run);
+  const claim = await consumeLaunch(root, session, jobSecret);
   if (!claim) throw new Error('claim unavailable');
   const target = join(root, 'roam', 'deploy-admission', 'bound', action + '.json');
   const original = fsPromises.rename;
@@ -711,11 +695,11 @@ it('refuses and exits when a launch token belongs to an earlier generation', asy
   await beginPause(root, run); await setAdmission(root, run, 'roster');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action }); await endPause(root, run);
-  const claim = await consumeLaunch(root, session) as unknown as { token: string };
+  await grantLaunch(root, { run, generation, session, action }, jobHash); await endPause(root, run);
+  const claim = await consumeLaunch(root, session, jobSecret) as unknown as { token: string };
   await beginPause(root, run); await setAdmission(root, run, 'roster'); await endPause(root, run);
   expect(readPauseGeneration(root)).not.toBe(generation);
-  process.env.SPIDER_DEPLOY_LAUNCH = `${action}.${claim.token}`;
+  process.env.SPIDER_DEPLOY_LAUNCH_FILE = credentialFile(root, `${action}.${claim.token}`);
   const notices: string[] = [], shutdown = vi.fn();
   const host = createHostSessionFixture({ cwd: root, sessionId: session, sessionFile: join(root, 'session.jsonl'), notify: text => notices.push(text) });
   Object.assign(host.ctx, { shutdown });
@@ -723,7 +707,7 @@ it('refuses and exits when a launch token belongs to an earlier generation', asy
     load: async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }), lock: async () => async () => {} };
   const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports);
   onTestFinished(() => gate.close());
-  expect(process.env.SPIDER_DEPLOY_LAUNCH).toBeUndefined();
+  expect(process.env.SPIDER_DEPLOY_LAUNCH_FILE).toBeUndefined();
   for (const handler of host.hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, host.ctx);
   expect(gate.inspect().kind).toBe('blocked'); expect(shutdown).toHaveBeenCalledOnce();
   expect(notices.some(text => text.includes(run) && /maintenance/i.test(text))).toBe(true);
@@ -734,7 +718,7 @@ it('holds pause until the last spawn but not for the child lifetime', async () =
   await beginPause(root, run); await setAdmission(root, run, 'roster');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action }); await endPause(root, run);
+  await grantLaunch(root, { run, generation, session, action }, jobHash); await endPause(root, run);
   let entered!: () => void, release!: () => void, waiting!: () => void, finishChild!: () => void;
   const started = new Promise<void>(resolve => { entered = resolve; });
   const finishSpawn = new Promise<void>(resolve => { release = resolve; });
@@ -745,7 +729,7 @@ it('holds pause until the last spawn but not for the child lifetime', async () =
     if (ms === 5000) waiting();
     return timer(fn, ms, ...args);
   }) as typeof globalThis.setTimeout);
-  const spawn = withDeploySpawn(root, session, generation, async () => { entered(); await finishSpawn; return { childLifetime }; });
+  const spawn = withDeploySpawn(root, session, generation, async () => { entered(); await finishSpawn; return { childLifetime }; }, jobSecret);
   let pause: Promise<unknown> | undefined;
   onTestFinished(async () => { release(); finishChild(); await spawn.catch(() => {}); await pause?.catch(() => {}); spy.mockRestore(); });
   await started;
@@ -772,16 +756,16 @@ it('does not publish an incomplete launch permit on write failure', async () => 
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   const permit = { run, generation, session, action };
-  await expect(grantLaunch(root, permit)).rejects.toThrow('fixture write failed');
+  await expect(grantLaunch(root, permit, jobHash)).rejects.toThrow('fixture write failed');
   spy.mockRestore(); syncBuiltinESMExports();
-  await expect(grantLaunch(root, permit)).resolves.toBeUndefined();
+  await expect(grantLaunch(root, permit, jobHash)).resolves.toBeUndefined();
 });
 it('revokes a grant if moving its token hash is interrupted', async () => {
   const root = fixture({ realFlush: true });
   await beginPause(root, run); await setAdmission(root, run, 'roster');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action }); await endPause(root, run);
+  await grantLaunch(root, { run, generation, session, action }, jobHash); await endPause(root, run);
   const target = join(root, 'roam', 'deploy-admission', 'consumed', action + '.json');
   const original = fsPromises.rename;
   const move = vi.spyOn(fsPromises, 'rename').mockImplementation((async (from, to) => {
@@ -790,7 +774,7 @@ it('revokes a grant if moving its token hash is interrupted', async () => {
   }) as typeof fsPromises.rename);
   syncBuiltinESMExports();
   onTestFinished(() => { move.mockRestore(); syncBuiltinESMExports(); });
-  await expect(consumeLaunch(root, session)).rejects.toThrow('fixture move failed');
+  await expect(consumeLaunch(root, session, jobSecret)).rejects.toThrow('fixture move failed');
   expect(admitDeploy(root, 'resume', session)).toBe(false);
   expect(await revokePermits(root, run)).toBe(1);
   await expect(setAdmission(root, run, 'normal')).resolves.toBeUndefined();
@@ -801,10 +785,10 @@ it('rejects stale grants and revokes unused grants for the owning run', async ()
   await setAdmission(root, run, 'roster');
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
-  await grantLaunch(root, { run, generation, session, action });
+  await grantLaunch(root, { run, generation, session, action }, jobHash);
   await beginPause(root, run);
   await endPause(root, run);
-  expect(await consumeLaunch(root, session)).toBeNull();
+  expect(await consumeLaunch(root, session, jobSecret)).toBeNull();
   expect(await revokePermits(root, run)).toBe(1);
   expect(await revokePermits(root, run)).toBe(0);
 });
@@ -825,8 +809,167 @@ it('admits only saved services and revokes both service and launch grants', asyn
   expect(readServicePermit(root, service.label)).toEqual(service);
   await expect(setAdmission(root, run, 'normal')).rejects.toThrow();
   await setAdmission(root, run, 'roster');
-  await grantLaunch(root, { run, generation, session, action });
+  await grantLaunch(root, { run, generation, session, action }, jobHash);
   expect(await revokePermits(root, run)).toBe(2);
   expect(readServicePermit(root, service.label)).toBeNull();
   expect(admitDeploy(root, 'service', service.label)).toBe(false);
+});
+
+// An unrelated launcher must not be able to consume the deploy job's grant.
+it('requires the job secret before consuming a deploy launch grant', async () => {
+  const root = fixture();
+  await setAdmission(root, run, 'roster');
+  const secret = Buffer.alloc(32, 7), wrong = Buffer.alloc(32, 8);
+  const hash = createHash('sha256').update(secret).digest('hex');
+  const issue = grantLaunch as unknown as (root: string, permit: {run:string;generation:number;session:string;action:string}, sha: string) => Promise<void>;
+  const consume = consumeLaunch as unknown as (root: string, session: string, secret: Buffer) => ReturnType<typeof consumeLaunch>;
+  await issue(root, { run, generation: 0, session, action }, hash);
+  expect(await consume(root, session, wrong)).toBeNull();
+  const claim = await consume(root, session, secret);
+  expect(claim?.permit).toEqual({ run, generation: 0, session, action });
+  expect(await consume(root, session, secret)).toBeNull();
+});
+
+it('serializes competing authorized and unauthorized consumers', async () => {
+  const root = fixture();
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  const wrong = Buffer.alloc(32, 8);
+  const claims = await Promise.all([
+    consumeLaunch(root, session, wrong),
+    consumeLaunch(root, session, jobSecret),
+    consumeLaunch(root, session, jobSecret),
+  ]);
+  expect(claims[0]).toBeNull();
+  expect(claims.filter(value => value !== null)).toHaveLength(1);
+  expect(await consumeLaunch(root, session, jobSecret)).toBeNull();
+});
+
+it('does not consume an unused grant after the maintenance generation changes', async () => {
+  const root = fixture();
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  await beginPause(root, run);
+  await setAdmission(root, run, 'roster');
+  await endPause(root, run);
+  expect(await consumeLaunch(root, session, jobSecret)).toBeNull();
+});
+
+it('consumes a private launch file before binding and denies a replayed path', async () => {
+  const root = fixture(), oldRoot = paths.globalRoot;
+  paths.globalRoot = root; vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  onTestFinished(() => { paths.globalRoot = oldRoot; vi.unstubAllEnvs(); });
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  const claim = await consumeLaunch(root, session, jobSecret);
+  if (!claim) throw Error('missing claim');
+  const dir = join(root, 'roam', 'deploy', 'runs', run, action, 'act');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `launch-${'1'.repeat(32)}.token`);
+  writeFileSync(file, `${action}.${claim.token}`, { mode: 0o600, flag: 'wx' });
+  const ports: AdmissionPorts = { expectedEpoch: null, localMachine: async () => 'origin.invalid', knownParticipant: () => false, warnOnce: () => {},
+    load: async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }), lock: async () => async () => {} };
+  const start = async () => {
+    process.env.SPIDER_DEPLOY_LAUNCH_FILE = file;
+    const shutdown = vi.fn();
+    const host = createHostSessionFixture({ cwd: root, sessionId: session, sessionFile: join(root, 'session.jsonl') });
+    Object.assign(host.ctx, { shutdown });
+    const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports);
+    onTestFinished(() => gate.close());
+    expect(process.env.SPIDER_DEPLOY_LAUNCH_FILE).toBeUndefined();
+    for (const handler of host.hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, host.ctx);
+    return { gate, shutdown };
+  };
+  const first = await start();
+  expect(first.gate.inspect().kind).toBe('ordinary');
+  expect(existsSync(file)).toBe(false);
+  expect(readBoundLaunch(root, action)).toMatchObject({ pid: process.pid, birth: 'fixture-birth' });
+  const replay = await start();
+  expect(replay.gate.inspect().kind).toBe('blocked');
+  expect(replay.shutdown).toHaveBeenCalledOnce();
+});
+
+it('revokes an unread launch file and prevents late binding', async () => {
+  const root = fixture();
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  const claim = await consumeLaunch(root, session, jobSecret);
+  if (!claim) throw Error('missing claim');
+  const credential = `${action}.${claim.token}`;
+  const file = credentialFile(root, credential);
+  await revokePermits(root, run);
+  expect(existsSync(file)).toBe(false);
+  expect(await bindLaunch(root, session, credential, { pid: 101, birth: 'fixture' })).toBeNull();
+});
+
+it.each(['symlink', 'wrong mode'] as const)('rejects a launch credential with %s', async invalid => {
+  const root = fixture(), oldRoot = paths.globalRoot;
+  paths.globalRoot = root; vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  onTestFinished(() => { paths.globalRoot = oldRoot; vi.unstubAllEnvs(); });
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  const claim = await consumeLaunch(root, session, jobSecret);
+  if (!claim) throw Error('missing claim');
+  const file = credentialFile(root, `${action}.${claim.token}`);
+  if (invalid === 'symlink') {
+    const target = file + '.target'; renameSync(file, target); fs.symlinkSync(target, file);
+  } else chmodSync(file, 0o644);
+  process.env.SPIDER_DEPLOY_LAUNCH_FILE = file;
+  const shutdown = vi.fn();
+  const host = createHostSessionFixture({ cwd: root, sessionId: session, sessionFile: join(root, 'session.jsonl') });
+  Object.assign(host.ctx, { shutdown });
+  const ports: AdmissionPorts = { expectedEpoch: null, localMachine: async () => 'origin.invalid', knownParticipant: () => false, warnOnce: () => {},
+    load: async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }), lock: async () => async () => {} };
+  const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports);
+  onTestFinished(() => gate.close());
+  for (const handler of host.hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, host.ctx);
+  expect(gate.inspect().kind).toBe('blocked');
+  expect(shutdown).toHaveBeenCalledOnce();
+  expect(readBoundLaunch(root, action)).toBeNull();
+});
+
+it('publishes the one-use launch file only inside the admitted spawn', async () => {
+  const root = fixture();
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  mkdirSync(join(root, 'roam', 'deploy', 'runs', run, action, 'act'), { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o755);
+  const publisher = (deployAdmissionApi as unknown as { publishLaunchFile?: (root: string, claim: NonNullable<Awaited<ReturnType<typeof consumeLaunch>>>) => string }).publishLaunchFile;
+  let claimValue: NonNullable<Awaited<ReturnType<typeof consumeLaunch>>> | undefined;
+  const path = await withDeploySpawn(root, session, 0, async claim => {
+    if (!claim) throw Error('missing claim');
+    claimValue = claim;
+    return publisher?.(root, claim) ?? '';
+  }, jobSecret);
+  expect(path).toMatch(/\/act\/launch-[a-f0-9]{32}\.token$/);
+  expect(fs.lstatSync(path).mode & 0o7777).toBe(0o600);
+  expect(readFileSync(path, 'utf8')).toBe(`${action}.${claimValue!.token}`);
+  expect(() => publisher!(root, claimValue!)).toThrow();
+});
+
+it('removes a crashed launch file after its generation ends', async () => {
+  const root = fixture();
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  const claim = await consumeLaunch(root, session, jobSecret);
+  if (!claim) throw Error('missing claim');
+  const credential = `${action}.${claim.token}`;
+  const file = credentialFile(root, credential);
+  await beginPause(root, run); await setAdmission(root, run, 'roster'); await endPause(root, run);
+  expect(await bindLaunch(root, session, credential, { pid: 101, birth: 'fixture' })).toBeNull();
+  await revokePermits(root, run);
+  expect(existsSync(file)).toBe(false);
+});
+
+it('finds a bound owner by session only in the same run and generation', async () => {
+  const root = fixture();
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action }, jobHash);
+  const claim = await consumeLaunch(root, session, jobSecret);
+  if (!claim) throw Error('missing claim');
+  const bound = await bindLaunch(root, session, `${action}.${claim.token}`, {pid:101,birth:'birth'});
+  const find = (deployAdmissionApi as unknown as {findBoundLaunch?: (root:string,run:string,generation:number,session:string)=>unknown}).findBoundLaunch;
+  expect(find?.(root,run,0,session)).toEqual(bound);
+  expect(find?.(root,run,1,session)).toBeNull();
+  expect(find?.(root,run,0,'dddddddd-dddd-4ddd-8ddd-dddddddddddd')).toBeNull();
 });

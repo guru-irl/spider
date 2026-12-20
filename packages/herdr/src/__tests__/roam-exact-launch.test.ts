@@ -34,8 +34,8 @@ beforeEach(async () => {
 });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 
-async function exactFixture() {
-  const globalRoot = join(root, 'global'), cwd = join(root, 'workspace'), agent = join(root, 'agent');
+async function exactFixture(options: { spaces?: boolean } = {}) {
+  const globalRoot = join(root, 'global'), cwd = join(root, options.spaces ? 'workspace with spaces' : 'workspace'), agent = join(root, 'agent');
   await Promise.all([globalRoot, cwd, agent].map(directory => mkdir(directory, { mode: 0o700 })));
   const stateRoot = join(globalRoot, 'herdr'), file = join(root, 'session.jsonl'), pi = join(root, 'bin', 'pi');
   const contents = JSON.stringify({ type: 'session', version: 3, id: 'session-1', cwd }) + '\n';
@@ -947,4 +947,18 @@ it('a dead launcher alone cannot clear a pending handoff', async () => {
   await owner.release();
   await expect(claim(secondChild)).rejects.toMatchObject({ code: 'session-id-owner' });
   await child.release();
+}, 5000);
+
+it('launches a resident with its exact selected router model in a cwd with spaces', async () => {
+  const f = await exactFixture({ spaces: true });
+  const launchFile = join(root, 'one-use.token');
+  try {
+    await launchExactSession({ ...f.request, epoch: null, moveId: null,
+      selection: { provider: 'virtual', model: 'router/model', thinking: 'high' }, deployTokenFile: launchFile } as never, f.ports);
+    expect(f.spawned).toHaveLength(1);
+    expect(f.spawned[0].cwd).toBe(f.cwd);
+    expect(f.spawned[0].argv.slice(-9)).toEqual([f.pi, '--session', f.file, '--provider', 'virtual', '--model', 'router/model', '--thinking', 'high']);
+    expect(f.spawned[0].env.SPIDER_DEPLOY_LAUNCH_FILE).toBe(launchFile);
+    expect(f.spawned[0].terminal!.labels).not.toHaveProperty('spider.roam.epoch');
+  } finally { await f.releaseChild(); }
 }, 5000);

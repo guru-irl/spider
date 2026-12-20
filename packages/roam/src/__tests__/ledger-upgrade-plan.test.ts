@@ -20,7 +20,7 @@ import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__
 import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
 import { pendingMoveHolds, readDepartures } from "../ledger-upgrade-moves";
 import { confirmedFiles } from "../ledger-upgrade-check";
-import { confirmedManifest, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
+import { confirmedManifest, prepareConfirmedBackups, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
 import { checkedPlan } from "../ledger-upgrade-replay";
 import { checkDelivery as checkSyncDelivery, sealedThrough } from "../ledger-upgrade-sync";
 import type { InventoryBundle } from "../ledger-upgrade-contracts";
@@ -52,7 +52,7 @@ function temporaryRelease(control: string) {
 
 function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
   alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>, third: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
-  privateRegistration = false, skipVerdictAssertions = false, allowHolds = false) {
+  privateRegistration = false, skipVerdictAssertions = false, allowHolds = false, format: 1 | 2 = 1) {
   const pkg = temporaryRelease(f.control);
   const cohort = "joined";
   const contents = f.sources.map(source => {
@@ -68,7 +68,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
     // A private repo is declared without a project. Only the folder and links pair it to the worktree.
     const listed = f.departures?.some(through => through !== undefined) && source.machine !== HUB ? { ...source, repos: [],
       additional: [...source.additional, ...source.repos.map(repo => ({ scope: "repo" as const, path: repo.path }))] } : source;
-    const content = collectOffline(listed, { cohort, scratchRoot: f.control });
+    const content = collectOffline(listed, { cohort, scratchRoot: f.control, format });
     // Isolate the later replay path from the collector's own JSON check.
     if (bypassJournalJsonErrors) content.errors = content.errors.filter(error => error.code !== "journal-invalid-json");
     if (!allowHolds) {
@@ -2668,4 +2668,72 @@ it("resumes a large retired cutover without buffering its pinned backup", () => 
   expect(resumed.code, resumed.err).toBe(0);
   const current = openDb(target, { fileMustExist: true });
   try { expect(current.pragma("user_version")).toBe(15); } finally { current.close(); }
+});
+
+function compactInput() {
+  const f = roamingInput("first"), journal = join(f.sources[0].globalRoot, "roam", "journal.db");
+  const db = openSqliteRaw(journal, { fileMustExist: true });
+  try {
+    db.exec(`INSERT INTO roam_operations(operation_id,machine_id,kind,digest,result_json,completed_at)
+      VALUES ('omitted','${HUB}','export','digest','{}',1);
+      INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES ('omitted','done','{}')`);
+  } finally { db.close(); }
+  const work = openDb(f.workFiles[0]);
+  try {
+    work.exec(`UPDATE roam_meta SET capture_enabled=0;
+      INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES ('${"d".repeat(32)}','parent',1,'tool','ordinary');
+      UPDATE roam_meta SET capture_enabled=1`);
+  } finally { work.close(); }
+  return { f, journal };
+}
+
+it("upgrades compact evidence on two machines after a backups-only interruption and exports the home", () => {
+  const { f } = compactInput();
+  const { parts, plan, apply, run, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, false, false, 2);
+  expect(parts.map(part => part.content.version)).toEqual([2, 2]);
+  expect(parts[0].content.journal!.projection).toMatchObject({ operations: { omittedComplete: 1 }, actions: { omitted: 1 } });
+  const events = parts[0].content.files.find(file => file.path === f.workFiles[0])!.inventory!.tables.run_events!;
+  expect(events.rows).toEqual([]);
+  expect(events.projection?.total).toBe(1);
+  const result = plan();
+  expect(result.code, result.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", result.out, []).filter(file => file.machine === HUB);
+  for (const source of f.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    const ready = run("preflight", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", result.out);
+    expect(ready.code, ready.err).toBe(0);
+  }
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  expect(prepareConfirmedBackups(files, HUB, 2)).toHaveLength(3);
+  expect(files.map(file => readFileSync(file.inventory.file.path).readUInt32BE(60))).toEqual([14, 14, 14]);
+  const resumed = apply(result.out);
+  expect(resumed.code, resumed.err).toBe(0);
+  expect(apply(result.out).code).toBe(0);
+  const proof = join(f.control, "home.json");
+  const exported = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", proof);
+  expect(exported.code, exported.err).toBe(0);
+  expect(JSON.parse(readFileSync(proof, "utf8"))[0].root.mapping).toContainEqual(expect.objectContaining({ session: "parent", uuid: "b".repeat(32) }));
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const peer = run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", result.out, "--home-proof", proof);
+  expect(peer.code, peer.err).toBe(0);
+  expect(f.workFiles.map(path => readFileSync(path).readUInt32BE(60))).toEqual([15, 15]);
+});
+
+it.each(["operation", "action", "event"])("rejects an omitted %s mutation after compact planning before any local writes", kind => {
+  const { f, journal } = compactInput();
+  const { plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, false, false, 2);
+  const result = plan();
+  expect(result.code, result.err).toBe(0);
+  const db = openDb(kind === "event" ? f.workFiles[0] : journal);
+  try {
+    if (kind === "event") db.exec("UPDATE roam_meta SET capture_enabled=0");
+    const sql = kind === "event" ? "UPDATE run_events SET payload='altered' WHERE payload='ordinary'" :
+      `UPDATE ${kind === "action" ? "roam_operation_actions" : "roam_operations"} SET result_json='[]' WHERE operation_id='omitted'`;
+    expect(db.prepare(sql).run().changes).toBe(1);
+    if (kind === "event") db.exec("UPDATE roam_meta SET capture_enabled=1");
+  } finally { db.close(); }
+  const before = parts.flatMap(part => part.content.files.map(file => [file.path, readFileSync(file.path)] as const));
+  expect(apply(result.out).code).not.toBe(0);
+  for (const [path, bytes] of before) expect(readFileSync(path).equals(bytes)).toBe(true);
+  for (const source of f.sources) expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
 });

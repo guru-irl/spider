@@ -9,6 +9,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { inspectLegacyFile, type LegacyInventory } from "../roam/upgrade-input";
 import { createReplica } from "./roam-v14-replica";
 import { openDb } from "../db";
+import * as eventEvidence from "../roam/upgrade-event-evidence";
 import { compareInputs, evidenceDigest, explainInputs, inspectNativeStart, routeRepoRows, type CollectedFile, type ReplayedCut } from "../roam/upgrade-evidence";
 
 
@@ -24,6 +25,55 @@ function file(scope: LegacyInventory["scope"], rows: Record<string, unknown>[], 
     tables: { todos: { columns: Object.keys(rows[0] ?? todo), rows: structuredClone(rows) },
       sessions: { columns: ["id"], rows: [{ id: "child" }, { id: "parent" }] } } };
 }
+
+it("disables isolation for a peer-only conflicting event or an incomplete owner index", () => {
+  const apply = eventEvidence.applyEventOwnerEvidence;
+  const columns = ["id", "uuid", "run_id", "session_id", "type", "payload"];
+  const full = { columns, rows: [{ id: 1, uuid: "peer-only", run_id: null, session_id: "other", type: "message", payload: "value" }] };
+  const compact = { columns, rows: [], projection: { kind: "locators-v1", total: 1,
+    allRowsSha256: "a".repeat(64), owners: [["peer-only", "other"]] } };
+  const empty = { columns, rows: [] };
+  for (const peer of [full, compact]) {
+    const identity = { session: "held", safe: true, seen: false };
+    apply(new Map([["peer-only", identity]]), [empty, peer]);
+    expect(identity).toEqual({ session: "held", safe: false, seen: true });
+  }
+  const matched = { session: "held", safe: true, seen: false };
+  const noIndex = { ...compact, projection: { ...compact.projection, owners: null } };
+  const matching = { ...full, rows: [{ ...full.rows[0], session_id: "held" }] };
+  apply(new Map([["peer-only", matched]]), [matching, noIndex]);
+  expect(matched).toEqual({ session: "held", safe: false, seen: true });
+  const absent = { session: "held", safe: true, seen: false };
+  apply(new Map([["peer-only", absent]]), [empty]);
+  expect(absent.seen).toBe(false);
+});
+
+it("rejects malformed compact event tables before their rows can prove ownership", () => {
+  const row = { id: 1, uuid: "child", run_id: "run", session_id: "parent", type: "child_transcript", payload: "{}", ts: 1 };
+  const table = { columns: Object.keys(row), rows: [row], projection: { kind: "locators-v1", total: 1,
+    allRowsSha256: "a".repeat(64), owners: [] } };
+  expect(eventEvidence.isEventTable(table)).toBe(true);
+  expect(eventEvidence.isEventTable({ ...table, rows: [{ ...row, ts: { arbitrary: "value" } }] })).toBe(false);
+  expect(eventEvidence.isEventTable({ ...table, rows: [{ ...row, payload: { blobBase64: "not base64" } }] })).toBe(false);
+  expect(eventEvidence.isEventTable({ ...table, projection: { ...table.projection, total: 2 } })).toBe(false);
+  expect(eventEvidence.isEventTable({ ...table, projection: { ...table.projection, extra: true } })).toBe(false);
+  expect(eventEvidence.isEventTable({ ...table, rows: [{ ...row, type: "message" }] })).toBe(false);
+});
+
+it("never infers a peer event owner from incomplete compact coverage", () => {
+  const locator = { id: 1, uuid: "child", run_id: "run", session_id: "parent", type: "child_transcript", payload: "{}" };
+  const ordinary = { id: 2, uuid: "peer-only", run_id: null, session_id: "conflicting-owner", type: "message", payload: "secret" };
+  const columns = Object.keys(locator);
+  const full = { columns, rows: [locator, ordinary] };
+  const compact = { columns, rows: [locator], projection: { kind: "locators-v1", total: 2,
+    allRowsSha256: "a".repeat(64), owners: [["peer-only", "conflicting-owner"]] } };
+  const read = eventEvidence.eventOwnerRows;
+  const expected = [{ uuid: "child", session_id: "parent" }, { uuid: "peer-only", session_id: "conflicting-owner" }];
+  expect(read(full)).toEqual(expected);
+  expect(read(compact)).toEqual(expected);
+  expect(read({ ...compact, projection: { ...compact.projection, owners: null } })).toBeNull();
+  expect(read({ ...compact, projection: { ...compact.projection, total: 3 } })).toBeNull();
+});
 
 it("older repo and null child: route only to the proved worktree and coalesce exact originals", () => {
   const repo = file("repo", [todo, { ...todo, seq: 2, id: 2, uuid: "b".repeat(32), done: 1 }]);
@@ -110,7 +160,9 @@ it("rejects receipted skips, version substitutions and a worker only original un
 const nativeReplay = vi.hoisted(() => vi.fn<() => { files: CollectedFile[]; facts: ReplayedCut }>());
 const replay = vi.hoisted(() => vi.fn<() => ReplayedCut>());
 vi.mock("../roam/upgrade-native", () => ({ collectNativeEvidence: nativeReplay }));
-vi.mock("../../../roam/src/ledger-upgrade-replay", () => ({ replayUpgradeEvidence: replay }));
+vi.mock("../../../roam/src/ledger-upgrade-replay", () => ({
+  replayUpgradeEvidence: () => ({ facts: replay(), context: [] }),
+}));
 const box = "22222222-2222-4222-8222-222222222222";
 const third = "33333333-3333-4333-8333-333333333333";
 const release = evidenceDigest("release");
@@ -124,6 +176,9 @@ function cohort(files: LegacyInventory[]) {
     holders: machines, resolutions: [], parts: machines.map(machine => ({ version: 1, machine, cohort: "original",
       sources: { globalRoot: "/catalog" }, files: files.filter(f => f.machine === machine).map(inventory =>
         ({ path: inventory.file.path, kind: "present", scope: inventory.scope, inventory })) })) };
+  // These checked-cut tests exercise the legacy direct-confirmation digest;
+  // the retained bundle still points at the same mutable source parts.
+  manifest.evidence = { bundle: { parts: manifest.parts.map(content => ({ content })) }, plan: undefined } as unknown as Manifest["evidence"];
   const facts: ReplayedCut = { release, generation: evidenceDigest("generation"), hub, writers: machines, observed: machines,
     pins: files.map(f => ({ machine: f.machine!, key: f.storeKey!, instance: f.file.instance, stream: f.stream! })),
     owners: files.filter(f => f.scope === "worktree").map(f => ({ session: "parent", root: "parent", project: f.storeKey!,

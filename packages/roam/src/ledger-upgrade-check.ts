@@ -4,17 +4,17 @@ import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { parseJournalJson } from "@spider/db-core/roam/codec";
 import type { LegacyInventory } from "@spider/db-core/roam/upgrade-input";
 import { isBoxParticipant } from "./ledger-upgrade-moves";
-import { replayUpgradeEvidence } from "./ledger-upgrade-replay";
+import { replayUpgradeEvidence, type RetiredCopy } from "./ledger-upgrade-replay";
 import type { Manifest, Resolution } from "./ledger-upgrade-contracts";
 
 // F04 owns strict decoding, ancestry and catalog replay. No deserialized verdict
 // or checked file is accepted in place of that independent replay.
 function replay(bundle: Manifest) {
   const pending = new Set<string>();
-  const facts = replayUpgradeEvidence(bundle, pending);
+  const { facts, context } = replayUpgradeEvidence(bundle, pending);
   const files: CollectedFile[] = [];
-  for (const part of bundle.parts) {
-    if (part.version !== 1 || part.cohort !== bundle.cohort) throw new Error("Different cohort part");
+  for (const { content: part } of bundle.evidence!.bundle.parts) {
+    if (part.version !== 1 && part.version !== 2 || part.cohort !== bundle.cohort) throw new Error("Different cohort part");
     // Inspect retained journal rows even if a checkpoint is missing: the
     // operation may have started before the first session ID was recorded.
     const journal = (part as typeof part & { journal?: { tables: LegacyInventory["tables"] } | null }).journal;
@@ -32,10 +32,12 @@ function replay(bundle: Manifest) {
       if (file.kind !== "present" || !file.inventory || file.inventory.scope !== file.scope || file.path !== file.inventory.file.path) {
         throw new Error("Missing or substituted file");
       }
-      files.push({ inventory: file.inventory, machine: part.machine, globalRoot: part.sources.globalRoot });
+      if (!context.some(copy => copy.machine === part.machine && copy.source.path === file.path)) {
+        files.push({ inventory: file.inventory, machine: part.machine, globalRoot: part.sources.globalRoot });
+      }
     }
   }
-  return { facts, files, pending };
+  return { facts, files, pending, context };
 }
 
 type BoundResolution = Resolution & { source: string };
@@ -94,7 +96,8 @@ export function resolveManifest(bundle: Manifest, choice: Resolution): Manifest 
   return revised;
 }
 
-export function confirmedFiles(bundle: Manifest, cohort: string, digest: string, homes: readonly HomeProof[]): CheckedFile[] {
+export function confirmUpgrade(bundle: Manifest, cohort: string, digest: string, homes: readonly HomeProof[]):
+  { files: CheckedFile[]; context: RetiredCopy[] } {
   if (bundle.version !== 1 || !cohort.trim() || bundle.cohort !== cohort) throw new Error("Wrong cohort");
   const manifest = evidenceDigest(bundle.evidence?.plan ?? bundle);
   if (digest !== manifest) throw new Error("Wrong confirmation digest");
@@ -103,7 +106,11 @@ export function confirmedFiles(bundle: Manifest, cohort: string, digest: string,
   // checkedCut replays every ordered departure before we accept any deferred box rows.
   if (state.pending.size) throw new Error("Undischarged participant operation");
   verifyHomeEvidence(files, homes);
-  return files;
+  return { files, context: state.context };
+}
+
+export function confirmedFiles(bundle: Manifest, cohort: string, digest: string, homes: readonly HomeProof[]): CheckedFile[] {
+  return confirmUpgrade(bundle, cohort, digest, homes).files;
 }
 
 /** A readback digest alone cannot identify which originals the home converted. */

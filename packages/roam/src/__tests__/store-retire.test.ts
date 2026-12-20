@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { userInfo } from "node:os";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openSqliteRaw } from "@spider/db-core";
+import { claimIdLock } from "@spider/herdr/sessions/id-lock";
 import { canonicalJson } from "../deploy-wire";
 import { setAdmission } from "../deploy-admission";
 import { collectOffline } from "../ledger-upgrade-inventory";
@@ -865,7 +866,7 @@ it("writes a private digest-bound plan and prints bounded summaries", async () =
   expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048);
   expect(out).not.toContain(f.project);
   expect(summary.out).toBe(outFile);
-  expect(summary.counts.entries).toEqual({ "absent-registration": 1, "stub-store": 0, "legacy-store": 0, "stale-binding": 0 });
+  expect(summary.counts.entries).toEqual({ "absent-registration": 1, "stub-store": 0, "legacy-store": 0, "stale-binding": 0, "orphan-binding": 0 });
   expect(statSync(outFile).mode & 0o777).toBe(0o600);
   expect(createHash("sha256").update(readFileSync(outFile)).digest("hex")).toBe(summary.digest);
   out = ""; err = "";
@@ -1317,7 +1318,7 @@ it("refuses a stale binding referenced by a session transition record", async ()
 it("refuses a stale binding to a retained registered project", async () => {
   const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
   writeFileSync(f.expectFile, canonicalJson([bindingEntry(f)]), { mode: 0o600 });
-  await expect(retireStores(f)).rejects.toThrow();
+  await expect(retireStores(f)).rejects.toThrow("binding-retained-project");
   expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
 });
 
@@ -1420,8 +1421,8 @@ it.each(["p12\0\n", "p12\0f3\0tREG\0D0x1\0i2\0n/project/file\0\n", "p12\0f3u\0tR
   expect(() => parseRetireLsof(output)).toThrow();
 });
 
-it.each(["equal", "ancestor", "descendant"] as const)("refuses a live project database holder cwd that is %s", async relation => {
-  const f = fixture("stub-store"), cwd = relation === "equal" ? f.project : relation === "ancestor" ? f.anchor : join(f.project, "active");
+it.each(["equal", "descendant"] as const)("refuses a live project database holder cwd that is %s", async relation => {
+  const f = fixture("stub-store"), cwd = relation === "equal" ? f.project : join(f.project, "active");
   const holders = { inspect: async () => ({ sessions: [] as string[], cwds: [cwd] }) };
   await expect(retireStores({ ...f, holders })).rejects.toThrow("live-cwd-protected");
   expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
@@ -1494,6 +1495,115 @@ it("checks references under the real path outside a nested project key", async (
   writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, projectKey: project, realPath: f.project, dbPath, rowDigest: rowHash(row) }]), { mode: 0o600 });
   await expect(retireStores(f)).rejects.toThrow("binding-reference");
   expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("leaves a WAL-mode legacy file and its directory untouched through confirmation", async () => {
+  const f = fixture("stub-store"), db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec("PRAGMA journal_mode=WAL; INSERT INTO sessions VALUES ('retained')"); db.pragma("wal_checkpoint(TRUNCATE)"); } finally { db.close(); }
+  const bytes = readFileSync(f.dbPath), names = readdirSync(dirname(f.dbPath));
+  expect([bytes[18], bytes[19]]).toEqual([2, 2]);
+  expect(names).toEqual(["project.db"]);
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  const preview = await retireStores(f);
+  expect(readFileSync(f.dbPath)).toEqual(bytes);
+  expect(readdirSync(dirname(f.dbPath))).toEqual(names);
+  await setAdmission(f.root, run, "closed");
+  await retireStores({ ...f, confirm: preview.digest });
+  expect(readFileSync(f.dbPath)).toEqual(bytes);
+  expect(readdirSync(dirname(f.dbPath))).toEqual(names);
+});
+
+it("refuses an orphan binding whose worktree exists", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const entry = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  mkdirSync(f.project);
+  writeFileSync(f.expectFile, canonicalJson([entry]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("path-present");
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("refuses an edited binding row even when its session and root match", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  writeFileSync(f.expectFile, canonicalJson([f.entry, bindingEntry(f)]), { mode: 0o600 });
+  f.edit("UPDATE session_bindings SET bound_at=2 WHERE session_id=?", "session");
+  await expect(retireStores(f)).rejects.toThrow("catalog-drift");
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("refuses a session route even when it points outside the retired project", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  f.edit("INSERT INTO run_routes VALUES (?,?,?)", "run", "session", join(f.root, "other.db"));
+  writeFileSync(f.expectFile, canonicalJson([f.entry, bindingEntry(f)]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("binding-live");
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("holds a binding while its session ID lock exists without an open transcript", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  writeFileSync(f.expectFile, canonicalJson([f.entry, bindingEntry(f)]), { mode: 0o600 });
+  const lock = await claimIdLock(join(f.root, "herdr"), "session", { pid: process.pid, startIdentity: "test-start" }, async () => ({ kind: "live", startIdentity: "test-start" }), { bootId: async () => "test-boot" });
+  onTestFinished(async () => { await lock.release(); });
+  await expect(retireStores(f)).rejects.toThrow("binding-live");
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("reports an unregistered binding separately in preview counts", async () => {
+  const f = fixture(), prior = process.env.SPIDER_GLOBAL_ROOT;
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
+  f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const entry = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  writeFileSync(f.expectFile, canonicalJson([entry]), { mode: 0o600 });
+  let out = "";
+  expect(await main(["roam", "stores", "retire", "--expect", f.expectFile, "--protect", f.protectFile, "--out", join(f.root, "orphan-plan.json")], { out: s => { out += s; }, err: () => {} })).toBe(0);
+  expect(JSON.parse(out).counts.entries).toMatchObject({ "stale-binding": 0, "orphan-binding": 1 });
+});
+
+it("allows an ancestor cwd and protects a cwd of a process with no database open", async () => {
+  const f = fixture("stub-store");
+  await expect(retireStores({ ...f, holders: { inspect: async () => ({ sessions: [], cwds: [f.anchor] }) } })).resolves.toBeDefined();
+  const rows = [{ pid: 123, fd: "cwd", path: f.project }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow("live-cwd-protected");
+});
+
+it("ignores irrelevant lsof types and nameless pipes", () => {
+  const output = "p12\0fcwd\0tDIR\0n/project\0\nf3u\0tNPOLICY\0\nf4\0tNEXUS\0\nf5\0tCHAN\0\nf6\0tPIPE\0n\0\nf7\0tREG\0D0x7b\0i456\0n/project/db\0\n";
+  expect(parseRetireLsof(output)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "7", path: "/project/db", dev: "123", ino: "456" }]);
+});
+
+it("requires same-user coverage and skips foreign users only for private paths", async () => {
+  const f = fixture("stub-store"), uid = process.getuid!(), foreign = uid === 999 ? 998 : 999;
+  chmodSync(f.project, 0o700); chmodSync(dirname(f.dbPath), 0o700); chmodSync(f.dbPath, 0o600);
+  const rows = parseRetireProcessTable(`1 0 Ss\n12 ${uid} S\n13 ${foreign} S\n`);
+  expect(rows).toEqual([{ pid: 1, uid: 0 }, { pid: 12, uid }, { pid: 13, uid: foreign }]);
+  const unknown = async () => "unknown" as const;
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.project, f.dbPath])).resolves.toBeUndefined();
+  await expect(verifyRetireCoverage(rows, [], unknown, uid, [f.project, f.dbPath])).rejects.toThrow("holder-unavailable");
+  chmodSync(f.dbPath, 0o640);
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.project, f.dbPath])).rejects.toThrow("holder-unknown");
+  chmodSync(f.dbPath, 0o600); chmodSync(f.anchor, 0o770);
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.project, f.dbPath])).rejects.toThrow("holder-unknown");
+  chmodSync(f.anchor, 0o700); writeFileSync(`${f.dbPath}-wal`, "", { mode: 0o644 });
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.project, f.dbPath])).rejects.toThrow("holder-unknown");
+});
+
+it("treats privacy denial on a candidate as holder-unknown, not a raw filesystem error", async () => {
+  const f = fixture("stub-store"), original = fs.lstatSync;
+  const port = createRetireHolderPort({ scan: async () => [], birth: async () => "birth" });
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) => {
+    if (name === f.dbPath) throw Object.assign(new Error("privacy"), { code: "EPERM" });
+    return original(name, options as never);
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(port.inspect([], [f.dbPath])).rejects.toThrow("holder-unknown");
+});
+
+it.skipIf(process.platform !== "darwin")("runs the real holder adapter for an unrelated synthetic candidate", async () => {
+  const f = fixture();
+  const result = await retireStores({ root: f.root, expectFile: f.expectFile, protectFile: f.protectFile });
+  expect(result.entries.length).toBe(1);
 });
 
 it("dispatches retire through the CLI and rejects duplicate flags", async () => {

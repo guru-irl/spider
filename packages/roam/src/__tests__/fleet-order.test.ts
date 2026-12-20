@@ -96,6 +96,7 @@ describe("fleet scheduling", () => {
     expect(plan("install",homes[0])).toEqual([]);
     expect(plan("install",{...homes[0],owner:null})).toMatchObject([{target:box,step:"install"}]);
     expect(plan("adoption",homes[0])).toEqual([]);
+    expect(plan("adoption",{...homes[0],owner:{pid:44,birth:"new"}})).toEqual([]);
     expect(plan("adoption",{...homes[0],owner:{pid:44,birth:"new"},build:"new"})).toMatchObject([{target:box,step:"adoption",session:"00000000-0000-4000-8000-000000000001"}]);
   });
 

@@ -1,8 +1,8 @@
-import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "vitest";
-import { actionId, artifactPath, encodeReceipt, encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, parseSession, type Request, type WireReceipt } from "../deploy-wire";
+import { expect, test, vi } from "vitest";
+import { canonicalJson, actionId, artifactPath, encodeReceipt, encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, parseSession, type Request, type WireReceipt } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
 
 const parent = "00000000-0000-4000-8000-000000000001", machine = "00000000-0000-4000-8000-000000000002";
@@ -28,10 +28,10 @@ test("pins both generations, arguments, streams and exits", () => {
 test("rejects ambiguous, oversized or misbound bytes in either direction", () => {
   for (const [body,parse] of [[stdin,parseRequest],[stdout,parseReceipt]] as const) {
     for (const bad of [body+"\n","\uFEFF"+body,body.replace('{','{"action":"x",'),body.replace('{','{"a":0,'),body.replace(':1,',':-0,'),body.replace(nonce,"bad"),body.replace('"bytes":1','"bytes":9007199254740992')]) expect(() => parse(Buffer.from(bad))).toThrow();
-    expect(() => parse(Buffer.alloc(65537))).toThrow();
     expect(() => parse(Buffer.concat([Buffer.from([255]),Buffer.from(body)]))).toThrow();
   }
   expect(() => parseReceipt(Buffer.from(stdout.trim()))).toThrow();
+  expect(() => encodeRequest({...q,session:"invalid"})).toThrow();
   for (const patch of [{action:zero},{parent:machine},{ordinal:-0},{verb:"stop" as const},{input:{...input,name:"../x"}}]) expect(() => encodeRequest({...q,...patch})).toThrow();
   for (const patch of [{outcome:"unknown" as const},{effectSha256:undefined},{artifacts:[input,input]}]) expect(() => encodeReceipt({...r,...patch})).toThrow();
 });
@@ -41,6 +41,8 @@ test("accepts only a pinned restart row", () => {
   const row = {home,kind:"managed",launcher:"herdr-pane",uid:1,createdAt:0,boot:"b",core:"a",terminal:"t",cwd:"/a",file:"/a/f",provider:"a",model:"m",thinking:"high"};
   expect(parseSession(row)).toEqual(row);
   expect(parseSession({...row,kind:"resident",home:{...home,epoch:null}}).home.epoch).toBeNull();
+  expect(() => parseSession({...row,kind:"resident"})).toThrow();
+  expect(() => parseSession({...row,home:{...home,owner:{pid:0,birth:"x"}}})).toThrow();
   for (const patch of [{home:{...home,epoch:null}},{home:{...home,owner:null}},{uid:-1},{boot:"x\n"},{core:"a "},{terminal:""},{provider:"x\n"},{file:"/a/../b"},{cwd:"."},{argv:[]},{thinking:"auto"},{model:undefined}]) expect(() => parseSession({...row,...patch})).toThrow();
 });
 
@@ -69,4 +71,59 @@ test("artifact paths refuse links, including through an absent run root", ({onTe
   expect(() => artifactPath(site,parent,action,"a.json")).toThrow();
   symlinkSync(root,join(root,"redirect"));
   expect(() => artifactPath({...site,runDir:join(root,"redirect","new")},parent,action,"a.json")).toThrow();
+});
+
+test("pins the complete child request with a digest parent", () => {
+  const child = "9a0d26d38b5458f140b295b1ae6c6508101fed9e04d9cee1218b5e9a3609f319";
+  const request = {...q,action:child,parent:action,ordinal:1};
+  const bytes = Buffer.from(`{"action":"${child}","input":{"bytes":1,"name":"a.json","sha256":"${zero}"},"intentAt":2,"nonce":"${nonce}","ordinal":1,"parent":"${action}","revision":1,"role":"act","run":"${parent}","specSha256":"${zero}","step":"stage","target":"${machine}","verb":"stage","version":1,"workerSha256":"${zero}"}`);
+  expect(encodeRequest(request)).toEqual(bytes);
+  expect(parseRequest(bytes)).toEqual(request);
+});
+
+test("counts the receipt LF in the 65536 byte limit in both directions", () => {
+  const artifacts = Array.from({length:512},(_,i) => ({...input,name:String(i).padStart(29,"a")}));
+  const body = {...r,artifacts,boot:""};
+  const boot = "b".repeat(65535-Buffer.byteLength(canonicalJson(body)));
+  const exact = {...body,boot}, over = {...body,boot:boot+"b"};
+  const bytes = encodeReceipt(exact);
+  expect(bytes.length).toBe(65536);
+  expect(parseReceipt(bytes)).toEqual(exact);
+  const excess = Buffer.from(canonicalJson(over)+"\n");
+  expect(excess.length).toBe(65537);
+  expect(() => encodeReceipt(over)).toThrow("invalid-input");
+  // Reject before parsing. Re-encoding also rejects excess bytes, but only after allocating the entire object.
+  const parse = vi.spyOn(JSON,"parse");
+  try {
+    expect(() => parseReceipt(excess)).toThrow("invalid-input");
+    expect(parse).not.toHaveBeenCalled();
+  } finally { parse.mockRestore(); }
+});
+
+test("rejects 513 distinct artifacts even below the byte limit", () => {
+  const artifacts = Array.from({length:513},(_,i) => ({...input,name:String(i)}));
+  expect(Buffer.byteLength(canonicalJson({...r,artifacts}))+1).toBeLessThan(65536);
+  expect(() => encodeReceipt({...r,artifacts})).toThrow();
+});
+
+test("requires private artifact files and directories owned by the caller", ({onTestFinished}) => {
+  const root = mkdtempSync(join(tmpdir(),"deploy-modes-"));
+  onTestFinished(() => rmSync(root,{recursive:true,force:true}));
+  const site = {...deployFakes().site,runDir:root};
+  const resolve = () => artifactPath(site,parent,action,"a.json");
+  const dir = join(root,parent,action);
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  const file = resolve();
+  writeFileSync(file,"a",{flag:"wx",mode:0o600});
+  chmodSync(file,0o644);
+  expect(resolve).toThrow();
+  chmodSync(file,0o600);
+  chmodSync(dir,0o755);
+  expect(resolve).toThrow();
+  chmodSync(dir,0o700);
+  expect(resolve()).toBe(file);
+  const uid = process.getuid!();
+  onTestFinished(() => { vi.restoreAllMocks(); });
+  vi.spyOn(process,"getuid").mockReturnValue(uid+1);
+  expect(resolve).toThrow();
 });

@@ -1,6 +1,6 @@
-import { actionId } from "../deploy-wire";
+import { actionId, canonicalJson } from "../deploy-wire";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
@@ -198,6 +198,12 @@ test("terminal replay is read only and cannot switch the outcome", async ({onTes
   await expect(closeRun(done,"cancelled")).rejects.toThrow();
   await expect(succeed(done,machine,"preflight")).rejects.toThrow();
   expect(await openRun(dir)).toEqual(done);
+  const file = join(dir,"fleet.json");
+  const saved = JSON.parse(await readFile(file,"utf8"));
+  saved.journal.push(saved.journal.at(-1));
+  saved.revision++;
+  await replace(file,JSON.stringify(saved));
+  await expect(openRun(dir)).rejects.toThrow("record-invalid");
 });
 
 test("restarts and checks the saved hub owner only after other adoptions", async ({onTestFinished}) => {
@@ -222,6 +228,7 @@ for (const reason of ["busy","explicit-failure"] as const) test(`only settled pr
   const abort = {...effect,kind:"abort" as const,reason,digest,affected:reason === "busy" ? []:[hub]};
   await expect(transition(dir,run.revision,abort)).rejects.toThrow();
   run = await transition(dir,run.revision,{...effect,kind:"failed",reason});
+  if (reason === "busy") await expect(transition(dir,run.revision,{...abort,affected:[hub]})).rejects.toThrow("transition-invalid");
   run = await transition(dir,run.revision,abort);
   await expect(succeed(run,machine,"install")).rejects.toThrow();
   for (const step of ["resume","health"] as const) run = await succeed(run,machine,step);
@@ -278,4 +285,30 @@ for (const step of ["pause","stop"] as const) test(`hub waits for recovery after
   for (const phase of ["pause","stop","install","verify","resume","health","restart","adoption","finish"] as const) run = await succeed(run,hub,phase);
   const outcome = step === "pause" ? "cancelled" : "restored";
   expect((await closeRun(run,outcome)).outcome).toBe(outcome);
+});
+
+for (const fault of ["clock reversal","nonce reuse","changed seal","v1 spec","file mode"]) test(`rejects ${fault} on reopen`, async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  const file = join(dir,"fleet.json"), seal = join(dir,"spec.json");
+  const run = await openRun(dir,spec);
+  if (fault === "clock reversal" || fault === "nonce reuse") {
+    const ready = await succeed(run,machine,"preflight");
+    await transition(dir,ready.revision,{...planned(ready,machine,"stage"),kind:"intent"});
+  }
+  const saved = JSON.parse(await readFile(file,"utf8"));
+  switch (fault) {
+    case "clock reversal": saved.journal[2].at = saved.journal[1].at-1; break;
+    case "nonce reuse": saved.journal[2].nonce = saved.journal[0].nonce; break;
+    case "changed seal": await replace(seal,canonicalJson({...spec,build:"other"})); break;
+    case "v1 spec": {
+      saved.spec.version = 1;
+      const bytes = canonicalJson(saved.spec);
+      saved.specSha256 = createHash("sha256").update(bytes).digest("hex");
+      await replace(seal,bytes);
+      break;
+    }
+  }
+  await replace(file,JSON.stringify(saved));
+  if (fault === "file mode") await chmod(file,0o644);
+  await expect(openRun(dir)).rejects.toThrow("record-invalid");
 });

@@ -346,3 +346,21 @@ test("a site losing inhibition after intent does not stop its sibling", async ()
   expect(run.targets[0].history[0].result?.kind).toBe("unpublished");
   expect(readdirSync(join(f.directory,"outbox"))).toEqual([`${actions[1]}.json`]);
 });
+
+test.each(["expired proof","changed request"])("refuses publication under lock: %s", async fault => {
+  const f = fixture();
+  const outbox = join(f.directory,"outbox");
+  let now = 2000;
+  f.ports.now = () => now;
+  f.ports.openRun = async () => {
+    const run = f.read();
+    if (readdirSync(outbox).some(name => name.startsWith(".instruction-"))) {
+      if (fault === "expired proof") now = 122001;
+      else run.targets[0].history[0].intentAt--;
+    }
+    return run;
+  };
+  const run = await advance(f.read(),undefined,f.ports);
+  expect(run.targets[0].history[0].result?.kind).toBe("unpublished");
+  expect(readdirSync(outbox)).not.toContain(`${actions[0]}.json`);
+});

@@ -27,6 +27,7 @@ function specs(mac:boolean, config:Buffer|null) {
       check(mac ? row.kind === "launchd" && !row.id.startsWith("com.spider.deploy.") :
         row.kind === "systemd-timer" ? row.id.endsWith(".timer") : row.kind === "systemd-service" && service(row.id));
       if (observeOnly) {
+        check(row.id!=="com.spider.roam.hub" && row.id!=="spider-roam-supervisor.service");
         check(Object.keys(row).sort().join()==="id,kind" && row.id.startsWith(mac ? "com.spider." : "spider-"));
       } else {
         check(Object.keys(row).every(k=>["kind","id","drain"].includes(k)) && (row.drain === undefined || !mac && service(row.drain)));
@@ -109,7 +110,7 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
   async function tolerated() {
     const rows = [];
     for (const spec of tolerate) {
-      // Pin definitions, not the changing process state of independent jobs.
+      // Record independent jobs without making their definitions a condition of restore.
       if (mac) {
         const {path,sha} = await read(spec);
         check(sha);
@@ -122,7 +123,7 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
     }
     return rows;
   }
-  async function read(spec:Spec, deadline?:number):Promise<Managed> {
+  async function read(spec:Spec, deadline?:number, afterStop=false):Promise<Managed> {
     const {id} = spec;
     if (mac) {
       const path = join(manager.directory,`${id}.plist`), sha = optionalDefinition(path,manager.uid,id);
@@ -145,7 +146,8 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
     }
     const timer = spec.kind === "systemd-timer";
     const f = await show(id,"Id,ActiveState,Job,UnitFileState,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,"+(timer ? "Triggers" : "MainPID"));
-    check(!f.Job && ["inactive","active"].includes(f.ActiveState));
+    // A stopped service can report failed until the next start.
+    check(!f.Job && (["inactive","active"].includes(f.ActiveState) || afterStop && f.ActiveState==="failed"));
     const active = f.ActiveState === "active", masked = f.LoadState === "masked", loaded = f.LoadState === "loaded";
     check(!f.DropInPaths && f.NeedDaemonReload === "no" && (loaded || !active && (masked || f.LoadState === "not-found")));
     check(masked ? ["masked-runtime","masked"].includes(f.UnitFileState) : loaded ? ["enabled","enabled-runtime","disabled","static","indirect"].includes(f.UnitFileState) : !f.UnitFileState && !f.FragmentPath);
@@ -172,7 +174,7 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
     throw Error("manager-unverified");
   }
   async function off(spec:Spec,prior:Managed,deadline?:number) {
-    const row = await read(spec,deadline);
+    const row = await read(spec,deadline,true);
     check(same({...prior,loaded:mac ? false : prior.loaded,active:false},row));
     if (mac && prior.pid) {
       const pids = (await command(["/bin/ps","-axo","pid="],undefined,deadline)).trim().split(/\s+/);
@@ -183,16 +185,16 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
       await waitFor(60_000,async end=>{
         const drain = await show(id,"Id,LoadState,ActiveState,Job",end);
         check(["loaded","masked"].includes(drain.LoadState));
-        return !drain.Job && drain.ActiveState === "inactive";
+        return !drain.Job && ["inactive","failed"].includes(drain.ActiveState);
       });
       // The timer or its definition may have changed while the dispatch drained.
-      check(same({...prior,active:false},await read(spec)));
+      check(same({...prior,active:false},await read(spec,undefined,true)));
     }
   }
   async function change(spec:Spec,prior:Managed,restore:boolean, authorize:()=>Promise<void>) {
     const {id} = spec;
     const effect = async (...args:string[]) => { await authorize(); await command([...ctl,...args]); };
-    const current = await read(spec);
+    const current = await read(spec,undefined,restore);
     if (restore) {
       // A lost reply can leave each control independently at either end of its transition.
       if (same(prior,current)) return;

@@ -90,22 +90,25 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
     const boot = await ports.boot(), owner = site.role === "hub" ? await ports.owner(run) : null;
     check(boot && (!owner || owner.label===`com.spider.deploy.${run}` && positive(owner.pid) && owner.birth));
     const config = ports.config(), backend = managers(ports.manager,config);
-    const identity = {machine:site.machine,boot,route,owner,tolerate:await backend.tolerated(),config:config && createHash("sha256").update(config).digest("hex")};
+    const identity = {machine:site.machine,boot,route,owner,config:config && createHash("sha256").update(config).digest("hex")};
     const other = await backend.inventory(owner?.label ?? null);
     return {identity,other,backend};
   }
-  async function capture(run:string) {
-    const {identity,other,backend} = await scope(run), entries:Managed[]=[];
+  async function capture({identity,other,backend}:Awaited<ReturnType<typeof scope>>) {
+    const entries:Managed[]=[];
     for (const spec of backend.targets) entries.push(await backend.read(spec));
     return {identity,other,entries,panes:await capturePanes(client)};
   }
   type Snapshot = Awaited<ReturnType<typeof capture>>;
   async function load(ref:Artifact,from:Location,at:Location) {
     check(ref.name==="external.json" && at.run===from.run);
-    const bytes = ports.bytes(site,from,ref), saved = strictFleetJson(bytes) as {inventory:Snapshot};
+    const bytes = ports.bytes(site,from,ref), saved = strictFleetJson(bytes) as {inventory:Snapshot & {identity:{tolerate:unknown}}};
     check(equal(saved,{version:1,source:from,strictness:"compatible",inventory:saved.inventory}) && canonicalJson(saved)===bytes.toString("utf8"));
-    const {backend,identity} = await scope(from.run), prior = saved.inventory;
-    check(equal(prior.identity,identity) && prior.entries.length===backend.targets.length && Array.isArray(prior.panes));
+    const {backend,identity} = await scope(from.run);
+    // Tolerated jobs are evidence only. The config hash still binds the list of IDs.
+    const {tolerate,...pinned} = saved.inventory.identity;
+    const prior = {...saved.inventory,identity:pinned};
+    check(Array.isArray(tolerate) && equal(prior.identity,identity) && prior.entries.length===backend.targets.length && Array.isArray(prior.panes));
     backend.targets.forEach((spec,i)=>check(spec.id===prior.entries[i].id && spec.kind===prior.entries[i].kind));
     return {backend,prior};
   }
@@ -118,7 +121,7 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
     const {generation,mode} = state, warnings:string[]=[];
     const fence = async () => check(maintenanceEnrolled(site.root) && equal(await readAdmission(site.root),state));
     if (action==="inhibit") {
-      const current = await capture(from.run);
+      const current = await capture(await scope(from.run));
       check(equal({...current,other:prior.other},prior));
       await fence();
       publish!(ports.write(site,at,"journal.json",{version:1,source:at,prior:{artifact:ref,from},generation}));
@@ -163,8 +166,11 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
   }
   return {
     async restarters(at:Location) {
-      const inventory = await capture(at.run), next = await capture(at.run);
-      check(equal(inventory,{...next,other:inventory.other}));
+      const first = await scope(at.run), snapshot = await capture(first);
+      const tolerate = await first.backend.tolerated();
+      const next = await capture(await scope(at.run));
+      check(equal(snapshot,{...next,other:snapshot.other}));
+      const inventory = {...snapshot,identity:{...snapshot.identity,tolerate}};
       return ports.write(site,at,"external.json",{version:1,strictness:"compatible",source:at,inventory});
     },
     async inhibit(ref:Artifact,from:Location,at:Location) {

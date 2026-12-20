@@ -1177,7 +1177,8 @@ function compatible(platform:"darwin"|"linux" = "linux", present = true) {
     replaceFixtureFile(config,JSON.stringify({version:1,extras:mac ? [{kind:"launchd",id:extra}] : [{kind:"systemd-timer",id:extra,drain:"work.service"},{kind:"systemd-service",id:"idle.service"}]}));
   }
   const hooks = {command:(_verb:string,_id:string)=>{},snapshot:()=>{},sync:()=>{}};
-  const state = {boot:"boot",birth:"shell",lostAfter:0,lingering:false,scheduled:false,moved:false,waiting:false,dispatched:false,keep:present,holder:true,gone:false,address:"t1",ignore:false,drain:false,foreign:false,fail:"",timeout:false};
+  const failed = new Set<string>();
+  const state = {failOnStop:"",boot:"boot",birth:"shell",lostAfter:0,lingering:false,scheduled:false,moved:false,waiting:false,dispatched:false,keep:present,holder:true,gone:false,address:"t1",ignore:false,drain:false,foreign:false,fail:"",timeout:false};
   const reply = (s="",code=0,err="") => ({code,stdout:Buffer.from(s),stderr:Buffer.from(err)});
   const manager = {...f.manager,platform,async run(argv:readonly string[]) {
     const verb = argv[mac || argv[0] !== "/usr/bin/systemctl" ? 1 : 2], id = argv[3] ?? "";
@@ -1198,10 +1199,19 @@ function compatible(platform:"darwin"|"linux" = "linux", present = true) {
       if (verb === "list-unit-files" || verb === "list-units") return reply(`other.service enabled enabled\n${state.foreign ? "spider-other.service disabled disabled\n" : ""}`);
       if (verb === "show") {
         const drain = id === "work.service", running = drain ? state.drain : active.has(id), masked = masks.has(id);
-        const fields:Record<string,string> = {Id:id,ActiveState:running?"active":"inactive",Job:drain && state.dispatched ? "9" : "",UnitFileState:masked?"masked":present?"enabled":"",LoadState:masked?"masked":present?"loaded":"not-found",FragmentPath:masked?"/dev/null":present?file(id):"",DropInPaths:"",NeedDaemonReload:"no",MainPID:running ? id===label?"55":"56" :"0",Triggers:"work.service"};
+        const fields:Record<string,string> = {Id:id,ActiveState:failed.has(id)?"failed":running?"active":"inactive",Job:drain && state.dispatched ? "9" : "",UnitFileState:masked?"masked":present?"enabled":"",LoadState:masked?"masked":present?"loaded":"not-found",FragmentPath:masked?"/dev/null":present?file(id):"",DropInPaths:"",NeedDaemonReload:"no",MainPID:running ? id===label?"55":"56" :"0",Triggers:"work.service"};
         return reply(argv[4].slice("--property=".length).split(",").map(key=>`${key}=${fields[key]}\n`).join(""));
       }
-      if (["stop","start"].includes(verb)) { effects.push(verb); if (verb==="stop") active.delete(id); else active.add(id); lostReply(); return reply(); }
+      if (["stop","start"].includes(verb)) {
+        effects.push(verb);
+        if (verb==="stop") {
+          active.delete(id);
+          if (id===state.failOnStop) failed.add(id);
+        } else {
+          failed.delete(id); active.add(id);
+        }
+        lostReply(); return reply();
+      }
     }
     throw Error("unexpected command");
   }};
@@ -1229,7 +1239,7 @@ function compatible(platform:"darwin"|"linux" = "linux", present = true) {
     const restore = (slot:string,verified=false,map?:Record<string,string>) => api.restoreExternal(site,prior,captureAt,journal,verified,f.slotFor(slot),strict,map);
     return {prior,result,restore,observe:()=>api.inhibited(site,prior,captureAt,journal,f.slotFor("c"),strict)};
   }
-  return {...f,site,config,file,state,hooks,definition,effects,active,masks,label,extra,api,capture,close,sha:createHash("sha256").update(definition(label)).digest("hex")};
+  return {...f,site,config,file,state,hooks,definition,effects,active,failed,masks,label,extra,api,capture,close,sha:createHash("sha256").update(definition(label)).digest("hex")};
 }
 
 it.each(["darwin","linux"] as const)("compatible %s journals before effects and restores by admission",async platform=>{
@@ -1475,6 +1485,43 @@ it.each([false,true])("waits for a timer dispatch to drain, finishes: %s",async 
   if(!finishes) expect(performance.now()).toBe(60000);
 });
 
+it("holds before inhibition if the supervisor already failed",async()=>{
+  const f=compatible(); f.active.delete(f.label); f.failed.add(f.label);
+  await expect(f.capture()).rejects.toThrow(); expect(f.effects).toEqual([]);
+});
+it.each(["services","normal"] as const)("restores a supervisor that failed during stop in %s mode",async mode=>{
+  const f=compatible(); f.state.failOnStop=f.label;
+  const {result,observe,restore}=await f.close();
+  expect(result.check.ok).toBe(true); expect(f.failed.has(f.label)).toBe(true);
+  expect((await observe()).ok).toBe(true);
+  if(mode==="services") {
+    await setAdmission(f.site.root,run,"services");
+    expect((await restore("d")).ok).toBe(false);
+    await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:"supervisor-v0",label:f.label,definitionSha256:f.sha});
+    expect((await restore("e")).ok).toBe(true); expect([...f.active]).toEqual([f.label]);
+    await revokePermits(f.site.root,run);
+  }
+  await setAdmission(f.site.root,run,"normal");
+  expect((await restore("f",true)).ok).toBe(true);
+  expect(f.failed.size).toBe(0); expect(f.active.has(f.label)).toBe(true); expect(f.state.keep).toBe(true);
+});
+it.each([false,true])("drains a failed timer service only without a queued job, queued: %s",async queued=>{
+  fakeReadbackTime(); const f=compatible(); f.failed.add("work.service"); f.state.dispatched=queued;
+  const {result,restore}=await f.close(); expect(result.check.ok).toBe(!queued);
+  if(queued) return;
+  await setAdmission(f.site.root,run,"normal");
+  expect((await restore("f",true)).ok).toBe(true);
+  expect(f.active.has(f.extra)).toBe(true); expect(f.state.keep).toBe(true);
+});
+it.each([
+  ["darwin","com.spider.roam.hub-v0"],["darwin","com.spider.roam.hub"],
+  ["linux","spider-roam-supervisor-v0.service"],["linux","spider-roam-supervisor.service"],
+] as const)("rejects controlled %s job %s in tolerate",async(platform,id)=>{
+  const f=compatible(platform), kind=platform==="darwin"?"launchd":"systemd-service";
+  replaceFixtureFile(f.file(id),f.definition(id));
+  replaceFixtureFile(f.config,JSON.stringify({version:1,extras:[],tolerate:[{kind,id}]}));
+  await expect(f.capture()).rejects.toThrow(); expect(f.effects).toEqual([]);
+});
 it.each(["darwin","linux"] as const)("records exact tolerated %s jobs and leaves them alone",async platform=>{
   const f=compatible(platform), mac=platform==="darwin", id=mac?"com.spider.side":"spider-other.service";
   const spec={kind:mac?"launchd":"systemd-service",id};
@@ -1487,11 +1534,12 @@ it.each(["darwin","linux"] as const)("records exact tolerated %s jobs and leaves
   const saved=JSON.parse(readFileSync(join(f.site.runDir,run,captureAt.action,captureAt.slot,prior.name),"utf8"));
   expect(saved.inventory.identity.tolerate).toEqual([{...spec,path:f.file(id),sha:createHash("sha256").update(bytes).digest("hex")}]);
   expect((await observe()).ok).toBe(true);
+  replaceFixtureFile(f.file(id),bytes+"\n");
   await setAdmission(f.site.root,run,"normal");
   expect((await restore("d",true)).ok).toBe(true);
   expect(f.effects).toEqual(["keep-false",mac?"bootout":"stop",mac?"bootstrap":"start","keep-true"]);
-  replaceFixtureFile(f.file(id),bytes+"\n");
-  expect((await restore("e",true)).ok).toBe(false);
+  unlinkSync(f.file(id));
+  expect((await restore("e",true)).ok).toBe(true);
 });
 it.each(["duplicate","overlap","platform","field","builtin","prefix","array","invalid","suffix"])("rejects %s in tolerate",async kind=>{
   const f=compatible(), spec={kind:"systemd-service",id:"spider-other.service"};

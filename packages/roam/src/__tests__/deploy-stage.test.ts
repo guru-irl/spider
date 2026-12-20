@@ -349,13 +349,17 @@ it.each(["link", "extra", "changed"])("never calls the probe after a %s dependen
 });
 
 const run = "00000000-0000-4000-8000-000000000001";
-function local(options: { shimSource?: string; runnableNode?: boolean } = {}) {
+function local(options: { shimSource?: string; runnableNode?: boolean; swapShim?: string } = {}) {
   const f = inputs(undefined, options.shimSource); const { root, release, index, seal } = f;
   const site: Site = { ...deployFakes().site, role: "hub", root, runDir: join(root, "roam/deploy/runs") };
   const node = join(root, "node"), activeCli = join(root, "active/dist/roam/cli.mjs");
   mkdirSync(join(root, "active/dist/roam"), { recursive: true, mode: 0o700 });
   writeFileSync(activeCli, "active", { mode: 0o600 });
-  const wrapper = `#!/bin/sh\nprintf invoked > '${join(root, "node-invoked")}'\nexec '${process.execPath}' "$@"\n`;
+  const replacement = join(root, "replacement.mjs");
+  if (options.swapShim !== undefined) writeFileSync(replacement, options.swapShim, { mode: 0o600 });
+  const swap = options.swapShim === undefined ? "" :
+    `for arg do if [ -f "$arg/scripts/extension-shim.mjs" ]; then /bin/cp '${replacement}' "$arg/scripts/extension-shim.mjs"; fi; done\n`;
+  const wrapper = `#!/bin/sh\nprintf invoked > '${join(root, "node-invoked")}'\n${swap}exec '${process.execPath}' "$@"\n`;
   writeFileSync(node, options.runnableNode ? wrapper : "synthetic", { mode: 0o700 });
   const action = "e".repeat(64); mkdirSync(join(site.runDir, run, action, "in"), { recursive: true, mode: 0o700 });
   index.platforms[1].nodeSha256 = hash(readFileSync(node)); seal();
@@ -427,6 +431,17 @@ export function extensionShim(bundle) {
   const expected = Buffer.from(`shim:${bundle}\n`);
   expect(await generatePinnedShim(site, staged.worker, bundle, hash(expected))).toEqual(expected);
   expect(readFileSync(join(site.root, "node-invoked"), "utf8")).toBe("invoked");
+});
+
+it("refuses a staged generator swapped after verification without executing it", async () => {
+  const swapShim = `import { writeFileSync } from "node:fs";
+writeFileSync(process.argv[1] + "/executed", "unverified");
+export function extensionShim(bundle) { return "shim:" + bundle + "\\n"; }
+`;
+  const { site, prepare } = local({ runnableNode: true, swapShim });
+  const staged = await prepare(), bundle = join(site.root, "release/dist/extension.js");
+  await expect(generatePinnedShim(site, staged.worker, bundle, hash(Buffer.from(`shim:${bundle}\n`)))).rejects.toThrow("stage-unverified");
+  expect(existsSync(join(staged.packageDir, "executed"))).toBe(false);
 });
 
 it("verifies a Mac release copy containing exactly its approved read-only record", async () => {

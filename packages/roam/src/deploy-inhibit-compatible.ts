@@ -5,6 +5,7 @@ import { maintenanceEnrolled } from "./maintenance";
 import type { Check, ManagerCommandPorts } from "./maintenance-jobs";
 import { managers, serviceMode, type Managed } from "./deploy-inhibit-managers";
 import type { InhibitionJournal, PinnedCoreRoute } from "./deploy-inhibit";
+import { parseReplacements, type ReplacementsRef } from "./deploy-replacements";
 
 type Location = Stage["manifest"]["from"];
 type Binding = {address:string;createdAt:number;pid:number;birth:string;session:string;ownerPid:number;ownerBirth:string};
@@ -26,6 +27,7 @@ type Ports = Required<CompatibleSources> & {
 };
 function check(ok:unknown):asserts ok { if (!ok) throw Error("restarter-unverified"); }
 const equal = (a:unknown,b:unknown) => canonicalJson(a) === canonicalJson(b);
+const exact = (value:unknown,keys:string) => !!value && typeof value==="object" && !Array.isArray(value) && Object.keys(value).sort().join(",")===keys;
 // Herdr addresses count from t1 to t9, then t10 through t9z in base 30.
 export function registryId(address:string):number {
   check(typeof address === "string" && /^t[1-9][0-9bcdfghjkmnpqrstvwxyz]{0,6}$/.test(address));
@@ -81,7 +83,7 @@ type CompatibleControl = {
   restarters(at:Location):Promise<Artifact>;
   inhibit(ref:Artifact,from:Location,at:Location):Promise<{check:Check;journal:Artifact|null}>;
   inhibited(ref:Artifact,from:Location,journal:InhibitionJournal|null,at:Location):Promise<Check>;
-  restoreExternal(ref:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,map:Record<string,string>):Promise<Check & {warnings:readonly string[]}>;
+  restoreExternal(ref:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,map:Record<string,string>,replacements?:ReplacementsRef|null):Promise<Check & {warnings:readonly string[]}>;
 };
 export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):CompatibleControl {
   const client = ports.terminals;
@@ -112,11 +114,11 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
     backend.targets.forEach((spec,i)=>check(spec.id===prior.entries[i].id && spec.kind===prior.entries[i].kind));
     return {backend,prior};
   }
-  async function apply(ref:Artifact,from:Location,at:Location,action:"inhibit"|"observe"|"restore",journal:InhibitionJournal|null,verified:boolean,map:Record<string,string>,publish?:(a:Artifact)=>void) {
+  async function apply(ref:Artifact,from:Location,at:Location,action:"inhibit"|"observe"|"restore",journal:InhibitionJournal|null,verified:boolean,map:Record<string,string>,publish?:(a:Artifact)=>void,replacements?:ReplacementsRef|null) {
     const {backend,prior} = await load(ref,from,at), restore = action === "restore";
     const state = await readAdmission(site.root);
     check(state.state==="valid");
-    if (restore && state.mode==="normal") check(verified===true);
+    if (restore && state.mode==="normal") check(verified===true && state.run===from.run);
     else check(state.run===from.run && (restore ? state.mode==="services" || state.mode==="roster" : state.mode==="closed"));
     const {generation,mode} = state, warnings:string[]=[];
     const fence = async () => check(maintenanceEnrolled(site.root) && equal(await readAdmission(site.root),state));
@@ -134,13 +136,39 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
         check(now ? now.pid===pane.pid && now.createdAt===pane.createdAt && !now.keep : action!=="inhibit");
       }
     }
+    let terminalTargets:string[] = [];
+    if (restore && mode==="normal") {
+      check(map && typeof map==="object" && !Array.isArray(map) && Object.keys(map).every(key=>prior.panes.some(t=>t.address===key) && registryId(map[key])));
+      terminalTargets = prior.panes.map(p=>Object.hasOwn(map,p.address)?map[p.address]:p.address);
+      check(new Set(terminalTargets).size===terminalTargets.length);
+    }
+    const authorized = replacements != null && restore ? (() => {
+      check(exact(replacements,"artifact,from") && exact(replacements.artifact,"bytes,name,sha256") && exact(replacements.from,"action,run,slot"));
+      check(replacements.from.run===from.run);
+      const document = parseReplacements(ports.bytes(site,replacements.from,replacements.artifact),from.run,replacements.from.action);
+      for (const change of document.replacements) {
+        const row = prior.entries.find(entry=>entry.kind===change.kind && entry.id===change.id);
+        check(row && row.sha===change.priorSha256);
+      }
+      return document.replacements;
+    })() : [];
+    const effective:Managed[] = [];
     for (const [i,spec] of backend.targets.entries()) {
-      const row = prior.entries[i], required = serviceMode(spec.id);
+      const row = prior.entries[i];
+      if (!restore) { effective.push(row); continue; }
+      const current = await backend.read(spec,undefined,true);
+      const replacement = authorized.find(entry=>entry.kind===row.kind && entry.id===row.id);
+      check(current.sha===row.sha || replacement && current.sha===replacement.newSha256);
+      effective.push({...row,sha:current.sha});
+    }
+    for (const [i,spec] of backend.targets.entries()) {
+      const row = effective[i], required = serviceMode(spec.id);
       if (action==="observe" || restore && mode!=="normal" && (!required || !row.active)) {
         await backend.off(spec,row); continue;
       }
       const authorize = async () => {
         await fence();
+        if (restore) check((await backend.read(spec,undefined,true)).sha===row.sha);
         if (restore && mode!=="normal") {
           const permit = readServicePermit(site.root,row.id);
           check(permit && permit.run===from.run && permit.generation===generation && permit.mode===required && permit.definitionSha256===row.sha);
@@ -151,12 +179,9 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
       await authorize();
     }
     if (restore && mode==="normal") {
-      check(map && typeof map==="object" && !Array.isArray(map) && Object.keys(map).every(key=>prior.panes.some(t=>t.address===key) && registryId(map[key])));
-      const targets = prior.panes.map(p=>Object.hasOwn(map,p.address)?map[p.address]:p.address);
-      check(new Set(targets).size===targets.length);
       for (const [i,pane] of prior.panes.entries()) {
         if (!pane.keep) continue;
-        if (!await setPane(client,pane,targets[i],true,fence)) warnings.push("keep not restored: terminal replaced");
+        if (!await setPane(client,pane,terminalTargets[i],true,fence)) warnings.push("keep not restored: terminal replaced");
       }
     }
     check(equal((await scope(from.run)).identity,prior.identity));
@@ -181,7 +206,7 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
       } catch { return {check:{ok:false as const,reason:"observe"},journal}; }
     },
     inhibited:(ref:Artifact,from:Location,journal:InhibitionJournal|null,at:Location)=>apply(ref,from,at,"observe",journal,false,{}),
-    restoreExternal:(ref:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,map:Record<string,string>)=>
-      withDeployAdmission(site.root,()=>apply(ref,from,at,"restore",journal,verified,map)),
+    restoreExternal:(ref:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,map:Record<string,string>,replacements?:ReplacementsRef|null)=>
+      withDeployAdmission(site.root,()=>apply(ref,from,at,"restore",journal,verified,map,undefined,replacements)),
   };
 }

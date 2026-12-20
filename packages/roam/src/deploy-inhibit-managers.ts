@@ -61,7 +61,7 @@ type ManagerBackend = {
   targets:readonly Spec[];
   tolerated():Promise<(Spec & {path:string;sha:string})[]>;
   inventory(owner:string|null):Promise<{jobs:string[];count:number;cron:string[];cronCount:number}>;
-  read(spec:Spec):Promise<Managed>;
+  read(spec:Spec,deadline?:number,afterStop?:boolean):Promise<Managed>;
   off(spec:Spec,prior:Managed):Promise<void>;
   change(spec:Spec,prior:Managed,restore:boolean,authorize:()=>Promise<void>):Promise<void>;
 };

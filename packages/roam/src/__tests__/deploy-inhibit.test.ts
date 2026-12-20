@@ -1676,6 +1676,155 @@ it("restores only a missing extra service after independent recoveries",async()=
   expect((await restore("d",true)).ok).toBe(true);
   expect(f.effects.slice(before)).toEqual(["start"]); expect(f.active.has("idle.service")).toBe(true);
 });
+function replacementArtifact(f:ReturnType<typeof compatible>, entries:unknown[]) {
+  const from = f.slotFor("9"), body = Buffer.from(canonicalJson({version:1,run,action:from.action,replacements:entries}));
+  writeFileSync(join(f.site.runDir,run,from.action,from.slot,"replacements.json"),body,{mode:0o600,flag:"wx"});
+  return {artifact:{name:"replacements.json",sha256:createHash("sha256").update(body).digest("hex"),bytes:body.length},from};
+}
+
+it.each(["darwin","linux"] as const)("restores an authorized replacement definition on %s",async platform=>{
+  const f=compatible(platform), {prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const newDefinition=f.definition(f.label)+"\n", newSha=createHash("sha256").update(newDefinition).digest("hex");
+  const kind=platform==="darwin" ? "launchd" : "systemd-service";
+  const replacements=replacementArtifact(f,[{kind,id:f.label,priorSha256:f.sha,newSha256:newSha}]);
+  const saved=readFileSync(join(f.site.runDir,run,captureAt.action,captureAt.slot,prior.name));
+  replaceFixtureFile(f.file(f.label),newDefinition);
+  await setAdmission(f.site.root,run,"services");
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:platform==="darwin"?"hub-v0":"supervisor-v0",label:f.label,definitionSha256:newSha});
+  const journal={artifact:result.journal!,from:f.slotFor("b")};
+  const restored=await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",undefined,replacements);
+  expect(restored.ok).toBe(true); expect(f.active.has(f.label)).toBe(true);
+  expect(readFileSync(join(f.site.runDir,run,captureAt.action,captureAt.slot,prior.name))).toEqual(saved);
+});
+
+it.each(["absent","null","empty","invalid"] as const)("prior-only restore handles %s replacement evidence",async evidence=>{
+  const f=compatible(), {prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  await setAdmission(f.site.root,run,"services");
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:"supervisor-v0",label:f.label,definitionSha256:f.sha});
+  const journal={artifact:result.journal!,from:f.slotFor("b")};
+  const replacement=evidence==="invalid" ? false as never : evidence==="null" ? null : evidence==="empty" ? replacementArtifact(f,[]) : undefined;
+  const restored=await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",undefined,replacement);
+  expect(restored.ok).toBe(evidence!=="invalid"); expect(f.active.has(f.label)).toBe(evidence!=="invalid");
+});
+
+it.each(["null","empty","wrong-permit","wrong-mode","unknown-entry","wrong-prior","wrong-kind","wrong-id","duplicate","tampered","other-definition"] as const)("holds %s evidence without starting a changed service",async condition=>{
+  const f=compatible(), {prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const changed=f.definition(f.label)+"\n", newSha=createHash("sha256").update(changed).digest("hex");
+  const entry={kind:"systemd-service",id:f.label,priorSha256:f.sha,newSha256:newSha};
+  const entries = condition==="empty" ? [] : condition==="unknown-entry" ? [entry,{...entry,id:"unknown.service"}] :
+    condition==="wrong-prior" ? [{...entry,priorSha256:"f".repeat(64)}] :
+    condition==="wrong-kind" ? [{...entry,kind:"systemd-timer"}] :
+    condition==="wrong-id" ? [{...entry,id:"different.service"}] : condition==="duplicate" ? [entry,entry] : [entry];
+  const ref=condition==="null" ? null : replacementArtifact(f,entries);
+  if(condition==="tampered" && ref) replaceFixtureFile(join(f.site.runDir,run,ref.from.action,ref.from.slot,ref.artifact.name),"{}");
+  replaceFixtureFile(f.file(f.label),condition==="other-definition" ? changed+"# different\n" : changed);
+  await setAdmission(f.site.root,run,"services");
+  const permitSha=condition==="wrong-permit" ? f.sha : condition==="other-definition" ? createHash("sha256").update(changed+"# different\n").digest("hex") : newSha;
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:condition==="wrong-mode" ? "supervisor" : "supervisor-v0",label:f.label,definitionSha256:permitSha});
+  const before=f.effects.length, journal={artifact:result.journal!,from:f.slotFor("b")};
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",undefined,ref)).ok).toBe(false);
+  expect(f.effects.slice(before)).toEqual([]); expect(f.active.has(f.label)).toBe(false);
+});
+
+it.each(["old-permit","new-permit"] as const)("uses the current prior digest for the %s when a replacement exists",async permit=>{
+  const f=compatible(),{prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const newSha=createHash("sha256").update(f.definition(f.label)+"\n").digest("hex");
+  const ref=replacementArtifact(f,[{kind:"systemd-service",id:f.label,priorSha256:f.sha,newSha256:newSha}]);
+  await setAdmission(f.site.root,run,"services");
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:"supervisor-v0",label:f.label,definitionSha256:permit==="old-permit"?f.sha:newSha});
+  const journal={artifact:result.journal!,from:f.slotFor("b")};
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",undefined,ref)).ok).toBe(permit==="old-permit");
+  expect(f.active.has(f.label)).toBe(permit==="old-permit");
+});
+
+it("observes a lost service start reply and does not start twice with replacements",async()=>{
+  const f=compatible(),{prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const changed=f.definition(f.label)+"\n", newSha=createHash("sha256").update(changed).digest("hex");
+  const ref=replacementArtifact(f,[{kind:"systemd-service",id:f.label,priorSha256:f.sha,newSha256:newSha}]);
+  replaceFixtureFile(f.file(f.label),changed);
+  await setAdmission(f.site.root,run,"services");
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:"supervisor-v0",label:f.label,definitionSha256:newSha});
+  const before=f.effects.length,journal={artifact:result.journal!,from:f.slotFor("b")};
+  f.state.lostAfter=before+1;
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",undefined,ref)).ok).toBe(false);
+  expect(f.active.has(f.label)).toBe(true); expect(f.effects.slice(before)).toEqual(["start"]);
+  f.state.lostAfter=0;
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("d"),"compatible",undefined,ref)).ok).toBe(true);
+  expect(f.effects.slice(before)).toEqual(["start"]); expect(f.active.has(f.extra)).toBe(false); expect(f.state.keep).toBe(false);
+});
+
+it.each(["extra-reference","extra-artifact","extra-location"] as const)("rejects %s before starting a service",async condition=>{
+  const f=compatible(),{prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const ref=replacementArtifact(f,[]);
+  const invalid=condition==="extra-reference" ? {...ref,other:true} : condition==="extra-artifact" ?
+    {...ref,artifact:{...ref.artifact,other:true}} : {...ref,from:{...ref.from,other:true}};
+  await setAdmission(f.site.root,run,"services");
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:"supervisor-v0",label:f.label,definitionSha256:f.sha});
+  const before=f.effects.length,journal={artifact:result.journal!,from:f.slotFor("b")};
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",undefined,invalid)).ok).toBe(false);
+  expect(f.effects.slice(before)).toEqual([]); expect(f.active.has(f.label)).toBe(false);
+});
+
+it("rejects a replacement when the inhibition generation has changed",async()=>{
+  const f=compatible(),{prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const ref=replacementArtifact(f,[]), journal={artifact:result.journal!,from:f.slotFor("b")};
+  await setAdmission(f.site.root,run,"normal");
+  await setAdmission(f.site.root,run,"closed"); await setAdmission(f.site.root,run,"services");
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:"supervisor-v0",label:f.label,definitionSha256:f.sha});
+  const before=f.effects.length;
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",undefined,ref)).ok).toBe(false);
+  expect(f.effects.slice(before)).toEqual([]); expect([...f.active]).toEqual([]);
+});
+
+it("holds normal restoration when admission belongs to another run",async()=>{
+  const f=compatible(),{prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const ref=replacementArtifact(f,[]), journal={artifact:result.journal!,from:f.slotFor("b")};
+  await setAdmission(f.site.root,run,"normal");
+  await setAdmission(f.site.root,"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","normal");
+  const before=f.effects.length;
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"),"compatible",undefined,ref)).ok).toBe(false);
+  expect(f.effects.slice(before)).toEqual([]); expect([...f.active]).toEqual([]); expect(f.state.keep).toBe(false);
+});
+
+it("holds strict terminal restoration when normal admission names another run",async()=>{
+  const f=restarterFixture();
+  Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:run});
+  const prior=await f.apiControl.restarters(f.site,captureAt,"migration");
+  await setAdmission(f.site.root,run,"closed");
+  const journal=await inhibitFixture(f,prior,f.slotFor("b"));
+  await setAdmission(f.site.root,run,"normal");
+  await setAdmission(f.site.root,"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","normal");
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"),"migration")).ok).toBe(false);
+  expect(f.inventory.entries[0].recovery).toBe(false);
+});
+
+it("rejects an invalid terminal map before restoring any job",async()=>{
+  const f=compatible(),{prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const ref=replacementArtifact(f,[]), journal={artifact:result.journal!,from:f.slotFor("b")};
+  await setAdmission(f.site.root,run,"normal");
+  const before=f.effects.length;
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"),"compatible",{unknown:"t2"},ref)).ok).toBe(false);
+  expect(f.effects.slice(before)).toEqual([]); expect([...f.active]).toEqual([]); expect(f.state.keep).toBe(false);
+});
+
+it("holds a changed timer during services and restores it only after verification",async()=>{
+  const f=compatible(),{prior,result}=await f.close(); expect(result.check.ok).toBe(true);
+  const old=createHash("sha256").update(f.definition(f.extra)).digest("hex"), changed=f.definition(f.extra)+"\n";
+  const next=createHash("sha256").update(changed).digest("hex");
+  const ref=replacementArtifact(f,[{kind:"systemd-timer",id:f.extra,priorSha256:old,newSha256:next}]);
+  replaceFixtureFile(f.file(f.extra),changed);
+  await setAdmission(f.site.root,run,"services");
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:"supervisor-v0",label:f.label,definitionSha256:f.sha});
+  const journal={artifact:result.journal!,from:f.slotFor("b")};
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",undefined,ref)).ok).toBe(true);
+  expect(f.active.has(f.label)).toBe(true); expect(f.active.has(f.extra)).toBe(false); expect(f.state.keep).toBe(false);
+  await revokePermits(f.site.root,run); await setAdmission(f.site.root,run,"normal");
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("d"),"compatible",undefined,ref)).ok).toBe(false);
+  expect(f.active.has(f.extra)).toBe(false); expect(f.state.keep).toBe(false);
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("e"),"compatible",undefined,ref)).ok).toBe(true);
+  expect(f.active.has(f.extra)).toBe(true); expect(f.state.keep).toBe(true);
+});
+
 it("holds if launchd does not finish startup within the readback budget",async()=>{
   fakeReadbackTime(); const f=compatible("darwin"), {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
   await setAdmission(f.site.root,run,"normal"); f.state.scheduled=true;

@@ -13,6 +13,8 @@ import { hasServicePermit, readAdmission, readServicePermit, withDeployAdmission
 import { maintenanceEnrolled } from "./maintenance";
 import { isMachineId } from "./machine-id";
 import { createDeployManagerPorts, createManagerJobs, type Check, type Job, type ManagerCommandPorts } from "./maintenance-jobs";
+import type { ReplacementsRef } from "./deploy-replacements";
+export type { ReplacementsRef } from "./deploy-replacements";
 
 export type RestarterRecord = {
   id:string; label:string; kind:"service"|"timer"|"terminal"|"cron"|"watchdog";
@@ -725,8 +727,8 @@ export async function inhibited(site:Site,prior:Artifact,from:Location,journal:I
   try { return await localRestarterControl(site,route).inhibited(site,prior,from,journal,at,strict); }
   catch { return {strictness:strictMode(strict),ok:false,reason:"observe"}; }
 }
-export async function restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,route:PinnedCoreRoute,at:Location,strict:RestarterStrictness,terminals?:Record<string,string>):Promise<RestarterCheck> {
-  try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,journal,verified,at,strict,terminals); }
+export async function restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,route:PinnedCoreRoute,at:Location,strict:RestarterStrictness,terminals?:Record<string,string>,replacements?:ReplacementsRef|null):Promise<RestarterCheck> {
+  try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,journal,verified,at,strict,terminals,replacements); }
   catch { return {strictness:strictMode(strict),ok:false,reason:"observe"}; }
 }
 export function createRestarterControl(ports:RestarterPorts) {
@@ -757,10 +759,11 @@ export function createRestarterControl(ports:RestarterPorts) {
         return {...result,strictness};
       } catch { return {strictness,ok:false,reason:"observe"}; }
     },
-    async restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,strict:RestarterStrictness,terminals:Record<string,string>={}):Promise<RestarterCheck> {
+    async restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,strict:RestarterStrictness,terminals:Record<string,string>={},replacements?:ReplacementsRef|null):Promise<RestarterCheck> {
       const strictness = strictMode(strict);
       try {
-        const result = strict==="migration" ? await migration.restoreExternal(site,reference(prior),from,journal,verified,at) : await compatible(site).restoreExternal(reference(prior),from,journal,verified,at,terminals);
+        if (strict === "migration" && replacements != null) throw Error("restarter-unverified");
+        const result = strict==="migration" ? await migration.restoreExternal(site,reference(prior),from,journal,verified,at) : await compatible(site).restoreExternal(reference(prior),from,journal,verified,at,terminals,replacements);
         return {...result,strictness};
       } catch { return {strictness,ok:false,reason:"observe"}; }
     },
@@ -971,7 +974,7 @@ function migrationControl(ports:RestarterPorts): {
         if (saved.unknown.length) return {ok:false,reason:"restarter-unknown"};
         if (!maintenanceEnrolled(site.root)) return {ok:false,reason:"not-authorized"};
         const initial = await readAdmission(site.root);
-        if (initial.state !== "valid" || savedGeneration !== null && initial.generation !== savedGeneration) return {ok:false,reason:"not-authorized"};
+        if (initial.state !== "valid" || initial.run !== from.run || savedGeneration !== null && initial.generation !== savedGeneration) return {ok:false,reason:"not-authorized"};
         const generation = initial.generation;
         const validFence = async () => {
           if (!maintenanceEnrolled(site.root)) return false;

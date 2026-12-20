@@ -13,6 +13,7 @@ export type BackupGuard = {
 export const BACKUP_WORKER: string = `
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 if (!path.isAbsolute(process.argv[1]) || !path.isAbsolute(process.argv[2])) process.exit(1);
 const Database = require(process.argv[1]);
 const binding = process.argv[2];
@@ -26,14 +27,38 @@ function checkSpace(bytes) {
   const space = fs.statfsSync(request.output, { bigint: true });
   if (space.bavail * space.bsize < (bytes * 11n + 9n) / 10n + ${SPACE_MARGIN}n) throw Error('Insufficient backup space');
 }
+function absentSidecars(source) { return ['-wal', '-shm', '-journal'].every(s => !fs.lstatSync(source + s, { throwIfNoEntry: false })); }
+function digest(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const hash = createHash('sha256'), buffer = Buffer.alloc(65536);
+    let n; while ((n = fs.readSync(fd, buffer, 0, buffer.length, null)) !== 0) { checkBudget(); hash.update(buffer.subarray(0, n)); }
+    return hash.digest('hex');
+  } finally { fs.closeSync(fd); }
+}
 (async () => {
   const result = [];
   for (const [i, source] of request.sources.entries()) {
     const copy = path.join(request.output, i + '.db');
     const before = fs.lstatSync(source, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n || fs.realpathSync(source) !== source) throw Error();
+    const head = Buffer.alloc(20), fd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    let n; try { n = fs.readSync(fd, head, 0, 20, 0); } finally { fs.closeSync(fd); }
+    const wal = n === 20 && head[18] === 2 && head[19] === 2;
+    const sidecars = ['-wal', '-shm', '-journal'].map(s => !!fs.lstatSync(source + s, { throwIfNoEntry: false }));
+    if (wal && (!sidecars[0] || !sidecars[1]) && sidecars.some(Boolean)) throw Error();
+    const idle = wal && !sidecars.some(Boolean);
+    const input = idle ? path.join(request.output, '.input-' + i + '.db') : source;
+    let originalHash;
+    if (idle) {
+      originalHash = digest(source);
+      if (!absentSidecars(source)) throw Error();
+      fs.copyFileSync(source, input, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(input, 0o600);
+      if (digest(input) !== originalHash || digest(source) !== originalHash || !absentSidecars(source)) throw Error();
+    }
     fs.closeSync(fs.openSync(copy, 'wx', 0o600));
-    const db = new Database(source, { readonly: true, fileMustExist: true, timeout: 1000, nativeBinding: binding });
+    const db = new Database(input, { readonly: true, fileMustExist: true, timeout: 1000, nativeBinding: binding });
     try {
       checkBudget();
       const pageSize = BigInt(db.pragma('page_size', { simple: true }));
@@ -47,6 +72,12 @@ function checkSpace(bytes) {
     const after = fs.lstatSync(source, { bigint: true });
     if (!after.isFile() || after.nlink !== 1n || before.dev !== after.dev || before.ino !== after.ino ||
         fs.realpathSync(source) !== source) throw Error();
+    if (idle) {
+      if (!absentSidecars(source) || digest(source) !== originalHash) throw Error();
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        try { fs.unlinkSync(input + suffix); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+    }
     const dest = new Database(copy, { fileMustExist: true, timeout: 1000, nativeBinding: binding });
     try {
       if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete' ||
@@ -126,8 +157,10 @@ export async function backupStores(sources: readonly string[], scratch: string, 
       if (!same(parts[0], opened)) throw new Error("Backup source changed");
       const count = readSync(fd, header, 0, 100, 0);
       if (count < 100 && opened.size !== 0n) throw new Error("Invalid backup source header");
-      if (count === 100 && header[18] === 2 && header[19] === 2 && (!parts[1] || !parts[2]))
-        throw new Error("Backup would create sidecar");
+      if (count === 100 && header[18] === 2 && header[19] === 2 && (!parts[1] || !parts[2])) {
+        if (parts[1] || parts[2] || parts[3]) throw new Error("Backup would create sidecar");
+        bytes += opened.size; // The idle main file is also copied to private scratch.
+      }
     } finally { closeSync(fd); }
     return { parts, parentStat };
   });
@@ -155,7 +188,7 @@ export async function backupStores(sources: readonly string[], scratch: string, 
   } catch (error) {
     // Only delete the names in our owned manifest and only under the original directory.
     if (same(outputStat, directory(output)) && same(scratchStat, directory(scratch))) {
-      for (const name of names) for (const suffix of SIDECARS) {
+      for (const name of [...names, ...sources.map((_, i) => `.input-${i}.db`)]) for (const suffix of SIDECARS) {
         try { unlinkSync(join(output, name + suffix)); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
       }
       rmdirSync(output);

@@ -2,14 +2,12 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createConnection } from "node:net";
-import { canonicalJson, strictFleetJson, type Artifact, type Site } from "./deploy-wire";
+import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage } from "./deploy-wire";
 import { hasServicePermit, readAdmission, readServicePermit, withDeployAdmission } from "./deploy-admission";
 import { maintenanceEnrolled } from "./maintenance";
 import { isMachineId } from "./machine-id";
-import type { Digest } from "./fleet-record";
 import { createDeployManagerPorts, createManagerJobs, type Check, type ManagerCommandPorts } from "./maintenance-jobs";
 
-export type ArtifactLocation = {run:string; action:Digest; slot:string};
 export type RestarterRecord = {
   id:string; label:string; kind:"service"|"timer"|"terminal"|"cron"|"watchdog";
   definition:string; identity:string; owned:boolean; session:string|null;
@@ -389,16 +387,16 @@ function localRestarterControl(site:Site, route:PinnedCoreRoute) {
   };
   return createRestarterControl(createPlatformRestarterPorts(site,route,{manager,boot}));
 }
-export async function restarters(site:Site, route:PinnedCoreRoute, at:ArtifactLocation):Promise<Artifact> {
+export async function restarters(site:Site, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Artifact> {
   return localRestarterControl(site,route).restarters(site,at);
 }
-export async function inhibit(site:Site, prior:Artifact, from:ArtifactLocation, route:PinnedCoreRoute, at:ArtifactLocation):Promise<Check> {
+export async function inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
   try { return await localRestarterControl(site,route).inhibit(site,prior,from,at); } catch { return {ok:false,reason:"observe"}; }
 }
-export async function inhibited(site:Site, prior:Artifact, from:ArtifactLocation, generation:number, route:PinnedCoreRoute, at:ArtifactLocation):Promise<Check> {
+export async function inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], generation:number, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
   try { return await localRestarterControl(site,route).inhibited(site,prior,from,generation,at); } catch { return {ok:false,reason:"observe"}; }
 }
-export async function restoreExternal(site:Site, prior:Artifact, from:ArtifactLocation, generation:number, verified:boolean, route:PinnedCoreRoute, at:ArtifactLocation):Promise<Check> {
+export async function restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], generation:number, verified:boolean, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
   try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,generation,verified,at); } catch { return {ok:false,reason:"observe"}; }
 }
 export interface RestarterPorts {
@@ -408,7 +406,6 @@ export interface RestarterPorts {
 }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const digest = /^[0-9a-f]{64}$/;
-const slot = /^(?:in|act|observe-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/;
 const filename = /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/;
 const shortText = (value:unknown):value is string => typeof value === "string" && value.length > 0 && value.length <= 512 && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
 const exactKeys = (value:unknown, keys:readonly string[]) => !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).sort().join(",") === [...keys].sort().join(",");
@@ -429,14 +426,9 @@ function privateJsonBytes(path:string, maximum:number):Buffer {
     return bytes;
   } finally { closeSync(fd); }
 }
-function pathFor(site:Site, at:ArtifactLocation, name:string):string {
-  if (!isAbsolute(site.runDir) || resolve(site.runDir) !== site.runDir || !uuid.test(at.run) || !digest.test(at.action) || !slot.test(at.slot) || !filename.test(name)) throw Error("unsafe-artifact");
-  let path = site.runDir;
-  for (const component of ["",at.run,at.action,at.slot]) { path = join(path,component); privateDirectory(path); }
-  return join(path,name);
-}
-function writeArtifact(site:Site, at:ArtifactLocation, name:string, data:unknown):Artifact {
-  const path = pathFor(site,at,name), bytes = Buffer.from(canonicalJson(data));
+function writeArtifact(site:Site, at:Stage["manifest"]["from"], name:string, data:unknown):Artifact {
+  const path = artifactPath(site,at.run,at.action,at.slot,name), bytes = Buffer.from(canonicalJson(data));
+  privateDirectory(dirname(path));
   if (bytes.length > 1024*1024) throw Error("artifact-too-large");
   const fd = openSync(path,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
   try { writeFileSync(fd,bytes); fsyncSync(fd); } finally { closeSync(fd); }
@@ -474,9 +466,11 @@ function validateInventory(site:Site, run:string, value:RestarterInventory):Rest
   }
   return {...value,unknown:[...unknown].sort(),entries:entries.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)};
 }
-function readArtifact(site:Site, from:ArtifactLocation, ref:Artifact):RestarterInventory {
+function readArtifact(site:Site, from:Stage["manifest"]["from"], ref:Artifact):RestarterInventory {
   if (!ref || !filename.test(ref.name) || !digest.test(ref.sha256) || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || ref.bytes > 1024*1024) throw Error("artifact-invalid");
-  const path = pathFor(site,from,ref.name), fd = openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  const path = artifactPath(site,from.run,from.action,from.slot,ref.name);
+  privateDirectory(dirname(path));
+  const fd = openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd,{bigint:true});
     if (!before.isFile() || before.uid !== BigInt(process.getuid?.() ?? -1) || before.nlink !== 1n || (before.mode & 0o7777n) !== 0o600n || before.size !== BigInt(ref.bytes)) throw Error("artifact-invalid");
@@ -506,10 +500,10 @@ function safeInhibited(row:RestarterRecord):boolean {
   return !row.enabled && !row.recovery && !row.queued && (row.kind !== "timer" || !row.active);
 }
 export function createRestarterControl(ports:RestarterPorts): {
-  restarters(site:Site, at:ArtifactLocation):Promise<Artifact>;
-  inhibit(site:Site, prior:Artifact, from:ArtifactLocation, at:ArtifactLocation):Promise<Check>;
-  inhibited(site:Site, prior:Artifact, from:ArtifactLocation, generation:number, at:ArtifactLocation):Promise<Check>;
-  restoreExternal(site:Site, prior:Artifact, from:ArtifactLocation, generation:number, verified:boolean, at:ArtifactLocation):Promise<Check>;
+  restarters(site:Site, at:Stage["manifest"]["from"]):Promise<Artifact>;
+  inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], at:Stage["manifest"]["from"]):Promise<Check>;
+  inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], generation:number, at:Stage["manifest"]["from"]):Promise<Check>;
+  restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], generation:number, verified:boolean, at:Stage["manifest"]["from"]):Promise<Check>;
 } {
   return {
     async restarters(site,at) {
@@ -522,7 +516,7 @@ export function createRestarterControl(ports:RestarterPorts): {
     async inhibit(site,ref,from,at) {
       try {
         if (from.run !== at.run) return {ok:false,reason:"restarter-unverified"};
-        pathFor(site,at,"inhibit.json");
+        privateDirectory(dirname(artifactPath(site,at.run,at.action,at.slot,"inhibit.json")));
         const saved = readArtifact(site,from,ref);
         if (saved.unknown.length) return {ok:false,reason:"restarter-unknown"};
         let current = validateInventory(site,from.run,await ports.inventory(site,from.run));

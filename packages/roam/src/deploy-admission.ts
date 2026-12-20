@@ -24,7 +24,8 @@ export async function readAdmission(root: string): Promise<{ state: 'valid'; mod
     if (!deployEnrolled(root)) return { state: 'valid', mode: 'normal', run: null, generation: 0 };
     const generation = readPauseGeneration(root), first = state(root), pause = readPause(root);
     if (generation === null || pause && 'closed' in pause || first && first.generation !== generation ||
-        pause && first && pause.run !== first.run || readPauseGeneration(root) !== generation || JSON.stringify(state(root)) !== JSON.stringify(first)) {
+        pause && (!first || first.mode !== 'closed' || pause.run !== first.run) || readPauseGeneration(root) !== generation ||
+        JSON.stringify(state(root)) !== JSON.stringify(first) || JSON.stringify(readPause(root)) !== JSON.stringify(pause)) {
       return { state: 'invalid', reason: 'admission-invalid' };
     }
     return { state: 'valid', mode: first?.mode ?? 'normal', run: first?.run ?? null, generation };

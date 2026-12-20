@@ -370,6 +370,7 @@ function fakeProc(): string {
 function procProcess(proc: string, pid: number, uid: number): string {
   const root = join(proc, String(pid)); mkdirSync(root); mkdirSync(join(root, "fd"));
   writeFileSync(join(root, "status"), `Name:\tfixture\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+  writeFileSync(join(root, "stat"), `${pid} (fixture) S 1 1 1\n`);
   return join(root, "fd");
 }
 function lockLine(path: string, pid: number): string {
@@ -395,22 +396,92 @@ it("holds a foreign process lock by device and inode and records skipped uids", 
   const root = dirname(path), input = join(root, "paths.txt"), output = join(root, "plan.json");
   writeFileSync(input, `${path}\n`, { mode: 0o600 });
   expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err() {} }, { holders })).toBe(0);
-  expect(JSON.parse(readFileSync(output, "utf8")).skippedUids).toEqual({ "0": 1, "60000": 1 });
+  expect(JSON.parse(readFileSync(output, "utf8"))).toMatchObject({ skippedUids: { "0": 1, "60000": 1 }, fallbackProcesses: 2 });
 });
 
-it("scans same-uid descriptors and refuses an unreadable same-uid directory", () => {
+it("scans readable same-uid descriptors", () => {
   const path = fixture(); leftover(path);
   const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!());
   symlinkSync(`${path}-shm`, join(fd, "4"));
   expect(planSettle([path], { holders: paths => productionHolders(paths, { platform: "linux", procRoot: proc }) }))
     .toEqual([{ path, kind: "hold", reason: "held:1" }]);
+});
+
+it("uses locks for an inaccessible same-uid descriptor directory and records the fallback", () => {
+  const path = fixture(); writeFileSync(path, "main", { mode: 0o600 }); writeFileSync(`${path}-shm`, "", { mode: 0o600 });
+  const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!());
+  writeFileSync(join(proc, "locks"), lockLine(`${path}-shm`, 111));
   const original = fs.readdirSync.bind(fs);
   const spy = vi.spyOn(fs, "readdirSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
-    if (String(file) === fd) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    if (String(file) === fd) throw Object.assign(new Error("private path"), { code: "EACCES" });
     return Reflect.apply(original, fs, [file, ...args]);
   }) as typeof fs.readdirSync);
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
-  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
+  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
+  const root = dirname(path), input = join(root, "paths.txt"), output = join(root, "plan.json");
+  writeFileSync(input, `${path}\n`, { mode: 0o600 });
+  expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err() {} }, { holders })).toBe(0);
+  expect(JSON.parse(readFileSync(output, "utf8"))).toMatchObject({ entries: [{ path, kind: "hold", reason: "held:1" }], fallbackProcesses: 1 });
+});
+
+it("uses locks for an inaccessible same-uid descriptor without double-counting the process", () => {
+  const path = fixture(); writeFileSync(path, "main", { mode: 0o600 }); writeFileSync(`${path}-shm`, "", { mode: 0o600 });
+  const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!());
+  symlinkSync(path, join(fd, "4")); symlinkSync(`${path}-shm`, join(fd, "5"));
+  writeFileSync(join(proc, "locks"), lockLine(`${path}-shm`, 111));
+  const original = fs.readlinkSync.bind(fs);
+  const spy = vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file) === join(fd, "5")) throw Object.assign(new Error("private path"), { code: "EPERM" });
+    return Reflect.apply(original, fs, [file, ...args]);
+  }) as typeof fs.readlinkSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
+  const input = join(dirname(path), "paths.txt"), output = join(dirname(path), "plan.json");
+  writeFileSync(input, `${path}\n`, { mode: 0o600 });
+  expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err() {} }, { holders })).toBe(0);
+  expect(JSON.parse(readFileSync(output, "utf8"))).toMatchObject({ entries: [{ path, kind: "hold", reason: "held:1" }], fallbackProcesses: 1 });
+});
+
+it("ignores vanished descriptor entries and process directories", () => {
+  const path = fixture(); writeFileSync(path, "main");
+  const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!()), gone = procProcess(proc, 112, process.getuid!());
+  symlinkSync(path, join(fd, "4")); symlinkSync(path, join(fd, "5")); symlinkSync(path, join(fd, "6"));
+  const originalRead = fs.readdirSync.bind(fs), originalLink = fs.readlinkSync.bind(fs);
+  vi.spyOn(fs, "readdirSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file) === gone) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    return Reflect.apply(originalRead, fs, [file, ...args]);
+  }) as typeof fs.readdirSync);
+  vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file) === join(fd, "4")) throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    if (String(file) === join(fd, "5")) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    return Reflect.apply(originalLink, fs, [file, ...args]);
+  }) as typeof fs.readlinkSync);
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  const found = productionHolders([path], { platform: "linux", procRoot: proc });
+  expect(found.get(path)).toEqual([111]);
+  expect(found.fallbackProcesses).toBe(0);
+});
+
+it.each(["readdir", "readlink"])("reports a bounded errno when descriptor %s fails unexpectedly", operation => {
+  const path = fixture(); writeFileSync(path, "main", { mode: 0o600 }); writeFileSync(`${path}-shm`, "", { mode: 0o600 });
+  const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!()); symlinkSync(path, join(fd, "4"));
+  const originalRead = fs.readdirSync.bind(fs), originalLink = fs.readlinkSync.bind(fs);
+  vi.spyOn(fs, "readdirSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (operation === "readdir" && String(file) === fd) throw Object.assign(new Error(`secret ${path}`), { code: "EIO" });
+    return Reflect.apply(originalRead, fs, [file, ...args]);
+  }) as typeof fs.readdirSync);
+  vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (operation === "readlink" && String(file) === join(fd, "4")) throw Object.assign(new Error(`secret ${path}`), { code: "EIO" });
+    return Reflect.apply(originalLink, fs, [file, ...args]);
+  }) as typeof fs.readlinkSync);
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
+  const input = join(dirname(path), "paths.txt"), output = join(dirname(path), "plan.json");
+  writeFileSync(input, `${path}\n`, { mode: 0o600 });
+  let error = "";
+  expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err(text) { error += text; } }, { holders })).toBe(1);
+  expect(error).toBe("Settle refused: holder-scan-failed:EIO.\n");
+  expect(existsSync(output)).toBe(false);
 });
 
 it("scans a process whose effective UID matches the current user", () => {
@@ -428,64 +499,88 @@ it("refuses an unreadable lock list when foreign processes exist", () => {
   expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
 });
 
-it("fails closed when a process status or descriptor cannot be read", () => {
-  const path = fixture(); leftover(path);
+it("ignores a zombie before attempting to read its inaccessible status or descriptors", () => {
+  const path = fixture(); writeFileSync(path, "main");
   const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!());
-  symlinkSync(path, join(fd, "4")); symlinkSync(`${path}-wal`, join(fd, "5"));
-  const originalRead = fs.readFileSync.bind(fs), originalLink = fs.readlinkSync.bind(fs);
-  const statusSpy = vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+  writeFileSync(join(proc, "111", "stat"), "111 (fixture ) name) Z 1 1 1\n");
+  const originalRead = fs.readFileSync.bind(fs), originalDir = fs.readdirSync.bind(fs);
+  vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
     if (String(file) === join(proc, "111", "status")) throw Object.assign(new Error("denied"), { code: "EACCES" });
     return Reflect.apply(originalRead, fs, [file, ...args]);
   }) as typeof fs.readFileSync);
+  vi.spyOn(fs, "readdirSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file) === fd) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return Reflect.apply(originalDir, fs, [file, ...args]);
+  }) as typeof fs.readdirSync);
   onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
-  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
-  statusSpy.mockRestore(); syncBuiltinESMExports();
-  const linkSpy = vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
-    if (String(file) === join(fd, "4")) throw Object.assign(new Error("vanished"), { code: "ENOENT" });
-    if (String(file) === join(fd, "5")) throw Object.assign(new Error("denied"), { code: "EPERM" });
-    return Reflect.apply(originalLink, fs, [file, ...args]);
-  }) as typeof fs.readlinkSync);
-  syncBuiltinESMExports();
-  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
-  linkSpy.mockRestore(); syncBuiltinESMExports();
+  const found = productionHolders([path], { platform: "linux", procRoot: proc });
+  expect(found.has(path)).toBe(false);
+  expect(found.fallbackProcesses).toBe(0);
+});
+
+it.each(["stat", "status"])("uses locks when process %s is inaccessible", file => {
+  const path = fixture(); writeFileSync(path, "main", { mode: 0o600 }); writeFileSync(`${path}-shm`, "", { mode: 0o600 });
+  const proc = fakeProc(); procProcess(proc, 111, process.getuid!());
+  writeFileSync(join(proc, "locks"), lockLine(`${path}-shm`, 111));
+  const original = fs.readFileSync.bind(fs);
+  const spy = vi.spyOn(fs, "readFileSync").mockImplementation(((name: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (String(name) === join(proc, "111", file)) throw Object.assign(new Error("denied"), { code: "EPERM" });
+    return Reflect.apply(original, fs, [name, ...args]);
+  }) as typeof fs.readFileSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  const found = productionHolders([path, `${path}-shm`], { platform: "linux", procRoot: proc });
+  expect(found.get(`${path}-shm`)).toEqual([111]);
+  expect(found.fallbackProcesses).toBe(1);
+});
+
+it("fails closed on malformed lock records", () => {
+  const path = fixture(); writeFileSync(path, "main");
+  const proc = fakeProc(); procProcess(proc, 111, process.getuid!());
   writeFileSync(join(proc, "locks"), "not a lock record\n");
   expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
 });
 
-it("holds insecure stores if foreign non-root processes were skipped", () => {
+it("uses Linux locks without requiring private file modes for other UIDs", () => {
   const path = fixture(); leftover(path);
   chmodSync(path, 0o644);
   const proc = fakeProc(); procProcess(proc, 101, 60000);
-  expect(planSettle([path], { holders: paths => productionHolders(paths, { platform: "linux", procRoot: proc }) }))
-    .toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
+  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
+  writeFileSync(join(proc, "locks"), lockLine(`${path}-shm`, 101));
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "held:1" }]);
 });
 
-it("requires private main, sidecars and ancestors when skipping a foreign UID", () => {
+it("requires 0600 files on macOS only when another human UID is running", () => {
   const path = fixture(); leftover(path);
-  const proc = fakeProc(); procProcess(proc, 101, 60000);
-  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
-  expect(planSettle([path], { holders })[0].kind).toBe("settle");
-  for (const file of [path, `${path}-wal`, `${path}-shm`]) {
-    chmodSync(file, 0o640);
-    expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
-    chmodSync(file, 0o600);
-  }
-  chmodSync(dirname(path), 0o770);
+  const current = process.getuid!(), other = current === 501 ? 502 : 501;
+  let processes = `0\n499\n500\n${current}\n`;
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(((command: string) => command === "/bin/ps"
+    ? { status: 0, signal: null, stdout: processes, stderr: "" }
+    : { status: 1, signal: null, stdout: "", stderr: "" }) as typeof childProcess.spawnSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "darwin" });
+  chmodSync(path, 0o644);
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
+  processes += `${other}\n`;
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
+  chmodSync(path, 0o600); chmodSync(dirname(path), 0o770);
   onTestFinished(() => chmodSync(dirname(path), 0o700));
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
+  chmodSync(`${path}-shm`, 0o640);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
 });
 
 it("rechecks foreign-user exclusion immediately before opening", () => {
   const path = fixture(); leftover(path);
-  const root = dirname(path), ino = statSync(path).ino, original = fs.readSync.bind(fs);
+  const ino = statSync(path).ino, original = fs.readSync.bind(fs);
   const holders = () => Object.assign(new Map<string, readonly number[]>(), { requiresPrivate: true });
   const entries = planSettle([path], { holders });
   const spy = vi.spyOn(fs, "readSync").mockImplementation(((fd: number, ...args: unknown[]) => {
     const count = Reflect.apply(original, fs, [fd, ...args]);
-    if (fs.fstatSync(fd).ino === ino) chmodSync(root, 0o777);
+    if (fs.fstatSync(fd).ino === ino) chmodSync(path, 0o644);
     return count;
   }) as typeof fs.readSync);
-  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); chmodSync(root, 0o700); }); syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
   expect(settleStores(entries, { holders, open: () => { throw new Error("must not open"); } }).held)
     .toEqual([{ path, reason: "holder-unknown" }]);
   expect(existsSync(`${path}-wal`)).toBe(true);
@@ -563,6 +658,29 @@ it("fails closed on lsof errors, stderr and unmapped fields", () => {
       : result) as typeof childProcess.spawnSync);
     expect(() => productionHolders([path], { platform: "darwin" })).toThrow(/holder-scan-(failed|invalid)/);
   }
+});
+
+it("holds a sidecar resolved through a normalization alias", () => {
+  const path = join(dirname(fixture()), "caf\u00e9.db");
+  writeFileSync(path, "main", { mode: 0o600 });
+  const alias = `${path.normalize("NFD")}-wal`, exact = `${path}-wal`;
+  writeFileSync(alias, "pending");
+  const original = fs.lstatSync.bind(fs);
+  const spy = vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
+    Reflect.apply(original, fs, [String(file) === exact ? alias : file, ...args])) as typeof fs.lstatSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "sidecar-alias" }]);
+  expect(readFileSync(alias, "utf8")).toBe("pending");
+});
+
+it.skipIf(process.platform !== "darwin")("holds an NFD WAL for an NFC store on a normalizing filesystem", ({ skip }) => {
+  const path = join(dirname(fixture()), "caf\u00e9.db");
+  writeFileSync(path, "main", { mode: 0o600 });
+  const alias = `${path.normalize("NFD")}-wal`, exact = `${path}-wal`;
+  writeFileSync(alias, "pending");
+  if (!existsSync(exact) || fs.readdirSync(dirname(path)).includes(`caf\u00e9.db-wal`)) skip();
+  expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "sidecar-alias" }]);
+  expect(readFileSync(alias, "utf8")).toBe("pending");
 });
 
 it("holds case-variant SQLite sidecars before opening", () => {

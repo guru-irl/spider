@@ -1,7 +1,7 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
 import childProcess, { execFileSync, type SpawnSyncOptions } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import nodeFs, { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -287,6 +287,129 @@ it("refuses an incorrect recorded size before starting any readback child", asyn
   expect(attempts).toBe(0);
 });
 
+it("refuses a writable dependency tree before starting a staged child", async () => {
+  const { input, deps } = fixture();
+  chmodSync(join(deps, "better-sqlite3"), 0o775);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
+it("refuses a plantable conditional import before it can execute", async () => {
+  const { root, input, deps } = fixture();
+  const wrapper = join(deps, "better-sqlite3/lib/index.js"), activate = join(root, "activate"), loaded = join(root, "loaded");
+  writeFileSync(wrapper, `if (require('node:fs').existsSync(${JSON.stringify(activate)})) require('./planted');\n` + readFileSync(wrapper, "utf8"));
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  let readback = false, attempts = 0;
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (readback) attempts++;
+    if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
+    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([process.execPath, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const staged = await stageForReadback(input);
+  writeFileSync(join(deps, "better-sqlite3/lib/planted.js"), `require('node:fs').writeFileSync(${JSON.stringify(loaded)}, 'loaded')`);
+  chmodSync(join(deps, "better-sqlite3"), 0o775);
+  writeFileSync(activate, "go");
+  readback = true;
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect.soft(existsSync(loaded)).toBe(false);
+  expect(attempts).toBe(0);
+});
+
+it.each([
+  ["group-writable package directory", "better-sqlite3", 0o775],
+  ["other-writable dependency root ancestor", "../", 0o777],
+  ["group-writable dependency root", ".", 0o775],
+  ["other-writable nested directory", "better-sqlite3/lib", 0o757],
+  ["group-writable dependency file", "better-sqlite3/lib/index.js", 0o664],
+] as const)("refuses a %s before starting a readback child", async (_name, path, mode) => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  chmodSync(join(deps, path), mode);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
+    throw new Error("readback child started");
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
+it("refuses an unrecorded writable file and an unrecorded symlink before readback", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  const extra = join(deps, "better-sqlite3", "lib", "extra.js");
+  writeFileSync(extra, "", { mode: 0o666 }); chmodSync(extra, 0o666);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const request = { ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence };
+  expect(await probeLaunch(request)).toEqual({ ok: false, reason: "deps-permissions" });
+  rmSync(extra); symlinkSync(input.activeCli, extra);
+  expect(await probeLaunch(request)).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
+it.each(["ancestor", "sticky ancestor", "dependency file"] as const)("refuses a foreign-owned %s before readback", async kind => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  const parent = realpathSync(dirname(deps));
+  if (kind === "sticky ancestor") chmodSync(parent, 0o1777);
+  const target = kind === "dependency file" ? realpathSync(join(deps, "better-sqlite3/lib/index.js")) : parent;
+  const lstat = nodeFs.lstatSync, fileSpy = vi.spyOn(nodeFs, "lstatSync");
+  fileSpy.mockImplementation(((path: Parameters<typeof lstat>[0], ...args: unknown[]) => {
+    const stat = lstat(path, ...(args as []));
+    return path === target ? new Proxy(stat, { get: (object, key) => key === "uid" ? (process.getuid!() || 1) + 1 : Reflect.get(object, key) }) : stat;
+  }) as typeof lstat);
+  const childSpy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { fileSpy.mockRestore(); childSpy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(childSpy).not.toHaveBeenCalled();
+});
+
+it("refuses a link that leaves the dependency root and returns", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  const target = join(deps, "better-sqlite3/lib/index.js");
+  mkdirSync(join(deps, "outside")); mkdirSync(join(dirname(deps), "outside"));
+  symlinkSync(target, join(deps, "outside/bridge"));
+  symlinkSync(target, join(dirname(deps), "outside/bridge"));
+  symlinkSync(deps, join(deps, "hop"));
+  symlinkSync("hop/../outside/bridge", join(deps, "tricky"));
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
+it("accepts a trusted sticky ancestor for installed readback", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  chmodSync(dirname(deps), 0o1777);
+  bypassHelpChildren();
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: true, files, deps: evidence });
+});
+
+it("accepts an owned link whose target stays inside the dependency root", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  symlinkSync(join(deps, "better-sqlite3/lib/index.js"), join(deps, "safe-link"));
+  bypassHelpChildren();
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: true, files, deps: evidence });
+});
+
+it("does not start a help child when the runtime makes dependencies writable", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
+    chmodSync(join(deps, "better-sqlite3"), 0o777);
+    return { pid: 0, output: [], stdout: JSON.stringify([process.execPath, process.versions.node]), stderr: "", status: 0, signal: null };
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).toHaveBeenCalledTimes(1);
+});
+
 it("rejects installed readback without the saved dependency evidence", async () => {
   const { input, files } = fixture();
   expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files })).toEqual({ ok: false, reason: "deps-digest" });
@@ -341,7 +464,7 @@ it("rejects a native package linked outside the staged installation", async () =
   const { input, deps } = fixture();
   rmSync(join(deps, "better-sqlite3"), { recursive: true });
   symlinkSync(join(moduleRoot, "better-sqlite3"), join(deps, "better-sqlite3"));
-  expect(await probeLaunch(input)).toEqual({ ok: false, reason: "native" });
+  expect(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
 });
 it("rejects a launcher whose actual Node executable differs from the pin", async () => {
   const { root, input } = fixture();
@@ -370,7 +493,7 @@ it("rejects a native binding changed immediately after loading", async () => {
 it("rejects a vector extension linked outside the staged installation", async () => {
   const { input, deps } = fixture(), name = `vec0.${suffix}`;
   const file = join(deps, platformPackage, name); rmSync(file); symlinkSync(join(moduleRoot, platformPackage, name), file);
-  expect(await probeLaunch(input)).toEqual({ ok: false, reason: "vector" });
+  expect(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
 });
 it("rejects a missing vector extension", async () => {
   const { input, deps } = fixture();

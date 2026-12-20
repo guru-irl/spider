@@ -25,7 +25,7 @@ function fixture() {
 it("returns a safe inventory failure from the legacy hub socket", async () => {
   const { f, root } = fixture(), socketPath = join(root, "hub.sock");
   const sync = createSync({ ...f, globalDb: f.global.db, stagingRoot: f.root });
-  const hub = await runHub({ config: f.config, globalDb: f.global.db, clock: f.clock, sync,
+  const hub = await runHub({ config: f.config, globalDb: f.global.db, journal: f.journal, clock: f.clock, sync,
     runtimeRoot: root, socketPath, identity: { pid: 12345, startIdentity: "fixture-process" },
     async probe() { return { kind: "live", startIdentity: "fixture-process" }; },
     async observe() { return { reachability: "unknown", readiness: null, suspensions: null }; },

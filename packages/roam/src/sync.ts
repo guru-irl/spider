@@ -951,7 +951,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     let moreBulk = false;
     // Capture synchronous discovery and shared-round rejections before notifying
     // the peer observer, including when periodic work has no manual caller.
-    let work: Promise<readonly Outcome<ApplyReceipt>[]>;
+    let work: Promise<Outcome<ApplyReceipt>[]>;
     let round: PeerRound = { changedStream: false, globalPushed: false, globalFailed: false };
     try {
       const inventories = gatherInventories();

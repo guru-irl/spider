@@ -51,7 +51,7 @@ function jobsChecked(input: Job[], role: "hub" | "box"): Job[] {
   for (const j of jobs) {
     if (!j || !(role === "hub" ? ["hub", "hub-v0"] : ["supervisor", "supervisor-v0"]).includes(j.mode) ||
         typeof j.label !== "string" || !j.label || j.label.length > 255 || !digest.test(j.definitionSha256) ||
-        !isAbsolute(j.node) || typeof j.path !== "string" || !j.path || ids.has(`${j.mode}\0${j.label}`) ||
+        !isAbsolute(j.node) || typeof j.path !== "string" || j.active && !j.path || ids.has(`${j.mode}\0${j.label}`) ||
         (j.active ? !Number.isSafeInteger(j.pid) || j.pid <= 0 || typeof j.birth !== "string" || !j.birth : j.active !== false || j.pid !== null || j.birth !== null)) return refuse("job-unverified");
     ids.add(`${j.mode}\0${j.label}`);
   }
@@ -101,7 +101,7 @@ export async function runPreflight(args: readonly string[], io: IO, ports?: Pref
     const jobs = jobsChecked(await ports.observeJobs(roam), config.role), inputs = await ports.launchInputs(stage, stageSha, config.role);
     if (!sameStage(inputs.service, inputs.detached, stage, stageSha, config.role)) return refuse("binding-mismatch");
     const evidence: LaunchCheck[] = [];
-    for (const input of [...jobs.map(j => ({ ...inputs.service, node: j.node, path: j.path })), inputs.detached]) {
+    for (const input of [...jobs.filter(j => j.active).map(j => ({ ...inputs.service, node: j.node, path: j.path })), inputs.detached]) {
       const check = await ports.launch(input); if (!check.ok) return refuse(reasons.has(check.reason) ? check.reason : "unavailable");
       if (evidence.length && JSON.stringify(check) !== JSON.stringify(evidence[0])) return refuse("stage-digest");
       evidence.push(check);

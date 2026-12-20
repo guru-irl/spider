@@ -432,20 +432,23 @@ export function registerAutoReload(
   pi.registerCommand("spider-reload", {
     description: "Reload spider when the session is idle",
     handler: async (args, ctx) => {
-      if (readPause(paths.globalRoot) !== null) { invalidateForPause(); return; }
+      const manual = !args.trim().startsWith(AUTO_RELOAD_ARG);
+      const refused = () => { if (manual && ctx.hasUI) ctx.ui.notify("Reload unavailable during maintenance.", "info"); };
+      if (readPause(paths.globalRoot) !== null) { invalidateForPause(); refused(); return; }
       const issued = generation;
       let executing = false;
       try {
         const result = await withAdmission(paths.globalRoot, async () => {
-          if (issued !== generation) return;
-          if (readPauseGeneration(paths.globalRoot) === null) { invalidateForPause(); return; }
+          if (issued !== generation) { refused(); return; }
+          if (readPauseGeneration(paths.globalRoot) === null) { invalidateForPause(); refused(); return; }
           executing = true;
           await executeReload(args, ctx);
         });
-        if (!result.admitted && issued === generation) invalidateForPause();
+        if (!result.admitted) { if (issued === generation) invalidateForPause(); refused(); }
       } catch (error) {
         if (executing) throw error;
         if (issued === generation) invalidateForPause();
+        refused();
       }
     },
   });

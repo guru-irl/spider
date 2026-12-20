@@ -109,7 +109,7 @@ it.each(["paused", "malformed"])("holds manual and automatic reload for %s state
   await f.queued(0);
   await vi.advanceTimersByTimeAsync(90_000);
   expect(f.reload).not.toHaveBeenCalled();
-  expect(f.notify).not.toHaveBeenCalled();
+  expect(f.notify).toHaveBeenCalledOnce();
   expect(f.sent).toHaveLength(1);
 });
 it("does not announce or reload a box release while paused", async () => {
@@ -121,12 +121,12 @@ it("does not announce or reload a box release while paused", async () => {
   await f.command();
   await vi.advanceTimersByTimeAsync(90_000);
   expect(f.reload).not.toHaveBeenCalled();
-  expect(f.notify).not.toHaveBeenCalled();
+  expect(f.notify).toHaveBeenCalledTimes(2);
   expect(f.activation.pendingBoxUpdate()).toBeUndefined();
   await endPause(f.root, run);
   await vi.advanceTimersByTimeAsync(60_000);
   expect(f.reload).not.toHaveBeenCalled();
-  expect(f.notify).toHaveBeenCalledExactlyOnceWith("Spider update ready. Restart required.", "info");
+  expect(f.notify).toHaveBeenLastCalledWith("Spider update ready. Restart required.", "info");
 });
 it.each([false, true])("waits for an admitted manual reload to finish before publishing pause (box=%s)", async box => {
   const f = fixture(box), entered = deferred(), finish = deferred(), waiting = deferred();
@@ -260,7 +260,7 @@ it("holds manual and queued reloads when the generation is unreadable", async ()
   publishFile(join(f.root, "roam", "maintenance-generation.json"), "not json");
   await f.command(); await f.queued(0);
   expect(f.reload).not.toHaveBeenCalled();
-  expect(f.notify).not.toHaveBeenCalled();
+  expect(f.notify).toHaveBeenCalledOnce();
 });
 
 it("does not announce adoption while generation state is unreadable", async () => {
@@ -323,4 +323,19 @@ it("restarts box confirmation when the generation changes during observation", a
   expect(f.activation.pendingBoxUpdate()).toBeUndefined();
   await vi.advanceTimersByTimeAsync(30_000);
   expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+});
+
+it("tells a user when a manual reload times out waiting for maintenance", async () => {
+  const f = fixture(), entered = deferred(), finish = deferred(), waiting = deferred();
+  const holder = withAdmission(f.root, async () => { entered.release(); await finish.promise; });
+  onTestFinished(async () => { finish.release(); await holder.catch(() => {}); });
+  await entered.promise; watchLock(waiting);
+  const command = f.command();
+  onTestFinished(async () => { finish.release(); await command.catch(() => {}); });
+  await waiting.promise;
+  await vi.advanceTimersByTimeAsync(5000);
+  await command;
+  expect(f.reload).not.toHaveBeenCalled();
+  expect(f.notify).toHaveBeenCalledWith("Reload unavailable during maintenance.", "info");
+  finish.release(); await holder;
 });

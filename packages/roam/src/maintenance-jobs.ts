@@ -126,6 +126,19 @@ function createMaintenanceJobs(ports: JobPorts) {
         return ok;
       } catch (error) { return fail(reason(error)); }
     },
+    async verifyDrained(root: string, jobs: readonly Job[]): Promise<Check> {
+      try {
+        const current = await observe(root, ports);
+        if (!compare(jobs, current)) return fail("job-drift");
+        if (current.some(job => job.active) || !await ports.locksClear(root)) return fail("observe");
+        if (ports.platform === "darwin") for (const job of jobs) {
+          const state = await ports.inspect(job.label);
+          if (!state || state.active || state.loaded !== false) return fail("observe");
+        }
+        for (const job of jobs) if (job.active && !await ports.exited(job.pid, job.birth)) return fail("observe");
+        return ok;
+      } catch (error) { return fail(reason(error)); }
+    },
     async restoreJobs(root: string, jobs: readonly Job[]): Promise<Check> {
       try {
         const before = await observe(root, ports);
@@ -238,10 +251,11 @@ function managerPorts(root: string, ports: ManagerCommandPorts): JobPorts {
     async locksClear() { return serviceLocksClear(root, ports.uid); },
   };
 }
-export function createManagerJobs(ports: ManagerCommandPorts): { observeJobs(root: string): Promise<Job[]>; drainJobs(root: string, jobs: readonly Job[]): Promise<Check>; restoreJobs(root: string, jobs: readonly Job[]): Promise<Check> } {
+export function createManagerJobs(ports: ManagerCommandPorts): { observeJobs(root: string): Promise<Job[]>; drainJobs(root: string, jobs: readonly Job[]): Promise<Check>; verifyDrained(root: string, jobs: readonly Job[]): Promise<Check>; restoreJobs(root: string, jobs: readonly Job[]): Promise<Check> } {
   return {
     observeJobs: (root: string) => createMaintenanceJobs(managerPorts(root, ports)).observeJobs(root),
     drainJobs: (root: string, jobs: readonly Job[]) => createMaintenanceJobs(managerPorts(root, ports)).drainJobs(root, jobs),
+    verifyDrained: (root: string, jobs: readonly Job[]) => createMaintenanceJobs(managerPorts(root, ports)).verifyDrained(root, jobs),
     restoreJobs: (root: string, jobs: readonly Job[]) => createMaintenanceJobs(managerPorts(root, ports)).restoreJobs(root, jobs),
   };
 }
@@ -253,7 +267,7 @@ async function macBirth(ports: ManagerCommandPorts, pid: number): Promise<string
 }
 function launchdFields(bytes: Buffer): Record<string, string> {
   const result: Record<string, string> = Object.create(null);
-  for (const match of text(bytes).matchAll(/^\s*(path|program|state|pid) = (.*)$/gm)) {
+  for (const match of text(bytes).matchAll(/^\t(path|program|state|pid) = (.*)$/gm)) {
     if (Object.hasOwn(result, match[1])) throw new Error("job-unverified");
     result[match[1]] = match[2].trim();
   }
@@ -272,8 +286,8 @@ async function macInspect(root: string, ports: ManagerCommandPorts, label: strin
   }
   if (result.code !== 0 || !definition) throw new Error("job-unverified");
   const fields = launchdFields(result.stdout), [node, program] = definitionArgs(definition.text, "darwin");
-  if (fields.path !== file || fields.program !== node || !["running", "waiting"].includes(fields.state)) throw new Error("job-drift");
-  if (fields.state === "waiting") {
+  if (fields.path !== file || fields.program !== node || !["running", "waiting", "not running"].includes(fields.state)) throw new Error("job-drift");
+  if (fields.state !== "running") {
     if (fields.pid !== undefined) throw new Error("job-unverified");
     return { active: false, loaded: true, pid: null, birth: null, node, program, path: "" };
   }
@@ -282,8 +296,10 @@ async function macInspect(root: string, ports: ManagerCommandPorts, label: strin
   const command = text(await output(ports, ["/bin/ps", "-Eww", "-p", String(pid), "-o", "command="])).trim();
   const expected = `${node} ${program} roam ${v0 ? "hub-v0" : "hub"} `;
   if (/\s/.test(node) || /\s/.test(program) || !command.startsWith(expected)) throw new Error("job-drift");
-  const env = command.slice(expected.length).split(" ");
-  if (env.some(item => !/^[A-Za-z_][A-Za-z0-9_]*=\S*$/.test(item))) throw new Error("job-unverified");
+  const rawEnv = command.slice(expected.length);
+  const matches = [...rawEnv.matchAll(/(?:^| )([A-Za-z_][A-Za-z0-9_]*)=/g)];
+  if (!matches.length || matches[0].index !== 0 || /[\u0000-\u001f\u007f]/.test(rawEnv)) throw new Error("job-unverified");
+  const env = matches.map((match, index) => rawEnv.slice(match.index! + (index ? 1 : 0), matches[index + 1]?.index ?? rawEnv.length));
   const paths = env.filter(item => item.startsWith("PATH=")), roots = env.filter(item => item.startsWith("SPIDER_GLOBAL_ROOT="));
   if (paths.length !== 1 || roots.length !== 1 || roots[0] !== `SPIDER_GLOBAL_ROOT=${root}` || !paths[0].slice(5) || await macBirth(ports, pid) !== birth) throw new Error("job-drift");
   const after = await read();
@@ -314,4 +330,8 @@ export async function drainJobs(root: string, jobs: readonly Job[]): Promise<Che
 }
 export async function restoreJobs(root: string, jobs: readonly Job[]): Promise<Check> {
   try { return await localManager().restoreJobs(root, jobs); } catch { return fail("job-unverified"); }
+}
+
+export async function verifyDrained(root: string, jobs: readonly Job[]): Promise<Check> {
+  try { return await localManager().verifyDrained(root, jobs); } catch { return fail("job-unverified"); }
 }

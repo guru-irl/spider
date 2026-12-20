@@ -120,3 +120,13 @@ describe("compatible preflight", () => {
     expect(existsSync(join(f.root, "roam/preflight", run, site, "proof.json"))).toBe(false);
   });
 });
+
+it("accepts an installed inactive job with no effective process PATH", async () => {
+  const f = fixture();
+  f.ports.observeJobs = async () => [f.job, { ...f.job, mode: "hub-v0", label: "idle", active: false, path: "", pid: null, birth: null }];
+  const paths: string[] = [];
+  const launch = f.ports.launch;
+  f.ports.launch = async input => { paths.push(input.path); return launch(input); };
+  expect(await runPreflight(["--request", f.request], f.io, f.ports), f.err.join(" ")).toBe(0);
+  expect(paths).toEqual(["/bin", "/bin"]);
+});

@@ -1,15 +1,19 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { dirname } from "node:path";
+import { scratchDbPath } from "@spider/db-core/testutil";
 import { join } from "node:path";
 import { renderSupervisorUnit } from "../systemd";
 import { createManagerJobs } from "../maintenance-jobs";
+import { createResumeMaintenance } from "../maintenance-resume";
+import type { SavedPause } from "../maintenance-cli";
+import * as processIdentity from "../../../subagents/src/process-identity";
 import { hubServiceFile, hubServiceLabel } from "../launchd";
 
 type State = { active: boolean; loaded: boolean; pid: number | null; birth: string | null; node: string; path: string; program: string };
 function fixture(platform: "linux" | "darwin") {
-  const root = mkdtempSync(join(tmpdir(), "maintenance-jobs-"));
+  const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-jobs")), "maintenance-jobs-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   vi.stubEnv("HOME", root); onTestFinished(() => { vi.unstubAllEnvs(); });
   const labels = platform === "linux" ? ["spider-roam-supervisor.service", "spider-roam-supervisor-v0.service"]
@@ -41,7 +45,18 @@ function fixture(platform: "linux" | "darwin") {
       mutate();
       const label = argv[2].slice(argv[2].lastIndexOf("/") + 1), state = states[label], index = labels.indexOf(label);
       if (!state?.loaded) return response("", 113, "Could not find service");
-      return response(`path = ${files[index]}\nstate = ${state.active ? "running" : "waiting"}\nprogram = ${node}\n${state.pid ? `pid = ${state.pid}\n` : ""}`);
+      return response(`gui/${process.getuid!()}/${label} = {
+	path = ${files[index]}
+	state = ${state.active ? "running" : "not running"}
+	program = ${node}
+${state.pid ? `\tpid = ${state.pid}\n` : ""}	resource coalition = {
+		state = active
+	}
+	jetsam coalition = {
+		state = active
+	}
+}
+`);
     }
     if (argv[0] === "/usr/bin/systemctl" || argv[0] === "/bin/launchctl") {
       effects.push([...argv]);
@@ -59,7 +74,7 @@ function fixture(platform: "linux" | "darwin") {
       if (!state) return response("", 1);
       if (argv.includes("lstart=")) return response(`${process.getuid!()} ${state.birth!.slice(6)}\n`);
       const mode = labels.indexOf(Object.keys(states).find(key => states[key] === state) ?? labels[0]) === 1 ? "hub-v0" : "hub";
-      return response(`${state.node} ${state.program} roam ${mode} PATH=${state.path} SPIDER_GLOBAL_ROOT=${root}\n`);
+      return response(`${state.node} ${state.program} roam ${mode} PATH=${state.path} SPIDER_GLOBAL_ROOT=${root} SPIDER_ROAM_HC=/Applications/Example App/tool\n`);
     }
     const pid = Number(/\/proc\/(\d+)/.exec(argv.at(-1) ?? "")?.[1]), state = processFor(pid);
     if (!state) return response("", 1);
@@ -190,4 +205,60 @@ describe.each(["linux", "darwin"] as const)("maintenance jobs on %s", platform =
     await expect(f.api.observeJobs(f.root)).rejects.toThrow("job-unverified");
     expect(f.effects).toHaveLength(0);
   });
+});
+
+it("observes launchd's nested coalition state and idle jobs with spaced environment values", async () => {
+  const f = fixture("darwin");
+  const jobs = await f.api.observeJobs(f.root);
+  expect(jobs).toHaveLength(2);
+  expect(jobs.find(j => j.label === f.labels[0])).toMatchObject({ active: true, path: "/bin" });
+  expect(jobs.find(j => j.label === f.labels[1])).toMatchObject({ active: false, path: "" });
+});
+
+it("does not prove an uncertain stop while the old process survives", async () => {
+  const f = fixture("linux"), jobs = await f.api.observeJobs(f.root);
+  f.keepAlive(); f.loseReply();
+  expect(await f.api.drainJobs(f.root, jobs)).toEqual({ ok: false, reason: "observe" });
+  expect(await f.api.verifyDrained(f.root, jobs)).toEqual({ ok: false, reason: "observe" });
+});
+
+it("does not prove a drain while an idle launchd job is still loaded", async () => {
+  const f = fixture("darwin"), jobs = await f.api.observeJobs(f.root);
+  f.loseReply();
+  expect(await f.api.drainJobs(f.root, jobs)).toEqual({ ok: false, reason: "observe" });
+  expect(await f.api.verifyDrained(f.root, jobs)).toEqual({ ok: false, reason: "observe" });
+});
+
+it("resumes through the real manager with an active and an inactive saved job", async () => {
+  const f = fixture("linux"), jobs = await f.api.observeJobs(f.root);
+  expect(await f.api.drainJobs(f.root, jobs)).toEqual({ ok: true });
+  vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
+  vi.spyOn(process, "kill").mockImplementation(() => true);
+  onTestFinished(() => { vi.restoreAllMocks(); });
+  const run = "a1111111-1111-4111-8111-111111111111", machine = "b2222222-2222-4222-8222-222222222222", sha = "a".repeat(64);
+  const record = { version: 1 as const, run, action: run, machine, releaseSha256: sha, rosterSha256: sha, observedAt: 100, expiresAt: 9000, preflight: "proof", authoritySha256: sha, loadersSha256: sha, inhibitionSha256: sha };
+  const dir = join(f.root, "roam", "state"), file = join(dir, "resume.json");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const bytes = Buffer.from(JSON.stringify({ ...record, publication: "abort-before-publication", claimSha256: sha, readbackSha256: sha, originalSha256: sha, pauseSha256: sha }));
+  writeFileSync(file, bytes, { mode: 0o600 });
+  let saved: SavedPause = { record, jobs, phase: "drained" }, marker = true;
+  const ok = { ok: true } as const;
+  const resume = createResumeMaintenance({
+    readSavedPause: async () => saved, savePause: async (_root, next) => { saved = next; },
+    readPause: () => marker ? { version: 1, run } : null, endPause: async () => { marker = false; return "released"; },
+    observeJobs: f.api.observeJobs, restoreJobs: f.api.restoreJobs,
+    authorization: async () => ({ directory: dir, recordSha256: createHash("sha256").update(bytes).digest("hex"), pauseSha256: sha }),
+    publication: async () => ok, readback: async () => ok, settle: async () => ok, now: () => 1000,
+  });
+  const messages: string[] = [];
+  expect(await resume(f.root, run, file, { out: text => messages.push(text), err: text => messages.push(text) }), messages.join(" ")).toBe(0);
+  expect(f.effects.filter(args => args.includes("start"))).toHaveLength(1);
+  expect((await f.api.observeJobs(f.root)).map(j => j.active)).toEqual([true, false]);
+});
+
+it("preserves spaces in the effective launchd PATH", async () => {
+  const f = fixture("darwin");
+  f.states[f.labels[0]].path = "/bin:/Applications/Example App/bin";
+  const jobs = await f.api.observeJobs(f.root);
+  expect(jobs.find(j => j.label === f.labels[0])).toMatchObject({ active: true, path: "/bin:/Applications/Example App/bin" });
 });

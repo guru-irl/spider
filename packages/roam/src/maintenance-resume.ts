@@ -63,15 +63,16 @@ function recordFrom(file: string, authority: Authority, saved: SavedPause): Resu
 }
 type Intent = { version: 1; run: string; jobs: readonly Job[]; recordSha256: string; time: number; done: boolean };
 function sameJobs(expected: readonly Job[], observed: readonly Job[]): { pending: Job[]; drift: boolean } {
-  const keys = ["mode", "label", "definitionSha256", "node", "path"] as const, pending: Job[] = [];
+  const keys = ["mode", "label", "definitionSha256", "node"] as const, pending: Job[] = [];
   if (observed.length !== expected.length) return { pending, drift: true };
   const seen = new Set<string>();
   for (const job of expected) {
     const id = `${job.mode}\0${job.label}`, matches = observed.filter(row => row.mode === job.mode && row.label === job.label);
     if (seen.has(id) || matches.length !== 1 || keys.some(k => matches[0][k] !== job[k])) return { pending, drift: true };
     seen.add(id); const actual = matches[0];
+    if (actual.active && (!actual.path || job.active && actual.path !== job.path)) return { pending, drift: true };
     if (actual.active ? !Number.isSafeInteger(actual.pid) || actual.pid <= 0 || !actual.birth : actual.pid !== null || actual.birth !== null) return { pending, drift: true };
-    if (!job.active && actual.active) return { pending, drift: true };
+    if (!job.active && actual.active || job.active && actual.active && (actual.pid === job.pid || actual.birth === job.birth)) return { pending, drift: true };
     if (job.active && !actual.active) pending.push(job);
   }
   return { pending, drift: false };
@@ -85,7 +86,7 @@ export function createResumeMaintenance(ports: ResumePorts) {
       const saved = await ports.readSavedPause(root, run), authority = await ports.authorization(root, run, saved);
       if (!authority || saved.record.run !== run || !isMachineId(saved.record.machine)) return result("unauthorized"); machine = saved.record.machine;
       privateDir(root, authority.directory);
-      return await withProcessLock(authority.directory, `resume:${run}`, async () => {
+      return await withProcessLock(join(root, "roam"), "maintenance-operation", () => withProcessLock(authority.directory, `resume:${run}`, async () => {
         privateDir(root, authority.directory);
         const state = await ports.readSavedPause(root, run), current = await ports.authorization(root, run, state);
         if (!current || current.directory !== authority.directory || current.recordSha256 !== authority.recordSha256 ||
@@ -135,9 +136,9 @@ export function createResumeMaintenance(ports: ResumePorts) {
         }
         if (observation.pending.length) {
           let restored: Check;
-          try { restored = await ports.restoreJobs(root, observation.pending); }
+          try { restored = await ports.restoreJobs(root, state.jobs); }
           catch { return result("restore-unsettled", 3); }
-          if (!restored.ok) return result("restore-failed");
+          if (!restored.ok) return restored.reason === "observe" ? result("restore-unsettled", 3) : result("restore-failed");
         }
         observation = sameJobs(state.jobs, await ports.observeJobs(root));
         if (observation.drift) return result("job-drift");
@@ -145,7 +146,7 @@ export function createResumeMaintenance(ports: ResumePorts) {
         if (!intent.done) await writePrivateJson(path, { ...intent, done: true });
         if (state.phase !== "restored") await ports.savePause(root, { ...state, phase: "restored" }, "resuming");
         io.out(line("success", "restored")); return 0;
-      });
+      }));
     } catch (error) { return result(error instanceof Error && error.message === "unauthorized" ? "unauthorized" : "unavailable"); }
   };
 }

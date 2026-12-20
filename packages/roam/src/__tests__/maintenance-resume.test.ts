@@ -3,7 +3,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processIdentity from "../../../subagents/src/process-identity";
-import { createResumeMaintenance, type Check } from "../maintenance-resume";
+import { createResumeMaintenance, type Check, type ResumePorts } from "../maintenance-resume";
+import type { SavedPause } from "../maintenance-cli";
+import type { Job } from "../maintenance-jobs";
 
 const run = "a1111111-1111-4111-8111-111111111111", action = "b2222222-2222-4222-8222-222222222222";
 const machine = "c3333333-3333-4333-8333-333333333333", sha = "a".repeat(64), pauseSha = "b".repeat(64);
@@ -21,18 +23,18 @@ function fixture() {
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("synthetic");
   vi.spyOn(process, "kill").mockImplementation(() => true);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  let saved: { record: typeof base; jobs: readonly (typeof job | (Omit<typeof job, "active" | "pid" | "birth"> & { active: false; pid: null; birth: null }))[]; phase: "fenced" | "drained" | "resuming" | "restored" } = { record: base, jobs: [job], phase: "drained" }, marker = true, starts = 0;
-  let jobs: Array<typeof job | (Omit<typeof job, "active" | "pid" | "birth"> & { active: false; pid: null; birth: null })> =
-    [{ ...job, active: false, pid: null, birth: null }];
+  let saved: SavedPause = { record: base, jobs: [job], phase: "drained" }, marker = true, starts = 0;
+  let jobs: Job[] =
+    [{ ...job, path: "", active: false, pid: null, birth: null }];
   let record = { ...base, publication: "abort-before-publication", claimSha256: sha, readbackSha256: sha, originalSha256: sha, pauseSha256: pauseSha };
   let recordSha = "";
   const writeRecord = () => { const bytes = Buffer.from(JSON.stringify(record)); writeFileSync(file, bytes, { mode: 0o600 }); recordSha = digest(bytes); };
   writeRecord();
   const errors: string[] = [], outputs: string[] = [];
   const io = { out: (text: string) => { outputs.push(text); }, err: (text: string) => { errors.push(text); } };
-  const ports = {
+  const ports: ResumePorts = {
     readSavedPause: async () => saved,
-    savePause: async (_root: string, next: typeof saved, prior: string | null) => { if (saved.phase !== prior) throw Error("phase-conflict"); saved = next; },
+    savePause: async (_root: string, next: SavedPause, prior: SavedPause["phase"] | null) => { if (saved.phase !== prior) throw Error("phase-conflict"); saved = next; },
     readPause: () => marker ? { version: 1 as const, run } : null,
     endPause: async (): Promise<"released" | "released-unconfirmed"> => { marker = false; return "released"; },
     observeJobs: async () => jobs,
@@ -44,7 +46,7 @@ function fixture() {
   const resume = () => createResumeMaintenance(ports)(root, run, file, io);
   return { root, dir, file, ports, resume, writeRecord, errors, outputs, get record() { return record; },
     setRecord(value: typeof record) { record = value; }, setJobs(value: typeof jobs) { jobs = value; },
-    setMarker(value: boolean) { marker = value; }, state: () => ({ saved, marker, starts, jobs }) };
+    setMarker(value: boolean) { marker = value; }, setSaved(value: SavedPause) { saved = value; }, state: () => ({ saved, marker, starts, jobs }) };
 }
 
 it("restores a proved unchanged pre-publication abort", async () => {
@@ -100,7 +102,7 @@ it("does not clear the fence for a forged or non-private record", async () => {
 
 it("observes a lost reply instead of starting twice", async () => {
   const f = fixture(), restore = f.ports.restoreJobs;
-  f.ports.restoreJobs = async () => { await restore(); throw Error("lost reply"); };
+  f.ports.restoreJobs = async (root, jobs) => { await restore(root, jobs); throw Error("lost reply"); };
   expect(await f.resume()).toBe(3);
   expect(f.state().starts).toBe(1);
   expect(await f.resume()).toBe(0);
@@ -120,7 +122,7 @@ it("reconciles an unconfirmed clear before restoring", async () => {
 it("holds if external inhibition is lost while acquiring the lock", async () => {
   const f = fixture(), authorize = f.ports.authorization;
   let calls = 0;
-  f.ports.authorization = async () => ++calls === 1 ? authorize() : null;
+  f.ports.authorization = async (root, id, saved) => ++calls === 1 ? authorize(root, id, saved) : null;
   expect(await f.resume()).toBe(1);
   expect(f.state().marker).toBe(true);
   expect(f.state().starts).toBe(0);
@@ -140,4 +142,36 @@ it("does not report restored while a pause is present again", async () => {
   f.setMarker(true);
   expect(await f.resume()).toBe(1);
   expect(f.state().marker).toBe(true);
+});
+
+it("restores the full saved set while keeping originally inactive jobs stopped", async () => {
+  const f = fixture();
+  const idle = { ...job, mode: "hub-v0" as const, label: "idle", path: "", active: false as const, pid: null, birth: null };
+  const saved = await f.ports.readSavedPause(f.root, run);
+  f.ports.readSavedPause = async () => ({ ...saved, jobs: [job, idle] });
+  let current: Job[] = [{ ...job, path: "", active: false, pid: null, birth: null }, idle];
+  f.ports.observeJobs = async () => current;
+  f.ports.restoreJobs = async (_root: string, all: readonly Job[]) => {
+    if (all.length !== 2 || !all[0].active || all[1].active) return { ok: false as const, reason: "job-drift" };
+    current = [{ ...job, pid: 11, birth: "new" }, idle];
+    return { ok: true as const };
+  };
+  expect(await f.resume()).toBe(0);
+  expect(current[0]).toMatchObject({ active: true, pid: 11 });
+  expect(current[1]).toMatchObject({ active: false, path: "" });
+});
+
+it("returns pending for an uncertain manager start", async () => {
+  const f = fixture();
+  f.ports.restoreJobs = async () => ({ ok: false as const, reason: "observe" });
+  expect(await f.resume()).toBe(3);
+  expect(JSON.parse(f.errors.at(-1)!)).toMatchObject({ outcome: "pending", reason: "restore-unsettled" });
+});
+
+it("does not mistake the original owner for a restored job on retry", async () => {
+  const f = fixture();
+  const saved = await f.ports.readSavedPause(f.root, run);
+  f.setSaved({ ...saved, phase: "resuming" }); f.setMarker(false); f.setJobs([job]);
+  expect(await f.resume()).toBe(1);
+  expect(JSON.parse(f.errors.at(-1)!)).toMatchObject({ outcome: "hold", reason: "job-drift" });
 });

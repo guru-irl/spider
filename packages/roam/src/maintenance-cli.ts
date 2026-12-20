@@ -19,6 +19,7 @@ export type MaintenancePorts = {
   externalInhibition(): Promise<Check>;
   observeJobs(root: string): Promise<Job[]>;
   drainJobs(root: string, jobs: readonly Job[]): Promise<Check>;
+  verifyDrained(root: string, jobs: readonly Job[]): Promise<Check>;
   readPreflight(file: string, expected: MaintenanceRecord): Promise<{ jobs: readonly Job[]; result: "pass" }>;
 };
 type Stored = { state: SavedPause; file: string; sha256: string; attempted: boolean; failed: boolean };
@@ -61,7 +62,7 @@ function validJobs(jobs: readonly Job[]): Job[] {
   const sorted = [...jobs].sort((a, b) => a.mode.localeCompare(b.mode) || a.label.localeCompare(b.label));
   for (const [i, j] of sorted.entries()) {
     if (!j || !["hub", "hub-v0", "supervisor", "supervisor-v0"].includes(j.mode) || typeof j.label !== "string" || !j.label || j.label.length > 256 ||
-        typeof j.node !== "string" || !isAbsolute(j.node) || typeof j.path !== "string" || !j.path || !sha.test(j.definitionSha256) ||
+        typeof j.node !== "string" || !isAbsolute(j.node) || typeof j.path !== "string" || j.active && !j.path || !sha.test(j.definitionSha256) ||
         (j.active ? !Number.isSafeInteger(j.pid) || j.pid <= 0 || typeof j.birth !== "string" || !j.birth : j.active !== false || j.pid !== null || j.birth !== null) ||
         i > 0 && sorted[i - 1].mode === j.mode && sorted[i - 1].label === j.label) throw Error("job-unverified");
   }
@@ -71,7 +72,7 @@ function sameJobs(a: readonly Job[], b: readonly Job[], inactiveAllowed: boolean
   const x = validJobs(a), y = validJobs(b);
   return x.length === y.length && x.every((j, i) => {
     const k = y[i];
-    return j.mode === k.mode && j.label === k.label && j.definitionSha256 === k.definitionSha256 && j.node === k.node && j.path === k.path &&
+    return j.mode === k.mode && j.label === k.label && j.definitionSha256 === k.definitionSha256 && j.node === k.node && (!j.active || !k.active || j.path === k.path) &&
       (inactiveAllowed && !k.active || j.active === k.active && j.pid === k.pid && j.birth === k.birth);
   });
 }
@@ -116,6 +117,7 @@ const defaultPorts: MaintenancePorts = {
   authority: async () => fail, loaderCapability: async () => fail, externalInhibition: async () => fail,
   observeJobs: async root => (await import("./maintenance-jobs")).observeJobs(root),
   drainJobs: async (root, jobs) => (await import("./maintenance-jobs")).drainJobs(root, jobs),
+  verifyDrained: async (root, jobs) => (await import("./maintenance-jobs")).verifyDrained(root, jobs),
   readPreflight: async (file, expected) => {
     const { version, run, machine, releaseSha256, rosterSha256, observedAt, expiresAt } = expected;
     if (!isMachineId(machine)) throw Error("binding-mismatch");
@@ -205,12 +207,19 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
           output(io, run, machine, phase, "pending", "observe", checks, count); return 3;
         }
         pinned();
-        if (!result.ok) throw Error("drain-failed");
+        if (!result.ok && result.reason !== "observe") throw Error(["drain-failed", "job-drift", "job-unverified"].includes(result.reason) ? result.reason : "drain-failed");
         stored = { ...stored, failed: false }; await writePrivateJson(snapshot(dir, run), stored);
+        if (!result.ok) { output(io, run, machine, phase, "pending", "observe", checks, count); return 3; }
       }
       const after = validJobs(await ports.observeJobs(root));
       if (!sameJobs(state.jobs, after, true)) throw Error("job-drift");
       if (after.some(j => j.active)) { output(io, run, machine, phase, "pending", "owner-survived", checks, count); return 3; }
+      const drained = await ports.verifyDrained(root, state.jobs).catch(() => ({ ok: false as const, reason: "observe" }));
+      pinned();
+      if (!drained.ok) {
+        if (drained.reason === "job-drift" || drained.reason === "job-unverified") throw Error(drained.reason);
+        output(io, run, machine, phase, "pending", "observe", checks, count); return 3;
+      }
       const finalChecks = await Promise.all([
         ports.authority(root, stored.file), ports.loaderCapability(state.jobs), ports.externalInhibition(),
       ].map(p => p.catch(() => fail)));
@@ -225,7 +234,7 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
       if (state.phase !== "drained") { phase = "drained"; await writePrivateJson(snapshot(dir, run), { ...stored, state: { ...state, phase } }); }
       output(io, run, machine, phase, "stop-permitted", "none", checks, count); return 0;
     };
-    return op === "status" ? await work(directory(root)) : await locked(root, work);
+    return op === "status" ? await work(directory(root)) : await withProcessLock(directory(root), "maintenance-operation", () => locked(root, work));
   } catch (error) {
     const reason = error instanceof Error && ["record-invalid", "request-invalid", "expired", "binding-mismatch", "job-unverified", "job-drift", "peer-missing", "cleanup-unproved", "migration-unavailable", "service-path", "stage-digest", "deps-digest", "runtime", "cli", "native", "vector", "transfer-slot", "transfer-nonce", "transfer-route", "transfer-write", "transfer-read", "transfer-size", "transfer-mismatch", "unsupported-install", "loader-unknown", "external-unfenced", "owner-survived", "phase-conflict", "pause-closed", "pause-owner", "pause-timeout", "pause-unconfirmed", "drain-failed"].includes(error.message) ? error.message : "unavailable";
     output(io, run, machine, phase, "hold", reason, checks, count); return 1;

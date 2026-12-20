@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -6,7 +7,8 @@ import { scratchDbPath } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processIdentity from "../../../subagents/src/process-identity";
 import * as registry from "@spider/herdr/sessions/registry";
-import { beginPause, readPause, withAdmission } from "../maintenance";
+import { beginPause, endPause, readPause, withAdmission } from "../maintenance";
+import { createResumeMaintenance } from "../maintenance-resume";
 import { readSavedPause, runMaintenance, runMaintenanceWithPorts, savePause } from "../maintenance-cli";
 import * as preflight from "../preflight";
 import * as jobs from "../maintenance-jobs";
@@ -43,6 +45,7 @@ function fixture(failed?: "authority" | "loaderCapability" | "externalInhibition
     externalInhibition: async () => failed === "externalInhibition" ? no : ok,
     observeJobs: async () => drained ? [{ ...job, active: false as const, pid: null, birth: null }] : [job],
     drainJobs: async () => { drained = true; return ok; },
+    verifyDrained: async () => ok,
     readPreflight: async () => ({ ...record, mode: "compatible" as const, stageSha256: digest,
       launchSha256: digest, transferSha256: digest, jobs: [job], result: "pass" as const }),
   };
@@ -355,4 +358,74 @@ it("rejects a symlinked authority record", async () => {
   symlinkSync(f.file, link);
   expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", link], f.io, f.ports)).toBe(1);
   expect(JSON.parse(f.output.at(-1)!)).not.toMatchObject({ outcome: "stop-permitted" });
+});
+
+it("accepts the manager's empty inactive path after draining and in status", async () => {
+  const f = fixture();
+  const ports = { ...f.ports, observeJobs: async () => (await f.ports.observeJobs()).map(j => j.active ? j : { ...j, path: "" }) };
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports)).toBe(0);
+  expect(await runMaintenanceWithPorts(f.root, ["status", "--run", run], f.io, ports)).toBe(0);
+});
+
+it("reobserves an uncertain manager stop without issuing a second stop", async () => {
+  const f = fixture(); let calls = 0;
+  const ports = { ...f.ports, drainJobs: async () => { calls++; await f.ports.drainJobs(); return { ok: false as const, reason: "observe" }; } };
+  const args = ["pause", "--run", run, "--record", f.file];
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(3);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "pending", reason: "observe" });
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(0);
+  expect(calls).toBe(1);
+});
+
+it("does not grant stop after an uncertain drain until the old owners are proved gone", async () => {
+  const f = fixture(); let verified = false;
+  const ports = { ...f.ports, verifyDrained: async () => verified ? ok : { ok: false as const, reason: "observe" },
+    drainJobs: async () => { await f.ports.drainJobs(); return { ok: false as const, reason: "observe" }; } };
+  const args = ["pause", "--run", run, "--record", f.file];
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(3);
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(3);
+  verified = true;
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(0);
+});
+
+it("does not clear a fence while a pause retry is still deciding stop permission", async () => {
+  const f = fixture(), entered = deferred(), release = deferred(), waiting = deferred(), unsafe = deferred(), cleared = deferred();
+  const args = ["pause", "--run", run, "--record", f.file];
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, f.ports)).toBe(0);
+  let blocked = false;
+  const ports = { ...f.ports, externalInhibition: async () => { if (!blocked) { blocked = true; entered.release(); await release.promise; } return ok; } };
+  const pause = runMaintenanceWithPorts(f.root, args, f.io, ports);
+  onTestFinished(async () => { release.release(); await pause.catch(() => {}); });
+  await entered.promise;
+  const dir = join(f.root, "roam"), file = join(dir, "resume.json");
+  const record = { ...f.record, publication: "abort-before-publication", claimSha256: digest, readbackSha256: digest, originalSha256: digest, pauseSha256: digest };
+  const bytes = Buffer.from(JSON.stringify(record)); writeFileSync(file, bytes, { mode: 0o600 });
+  const recordSha256 = createHash("sha256").update(bytes).digest("hex");
+  const original = registry.withProcessLock;
+  vi.spyOn(registry, "withProcessLock").mockImplementation((root, key, work, options) => {
+    const result = original(root, key, work, options);
+    if (key === "maintenance-operation") waiting.release();
+    if (key === "maintenance-cli") unsafe.release();
+    return result;
+  });
+  const resume = createResumeMaintenance({
+    readSavedPause, savePause, readPause, endPause: async (root, id) => { cleared.release(); return endPause(root, id); },
+    observeJobs: f.ports.observeJobs, restoreJobs: async () => ok,
+    authorization: async () => ({ directory: dir, recordSha256, pauseSha256: digest }),
+    publication: async () => ok, readback: async () => ok, settle: async () => ok, now: () => 1000,
+  })(f.root, run, file, f.io);
+  onTestFinished(async () => { release.release(); await resume.catch(() => {}); });
+  expect(await Promise.race([waiting.promise.then(() => "waiting"), unsafe.promise.then(() => "inner"), cleared.promise.then(() => "cleared")])).toBe("waiting");
+  expect(readPause(f.root)).toEqual({ version: 1, run });
+  release.release();
+  expect(await pause).toBe(0);
+  await resume;
+});
+
+it("accepts a job that was already inactive with an empty path", async () => {
+  const f = fixture();
+  const idle = { ...f.job, path: "", active: false as const, pid: null, birth: null };
+  const ports = { ...f.ports, observeJobs: async () => [idle],
+    drainJobs: async () => ok, readPreflight: async () => ({ ...await f.ports.readPreflight(), jobs: [idle] }) };
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports)).toBe(0);
 });

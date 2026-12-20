@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
+import { HerdrError } from "@spider/herdr/client/parse";
 import { beginPause, readPause } from "./maintenance";
 import { isMachineId } from "./machine-id";
 import { readPrivateProvisionJson } from "./provision-input";
@@ -51,7 +52,8 @@ function parseRecord(bytes: Buffer, run: string): MaintenanceRecord {
   if (!r || typeof r !== "object" || Object.keys(r).sort().join(",") !== "action,authoritySha256,expiresAt,inhibitionSha256,loadersSha256,machine,observedAt,preflight,releaseSha256,rosterSha256,run,version" ||
       r.version !== 1 || r.run !== run || !uuid.test(r.action) || !isMachineId(r.machine) ||
       ![r.releaseSha256, r.rosterSha256, r.authoritySha256, r.loadersSha256, r.inhibitionSha256].every(v => typeof v === "string" && sha.test(v)) ||
-      !Number.isSafeInteger(r.observedAt) || !Number.isSafeInteger(r.expiresAt) || r.observedAt > Date.now() || r.expiresAt <= Date.now() || r.expiresAt <= r.observedAt || typeof r.preflight !== "string") throw Error("record-invalid");
+      !Number.isSafeInteger(r.observedAt) || !Number.isSafeInteger(r.expiresAt) || r.observedAt > Date.now() || r.expiresAt <= r.observedAt || typeof r.preflight !== "string") throw Error("record-invalid");
+  if (r.expiresAt <= Date.now()) throw Error("expired");
   return r;
 }
 function validJobs(jobs: readonly Job[]): Job[] {
@@ -130,15 +132,23 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
   let phase = "unknown", machine: string | null = null, count = 0;
   try {
     const work = async (dir: string) => {
+      const identity = lstatSync(dir);
+      const pinned = () => {
+        const current = lstatSync(directory(root));
+        if (identity.dev !== current.dev || identity.ino !== current.ino) throw Error("record-invalid");
+      };
       let stored = load(dir, run);
       if (op === "pause") {
         const bytes = privateBytes(dir, file!), record = parseRecord(bytes, run); machine = record.machine;
         if (dirname(record.preflight) !== dir || resolve(record.preflight) !== record.preflight) throw Error("record-invalid");
-        if (stored && (!stored.file || stored.file !== file || stored.sha256 !== hash(bytes))) throw Error("phase-conflict");
-        if (!stored) {
+        if (stored?.file && (stored.file !== file || stored.sha256 !== hash(bytes))) throw Error("phase-conflict");
+        if (!stored || !stored.file) {
+          if (stored && (stored.attempted || stored.failed || stored.state.phase !== "fenced" ||
+              JSON.stringify(stored.state.record) !== JSON.stringify(record))) throw Error("phase-conflict");
           const proof = await ports.readPreflight(record.preflight, record), jobs = validJobs(await ports.observeJobs(root));
-          if (proof.result !== "pass" || !sameJobs(proof.jobs, jobs, false)) throw Error("job-drift");
-          stored = { state: { record, jobs, phase: "fenced" }, file: file!, sha256: hash(bytes), attempted: false, failed: false };
+          pinned();
+          if (proof.result !== "pass" || !sameJobs(proof.jobs, jobs, false) || stored && !sameJobs(stored.state.jobs, jobs, false)) throw Error("job-drift");
+          stored = { state: stored?.state ?? { record, jobs, phase: "fenced" }, file: file!, sha256: hash(bytes), attempted: false, failed: false };
           await writePrivateJson(snapshot(dir, run), stored);
         }
       }
@@ -152,6 +162,7 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
         validFile ? ports.authority(root, stored.file) : Promise.resolve(fail),
         ports.loaderCapability(state.jobs), ports.externalInhibition(),
       ].map(p => p.catch(() => fail)));
+      pinned();
       ["authority", "loaderCapability", "externalInhibition"].forEach((key, i) => { checks[key] = results[i]?.ok === true ? "verified" : "unverified"; });
       if (results[0]?.ok !== true || results[1]?.ok !== true || op === "status" && results[2]?.ok !== true) { output(io, run, machine, phase, "hold", "unverified", checks, count); return 1; }
       if (!sameJobs(state.jobs, current, stored.attempted)) throw Error("job-drift");
@@ -167,16 +178,27 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
       if (stored.failed) throw Error("drain-failed");
       if (state.phase !== "fenced" && state.phase !== "drained") throw Error("phase-conflict");
       if (stored.attempted && !marker) throw Error("pause-closed");
-      const paused = await beginPause(root, run);
+      let paused: Awaited<ReturnType<typeof beginPause>>;
+      try { paused = await beginPause(root, run); }
+      catch (error) {
+        if (error instanceof HerdrError && error.code === "lock-occupied") throw Error("pause-timeout");
+        throw error;
+      }
+      pinned();
       if (paused.status !== "paused") throw Error("pause-unconfirmed");
       if (!stored.attempted) {
-        stored = { ...stored, attempted: true }; await writePrivateJson(snapshot(dir, run), stored);
+        // If the process dies or cannot save the result, the default is a hold.
+        stored = { ...stored, attempted: true, failed: true }; await writePrivateJson(snapshot(dir, run), stored);
         let result: Check;
-        try { result = await ports.drainJobs(root, state.jobs); } catch { output(io, run, machine, phase, "pending", "observe", checks, count); return 3; }
-        if (!result.ok) {
-          await writePrivateJson(snapshot(dir, run), { ...stored, failed: true });
-          throw Error("drain-failed");
+        try { result = await ports.drainJobs(root, state.jobs); }
+        catch {
+          pinned();
+          stored = { ...stored, failed: false }; await writePrivateJson(snapshot(dir, run), stored);
+          output(io, run, machine, phase, "pending", "observe", checks, count); return 3;
         }
+        pinned();
+        if (!result.ok) throw Error("drain-failed");
+        stored = { ...stored, failed: false }; await writePrivateJson(snapshot(dir, run), stored);
       }
       const after = validJobs(await ports.observeJobs(root));
       if (!sameJobs(state.jobs, after, true)) throw Error("job-drift");
@@ -184,6 +206,7 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
       const finalChecks = await Promise.all([
         ports.authority(root, stored.file), ports.loaderCapability(state.jobs), ports.externalInhibition(),
       ].map(p => p.catch(() => fail)));
+      pinned();
       ["authority", "loaderCapability", "externalInhibition"].forEach((key, i) => { checks[key] = finalChecks[i]?.ok === true ? "verified" : "unverified"; });
       if (hash(privateBytes(dir, stored.file)) !== stored.sha256 || finalChecks.some(result => result?.ok !== true)) {
         output(io, run, machine, phase, "hold", "unverified", checks, count); return 1;
@@ -196,7 +219,7 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
     };
     return op === "status" ? await work(directory(root)) : await locked(root, work);
   } catch (error) {
-    const reason = error instanceof Error && ["record-invalid", "job-unverified", "job-drift", "phase-conflict", "pause-closed", "pause-owner", "pause-unconfirmed", "drain-failed", "external-unfenced"].includes(error.message) ? error.message : "unavailable";
+    const reason = error instanceof Error && ["record-invalid", "request-invalid", "expired", "binding-mismatch", "job-unverified", "job-drift", "peer-missing", "cleanup-unproved", "migration-unavailable", "service-path", "stage-digest", "deps-digest", "runtime", "cli", "native", "vector", "transfer-slot", "transfer-nonce", "transfer-route", "transfer-write", "transfer-read", "transfer-size", "transfer-mismatch", "unsupported-install", "loader-unknown", "external-unfenced", "owner-survived", "phase-conflict", "pause-closed", "pause-owner", "pause-timeout", "pause-unconfirmed", "drain-failed"].includes(error.message) ? error.message : "unavailable";
     output(io, run, machine, phase, "hold", reason, checks, count); return 1;
   }
 }

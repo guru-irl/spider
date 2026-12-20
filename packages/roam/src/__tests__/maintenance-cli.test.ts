@@ -1,15 +1,24 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processIdentity from "../../../subagents/src/process-identity";
-import { runMaintenanceWithPorts } from "../maintenance-cli";
+import * as registry from "@spider/herdr/sessions/registry";
+import { beginPause, readPause, withAdmission } from "../maintenance";
+import { readSavedPause, runMaintenanceWithPorts, savePause } from "../maintenance-cli";
 
 const run = "a1111111-1111-4111-8111-111111111111";
 const machine = "b2222222-2222-4222-8222-222222222222";
 const digest = "a".repeat(64);
 const ok = { ok: true } as const;
 const no = { ok: false, reason: "unverified" } as const;
+function deferred() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
 
 function fixture(failed?: "authority" | "loaderCapability" | "externalInhibition") {
   const scratch = dirname(scratchDbPath("maintenance-cli"));
@@ -37,8 +46,95 @@ function fixture(failed?: "authority" | "loaderCapability" | "externalInhibition
   };
   const output: string[] = [];
   const io = { out: (text: string) => output.push(text), err: (text: string) => output.push(text) };
-  return { root, file, ports, io, output };
+  return { root, file, record, job, ports, io, output };
 }
+
+it("binds an unchanged previously saved snapshot to its authority and preflight", async () => {
+  const f = fixture();
+  await savePause(f.root, { record: f.record, jobs: [f.job], phase: "fenced" }, null);
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(0);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "stop-permitted", phase: "drained" });
+});
+
+it("waits for admitted startup to finish before publishing the fence or draining", async () => {
+  const f = fixture(), entered = deferred(), release = deferred(), observing = deferred();
+  let drains = 0;
+  const start = withAdmission(f.root, async () => { entered.release(); await release.promise; return "started"; });
+  try {
+    await entered.promise;
+    const ports = { ...f.ports, externalInhibition: async () => { observing.release(); return ok; },
+      drainJobs: async () => { drains++; return f.ports.drainJobs(); } };
+    const pause = runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports);
+    await observing.promise;
+    expect(readPause(f.root)).toBeNull();
+    expect(drains).toBe(0);
+    release.release();
+    expect(await start).toEqual({ admitted: true, value: "started" });
+    expect(await pause).toBe(0);
+    expect(drains).toBe(1);
+  } finally { release.release(); await start; }
+});
+
+it("reports a pause timeout without draining while admission is still held", async () => {
+  const f = fixture(), entered = deferred(), release = deferred(), queued = deferred();
+  let drains = 0;
+  const start = withAdmission(f.root, async () => { entered.release(); await release.promise; });
+  try {
+    await entered.promise;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const original = registry.withProcessLock;
+    vi.spyOn(registry, "withProcessLock").mockImplementation((root, key, work, options) => {
+      const result = original(root, key, work, options);
+      if (key === "roam-maintenance") queued.release();
+      return result;
+    });
+    const ports = { ...f.ports, drainJobs: async () => { drains++; return ok; } };
+    const pause = runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports);
+    await queued.promise;
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await pause).toBe(1);
+    expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "pause-timeout" });
+    expect(drains).toBe(0);
+    expect(readPause(f.root)).toBeNull();
+  } finally { release.release(); await start; vi.useRealTimers(); }
+});
+
+it("refuses to rebind a saved snapshot to a different owner birth", async () => {
+  const f = fixture(), old = { ...f.job, birth: "original" };
+  await savePause(f.root, { record: f.record, jobs: [old], phase: "fenced" }, null);
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "job-drift" });
+  expect((await readSavedPause(f.root, run)).jobs).toEqual([old]);
+  expect(readPause(f.root)).toBeNull();
+});
+
+it("refuses an authority record that differs from the original saved snapshot", async () => {
+  const f = fixture();
+  await savePause(f.root, { record: f.record, jobs: [f.job], phase: "fenced" }, null);
+  writeFileSync(f.file, JSON.stringify({ ...f.record, action: "d4444444-4444-4444-8444-444444444444" }));
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "phase-conflict" });
+  expect((await readSavedPause(f.root, run)).record).toEqual(f.record);
+  expect(readPause(f.root)).toBeNull();
+});
+
+it("reports expired authorization without publishing a fence", async () => {
+  const f = fixture();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(f.record.expiresAt + 1);
+    expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(1);
+    expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "expired" });
+    expect(readPause(f.root)).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
+it("preserves a preflight cleanup refusal without publishing the fence", async () => {
+  const f = fixture(), ports = { ...f.ports, readPreflight: async () => { throw Error("cleanup-unproved"); } };
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "cleanup-unproved" });
+  expect(readPause(f.root)).toBeNull();
+});
 
 it("permits stop only when the independently supplied checks all pass and owners drain", async () => {
   const f = fixture();
@@ -65,6 +161,31 @@ it("status only reads the snapshot and reports revoked inhibition", async () => 
   expect(readFileSync(join(dir, name))).toEqual(bytes);
 });
 
+it("reports drained status and rejects a stale phase update", async () => {
+  const f = fixture();
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(0);
+  const saved = await readSavedPause(f.root, run);
+  await expect(savePause(f.root, { ...saved, phase: "resuming" }, "fenced")).rejects.toThrow("phase-conflict");
+  expect(await runMaintenanceWithPorts(f.root, ["status", "--run", run], f.io, f.ports)).toBe(0);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ phase: "drained", outcome: "stop-permitted" });
+});
+
+it.each(["authority", "loaderCapability", "externalInhibition"] as const)("reports a revoked %s check in read-only status", async failed => {
+  const f = fixture();
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(0);
+  const ports = { ...f.ports, [failed]: async () => no };
+  expect(await runMaintenanceWithPorts(f.root, ["status", "--run", run], f.io, ports)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", checks: { [failed]: "unverified" } });
+});
+
+it("holds if the authority file changes after the original snapshot", async () => {
+  const f = fixture();
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(0);
+  writeFileSync(f.file, JSON.stringify({ ...f.record, action: "d4444444-4444-4444-8444-444444444444" }));
+  expect(await runMaintenanceWithPorts(f.root, ["status", "--run", run], f.io, f.ports)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", checks: { authority: "unverified" } });
+});
+
 it("observes a lost drain reply without dispatching a second drain", async () => {
   const f = fixture(); let calls = 0;
   const ports = { ...f.ports, drainJobs: async () => { calls++; await f.ports.drainJobs(); throw Error("lost reply"); } };
@@ -84,6 +205,111 @@ it("holds if the job is replaced before the drain is observed", async () => {
   expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(3);
   expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(1);
   expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "job-drift" });
+});
+
+it("never grants stop after a negative drain whose failure record could not be saved", async () => {
+  const f = fixture(), open = fsPromises.open; let calls = 0;
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  const ports = { ...f.ports, drainJobs: async () => {
+    calls++; await f.ports.drainJobs();
+    vi.spyOn(fsPromises, "open").mockImplementation(async (path, flags, mode) => {
+      const handle = await open(path, flags, mode);
+      if (typeof path === "string" && path.startsWith(join(f.root, "roam", "maintenance-snapshot-")) && path.endsWith(".new"))
+        handle.sync = async () => { throw Error("write failed"); };
+      return handle;
+    });
+    syncBuiltinESMExports(); return no;
+  } };
+  const args = ["pause", "--run", run, "--record", f.file];
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(1);
+  vi.restoreAllMocks(); syncBuiltinESMExports();
+  vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
+  vi.spyOn(process, "kill").mockImplementation(() => true);
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(1);
+  expect(calls).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "drain-failed" });
+});
+
+it("reconfirms an unconfirmed published marker before it drains", async () => {
+  const f = fixture(), dir = join(f.root, "roam"), marker = join(dir, "maintenance.json"), open = fsPromises.open;
+  let drains = 0;
+  const spy = vi.spyOn(fsPromises, "open").mockImplementation(async (path, flags, mode) => {
+    const handle = await open(path, flags, mode);
+    if (path === dir && existsSync(marker)) handle.sync = async () => { throw Error("sync failed"); };
+    return handle;
+  });
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  const ports = { ...f.ports, drainJobs: async () => { drains++; return f.ports.drainJobs(); } };
+  const args = ["pause", "--run", run, "--record", f.file];
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "pause-unconfirmed" });
+  expect(readPause(f.root)).toEqual({ version: 1, run });
+  expect(drains).toBe(0);
+  spy.mockRestore(); syncBuiltinESMExports();
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(0);
+  expect(drains).toBe(1);
+});
+
+it("reconciles an interruption after marker publication before draining", async () => {
+  const f = fixture(), marker = join(f.root, "roam", "maintenance.json"), rename = fsPromises.rename;
+  let drains = 0;
+  const spy = vi.spyOn(fsPromises, "rename").mockImplementation(async (from, to) => {
+    await rename(from, to);
+    if (to === marker) throw Error("lost marker reply");
+  });
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  const ports = { ...f.ports, drainJobs: async () => { drains++; return f.ports.drainJobs(); } };
+  const args = ["pause", "--run", run, "--record", f.file];
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(1);
+  expect(readPause(f.root)).toEqual({ version: 1, run });
+  expect(drains).toBe(0);
+  spy.mockRestore(); syncBuiltinESMExports();
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(0);
+  expect(drains).toBe(1);
+});
+
+it("refuses a foreign pause without draining", async () => {
+  const f = fixture(), foreign = "c3333333-3333-4333-8333-333333333333";
+  let drains = 0;
+  await beginPause(f.root, foreign);
+  const ports = { ...f.ports, drainJobs: async () => { drains++; return ok; } };
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "hold", reason: "pause-owner" });
+  expect(readPause(f.root)).toEqual({ version: 1, run: foreign });
+  expect(drains).toBe(0);
+});
+
+it("returns pending and never retries while an original owner survives", async () => {
+  const f = fixture(); let drains = 0;
+  const ports = { ...f.ports, drainJobs: async () => { drains++; return ok; } };
+  const args = ["pause", "--run", run, "--record", f.file];
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(3);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "pending", reason: "owner-survived" });
+  expect(await runMaintenanceWithPorts(f.root, args, f.io, ports)).toBe(3);
+  expect(drains).toBe(1);
+});
+
+it.each(["hard link", "group readable"])("rejects an authority record that is %s", async kind => {
+  const f = fixture();
+  if (kind === "hard link") linkSync(f.file, join(f.root, "roam", "second-link.json"));
+  else chmodSync(f.file, 0o640);
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(1);
+  expect(JSON.parse(f.output.at(-1)!)).not.toMatchObject({ outcome: "stop-permitted" });
+  expect(readPause(f.root)).toBeNull();
+});
+
+it("does not drain if the roaming root changes during a capability check", async () => {
+  const f = fixture(); let drains = 0;
+  const ports = { ...f.ports, loaderCapability: async () => {
+    renameSync(join(f.root, "roam"), join(f.root, "old-roam"));
+    mkdirSync(join(f.root, "roam"), { mode: 0o700 });
+    return ok;
+  }, drainJobs: async () => { drains++; return ok; } };
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports)).toBe(1);
+  expect(drains).toBe(0);
+  expect(readPause(f.root)).toBeNull();
 });
 
 it("rejects a symlinked authority record", async () => {

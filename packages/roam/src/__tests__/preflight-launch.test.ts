@@ -129,6 +129,45 @@ it("verifies the archive and returns the complete manifest in isolation", async 
   onTestFinished(() => { vi.unstubAllEnvs(); });
   expect(await probeLaunch({ ...input, role: "box" })).toEqual({ ok: true, files, deps: evidence });
 });
+it("starts every probe without inherited NODE variables", async () => {
+  const { root, input, files, evidence } = fixture(false, true);
+  const marker = join(root, "child-env.json");
+  writeFileSync(input.activeCli, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, JSON.stringify(Object.keys(process.env).filter(key => key.startsWith('NODE_'))));`);
+  for (const [key, value] of Object.entries({
+    NODE_OPTIONS: "--require=/not-a-real-hook", NODE_PATH: "/not-a-real-module-path",
+    NODE_V8_COVERAGE: join(root, "coverage"), NODE_COMPILE_CACHE: join(root, "cache"),
+    NODE_EXTRA_CA_CERTS: join(root, "no-cert.pem"), NODE_REPL_EXTERNAL_MODULE: "not-a-real-module",
+  })) vi.stubEnv(key, value);
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  const seen: { args: readonly string[]; nodeVariables: string[] }[] = [];
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    seen.push({ args, nodeVariables: Object.entries(options.env ?? {}).filter(([key, value]) => key.startsWith("NODE_") && value !== undefined).map(([key]) => key) });
+    return spawn(command, args, options);
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.unstubAllEnvs(); spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: true, files, deps: evidence });
+  expect.soft(JSON.parse(readFileSync(marker, "utf8"))).toEqual([]);
+  expect.soft(seen.some(child => child.args[0] === input.activeCli)).toBe(true);
+  expect.soft(seen.some(child => child.args[0] === "-e" && child.args.length === 4)).toBe(true);
+  expect(seen.every(child => child.nodeVariables.length === 0)).toBe(true);
+});
+
+it("refuses to start a child when Node would propagate permission flags", async () => {
+  const { input, files, evidence } = fixture(false, true);
+  const previous = Object.getOwnPropertyDescriptor(process, "permission");
+  Object.defineProperty(process, "permission", { configurable: true, value: { has: () => true } });
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => {
+    if (previous) Object.defineProperty(process, "permission", previous);
+    else Reflect.deleteProperty(process, "permission");
+    spy.mockRestore(); syncBuiltinESMExports();
+  });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "runtime" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
 it("reuses the saved manifest for installed readback and detects drift", async () => {
   const { input, files, evidence } = fixture();
   expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: true, files, deps: evidence });
@@ -387,6 +426,40 @@ it.each(["stage file", "active file", "node file"] as const)("refuses a foreign-
   syncBuiltinESMExports();
   onTestFinished(() => { fileSpy.mockRestore(); childSpy.mockRestore(); syncBuiltinESMExports(); });
   expect.soft(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(childSpy).not.toHaveBeenCalled();
+});
+
+it.each(["package parent", "outer ancestor"] as const)("refuses an unsafe active CLI %s node_modules before any child", async kind => {
+  const { root, input, files, evidence } = fixture(false, true);
+  const parent = join(root, "active"), packageRoot = join(parent, "nested"), cliDir = join(packageRoot, "dist");
+  mkdirSync(cliDir, { recursive: true });
+  writeFileSync(join(packageRoot, "package.json"), '{"type":"module"}');
+  input.activeCli = join(cliDir, "cli.mjs"); writeFileSync(input.activeCli, help);
+  const dependency = join(kind === "package parent" ? parent : root, "node_modules/fixture");
+  mkdirSync(dependency, { recursive: true }); writeFileSync(join(dependency, "index.js"), "");
+  chmodSync(dependency, 0o775);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
+it.each(["active", "stage", "dependency"] as const)("rechecks %s bytes after checking permissions and before starting any child", async kind => {
+  const { input, files, evidence } = fixture(false, true);
+  const target = kind === "active" ? input.activeCli : kind === "stage" ? join(input.stageDir, "dist/roam/cli.mjs") : join(input.depsRoot, "better-sqlite3/lib/index.js");
+  const actual = nodeFs.lstatSync, fileSpy = vi.spyOn(nodeFs, "lstatSync");
+  let changed = false;
+  fileSpy.mockImplementation(((path: Parameters<typeof actual>[0], ...args: unknown[]) => {
+    const stat = actual(path, ...(args as []));
+    if (!changed && path === input.node) { changed = true; writeFileSync(target, "changed"); }
+    return stat;
+  }) as typeof actual);
+  const childSpy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { fileSpy.mockRestore(); childSpy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: kind === "active" ? "cli" : kind === "stage" ? "stage-digest" : "deps-digest" });
+  expect.soft(changed).toBe(true);
   expect(childSpy).not.toHaveBeenCalled();
 });
 

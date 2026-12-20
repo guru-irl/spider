@@ -174,6 +174,44 @@ function interactiveHost(root: string, id = session) {
   };
   return { gate, emit, abort, notices, shutdown };
 }
+it.each(['closed', 'services', 'pause'] as const)('keeps a previously admitted process on reload during %s', async mode => {
+  const root = fixture(), prior = interactiveHost(root);
+  await prior.emit('session_start', { reason: 'startup' });
+  expect(prior.gate.inspect().kind).toBe('ordinary');
+  if (mode === 'pause') await beginPause(root, run);
+  else await setAdmission(root, run, mode);
+  await prior.emit('session_shutdown', { reason: 'reload' });
+  const next = interactiveHost(root);
+  await next.emit('session_start', { reason: 'reload' });
+  expect(next.shutdown).not.toHaveBeenCalled();
+  expect(next.gate.inspect().kind).toBe('ordinary');
+  expect(await next.emit('input', { text: 'new work' })).toEqual({ action: 'handled' });
+  expect(hostWorkAllowed(next.gate)).toBe(false);
+});
+it.each(['birth', 'session', 'startup'])('does not transfer reload admission to a different %s', async changed => {
+  const root = fixture(), prior = interactiveHost(root);
+  await prior.emit('session_start', { reason: 'startup' });
+  await setAdmission(root, run, 'closed');
+  await prior.emit('session_shutdown', { reason: 'reload' });
+  if (changed === 'birth') vi.mocked(processIdentity.processStartTime).mockReturnValue('later-birth');
+  const next = interactiveHost(root, changed === 'session' ? run : session);
+  await next.emit('session_start', { reason: changed === 'startup' ? 'startup' : 'reload' });
+  expect(next.shutdown).toHaveBeenCalledOnce();
+  expect(next.gate.inspect().kind).toBe('blocked');
+});
+it('admits a roster reload by its bound process without a new launch token', async () => {
+  const root = fixture();
+  await setAdmission(root, run, 'roster');
+  await grantLaunch(root, { run, generation: 0, session, action });
+  const claim = await consumeLaunch(root, session);
+  if (!claim) throw Error('missing launch');
+  await bindLaunch(root, session, `${action}.${claim.token}`, { pid: process.pid, birth: 'fixture-birth' });
+  const next = interactiveHost(root);
+  await next.emit('session_start', { reason: 'reload' });
+  expect(next.shutdown).not.toHaveBeenCalled();
+  expect(next.gate.inspect().kind).toBe('ordinary');
+  expect(hostWorkAllowed(next.gate)).toBe(false);
+});
 it.each(['closed', 'pause'])('fences direct Pi actions during %s', async mode => {
   const root = fixture(), { emit, abort } = interactiveHost(root);
   await emit('session_start', { reason: 'startup' });

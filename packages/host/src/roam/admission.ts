@@ -108,7 +108,11 @@ export class AdmissionClosedError extends Error {
 
 // A rebuilt extension may load a fresh module instance in the same pi process.
 const RELOAD_LAUNCH = Symbol.for("spider.roam.reload-launch.v1");
-const reloadState = globalThis as typeof globalThis & { [RELOAD_LAUNCH]?: ManagedLaunch };
+const RELOAD_ADMISSION = Symbol.for("spider.roam.reload-admission.v1");
+const reloadState = globalThis as typeof globalThis & {
+  [RELOAD_LAUNCH]?: ManagedLaunch;
+  [RELOAD_ADMISSION]?: { root: string; pid: number; birth: string; id: string; file: string; home: Home | null };
+};
 
 export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, requestStop: StopIntent["request"] = createStopIntent().request, suppliedDeployLaunch?: string | null): AdmissionGate {
   let deployLaunch = suppliedDeployLaunch === undefined ? process.env.SPIDER_DEPLOY_LAUNCH : suppliedDeployLaunch;
@@ -537,7 +541,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     } catch { /* The pane may be stale; warnings must not interrupt admission. */ }
   };
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     const manager = ctx?.sessionManager;
     const current = session = { id: manager?.getSessionId?.() ?? "", file: manager?.getSessionFile?.() ?? "",
       interactive: ctx?.mode === "tui" && ctx.hasUI, header: manager?.getHeader?.(), shutdown: ctx?.shutdown };
@@ -546,18 +550,36 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       ++generation; sessionId = current.id; publish('blocked', null, deployAdmissionNotice(paths.globalRoot));
       if (ctx) { notify(ctx, reason()); try { ctx.shutdown?.(); } catch { /* The pane may already be closing. */ } }
     };
+    const root = paths.globalRoot;
+    const prior = reloadState[RELOAD_ADMISSION];
+    delete reloadState[RELOAD_ADMISSION];
     const begin = () => {
       const starting = start(current), ticket = generation;
       return starting.then(() => {
-        if (ctx && session === current && ticket === generation && !ordinaryWorkAllowed()) notify(ctx, reason());
+        if (session !== current || ticket !== generation) return;
+        if (!ordinaryWorkAllowed()) { if (ctx) notify(ctx, reason()); return; }
+        const birth = processStartTime(process.pid);
+        if (birth && current.id) reloadState[RELOAD_ADMISSION] = {
+          root, pid: process.pid, birth, id: current.id, file: current.file, home: admission.home,
+        };
       });
     };
     try {
-      if (deployEnrolled(paths.globalRoot)) prepareMaintenanceSync(paths.globalRoot);
-      if (!admitDeploy(paths.globalRoot, 'work')) {
-        const credential = deployLaunch; deployLaunch = undefined;
-        if (!credential) { deny(); return; }
+      if (deployEnrolled(root)) prepareMaintenanceSync(root);
+      const credential = deployLaunch; deployLaunch = undefined;
+      if (!admitDeploy(root, 'work')) {
+        if (!credential && admitDeploy(root, 'session', current.id)) return begin();
         const birth = processStartTime(process.pid);
+        if (!credential) {
+          if (event?.reason !== 'reload' || !prior || prior.root !== root || prior.pid !== process.pid ||
+              prior.birth !== birth || prior.id !== current.id || prior.file !== current.file) { deny(); return; }
+          // Reload retains the process locks. Do not reopen writers while admission is closed.
+          sessionId = current.id; sessionFile = current.file;
+          admittedLaunch = reloadLaunch; reloadLaunch = undefined;
+          reloadState[RELOAD_ADMISSION] = prior;
+          publish('ordinary', prior.home);
+          return;
+        }
         if (!birth) { deny(); return; }
         publish('pending', null);
         return bindLaunch(paths.globalRoot, current.id, credential, { pid: process.pid, birth }).then(bound => {
@@ -565,12 +587,12 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           return begin();
         }).catch(() => { deny(); });
       }
-      deployLaunch = undefined;
-      if (!admitDeploy(paths.globalRoot, 'session', current.id)) { deny(); return; }
+      if (!admitDeploy(root, 'session', current.id)) { deny(); return; }
     } catch { deny(); return; }
     return begin();
   });
   pi.on("session_shutdown", async event => {
+    if (event.reason !== "reload" || !ordinaryWorkAllowed()) delete reloadState[RELOAD_ADMISSION];
     if (event.reason === "reload" && admittedLaunch?.sessionId === sessionId) reloadState[RELOAD_LAUNCH] = admittedLaunch;
     // Revoke access before a pending admission or an incoming control request can resume.
     endSession();

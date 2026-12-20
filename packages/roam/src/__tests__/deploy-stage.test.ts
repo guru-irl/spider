@@ -230,7 +230,7 @@ it("refuses paths outside staged before executing", async () => {
 });
 
 
-function inputs(parent = process.env.SPIDER_GLOBAL_ROOT!) {
+function inputs(parent = process.env.SPIDER_GLOBAL_ROOT!, shimSource = 'export function extensionShim(bundle) { return "shim:" + bundle + "\\n"; }\n') {
   const root = mkdtempSync(join(parent, "stage-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const tgz = join(root, "package.tgz"), json = (v: unknown) => Buffer.from(JSON.stringify(v));
@@ -245,7 +245,7 @@ function inputs(parent = process.env.SPIDER_GLOBAL_ROOT!) {
   files.set("package.json", json(pkg)); files.set("npm-shrinkwrap.json", json({ ...pkg, packages }));
   files.set("dist/extension.js", Buffer.from(`// ${marker}\n// SPIDER_BUILD_COMMIT=${commit}\n`));
   files.set("dist/extension.js.ready", Buffer.from(marker)); files.set("dist/roam/cli-main.mjs", Buffer.from('"spider-box-pi-pin:1.6.0"'));
-  files.set("scripts/extension-shim.mjs", Buffer.from('export function extensionShim(bundle) { return "shim:" + bundle + "\\n"; }\n'));
+  files.set("scripts/extension-shim.mjs", Buffer.from(shimSource));
   const archive = encodePack(files); save(tgz, archive);
   const { files: _, header: __, ...release } = inspectArchive(archive);
   const src = join(root, "source"); mkdirSync(src, { mode: 0o700 });
@@ -349,12 +349,14 @@ it.each(["link", "extra", "changed"])("never calls the probe after a %s dependen
 });
 
 const run = "00000000-0000-4000-8000-000000000001";
-function local() {
-  const f = inputs(); const { root, release, index, seal } = f;
+function local(options: { shimSource?: string; runnableNode?: boolean } = {}) {
+  const f = inputs(undefined, options.shimSource); const { root, release, index, seal } = f;
   const site: Site = { ...deployFakes().site, role: "hub", root, runDir: join(root, "roam/deploy/runs") };
   const node = join(root, "node"), activeCli = join(root, "active/dist/roam/cli.mjs");
   mkdirSync(join(root, "active/dist/roam"), { recursive: true, mode: 0o700 });
-  writeFileSync(activeCli, "active", { mode: 0o600 }); writeFileSync(node, "synthetic", { mode: 0o700 });
+  writeFileSync(activeCli, "active", { mode: 0o600 });
+  const wrapper = `#!/bin/sh\nprintf invoked > '${join(root, "node-invoked")}'\nexec '${process.execPath}' "$@"\n`;
+  writeFileSync(node, options.runnableNode ? wrapper : "synthetic", { mode: 0o700 });
   const action = "e".repeat(64); mkdirSync(join(site.runDir, run, action, "in"), { recursive: true, mode: 0o700 });
   index.platforms[1].nodeSha256 = hash(readFileSync(node)); seal();
   const at = {
@@ -403,12 +405,28 @@ it("opens only manifest-pinned staged bytes for shim generation", async () => {
 });
 
 it("generates only the approved shim from the verified staged module", async () => {
-  const { site, prepare } = local(), staged = await prepare(), bundle = join(site.root, "release/dist/extension.js");
+  const { site, prepare } = local({ runnableNode: true }), staged = await prepare(), bundle = join(site.root, "release/dist/extension.js");
   const expected = Buffer.from(`shim:${bundle}\n`);
   expect(await generatePinnedShim(site, staged.worker, bundle, hash(expected))).toEqual(expected);
   await expect(generatePinnedShim(site, staged.worker, bundle, "f".repeat(64))).rejects.toThrow();
   writeFileSync(join(staged.packageDir, "scripts/extension-shim.mjs"), "changed");
   await expect(generatePinnedShim(site, staged.worker, bundle, hash(expected))).rejects.toThrow();
+});
+
+it("generates with the pinned node, an empty environment and no stdin", async () => {
+  const shimSource = `import { readFileSync } from "node:fs";
+export function extensionShim(bundle) {
+  if (process.pid === ${process.pid} || process.env.NODE_OPTIONS || process.env.SPIDER_SHIM_SECRET || readFileSync(0).length) throw Error("unsafe process");
+  return "shim:" + bundle + "\\n";
+}\n`;
+  const { site, prepare } = local({ shimSource, runnableNode: true });
+  onTestFinished(() => vi.unstubAllEnvs());
+  const staged = await prepare(), bundle = join(site.root, "release $HOME 'quotes'/dist/extension.js");
+  vi.stubEnv("NODE_OPTIONS", "--require=/nonexistent-shim-preload.cjs");
+  vi.stubEnv("SPIDER_SHIM_SECRET", "not for the generator");
+  const expected = Buffer.from(`shim:${bundle}\n`);
+  expect(await generatePinnedShim(site, staged.worker, bundle, hash(expected))).toEqual(expected);
+  expect(readFileSync(join(site.root, "node-invoked"), "utf8")).toBe("invoked");
 });
 
 it("verifies a Mac release copy containing exactly its approved read-only record", async () => {

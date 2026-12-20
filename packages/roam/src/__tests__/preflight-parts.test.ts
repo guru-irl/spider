@@ -51,7 +51,8 @@ it("releases only the complete bound set after every peer proves cleanup", async
 
 it.each(["extra", "missing", "duplicate", "swapped", "replayed", "truncated"])("holds %s parts without inspection", async kind => {
   const f = fixture();
-  if (kind === "extra") f.manifest.entries.push({ ...f.manifest.entries[0], machine: "33333333-3333-4333-8333-333333333333" });
+  const extraMachineId = "33333333-3333-4333-8333-333333333333";
+  if (kind === "extra") f.manifest.entries.push({ ...f.manifest.entries[0], machine: extraMachineId });
   if (kind === "missing") f.manifest.entries.pop();
   if (kind === "duplicate") f.manifest.entries[1] = { ...f.manifest.entries[0] };
   if (kind === "replayed") f.manifest.releaseSha256 = "c".repeat(64);

@@ -15,7 +15,7 @@ import type { CheckedFile, Completion, HomeProof, Sha } from "@spider/db-core/ro
 import type { MachineId, Scope, StoreKey } from "@spider/db-core/roam/types";
 import type { FileImpact, InventoryBundle, Manifest, ManifestPart, Resolution, UpgradePlan } from "./ledger-upgrade-contracts";
 import { confirmedFiles, confirmUpgrade, verifyHomeEvidence } from "./ledger-upgrade-check";
-import { assertPreservedCutover, coldDatabaseDigest, collectOffline, copyCommittedDatabase, cutoverDigest, cutoverFileDigest, databaseBytes, EVIDENCE_BUNDLE_LIMIT, EVIDENCE_COMPACT_BUNDLE_LIMIT, inspectBundleFile } from "./ledger-upgrade-inventory";
+import { assertPreservedCutover, coldDatabaseDigest, collectOffline, copyCommittedDatabase, cutoverDigest, cutoverFileDigest, EVIDENCE_BUNDLE_LIMIT, EVIDENCE_COMPACT_BUNDLE_LIMIT, inspectBundleFile, type RecoverySource } from "./ledger-upgrade-inventory";
 import { checkedPlan, UnsupportedResolutions, type RetiredCopy } from "./ledger-upgrade-replay";
 import { readLocalRoamIdentity } from "./local-identity";
 
@@ -237,7 +237,7 @@ function coldVersion(path: string): number {
   } finally { closeSync(fd); }
 }
 
-function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 | 2 = 1): Buffer | undefined {
+function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 | 2 = 1): string | undefined {
   const directory = join(file.globalRoot, "roam", "backups"), { inventory } = file;
   const prefix = `${inventory.scope}-${createHash("sha256").update(inventory.file.path).digest("hex")}-v${inventory.version}`;
   if (realpathSync(directory) !== directory) throw new Error("Unsafe backup directory");
@@ -250,14 +250,12 @@ function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 |
     if (backup.kind !== "present" || backup.inventory.file.sha256 !== sha ||
         logicalInventory(backup.inventory) !== logicalInventory(inventory)) continue;
     if (!cutover) return undefined;
-    const bytes = databaseBytes(path);
-    if (inventory.storeKey && createHash("sha256").update(bytes).digest("hex") === sha &&
-        cutoverDigest(bytes, inventory.storeKey) === cutover) return bytes;
+    if (inventory.storeKey && cutoverFileDigest(path, inventory.storeKey) === cutover && coldDatabaseDigest(path) === sha) return path;
   }
   throw new Error("Missing or changed confirmed backup");
 }
 
-function verifyRetainedTarget(db: Db, file: CheckedFile, backup: Buffer, current: Buffer | string | Db["raw"]): void {
+function verifyRetainedTarget(db: Db, file: CheckedFile, backup: string, current: Buffer | string | Db["raw"], backupHash: Sha): void {
   const layout = validateRoamLayout(db, file.inventory.scope, "inspect"), key = file.inventory.storeKey;
   if (!layout.captureSafe || layout.needsWrite || layout.triggerDrift.length || !key || storeScope(key) !== file.inventory.scope) {
     throw new Error("Changed committed cutover layout");
@@ -271,7 +269,7 @@ function verifyRetainedTarget(db: Db, file: CheckedFile, backup: Buffer, current
   if (proofs.some(proof => !allowed.has(proof.k))) throw new Error("Unexpected committed cutover proof");
   const repoProof = proofs.find(proof => proof.k === canonicalScopedJson(["home-readback"]));
   if (repoProof && repoProof.proof !== canonicalScopedJson({ version: 1,
-    backup: createHash("sha256").update(backup).digest("hex"), homes: file.homes })) throw new Error("Changed repository readback");
+    backup: backupHash, homes: file.homes })) throw new Error("Changed repository readback");
   const ack = readAck(db, key as StoreKey, file.machine);
   if (ack && (ack.manifest !== file.manifest || ack.generation !== file.generation || ack.receiver.instance !== file.inventory.file.instance ||
       ack.entries.length !== file.roots.length || ack.entries.some(entry => {
@@ -290,8 +288,20 @@ function verifyRetainedTarget(db: Db, file: CheckedFile, backup: Buffer, current
   assertPreservedCutover(backup, current, windows, checkedConversationGeneration(file));
 }
 
+// Only the private copy is opened by SQLite. Recheck the cold source after use.
+function withBackupSnapshot<T>(path: string, sha256: Sha, read: (copy: string) => T): T {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "spider-backup-")));
+  try {
+    const copy = join(directory, "backup.db"), snapshot = copyCommittedDatabase(path, copy);
+    if (snapshot.sha256 !== sha256) throw new Error("Confirmed backup changed");
+    const result = read(copy);
+    if (coldDatabaseDigest(path) !== sha256) throw new Error("Confirmed backup changed");
+    return result;
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
 /** Never let SQLite open a cold WAL source merely to inspect a possible retry. */
-function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false, cutover?: string, format: 1 | 2 = 1): { homes: HomeProof[]; backupBytes?: Buffer } {
+function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false, cutover?: string, format: 1 | 2 = 1): { homes: HomeProof[]; backup?: { path: string; sha256: Sha } } {
   const path = file.inventory.file.path;
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "spider-upgrade-")));
   try {
@@ -307,10 +317,13 @@ function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = fa
     const db = openDbReadOnly(copy);
     if (!db) throw new Error("Missing private upgrade snapshot");
     const homes: HomeProof[] = [];
-    let backupBytes: Buffer | undefined;
+    let backup: { path: string; sha256: Sha } | undefined;
     try {
-      backupBytes = verifyBackup(file, committedUpgrade(db, file, hub), cutover, format);
-      if (backupBytes) verifyRetainedTarget(db, file, backupBytes, copy);
+      const sha256 = committedUpgrade(db, file, hub), backupPath = verifyBackup(file, sha256, cutover, format);
+      if (backupPath) {
+        withBackupSnapshot(backupPath, sha256, backupCopy => verifyRetainedTarget(db, file, backupCopy, copy, sha256));
+        backup = { path: backupPath, sha256 };
+      }
       if (exportHomes) for (const cut of file.roots) {
         if (cut.kind !== "home") continue;
         const root = readRoot(db, cut.project, cut.root), { through: _, digest: _digest, ...pin } = cut.home;
@@ -324,7 +337,7 @@ function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = fa
       }
     } finally { db.close(); }
     if (coldVersion(path) !== 15 || backupSha(path) !== snapshot.sha256) throw new Error("Completed file changed");
-    return { homes, backupBytes };
+    return { homes, backup };
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
@@ -373,9 +386,9 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
     for (const file of complete) {
       const digest = targets.get(file.inventory.file.path), db = handles.get(file)!;
       if (digest) {
-        const backup = verifyBackup(file, committedUpgrade(db, file, binding.hub), digest, format);
+        const sha256 = committedUpgrade(db, file, binding.hub), backup = verifyBackup(file, sha256, digest, format);
         if (!backup) throw new Error("Missing cutover backup");
-        verifyRetainedTarget(db, file, backup, db.raw);
+        withBackupSnapshot(backup, sha256, copy => verifyRetainedTarget(db, file, copy, db.raw, sha256));
       }
     }
   };
@@ -384,7 +397,7 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
       const inventory = copy.source.inventory!;
       assertInventoryTransaction(db, inventory, copy.machine, { evidenceBudget: true });
       if (backupSha(inventory.file.path) !== inventory.file.sha256 ||
-          cutoverDigest(db.raw.serialize(), inventory.storeKey!) !== copy.source.cutoverDigest) {
+          cutoverDigest(db.raw, inventory.storeKey!) !== copy.source.cutoverDigest) {
         throw new Error("Retired source changed under its fence");
       }
     }
@@ -596,7 +609,7 @@ function compareSources(local: ManifestPart, current: ManifestPart, recovered: R
 
 /** Repeat the origin collection; a hash cannot prove omitted rows by itself. */
 export function verifyCollectedSources(local: ManifestPart, scratchRoot: string,
-  recovery: ReadonlyMap<string, { inventory: LegacyInventory; bytes: Buffer }> = new Map(), strictContext = false): void {
+  recovery: ReadonlyMap<string, RecoverySource> = new Map(), strictContext = false): void {
   const current = collectOffline(local.sources, { cohort: local.cohort, scratchRoot, recovery, format: local.version });
   compareSources(local, current, new Set(recovery.keys()), strictContext);
 }
@@ -614,7 +627,7 @@ function preflightPlan(path: string, manifest: Manifest, cohort: string, confirm
   }
   const localFiles = checked.filter(file => file.machine === local.machine);
   const localContext = context.filter(copy => copy.machine === local.machine);
-  const recovery = new Map<string, { inventory: LegacyInventory; bytes: Buffer }>();
+  const recovery = new Map<string, RecoverySource>();
   for (const copy of localContext) {
     if (coldVersion(copy.target.path) !== 15) continue;
     const source = copy.source.inventory!, file = localFiles.find(item => item.inventory.file.path === copy.target.path);
@@ -625,9 +638,9 @@ function preflightPlan(path: string, manifest: Manifest, cohort: string, confirm
         cutoverFileDigest(source.file.path, source.storeKey) !== copy.source.cutoverDigest) {
       throw new Error("Retired source changed before recovery");
     }
-    const { backupBytes } = verifyCommittedFile(file, plan.hub, false, copy.source.cutoverDigest, local.version);
-    if (!backupBytes) throw new Error("Missing verified cutover backup");
-    recovery.set(copy.target.path, { inventory: file.inventory, bytes: backupBytes });
+    const { backup } = verifyCommittedFile(file, plan.hub, false, copy.source.cutoverDigest, local.version);
+    if (!backup) throw new Error("Missing verified cutover backup");
+    recovery.set(copy.target.path, { inventory: file.inventory, ...backup });
   }
   // Recollect everything; only completed targets with verified v14 backups are
   // replayed as their original inputs. Their live bytes are rechecked as well.

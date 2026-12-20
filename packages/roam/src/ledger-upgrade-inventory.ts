@@ -2,6 +2,7 @@ import { isBoxParticipant, pendingMoveHolds, readDepartures } from "./ledger-upg
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { CONVERSATIONS_SCHEMA, openSqliteRaw, type Db } from "@spider/db-core";
 import { isRoamUuid, parseJournalJson, parseRoamJson } from "@spider/db-core/roam/codec";
@@ -298,8 +299,6 @@ function journalSnapshot(snapshot: DatabaseSnapshot, locationIds: string[], limi
     const names = (db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[]).map(row => row.name);
     if (names.length > ENTRY_LIMIT || names.some(name => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name))) throw new Error("Invalid journal table names");
     const compact = new Set(["roam_operations", "roam_operation_actions"]);
-    // Unchanged tables must fit before any row is transferred.
-    estimateEvidenceTables(db, names.filter(name => !compact.has(name)), limit);
     const tables: Tables = {}, issues: Issue[] = [], reported = new Set<string>();
     const projection: JournalProjection = { kind: "moves-v1", operations: { total: 0, omittedComplete: 0 },
       actions: { total: 0, omitted: 0 }, locationIds, mentioned: [] };
@@ -309,6 +308,7 @@ function journalSnapshot(snapshot: DatabaseSnapshot, locationIds: string[], limi
       size += bytes;
       if (!Number.isSafeInteger(size) || size > limit) throw new Error("Evidence table size exceeds limit");
     };
+    let minimumRetained = 0;
     const scanned = names.map(name => {
       const columns = (db.prepare(`PRAGMA table_info("${name}")`).all() as { name: string }[]).map(column => column.name);
       if (!columns.length || new Set(columns).size !== columns.length) throw new Error("Invalid journal columns");
@@ -318,6 +318,18 @@ function journalSnapshot(snapshot: DatabaseSnapshot, locationIds: string[], limi
       const bytes = quoted.map(column => `coalesce(length(CAST(${column} AS BLOB)),0)`).join("+");
       if (db.prepare(`SELECT 1 FROM "${name}" WHERE (${bytes}) > ? LIMIT 1`).get(8 * 1024 * 1024)) {
         throw new Error("Evidence row size exceeds limit");
+      }
+      if (!compact.has(name)) {
+        // Preflight an encoded-byte lower bound on the same snapshot. Text
+        // uses SQLite's JSON escaping; numbers use one byte so formatting
+        // differences cannot create a false hold. Exact bytes are charged
+        // below before each row is retained.
+        const keys = 2 + Math.max(0, columns.length - 1) + columns.reduce((n, column) => n + Buffer.byteLength(JSON.stringify(column)) + 1, 0);
+        const cells = quoted.map(column => `CASE typeof(${column}) WHEN 'blob' THEN 17 + 4 * ((length(${column}) + 2) / 3)
+          WHEN 'integer' THEN 1 WHEN 'real' THEN 1 ELSE length(CAST(json_quote(${column}) AS BLOB)) END`).join("+");
+        const total = (db.prepare(`SELECT total(${keys}+${cells}) AS n FROM "${name}"`).get() as { n: number }).n;
+        minimumRetained += total;
+        if (!Number.isSafeInteger(minimumRetained) || minimumRetained > limit) throw new Error("Evidence table size exceeds limit");
       }
       charge(Buffer.byteLength(canonicalScopedJson({ [name]: { columns, rows: [] } })) + 1);
       return { name, columns, count };
@@ -362,8 +374,11 @@ function journalSnapshot(snapshot: DatabaseSnapshot, locationIds: string[], limi
 // The normal inventory intentionally projects only migration-relevant tables.
 // A retired-copy proof also needs to account for every other table without
 // retaining their contents. The input is a verified private snapshot.
-export function cutoverDigest(snapshot: Buffer | DatabaseSnapshot, key: string): string {
-  const db = Buffer.isBuffer(snapshot) ? openMemorySnapshot(snapshot) : openSnapshot(snapshot);
+export function cutoverDigest(snapshot: Buffer | DatabaseSnapshot | Database.Database, key: string): string {
+  let db: Database.Database, owned = true;
+  if (Buffer.isBuffer(snapshot)) db = openMemorySnapshot(snapshot);
+  else if ("prepare" in snapshot) { db = snapshot; owned = false; }
+  else db = openSnapshot(snapshot);
   const digest = createHash("sha256").update("spider-cutover-content-v1\n");
   try {
     const schema = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Record<string, unknown>[];
@@ -416,11 +431,17 @@ export function cutoverDigest(snapshot: Buffer | DatabaseSnapshot, key: string):
       digest.update(`${canonicalScopedJson({ count })}\n`);
     }
     return digest.digest("hex");
-  } finally { db.close(); }
+  } finally { if (owned) db.close(); }
 }
 /** Inspect a cold backup using the collector's bounded, sidecar-free reader. */
 export function cutoverFileDigest(path: string, key: string): string {
-  return cutoverDigest(databaseBytes(path), key);
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "spider-cutover-")));
+  try {
+    const snapshot = copyDatabase(path, join(directory, "backup.db"));
+    const digest = cutoverDigest(snapshot, key);
+    if (copyDatabase(path).sha256 !== snapshot.sha256) throw new Error("Changed cutover source");
+    return digest;
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
 const retiredTodoTables = new Set(["todos", "todos_fts", "todos_fts_config", "todos_fts_content", "todos_fts_data", "todos_fts_docsize", "todos_fts_idx"]);
@@ -464,9 +485,10 @@ function retainedTableDigest(db: Database.Database, name: string, projection: re
 }
 
 /** Compare a committed v15 target to its verified v14 backup, not to a self-reported target digest. */
-export function assertPreservedCutover(backup: Buffer, current: Buffer | string | Database.Database, windows: readonly { after: number; ids: readonly string[] }[],
+export function assertPreservedCutover(backup: Buffer | string, current: Buffer | string | Database.Database, windows: readonly { after: number; ids: readonly string[] }[],
   conversationGeneration: string): void {
-  const old = openMemorySnapshot(backup);
+  // A string names an exclusive private snapshot, never the source backup.
+  const old = typeof backup === "string" ? openSnapshot({ file: backup, sha256: "", size: 0 }) : openMemorySnapshot(backup);
   let live: Database.Database;
   try { live = typeof current === "string" ? openSqliteRaw(current, { readonly: true, fileMustExist: true }) :
     Buffer.isBuffer(current) ? openMemorySnapshot(current) : current; }
@@ -794,7 +816,7 @@ function sqliteWrapper(snapshot: DatabaseSnapshot, path: string): Db {
     pragma: sql => raw.pragma(sql, { simple: true }), loadVec: readonly, withRetry: fn => fn(), close: () => raw.close() };
 }
 
-type RecoverySource = { inventory: LegacyInventory; bytes: Buffer };
+export type RecoverySource = { inventory: LegacyInventory; path: string; sha256: string };
 
 type CollectOptions = { cohort: string; scratchRoot: string; transcriptLimit?: number;
   recovery?: ReadonlyMap<string, RecoverySource>; format?: 1 | 2 };
@@ -827,7 +849,9 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
     let snapshot: DatabaseSnapshot;
     if (restored) {
       recoveredBytes.set(path, copyDatabase(path).sha256);
-      snapshot = { bytes: restored.bytes, sha256: hash(restored.bytes), size: restored.bytes.length };
+      if (!snapshotDir) throw new Error("Recovered source needs private scratch");
+      snapshot = copyDatabase(restored.path, join(snapshotDir, `${snapshotSequence++}.db`), true);
+      if (snapshot.sha256 !== restored.sha256) throw new Error("Changed recovered backup");
     } else {
       snapshot = snapshotDir ? copyDatabase(path, join(snapshotDir, `${snapshotSequence++}.db`)) : (() => {
         const bytes = databaseBytes(path, CATALOG_LIMIT); return { bytes, sha256: hash(bytes), size: bytes.length };
@@ -1208,8 +1232,9 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
       const locationIds = [...new Set((catalog?.tables.roam_locations?.rows ?? [])
         .filter(row => text(row.session_id) && row.file != null).map(row => row.session_id as string))].sort(order);
       if (locationIds.length > ENTRY_LIMIT) throw new Error("Evidence journal location scope exceeds limit");
-      const captured = journalSnapshot(snapshot, locationIds, EVIDENCE_PART_LIMIT - evidenceBytes, journalPath);
-      evidenceBytes += captured.size;
+      // Compact journal rows have their own budget; the final canonical part
+      // is checked separately, without charging project estimates a second time.
+      const captured = journalSnapshot(snapshot, locationIds, EVIDENCE_PART_LIMIT, journalPath);
       journal = { path: journalPath, sha256: snapshot.sha256, tables: captured.tables, projection: captured.projection };
       errors.push(...captured.issues);
     } else {

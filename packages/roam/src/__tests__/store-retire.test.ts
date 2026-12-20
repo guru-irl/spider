@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import fs, { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -37,6 +37,8 @@ function fixture(kind: "absent-registration" | "stub-store" = "absent-registrati
   renameSync(join(global.root, "store.db"), join(global.root, "spider.db"));
   const expectFile = join(global.root, "expect.json");
   writeFileSync(expectFile, canonicalJson([entry]), { mode: 0o600 });
+  const protectFile = join(global.root, "default-protect.txt");
+  writeFileSync(protectFile, "", { mode: 0o600 });
   const catalog = join(global.root, "spider.db");
   const edit = (sql: string, ...args: unknown[]) => {
     const db = openSqliteRaw(catalog, { fileMustExist: true });
@@ -46,13 +48,13 @@ function fixture(kind: "absent-registration" | "stub-store" = "absent-registrati
     const db = openSqliteRaw(catalog, { fileMustExist: true });
     try { return db.prepare(sql).all(...args); } finally { db.close(); }
   };
-  return { root: global.root, anchor, project, dbPath, expectFile, entry, edit, rows };
+  return { root: global.root, anchor, project, dbPath, expectFile, protectFile, entry, edit, rows };
 }
 
 it("previews an absent project without changing the catalog", async () => {
   const f = fixture(), catalog = join(f.root, "spider.db");
   const before = readFileSync(catalog);
-  const plan = await retireStores({ root: f.root, expectFile: f.expectFile });
+  const plan = await retireStores({ root: f.root, expectFile: f.expectFile, protectFile: f.protectFile });
   expect(plan.digest).toMatch(/^[a-f0-9]{64}$/);
   expect(plan.entries).toHaveLength(1);
   expect(readFileSync(catalog)).toEqual(before);
@@ -81,6 +83,58 @@ it("refuses the whole set when a path is protected", async () => {
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
 });
 
+it("refuses retirement without an explicit protect file", async () => {
+  const f = fixture();
+  // @ts-expect-error Exercise an untyped caller that omits the required file.
+  await expect(retireStores({ root: f.root, expectFile: f.expectFile })).rejects.toThrow("protect-required");
+});
+
+it("protects canonical targets named through symlinks", async () => {
+  const f = fixture(), alias = join(f.root, "alias"), protectFile = join(f.root, "protect-alias.txt");
+  symlinkSync(f.anchor, alias);
+  writeFileSync(protectFile, `${join(alias, "deleted")}\n`, { mode: 0o600 });
+  await expect(retireStores({ ...f, protectFile })).rejects.toThrow("protected-path");
+});
+
+function caseInsensitiveAnchor(anchor: string): void {
+  const original = fs.lstatSync, alternate = join(dirname(anchor), "Anchor");
+  // Model only the case probe; all other path operations use the real filesystem.
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) =>
+    original(name === alternate ? anchor : name, options as never)) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+}
+
+it("protects case variants on a case-insensitive volume", async () => {
+  const f = fixture(), protectFile = join(f.root, "protect-case.txt");
+  caseInsensitiveAnchor(f.anchor);
+  writeFileSync(protectFile, `${join(f.anchor, "DELETED")}\n`, { mode: 0o600 });
+  await expect(retireStores({ ...f, protectFile })).rejects.toThrow("protected-path");
+});
+
+it("keeps distinct names separate on a case-sensitive volume", async () => {
+  const f = fixture(), protectFile = join(f.root, "protect-sensitive.txt"), original = fs.lstatSync, alternate = join(f.root, "Anchor");
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) => {
+    if (name === alternate) throw Object.assign(Error("not found"), { code: "ENOENT" });
+    return original(name, options as never);
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  writeFileSync(protectFile, `${join(f.anchor, "DELETED")}\n`, { mode: 0o600 });
+  await expect(retireStores({ ...f, protectFile })).resolves.toMatchObject({ entries: [f.entry] });
+});
+
+it("protects canonically equivalent Unicode names on a case-insensitive volume", async () => {
+  const f = fixture(), project = join(f.anchor, "e\u0301xample"), dbPath = join(project, ".spider", "project.db");
+  caseInsensitiveAnchor(f.anchor);
+  f.edit("UPDATE projects SET project_key=?,real_path=?,db_path=? WHERE project_key=?", project, project, dbPath, f.project);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, projectKey: project, realPath: project, dbPath, rowDigest: createHash("sha256").update(canonicalJson(row)).digest("hex") }]), { mode: 0o600 });
+  const protectFile = join(f.root, "protect-unicode.txt");
+  writeFileSync(protectFile, `${join(f.anchor, "ÉXAMPLE")}\n`, { mode: 0o600 });
+  await expect(retireStores({ ...f, protectFile })).rejects.toThrow("protected-path");
+});
+
 it("refuses a changed row or an incorrect plan digest at confirmation", async () => {
   const f = fixture(), preview = await retireStores(f);
   await setAdmission(f.root, run, "closed");
@@ -98,6 +152,67 @@ it("requires closed enrolled admission before confirmation", async () => {
   const result = await retireStores({ ...f, confirm: preview.digest });
   expect(result.audit).toBeTruthy();
   expect(f.rows("SELECT project_key FROM projects")).toEqual([]);
+});
+
+it.each(["services", "roster", "normal"] as const)("refuses enrolled admission mode %s", async mode => {
+  const f = fixture(), preview = await retireStores(f);
+  await setAdmission(f.root, run, mode);
+  await expect(retireStores({ ...f, confirm: preview.digest })).rejects.toThrow("admission-not-closed");
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+
+it("rechecks admission inside the write transaction", async () => {
+  const f = fixture(), preview = await retireStores(f), catalog = join(f.root, "spider.db");
+  await setAdmission(f.root, run, "closed");
+  const state = join(f.root, "roam", "deploy-admission.json"), original = fs.lstatSync;
+  let calls = 0, changed = false;
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) => {
+    const result = original(name, options as never);
+    if (name === catalog && ++calls === 5) {
+      const admission = JSON.parse(readFileSync(state, "utf8"));
+      const next = `${state}.next`;
+      writeFileSync(next, JSON.stringify({ ...admission, mode: "services" }), { mode: 0o600 });
+      renameSync(next, state);
+      changed = true;
+    }
+    return result;
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(retireStores({ ...f, confirm: preview.digest })).rejects.toThrow("admission-changed");
+  expect(changed).toBe(true);
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+
+it("refuses an expect file reached through a symlinked directory", async () => {
+  const f = fixture(), alias = join(f.root, "input-alias");
+  symlinkSync(f.root, alias);
+  await expect(retireStores({ ...f, expectFile: join(alias, "expect.json") })).rejects.toThrow("input-invalid");
+});
+
+it("refuses an expect file readable by other users", async () => {
+  const f = fixture();
+  chmodSync(f.expectFile, 0o644);
+  await expect(retireStores(f)).rejects.toThrow("input-unsafe");
+});
+
+it("refuses a writable absence-proof ancestor", async () => {
+  const f = fixture(); chmodSync(f.anchor, 0o777);
+  await expect(retireStores(f)).rejects.toThrow("ancestor-unsafe");
+});
+
+it("refuses a writable stub project directory", async () => {
+  const f = fixture("stub-store"); chmodSync(f.project, 0o777);
+  await expect(retireStores(f)).rejects.toThrow("stub-directory-unsafe");
+});
+
+it("refuses a stub project reached through a symlink", async () => {
+  const f = fixture("stub-store"), alias = join(f.root, "stub-alias"), aliasDb = join(alias, ".spider", "project.db");
+  symlinkSync(f.project, alias);
+  f.edit("UPDATE projects SET project_key=?,real_path=?,db_path=? WHERE project_key=?", alias, alias, aliasDb, f.project);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", alias)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, projectKey: alias, realPath: alias, dbPath: aliasDb, rowDigest: createHash("sha256").update(canonicalJson(row)).digest("hex") }]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("stub-directory-unsafe");
 });
 
 it("retires an empty stub without removing the file or rediscovering it", async () => {
@@ -166,6 +281,44 @@ it.each([
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
 });
 
+it.each(["runs", "run_events", "events", "decisions", "content", "roam_sessions", "sessions", "todos", "embed_queue", "unknown_data"])("refuses every row in stub table %s and names it", async name => {
+  const f = fixture("stub-store");
+  const db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try {
+    if (name === "sessions") db.exec("INSERT INTO sessions VALUES ('s')");
+    else if (name === "todos") db.exec("INSERT INTO todos VALUES (1,1)");
+    else db.exec(`CREATE TABLE "${name}" (id INTEGER); INSERT INTO "${name}" VALUES (1)`);
+  } finally { db.close(); }
+  await expect(retireStores(f)).rejects.toThrow(`stub-not-empty:${name}`);
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+
+it("names a populated user table whose name contains spaces", async () => {
+  const f = fixture("stub-store"), db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec('CREATE TABLE "odd table"(id INTEGER); INSERT INTO "odd table" VALUES (1)'); } finally { db.close(); }
+  await expect(retireStores(f)).rejects.toThrow("stub-not-empty:odd table");
+});
+
+it("permits metadata and empty known FTS indexes with their SQLite housekeeping rows", async () => {
+  const f = fixture("stub-store"), db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try {
+    db.exec("CREATE TABLE roam_meta(id INTEGER PRIMARY KEY, store_key TEXT); INSERT INTO roam_meta VALUES (1,'worktree:fixture:empty'); CREATE TABLE content(id INTEGER); CREATE VIRTUAL TABLE content_fts USING fts5(body); CREATE VIRTUAL TABLE sessions_fts USING fts5(body); CREATE VIRTUAL TABLE todos_fts USING fts5(body)");
+  } finally { db.close(); }
+  expect((await retireStores(f)).entries).toHaveLength(1);
+});
+
+it("refuses a populated FTS table even when its ordinary base table is empty", async () => {
+  const f = fixture("stub-store"), db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec("CREATE VIRTUAL TABLE sessions_fts USING fts5(body); INSERT INTO sessions_fts(body) VALUES ('retained')"); } finally { db.close(); }
+  await expect(retireStores(f)).rejects.toThrow("stub-not-empty:sessions_fts");
+});
+
+it("does not exempt an ordinary table named like an FTS shadow", async () => {
+  const f = fixture("stub-store"), db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec("CREATE TABLE sessions_fts_data(id INTEGER); INSERT INTO sessions_fts_data VALUES (1)"); } finally { db.close(); }
+  await expect(retireStores(f)).rejects.toThrow("stub-not-empty:sessions_fts_data");
+});
+
 it("retires the selected linked rows but preserves unrelated links", async () => {
   const f = fixture();
   const work = "worktree:fixture:workspace", repo = "repo:fixture";
@@ -194,16 +347,19 @@ it("syncs a full audit while the deletion is still uncommitted", async () => {
   const f = fixture(), preview = await retireStores(f);
   await setAdmission(f.root, run, "closed");
   const auditDir = join(f.root, "roam", "store-retire-audit"), original = fs.fsyncSync;
-  let observed = false;
+  const observed = new Set<string>();
   vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
     if (existsSync(auditDir)) {
+      const descriptor = fs.fstatSync(fd), directory = statSync(auditDir);
       for (const name of readdirSync(auditDir)) {
-        const bytes = readFileSync(join(auditDir, name), "utf8");
+        const file = join(auditDir, name), fileStat = statSync(file), bytes = readFileSync(file, "utf8");
         if (!bytes) continue;
-        const audit = JSON.parse(bytes);
-        expect(JSON.stringify(audit)).toContain(f.project);
+        const which = descriptor.dev === fileStat.dev && descriptor.ino === fileStat.ino ? "file" :
+          descriptor.dev === directory.dev && descriptor.ino === directory.ino ? "directory" : null;
+        if (!which) continue;
+        expect(JSON.stringify(JSON.parse(bytes))).toContain(f.project);
         expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
-        observed = true;
+        observed.add(which);
       }
     }
     original(fd);
@@ -211,7 +367,7 @@ it("syncs a full audit while the deletion is still uncommitted", async () => {
   syncBuiltinESMExports();
   onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
   const result = await retireStores({ ...f, confirm: preview.digest });
-  expect(observed).toBe(true);
+  expect([...observed].sort()).toEqual(["directory", "file"]);
   expect(result.audit).toBeTruthy();
   expect(f.rows("SELECT project_key FROM projects")).toEqual([]);
 });
@@ -263,6 +419,27 @@ it("rolls back if the audit bytes change in place during sync", async () => {
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
 });
 
+it("marks the audit rolled-back when confirmation fails after audit creation", async () => {
+  const f = fixture(), preview = await retireStores(f);
+  await setAdmission(f.root, run, "closed");
+  const auditDir = join(f.root, "roam", "store-retire-audit"), original = fs.fsyncSync;
+  let failed = false;
+  vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    if (!failed && existsSync(auditDir) && readdirSync(auditDir).length) { failed = true; throw Error("fixture-sync-failed"); }
+    original(fd);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(retireStores({ ...f, confirm: preview.digest })).rejects.toThrow("fixture-sync-failed");
+  const marker = readdirSync(auditDir).find(name => name.endsWith(".rolled-back.json"));
+  expect(marker).toBeDefined();
+  const record = JSON.parse(readFileSync(join(auditDir, marker!), "utf8"));
+  expect(record.state).toBe("rolled-back");
+  expect(record.digest).toBe(preview.digest);
+  expect(record.prepared).toBe(join(auditDir, marker!.replace(/\.rolled-back\.json$/, ".json")));
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+
 it("rolls back every deletion if the audit cannot be synced", async () => {
   const f = fixture(), second = join(f.anchor, "second"), secondDb = join(second, ".spider", "project.db");
   f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)", second, second, secondDb);
@@ -279,7 +456,7 @@ it("rolls back every deletion if the audit cannot be synced", async () => {
   });
   syncBuiltinESMExports();
   onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
-  await expect(retireStores({ ...f, confirm: preview.digest })).rejects.toThrow("fixture-audit-fsync");
+  await expect(retireStores({ ...f, confirm: preview.digest })).rejects.toThrow("rollback-audit-failed");
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(2);
 });
 
@@ -320,6 +497,91 @@ it("removes a missing registration from real collector discovery", async () => {
   expect(after.errors.filter(error => error.code === "unverified-session-binding")).toEqual([]);
 });
 
+it("refuses a location referencing a stub's own store key without a link", async () => {
+  const f = fixture("stub-store");
+  const db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec("CREATE TABLE roam_meta(id INTEGER PRIMARY KEY, store_key TEXT); INSERT INTO roam_meta VALUES (1,'worktree:stub:ws')"); } finally { db.close(); }
+  f.edit("INSERT INTO roam_locations(session_id,stores_json) VALUES (?,?)", "s", JSON.stringify(["worktree:stub:ws"]));
+  await expect(retireStores(f)).rejects.toThrow("location-reference");
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+
+it("refuses an elsewhere workspace map sharing a link key before collector rediscovery", async () => {
+  const f = fixture(), key = "worktree:fixture:workspace", elsewhere = join(f.root, "elsewhere");
+  mkdirSync(join(f.root, "roam", "stores"), { recursive: true });
+  f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", key, f.dbPath, "native", machine, run, "1", "11");
+  f.edit("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)", "fixture", "workspace", elsewhere);
+  const scratch = mkdtempSync(join(dirname(f.root), "collector-"));
+  onTestFinished(() => rmSync(scratch, { recursive: true, force: true }));
+  const sources = { version: 1 as const, machine, globalRoot: f.root, projects: [], repos: [], transcriptRoots: [], additional: [] };
+  const collect = () => collectOffline(sources, { cohort: "fixture", scratchRoot: scratch, format: 2 });
+  const missing = () => collect().files.filter(file => file.errors.some(error => error.code === "missing")).map(file => file.path);
+  const before = missing();
+  expect(before).not.toContain(join(elsewhere, ".spider", "project.db"));
+  await expect(retireStores(f)).rejects.toThrow("shared-map");
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+  f.edit("DELETE FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?", "fixture", "workspace");
+  const preview = await retireStores(f);
+  await setAdmission(f.root, run, "closed");
+  await retireStores({ ...f, confirm: preview.digest });
+  expect(missing().filter(path => !before.includes(path))).toEqual([]);
+});
+
+it("refuses catalog triggers on rows selected for deletion", async () => {
+  const f = fixture();
+  f.edit("CREATE TRIGGER project_delete AFTER DELETE ON projects BEGIN SELECT 1; END");
+  await expect(retireStores(f)).rejects.toThrow("catalog-trigger-unsafe");
+});
+
+it("refuses another registration sharing a selected path", async () => {
+  const f = fixture(), other = join(f.anchor, "other");
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)", other, f.project, join(other, ".spider", "project.db"));
+  await expect(retireStores(f)).rejects.toThrow("shared-registration");
+});
+
+it("refuses a nested registration", async () => {
+  const f = fixture(), nested = join(f.project, "nested");
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)", nested, nested, join(nested, ".spider", "project.db"));
+  await expect(retireStores(f)).rejects.toThrow("nested-registration-reference");
+});
+
+it("refuses a surviving registration whose shared git root is retired", async () => {
+  const f = fixture(), other = join(f.anchor, "other");
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)", other, other, join(other, ".spider", "project.db"), join(f.project, ".git"));
+  await expect(retireStores(f)).rejects.toThrow("shared-repo-root");
+});
+
+it("refuses an unaccounted derived repository outside the retired project", async () => {
+  const f = fixture();
+  f.edit("UPDATE projects SET git_common_dir=? WHERE project_key=?", join(f.root, "external-git"), f.project);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", f.project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, rowDigest: createHash("sha256").update(canonicalJson(row)).digest("hex") }]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("repo-registration-unaccounted");
+});
+
+it("refuses a surviving folder sharing the selected link", async () => {
+  const f = fixture(), work = "worktree:fixture:workspace", repo = "repo:fixture";
+  f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", work, f.dbPath, "native", machine, run, "1", "11");
+  f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", repo, join(f.root, "other.db"), "native", machine, run, "1", "12");
+  f.edit("INSERT INTO roam_folder_associations VALUES (?,?,?,?,?,?)", join(f.root, "elsewhere"), "1", "11", null, work, repo);
+  await expect(retireStores(f)).rejects.toThrow("shared-link");
+});
+
+it("refuses a surviving repo map sharing a retired link key", async () => {
+  const f = fixture();
+  f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", "repo:fixture", f.dbPath, "native", machine, run, "1", "11");
+  f.edit("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)", "fixture", join(f.root, "elsewhere"));
+  await expect(retireStores(f)).rejects.toThrow("shared-map");
+});
+
+it("refuses a surviving redirect sharing an alias for the retired store", async () => {
+  const f = fixture(), key = "worktree:fixture:alias";
+  for (const target of [f.dbPath, join(f.root, "elsewhere.db")]) {
+    f.edit("INSERT INTO roam_cursors VALUES (?,?,0)", "", `spider-local:mapping-redirect:${JSON.stringify([key, target])}`);
+  }
+  await expect(retireStores(f)).rejects.toThrow("redirect-ambiguous");
+});
+
 it("refuses a nested workspace mapping that still references the removed root", async () => {
   const f = fixture();
   f.edit("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)", "repo", "other", join(f.project, "nested"));
@@ -347,10 +609,10 @@ it("binds a preview to the actual catalog, not just equivalent rows", async () =
   const first = fixture(), second = fixture();
   copyFileSync(join(first.root, "spider.db"), join(second.root, "spider.db"));
   const a = await retireStores(first);
-  const b = await retireStores({ root: second.root, expectFile: first.expectFile });
+  const b = await retireStores({ root: second.root, expectFile: first.expectFile, protectFile: first.protectFile });
   expect(b.digest).not.toBe(a.digest);
   await setAdmission(second.root, run, "closed");
-  await expect(retireStores({ root: second.root, expectFile: first.expectFile, confirm: a.digest })).rejects.toThrow();
+  await expect(retireStores({ root: second.root, expectFile: first.expectFile, protectFile: first.protectFile, confirm: a.digest })).rejects.toThrow();
   expect(second.rows("SELECT project_key FROM projects")).toHaveLength(1);
 });
 
@@ -503,6 +765,138 @@ it("refuses the whole selected set if any member is protected", async () => {
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(2);
 });
 
+it("writes a private digest-bound plan and prints bounded summaries", async () => {
+  const f = fixture(), protectFile = join(f.root, "protect.txt"), outFile = join(f.root, "plan.json");
+  writeFileSync(protectFile, "", { mode: 0o600 });
+  const prior = process.env.SPIDER_GLOBAL_ROOT;
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
+  let out = "", err = "";
+  const io = { out: (s: string) => { out += s; }, err: (s: string) => { err += s; } };
+  const args = ["roam", "stores", "retire", "--expect", f.expectFile, "--protect", protectFile];
+  expect(await main(args, io)).toBe(2);
+  expect(await main([...args, "--out", outFile], io)).toBe(0);
+  const summary = JSON.parse(out);
+  expect(Object.keys(summary).sort()).toEqual(["counts", "digest", "out", "reason"]);
+  expect(summary.reason).toBeNull();
+  expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048);
+  expect(out).not.toContain(f.project);
+  expect(summary.out).toBe(outFile);
+  expect(summary.counts.entries).toEqual({ "absent-registration": 1, "stub-store": 0 });
+  expect(statSync(outFile).mode & 0o777).toBe(0o600);
+  expect(createHash("sha256").update(readFileSync(outFile)).digest("hex")).toBe(summary.digest);
+  out = ""; err = "";
+  expect(await main([...args, "--out", outFile], io)).toBe(1);
+  expect(err).toContain("out-exists");
+  writeFileSync(outFile, "changed");
+  await setAdmission(f.root, run, "closed");
+  out = ""; err = "";
+  expect(await main([...args, "--confirm", summary.digest, "--out", outFile], io)).toBe(2);
+  expect(await main([...args, "--confirm", summary.digest], io)).toBe(0);
+  const confirmed = JSON.parse(out);
+  expect(Object.keys(confirmed).sort()).toEqual(["counts", "digest", "out", "reason"]);
+  expect(confirmed.out).toBeNull();
+  expect(confirmed.reason).toBeNull();
+  expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048);
+  expect(out).not.toContain(f.project);
+  expect(confirmed.digest).toBe(summary.digest);
+  expect(confirmed.counts).toEqual(summary.counts);
+});
+
+it("refuses a plan changed during output directory sync", async () => {
+  const f = fixture(), prior = process.env.SPIDER_GLOBAL_ROOT, outFile = join(f.root, "plan-raced.json");
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  const original = fs.fsyncSync;
+  let changed = false;
+  vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    if (!changed && existsSync(outFile) && fs.fstatSync(fd).isDirectory()) {
+      writeFileSync(outFile, Buffer.alloc(statSync(outFile).size, 0x78)); changed = true;
+    }
+    original(fd);
+  });
+  syncBuiltinESMExports();
+  let out = "";
+  const io = { out: (s: string) => { out += s; }, err: (_s: string) => {} };
+  expect(await main(["roam", "stores", "retire", "--expect", f.expectFile, "--protect", f.protectFile, "--out", outFile], io)).toBe(1);
+  expect(changed).toBe(true);
+  expect(JSON.parse(out).reason).toBe("out-changed");
+});
+
+it("prints a bounded table-specific refusal without source paths", async () => {
+  const f = fixture("stub-store"), prior = process.env.SPIDER_GLOBAL_ROOT;
+  const db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec("CREATE TABLE events(id INTEGER); INSERT INTO events VALUES(1)"); } finally { db.close(); }
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
+  let out = "", err = "";
+  const io = { out: (s: string) => { out += s; }, err: (s: string) => { err += s; } };
+  expect(await main(["roam", "stores", "retire", "--expect", f.expectFile, "--protect", f.protectFile, "--out", join(f.root, "plan.json")], io)).toBe(1);
+  expect(JSON.parse(out).reason).toBe("stub-not-empty:events");
+  expect(err).toContain("stub-not-empty:events");
+  expect(out).not.toContain(f.project);
+  expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048);
+});
+
+it("keeps a path-shaped table name off stdout while naming it in the refusal", async () => {
+  const f = fixture("stub-store"), prior = process.env.SPIDER_GLOBAL_ROOT, table = `${f.project}/odd\"table`;
+  const db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { const quoted = `"${table.replaceAll('"', '""')}"`; db.exec(`CREATE TABLE ${quoted}(id INTEGER); INSERT INTO ${quoted} VALUES(1)`); } finally { db.close(); }
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
+  let out = "", err = "";
+  const io = { out: (s: string) => { out += s; }, err: (s: string) => { err += s; } };
+  expect(await main(["roam", "stores", "retire", "--expect", f.expectFile, "--protect", f.protectFile, "--out", join(f.root, "plan.json")], io)).toBe(1);
+  expect(JSON.parse(out).reason).toBe("stub-not-empty");
+  expect(out).not.toContain(f.project);
+  expect(err).toContain(JSON.stringify(table));
+  expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048);
+});
+
+it("lists required retire arguments in help and rejects a missing protect flag", async () => {
+  const f = fixture(), prior = process.env.SPIDER_GLOBAL_ROOT;
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
+  let out = "", err = "";
+  const io = { out: (s: string) => { out += s; }, err: (s: string) => { err += s; } };
+  expect(await main(["roam", "--help"], io)).toBe(0);
+  expect(out).toContain("--expect <file> --protect <file> (--out <file> | --confirm <digest>)");
+  expect(await main(["roam", "stores", "retire", "--expect", f.expectFile, "--out", join(f.root, "plan.json")], io)).toBe(2);
+  expect(err).toContain("--protect <file>");
+});
+
+it("refuses an output path too long for the bounded summary", async () => {
+  const f = fixture(), prior = process.env.SPIDER_GLOBAL_ROOT;
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
+  let out = "";
+  const io = { out: (s: string) => { out += s; }, err: (_s: string) => {} };
+  const file = join(f.root, ...Array(8).fill("a".repeat(150)), "plan.json");
+  expect(await main(["roam", "stores", "retire", "--expect", f.expectFile, "--protect", f.protectFile, "--out", file], io)).toBe(1);
+  expect(JSON.parse(out).reason).toBe("out-invalid");
+  expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048);
+});
+
+it("refuses an existing output symlink, symlink parent and public parent", async () => {
+  const f = fixture(), prior = process.env.SPIDER_GLOBAL_ROOT;
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
+  const target = join(f.root, "target"), outputLink = join(f.root, "output-link"), dirLink = join(f.root, "dir-link"), publicDir = join(f.root, "public");
+  writeFileSync(target, "kept", { mode: 0o600 });
+  symlinkSync(target, outputLink); symlinkSync(f.root, dirLink); mkdirSync(publicDir, { mode: 0o755 }); chmodSync(publicDir, 0o755);
+  let out = "", err = "";
+  const io = { out: (s: string) => { out += s; }, err: (s: string) => { err += s; } };
+  const args = ["roam", "stores", "retire", "--expect", f.expectFile, "--protect", f.protectFile];
+  for (const [file, reason] of [[outputLink, "out-exists"], [join(dirLink, "plan"), "out-directory-unsafe"], [join(publicDir, "plan"), "out-directory-unsafe"]]) {
+    out = ""; err = "";
+    expect(await main([...args, "--out", file], io)).toBe(1);
+    expect(JSON.parse(out).reason).toBe(reason);
+    expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048);
+    expect(out).not.toContain(f.project);
+  }
+  expect(readFileSync(target, "utf8")).toBe("kept");
+});
+
 it("dispatches retire through the CLI and rejects duplicate flags", async () => {
   const f = fixture();
   const prior = process.env.SPIDER_GLOBAL_ROOT;
@@ -510,16 +904,16 @@ it("dispatches retire through the CLI and rejects duplicate flags", async () => 
   onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
   let out = "", err = "";
   const io = { out: (s: string) => { out += s; }, err: (s: string) => { err += s; } };
-  const args = ["roam", "stores", "retire", "--expect", f.expectFile];
-  expect(await main(args, io)).toBe(0);
+  const args = ["roam", "stores", "retire", "--expect", f.expectFile, "--protect", f.protectFile], outFile = join(f.root, "plan-cli.json");
+  expect(await main([...args, "--out", outFile], io)).toBe(0);
   const preview = JSON.parse(out);
-  expect(preview.entries[0].projectKey).toBe(f.project);
   expect(preview.digest).toMatch(/^[a-f0-9]{64}$/);
-  expect(await main([...args, "--expect", f.expectFile], io)).toBe(2);
+  expect(await main([...args, "--out", join(f.root, "unused"), "--expect", f.expectFile], io)).toBe(2);
+  rmSync(outFile);
   await setAdmission(f.root, run, "closed");
   out = ""; err = "";
   expect(await main([...args, "--confirm", preview.digest], io)).toBe(0);
-  expect(JSON.parse(out).audit).toBeTruthy();
+  expect(JSON.parse(out).digest).toBe(preview.digest);
   expect(err).toBe("");
   expect(f.rows("SELECT project_key FROM projects")).toEqual([]);
 });

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync, type BigIntStats } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { openSqliteRaw } from "@spider/db-core";
 import type Database from "better-sqlite3";
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
@@ -9,13 +9,13 @@ import { deployEnrolled, readAdmission } from "./deploy-admission";
 import { withMaintenanceLock } from "./maintenance";
 import { databaseBytes } from "./ledger-upgrade-inventory";
 
-export type RetireOptions = { root: string; expectFile: string; protectFile?: string; confirm?: string };
+export type RetireOptions = { root: string; expectFile: string; protectFile: string; confirm?: string };
 export type RetireEntry = { kind: "absent-registration" | "stub-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; evidenceDigest?: string };
 type Row = Record<string, unknown>;
 type SavedRow = { id: number; row: Row };
 type Table = { columns: string[]; rows: SavedRow[] } | null;
 type CatalogSource = { path: string; dev: string; ino: string; size: number; sha256: string };
-type Plan = { version: 1; source: CatalogSource; schema: string; entries: readonly RetireEntry[]; protection: { file: string | null; sha256: string | null; paths: string[] };
+type Plan = { version: 1; source: CatalogSource; schema: string; entries: readonly RetireEntry[]; protection: { file: string; sha256: string; paths: string[] };
   observations: unknown[]; catalog: Record<string, string>; removed: Record<string, SavedRow[]> };
 export type RetireResult = { digest: string; entries: readonly RetireEntry[]; plan: Plan; audit?: string };
 
@@ -58,14 +58,52 @@ function expected(file: string): RetireEntry[] {
   if (new Set(entries.map(e => e.projectKey)).size !== entries.length || new Set(entries.map(e => e.dbPath)).size !== entries.length) throw Error("expect-duplicate");
   return entries;
 }
-function protection(file: string | undefined, entries: readonly RetireEntry[]): Plan["protection"] {
-  if (!file) return { file: null, sha256: null, paths: [] };
+function canonicalCandidate(value: string): { canonical: string; ancestor: string } {
+  let ancestor = value;
+  for (;;) {
+    try { lstatSync(ancestor); break; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const parent = dirname(ancestor);
+      if (parent === ancestor) throw Error("protect-invalid");
+      ancestor = parent;
+    }
+  }
+  const real = realpathSync(ancestor);
+  return { canonical: resolve(real, relative(ancestor, value)), ancestor: real };
+}
+function caseInsensitiveVolume(ancestor: string): boolean {
+  let current = ancestor;
+  for (;;) {
+    const parent = dirname(current);
+    if (parent === current || lstatSync(current).dev !== lstatSync(parent).dev) return true;
+    const name = basename(current), changed = name.replace(/[A-Za-z]/, c => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase());
+    if (changed !== name) {
+      try {
+        const original = lstatSync(current), alternate = lstatSync(join(parent, changed));
+        return original.dev === alternate.dev && original.ino === alternate.ino;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
+      }
+    }
+    current = parent;
+  }
+}
+const foldPath = (value: string) => value.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
+function protection(file: string, entries: readonly RetireEntry[]): Plan["protection"] {
+  if (!file) throw Error("protect-required");
   const bytes = readInput(file, 4 * 1024 * 1024);
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  const paths = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
-  if (paths.some(item => !path(item))) throw Error("protect-invalid");
-  if (entries.some(e => [e.projectKey, e.realPath, e.dbPath].some(item => paths.some(p => inside(p, item))))) throw Error("protected-path");
-  return { file, sha256: hash(bytes), paths: [...new Set(paths)].sort() };
+  const raw = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+  if (raw.some(item => !path(item))) throw Error("protect-invalid");
+  const paths = raw.map(canonicalCandidate);
+  const candidates = entries.flatMap(e => [e.projectKey, e.realPath, e.dbPath]).map(canonicalCandidate);
+  if (candidates.some(item => paths.some(p => {
+    const fold = caseInsensitiveVolume(p.ancestor) || caseInsensitiveVolume(item.ancestor);
+    return inside(fold ? foldPath(p.canonical) : p.canonical, fold ? foldPath(item.canonical) : item.canonical);
+  }))) throw Error("protected-path");
+  return { file, sha256: hash(bytes), paths: [...new Set(paths.map(p => p.canonical))].sort() };
 }
 function absent(target: string): void {
   try { lstatSync(target); throw Error("path-present"); }
@@ -103,7 +141,7 @@ function memoryDb(bytes: Buffer): Database.Database {
   catch (error) { db.close(); throw error; }
   return db;
 }
-function stubEvidence(root: string, e: RetireEntry): unknown {
+function stubEvidence(root: string, e: RetireEntry): { directories: unknown[]; file: unknown; storeKey: string | null } {
   if (inside(join(root, "roam", "stores"), e.dbPath)) throw Error("private-store");
   const directories = [...new Set([e.projectKey, e.realPath])].map(p => {
     const st = lstatSync(p);
@@ -113,18 +151,28 @@ function stubEvidence(root: string, e: RetireEntry): unknown {
   const before = lstatSync(e.dbPath), bytes = databaseBytes(e.dbPath, 256 * 1024 * 1024), after = lstatSync(e.dbPath);
   if (before.dev !== after.dev || before.ino !== after.ino || (before.mode & 0o022) !== 0) throw Error("stub-changed");
   const db = memoryDb(bytes);
+  let storeKey: string | null = null;
   try {
-    const tables = db.pragma("table_list") as Array<{ name: string; type: string }>;
-    const names = new Set(tables.filter(t => t.type === "table" || t.type === "virtual").map(t => t.name));
+    const tables = (db.pragma("table_list") as Array<{ schema: string; name: string; type: string }>).filter(t => t.schema === "main");
+    const names = new Set(tables.map(t => t.name));
     if (!names.has("sessions") || !names.has("todos")) throw Error("stub-schema-unknown");
-    if (db.prepare("SELECT 1 FROM sessions LIMIT 1").get() || db.prepare("SELECT 1 FROM todos WHERE done IS NOT 1 LIMIT 1").get()) throw Error("stub-not-empty");
-    for (const name of names) {
-      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) throw Error("stub-schema-unknown");
-      if ((name.startsWith("ledger_") || name === "session_bindings" || name === "run_routes") && db.prepare(`SELECT 1 FROM "${name}" LIMIT 1`).get()) throw Error("stub-not-empty");
+    if (names.has("roam_meta")) {
+      const meta = db.prepare("SELECT store_key FROM roam_meta LIMIT 2").all() as Array<{ store_key: unknown }>;
+      if (meta.length > 1 || meta.some(row => row.store_key !== null && (typeof row.store_key !== "string" || !/^(worktree|repo):.+/.test(row.store_key)))) throw Error("stub-key-invalid");
+      storeKey = (meta[0]?.store_key as string | null | undefined) ?? null;
     }
-    if (names.has("roam_changes") && db.prepare("SELECT 1 FROM roam_changes WHERE entity LIKE 'ledger\\_%' ESCAPE '\\' LIMIT 1").get()) throw Error("stub-not-empty");
+    // Only {content_fts,sessions_fts,todos_fts}_{data,idx,content,docsize,config}
+    // may contain housekeeping rows; each corresponding virtual table must be empty.
+    const fts = new Set(["content_fts", "sessions_fts", "todos_fts"]);
+    for (const { name, type } of tables) {
+      if (name.includes("\0")) throw Error("stub-schema-unknown");
+      if (name.startsWith("sqlite_") || name === "roam_meta") continue;
+      if (type === "shadow" && [...fts].some(base => tables.some(t => t.name === base && t.type === "virtual") &&
+          ["data", "idx", "content", "docsize", "config"].some(suffix => name === `${base}_${suffix}`))) continue;
+      if (db.prepare(`SELECT 1 FROM "${name.replaceAll('"', '""')}" LIMIT 1`).get()) throw Error(`stub-not-empty:${name}`);
+    }
   } finally { db.close(); }
-  return { directories, file: { dev: before.dev, ino: before.ino, mode: before.mode, uid: before.uid, size: before.size, sha256: hash(bytes) } };
+  return { directories, file: { dev: before.dev, ino: before.ino, mode: before.mode, uid: before.uid, size: before.size, sha256: hash(bytes) }, storeKey };
 }
 const tables = ["projects", "roam_store_links", "roam_folder_associations", "roam_workspace_maps", "roam_repo_maps", "roam_cursors", "session_bindings", "run_routes", "roam_locations"] as const;
 function safeValue(v: unknown): unknown {
@@ -185,6 +233,13 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
        ...get("roam_repo_maps").filter(r => !repos.includes(r))].some(r => inProject(r.row.path))) throw Error("nested-mapping-reference");
   if (get("projects").some(r => !projects.includes(r) && (inProject(r.row.project_key) || inProject(r.row.real_path) || inProject(r.row.db_path)))) throw Error("nested-registration-reference");
   const workKeys = new Set<string>();
+  const stubs = new Map(entries.filter(e => e.kind === "stub-store").map(e => [e, stubEvidence(root, e)]));
+  for (const stub of stubs.values()) {
+    if (stub.storeKey) {
+      workKeys.add(stub.storeKey);
+      if (stub.storeKey.startsWith("repo:")) repoKeys.add(stub.storeKey);
+    }
+  }
   for (const r of folders) { if (typeof r.row.worktree_key !== "string") throw Error("association-invalid"); workKeys.add(r.row.worktree_key); }
   for (const r of workspaces) {
     if (typeof r.row.repo_key !== "string" || typeof r.row.workspace_id !== "string") throw Error("workspace-invalid");
@@ -206,6 +261,8 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
   }
   if (get("roam_store_links").some(r => !links.includes(r) && inProject(r.row.file))) throw Error("nested-link-reference");
   if (get("roam_folder_associations").some(r => !folders.includes(r) && (workKeys.has(String(r.row.worktree_key)) || workKeys.has(String(r.row.repo_key))))) throw Error("shared-link");
+  if (get("roam_workspace_maps").some(r => !workspaces.includes(r) && workKeys.has(`worktree:${r.row.repo_key}:${r.row.workspace_id}`)) ||
+      get("roam_repo_maps").some(r => !repos.includes(r) && (workKeys.has(`repo:${r.row.repo_key}`) || repoKeys.has(`repo:${r.row.repo_key}`)))) throw Error("shared-map");
   for (const r of repos) {
     const repoKey = String(r.row.repo_key);
     if (get("projects").some(p => !projects.includes(p) && p.row.repo_key === repoKey) ||
@@ -285,7 +342,7 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
     }
     return e.kind === "absent-registration"
       ? { entry: e, repo: repoEvidence, project: absenceEvidence(e.projectKey), real: absenceEvidence(e.realPath), db: absenceEvidence(e.dbPath) }
-      : { entry: e, repo: repoEvidence, stub: stubEvidence(root, e) };
+      : { entry: e, repo: repoEvidence, stub: stubs.get(e) };
   });
   const removed = { projects, roam_store_links: links, roam_folder_associations: folders, roam_workspace_maps: workspaces, roam_repo_maps: repos, roam_cursors: redirects };
   const schemaRows = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Row[];
@@ -306,15 +363,54 @@ function syncDir(dir: string): void {
   const fd = openSync(dir, constants.O_RDONLY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
-function audit(root: string, plan: Plan, planDigest: string): string {
+export function writeRetirePlan(file: string, result: RetireResult): void {
+  if (!path(file) || Buffer.byteLength(JSON.stringify(file)) > 1024) throw Error("out-invalid");
+  const dir = dirname(file), parent = lstatSync(dir);
+  if (!parent.isDirectory() || parent.isSymbolicLink() || realpathSync(dir) !== dir ||
+      parent.uid !== process.getuid?.() || (parent.mode & 0o077) !== 0) throw Error("out-directory-unsafe");
+  let fd: number;
+  try { fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw Error("out-exists"); throw error; }
+  try {
+    const bytes = Buffer.from(canonicalJson(result.plan));
+    if (hash(bytes) !== result.digest) throw Error("out-digest-mismatch");
+    writeFileSync(fd, bytes);
+    fsyncSync(fd);
+    const opened = fstatSync(fd, { bigint: true });
+    const unchanged = () => {
+      const current = lstatSync(file, { bigint: true }), descriptor = fstatSync(fd, { bigint: true }), directory = lstatSync(dir);
+      if (!descriptor.isFile() || descriptor.nlink !== 1n || descriptor.uid !== BigInt(process.getuid?.() ?? -1) || (descriptor.mode & 0o7777n) !== 0o600n ||
+          descriptor.dev !== opened.dev || descriptor.ino !== opened.ino || descriptor.size !== BigInt(bytes.length) ||
+          descriptor.mtimeNs !== opened.mtimeNs || descriptor.ctimeNs !== opened.ctimeNs || current.dev !== descriptor.dev || current.ino !== descriptor.ino ||
+          current.mode !== descriptor.mode || current.uid !== descriptor.uid || current.nlink !== 1n || current.size !== descriptor.size ||
+          current.mtimeNs !== descriptor.mtimeNs || current.ctimeNs !== descriptor.ctimeNs || directory.dev !== parent.dev || directory.ino !== parent.ino ||
+          directory.uid !== parent.uid || directory.mode !== parent.mode || realpathSync(dir) !== dir) throw Error("out-changed");
+    };
+    const saved = Buffer.alloc(bytes.length);
+    let used = 0;
+    while (used < saved.length) {
+      const count = readSync(fd, saved, used, saved.length - used, used);
+      if (!count) throw Error("out-changed");
+      used += count;
+    }
+    if (!saved.equals(bytes)) throw Error("out-changed");
+    unchanged();
+    syncDir(dir);
+    unchanged();
+  } finally { closeSync(fd); }
+}
+function audit(root: string, plan: Plan, planDigest: string, state: "prepared" | "rolled-back" = "prepared", prepared?: string, created?: (file: string) => void): string {
   const parent = join(root, "roam"), dir = join(parent, "store-retire-audit");
   try { mkdirSync(dir, { mode: 0o700 }); syncDir(parent); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   const st = lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || realpathSync(dir) !== dir || st.uid !== process.getuid?.() || (st.mode & 0o7777) !== 0o700) throw Error("audit-directory-unsafe");
-  const file = join(dir, `${randomUUID()}.json`), fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const file = state === "rolled-back" && prepared ? prepared.replace(/\.json$/, ".rolled-back.json") : join(dir, `${randomUUID()}.json`);
+  const fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
-    const bytes = Buffer.from(canonicalJson({ version: 1, state: "prepared", digest: planDigest, plan }));
+    created?.(file);
+    // A prepared record is not a commit receipt; recovery checks the catalog.
+    const bytes = Buffer.from(canonicalJson({ version: 1, state, digest: planDigest, plan, ...(prepared ? { prepared } : {}) }));
     writeFileSync(fd, bytes);
     const written = fstatSync(fd, { bigint: true });
     const unchanged = () => {
@@ -363,7 +459,7 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
     if (closed.state !== "valid" || closed.mode !== "closed" || !closed.run) throw Error("admission-not-closed");
     const snapshot = catalogSnapshot(file), before = snapshot.stat;
     const db = openSqliteRaw(file, { fileMustExist: true });
-    let transaction = false;
+    let transaction = false, preparedFile: string | undefined, preparedPlan: Plan | undefined, preparedDigest: string | undefined;
     try {
       const after = lstatSync(file, { bigint: true });
       if (after.dev !== before.dev || after.ino !== before.ino || after.nlink !== 1n) throw Error("catalog-changed");
@@ -384,9 +480,19 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       const p = plan(options.root, snapshot.source, currentEntries, currentProtect, db), currentDigest = digest(p);
       if (currentDigest !== options.confirm) throw Error("plan-drift");
       remove(db, p);
-      const auditFile = audit(options.root, p, currentDigest);
+      preparedPlan = p; preparedDigest = currentDigest;
+      const auditFile = audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; });
       db.exec("COMMIT"); transaction = false;
       return { entries: currentEntries, plan: p, digest: currentDigest, audit: auditFile };
+    } catch (error) {
+      if (transaction) {
+        db.exec("ROLLBACK"); transaction = false;
+        if (preparedFile && preparedPlan && preparedDigest) {
+          try { audit(options.root, preparedPlan, preparedDigest, "rolled-back", preparedFile); }
+          catch { throw Error("rollback-audit-failed", { cause: error }); }
+        }
+      }
+      throw error;
     } finally {
       if (transaction) db.exec("ROLLBACK");
       db.close();

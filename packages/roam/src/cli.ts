@@ -100,7 +100,7 @@ const HELP = `Usage: spider <command>
   spider roam forget <machine> --confirm "destroyed <machine UUID>"
   spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
   spider roam stores prune [--confirm]
-  spider roam stores retire --expect <file> [--protect <file>] [--confirm <digest>]
+  spider roam stores retire --expect <file> --protect <file> (--out <file> | --confirm <digest>)
   spider roam repo map <repo-key> <local-store>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
@@ -272,21 +272,32 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     return (await import("./fleet-cli")).runFleet(argv.slice(2), io);
   }
   if (argv[0] === "roam" && argv[1] === "stores" && argv[2] === "retire") {
-    const use = "Use spider roam stores retire --expect <file> [--protect <file>] [--confirm <digest>].\n";
+    const use = "Use spider roam stores retire --expect <file> --protect <file> (--out <file> | --confirm <digest>).\n";
     const flags = new Map<string, string>();
     for (let i = 3; i < argv.length; i += 2) {
-      if (!["--expect", "--protect", "--confirm"].includes(argv[i]) || flags.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("-")) { io.err(use); return 2; }
+      if (!["--expect", "--protect", "--confirm", "--out"].includes(argv[i]) || flags.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("-")) { io.err(use); return 2; }
       flags.set(argv[i], argv[i + 1]);
     }
-    if (!flags.has("--expect")) { io.err(use); return 2; }
+    if (!flags.has("--expect") || !flags.has("--protect") || flags.has("--confirm") === flags.has("--out")) { io.err(use); return 2; }
+    const emptyCounts = () => ({ entries: { "absent-registration": 0, "stub-store": 0 }, removed: {
+      projects: 0, roam_store_links: 0, roam_folder_associations: 0, roam_workspace_maps: 0, roam_repo_maps: 0, roam_cursors: 0,
+    } });
     try {
-      const { retireStores } = await import("./store-retire");
-      const result = await retireStores({ root, expectFile: flags.get("--expect")!, protectFile: flags.get("--protect"), confirm: flags.get("--confirm") });
-      io.out(`${JSON.stringify(result)}\n`);
+      const { retireStores, writeRetirePlan } = await import("./store-retire");
+      const result = await retireStores({ root, expectFile: flags.get("--expect")!, protectFile: flags.get("--protect")!, confirm: flags.get("--confirm") });
+      const out = flags.get("--out") ?? null;
+      if (out) writeRetirePlan(out, result);
+      const counts = emptyCounts();
+      for (const entry of result.entries) counts.entries[entry.kind]++;
+      for (const name of Object.keys(counts.removed) as Array<keyof typeof counts.removed>) counts.removed[name] = result.plan.removed[name].length;
+      io.out(`${JSON.stringify({ digest: result.digest, out, counts, reason: null })}\n`);
       return 0;
     } catch (error) {
-      const message = error instanceof Error && /^[a-z][a-z0-9-]{0,80}$/.test(error.message) ? error.message : "retire-unavailable";
-      io.err(`Retirement refused: ${message}\n`);
+      const detail = error instanceof Error && error.message.startsWith("stub-not-empty:") ? error.message.slice("stub-not-empty:".length) : null;
+      const message = detail !== null ? /^[A-Za-z0-9_ .-]{1,100}$/.test(detail) ? `stub-not-empty:${detail}` : "stub-not-empty" :
+        error instanceof Error && /^[a-z][a-z0-9-]{0,80}$/.test(error.message) ? error.message : "retire-unavailable";
+      io.out(`${JSON.stringify({ digest: null, out: null, counts: emptyCounts(), reason: message })}\n`);
+      io.err(`Retirement refused: ${message}${detail !== null && message === "stub-not-empty" ? ` (${JSON.stringify(detail)})` : ""}\n`);
       return 1;
     }
   }

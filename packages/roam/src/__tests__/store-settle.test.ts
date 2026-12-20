@@ -701,8 +701,11 @@ it("reports remaining sidecars if a normalization alias appears on close", () =>
   expect(readFileSync(alias, "utf8")).toBe("new");
 });
 
-it.skipIf(process.platform !== "darwin")("holds an NFD WAL for an NFC store on a normalizing filesystem", ({ skip }) => {
+it.skipIf(process.platform !== "darwin")("holds an NFD WAL for an NFC store on APFS", ({ skip }) => {
   const path = join(dirname(fixture()), "caf\u00e9.db");
+  const volume = childProcess.spawnSync("/bin/df", ["-T", "apfs", dirname(path)], { encoding: "utf8" });
+  if (volume.status === 1 && !volume.stdout && !volume.stderr) skip();
+  if (volume.status !== 0 || volume.error || volume.stderr) throw new Error("APFS probe failed");
   writeFileSync(path, "main", { mode: 0o600 });
   const alias = `${path.normalize("NFD")}-wal`, exact = `${path}-wal`;
   writeFileSync(alias, "pending");

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, onTestFinished, test, vi } from "vitest";
@@ -179,7 +179,8 @@ test("resume follows the last entry's branch rather than a sibling or assistant 
   const rows = [
     {type:"session",version:3,id:"00000000-0000-4000-8000-000000000001",timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"fixture",modelId:"router"},
-    {type:"thinking_level_change",id:"b",parentId:"a",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"},
+    {type:"thinking_level_change",id:"early",parentId:"a",timestamp:"2026-01-01T00:00:01.500Z",thinkingLevel:"low"},
+    {type:"thinking_level_change",id:"b",parentId:"early",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"},
     {type:"model_change",id:"c",parentId:"b",timestamp:"2026-01-01T00:00:03.000Z",provider:"fixture",modelId:"sibling"},
     {type:"message",id:"d",parentId:"b",timestamp:"2026-01-01T00:00:04.000Z",message:{role:"assistant",provider:"physical",model:"physical-model",content:[],timestamp:1}},
   ];
@@ -288,6 +289,9 @@ test("shell PID is not the Pi owner", async () => {
   expect(changedJoin.rows).toEqual([]);
   expect(changedJoin.unknown).toBeGreaterThan(1);
   observation.read.mockResolvedValue(snapshot);
+  snapshot.unknown = 1;
+  await expect(captureRoster(site,external,{run,action},null)).rejects.toThrow("invalid-session");
+  snapshot.unknown = 0;
   const captured = captureRoster(site,external,{run,action},null);
   await expect(captured).resolves.toMatchObject({sessions:[{terminal:'terminal'}]});
   const roster = await captured;
@@ -297,6 +301,16 @@ test("shell PID is not the Pi owner", async () => {
   snapshot.rows[0].terminal.members = [];
   const nextAction = 'b'.repeat(64);
   mkdirSync(join(site.runDir,run,nextAction),{mode:0o700});
+  snapshot.unknown = 1;
+  const uncertain = await census(site,roster,{run,action:nextAction});
+  const output = join(site.runDir,run,nextAction);
+  expect(uncertain.unknown).toBe(1);
+  expect(JSON.parse(readFileSync(join(output,uncertain.writers.name),'utf8')).final).toEqual([]);
+  await expect(assertQuiet(site,roster,{run,action:nextAction})).rejects.toThrow('not-quiet');
+  const quiet = readdirSync(output).filter(name => name.startsWith('quiet-'));
+  expect(quiet).toHaveLength(1);
+  expect(JSON.parse(readFileSync(join(output,quiet[0]),'utf8')).quiet).toBe(false);
+  snapshot.unknown = 0;
   const afterReparent = await census(site,roster,{run,action:nextAction});
   expect(afterReparent.unknown).toBe(0);
   snapshot.rows[0].process.executable = '/fixture/other-node';

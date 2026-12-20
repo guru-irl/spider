@@ -627,13 +627,18 @@ function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue
     const names = readdirSync(dir, { withFileTypes: true }).sort((a, b) => order(a.name, b.name));
     for (const entry of names) {
       const path = join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        if (!seen.has(path)) {
+          seen.add(path);
+          errors.push({ code: "unsafe-transcript", path, detail: "Unproved transcript symlink" });
+        }
+        continue;
+      }
       const next = mode === "root" && entry.name === "subagent-sessions" ? "children" :
         mode === "root" && basename(dir) === "sessions" ? "project" : mode === "children" ? "child" : null;
-      if (next && (entry.isDirectory() || entry.isSymbolicLink())) { visit(path, next); continue; }
+      if (next && entry.isDirectory()) { visit(path, next); continue; }
       if (mode === "children" || !entry.name.endsWith(".jsonl")) continue;
-      if (entry.isSymbolicLink()) {
-        if (plausible(entry.name) || placed.has(path)) errors.push({ code: "unsafe-transcript", path });
-      } else if (entry.isFile()) file(path, plausible(entry.name) || placed.has(path));
+      if (entry.isFile()) file(path, plausible(entry.name) || placed.has(path));
     }
   }
   for (const root of roots) {

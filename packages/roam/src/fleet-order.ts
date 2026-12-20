@@ -17,6 +17,13 @@ function ready(run:FleetRun,site:TargetState,home:Home,current:Home,step:Step):b
 }
 
 export function nextActions(run:FleetRun,observed:readonly Home[],now:number):readonly Action[] {
+  const spec = run.spec;
+  if (spec.version !== 2) return [];
+  return scheduledActions(run,observed,now,site => eligible(spec,run.targets,site));
+}
+
+export function scheduledActions(run:FleetRun,observed:readonly Home[],now:number,
+  select:(site:TargetState)=>Pick<Action,"step"|"session">|undefined):readonly Action[] {
   if (!Number.isSafeInteger(now) || now < run.spec.readyAt || now < run.lastAt || run.deadline !== run.spec.readyAt+600000 ||
     (run.outcome !== "active" && run.outcome !== "blocked")) return [];
   const machines = new Set(run.spec.machines);
@@ -45,8 +52,14 @@ export function nextActions(run:FleetRun,observed:readonly Home[],now:number):re
   const actions:Action[] = [];
   for (const site of run.targets) {
     if (unsafe.has(site.target)) continue;
-    const unit = eligible(run.spec,run.targets,site);
-    if (!unit || run.spec.homes.some(h => h.machine === site.target && !ready(run,site,h,census.get(h.sessionId)!,unit.step))) continue;
+    const unit = select(site);
+    if (!unit || run.spec.homes.some(h => {
+      if (h.machine !== site.target) return false;
+      const current = census.get(h.sessionId)!;
+      if (run.spec.version === 3 && unit.step === "stop" && site.history.some(e =>
+        e.intent.step === "stop" && e.intent.session === h.sessionId && e.result?.kind === "success")) return current.owner !== null;
+      return !ready(run,site,h,current,unit.step);
+    })) continue;
     const operationId = actionId(run.spec.run,site.target,unit.step,run.specSha256,site.history.length);
     actions.push({target:site.target,...unit,operationId});
   }

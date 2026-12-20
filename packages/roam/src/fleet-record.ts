@@ -8,6 +8,7 @@ import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/regist
 import { isMachineId } from "./machine-id";
 import { localBootId } from "@spider/herdr/sessions/id-lock";
 import { uptime } from "node:os";
+import type { MigrationSpec } from "./fleet-migration";
 import type { Release } from "./deploy-release";
 import { actionId, canonicalJson, deployPhases, isPhase, strictFleetJson, type Phase } from "./deploy-wire";
 
@@ -18,7 +19,8 @@ export type Owner = {pid:number;birth:string};
 export type Step = Phase;
 export type Reason = typeof reasons[number];
 export type Home = {sessionId:string;machine:MachineId;epoch:number|null;owner:Owner|null;role:"ordinary"|"router"|"controller";build:string|null};
-export type FleetSpec = Pick<Release,"readyAt"|"archiveSha256"|"releaseSha256"|"schema"> & {
+export type FleetSpec = CompatibleSpec | MigrationSpec;
+export type CompatibleSpec = Pick<Release,"readyAt"|"archiveSha256"|"releaseSha256"|"schema"> & {
   build:readonly [string,string];
   version:2; run:RunId; hub:MachineId; runtime:string; workers:Readonly<Record<MachineId,Digest>>;
   bootstrap:Readonly<Record<MachineId,{run:RunId;action:Digest;slot:"in"}>>; drainBudgetMs:120000;
@@ -40,7 +42,7 @@ export type FleetRun = {
 type Clock = {at:Ms;mono:Ms;up:Ms;boot:string};
 type Change = FleetEvent | {kind:"close";outcome:Terminal};
 type Row = Clock & {event:Change;nonce?:string};
-type Stored = {spec:FleetSpec;specSha256:Digest;revision:number;start:Clock;journal:Row[]};
+type Stored = {spec:CompatibleSpec;specSha256:Digest;revision:number;start:Clock;journal:Row[]};
 type Target = Omit<TargetState,"history"> & {history:Entry[]};
 const RECORD_BYTES = 1024 * 1024;
 const MAX_ATTEMPTS = 3;
@@ -85,7 +87,7 @@ export function presenceBuild(build:FleetSpec["build"]|string):string {
   if (!validBuild(lines)) throw Error("record-invalid");
   return lines[0].slice("SPIDER_BUILD_ID=".length);
 }
-function validSpec(s:unknown):s is FleetSpec {
+function validSpec(s:unknown):s is CompatibleSpec {
   if (!object(s) || !keys(s,"version","run","readyAt","hub","archiveSha256","releaseSha256","schema","runtime","workers","bootstrap","build","machines","homes","scopeSha256","authoritySha256","settings","rosterSha256","drainBudgetMs") ||
     s.version !== 2 || !uuid(s.run) || !uint(s.readyAt) || !Number.isSafeInteger(s.readyAt + 600000) || s.drainBudgetMs !== 120000 ||
     ![s.archiveSha256,s.releaseSha256,s.rosterSha256,s.scopeSha256,s.authoritySha256].every(digest) ||
@@ -164,6 +166,7 @@ function accounted(site:TargetState):boolean {
   return !!site.abort || last?.result?.kind !== "failed" || (last.intent.step !== "pause" && last.intent.step !== "stop");
 }
 export function eligible(spec:FleetSpec,targets:readonly TargetState[],t:TargetState):Unit|undefined {
+  if (spec.version !== 2) return;
   const unit = progress(spec,t);
   if (typeof unit === "string" || unit.step !== t.next) return;
   const allPassed = (step:Step) => targets.every(site => site.history.some(e => e.intent.step === step && e.result?.kind === "success"));
@@ -313,11 +316,11 @@ async function sealSpec(dir:string, spec:FleetSpec):Promise<void> {
     try { await parent.sync(); } finally { await parent.close(); }
   } finally { if (created) await unlink(temp).catch(() => {}); }
 }
-async function readBounded(file:string):Promise<Buffer> {
+async function readBounded(file:string,limit:number=RECORD_BYTES):Promise<Buffer> {
   const handle = await open(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const st = await handle.stat();
-    if (!st.isFile() || st.nlink !== 1 || st.size > RECORD_BYTES || (process.getuid && st.uid !== process.getuid()) ||
+    if (!st.isFile() || st.nlink !== 1 || st.size > limit || (process.getuid && st.uid !== process.getuid()) ||
       (process.platform !== "win32" && (st.mode & 0o7777) !== 0o600)) throw Error("record-invalid");
     const bytes = Buffer.alloc(st.size+1);
     let pos = 0;
@@ -391,3 +394,9 @@ export async function closeRun(run:FleetRun,outcome:"completed"|"restored"|"canc
   if (!["completed","restored","cancelled"].includes(outcome)) throw Error("transition-invalid");
   return append(run.directory,run.revision,{kind:"close",outcome},run.specSha256);
 }
+
+// Both record formats use the same exclusive seal, clock, file checks and writer lock.
+export const recordIO: {
+  directory:typeof directory; locked:typeof locked; recoverSeal:typeof recoverSeal; sealSpec:typeof sealSpec;
+  readBounded:typeof readBounded; sample:typeof sample; validClock:typeof validClock; validSpec:typeof validSpec; validEvent:typeof validEvent;
+} = { directory, locked, recoverSeal, sealSpec, readBounded, sample, validClock, validSpec, validEvent };

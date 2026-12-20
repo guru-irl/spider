@@ -1,4 +1,5 @@
 import { workerFor, type FleetSpec } from "./fleet-record";
+import { validMigrationSpec } from "./fleet-migration";
 import { strictFleetJson, isPhase, canonicalJson, encodeRequest, parseRequest, type Request } from "./deploy-wire";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, readdirSync, writeFileSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
@@ -173,7 +174,8 @@ function decodeCapture(bytes:Buffer,p:ReturnType<typeof pin>,received:number) {
 function currentRead(dir:string,id:string,target:MachineId,intentAt:number) {
   const p = pin(dir,id), q = p.q;
   const specBytes = privateBytes(join(dir,"spec.json"),1048576), spec = parse(specBytes);
-  if (q.target !== target || q.intentAt !== intentAt || hash(specBytes) !== q.specSha256 || !obj(spec) || spec.version !== 2 || spec.run !== q.run ||
+  if (q.target !== target || q.intentAt !== intentAt || hash(specBytes) !== q.specSha256 || !obj(spec) || spec.run !== q.run ||
+      (spec.version !== 2 && (!validMigrationSpec(spec) || (spec.cut.mode === "trial" && !["preflight","stage","pause","stop"].includes(q.step)))) ||
       !digest(spec.releaseSha256) || !Array.isArray(spec.machines) || !spec.machines.includes(target) || !spec.machines.every(isMachineId) || !obj(spec.workers) || !digest(spec.workers[target]) ||
       workerFor({spec:spec as FleetSpec},target) !== q.workerSha256) fail("evidence-conflict");
   const raw = privateBytes(join(p.path,`${p.nonce}.capture`),1048576);

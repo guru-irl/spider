@@ -144,6 +144,35 @@ it.each([
   expect(readdirSync(f.scratch)).toEqual([]);
 });
 
+// Removing the source mode check would allow another user to alter backup inputs.
+it.each([
+  ["database", "", 0o664], ["WAL", "-wal", 0o666],
+  ["SHM", "-shm", 0o662], ["journal", "-journal", 0o666],
+] as const)("refuses a writable source %s before launching", async (_label, suffix, mode) => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  if (suffix) writeFileSync(f.file + suffix, "");
+  chmodSync(f.file + suffix, mode);
+  let calls = 0;
+  await expect(backupStores([f.file], f.scratch, { async run({ output }) {
+    calls++; const copy = join(output, "0.db"); copyFileSync(f.file, copy); chmodSync(copy, 0o600);
+    return [{ source: f.file, copy }];
+  } })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
+it.each(["", "-wal", "-shm", "-journal"])("refuses source %s made writable during backup", async suffix => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  if (suffix) writeFileSync(f.file + suffix, "", { mode: 0o600 });
+  chmodSync(f.file + suffix, 0o600);
+  await expect(backupStores([f.file], f.scratch, { async run({ output }) {
+    const copy = join(output, "0.db"); copyFileSync(f.file, copy); chmodSync(copy, 0o600);
+    chmodSync(f.file + suffix, 0o666);
+    return [{ source: f.file, copy }];
+  } })).rejects.toThrow();
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
 it("refuses a group-writable scratch ancestor before creating output", async () => {
   const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
   const ancestor = join(f.root, "ancestor"), scratch = join(ancestor, "scratch");

@@ -6,10 +6,18 @@ import { isRoamUuid, storeScope } from "./codec";
 import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity, scopedHomeDigest } from "./scoped-prefix";
 import { confirmedCut } from "./upgrade-evidence";
 import { assertHomeHistory, homeHistory } from "./upgrade-history";
+import { isEventTable, projectRunEvents } from "./upgrade-event-evidence";
+import { EVIDENCE_PART_LIMIT, estimateEvidenceTables } from "./upgrade-budget";
 import { checkNativeRows, nativeLedgerDigest } from "./ledger-seed";
 import { describeNativeEnrollment, unresolvedDependencies, verifySeedHistory } from "./upgrade-readback";
 import type { CheckedFile, Completion, Cut, Entry, Plan, Release, RootProof, Sha, StoreAck, StoreProof } from "./upgrade-contracts";
 import type { MachineId, Scope, StoreKey } from "./types";
+import type { LegacyInventory } from "./upgrade-input";
+
+/** Reproduce the initial conversation index identity from the confirmed source. */
+export function checkedConversationGeneration(file: Pick<CheckedFile, "manifest" | "inventory">): string {
+  return createHash("sha256").update(canonicalScopedJson(["v15-conversation", file.manifest, file.inventory.file.instance])).digest("hex").slice(0, 32);
+}
 
 export type UpgradeHold = {
   code: string;
@@ -894,23 +902,34 @@ function inventoryValue(value: unknown): unknown {
 }
 
 function inventoryRows(db: Db, sql: string): Record<string, unknown>[] {
-  return (db.prepare(sql).safeIntegers().all() as Record<string, unknown>[]).map(row =>
-    Object.fromEntries(Object.entries(row).map(([key, value]) => [key, inventoryValue(value)])));
+  const rows: Record<string, unknown>[] = [];
+  for (const row of db.prepare(sql).safeIntegers().iterate() as Iterable<Record<string, unknown>>) {
+    rows.push(Object.fromEntries(Object.entries(row).map(([key, value]) => [key, inventoryValue(value)])));
+  }
+  return rows;
 }
 
-/** Recheck the complete recorded cut while the SQLite writer lock is held. */
-export function assertCheckedTransaction(db: Db, checked: CheckedFile): void {
+/** Recheck the recorded cut while the SQLite writer lock is held. */
+export function assertInventoryTransaction(db: Db, inventory: LegacyInventory, machine: string, options: { evidenceBudget?: boolean } = {}): void {
   if (!db.raw.inTransaction) throw new Error("Confirmed recheck requires a transaction");
-  const inventory = checked.inventory, { sha256: _sha256, ...identity } = inventory.file;
+  const { sha256: _sha256, ...identity } = inventory.file;
   if (Number(db.pragma("user_version")) !== inventory.version || fileInstance(db) !== identity.instance ||
       canonicalScopedJson(scopedFileIdentity(db.raw.name)) !== canonicalScopedJson(identity) ||
-      inventory.machine !== null && inventory.machine !== checked.machine ||
+      inventory.machine !== null && inventory.machine !== machine ||
       canonicalScopedJson(Object.keys(inventory.tables).sort()) !== canonicalScopedJson([...INVENTORY_TABLES].sort())) {
     throw new Error("Confirmed input changed before migration");
   }
+  const eventTable = inventory.tables.run_events;
+  const projected = !!eventTable && Object.hasOwn(eventTable, "projection");
+  if (Object.entries(inventory.tables).some(([name, table]) => name !== "run_events" && table && Object.hasOwn(table, "projection")) ||
+      projected && (inventory.version !== 14 || inventory.scope !== "worktree" || !isEventTable(eventTable))) {
+    throw new Error("Invalid confirmed event projection");
+  }
+  const otherBytes = options.evidenceBudget ? estimateEvidenceTables(db.raw, projected ? INVENTORY_TABLES.filter(name => name !== "run_events") : INVENTORY_TABLES) : 0;
   const schema = inventoryRows(db, "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name");
   if (canonicalScopedJson(schema) !== canonicalScopedJson(inventory.schema)) throw new Error("Confirmed schema changed before migration");
   const names = new Set(schema.filter(row => row.type === "table").map(row => row.name));
+  const events = projected && names.has("run_events") ? projectRunEvents(db, EVIDENCE_PART_LIMIT - otherBytes) : null;
   for (const name of INVENTORY_TABLES) {
     const expected = inventory.tables[name];
     if (!names.has(name)) {
@@ -918,7 +937,13 @@ export function assertCheckedTransaction(db: Db, checked: CheckedFile): void {
       continue;
     }
     if (!expected) throw new Error("Confirmed table changed before migration");
-    const columns = (db.prepare(`PRAGMA table_info(${name})`).all() as { name: string }[]).map(column => column.name);
+    if (name === "run_events" && projected) {
+      if (canonicalScopedJson(events) !== canonicalScopedJson(expected)) {
+        throw new Error("Confirmed rows changed before migration");
+      }
+      continue;
+    }
+    const columns = Array.from(db.prepare(`PRAGMA table_info(${name})`).iterate() as Iterable<{ name: string }>, column => column.name);
     const rows = inventoryRows(db, `SELECT * FROM ${name}`);
     if (name === "roam_changes" && columns.includes("seq")) rows.sort((a, b) => Number(a.seq) - Number(b.seq));
     else rows.sort((a, b) => {
@@ -929,6 +954,10 @@ export function assertCheckedTransaction(db: Db, checked: CheckedFile): void {
       throw new Error("Confirmed rows changed before migration");
     }
   }
+}
+
+export function assertCheckedTransaction(db: Db, checked: CheckedFile, options: { evidenceBudget?: boolean } = {}): void {
+  assertInventoryTransaction(db, checked.inventory, checked.machine, options);
 }
 
 /** Create storage before the converter pins roots in the version transaction. */
@@ -943,7 +972,7 @@ export function assertConvertibleInput(checked: CheckedFile): void {
   if (inventory.version !== 14) {
     if (inventory.version < 1 || inventory.scope !== "worktree" || inventory.storeKey !== null || inventory.machine !== null ||
         !text(inventory.nativeProject) || inventory.tables.roam_meta !== null ||
-        Object.values(inventory.tables).some(table => table !== null && table.rows.length !== 0) ||
+        Object.values(inventory.tables).some(table => table !== null && (table.rows.length !== 0 || Object.hasOwn(table, "projection"))) ||
         roots.length || dispositions.length || checked.homes.length || checked.plan !== null) {
       throw new Error("Checked proof requires a confirmed empty native store before v14");
     }

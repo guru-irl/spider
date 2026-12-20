@@ -37,8 +37,10 @@ Create a JSON source list for the local machine. Use the machine UUID from `roam
 For each additional database, add an object with `path` and `scope` to `additional`. Use `worktree`, `repo`, or `global` as the scope. Run this command locally on the hub and each peer:
 
 ```text
-spider control migrate collect --cohort <name> --sources <source-list> --out <part>
+spider control migrate collect --cohort <name> --sources <source-list> --out <part> --format 2
 ```
+
+Use `--format 2` for large journal or event histories. Every part in a cohort must use the same format. Format 1 remains the default if you omit the flag.
 
 Save each part and the SHA-256 that `collect` prints. Check the reported holds before continuing.
 
@@ -56,7 +58,7 @@ Assemble one private JSON manifest. Include every machine that holds a copy or h
 spider control migrate inspect --manifest <manifest>
 ```
 
-Review `verdicts` for session ownership and `impacts` for affected files. If any file has status `hold`, stop. Only `candidate` and `context` files can proceed to planning. Inspection does not change a database or confirm delivery of every change.
+Review `verdicts` for session ownership and `impacts` for affected files. If any file has status `hold`, stop. Only `candidate` and `context` files can proceed to planning. A repo with a recognized todo layout is context, but its rows still need verified owners and open rows need a committed home proof. Inspection does not change a database or confirm delivery of every change.
 
 ### Review and confirm the plan
 
@@ -68,6 +70,16 @@ spider control migrate plan --manifest <manifest> --limit <bytes> --out <plan>
 
 Check the plan's `bundleSha256` against the `sha256` from `inspect`. Review the hub, release, and size limit. Use the 64 lowercase hexadecimal characters printed by `plan` for `--confirm`. This digest covers the plan's canonical JSON without the final newline. It differs from the manifest digest and the hash of the file with its newline.
 
+### Check readiness on each machine
+
+Copy the unchanged manifest and plan to each machine. Run the read-only preflight locally while all writers remain stopped.
+
+```text
+spider control migrate preflight --manifest <manifest> --plan <plan> --cohort <name> --confirm <plan-sha256>
+```
+
+For a machine that needs a home proof, add `--home-proof <proof>`. Preflight checks current local evidence but does not reserve it; keep writers stopped through apply.
+
 ### Apply the same plan locally on each machine
 
 Copy the unchanged manifest and plan to each machine. Start with the machine that owns the session. Only the proven home converts open todos into Ledger items. Other copies wait for the home's seed, the initial set of Ledger items for that session.
@@ -76,11 +88,13 @@ Copy the unchanged manifest and plan to each machine. Start with the machine tha
 spider control migrate apply --manifest <manifest> --plan <plan> --cohort <name> --confirm <plan-sha256>
 ```
 
-A repo database with open todos needs proof that the home converted those rows. After `apply` succeeds on the home, export the proof there. Pass the absolute path of the upgraded home database to `--committed-home`.
+A repo database with open todos needs proof that the home converted those rows. If the home and repo are on the same machine, `apply` can commit the home and then refuse the repo because the proof is not yet available. After the home is committed, export the proof there. Pass the absolute path of the upgraded home database to `--committed-home`. If this command refuses, the home is not verified for proof export; stop and investigate.
 
 ```text
 spider control migrate inspect --manifest <manifest> --plan <plan> --committed-home <database> --out <proof>
 ```
+
+A home proof covers a peer repo row only when the repo key, row ID, and all row values match an original selected at the home. Spider verifies each store's stream against the cohort. If a peer row differs, stop and investigate; do not edit the original row to make it match.
 
 Copy the proof privately to the machine that needs it. On that machine, use this form of `apply`:
 

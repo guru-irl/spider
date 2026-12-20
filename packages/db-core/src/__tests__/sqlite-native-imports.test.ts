@@ -13,6 +13,8 @@ const isolatedProbes = new Map([
   ["packages/roam/src/bootstrap-script.ts", "BOOTSTRAP_SCRIPT"],
   // Runs in a fresh Node child to prove that the provisioned native modules work together.
   ["packages/roam/src/provision-remote-script.ts", "nativeScript"],
+  // Runs in a fresh child to check the staged installation, not the current process's pin.
+  ["packages/roam/src/preflight-launch.ts", "nativeProbe"],
 ]);
 
 function* sourceFiles(dir: string): Iterable<string> {
@@ -79,6 +81,13 @@ it("refuses inventory snapshots when the native selection is refused", () => {
   expect(refused.errors).toEqual(expect.arrayContaining([
     expect.objectContaining({ code: "catalog-unavailable", detail: "SQLite verification refused" }),
   ]));
+});
+
+it("exempts only the isolated staged-native probe, not other loads", () => {
+  const code = "const nativeProbe = String.raw`require('better-sqlite3')`;\nrequire('better-sqlite3');";
+  expect(valueLoads("packages/roam/src/preflight-launch.ts", code)).toEqual([2]);
+  expect(valueLoads("packages/roam/src/other.ts", code)).toEqual([1, 2]);
+  expect(valueLoads("packages/roam/src/preflight-launch.ts", code.replace("nativeProbe", "anotherProbe"))).toEqual([1, 2]);
 });
 
 it("routes runtime better-sqlite3 loads through the native selector", () => {

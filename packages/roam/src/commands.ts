@@ -15,6 +15,7 @@ import { validEnrollmentAlias, validProvisionCoreUnit, validProvisionOperationId
 import { parseFirstHomeWithheld } from "./first-home-diagnostics";
 import { publicBoxRepairCommand } from "./box-repair-command";
 import { isProvisionFailureDiagnostic } from "./provision-remote-script";
+import { fixedSyncReasons, isSyncReason, isSyncStoreLabel } from "./sync-reason";
 
 export type PublicControl =
   | { kind: "status" | "sync" | "doctor" | "enable" | "disable"; machine?: string; session?: string }
@@ -154,15 +155,19 @@ export function resolveControlMachine(target: string, config: RoamConfig): strin
 const token = (value: unknown): string | null => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/.test(value) ? value : null;
 export type ControlOutcomeScope = "setup" | "enrollment" | "removal";
 export type SafeControlOutcome = Outcome<unknown> & { refusal?: MoveRefusal };
-const syncReasons = new Set(["Synchronization complete", "Synchronization needs attention", "Hub synchronization is disabled", "Machine is not enrolled",
-  "Peer store is quarantined", "Peer store is quarantined or invalid", "Operation journal result is pending reconciliation", "Peer operation is pending reconciliation",
-  "Invalid saved manifest page", "Invalid journal result", "Enrolled machine identity does not match", "Invalid peer outcome", "Invalid peer value", "Invalid peer cursor",
-  "Invalid export manifest descriptor", "Invalid manifest page", "Conflicting export manifest", "Superseded artifact cleanup is waiting for a peer slot",
-  "Conflicting export header", "Invalid empty export", "Invalid committed local receipt", "Local store identity does not match", "Conflicting peer apply receipt",
-  "Invalid peer apply receipt", "Invalid peer store list", "Peer global store is missing"]);
+const syncReasons = new Set<string>(fixedSyncReasons);
 function safeReason(value: unknown): string {
-  return token(value) ?? (typeof value === "string" && (syncReasons.has(value) || isPeerFailureReason(value) || isAgentModeRefusal(value) || isProvisionFailureDiagnostic(value) ||
-    /^Mapping fenced replica (?:global|(?:repo|worktree):[A-Za-z0-9._:-]{1,250})\. Re-resolve placement and retry\.$/.test(value)) ? value : "control-failed");
+  if (typeof value !== "string" || /[\u0000-\u001f\u007f]/.test(value)) return "control-failed";
+  const valid = (reason: string) => /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}$/.test(reason) || syncReasons.has(reason) || isSyncReason(reason) ||
+    isPeerFailureReason(reason) || isAgentModeRefusal(reason) || isProvisionFailureDiagnostic(reason) ||
+    /^Mapping fenced replica (?:global|(?:repo|worktree):[A-Za-z0-9._:-]{1,250})\. Re-resolve placement and retry\.$/.test(reason);
+  if (valid(value)) return value;
+  if (value.length <= 2200 && value.endsWith(")")) for (let at = value.indexOf(" ("); at >= 0; at = value.indexOf(" (", at + 2)) {
+    const reason = value.slice(0, at), key = value.slice(at + 2, -1);
+    const dynamic = /^sync (?:pull|push|gather) (.+) (?:TypeError|RangeError|SqliteError|Error|Unknown)$/.exec(reason);
+    if (isSyncStoreLabel(key) && valid(reason) && (!dynamic || dynamic[1] === key)) return value;
+  }
+  return "control-failed";
 }
 function safeHome(value: unknown): Outcome<unknown>["home"] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;

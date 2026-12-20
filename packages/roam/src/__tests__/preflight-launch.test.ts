@@ -17,7 +17,7 @@ function pack(source: string, archive: string, format = "ustar"): string {
     { env: { PATH: "/usr/bin:/bin", COPYFILE_DISABLE: "1" } });
   return createHash("sha256").update(readFileSync(archive)).digest("hex");
 }
-function fixture(pax = false): { root: string; input: LaunchInput; deps: string; files: { path: string; sha256: string }[]; evidence: DependencyDigest[] } {
+function fixture(pax = false, installedOnly = false): { root: string; input: LaunchInput; deps: string; files: { path: string; sha256: string }[]; evidence: DependencyDigest[] } {
   const root = mkdtempSync(join(tmpdir(), "launch-probe-test-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "source", "package");
@@ -36,7 +36,7 @@ function fixture(pax = false): { root: string; input: LaunchInput; deps: string;
   }
   for (const name of ["bindings", "file-uri-to-path", "sqlite-vec", platformPackage]) cpSync(join(moduleRoot, name), join(deps, name), { recursive: true });
   const archivePath = join(root, "release.tgz");
-  const archiveSha256 = pack(source, archivePath, pax ? "pax" : "ustar");
+  const archiveSha256 = installedOnly ? "0".repeat(64) : pack(source, archivePath, pax ? "pax" : "ustar");
   const activeCli = join(root, "active.mjs");
   writeFileSync(activeCli, help);
   const files = [["dist", "extension.js"].join("/"), ["dist", "roam", "cli.mjs"].join("/"), ["dist", "roam", "supervisor.mjs"].join("/"), "package.json"].map(path => ({ path, sha256: createHash("sha256").update(readFileSync(join(source, path))).digest("hex") }));
@@ -46,6 +46,16 @@ function fixture(pax = false): { root: string; input: LaunchInput; deps: string;
     version: JSON.parse(readFileSync(join(deps, name, "package.json"), "utf8")).version as string })).sort((a, b) => a.path < b.path ? -1 : 1);
   return { root, deps, files, evidence, input: { node: process.execPath, path: dirname(process.execPath),
     activeCli, stageDir, depsRoot: deps, archivePath, archiveSha256, role: "hub" } };
+}
+// These readback cases exercise the real native child, not runtime and help startup.
+function bypassHelpChildren(): void {
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
+    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([process.execPath, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
 }
 function repack(input: LaunchInput): LaunchInput {
   const parent = dirname(input.archivePath!);
@@ -111,6 +121,92 @@ it("reuses the saved manifest for installed readback and detects drift", async (
   writeFileSync(join(input.stageDir, "dist", "extension.js"), "changed");
   expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "stage-digest" });
 });
+it.each(["better-sqlite3/build/Release/better_sqlite3.node", "better-sqlite3/package.json", `${platformPackage}/vec0.${suffix}`, `${platformPackage}/package.json`, "sqlite-vec/package.json"])("does not launch the native probe when installed %s is tampered", async path => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  writeFileSync(join(deps, path), "tampered");
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  let nativeAttempts = 0;
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (args.includes(deps)) {
+      nativeAttempts++;
+      return { pid: 0, output: [], stdout: "native", stderr: "", status: 1, signal: null };
+    }
+    return spawn(command, args, options);
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+  expect(nativeAttempts).toBe(0);
+});
+
+it("does not launch the native probe if a help child changes a verified dependency", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  const binding = join(deps, "better-sqlite3", "build", "Release", "better_sqlite3.node");
+  writeFileSync(input.activeCli, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(binding)}, 'tampered')`);
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  let nativeAttempts = 0, stageAttempts = 0;
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (args[0] === join(input.stageDir, "dist", "roam", "cli.mjs")) stageAttempts++;
+    if (args.includes(deps)) {
+      nativeAttempts++;
+      return { pid: 0, output: [], stdout: "native", stderr: "", status: 1, signal: null };
+    }
+    return spawn(command, args, options);
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+  expect.soft(nativeAttempts).toBe(0);
+  expect(stageAttempts).toBe(0);
+});
+
+it("refuses a dependency changed inside the probe before the native load", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  bypassHelpChildren();
+  const binding = join(deps, "better-sqlite3", "build", "Release", "better_sqlite3.node");
+  writeFileSync(join(deps, "better-sqlite3", "lib", "index.js"),
+    `require('node:fs').writeFileSync(${JSON.stringify(binding)}, 'tampered'); module.exports=require('./database');`);
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+});
+
+it("refuses an unrecorded SQLite binding before loading it", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  bypassHelpChildren();
+  const alternate = join(deps, "better-sqlite3", "other", "better_sqlite3.node");
+  mkdirSync(dirname(alternate)); writeFileSync(alternate, "unrecorded");
+  writeFileSync(join(deps, "better-sqlite3", "lib", "index.js"),
+    `const D=require('./database'); module.exports=function(file){return new D(file,{nativeBinding:${JSON.stringify(alternate)}})}`);
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+});
+
+it("refuses an unrecorded vector extension before loading it", async () => {
+  const { input, deps, files, evidence } = fixture(false, true);
+  bypassHelpChildren();
+  const alternate = join(deps, platformPackage, "other", `vec0.${suffix}`);
+  mkdirSync(dirname(alternate)); writeFileSync(alternate, "unrecorded");
+  writeFileSync(join(deps, "sqlite-vec", "index.cjs"), `module.exports={getLoadablePath:()=>${JSON.stringify(alternate)}}`);
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+});
+
+it("does not launch the native probe for a dependency linked outside the install", async () => {
+  const { root, input, deps, files, evidence } = fixture(false, true);
+  const path = `${platformPackage}/vec0.${suffix}`, file = join(deps, path), copy = join(root, `vec0.${suffix}`);
+  cpSync(file, copy); rmSync(file); symlinkSync(copy, file);
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  let nativeAttempts = 0;
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (args.includes(deps)) {
+      nativeAttempts++;
+      return { pid: 0, output: [], stdout: "native", stderr: "", status: 1, signal: null };
+    }
+    return spawn(command, args, options);
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+  expect(nativeAttempts).toBe(0);
+});
+
 it("rejects installed readback without the saved dependency evidence", async () => {
   const { input, files } = fixture();
   expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files })).toEqual({ ok: false, reason: "deps-digest" });

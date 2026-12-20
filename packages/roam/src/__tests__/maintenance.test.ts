@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import fs, { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -155,13 +155,44 @@ it("does not admit an unsafe roaming root or lock directory", async () => {
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
 });
 
-it.each([["group", 0o770], ["other", 0o777]] as const)("admits services when the global root is %s-writable", async (_kind, mode) => {
+it.each([["group", 0o770], ["other", 0o777]] as const)("closes the fence when the global root is %s-writable", async (_kind, mode) => {
   const root = fixture();
   chmodSync(root, mode);
-  expect(readPause(root)).toBeNull();
-  await expect(withAdmission(root, async () => "ready")).resolves.toEqual({ admitted: true, value: "ready" });
-  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
-  await expect(endPause(root, runA)).resolves.toBe("released");
+  let starts = 0;
+  expect(readPause(root)).toEqual({ closed: true });
+  await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
+  await expect(beginPause(root, runA)).rejects.toThrow();
+  await expect(endPause(root, runA)).rejects.toThrow();
+  expect(starts).toBe(0);
+});
+
+it("refuses admission if a paused roam directory is swapped during lock acquisition", async () => {
+  const root = fixture(), roam = join(root, "roam"), moved = join(root, "removed-roam");
+  await beginPause(root, runA);
+  const lstat = fsPromises.lstat; let swapped = false, starts = 0;
+  const spy = vi.spyOn(fsPromises, "lstat").mockImplementation((async (path, ...args) => {
+    if (path === roam && !swapped) { swapped = true; renameSync(roam, moved); }
+    return lstat(path, ...args);
+  }) as typeof fsPromises.lstat);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const result = await withAdmission(root, async () => { starts++; return "ready"; }).then(() => "admitted", () => "refused");
+  expect(result).toBe("refused");
+  expect(starts).toBe(0);
+  expect(existsSync(join(moved, "maintenance.json"))).toBe(true);
+});
+
+it("does not acquire a lock when the paused roam directory is already missing", async () => {
+  const root = fixture(), roam = join(root, "roam");
+  await beginPause(root, runA);
+  renameSync(roam, join(root, "removed-roam"));
+  const lock = vi.spyOn(registry, "withProcessLock");
+  expect(readPause(root)).toEqual({ closed: true });
+  await expect(withAdmission(root, async () => "ready")).rejects.toThrow();
+  await expect(beginPause(root, runA)).rejects.toThrow();
+  await expect(endPause(root, runA)).rejects.toThrow();
+  expect(lock).not.toHaveBeenCalled();
+  expect(existsSync(roam)).toBe(false);
 });
 
 it("reports an unconfirmed pause after publication if directory sync fails", async () => {

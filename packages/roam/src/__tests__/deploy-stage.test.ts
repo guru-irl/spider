@@ -449,6 +449,15 @@ export function extensionShim(bundle) { return "shim:" + bundle + "\\n"; }
   expect(existsSync(join(staged.packageDir, "executed"))).toBe(false);
 });
 
+it("refuses a pinned node in a writable directory without executing it", async () => {
+  const { site, prepare } = local({ runnableNode: true });
+  const staged = await prepare(), bundle = join(site.root, "release/dist/extension.js");
+  chmodSync(site.root, 0o720);
+  onTestFinished(() => { if (existsSync(site.root)) chmodSync(site.root, 0o700); });
+  await expect(generatePinnedShim(site, staged.worker, bundle, hash(Buffer.from(`shim:${bundle}\n`)))).rejects.toThrow("stage-unverified");
+  expect(existsSync(join(site.root, "node-invoked"))).toBe(false);
+});
+
 it("reproduces the shipped generator's exact shim bytes", async () => {
   const shimSource = readFileSync(join(process.cwd(), "scripts/extension-shim.mjs"), "utf8");
   const { site, prepare } = local({ shimSource, runnableNode: true });

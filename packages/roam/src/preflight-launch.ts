@@ -331,11 +331,14 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     catch { return fail("cli"); }
     return undefined;
   };
+  // Node's permission model can add flags back to NODE_OPTIONS during spawn.
+  if (process.permission) return fail("runtime");
   let home: string;
   try { home = mkdtempSync(join(tmpdir(), "spider-launch-")); } catch { return fail("runtime"); }
   try {
     const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
-    const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1" };
+    // Node propagates NODE_V8_COVERAGE even with a supplied environment unless it is explicitly unset.
+    const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1", NODE_V8_COVERAGE: undefined };
     const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
     const run = (args: string[], stdin?: string, silent = false) => {
       const refusal = beforeChild(); if (refusal) return { refusal };

@@ -4,7 +4,6 @@ import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync
 import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, it, onTestFinished } from "vitest";
-// @ts-expect-error The release producer is an untyped JavaScript entry.
 import { writeDeployManifest } from "../../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error The packaging entry is an untyped JavaScript module.
 import { checkPackageFiles, pinnedSource, preparePackedFile, sealVerifiedPackage } from "../../../../scripts/release/pack-deploy.mjs";

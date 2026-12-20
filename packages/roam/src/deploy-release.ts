@@ -4,7 +4,6 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseRoamJson } from "@spider/db-core/roam/codec";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 // The producer is bundled into the deployed entry; Node also runs it from the source tree.
-// @ts-expect-error The release producer is an untyped JavaScript entry.
 import { inspectArchive, readBounded, sha256 } from "../../../scripts/release/deploy-manifest.mjs";
 import { releaseDigest } from "./ledger-upgrade";
 import { isMachineId } from "./machine-id";
@@ -16,8 +15,6 @@ export type Release = { archiveSha256: string; releaseSha256: string; build: str
 export type Approval = { version: 1; attempt: string; archiveSha256: string; manifestSha256: string;
   platformsSha256: string; hub: string; peers: readonly { uuid: string; core: string }[]; controller: string };
 
-type Archive = { archiveSha256: string; releaseSha256: string; build: string; pi: string; lockSha256: string;
-  files: Map<string, Buffer>; header: string };
 const digest = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(v);
 const obj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -48,7 +45,7 @@ function saveImmutable(root: string, file: string, bytes: Buffer, conflict: stri
   const parent = dirname(file);
   ensurePrivateDirs(root, parent);
   try {
-    const existing = readBounded(file, Math.max(bytes.length, 4096)) as Buffer;
+    const existing = readBounded(file, Math.max(bytes.length, 4096));
     if (!existing.equals(bytes)) throw new Error(conflict);
     return;
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -60,7 +57,7 @@ function saveImmutable(root: string, file: string, bytes: Buffer, conflict: stri
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   } finally { unlinkSync(temporary); }
   syncStagingDirectory(parent);
-  const current = readBounded(file, Math.max(bytes.length, 4096)) as Buffer;
+  const current = readBounded(file, Math.max(bytes.length, 4096));
   if (!current.equals(bytes)) throw new Error(conflict);
 }
 
@@ -69,7 +66,7 @@ export async function readApproval(root: string, sha: string): Promise<Approval>
   let raw: unknown;
   try {
     for (const dir of [root, join(root, "roam"), join(root, "roam", "deploy"), join(root, "roam", "deploy", "approvals")]) checkPrivateDir(dir);
-    raw = parse(readBounded(join(root, "roam", "deploy", "approvals", `${sha}.json`), 1024 * 1024) as Buffer);
+    raw = parse(readBounded(join(root, "roam", "deploy", "approvals", `${sha}.json`), 1024 * 1024));
   }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("approval-missing");
@@ -97,25 +94,25 @@ export async function readRelease(tgz: string, root: string): Promise<Release> {
 }
 
 async function readApprovedRelease(tgz: string, root: string): Promise<Release> {
-  const manifestBytes = readBounded(`${tgz}.deploy.json`, 1024 * 1024) as Buffer;
+  const manifestBytes = readBounded(`${tgz}.deploy.json`, 1024 * 1024);
   let manifest: unknown;
   try { manifest = parse(manifestBytes); } catch { throw new Error("manifest-invalid"); }
   if (!obj(manifest) || !keys(manifest, ["version", "archiveSha256", "releaseSha256", "build", "pi", "lockSha256", "readyAt", "schema"]) ||
       manifest.version !== 1 || !digest(manifest.archiveSha256) || !digest(manifest.releaseSha256) || typeof manifest.build !== "string" ||
       !text(manifest.pi) || !digest(manifest.lockSha256) || !integer(manifest.readyAt) || !integer(manifest.schema)) throw new Error("manifest-invalid");
-  const archive = readBounded(tgz, 256 * 1024 * 1024) as Buffer;
+  const archive = readBounded(tgz, 256 * 1024 * 1024);
   if (sha256(archive) !== manifest.archiveSha256) throw new Error("archive-mismatch");
   const approval = await readApproval(root, manifest.archiveSha256);
   if (sha256(manifestBytes) !== approval.manifestSha256) throw new Error("manifest-mismatch");
   let platforms: Buffer;
-  try { platforms = readBounded(`${tgz}.deploy.platforms.json`, 1024 * 1024) as Buffer; }
+  try { platforms = readBounded(`${tgz}.deploy.platforms.json`, 1024 * 1024); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("platforms-missing"); throw error; }
   if (sha256(platforms) !== approval.platformsSha256) throw new Error("platforms-mismatch");
   let first: unknown;
   try {
     const releases = join(root, "roam", "deploy", "releases");
     checkPrivateDir(releases);
-    first = parse(readBounded(join(releases, `${manifest.archiveSha256}.json`), 4096) as Buffer);
+    first = parse(readBounded(join(releases, `${manifest.archiveSha256}.json`), 4096));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("readiness-missing");
     if (error instanceof Error && ["unsafe-input", "unsafe-state-path", "input-changed"].includes(error.message)) throw error;
@@ -124,7 +121,7 @@ async function readApprovedRelease(tgz: string, root: string): Promise<Release> 
   if (!obj(first) || !keys(first, ["version", "archiveSha256", "readyAt"]) || first.version !== 1 ||
       first.archiveSha256 !== manifest.archiveSha256 || !integer(first.readyAt)) throw new Error("readiness-invalid");
   if (first.readyAt !== manifest.readyAt) throw new Error("readiness-conflict");
-  const parsed = inspectArchive(archive) as Archive;
+  const parsed = inspectArchive(archive);
   for (const key of ["archiveSha256", "releaseSha256", "build", "pi", "lockSha256"] as const) {
     if (parsed[key] !== manifest[key]) throw new Error("manifest-mismatch");
   }

@@ -123,6 +123,11 @@ it("stops the published inspect on held evidence without a plan or conversion", 
   expect(readFileSync(f.workFiles[0])).toEqual(before);
 });
 
+// The existing mixed-home fixture is a private helper in another test suite.
+// A shared fixture is needed before this case can execute without registering
+// that entire suite or duplicating its move-journal construction.
+it.todo("executes both home conversions and proofs using the mixed-home fixture");
+
 it("executes the published two-machine sequence with the confirmed plan and home proof", () => {
   const steps = commands(), { f, hub, box, values } = fixture();
   const parts = f.sources.map((source, index) => {

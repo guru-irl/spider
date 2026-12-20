@@ -286,3 +286,25 @@ test("a stale observer on one target does not suppress its sibling", async () =>
   expect(run.targets[0].history[0].result).toMatchObject({kind:"hold",reason:"stale"});
   expect(readdirSync(join(f.directory,"outbox")).sort()).toEqual(actions.map(a => `${a}.json`).sort());
 });
+
+test.each(["ready", "denied", "exception"])("a sibling receipt during final proof leaves the grant accounted for: %s", async proof => {
+  const f = fixture();
+  const start = await openRun(f.directory, {...f.read().spec, readyAt: Date.now()-1000});
+  const fresh = async () => ({...await f.ports.preconditions(), census:{at:Date.now(), homes:[]}});
+  const first = await advance(start, undefined, {preconditions:fresh, nextActions: run => run.targets[0].history.length ? [] :
+    [{target:targets[0], step:"preflight", operationId:actionId(runId,targets[0],"preflight",run.specSha256,0)}]});
+  const run = await advance(first, undefined, {preconditions: async current => {
+    if (current.revision !== first.revision+1) return fresh();
+    await foldReceipt(first, {...first.targets[0].history[0].intent,kind:"success",digest:"b".repeat(64)});
+    if (proof === "exception") throw Error();
+    return {...await fresh(), authority:proof === "ready" ? ok : {ok:false as const, reason:"not-authorized"}};
+  }});
+  expect(run.targets[0].history[0].result?.kind).toBe("success");
+  const entry = run.targets[1].history[0];
+  const files = readdirSync(join(f.directory,"outbox"));
+  if (proof === "ready") expect(files).toContain(`${entry.intent.action}.json`);
+  else {
+    expect(files).toHaveLength(1);
+    expect(entry.result?.kind).toBe("unpublished");
+  }
+});

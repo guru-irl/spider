@@ -55,6 +55,13 @@ function refusal(run: FleetRun, now: number, p: Preconditions): Reason | undefin
   return undefined;
 }
 const folds = new Map<string,Promise<FleetRun>>();
+async function serialized(directory:string, fold:()=>Promise<FleetRun>):Promise<FleetRun> {
+  const previous = folds.get(directory);
+  const pending = previous ? previous.then(fold,fold) : fold();
+  folds.set(directory,pending);
+  try {return await pending;} finally {if (folds.get(directory) === pending) folds.delete(directory);}
+}
+
 // A sibling may have finished since this observation started. Rebase only a
 // receipt for the very same durable intent, never a new grant or an abort.
 export async function foldReceipt(run:FleetRun,event:FleetEvent):Promise<FleetRun> {
@@ -62,16 +69,22 @@ export async function foldReceipt(run:FleetRun,event:FleetEvent):Promise<FleetRu
   const original = run.targets.find(t => t.target === event.target)?.history.find(e => e.intent.action === event.action);
   if (!original) throw Error("receipt-invalid");
   const directory = run.directory;
-  const previous = folds.get(directory);
-  const fold = async () => {
+  return serialized(directory, async () => {
     const current = await openRun(directory);
     const entry = current.targets.find(t => t.target === event.target)?.history.find(e => e.intent.action === event.action);
     if (current.specSha256 !== run.specSha256 || !entry || entry.revision !== original.revision || entry.nonce !== original.nonce) throw Error("revision-conflict");
     return transition(directory,current.revision,event);
-  };
-  const pending = previous ? previous.then(fold,fold) : fold();
-  folds.set(directory,pending);
-  try {return await pending;} finally {if (folds.get(directory) === pending) folds.delete(directory);}
+  });
+}
+
+// A restoration may already have an abort. Never accept a new one.
+function checkIntent(run:FleetRun,current:FleetRun,action:Action):void {
+  const original = run.targets.find(t => t.target === action.target);
+  const site = current.targets.find(t => t.target === action.target);
+  const expected = original?.history.at(-1), entry = site?.history.at(-1);
+  if (current.specSha256 !== run.specSha256 || original?.abort?.action !== site?.abort?.action ||
+      !expected || !entry || entry.intent.action !== action.operationId || entry.result !== null ||
+      expected.revision !== entry.revision || expected.nonce !== entry.nonce) throw Error("revision-conflict");
 }
 
 export function pinnedRequest(run:FleetRun,action:Action):Request {
@@ -83,7 +96,7 @@ export function pinnedRequest(run:FleetRun,action:Action):Request {
     input:{name:"spec.json",sha256:run.specSha256,bytes:Buffer.byteLength(canonicalJson(run.spec))}};
 }
 // The exclusive hard link publishes a fully written file, not a partial instruction.
-async function publish(run: FleetRun, action: Action, ports:AdvancePorts, proofs:Preconditions): Promise<void> {
+async function publish(run: FleetRun, action: Action, ports:AdvancePorts, proofs:Preconditions): Promise<FleetRun> {
   let linkAttempted = false;
   try {
     const root = resolve(run.directory), dir = join(root, "outbox");
@@ -107,9 +120,10 @@ async function publish(run: FleetRun, action: Action, ports:AdvancePorts, proofs
       await handle.writeFile(bytes); await handle.sync();
       const written = await handle.stat();
       await handle.close(); handle = undefined;
-      await withProcessLock(root,"fleet-record",async () => {
+      return await withProcessLock(root,"fleet-record",async () => {
         const current = await ports.openRun(root);
-        if (current.revision !== run.revision || current.specSha256 !== run.specSha256 || !bytes.equals(encodeRequest(pinnedRequest(current,action)))) throw Error("revision-conflict");
+        checkIntent(run,current,action);
+        if (!bytes.equals(encodeRequest(pinnedRequest(current,action)))) throw Error("revision-conflict");
         await checkDir(root);
         const after = await checkDir(dir), st = await lstat(temp);
         if (before.dev !== after.dev || before.ino !== after.ino || st.dev !== written.dev || st.ino !== written.ino || st.nlink !== 1 || st.ctimeMs !== written.ctimeMs) throw Error("unavailable");
@@ -121,9 +135,10 @@ async function publish(run: FleetRun, action: Action, ports:AdvancePorts, proofs
         if (published.nlink !== 1 || published.dev !== written.dev || published.ino !== written.ino || await realpath(file) !== file) throw Error("unavailable");
         const directory = await open(dir, constants.O_RDONLY | constants.O_NOFOLLOW);
         try { await directory.sync(); } finally { await directory.close(); }
+        return current;
       });
     } finally { await handle?.close(); if (created) await unlink(temp).catch(() => {}); }
-  } catch (error) { if (error instanceof Error && error.message === "revision-conflict") throw error; if (!linkAttempted) throw new Error("unpublished"); throw error; }
+  } catch (error) { if (!linkAttempted) throw new Error("unpublished"); throw error; }
 }
 /** Without a wired proof source this deliberately cannot schedule effects. */
 export async function advance(input: FleetRun, receipt?: unknown, deps?: AdvanceDeps): Promise<AdvanceResult> {
@@ -172,32 +187,34 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
       if (current.revision !== run.revision || current.specSha256 !== run.specSha256) throw new Error("revision-conflict");
       const selectedRun = run;
       const intent = { target:action.target, action:action.operationId, step:action.step, ...(action.session === undefined ? {} : {session:action.session}) };
-      run = await ports.transition(run.directory,run.revision,{...intent,kind:"intent"});
-      const after = await ports.openRun(run.directory), later = ports.now();
-      if (after.revision !== run.revision || after.specSha256 !== run.specSha256) throw new Error("revision-conflict");
-      try { p = await ports.preconditions(after, later); }
-      catch {
-        run = await ports.transition(after.directory, after.revision, { ...intent, kind: "unpublished" });
-        return { ...run, refusal:"observation-missing" };
-      }
-      const refreshedAt = ports.now();
-      const reason = refusal(after, refreshedAt, p) ??
-        (ports.nextActions(selectedRun, p.census.homes, refreshedAt).some(candidate =>
-          candidate.target === action.target && candidate.step === action.step && candidate.session === action.session && candidate.operationId === action.operationId)
-          ? undefined : "owner-drift");
+      run = await serialized(run.directory, () => ports.transition(run.directory,run.revision,{...intent,kind:"intent"}));
+      const granted = run;
+      const settle = (unknown = false) => serialized(granted.directory, async () => {
+        const current = await ports.openRun(granted.directory);
+        checkIntent(granted,current,action);
+        return ports.transition(current.directory,current.revision,unknown
+          ? { ...intent, kind:"observe", reason:"unknown-effect" }
+          : { ...intent, kind:"unpublished" });
+      });
+      let reason:Reason|undefined;
+      try {
+        const after = await ports.openRun(run.directory);
+        checkIntent(granted,after,action);
+        p = await ports.preconditions(after, ports.now());
+        const refreshedAt = ports.now();
+        reason = refusal(after, refreshedAt, p) ??
+          (ports.nextActions(selectedRun, p.census.homes, refreshedAt).some(candidate =>
+            candidate.target === action.target && candidate.step === action.step && candidate.session === action.session && candidate.operationId === action.operationId)
+            ? undefined : "owner-drift");
+      } catch { reason = "observation-missing"; }
       if (reason) {
-        run = await ports.transition(after.directory, after.revision, { ...intent, kind: "unpublished" });
+        run = await settle();
         if (reason !== "owner-drift") return {...run,refusal:reason};
         localRefusal = reason;
         continue;
       }
-      try { await publish(after, action, ports, p); run = after; }
-      catch (error) {
-        if (error instanceof Error && error.message === "revision-conflict") throw error;
-        run = await ports.transition(after.directory, after.revision, error instanceof Error && error.message === "unpublished"
-          ? { ...intent, kind: "unpublished" }
-          : { ...intent, kind: "observe", reason: "unknown-effect" });
-      }
+      try { run = await serialized(run.directory, () => publish(granted, action, ports, p)); }
+      catch (error) { run = await settle(!(error instanceof Error && error.message === "unpublished")); }
     }
   } catch (error) {
     const code = error instanceof Error ? error.message : "";

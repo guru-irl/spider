@@ -1,7 +1,7 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
 import childProcess, { execFileSync, type SpawnSyncOptions } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -205,6 +205,48 @@ it("does not launch the native probe for a dependency linked outside the install
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
   expect(nativeAttempts).toBe(0);
+});
+
+it("refuses a modified JavaScript wrapper before starting any readback child", async () => {
+  const { input, deps } = fixture();
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  let readback = false, attempts = 0;
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (readback) attempts++;
+    if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
+    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([process.execPath, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const staged = await probeLaunch(input);
+  expect(staged.ok).toBe(true);
+  if (!staged.ok) throw new Error("staging failed");
+  const wrapper = join(deps, "better-sqlite3", "lib", "index.js");
+  const original = readFileSync(wrapper, "utf8");
+  const changed = original.replace("'use strict'", '"use strict"');
+  expect(changed).not.toBe(original);
+  writeFileSync(wrapper, changed);
+  readback = true;
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps })).toEqual({ ok: false, reason: "deps-digest" });
+  expect(attempts).toBe(0);
+});
+
+it("refuses an extra JavaScript dependency loaded only during readback", async () => {
+  const { root, input, deps } = fixture();
+  bypassHelpChildren();
+  const wrapper = join(deps, "better-sqlite3", "lib", "index.js");
+  const activate = join(root, "activate"), loaded = join(root, "loaded");
+  writeFileSync(join(deps, "better-sqlite3", "lib", "readback-only.js"),
+    `require('node:fs').writeFileSync(${JSON.stringify(loaded)}, 'loaded')`);
+  writeFileSync(wrapper, `if (require('node:fs').existsSync(${JSON.stringify(activate)})) require('./readback-only');\n` + readFileSync(wrapper, "utf8"));
+  const staged = await probeLaunch(input);
+  expect(staged.ok).toBe(true);
+  if (!staged.ok) throw new Error("staging failed");
+  expect(existsSync(loaded)).toBe(false);
+  writeFileSync(activate, "go");
+  const result = await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps });
+  expect.soft(existsSync(loaded)).toBe(true);
+  expect(result).toEqual({ ok: false, reason: "deps-digest" });
 });
 
 it("rejects installed readback without the saved dependency evidence", async () => {

@@ -633,6 +633,21 @@ it("writes confirmed outcomes with the plan and protects the output", () => {
   expect(runSettleCli(["--paths-file", input, "--out", output, "--confirm", plan.digest], io, noHolders)).toBe(1);
 });
 
+it("writes an empty outcome with the error when the confirmation digest differs", () => {
+  const path = fixture(); leftover(path);
+  const root = dirname(path), input = join(root, "paths.txt"), output = join(root, "result.json");
+  writeFileSync(input, `${path}\n`, { mode: 0o600 });
+  const digest = settleDigest(planSettle([path], noHolders));
+  let error = "";
+  expect(runSettleCli(["--paths-file", input, "--out", output, "--confirm", "0".repeat(64)], { out() {}, err(s) { error += s; } }, noHolders)).toBe(1);
+  expect(JSON.parse(readFileSync(output, "utf8"))).toMatchObject({
+    plan: { digest }, results: { version: 1, digest, settled: [], held: [], clean: [] }, error: { code: "digest-mismatch" },
+  });
+  expect(error).toBe("Settle refused: digest-mismatch.\n");
+  expect(statSync(output).mode & 0o777).toBe(0o600);
+  expect(existsSync(`${path}-wal`)).toBe(true);
+});
+
 it("persists a partial result and bounded reason when a later store changes", () => {
   const root = dirname(fixture()), first = join(root, "a.db"), second = join(root, "b.db");
   leftover(first); leftover(second);

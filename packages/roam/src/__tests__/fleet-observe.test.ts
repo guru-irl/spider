@@ -4,6 +4,8 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { managedReadback, observeAction } from "../fleet-observe";
+import { openRun, transition, type FleetSpec } from "../fleet-record";
+import { verifyReceipt } from "../fleet-evidence";
 
 const run = "11111111-1111-4111-8111-111111111111";
 const action = "22222222-2222-4222-8222-222222222222";
@@ -109,4 +111,34 @@ describe("independent observation", () => {
     const f = fixture();
     await expect(observeAction(other, action, 1, managedReadback(f.root))).rejects.toThrow("evidence-conflict");
   });
+});
+
+
+it("binds a real record, observer and receipt to the sealed spec", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "fleet-binding-")); roots.push(root);
+  const now = Date.now();
+  const spec: FleetSpec = { version: 1, run, readyAt: now - 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "build", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
+  let state = await openRun(root, spec);
+  state = await transition(root, state.revision, { kind: "intent", target, action, step: "preflight" });
+  const entry = state.targets[0].history[0];
+  mkdirSync(join(root, "observations"), { mode: 0o700 }); mkdirSync(join(root, "inbox"), { mode: 0o700 });
+  writeFileSync(join(root, "observations", `${action}.pin.json`), JSON.stringify({ version: 1, run, action, target, job: "job-1", intentAt: entry.intentAt }), { mode: 0o600 });
+  writeFileSync(join(root, "observations", `${action}.capture`), JSON.stringify({ run, step: "preflight", revision: entry.revision }), { mode: 0o600 });
+  const observed = await observeAction(target, action, entry.intentAt, managedReadback(root));
+  expect(observed.facts.specSha256).toBe(state.specSha256);
+  const reference = `${target}.${action}.json`;
+  writeFileSync(join(root, "inbox", reference), JSON.stringify({ version: 1, run, target, action, step: "preflight", revision: entry.revision, at: observed.at, digest: observed.digest, owner: null, reference, exit: 0 }), { mode: 0o600 });
+  expect(verifyReceipt(state, { target, action, reference }, observed)).toMatchObject({ kind: "success" });
+});
+
+it("rejects duplicate keys, escaped duplicate keys, BOMs and invalid UTF-8", async () => {
+  const f = fixture(), path = `observations/${action}.capture`;
+  const raw = JSON.stringify(f.facts);
+  for (const input of [raw.replace('"step":"install"', '"step":"install","step":"install"'), raw.replace('"step":"install"', '"step":"install","st\\u0065p":"install"'), `\uFEFF${raw}`, Buffer.concat([Buffer.from(raw.slice(0, -1)), Buffer.from([0xff, 0x7d])])]) {
+    f.file(path, input);
+    await expect(observeAction(target, action, 1, managedReadback(f.root))).rejects.toThrow("evidence-conflict");
+  }
+  f.file(path, raw);
+  f.file(`observations/${action}.pin.json`, JSON.stringify(f.pin).replace('"job":"job-1"', '"job":"job-1","job":"job-1"'));
+  await expect(observeAction(target, action, 1, managedReadback(f.root))).rejects.toThrow("evidence-conflict");
 });

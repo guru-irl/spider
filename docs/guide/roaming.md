@@ -44,7 +44,7 @@ A maintenance marker alone does not permit a stop. Stop only after matching-run 
 
 Resume requires separate authorization, a verified install outcome, and independent installed readback. Keep external restart inhibition in place during reconciliation. If a reply is lost, repeat resume with the same run and record so it observes the prior action. An unsettled start remains pending. A failed or unknown install requires separate reviewed recovery; matching disk bytes alone do not authorize a restart.
 
-The fleet command requires a separately verified detached operator outside the process trees and release paths being replaced. Start and resume publish instructions; a separately supervised executor performs authorized work and returns receipts. `fleet status --run-dir <dir>` reads recorded progress and the original deadline without issuing work. It does not authorize dispatch. Pending effects require independent observation. The fleet command remains closed until its independent preconditions are available and verified.
+The fleet command requires a separately verified detached operator outside the process trees and release paths being replaced. Start and resume cannot publish instructions until independent preconditions are wired. A separately supervised executor would perform authorized work and return receipts. `fleet status --run-dir <dir>` reads recorded progress and the original deadline without issuing work. It does not authorize dispatch. Pending effects require independent observation. The fleet command remains closed until its independent preconditions are available and verified.
 
 ## Enable intercom on one box
 

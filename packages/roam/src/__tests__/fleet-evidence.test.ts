@@ -172,3 +172,12 @@ test("allows late evidence without extending the deadline and rejects a differen
   f.run.spec.machines = [];
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
 });
+
+
+test("rejects duplicate receipt keys, a BOM and malformed UTF-8", () => {
+  const f = fixture(), file = join(f.run.directory, "inbox", f.input.reference), raw = JSON.stringify(f.receipt);
+  for (const bytes of [Buffer.from(raw.replace('"exit":0', '"exit":0,"exit":0')), Buffer.from(`\uFEFF${raw}`), Buffer.concat([Buffer.from(raw.slice(0, -1)), Buffer.from([0xff, 0x7d])])]) {
+    writeFileSync(file, bytes);
+    expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
+  }
+});

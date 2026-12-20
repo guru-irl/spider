@@ -27,13 +27,13 @@ function completed(target: TargetState, homes: readonly Home[]): Set<string> | n
   const adopted = new Set<string>();
   for (const entry of target.history) {
     const { intent, result } = entry;
-    if (intent.target !== target.target || result?.kind !== "success" || intent.step !== steps[phase]) return null;
+    if (intent.target !== target.target || intent.step !== steps[phase] || (result?.kind !== "success" && result?.kind !== "unpublished")) return null;
     if (intent.step === "adoption") {
-      if (!intent.session || !homes.some(h => h.sessionId === intent.session) || adopted.has(intent.session)) return null;
-      adopted.add(intent.session);
+      if (homes.length ? !intent.session || !homes.some(h => h.sessionId === intent.session) || adopted.has(intent.session) : intent.session !== undefined) return null;
+      if (result.kind === "success" && intent.session) adopted.add(intent.session);
     } else {
       if (intent.session !== undefined) return null;
-      phase++;
+      if (result.kind === "success") phase++;
     }
   }
   return target.next === steps[phase] ? adopted : null;

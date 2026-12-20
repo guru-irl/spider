@@ -1,9 +1,11 @@
-import { createHash } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { link, lstat, open, realpath, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { readPrivateJson, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "./machine-id";
+import { strictFleetJson } from "./fleet-observe";
 
 export type RunId = string;
 export type Digest = string;
@@ -14,7 +16,7 @@ export type Reason = "missing-reply"|"unknown-effect"|"explicit-failure"|"receip
 export type Home = {sessionId:string;machine:MachineId;epoch:number;owner:Owner|null;role:"ordinary"|"router"|"controller";build:string|null};
 export type FleetSpec = {version:1;run:RunId;readyAt:Ms;releaseSha256:Digest;schema:number;runtime:string;build:string;machines:readonly MachineId[];homes:readonly Home[];scopeSha256:Digest;authoritySha256:Digest;settings:Readonly<Record<MachineId,Digest>>};
 export type Effect = {target:MachineId;action:RunId;step:Step;session?:string};
-export type FleetEvent = Effect & ({kind:"intent"}|{kind:"success";digest:Digest}|{kind:"failed"|"hold"|"observe";reason:Reason});
+export type FleetEvent = Effect & ({kind:"intent"}|{kind:"unpublished"}|{kind:"success";digest:Digest}|{kind:"failed"|"hold"|"observe";reason:Reason});
 export type Entry = {intent:Effect;intentAt:Ms;revision:number;result:Exclude<FleetEvent,{kind:"intent"}>|null};
 export type TargetState = {target:MachineId;history:readonly Entry[];next:Step|"observe"|"hold"|"done"};
 export type FleetRun = {directory:string;spec:FleetSpec;specSha256:Digest;revision:number;deadline:Ms;lastAt:Ms;targets:readonly TargetState[];next:readonly TargetState["next"][]};
@@ -51,31 +53,40 @@ function validEffect(e:unknown): e is Effect {
 function validEvent(e:unknown): e is FleetEvent {
   if (!object(e)) return false;
   const {kind,digest: d,reason,...effect} = e;
-  return validEffect(effect) && (kind === "intent" ? !Object.hasOwn(e,"digest") && !Object.hasOwn(e,"reason") : kind === "success" ? digest(d) && !Object.hasOwn(e,"reason") : ["failed","hold","observe"].includes(kind as string) && reasons.includes(reason as Reason) && !Object.hasOwn(e,"digest"));
+  return validEffect(effect) && ((kind === "intent" || kind === "unpublished") ? !Object.hasOwn(e,"digest") && !Object.hasOwn(e,"reason") : kind === "success" ? digest(d) && !Object.hasOwn(e,"reason") : ["failed","hold","observe"].includes(kind as string) && reasons.includes(reason as Reason) && !Object.hasOwn(e,"digest"));
 }
 function next(target:Stored["targets"][number], spec:FleetSpec):TargetState["next"] {
   const last = target.history.at(-1);
   if (!last) return "preflight";
   if (!last.result || last.result.kind === "observe") return "observe";
+  if (last.result.kind === "unpublished") return last.intent.step;
   if (last.result.kind !== "success") return "hold";
   if (last.intent.step !== "adoption") return steps[steps.indexOf(last.intent.step) + 1];
   const done = new Set(target.history.filter(e => e.intent.step === "adoption" && e.result?.kind === "success").map(e => e.intent.session));
   return spec.homes.some(h => h.machine === target.target && !done.has(h.sessionId)) ? "adoption" : "done";
 }
-async function directory(path:string):Promise<string> {
+async function directory(path:string, writable = false):Promise<string> {
   if (!isAbsolute(path) || resolve(path) !== await realpath(path).catch(() => "")) throw Error("record-invalid");
   const st = await lstat(path).catch(() => { throw Error("record-invalid"); });
-  if (!st.isDirectory() || st.isSymbolicLink() || (process.platform !== "win32" && (st.mode & 0o7777) !== 0o700) || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
+  if (!st.isDirectory() || st.isSymbolicLink() || (process.platform !== "win32" && (writable ? (st.mode & 0o7777) !== 0o700 : (st.mode & 0o7077) !== 0 || (st.mode & 0o500) !== 0o500)) || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
   return path;
 }
 async function load(dir:string):Promise<Stored> {
-  const raw = await readPrivateJson(join(dir,"fleet.json"), async handle => {
+  let parsed:unknown;
+  await readPrivateJson(join(dir,"fleet.json"), async handle => {
     const st = await handle.stat();
-    if (st.nlink !== 1 || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
+    if (!st.isFile() || st.size > 1024 * 1024 || st.nlink !== 1 || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
+    const bytes = Buffer.alloc(st.size + 1); let pos = 0;
+    while (pos < bytes.length) { const result = await handle.read(bytes, pos, bytes.length - pos, pos); if (!result.bytesRead) break; pos += result.bytesRead; }
+    if (pos !== st.size) throw Error("record-invalid");
+    const end = await handle.stat();
+    if (end.size !== st.size || end.mtimeMs !== st.mtimeMs || end.ctimeMs !== st.ctimeMs) throw Error("record-invalid");
+    try { parsed = strictFleetJson(bytes.subarray(0, pos)); } catch { throw Error("record-invalid"); }
   }).catch(error => {
     if (error instanceof SyntaxError || error instanceof Error && error.message === "record-invalid" || object(error) && ["invalid-state-file","unsafe-state-path"].includes(String(error.code))) throw Error("record-invalid");
     throw Error("unavailable");
   });
+  const raw = parsed;
   if (!object(raw) || !keys(raw,["spec","specSha256","revision","lastAt","targets"]) || !validSpec(raw.spec) || raw.specSha256 !== hash(raw.spec) || !uint(raw.revision) || !uint(raw.lastAt) || raw.lastAt < raw.spec.readyAt || !Array.isArray(raw.targets) || raw.targets.length !== raw.spec.machines.length) throw Error("record-invalid");
   const actions = new Set<string>(), revisions = new Set<number>();
   for (const [i,t] of raw.targets.entries()) {
@@ -86,7 +97,7 @@ async function load(dir:string):Promise<Stored> {
       if (e.result !== null && (!validEvent(e.result) || e.result.kind === "intent" || !equal(e.intent, Object.fromEntries(Object.entries(e.result).filter(([k]) => !["kind","digest","reason"].includes(k)))))) throw Error("record-invalid");
       if (next({target:t.target as string,history:prior},raw.spec) !== e.intent.step || (prior.length && (e.revision <= prior[prior.length-1].revision || e.intentAt < prior[prior.length-1].intentAt))) throw Error("record-invalid");
       const effect = e.intent, homes = raw.spec.homes.filter(h => h.machine === t.target);
-      if (effect.step === "adoption" ? (homes.length ? !effect.session || !homes.some(h => h.sessionId === effect.session) : effect.session !== undefined) || prior.some(p => p.intent.step === "adoption" && p.intent.session === effect.session) : effect.session !== undefined) throw Error("record-invalid");
+      if (effect.step === "adoption" ? (homes.length ? !effect.session || !homes.some(h => h.sessionId === effect.session) : effect.session !== undefined) || prior.some(p => p.intent.step === "adoption" && p.intent.session === effect.session && p.result?.kind !== "unpublished") : effect.session !== undefined) throw Error("record-invalid");
       prior.push(e as Entry); actions.add(e.intent.action); revisions.add(e.revision);
     }
   }
@@ -101,7 +112,7 @@ async function locked<T>(dir:string,work:()=>Promise<T>):Promise<T> {
   try {
     const before = await lstat(dir);
     return await withProcessLock(dir,"fleet-record",async () => {
-      await directory(dir);
+      await directory(dir,true);
       const after = await lstat(dir);
       if (before.dev !== after.dev || before.ino !== after.ino) throw Error("record-invalid");
       return work();
@@ -112,8 +123,31 @@ async function locked<T>(dir:string,work:()=>Promise<T>):Promise<T> {
     throw Error("unavailable");
   }
 }
+// The observer hashes these exact canonical bytes; never replace an existing seal.
+async function sealSpec(dir:string, spec:FleetSpec):Promise<void> {
+  const bytes = Buffer.from(canonical(spec));
+  if (bytes.length > 1024 * 1024) throw Error("record-invalid");
+  const file = join(dir,"spec.json"), temp = join(dir,`.spec-${randomUUID()}`);
+  let created = false;
+  try {
+    const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    created = true;
+    try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+    try { await link(temp,file); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    await unlink(temp); created = false;
+    const sealed = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const st = await sealed.stat();
+      if (!st.isFile() || st.nlink !== 1 || st.size !== bytes.length || (process.platform !== "win32" && (st.mode & 0o7777) !== 0o600) || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
+      if (!(await sealed.readFile()).equals(bytes)) throw Error("spec-changed");
+    } finally { await sealed.close(); }
+    const parent = await open(dir, constants.O_RDONLY);
+    try { await parent.sync(); } finally { await parent.close(); }
+  } finally { if (created) await unlink(temp).catch(() => {}); }
+}
 export async function openRun(path:string,spec?:FleetSpec):Promise<FleetRun> {
-  const dir = await directory(path);
+  const dir = await directory(path, spec !== undefined);
   if (spec === undefined) return view(dir,await load(dir));
   if (!validSpec(spec)) throw Error("record-invalid");
   return locked(dir, async () => {
@@ -124,14 +158,16 @@ export async function openRun(path:string,spec?:FleetSpec):Promise<FleetRun> {
       if (st) throw error;
       if (Date.now() < spec.readyAt || Date.now() >= spec.readyAt + 600000) throw Error("transition-invalid");
       state = {spec,specSha256:hash(spec),revision:0,lastAt:spec.readyAt,targets:spec.machines.map(target => ({target,history:[]}))};
+      await sealSpec(dir,spec);
       await writePrivateJson(join(dir,"fleet.json"),state);
     }
     if (state.specSha256 !== hash(spec)) throw Error("spec-changed");
+    await sealSpec(dir,spec);
     return view(dir,state);
   });
 }
 export async function transition(path:string,expectedRevision:number,event:FleetEvent):Promise<FleetRun> {
-  const dir = await directory(path);
+  const dir = await directory(path,true);
   if (!uint(expectedRevision) || !validEvent(event)) throw Error("transition-invalid");
   return locked(dir,async () => {
     const state = await load(dir), target = state.targets.find(t => t.target === event.target);
@@ -148,7 +184,7 @@ export async function transition(path:string,expectedRevision:number,event:Fleet
       const {kind:_,...intent} = event;
       target.history.push({intent,intentAt:now,revision:state.revision+1,result:null});
     } else {
-      if (!entry || target.history.at(-1) !== entry || (entry.result && entry.result.kind !== "observe")) throw Error("receipt-conflict");
+      if (!entry || target.history.at(-1) !== entry || (entry.result && (entry.result.kind !== "observe" || event.kind === "unpublished"))) throw Error("receipt-conflict");
       const {kind:_,digest: _digest,reason: _reason,...effect} = event as FleetEvent & {digest?:string;reason?:string};
       if (!equal(entry.intent,effect)) throw Error("receipt-conflict");
       entry.result = event;

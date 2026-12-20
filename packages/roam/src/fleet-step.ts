@@ -39,10 +39,15 @@ function selection(input: unknown): Selection {
 function refusal(run: FleetRun, now: number, p: Preconditions): Reason | undefined {
   if (!Number.isSafeInteger(now) || now < run.lastAt) return "clock-uncertain";
   if (run.deadline !== run.spec.readyAt + 600000 || now >= run.deadline) return "deadline";
-  if (p?.reservation?.ok !== true) return "reservation-lost";
-  if (p.authority?.ok !== true) return "not-authorized";
-  if (p.compatibility?.ok !== true) return "incompatible";
-  if (p.inhibition?.ok !== true || p.routerHandoff?.ok !== true || p.reloadDrain?.ok !== true || !p.census || !Array.isArray(p.census.homes)) return "observation-missing";
+  const checks: [Check | undefined, Reason][] = [
+    [p?.reservation, "reservation-lost"], [p?.authority, "not-authorized"], [p?.compatibility, "incompatible"],
+    [p?.inhibition, "observation-missing"], [p?.routerHandoff, "observation-missing"], [p?.reloadDrain, "observation-missing"],
+  ];
+  const allowed = new Set<Reason>(["missing-reply", "unknown-effect", "explicit-failure", "receipt-invalid", "evidence-conflict", "observation-missing", "stale", "owner-drift", "build-mismatch", "settings-mismatch", "health-failed", "deadline", "clock-uncertain", "reservation-lost", "incompatible", "not-authorized", "unavailable"]);
+  for (const [check, fallback] of checks) {
+    if (check?.ok !== true) return check && check.ok === false && allowed.has(check.reason as Reason) ? check.reason as Reason : fallback;
+  }
+  if (!p.census || !Array.isArray(p.census.homes)) return "observation-missing";
   const latest = Math.max(0, ...run.targets.flatMap(t => t.history.map(e => e.intentAt)));
   if (!Number.isSafeInteger(p.census.at) || p.census.at < latest || p.census.at > now || now - p.census.at > 120000) return "stale";
   return undefined;
@@ -56,30 +61,34 @@ async function recordRefusal(run: FleetRun, reason: Reason, ports: AdvancePorts)
 }
 // The exclusive hard link publishes a fully written file, not a partial instruction.
 async function publish(run: FleetRun, action: Action, now: () => number): Promise<void> {
-  const root = resolve(run.directory), dir = join(root, "outbox");
-  const checkDir = async (path: string) => {
-    const s = await lstat(path);
-    if (!s.isDirectory() || s.isSymbolicLink() || (process.getuid && s.uid !== process.getuid()) || (process.platform !== "win32" && (s.mode & 0o777) !== 0o700) || await realpath(path) !== path) throw new Error("unavailable");
-  };
-  await checkDir(root);
+  let linkAttempted = false;
   try {
-    await mkdir(dir, { mode: 0o700 });
-    const parent = await open(root, constants.O_RDONLY);
-    try { await parent.sync(); } finally { await parent.close(); }
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-  await checkDir(dir);
-  const temp = join(dir, `.instruction-${randomUUID()}`), file = join(dir, `${action.operationId}.json`);
-  let handle, created = false;
-  try {
-    handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); created = true;
-    const instruction = { version: 1, run: run.spec.run, revision: run.revision, target: action.target, action: action.operationId, step: action.step, ...(action.session === undefined ? {} : { session: action.session }) };
-    await handle.writeFile(`${JSON.stringify(instruction)}\n`); await handle.sync(); await handle.close(); handle = undefined;
-    await checkDir(root); await checkDir(dir);
-    const at = now(); if (!Number.isSafeInteger(at) || at < run.lastAt || at >= run.deadline) throw new Error("deadline");
-    await link(temp, file);
-    const directory = await open(dir, constants.O_RDONLY);
-    try { await directory.sync(); } finally { await directory.close(); }
-  } finally { await handle?.close(); if (created) await unlink(temp).catch(() => {}); }
+    const root = resolve(run.directory), dir = join(root, "outbox");
+    const checkDir = async (path: string) => {
+      const s = await lstat(path);
+      if (!s.isDirectory() || s.isSymbolicLink() || (process.getuid && s.uid !== process.getuid()) || (process.platform !== "win32" && (s.mode & 0o777) !== 0o700) || await realpath(path) !== path) throw new Error("unavailable");
+    };
+    await checkDir(root);
+    try {
+      await mkdir(dir, { mode: 0o700 });
+      const parent = await open(root, constants.O_RDONLY);
+      try { await parent.sync(); } finally { await parent.close(); }
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    await checkDir(dir);
+    const temp = join(dir, `.instruction-${randomUUID()}`), file = join(dir, `${action.operationId}.json`);
+    let handle, created = false;
+    try {
+      handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); created = true;
+      const instruction = { version: 1, run: run.spec.run, revision: run.revision, target: action.target, action: action.operationId, step: action.step, ...(action.session === undefined ? {} : { session: action.session }) };
+      await handle.writeFile(`${JSON.stringify(instruction)}\n`); await handle.sync(); await handle.close(); handle = undefined;
+      await checkDir(root); await checkDir(dir);
+      const at = now(); if (!Number.isSafeInteger(at) || at < run.lastAt || at >= run.deadline) throw new Error("deadline");
+      linkAttempted = true;
+      await link(temp, file);
+      const directory = await open(dir, constants.O_RDONLY);
+      try { await directory.sync(); } finally { await directory.close(); }
+    } finally { await handle?.close(); if (created) await unlink(temp).catch(() => {}); }
+  } catch (error) { if (!linkAttempted) throw new Error("unpublished"); throw error; }
 }
 /** Without a wired proof source this deliberately cannot schedule effects. */
 export async function advance(input: FleetRun, receipt?: unknown, deps?: AdvanceDeps): Promise<AdvanceResult> {
@@ -109,7 +118,7 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
         if (code !== "observation-missing") return recordRefusal(run, "unavailable", ports);
       }
       event = ports.verifyReceipt(run, s, observation);
-      if (event.kind === "intent" || event.target !== s.target || event.action !== s.action || event.step !== entry.intent.step || event.session !== entry.intent.session) throw new Error("receipt-invalid");
+      if (event.kind === "intent" || event.kind === "unpublished" || event.target !== s.target || event.action !== s.action || event.step !== entry.intent.step || event.session !== entry.intent.session) throw new Error("receipt-invalid");
       run = await ports.transition(run.directory, run.revision, event);
     }
     const attempted = new Set<string>();
@@ -123,19 +132,28 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
       if (!action) return run;
       attempted.add(action.target);
       const target = run.targets.find(t => t.target === action.target), last = target?.history.at(-1);
-      if (!target || !isMachineId(action.target) || !uuid.test(action.operationId) || !steps.has(action.step) || (last && (last.result === null || last.result.kind !== "success")) || run.targets.some(t => t.history.some(e => e.intent.action === action.operationId))) throw new Error("transition-invalid");
+      if (!target || !isMachineId(action.target) || !uuid.test(action.operationId) || !steps.has(action.step) || (last && (last.result === null || (last.result.kind !== "success" && last.result.kind !== "unpublished"))) || run.targets.some(t => t.history.some(e => e.intent.action === action.operationId))) throw new Error("transition-invalid");
       const current = await ports.openRun(run.directory);
       if (current.revision !== run.revision || current.specSha256 !== run.specSha256) throw new Error("revision-conflict");
       run = await ports.transition(run.directory, run.revision, { kind: "intent", target: action.target, action: action.operationId, step: action.step, ...(action.session === undefined ? {} : { session: action.session }) });
       const after = await ports.openRun(run.directory), later = ports.now();
       if (after.revision !== run.revision || after.specSha256 !== run.specSha256) throw new Error("revision-conflict");
-      try { p = await ports.preconditions(after, later); } catch { return recordRefusal(after, "observation-missing", ports); }
-      const reason = refusal(after, ports.now(), p);
-      if (reason) return recordRefusal(after, reason, ports);
-      try { await publish(after, action, ports.now); run = after; }
+      const intent = { target: action.target, action: action.operationId, step: action.step, ...(action.session === undefined ? {} : { session: action.session }) };
+      try { p = await ports.preconditions(after, later); }
       catch {
-        const intent = { target: action.target, action: action.operationId, step: action.step, ...(action.session === undefined ? {} : { session: action.session }) };
-        run = await ports.transition(after.directory, after.revision, { ...intent, kind: "observe", reason: "unknown-effect" });
+        run = await ports.transition(after.directory, after.revision, { ...intent, kind: "unpublished" });
+        return recordRefusal(run, "observation-missing", ports);
+      }
+      const reason = refusal(after, ports.now(), p);
+      if (reason) {
+        run = await ports.transition(after.directory, after.revision, { ...intent, kind: "unpublished" });
+        return recordRefusal(run, reason, ports);
+      }
+      try { await publish(after, action, ports.now); run = after; }
+      catch (error) {
+        run = await ports.transition(after.directory, after.revision, error instanceof Error && error.message === "unpublished"
+          ? { ...intent, kind: "unpublished" }
+          : { ...intent, kind: "observe", reason: "unknown-effect" });
       }
     }
   } catch (error) {

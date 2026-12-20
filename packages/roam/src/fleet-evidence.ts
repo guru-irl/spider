@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { FleetEvent, FleetRun, Reason } from "./fleet-record.js";
-import type { Observation } from "./fleet-observe.js";
+import { strictFleetJson, type Observation } from "./fleet-observe.js";
 
 export type Receipt = import("./fleet-record.js").Effect & { version: 1; run: string; revision: number; at: number; digest: string; owner: import("./fleet-record.js").Owner | null; reference: string; exit: number };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -22,7 +22,7 @@ function readReceipt(root: string, name: string): unknown {
     let read = 0, count: number;
     while (read < data.length && (count = readSync(fd, data, read, data.length - read, null)) > 0) read += count;
     if (read !== st.size || fstatSync(fd).size !== st.size) throw Error("receipt-invalid");
-    return JSON.parse(data.subarray(0, read).toString("utf8"));
+    return strictFleetJson(data.subarray(0, read));
   } finally { closeSync(fd); }
 }
 

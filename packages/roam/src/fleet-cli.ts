@@ -2,7 +2,8 @@ import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { isMachineId } from "./machine-id";
-import type { FleetRun, FleetSpec } from "./fleet-record";
+import { strictFleetJson } from "./fleet-observe";
+import type { FleetRun, FleetSpec, Reason } from "./fleet-record";
 import type { PreconditionSource } from "./fleet-step";
 
 type IO = { out(text: string): void; err(text: string): void };
@@ -62,7 +63,7 @@ async function readSpec(file: string): Promise<FleetSpec> {
       length += bytesRead;
     }
     if (!length || length > 1024 * 1024) throw new Error("record-invalid");
-    return JSON.parse(buffer.subarray(0, length).toString("utf8")) as FleetSpec;
+    return strictFleetJson(buffer.subarray(0, length)) as FleetSpec;
   } catch { throw new Error("record-invalid"); } finally { await fd.close(); }
 }
 async function receiptSelection(run: FleetRun, file: string): Promise<{ target: string; action: string; reference: string }> {
@@ -82,13 +83,13 @@ const productionPreconditions: PreconditionSource = async () => {
   return { census: { at: 0, homes: [] }, reservation: missing, authority: missing, inhibition: missing,
     reloadDrain: missing, compatibility: missing, routerHandoff: missing };
 };
-function report(run: FleetRun, op: Command["op"], io: IO): number {
+function report(run: FleetRun & { refusal?: Reason }, op: Command["op"], io: IO): number {
   if (!uuid.test(run.spec.run) || !Array.isArray(run.next) || !run.next.length) throw new Error("record-invalid");
   const done = run.next.filter(x => x === "done").length, hold = run.next.filter(x => x === "hold").length;
   const pending = run.next.length - done - hold;
-  const code = hold ? 1 : pending ? 3 : 0;
+  const code = run.refusal || hold ? 1 : pending ? 3 : 0;
   const outcome = code === 0 ? "success" : code === 1 ? "hold" : "pending";
-  io.out(`${JSON.stringify({ version: 1, run: run.spec.run, phase: op, outcome, reason: outcome, counts: { done, hold, pending } })}\n`);
+  io.out(`${JSON.stringify({ version: 1, run: run.spec.run, phase: op, outcome, reason: run.refusal ?? (code === 0 ? "none" : code === 1 ? "unavailable" : "unknown-effect"), counts: { done, hold, pending } })}\n`);
   return code;
 }
 

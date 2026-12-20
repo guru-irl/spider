@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished, test, expect } from "vitest";
 import { advance } from "../fleet-step";
+import { openRun, type FleetSpec } from "../fleet-record";
 
 const runId = "00000000-0000-4000-8000-000000000001";
 const targets = ["00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003"];
@@ -23,7 +24,7 @@ function fixture() {
       const target = state.targets.find((t: any) => t.target === event.target);
       if (event.kind === "intent") target.history.push({ intent: { target: event.target, action: event.action, step: event.step }, intentAt: 2000, revision: rev + 1, result: null });
       else target.history.at(-1).result = event;
-      target.next = event.kind === "intent" || event.kind === "observe" ? "observe" : "hold";
+      target.next = event.kind === "unpublished" ? event.step : event.kind === "intent" || event.kind === "observe" ? "observe" : "hold";
       state.revision++; state.lastAt = 2000;
       if (crash) { crash = false; throw new Error("crash"); }
       return structuredClone(state);
@@ -72,6 +73,11 @@ test("an uncertain publication never overwrites an instruction or blocks an inde
   expect(readdirSync(join(f.directory, "outbox")).sort()).toEqual(actions.map(a => `${a}.json`).sort());
 });
 
+test.each(["reservation", "authority", "compatibility", "inhibition", "routerHandoff", "reloadDrain"]) ("preserves the refusal reason from %s", async key => {
+  const f = fixture(), base = f.ports.preconditions;
+  f.ports.preconditions = async () => ({ ...await base(), [key]: { ok: false, reason: "observation-missing" } });
+  expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("observation-missing");
+});
 test.each([
   ["reservation", "reservation-lost"], ["authority", "not-authorized"],
   ["compatibility", "incompatible"], ["inhibition", "observation-missing"],
@@ -109,14 +115,32 @@ test("refuses stale census, deadline and rewind without extending the window", a
   expect(f.read().revision).toBe(0);
   expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
 });
-test("losing authorization after intent records observation but publishes nothing", async () => {
-  const f = fixture(), base = f.ports.preconditions;
+test("an unpublished intent is rolled back after authorization flaps, then can be retried", async () => {
+  const f = fixture(), base = f.ports.preconditions, next = f.ports.nextActions;
+  f.ports.nextActions = (run: any) => next(run).filter((a: any) => a.target === targets[0]);
   let calls = 0;
-  f.ports.preconditions = async () => ({ ...await base(), authority: ++calls === 1 ? ok : { ok: false, reason: "lost" } });
+  f.ports.preconditions = async () => ({ ...await base(), authority: ++calls === 1 ? ok : { ok: false, reason: "not-authorized" } });
   const run = await advance(f.read(), undefined, f.ports);
   expect(run.refusal).toBe("not-authorized");
-  expect(run.targets[0].history[0].result).toMatchObject({ kind: "observe", reason: "not-authorized" });
+  expect(run.targets[0].history[0].result).toMatchObject({ kind: "unpublished" });
   expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
+  f.ports.preconditions = base;
+  f.ports.nextActions = (state: any) => next(state).filter((a: any) => a.target === targets[0]).map((a: any) => ({ ...a, operationId: actions[1] }));
+  const retried = await advance(f.read(), undefined, f.ports);
+  expect(retried.targets[0].history).toHaveLength(2);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([`${actions[1]}.json`]);
+});
+test("a failure before publication permits a later retry", async () => {
+  const f = fixture(), next = f.ports.nextActions;
+  f.ports.nextActions = (run: any) => next(run).filter((a: any) => a.target === targets[0]);
+  rmSync(join(f.directory, "outbox"), { recursive: true });
+  writeFileSync(join(f.directory, "outbox"), "not a directory");
+  const failed = await advance(f.read(), undefined, f.ports);
+  expect(failed.targets[0].history[0].result).toMatchObject({ kind: "unpublished" });
+  rmSync(join(f.directory, "outbox")); mkdirSync(join(f.directory, "outbox"), { mode: 0o700 });
+  f.ports.nextActions = (run: any) => next(run).filter((a: any) => a.target === targets[0]).map((a: any) => ({ ...a, operationId: actions[1] }));
+  await advance(f.read(), undefined, f.ports);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([`${actions[1]}.json`]);
 });
 test("a failed install cannot be reconciled into a restart while another target can proceed", async () => {
   const f = fixture(), next = f.ports.nextActions;
@@ -137,7 +161,7 @@ test("the default proof source refuses rather than scheduling when unwired", asy
   const f = fixture();
   const { preconditions: _source, ...providers } = f.ports;
   const run = await advance(f.read(), undefined, providers);
-  expect(run.refusal).toBe("reservation-lost");
+  expect(run.refusal).toBe("unavailable");
   expect(run.revision).toBe(0);
   expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
 });
@@ -151,4 +175,50 @@ test("rechecks the original deadline after the proof source settles", async () =
 test("unexpected provider errors do not expose private text", async () => {
   const f = fixture(); f.ports.openRun = async () => { throw new Error("private detail"); };
   await expect(advance(f.read(), undefined, f.ports)).rejects.toThrow(/^unavailable$/);
+});
+
+
+test("a real record and scheduler retry a proven-unpublished intent", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "fleet-retry-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  const spec: FleetSpec = { version: 1, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: [targets[0]], homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
+  const base = () => ({ census: { at: Date.now(), homes: [] }, reservation: ok, authority: ok, compatibility: ok, inhibition: ok, routerHandoff: ok, reloadDrain: ok });
+  let calls = 0;
+  const preconditions = async () => ({ ...base(), authority: ++calls === 2 ? { ok: false as const, reason: "not-authorized" } : ok });
+  const first = await advance(await openRun(directory, spec), undefined, { preconditions });
+  expect(first.refusal).toBe("not-authorized");
+  expect(first.targets[0].history[0].result).toMatchObject({ kind: "unpublished" });
+  const retry = await advance(first, undefined, { preconditions });
+  expect(retry.targets[0].history).toHaveLength(2);
+  expect(retry.targets[0].next).toBe("observe");
+  const files = readdirSync(join(directory, "outbox"));
+  expect(files).toHaveLength(1);
+  expect(JSON.parse(readFileSync(join(directory, "outbox", files[0]), "utf8"))).toMatchObject({ run: runId, target: targets[0], step: "preflight" });
+});
+
+
+test("real publication failure before linking can be retried after repair", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "fleet-repair-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  const spec: FleetSpec = { version: 1, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: [targets[0]], homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
+  const preconditions = async () => ({ census: { at: Date.now(), homes: [] }, reservation: ok, authority: ok, compatibility: ok, inhibition: ok, routerHandoff: ok, reloadDrain: ok });
+  writeFileSync(join(directory, "outbox"), "not a directory");
+  const failed = await advance(await openRun(directory, spec), undefined, { preconditions });
+  expect(failed.targets[0].history[0].result).toMatchObject({ kind: "unpublished" });
+  rmSync(join(directory, "outbox"));
+  const retry = await advance(await openRun(directory), undefined, { preconditions });
+  expect(retry.targets[0].history).toHaveLength(2);
+  expect(readdirSync(join(directory, "outbox"))).toHaveLength(1);
+});
+
+
+test("a receipt cannot reclassify a published intent as unpublished", async () => {
+  const f = fixture(), next = f.ports.nextActions;
+  f.ports.nextActions = (run: any) => next(run).filter((a: any) => a.target === targets[0]);
+  await advance(f.read(), undefined, f.ports);
+  f.ports.verifyReceipt = (_run: any, s: any) => ({ target: s.target, action: s.action, step: "preflight", kind: "unpublished" });
+  const selection = { target: targets[0], action: actions[0], reference: `${targets[0]}.${actions[0]}.json` };
+  await expect(advance(f.read(), selection, f.ports)).rejects.toThrow("receipt-invalid");
+  expect(f.read().targets[0].history[0].result).toBeNull();
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([`${actions[0]}.json`]);
 });

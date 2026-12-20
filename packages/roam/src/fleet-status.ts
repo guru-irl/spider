@@ -22,7 +22,6 @@ export async function fleetStatus(directory: string, io: IO, open?: OpenRun): Pr
   const clockReason = now < run.lastAt ? "clock-uncertain" : now >= run.deadline ? "deadline" : null;
   const counts = Object.fromEntries(states.map(state => [state, 0])) as Record<Next, number>;
   let heldReason: string | undefined;
-  let clockHeld = false;
   const next = run.targets.map((target: TargetState) => {
     const last = target.history.at(-1);
     let state: Next = target.next;
@@ -31,15 +30,15 @@ export async function fleetStatus(directory: string, io: IO, open?: OpenRun): Pr
     else if (last && (last.result?.kind === "failed" || last.result?.kind === "hold")) {
       state = "hold";
       heldReason ??= last.result.reason;
-    } else if (clockReason && state !== "done" && state !== "observe" && state !== "hold") {
+    } else if (clockReason && state !== "done" && state !== "hold") {
       state = "hold";
-      clockHeld = true;
     }
     counts[state]++;
     return { target: target.target, next: state };
   });
-  const outcome = counts.hold ? "hold" : counts.done === run.targets.length ? "complete" : "pending";
-  const reason = heldReason ?? (clockHeld ? clockReason : counts.hold ? "unavailable" : counts.observe ? "unknown-effect" : "none");
+  const clockBlocks = clockReason && counts.done !== run.targets.length;
+  const outcome = counts.hold || clockBlocks ? "hold" : counts.done === run.targets.length ? "complete" : "pending";
+  const reason = heldReason ?? (clockBlocks ? clockReason : counts.hold ? "unavailable" : counts.observe ? "unknown-effect" : "none");
   const result = { version: 1, run: run.spec.run, phase: "status", outcome, reason, deadline: run.deadline,
     advisory: true, counts, next: next.slice(0, 20), truncated: next.length > 20 };
   io.out(`${JSON.stringify(result)}\n`);

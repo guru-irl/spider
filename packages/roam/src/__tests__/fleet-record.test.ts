@@ -127,3 +127,33 @@ test("failed install remains terminal after reopening", async ({onTestFinished})
   expect((await openRun(dir)).next).toEqual(["hold"]);
   await expect(transition(dir,run.revision,{target:machine,action:"00000000-0000-4000-8000-000000000099",step:"resume",kind:"intent"})).rejects.toThrow("transition-invalid");
 });
+
+
+test("an explicitly unpublished intent is durable and permits a fresh action", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  let run = await openRun(dir, spec);
+  run = await transition(dir, run.revision, intent);
+  run = await transition(dir, run.revision, {...intent, kind:"unpublished"});
+  expect((await openRun(dir)).next).toEqual(["preflight"]);
+  run = await transition(dir, run.revision, {...intent, action:"00000000-0000-4000-8000-000000000004"});
+  expect(run.targets[0].history).toHaveLength(2);
+});
+
+test("rejects duplicate keys and a BOM in a stored record", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished); await openRun(dir,spec);
+  const file = join(dir,"fleet.json"), raw = await readFile(file,"utf8");
+  for (const invalid of [raw.replace('"revision":0', '"revision":0,"revision":0'), `\uFEFF${raw}`]) {
+    expect(invalid).not.toBe(raw);
+    await writeFile(file,invalid,{mode:0o600});
+    await expect(openRun(dir)).rejects.toThrow("record-invalid");
+  }
+});
+
+
+test("an observed unknown effect cannot be reclassified as unpublished", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished); let run = await openRun(dir, spec);
+  run = await transition(dir, run.revision, intent);
+  run = await transition(dir, run.revision, {...intent, kind:"observe", reason:"unknown-effect"});
+  await expect(transition(dir, run.revision, {...intent, kind:"unpublished"})).rejects.toThrow("receipt-conflict");
+  expect((await openRun(dir)).next).toEqual(["observe"]);
+});

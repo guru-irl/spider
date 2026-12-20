@@ -796,9 +796,13 @@ function sqliteWrapper(snapshot: DatabaseSnapshot, path: string): Db {
 
 type RecoverySource = { inventory: LegacyInventory; bytes: Buffer };
 
+type CollectOptions = { cohort: string; scratchRoot: string; transcriptLimit?: number;
+  recovery?: ReadonlyMap<string, RecoverySource>; format?: 1 | 2 };
 /** Collect evidence only. Recovery entries must be verified against a committed target and its v14 backup. */
-export function collectOffline(sources: SourceList, options: { cohort: string; scratchRoot: string; transcriptLimit?: number;
-  recovery?: ReadonlyMap<string, RecoverySource>; format?: 1 | 2 }): ManifestPart {
+export function collectOffline(sources: SourceList, options: CollectOptions & { format: 2 }): ManifestPart & { version: 2 };
+export function collectOffline(sources: SourceList, options: CollectOptions & { format?: 1 }): ManifestPart & { version: 1 };
+export function collectOffline(sources: SourceList, options: CollectOptions): ManifestPart;
+export function collectOffline(sources: SourceList, options: CollectOptions): ManifestPart {
   sources = parseSourceList(sources);
   const format = options.format ?? 1;
   if (format !== 1 && format !== 2) throw new Error("Invalid evidence format");

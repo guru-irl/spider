@@ -6,6 +6,7 @@ import {dirname,join} from "node:path";
 import {localBootId} from "@spider/herdr/sessions/id-lock";
 import {processStartIdentity} from "@spider/herdr/jobs/handoff";
 import {deployEnv} from "./deploy-owner";
+import {permitsContinuation,type ContinuationVerdict} from "./deploy-continue";
 import {readAdmission} from "./deploy-admission";
 import {isArtifact,jobArgv,type Check,artifactPath,canonicalJson,encodeRequest,parseRequest,encodeReceipt,parseReceipt,strictFleetJson,jobExit,type WireReceipt,type JobState} from "./deploy-wire";
 import {privateBytes,privateDirectory,publishEvidence,pinReadback,pendingReadback,captureReadback} from "./fleet-observe";
@@ -94,23 +95,27 @@ function instruction(site:Site,q:Request) {
   if (spec.version !== 2 || spec.run !== q.run || !spec.machines.includes(q.target) || workerFor({spec},q.target) !== q.workerSha256 ||
       (spec.hub === q.target) !== (site.role === "hub")) throw Error("invalid-input");
 }
-async function fence(site:Site,q:Request) {
+async function fence(site:Site,q:Request,verdict?:ContinuationVerdict) {
   const state = await readAdmission(site.root);
   if (state.state !== "valid") throw Error("not-authorized");
   const modes:Record<Request["step"],readonly string[]> = {
     preflight:["normal"],stage:["normal"],pause:["normal"],stop:["closed"],install:["closed"],verify:["closed"],
     resume:["closed"],health:["services"],restart:["services","roster"],adoption:["roster"],finish:["services","roster"],
   };
-  if (!modes[q.step].includes(state.mode) || state.mode !== "normal" && state.run !== q.run) throw Error("not-authorized");
+  if (verdict || !modes[q.step].includes(state.mode)) {
+    if (!permitsContinuation(site,q,state,verdict)) throw Error("not-authorized");
+  } else if (state.mode !== "normal" && state.run !== q.run) throw Error("not-authorized");
   return state;
 }
 /** The worker authenticates the grant and exclusively creates started.json first. */
-export async function execute(site:Site,q:Request,p:Provider):Promise<Executed> {
+export async function execute(site:Site,q:Request,p:Provider,verdict?:ContinuationVerdict):Promise<Executed> {
   q = parseRequest(encodeRequest(q)); site = {...site};
   const owner = started(site,q), boot = await localBootId();
   if (!boot || owner.pid !== process.pid || owner.birth !== processStartIdentity(process.pid)) throw Error("owner-drift");
   instruction(site,q);
-  readInputs(site,q,()=>undefined);
+  readInputs(site,q,value=>{
+    if (q.role === "act" && (q.step === "resume" || q.step === "finish") && value && Object.hasOwn(value,"prior") && !verdict) throw Error("not-authorized");
+  });
   if (q.role === "observe") {
     const act = parseRequest(privateBytes(artifactPath(site,q.run,q.action,"act","request.json"),65536));
     if (act.role !== "act" || act.nonce === q.nonce || !encodeRequest({...act,role:"observe",nonce:q.nonce}).equals(encodeRequest(q))) throw Error("invalid-input");
@@ -136,9 +141,9 @@ export async function execute(site:Site,q:Request,p:Provider):Promise<Executed> 
     return captured;
   }
   if (lstatSync(join(site.runDir,q.run,`${q.action}.revoked`),{throwIfNoEntry:false})) throw Error("not-authorized");
-  const admission = await fence(site,q);
+  const admission = await fence(site,q,verdict);
   save(path(site,q,"prepared.json"),{request:q,owner,boot,admission});
-  if (canonicalJson(await fence(site,q)) !== canonicalJson(admission)) throw Error("not-authorized");
+  if (canonicalJson(await fence(site,q,verdict)) !== canonicalJson(admission)) throw Error("not-authorized");
   instruction(site,q);
   readInputs(site,q,()=>undefined);
   const claim = await p.act({...site},structuredClone(q));
@@ -388,10 +393,10 @@ export function holdReceipt(site:Site,q:Request,boot:string):WireReceipt { retur
 
 /** Providers call this before each file, permit or manager change. An
  * interrupted step has no completion record and cannot be replayed. */
-export async function journalStep<T>(site:Site,q:Request,ordinal:number,expectedSha256:string,work:()=>Promise<T>):Promise<T> {
+export async function journalStep<T>(site:Site,q:Request,ordinal:number,expectedSha256:string,work:()=>Promise<T>,verdict?:ContinuationVerdict):Promise<T> {
   q = parseRequest(encodeRequest(q)); site = {...site};
   if (q.role !== "act" || !Number.isSafeInteger(ordinal) || ordinal < 0 || !/^[0-9a-f]{64}$/.test(expectedSha256)) throw Error("invalid-input");
-  const owner = started(site,q), boot = await localBootId(), admission = await fence(site,q);
+  const owner = started(site,q), boot = await localBootId(), admission = await fence(site,q,verdict);
   const prepared = privateBytes(path(site,q,"prepared.json"),131072);
   if (!boot || owner.pid !== process.pid || owner.birth !== processStartIdentity(process.pid) ||
       !prepared.equals(json({request:q,owner,boot,admission})) || lstatSync(path(site,q,"result.json"),{throwIfNoEntry:false})) throw Error("not-authorized");
@@ -401,7 +406,7 @@ export async function journalStep<T>(site:Site,q:Request,ordinal:number,expected
   }
   const intent = json({prepared:hash(prepared),ordinal,expectedSha256});
   publishEvidence(path(site,q,`step-${ordinal}.json`),intent);
-  if (canonicalJson(await fence(site,q)) !== canonicalJson(admission)) throw Error("not-authorized");
+  if (canonicalJson(await fence(site,q,verdict)) !== canonicalJson(admission)) throw Error("not-authorized");
   instruction(site,q);
   readInputs(site,q,()=>undefined);
   const result = await work();

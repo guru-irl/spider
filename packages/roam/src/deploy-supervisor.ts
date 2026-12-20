@@ -8,6 +8,7 @@ import type { PiSpawnRequest } from '@spider/herdr/sessions/launcher';
 import { exactLaunchArgv } from '@spider/herdr/sessions/launch-limits';
 import { launchHandoffPath } from '@spider/herdr/sessions/launch-handoff';
 import { artifactPath, canonicalJson, encodeRequest, parseRequest, parseSession, strictFleetJson, type Artifact, type Check, type Roster, type Request, type Session, type Site } from './deploy-wire';
+import { restartScope, type AbortAuthorizer } from './deploy-continue';
 import { privateBytes, publishEvidence } from './fleet-observe';
 import { findBoundLaunch, grantLaunch, publishLaunchFile, readAdmission, withDeploySpawn } from './deploy-admission';
 import { createExactLaunchAdapter } from './launcher';
@@ -196,6 +197,7 @@ export function verifyRestartedOwner(input:Session, raw:unknown, grant:unknown, 
 
 export type RestartTerminal = {core:string;terminal:string;live:boolean;cwd:string;session:string;operation:string;pid:number;argv:readonly string[]};
 export type RestartPorts = {
+  authorizeAbort?:AbortAuthorizer;
   readInputs<T>(site:Site,q:Request,parse:(value:unknown)=>T):T;
   expectedWorker(site:Site,q:Request):string;
   verifyCore(site:Site,q:Request,core:RestartInputs['core']):Promise<boolean>;
@@ -233,7 +235,7 @@ function verifyPi(input:RestartInputs['pi']):void {
         named.mode !== before.mode || named.uid !== before.uid || named.nlink !== 1n) throw Error('restart-pi-invalid');
   } finally { closeSync(fd); }
 }
-function verifySpec(site:Site,q:Request,inputs:RestartInputs):void {
+function verifySpec(site:Site,q:Request,inputs:RestartInputs,ports:RestartPorts) {
   if (q.target !== site.machine || q.parent !== q.run || site.runDir !== join(site.root,'roam','deploy','runs') || q.step !== 'restart' || q.verb !== 'restart' || !q.session ||
       inputs.census.from.run !== q.run || q.input.name !== 'spec.json' || q.input.sha256 !== q.specSha256) throw Error('restart-input-invalid');
   const bytes = privateBytes(artifactPath(site,q.run,q.action,'in','spec.json'),1048576);
@@ -242,12 +244,13 @@ function verifySpec(site:Site,q:Request,inputs:RestartInputs):void {
   if (!spec || spec.version !== 2 || spec.run !== q.run || !Array.isArray(spec.machines) || !spec.machines.includes(site.machine) ||
       (spec.hub === site.machine) !== (site.role === 'hub') || !Array.isArray(spec.homes) || !spec.settings ||
       spec.settings[site.machine] !== inputs.settingsSha256 || !Array.isArray(spec.build) || spec.build.length !== 2 ||
-      typeof spec.build[0] !== 'string' || typeof spec.build[1] !== 'string' || presenceBuild([spec.build[0],spec.build[1]]) !== inputs.expectedBuild) throw Error('restart-input-invalid');
+      typeof spec.build[0] !== 'string' || typeof spec.build[1] !== 'string') throw Error('restart-input-invalid');
   const homes = spec.homes.filter((home:unknown) => !!home && typeof home === 'object' && (home as {machine?:unknown}).machine === site.machine);
-  if (homes.length !== inputs.sessions.length || inputs.sessions.some(session => !homes.some(home => isDeepStrictEqual(home,session.home)))) throw Error('restart-input-invalid');
+  if (inputs.sessions.some(session => !homes.some(home => isDeepStrictEqual(home,session.home)))) throw Error('restart-input-invalid');
   const target = inputs.sessions.find(session => session.home.sessionId === q.session);
   if (!target || target.core !== inputs.core.coreId || target.provider !== inputs.selection.provider || target.model !== inputs.selection.model || target.thinking !== inputs.selection.thinking ||
       restartSelectionSha256(q.session,inputs.selection) !== inputs.selectionSha256) throw Error('restart-input-invalid');
+  return restartScope(site,q,inputs,target,homes,presenceBuild([spec.build[0],spec.build[1]]),ports.authorizeAbort);
 }
 async function rosterView(site:Site,q:Request,inputs:RestartInputs,ports:RestartPorts, phase:'initial'|'prepared'|'starting' = 'initial'):Promise<{homes:Home[];owner:RestartedOwner|null}> {
   const snapshot = await ports.snapshot(site,inputs.sessions);
@@ -307,7 +310,7 @@ function publishRestartArtifact(site:Site,q:Request,name:string,value:unknown):A
 export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, context:{q:Request;ports:RestartPorts}):Promise<RestartResult> {
   const {ports} = context, q = parseRequest(encodeRequest(context.q)), inputs = ports.readInputs(site,q,parseRestartInputs);
   if (q.role !== 'act' || !isDeepStrictEqual(roster.sessions,inputs.sessions) || ports.expectedWorker(site,q) !== q.workerSha256) throw Error('restart-input-invalid');
-  verifySpec(site,q,inputs);
+  const scope = verifySpec(site,q,inputs,ports);
   const session = inputs.sessions.find(item => item.home.sessionId === q.session)!;
   const pins = readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict), pin = pins.find(item => item.session === q.session);
   if (!pin) throw Error('restart-census-invalid');
@@ -334,12 +337,14 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
     const secret = randomBytes(32);
     let invokedAt:number|undefined, invocationSettled = false;
     try {
+      await scope.check();
       await grantLaunch(site.root,{run:q.run,generation:inputs.generation,session:session.home.sessionId,action:q.action},createHash('sha256').update(secret).digest('hex'));
       const hc = {...exact.hc,run:async (request:PiSpawnRequest) => withDeploySpawn(site.root,session.home.sessionId,inputs.generation,async claim => {
         if (!claim || claim.permit.action !== q.action) throw Error('admission-refused');
         await checkEnvironment(); verifyRestartPin(session,pin,inputs.selection);
         const last = await rosterView(site,q,inputs,ports,'prepared');
         if (last.owner) throw Error('restart-unverified');
+        await scope.check();
         const path = publishLaunchFile(site.root,claim);
         captured = [...request.argv];
         invokedAt = (base.now ?? Date.now)();
@@ -380,6 +385,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   if (!view.owner) throw Error('restart-unverified');
   const current = await readAdmission(site.root);
   if (current.state !== 'valid' || current.mode !== 'roster' || current.run !== q.run || current.generation !== inputs.generation) throw Error('admission-refused');
+  await scope.check();
   const terminal = await ports.terminalInfo(site,inputs.core,view.owner.terminal);
   verifyTerminal(terminal,site,session,view.owner,q,inputs.pi.path);
   if (captured && !isDeepStrictEqual(captured,terminal.argv) || replyTerminal && replyTerminal !== view.owner.terminal) throw Error('restart-unverified');
@@ -388,7 +394,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   const launch = publishRestartArtifact(site,q,`launch-${index}.json`,{run:q.run,action:q.action,session:q.session,argv:terminal.argv,cwd:session.cwd,
     selection:inputs.selection,terminal:{prior:session.terminal,new:view.owner.terminal},bound});
   const mapping = publishRestartArtifact(site,q,'terminals.json',{version:1,run:q.run,action:q.action,terminals:terminalMap});
-  return {owner:view.owner,homes:view.homes,terminalMap,artifacts:[launch,mapping]};
+  return {owner:view.owner,homes:[...view.homes,...scope.unchanged],terminalMap,artifacts:[launch,mapping]};
 }
 
 function restartFacts(q:Request,inputs:RestartInputs,homes:readonly Home[]) {
@@ -416,7 +422,8 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
     async observe(site,request,nonce) {
       const q = parseRequest(encodeRequest(request));
       if (q.role !== 'observe' || nonce !== q.nonce || ports.expectedWorker(site,q) !== q.workerSha256) throw Error('restart-input-invalid');
-      const inputs = ports.readInputs(site,q,parseRestartInputs); verifySpec(site,q,inputs);
+      const inputs = ports.readInputs(site,q,parseRestartInputs);
+      const scope = verifySpec(site,q,inputs,ports);
       readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict);
       const admission = await readAdmission(site.root);
       if (admission.state !== 'valid' || admission.mode !== 'roster' || admission.run !== q.run || admission.generation !== inputs.generation ||
@@ -432,7 +439,8 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       const launch = privateBytes(artifactPath(site,q.run,q.action,'act',`launch-${index}.json`),1048576);
       const map = privateBytes(artifactPath(site,q.run,q.action,'act','terminals.json'),1048576);
       if (!launch.equals(Buffer.from(canonicalJson(expected))) || !map.equals(Buffer.from(canonicalJson({version:1,run:q.run,action:q.action,terminals})))) throw Error('restart-evidence-conflict');
-      const stable = restartFacts(q,inputs,view.homes);
+      await scope.check();
+      const stable = restartFacts(q,inputs,[...view.homes,...scope.unchanged]);
       if (!privateBytes(artifactPath(site,q.run,q.action,'act','claim.json'),1048576).equals(Buffer.from(canonicalJson(stable)+'\n'))) throw Error('restart-evidence-conflict');
       const facts = {...stable,censusAt:Date.now()}, at = Date.now();
       return {action:q.action,target:q.target,at,job:nonce,digest:createHash('sha256').update(canonicalJson(facts)+'\n').digest('hex'),facts};

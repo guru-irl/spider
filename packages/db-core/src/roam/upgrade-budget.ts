@@ -2,11 +2,11 @@ import type Database from "better-sqlite3";
 
 // The bundle also contains paths, headers and multiple parts. Leave room for
 // those and for JSON escaping instead of approaching V8's string-size limit.
-export const EVIDENCE_PART_LIMIT = 128 * 1024 * 1024;
+export const EVIDENCE_PART_LIMIT: number = 128 * 1024 * 1024;
 const EVIDENCE_ROW_LIMIT = 200000;
 
 /** Estimate a worst-case JSON projection from private SQLite snapshots. */
-export function estimateEvidenceTables(db: Database.Database, names: readonly string[], limit = EVIDENCE_PART_LIMIT): number {
+export function estimateEvidenceTables(db: Database.Database, names: readonly string[], limit: number = EVIDENCE_PART_LIMIT): number {
   const available = new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as { name: string }[]).map(row => row.name));
   let stat: Database.Statement | undefined;
   try { stat = db.prepare("SELECT payload FROM dbstat WHERE aggregate=TRUE AND name=?"); }

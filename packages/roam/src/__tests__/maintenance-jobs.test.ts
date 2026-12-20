@@ -11,7 +11,7 @@ type State = { active: boolean; loaded: boolean; pid: number | null; birth: stri
 function fixture(platform: "linux" | "darwin") {
   const root = mkdtempSync(join(tmpdir(), "maintenance-jobs-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-  vi.stubEnv("HOME", root); onTestFinished(() => vi.unstubAllEnvs());
+  vi.stubEnv("HOME", root); onTestFinished(() => { vi.unstubAllEnvs(); });
   const labels = platform === "linux" ? ["spider-roam-supervisor.service", "spider-roam-supervisor-v0.service"]
     : [hubServiceLabel(root), hubServiceLabel(root, "v0")];
   const node = join(root, "node"), program = join(root, platform === "linux" ? "supervisor.mjs" : "cli.mjs");

@@ -115,8 +115,7 @@ it('shutdown drains pending presence updates before removal', async () => {
 });
 
 it('refreshes model and thinking without rewriting the terminal registry', async () => {
-  const parent = resolve('.spider/scratch/h'); await mkdir(parent, { recursive: true });
-  const root = await mkdtemp(join(parent, 'deploy-refresh-'));
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-refresh-'));
   onTestFinished(async () => { await rm(root, { recursive: true, force: true }); });
   const store = createProcessPresence(root), baseRegistry = createTerminalRegistry(root);
   let records = 0, lookups = 0;
@@ -143,8 +142,7 @@ it('refreshes model and thinking without rewriting the terminal registry', async
 });
 
 it('reserves the session ID captured before a delayed presence write', async () => {
-  const parent = resolve('.spider/scratch/h'); await mkdir(parent, { recursive: true });
-  const root = await mkdtemp(join(parent, 'deploy-snapshot-'));
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-snapshot-'));
   onTestFinished(async () => { await rm(root, { recursive: true, force: true }); });
   const store = createProcessPresence(root), baseLeases = createSessionLeases(root);
   let release!: () => void, entered!: () => void;

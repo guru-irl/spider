@@ -8,14 +8,14 @@ import * as admission from "../deploy-admission";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { deployFakes } from "./deploy-fakes";
 import { grantService, hasServicePermit, readAdmission, setAdmission } from "../deploy-admission";
-import { readPauseGeneration } from "../maintenance";
+import { beginPause, readPauseGeneration } from "../maintenance";
 import { createDeployManagerPorts, createManagerJobs, type Job } from "../maintenance-jobs";
 import { renderSupervisorUnit } from "../systemd";
-import { canonicalJson } from "../deploy-wire";
-import { callPinnedCore, createCoreProbe, createPlatformRestarterPorts, createRestarterControl, inspectCrontab, inspectManagerRestarters, parseCoreLockDescriptors, proveCoreDirectory, proveDeployOwner, syncTerminalKeep, terminalRestarters, type ArtifactLocation, type RestarterInventory, type RestarterPorts } from "../deploy-inhibit";
+import { canonicalJson, type Stage } from "../deploy-wire";
+import { callPinnedCore, createCoreProbe, createPlatformRestarterPorts, createRestarterControl, inspectCrontab, inspectManagerRestarters, parseCoreLockDescriptors, proveCoreDirectory, proveDeployOwner, syncTerminalKeep, terminalRestarters, type RestarterInventory, type RestarterPorts } from "../deploy-inhibit";
 
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-const captureAt:ArtifactLocation = {run, action:"a".repeat(64), slot:"act"};
+const captureAt:Stage["manifest"]["from"] = {run, action:"a".repeat(64), slot:"act"};
 function replaceFixtureFile(path:string, data:string):void {
   const staged = `${path}.next`;
   writeFileSync(staged,data,{mode:0o600,flag:"wx"});
@@ -37,7 +37,7 @@ function restarterFixture() {
     if (!row) throw Error("missing");
     Object.assign(row,prior);
   }};
-  const slotFor = (action:string, selectedSlot = "act"):ArtifactLocation => {
+  const slotFor = (action:string, selectedSlot = "act"):Stage["manifest"]["from"] => {
     const at = {run,action:action.repeat(64),slot:selectedSlot};
     mkdirSync(join(site.runDir,run,at.action,at.slot), {recursive:true, mode:0o700});
     return at;
@@ -277,6 +277,14 @@ it("classifies a kept terminal from a proved identity binding", () => {
   ]);
 });
 
+it("does not report normal admission during an active pause", async () => {
+  const f = fixture();
+  await beginPause(f.site.root,run);
+  expect((await readAdmission(f.site.root)).state).toBe("invalid");
+  await setAdmission(f.site.root,run,"closed");
+  expect(await readAdmission(f.site.root)).toMatchObject({state:"valid",mode:"closed",run});
+});
+
 it("saves the exact snapshot in the producing action slot", async () => {
   const f = restarterFixture();
   const ref = await f.apiControl.restarters(f.site, captureAt);
@@ -438,7 +446,7 @@ it("fresh observation holds if recovery returns after inhibition", async () => {
   const prior = await f.apiControl.restarters(f.site, captureAt);
   await setAdmission(f.site.root,run,"closed");
   expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
-  const observation = "observe-11111111-1111-4111-8111-111111111111", generation = readPauseGeneration(f.site.root);
+  const observation = "observe-11111111111141118111111111111111", generation = readPauseGeneration(f.site.root);
   if (generation === null) throw Error("missing generation");
   expect(await f.apiControl.inhibited(f.site,prior,captureAt,generation,f.slotFor("c",observation))).toEqual({ok:true});
   Object.assign(f.inventory.entries[0],{recovery:true});
@@ -452,7 +460,7 @@ it("holds if an unknown restarter appears after inhibition", async () => {
   if (generation === null) throw Error("missing generation");
   expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
   f.inventory.unknown = ["later-unknown"];
-  const at = f.slotFor("c","observe-11111111-1111-4111-8111-111111111111");
+  const at = f.slotFor("c","observe-11111111111141118111111111111111");
   expect((await f.apiControl.inhibited(f.site,prior,captureAt,generation,at)).ok).toBe(false);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
 });
@@ -466,7 +474,7 @@ it("does not certify old inhibition for a newer closed generation", async () => 
   expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
   await setAdmission(f.site.root,run,"services");
   await setAdmission(f.site.root,run,"closed");
-  const at = f.slotFor("c","observe-11111111-1111-4111-8111-111111111111");
+  const at = f.slotFor("c","observe-11111111111141118111111111111111");
   expect((await f.apiControl.inhibited(f.site,prior,captureAt,generation,at)).ok).toBe(false);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
 });

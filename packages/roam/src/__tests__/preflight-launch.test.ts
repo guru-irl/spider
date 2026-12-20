@@ -17,8 +17,17 @@ function pack(source: string, archive: string, format = "ustar"): string {
     { env: { PATH: "/usr/bin:/bin", COPYFILE_DISABLE: "1" } });
   return createHash("sha256").update(readFileSync(archive)).digest("hex");
 }
+function fixtureParent(): string {
+  const temp = realpathSync(process.env.RUNNER_TEMP ?? tmpdir());
+  // Avoid inheriting the checkout's node_modules or a writable temporary ancestor.
+  for (let dir = temp;;) {
+    if ((nodeFs.lstatSync(dir).mode & 0o022) !== 0 || existsSync(join(dir, "node_modules"))) return realpathSync(dirname(process.cwd()));
+    const parent = dirname(dir); if (parent === dir) return temp;
+    dir = parent;
+  }
+}
 function fixture(pax = false, installedOnly = false): { root: string; input: LaunchInput; deps: string; files: { path: string; sha256: string }[]; evidence: DependencyDigest[] } {
-  const root = mkdtempSync(join(tmpdir(), "launch-probe-test-"));
+  const root = mkdtempSync(join(fixtureParent(), "launch-probe-test-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "source", "package");
   const deps = join(root, "install", "node_modules");
@@ -37,7 +46,9 @@ function fixture(pax = false, installedOnly = false): { root: string; input: Lau
   for (const name of ["bindings", "file-uri-to-path", "sqlite-vec", platformPackage]) cpSync(join(moduleRoot, name), join(deps, name), { recursive: true });
   const archivePath = join(root, "release.tgz");
   const archiveSha256 = installedOnly ? "0".repeat(64) : pack(source, archivePath, pax ? "pax" : "ustar");
-  const activeCli = join(root, "active.mjs");
+  const active = join(root, "active"); mkdirSync(active);
+  writeFileSync(join(active, "package.json"), '{"type":"module"}');
+  const activeCli = join(active, "active.mjs");
   writeFileSync(activeCli, help);
   const files = [["dist", "extension.js"].join("/"), ["dist", "roam", "cli.mjs"].join("/"), ["dist", "roam", "supervisor.mjs"].join("/"), "package.json"].map(path => ({ path, sha256: createHash("sha256").update(readFileSync(join(source, path))).digest("hex") }));
   const pairs = [["better-sqlite3/build/Release/better_sqlite3.node", "better-sqlite3"], ["better-sqlite3/package.json", "better-sqlite3"],
@@ -287,6 +298,122 @@ it("refuses an incorrect recorded size before starting any readback child", asyn
   expect(attempts).toBe(0);
 });
 
+it.each(["staged tree", "active CLI directory"] as const)("refuses a writable %s before starting any child", async kind => {
+  const { input } = fixture();
+  if (kind === "staged tree") {
+    const stage = join(dirname(input.depsRoot), "package");
+    cpSync(input.stageDir, stage, { recursive: true });
+    input.stageDir = stage;
+    chmodSync(stage, 0o775);
+  } else {
+    chmodSync(dirname(input.activeCli), 0o757);
+  }
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
+it.each(["active file", "active dependency", "node directory", "node file"] as const)("refuses an unsafe %s before starting any child", async kind => {
+  const { root, input } = fixture();
+  let target: string;
+  if (kind === "active dependency") {
+    target = join(root, "node_modules", "fixture", "index.js");
+    mkdirSync(dirname(target), { recursive: true }); writeFileSync(target, "");
+  } else target = kind === "active file" ? input.activeCli : kind === "node directory" ? dirname(input.node) : input.node;
+  const actual = nodeFs.lstatSync, fileSpy = vi.spyOn(nodeFs, "lstatSync");
+  fileSpy.mockImplementation(((path: Parameters<typeof actual>[0], ...args: unknown[]) => {
+    const stat = actual(path, ...(args as []));
+    return path === target ? new Proxy(stat, { get: (object, key) => key === "mode" ? stat.mode | 0o020 : Reflect.get(object, key) }) : stat;
+  }) as typeof actual);
+  const childSpy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { fileSpy.mockRestore(); childSpy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(childSpy).not.toHaveBeenCalled();
+});
+
+it.each(["staged file", "active package file"] as const)("refuses a writable %s before starting any child", async kind => {
+  const { input } = fixture();
+  const file = kind === "staged file" ? join(input.stageDir, "dist/roam/cli.mjs") : join(dirname(input.activeCli), "dependency.js");
+  if (kind === "active package file") writeFileSync(file, "");
+  chmodSync(file, 0o664);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
+it("accepts a root-owned Node binary and directory", async () => {
+  const { input, files, evidence } = fixture(false, true);
+  const actual = nodeFs.lstatSync, fileSpy = vi.spyOn(nodeFs, "lstatSync");
+  fileSpy.mockImplementation(((path: Parameters<typeof actual>[0], ...args: unknown[]) => {
+    const stat = actual(path, ...(args as []));
+    return path === input.node || path === dirname(input.node) ? new Proxy(stat, { get: (object, key) => key === "uid" ? 0 : Reflect.get(object, key) }) : stat;
+  }) as typeof actual);
+  syncBuiltinESMExports();
+  onTestFinished(() => { fileSpy.mockRestore(); syncBuiltinESMExports(); });
+  bypassHelpChildren();
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: true, files, deps: evidence });
+});
+
+it("refuses an unsafe staged ancestor dependency before starting any child", async () => {
+  const { root, input } = fixture();
+  const outer = join(root, "staged"), install = join(outer, "install");
+  mkdirSync(install, { recursive: true });
+  cpSync(input.stageDir, join(install, "package"), { recursive: true });
+  cpSync(input.depsRoot, join(install, "node_modules"), { recursive: true });
+  input.stageDir = join(install, "package"); input.depsRoot = join(install, "node_modules");
+  const dependency = join(outer, "node_modules", "fixture"); mkdirSync(dependency, { recursive: true });
+  writeFileSync(join(dependency, "index.js"), ""); chmodSync(dependency, 0o775);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
+});
+
+it.each(["stage file", "active file", "node file"] as const)("refuses a foreign-owned %s before starting any child", async kind => {
+  const { input } = fixture();
+  const target = kind === "stage file" ? join(input.stageDir, "dist/roam/cli.mjs") : kind === "active file" ? input.activeCli : input.node;
+  const actual = nodeFs.lstatSync, fileSpy = vi.spyOn(nodeFs, "lstatSync");
+  fileSpy.mockImplementation(((path: Parameters<typeof actual>[0], ...args: unknown[]) => {
+    const stat = actual(path, ...(args as []));
+    return path === target ? new Proxy(stat, { get: (object, key) => key === "uid" ? (process.getuid!() || 1) + 1 : Reflect.get(object, key) }) : stat;
+  }) as typeof actual);
+  const childSpy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { fileSpy.mockRestore(); childSpy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(childSpy).not.toHaveBeenCalled();
+});
+
+it("does not start a help child when the runtime makes the active CLI directory writable", async () => {
+  const { input, files, evidence } = fixture(false, true);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
+    chmodSync(dirname(input.activeCli), 0o777);
+    return { pid: 0, output: [], stdout: JSON.stringify([process.execPath, process.versions.node]), stderr: "", status: 0, signal: null };
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).toHaveBeenCalledTimes(1);
+});
+
+it("does not start a help child when the runtime changes the staged tree", async () => {
+  const { input, files, evidence } = fixture(false, true);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
+    writeFileSync(join(input.stageDir, "dist/roam/cli.mjs"), "changed");
+    return { pid: 0, output: [], stdout: JSON.stringify([process.execPath, process.versions.node]), stderr: "", status: 0, signal: null };
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "stage-digest" });
+  expect(spy).toHaveBeenCalledTimes(1);
+});
+
 it("refuses a writable dependency tree before starting a staged child", async () => {
   const { input, deps } = fixture();
   chmodSync(join(deps, "better-sqlite3"), 0o775);
@@ -384,11 +511,14 @@ it("refuses a link that leaves the dependency root and returns", async () => {
   expect(spy).not.toHaveBeenCalled();
 });
 
-it("accepts a trusted sticky ancestor for installed readback", async () => {
+it("refuses a group- or other-writable sticky ancestor before any child", async () => {
   const { input, deps, files, evidence } = fixture(false, true);
   chmodSync(dirname(deps), 0o1777);
-  bypassHelpChildren();
-  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: true, files, deps: evidence });
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });
+  expect(spy).not.toHaveBeenCalled();
 });
 
 it("accepts an owned link whose target stays inside the dependency root", async () => {

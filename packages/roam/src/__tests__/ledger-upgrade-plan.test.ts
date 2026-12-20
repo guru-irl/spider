@@ -378,7 +378,7 @@ it.each(["symlink", "unreadable"] as const)(
   },
 );
 
-it("resumes a non-retired committed worktree with confirmed child ancestry", () => {
+it.each(["first", "compact"] as const)("resumes a non-retired committed worktree with confirmed child ancestry: %s", mode => {
   const f = roamingInput("first"), run = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", child = "worker-only";
   const root = join(f.root, "box-sessions"), dir = join(root, "subagent-sessions", run);
   mkdirSync(dir, { recursive: true });
@@ -394,12 +394,12 @@ it("resumes a non-retired committed worktree with confirmed child ancestry", () 
       .run("e".repeat(32), run, JSON.stringify({ version: 1, directory: dir }));
     work.exec("UPDATE roam_sessions SET state='retired' WHERE session_id='parent'; UPDATE roam_meta SET capture_enabled=1");
   } finally { work.close(); }
-  const { plan, apply, manifest, output, parts } = fixture("first", f), planned = plan();
+  const { plan, apply, manifest, output, parts } = fixture(mode, f), planned = plan();
   expect(parts.find(part => part.content.machine === BOX)?.content.childBindings).toMatchObject([{ child, parent: "parent", run }]);
   expect(planned.code, planned.err).toBe(0);
   const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
     .find(file => file.inventory.file.path === f.workFiles[1])!;
-  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([active], HUB);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([active], HUB, [], parts[0].content.version);
   const result = apply(planned.out);
   expect(result.code, result.err).toBe(0);
   expect(apply(planned.out).code).toBe(0);

@@ -142,7 +142,7 @@ it('publishes sequenced turn activity until Pi settles without pending work', as
   expect(settled.seq).toBeGreaterThan(started.seq);
 });
 
-async function turnFixture() {
+async function turnFixture(manager?: ReturnType<typeof createHostSessionFixture>['ctx']['sessionManager']) {
   const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-activity-'));
   onTestFinished(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); });
   await mkdir(join(root, 'roam'), { mode: 0o700 });
@@ -150,6 +150,7 @@ async function turnFixture() {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
   const host = createHostSessionFixture({ cwd: root, sessionId: 'session', hasUI: false });
+  if (manager) host.ctx.sessionManager = manager;
   const pi = Object.assign(host.pi, { getThinkingLevel: () => 'high' }) as unknown as ExtensionAPI;
   let pending = false;
   const ctx = Object.assign(host.ctx, { hasPendingMessages: () => pending });
@@ -171,7 +172,7 @@ async function turnFixture() {
     } },
   });
   onTestFinished(async () => { await emit('session_shutdown', { reason: 'quit' }); await registration.dispose(); });
-  await emit('session_start', { reason: 'startup' });
+  await emit('session_start', { reason: manager ? 'reload' : 'startup' });
   return { ctx, emit, published, latest: () => published.at(-1)!, setPending(value: boolean) { pending = value; },
     pause: () => beginPause(root, '00000000-0000-4000-8000-000000000001'),
     onRenewal(fn: () => void) { beforePublish = fn; }, tick: () => vi.advanceTimersByTimeAsync(2000) };
@@ -217,6 +218,17 @@ it('keeps user bash busy until its new matching result and idle context', async 
   expect(f.latest().seq).toBeGreaterThan(busy.seq);
   await f.tick();
   expect(f.latest().renewedAt).toBeGreaterThan(0);
+});
+
+it('carries a pending bash result across a reload of the same manager', async () => {
+  const prior = await turnFixture();
+  await prior.emit('user_bash', { command: 'pwd', excludeFromContext: false });
+  await prior.emit('session_shutdown', { reason: 'reload' });
+  const next = await turnFixture(prior.ctx.sessionManager);
+  expect(next.latest().active).toBe(true);
+  next.ctx.sessionManager.getEntries().push({ id: 'new', type: 'message', message: { role: 'bashExecution', command: 'pwd' } });
+  await next.tick();
+  expect(next.latest().active).toBe(false);
 });
 
 it('does not settle a concurrent agent when user bash finishes', async () => {

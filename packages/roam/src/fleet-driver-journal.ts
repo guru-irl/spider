@@ -32,6 +32,7 @@ export type DriverEffects = {
 };
 export type DriverJournal = Pick<MigrationJournal,"retirement"|"fleet"|"progress"|"stopped"|"trial"|"begin"|"finish"|"close"|"firstApply"|"pending"|"producers"> &
   Pick<DriverEffects,"check"|"read"|"copy"|"inputs"|"observe"> & {
+    stopProofs?(run:FleetRun):Promise<boolean>;
     cold(parent:Digest,site:Site,nonce:string):Promise<Cold & {writers:Pin["ref"]}>;
     restore(run:FleetRun,plan:Pin,parent:Digest):Promise<readonly Pin[]>;
     intent(child:DriverChild):Promise<{action:Digest;fresh:boolean;ordinal:number}>;

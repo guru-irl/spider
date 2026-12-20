@@ -1,5 +1,5 @@
 import { bindCut, checkCutForLaunch, describeCutScope, readCut, readRetainedCut, retainCut,
-  type CutPin, type Scope, type RetainedCut } from "./deploy-cut-approval";
+  type CutPin, type RetireScope, type Scope, type RetainedCut } from "./deploy-cut-approval";
 
 import { openProjectReadOnly, type Db } from "@spider/db-core";
 import { execFileSync } from "node:child_process";
@@ -23,7 +23,7 @@ import { isMachineId } from "./machine-id";
 export type DeployOperation = "trial"|"compatible"|"migration";
 export type MigrationApproval = {scopeSha256:string;contextSha256:string;environment:"isolated"|"live";
   window:{start:number;end:number};mode:"trial"|"apply"};
-export type DecisionScope = {archivePrefix:string;releaseSha256:string;operation:DeployOperation;cohort:readonly string[];migration?:MigrationApproval};
+export type DecisionScope = {archivePrefix:string;releaseSha256:string;operation:DeployOperation;cohort:readonly string[];migration?:MigrationApproval;retire?:Readonly<Record<string,RetireScope["counts"]>>};
 export type DecisionUse = {session:string;number:number;revision:number;answerSeq:number};
 export type MigrationApprovalBinding = {approval:Approval;release:string;operation:"trial"|"migration";scope:string;context:string;
   environment:"isolated"|"live";window:{start:number;end:number};mode:"trial"|"apply";used:boolean};
@@ -63,6 +63,14 @@ function migrationScope(operation:DeployOperation,value:MigrationApproval|undefi
       !Number.isSafeInteger(value.window.end) || value.window.start < 0 || value.window.start >= value.window.end) throw Error("migration-scope-invalid");
   return structuredClone(value);
 }
+function retirementText(sites:DecisionScope["retire"]):string {
+  if (!sites || !Object.keys(sites).length) return "";
+  const lines=Object.keys(sites).sort().map(id=>{
+    const counts=sites[id];
+    return `${id}: absent ${counts.absent}, stub ${counts.stub}, legacy ${counts.legacy}, stale binding ${counts.staleBinding}, orphan binding ${counts.orphanBinding}`;
+  });
+  return ` Catalog retirement: ${lines.join("; ")}. The trial does not undo retirement.`;
+}
 export function decisionApprovalText(scope:DecisionScope):string {
   const aliases = [...scope.cohort];
   if (!/^[a-f0-9]{12}$/.test(scope.archivePrefix) || !/^[a-f0-9]{64}$/.test(scope.releaseSha256) ||
@@ -72,7 +80,7 @@ export function decisionApprovalText(scope:DecisionScope):string {
   aliases.sort();
   const migration = migrationScope(scope.operation,scope.migration);
   const base = `Approve ${scope.operation} release ${scope.releaseSha256} archive ${scope.archivePrefix} cohort ${aliases.join(",")}`;
-  return migration ? `${base} ledger-v15 mode ${migration.mode} scope ${migration.scopeSha256} context ${migration.contextSha256} environment ${migration.environment} window ${migration.window.start}-${migration.window.end}.` : `${base}.`;
+  return migration ? `${base} ledger-v15 mode ${migration.mode} scope ${migration.scopeSha256} context ${migration.contextSha256} environment ${migration.environment} window ${migration.window.start}-${migration.window.end}.${retirementText(scope.retire)}` : `${base}.`;
 }
 
 /** Read only the chosen option from the named session; other options cannot grant authority. */
@@ -192,7 +200,17 @@ function checkedScope(bytes:Buffer,migration:MigrationApproval):Scope {
   const described = describeCutScope(input,migration.window);
   if (described.scopeSha256 !== migration.scopeSha256 || described.contextSha256 !== migration.contextSha256 ||
       described.environment !== migration.environment) throw Error("approval-scope-mismatch");
+  retirementCounts(input);
   return input;
+}
+function retirementCounts(input:Scope):DecisionScope["retire"] {
+  if (!input.retire) return undefined;
+  const sites:Record<string,RetireScope["counts"]>={};
+  for (const [id,row] of Object.entries(input.retire)) {
+    if (!row || row.counts.staleBinding || row.counts.orphanBinding) throw Error("retirement-transcripts-unavailable");
+    sites[id]=row.counts;
+  }
+  return sites;
 }
 export function saveCutInput(root:string,file:string,migration:MigrationApproval):void {
   const bytes = privateBytes(file,1048576);
@@ -367,10 +385,12 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
   const first = await candidate(tgz,root), scope = await enrollment(root);
   const operation:DeployOperation = options.migration ? options.migration.mode === "trial" ? "trial" : "migration" : "compatible";
   migrationScope(operation,options.migration);
+  const migration=options.migration, file=migration && scopeFile(root,migration);
+  const retire=migration && file && lstatSync(file,{throwIfNoEntry:false}) ? retirementCounts(checkedScope(privateBytes(file,1048576),migration)) : undefined;
   let controller:string,decision:(DecisionUse & {project:string})|undefined;
   if (options.decision !== undefined) {
     const requested:DecisionScope = {archivePrefix:first.release.archiveSha256.slice(0,12),releaseSha256:first.release.releaseSha256,
-      operation,cohort:scope.cohort,migration:options.migration};
+      operation,cohort:scope.cohort,migration:options.migration,...(retire?{retire}:{})};
     try {decision = await (ports.decision ?? decisionFromStore)(root,options.decision,requested);}
     catch (error) {
       if (error instanceof Error && error.message === "decision-scope-mismatch")
@@ -379,6 +399,7 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
     }
     controller = decision.session;
   } else {
+    if (retire) io.out(`${retirementText(retire).trim()}\n`);
     const chosen = await (ports.interactive ?? interactiveApproval)(first,scope,io,options.migration);
     if (chosen.operation !== operation) throw Error("approval-scope-mismatch");
     controller = chosen.controller;

@@ -48,6 +48,10 @@ test("only the selected answered option authorizes the exact release and cohort"
   writer.exec("CREATE TABLE decisions (session_id TEXT, number INTEGER, state TEXT, revision INTEGER, answer_seq INTEGER, answered_at INTEGER, options_json TEXT, answer_json TEXT)");
   const effect = `Approve trial release ${"a".repeat(64)} archive 0123456789ab cohort alpha,beta,delta,epsilon,eta,gamma,theta,zeta ledger-v15 mode trial scope ${migration.scopeSha256} context ${migration.contextSha256} environment isolated window 0-${Number.MAX_SAFE_INTEGER}.`;
   expect(decisionApprovalText(scope)).toBe(effect);
+  const counts={absent:1,stub:2,legacy:3,staleBinding:0,orphanBinding:0};
+  const retirement=decisionApprovalText({...scope,retire:{[session]:counts}});
+  expect(retirement).toContain(`${session}: absent 1, stub 2, legacy 3, stale binding 0, orphan binding 0`);
+  expect(retirement).toContain("The trial does not undo retirement.");
   expect(()=>decisionApprovalText({...scope,cohort:scope.cohort.slice(1)})).toThrow();
   const options = [{label:"Approve",effect},{label:"Decline",effect:"Do not start this deployment."}];
   writer.prepare("INSERT INTO decisions VALUES (?,?,?,?,?,?,?,?)").run(session,173,"answered",2,4,123,JSON.stringify(options),JSON.stringify({kind:"options",labels:["Approve"]}));
@@ -55,6 +59,7 @@ test("only the selected answered option authorizes the exact release and cohort"
   onTestFinished(() => db.close());
   const before = writer.prepare("SELECT * FROM decisions").get();
   expect(readDeployDecision(db,session,"D173",scope)).toEqual({session,number:173,revision:2,answerSeq:4});
+  expect(() => readDeployDecision(db,session,"D173",{...scope,retire:{[session]:counts}})).toThrow();
   expect(() => readDeployDecision(db,session,"D173",{...scope,operation:"migration"})).toThrow();
   expect(() => readDeployDecision(db,session,"D173",{...scope,archivePrefix:"0123456789ac"})).toThrow();
   expect(() => readDeployDecision(db,session,"D173",{...scope,cohort:scope.cohort.slice(1)})).toThrow();

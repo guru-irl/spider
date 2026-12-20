@@ -1,3 +1,4 @@
+import { withTrialWorker, type TrialGrant } from "./deploy-trial-worker";
 import { spawn } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { verifyLocalStage } from "./deploy-stage";
@@ -37,7 +38,7 @@ export type JobBindings = {
 };
 export type ProductionJobBindings = JobBindings & {providers:ProductionProviderDependencies; migration?:ReadonlyMap<Verb,Provider>};
 
-export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffer = Buffer.alloc(0),writer:ReceiptWriter = receiptWriter,bindings?:ProductionJobBindings):Promise<number> {
+export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffer = Buffer.alloc(0),writer:ReceiptWriter = receiptWriter,bindings?:ProductionJobBindings | {trial(site:Site,run:string):Promise<TrialGrant>}):Promise<number> {
   if (args.length !== 12 || args[0] !== "--role" || !["act","observe"].includes(args[1]) || args[2] !== "--run" ||
       !isMachineId(args[3]) || args[4] !== "--action" || !/^[0-9a-f]{64}$/.test(args[5]) || args[6] !== "--root" ||
       !isAbsolute(args[7]) || resolve(args[7]) !== args[7] || args[8] !== "--request" || !/^[0-9a-f]{64}$/.test(args[9]) ||
@@ -53,6 +54,11 @@ export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffe
       const [node,entry]=snapshotArgv(root,q);
       if (node!==process.execPath || entry!==process.argv[1]) return jobExit.invalid;
       return await runSnapshotJob(site,args,stdin,io);
+    }
+    if (bindings && "trial" in bindings) {
+      const grant=await bindings.trial(site,args[3]);
+      if (grant.approved.run!==args[3]) return jobExit.invalid;
+      return await withTrialWorker(site,grant,worker=>runDeployJob(site,args,stdin,io,worker.providers(),writer));
     }
     const registry = bindings ? new Map<Verb,Provider>(productionProviders(bindings.providers)) : undefined;
     if (registry && bindings?.migration) for (const [verb,provider] of bindings.migration) {

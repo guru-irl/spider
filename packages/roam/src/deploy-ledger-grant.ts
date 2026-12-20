@@ -7,8 +7,9 @@ import { canonicalJson, strictFleetJson, type Request } from './deploy-wire';
 const active = new AsyncLocalStorage<MigrationState>();
 
 /** The approved spec and verifier come from the run owner, never the job document. */
-export function withMigrationRecord<T>(raw:unknown, approved:MigrationSpec, ports:MigrationPorts, work:()=>T):T {
-  return active.run(replayMigration(raw,approved,ports),work);
+export function withMigrationRecord<T>(raw:unknown, approved:MigrationSpec, ports:MigrationPorts, work:(state:MigrationState)=>T):T {
+  const state=replayMigration(raw,approved,ports);
+  return active.run(state,()=>work(state));
 }
 
 export function withTrialRecord<T>(state:MigrationState, work:()=>T):T {

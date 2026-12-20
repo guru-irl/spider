@@ -502,7 +502,25 @@ async function project(run: FleetRun, q: Request, refs: Ref[], ports: SitePorts)
       return { stage, proof, roster, priorTree, external, writers, jobs: value.jobs, sessions: value.sessions.map(parseSession) };
     }
     case "pause": return { journal: find("journal.json") };
-    case "stop": return { census: stoppedCensus(run, q, refs, ports.cut) };
+    case "stop": {
+      if (ports.cut) {
+        const previous = run.targets.find(t => t.target === q.target)!.history.filter(e => e.revision < q.revision &&
+          e.intent.step === "stop" && e.result?.kind === "success").map(e => e.intent.session);
+        const saved = run.spec.homes.filter(h => h.machine === q.target);
+        check(q.session && saved.some(h => h.sessionId === q.session) && !previous.includes(q.session));
+        const remaining = saved.filter(h => h.sessionId !== q.session && !previous.includes(h.sessionId));
+        if (remaining.length) {
+          const live = strictFleetJson(savedBytes(run, find("ledger-live.json"))) as {
+            kind:string; reading:{owners:{session:string}[]};
+          };
+          check(live.kind === "live" && live.reading.owners.length === remaining.length &&
+            remaining.every(h => live.reading.owners.some(o => o.session === h.sessionId)) &&
+            !refs.some(r => r.artifact.name === "ledger-cold.json"));
+          return {};
+        }
+      }
+      return { census: stoppedCensus(run, q, refs, ports.cut) };
+    }
     case "install": return { replacements: find("replacements.json") };
     case "restart": {
       const record = readSiteRecord(run, q.target);

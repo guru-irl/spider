@@ -16,11 +16,11 @@ export function productionJournalBindings(base:Omit<MigrationPorts,'beforeIntent
   return {ports:bindTrialPolicy(base,productionTrialPolicy(policy)),restore:bindTrialRestore(productionTrialRestore(restore))};
 }
 
-export function productionWriterExclusion(current:(site:Site)=>Promise<MigrationState>,enrollment:WriterEnrollment):SettlementBinding['exclusion'] {
+export function productionWriterExclusion(current:(site:Site)=>Promise<MigrationState>,enrollment:WriterEnrollment,verb:"db:settle"|"catalog:retire"="db:settle"):SettlementBinding['exclusion'] {
   return async (site,inventory)=>{
     const state=await current(site), saved=readTrialRoster(state,site);
     if (saved.stopped.length!==saved.roster.sessions.length || !saved.roster.sessions.every(s=>saved.stopped.includes(s.home.sessionId)) ||
-        !state.children.some(c=>c.target===site.machine && c.verb==='db:settle' && !c.result)) throw Error('trial-settle-grant-missing');
+        !state.children.some(c=>c.target===site.machine && c.verb===verb && !c.result)) throw Error('trial-settle-grant-missing');
     const exclusion=bindLedgerWriterExclusion({saved:async()=>saved.roster.sessions,io:async()=>trialWriterIO(state,site,enrollment)});
     await exclusion(site,inventory);
     const after=await current(site);

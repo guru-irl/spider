@@ -1,3 +1,4 @@
+import { retireStep, type RetireStepInputs } from "./deploy-retirement";
 import { childProvider } from './deploy-action';
 import { canonicalJson } from './deploy-wire';
 import type { Driver, Migration } from './deploy-driver';
@@ -13,7 +14,8 @@ import type { Session } from './deploy-wire';
 import type { PrepareBindings, Pin, PrepareVerb, PlanScope } from './deploy-ledger-prepare';
 import type { MachineId } from '@spider/db-core/roam/types';
 
-export type JournalPreparationPorts = Omit<PrepareBindings,'cold'|'input'|'transfer'|'pinBackups'|'observePins'> & {
+export type JournalPreparationPorts = Omit<PrepareBindings,'cold'|'retire'|'input'|'transfer'|'pinBackups'|'observePins'> & {
+  retirement?(machine:MachineId):Promise<RetireStepInputs>;
   /** Build a canonical document from authenticated, target-local references only. */
   inputDocument(d:Driver,target:MachineId,verb:PrepareVerb,sample:number,refs:readonly Pin[],scope?:PlanScope):Promise<unknown>;
   /** Independently inspect every backup and its journaled set publication and readback. */
@@ -22,9 +24,13 @@ export type JournalPreparationPorts = Omit<PrepareBindings,'cold'|'input'|'trans
 
 /** No fallback manufactures a producer: every side effect goes through the v3 journal. */
 export function bindJournalPreparation(d:Driver,ports:JournalPreparationPorts):PrepareBindings {
-  const {inputDocument,verifyPins,...rest}=ports, hub=d.run.spec.hub;
+  const {inputDocument,verifyPins,retirement,...rest}=ports, hub=d.run.spec.hub;
   return {...rest,
     cold:machine=>d.cold(machine),
+    async retire(machine) {
+      if (!retirement) throw Error('retirement-inputs-unavailable');
+      await retireStep(machine,d,await retirement(machine));
+    },
     async input(target,verb,sample,refs,scope) {
       const seal=canonicalJson({refs,scope:scope??null});
       const document=await inputDocument(d,target,verb,sample,refs,scope);
@@ -131,7 +137,13 @@ export function bindJournalTrial(ports:JournalTrialPorts):Migration {
   const required:readonly DbVerb[]=['db:settle','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'];
   if (!ports || !ports.legacy || required.some(verb=>typeof ports.providers.get(verb)?.act!=='function' || typeof ports.providers.get(verb)?.observe!=='function'))
     throw Error('trial-bindings-unavailable');
-  return {...ports.legacy,id:'ledger-v15',providers:new Map(required.map(verb=>[verb,childProvider(ports.providers.get(verb)!)])),
+  const providers=new Map<DbVerb,Provider>(required.map(verb=>[verb,childProvider(ports.providers.get(verb)!)]));
+  const retirement=ports.providers.get('catalog:retire');
+  if (ports.preparation.retirement) {
+    if (!retirement?.act || !retirement.observe) throw Error('retirement-provider-unavailable');
+    providers.set('catalog:retire',retirement);
+  }
+  return {...ports.legacy,id:'ledger-v15',providers,
     async prepare(d) {
       if (d.cut.mode!=='trial') throw Error('trial-only');
       const bindings=bindJournalPreparation(d,{...ports.preparation,

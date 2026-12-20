@@ -160,13 +160,16 @@ test("a compatible deployment reopens after an observed effect and never launche
     members.get(hub)!.ctx.local=jobs;
     const ok={ok:true} as const;
     return drive(directory,composeDriver(initial,members,{
+      // Keep the interruption deterministic. No other receipt can race the first remote effect.
+      phases:{async before(){return new Set(crash?[ids[1]]:ids);}},
       providers:new Map(deployPhases.map(step=>[step,fake.provider])),checkIn:async()=>"pending",report:async()=>{},
       async preconditions(_,at){return {authority:ok,reservation:ok,compatibility:ok,census:{homes:[]},
         sites:new Map(ids.map(m=>[m,{at,inhibition:ok,routerHandoff:ok,reloadDrain:ok}]))};}
     },()=>({async inputsSha256(){return null;},async upload(_,q){pinExpected(directory,q,{generation:2,jobs:[],selectionSha256:sha,filesSha256:sha,shimSha256:sha,launchSha256:sha,pointerSha256:sha});},
-      async capture(_,q,event){if (crash && event.kind==="success" && q.target===hub){crash=false;throw Error("interrupted");}}})));
+      async capture(_,q,event){if (crash && event.kind==="success" && q.target===ids[1]){crash=false;throw Error("interrupted");}}})));
   }
   await expect(owner()).rejects.toThrow("interrupted");
+  expect(effects.map(q=>q.target)).toEqual([ids[1]]);
   // The crash boundary uses real flushes. Only the remaining ordering checks skip them.
   skipFixtureFlushes(root);
   expect((await owner()).outcome).toBe("completed");

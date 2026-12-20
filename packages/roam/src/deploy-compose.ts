@@ -1,9 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import { lstatSync } from "node:fs";
 import { dirname } from "node:path";
 import { artifactPath, encodeRequest, isArtifact, parseRequest, type Request } from "./deploy-wire";
 import { privateDirectory, publishEvidence } from "./fleet-observe";
-import { validMigrationSpec, type MigrationPorts, type MigrationSpec, type Pin } from "./fleet-migration";
-import { bindMigrationJournal, type DriverEffects } from "./fleet-driver-journal";
+import { migrationJournal, validMigrationSpec, type MigrationJournal, type MigrationPorts, type MigrationSpec, type Pin } from "./fleet-migration";
+import { driverJournal, type DriverJournal, type DriverEffects } from "./fleet-driver-journal";
 import { createReadStream } from "node:fs";
 import type { RetainedCut } from "./deploy-cut-approval";
 import type { Release } from "./deploy-release";
@@ -135,7 +136,7 @@ export async function observedScope(root:string,socket:string=selectedSocket(pro
 type DriverServices = Pick<DriverPorts,"providers"|"checkIn"|"report"|"preconditions"|"phases">;
 type SiteOperations = Omit<SitePipeline,"ctx"|"route"|"cut">;
 export function composeDriver(run:FleetRun,members:ReadonlyMap<MachineId,ComposedSite>,services:DriverServices,
-  operations:(member:ComposedSite)=>SiteOperations,migration?:Extract<DriverPorts,{cut:unknown}>):DriverPorts {
+  operations:(member:ComposedSite)=>SiteOperations,migration?:Pick<Extract<DriverPorts,{cut:unknown}>,"cut"|"journal"|"migration">):DriverPorts {
   const {spec}=run;
   requireSite(spec.hub,members.size===8 && spec.machines.length===8 && (spec.version===3)===!!migration);
   const sites=new Map<MachineId,SitePipeline>();
@@ -312,6 +313,9 @@ export function migrationTransport(approved:MigrationSpec,members:ReadonlyMap<Ma
       }
       await publish({machine:q.target,ref:{artifact:input,from:{run,action:q.action,slot:"in"}}},specBytes,true);
       requireSite(q.target,!lstatSync(join(local.runDir,run,`${q.action}.revoked`),{throwIfNoEntry:false}));
+      const outbox=join(local.runDir,run,"outbox");
+      privateDirectory(outbox);
+      publishEvidence(join(outbox,`${q.action}.json`),encodeRequest(q));
       await jobs.startJob(ctx.site,q,ctx.stage,ctx.verify);
     },
     async settle(child,route,ctx) {
@@ -329,14 +333,16 @@ export function migrationTransport(approved:MigrationSpec,members:ReadonlyMap<Ma
   };
 }
 
-export type JournalBindings = Omit<DriverEffects,keyof TransportEffects> & Pick<MigrationPorts,"verify"|"beforeIntent"> & {settleChild:SettleChild};
-export function composeJournal(spec:MigrationSpec,members:ReadonlyMap<MachineId,ComposedSite>,bindings:JournalBindings):ReturnType<typeof bindMigrationJournal> {
+export type JournalBindings = Omit<DriverEffects,keyof TransportEffects> & Pick<MigrationPorts,"verify"|"beforeIntent"|"retirement"|"confirmedRevocations"> & {settleChild:SettleChild};
+export function composeJournal(spec:MigrationSpec,members:ReadonlyMap<MachineId,ComposedSite>,bindings:JournalBindings,
+  bind?:(record:MigrationJournal,ports:MigrationPorts,transport:TransportEffects)=>void):DriverJournal {
   const transport=migrationTransport(spec,members,bindings.settleChild);
   const directory=join(members.get(spec.hub)!.ctx.site.runDir,spec.run);
   const ports:MigrationPorts={
+    retirement:bindings.retirement,confirmedRevocations:bindings.confirmedRevocations,
     actionId(parent,machine,verb,inputSha256,ordinal){return hash(canonicalJson({parent,machine,verb,inputSha256,ordinal}));},
     verify(saved,row,source){
-      if (!same(saved,spec)) return false;
+      if (!isDeepStrictEqual(saved,spec)) return false;
       const event=row.event;
       if (event.kind==="proof" && (event.expiresAt<row.at || event.expiresAt>row.at+120000)) return false;
       return bindings.verify(saved,row,source)===true;
@@ -345,5 +351,7 @@ export function composeJournal(spec:MigrationSpec,members:ReadonlyMap<MachineId,
       return same(state.spec,spec) && at>=spec.cut.window.start && at<spec.cut.window.end && await bindings.beforeIntent(state,event,at)===true;
     },
   };
-  return bindMigrationJournal(directory,spec,ports,{...bindings,...transport});
+  const record=migrationJournal(directory,spec,ports);
+  bind?.(record,ports,transport);
+  return driverJournal(record,{...bindings,...transport});
 }

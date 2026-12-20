@@ -21,7 +21,7 @@ function put(file: string, data: Buffer) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   writeFileSync(file, data, { flag: "wx", mode: 0o600 });
 }
-function fixture() {
+function fixture(trial = false, second?: string) {
   const fake = deployFakes(), machine = fake.site.machine, id = randomUUID(), session = randomUUID();
   const root = mkdtempSync(join(realpathSync(tmpdir()), "site-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
@@ -54,12 +54,22 @@ function fixture() {
     parseLaunchEvidence: v => v as ReturnType<SitePorts["parseLaunchEvidence"]>, stageProofRef: async (_, __, stage) => stage, pauseProof: async (_, __, stage) => stage, pauseJournal: async () => null, cancelled: async () => false, cleanup: async () => { },
     restoreExpected: async () => ({ generation: 1 }), parseReplacements: (_, run, action) => ({ version: 1, run, action, replacements: [] }), checkPeerBindings: () => true, peerBindings: async () => ({ expected: peers, actual: peers, peers: [] }), eligiblePeers: async () => [], serviceInputs: async () => ({ version: 1 })
   };
+  if (trial) {
+    const machines = [machine, ...Array.from({ length: 7 }, () => randomUUID())];
+    const rows = Object.fromEntries(machines.map(m => [m, d]));
+    ports.cut = { id: "ledger-v15", mode: "trial", attempt: id, approval: d, scope: d, release: d,
+      old: rows, helper: d, policy: d, window: { start: 0, end: 5000 }, environment: "isolated" };
+    if (second) spec.homes = [saved.home, { ...saved.home, sessionId: second, role: "ordinary", owner: { pid: 2, birth: "live" } }];
+    run.spec = { ...spec, schema: 15, version: 3, machines, ...workerPins(id, rows), settings: rows, cut: ports.cut,
+      cutPin: { attempt: id, sha256: d, bytes: 1 }, generations: Object.fromEntries(machines.map(m => [m, 6])) };
+    run.specSha256 = hash(bytes(run.spec));
+  }
   const pipeline = deploySite(run, { ctx: { site, stage: pins.stage, verify: async () => ({ ok: true }), local: fake.route }, route: null }, pins, ports);
   const action = (step: Phase, sid?: string) => ({ target: machine, operationId: actionId(id, machine, step, run.specSha256, 0), step, ...(sid ? { session: sid } : {}) });
   function request(step: Phase, sid?: string): Request {
-    return { version: 1, run: id, action: action(step).operationId, parent: id, target: machine, ordinal: 0, revision: 1, intentAt: 1, step, verb: step, role: "act", nonce: randomUUID(), specSha256: run.specSha256, workerSha256: d, inputsSha256: null, input: ref("spec.json", bytes(spec)), ...(sid ? { session: sid } : {}) };
+    return { version: 1, run: id, action: action(step).operationId, parent: id, target: machine, ordinal: 0, revision: 1, intentAt: 1, step, verb: step, role: "act", nonce: randomUUID(), specSha256: run.specSha256, workerSha256: d, inputsSha256: null, input: ref("spec.json", bytes(run.spec)), ...(sid ? { session: sid } : {}) };
   }
-  async function capture(step: Phase, values: Record<string, unknown>, sid?: string) {
+  async function capture(step: Phase, values: Record<string, unknown>, sid?: string, hold = false) {
     const q = request(step, sid), artifacts: Artifact[] = [];
     for (const [name, value] of Object.entries(values)) {
       const data = bytes(value);
@@ -81,7 +91,9 @@ function fixture() {
     put(join(directory, "inbox", `${nonce}.proof`), bytes({ read: hash(reply), claim: hash(raw), effect: d }));
     const intent = { target: machine, action: q.action, step, ...(sid ? { session: sid } : {}) };
     const result = { ...intent, kind: "success" as const, digest: d };
-    expect(await pipeline.capture(run, q, result)).toBeUndefined();
+    const outcome = await pipeline.capture(run, q, result);
+    if (hold) { expect(outcome).toBe("hold"); return; }
+    expect(outcome).toBeUndefined();
     expect(existsSync(join(directory, `${q.action}.${slot}.results`, artifact.name))).toBe(true);
     run.targets[0].history = [...run.targets[0].history, { intent, intentAt: 1, revision: 1, ordinal: 0, nonce: q.nonce, result }];
   }
@@ -414,4 +426,18 @@ test("migration publication recognizes a verified peer before any restart", asyn
   await expect(f.plan("install")).resolves.toMatchObject({ inputs: { publication: { peers: [{ machine, outcome: "installed", proof }] } } });
   peer.history = [];
   await expect(f.plan("install")).rejects.toThrow();
+});
+
+
+test("only a partial trial stop may report the exact remaining live owners instead of a cold census", async () => {
+  const other = randomUUID();
+  const partial = fixture(true, other);
+  await partial.capture("stop", { "ledger-live.json": { kind: "live", reading: { owners: [{ session: partial.session }] } } }, other);
+  const drift = fixture(true, other);
+  await drift.capture("stop", { "ledger-live.json": { kind: "live", reading: { owners: [{ session: other }] } } }, other, true);
+  const final = fixture(true);
+  await final.capture("stop", { "ledger-live.json": { kind: "live", reading: { owners: [] } } }, final.session, true);
+  const cold = fixture(true);
+  await cold.capture("stop", { "census-1234567890abcdef.json": { version: 1, strictness: "migration", unknown: 0, busy: [],
+    tiedBrokers: [], homes: [{ ...cold.run.spec.homes[0], owner: null }], final: [{ session: cold.session }] } }, cold.session);
 });

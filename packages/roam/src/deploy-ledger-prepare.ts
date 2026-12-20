@@ -15,8 +15,8 @@ import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site,
 import { publishEvidence } from "./fleet-observe";
 import type { Observation } from "./fleet-observe";
 import { discoverEnrolledSources, inventoryEvidence, type DiscoveryScope } from "./deploy-ledger-sources";
-import { collectPart, makePlan } from "./deploy-ledger-plan";
-import { planScope as retainedPlanScope, type CutPin, type PlanPorts } from "./deploy-cut-approval";
+import { collectPart, makePlan, planScopeSha256 as scopeHash } from "./deploy-ledger-plan";
+import { validRetireScopes, planScope as retainedPlanScope, type CutPin, type PlanPorts } from "./deploy-cut-approval";
 import type { Approval } from "./deploy-release";
 
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
@@ -25,7 +25,7 @@ import { planSettlement, settleStores, type SettleArtifact, type SettleDeps } fr
 import { observeLedgerWriters, type WriterIO } from "./deploy-ledger-writers";
 import type { Session } from "./deploy-wire";
 
-export type ScopeProjection = {cohort:readonly MachineId[];limits:Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>};
+export type ScopeProjection = {retire?:PlanScope["retire"];cohort:readonly MachineId[];limits:Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>};
 
 export type TrialVerb = Exclude<PrepareVerb,"db:distribute"|"db:repeat"|"db:preflight">;
 export type PreparationInput =
@@ -161,6 +161,7 @@ export type CompletedPlan = {summary:InhibitionJournal;parts:readonly Pin[];scop
 // All methods must be bound to authenticated journal and producer evidence.
 // None has a production default on this unjoined base.
 export type PrepareBindings = {
+  retire?(machine:MachineId):Promise<void>;
   cold(machine:MachineId):Promise<{census:CensusResult;restarters:RestarterCheck}>;
   input(target:MachineId,verb:PrepareVerb,ordinal:number,refs:readonly Pin[],scope?:PlanScope):Promise<InhibitionJournal>;
   transfer(source:Pin,target:MachineId):Promise<Pin>;
@@ -184,7 +185,7 @@ const obj = (v:unknown):v is Record<string,unknown> => !!v && typeof v === "obje
 const keys = (v:Record<string,unknown>,names:readonly string[]) => Object.keys(v).length === names.length && names.every(k=>Object.hasOwn(v,k));
 const same = (a:unknown,b:unknown) => canonicalJson(a) === canonicalJson(b);
 const hash = (b:string|Buffer) => createHash("sha256").update(b).digest("hex");
-const scopeHash = (scope:PlanScope) => hash(canonicalJson({cohort:[...scope.cohort].sort(),limits:scope.limits,backups:scope.backups}));
+
 function hold():never {throw Error("preparation-held");}
 function validArtifact(v:unknown):v is Artifact {
   return obj(v) && keys(v,["name","sha256","bytes"]) && typeof v.name === "string" && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(v.name) && digest(v.sha256) && uint(v.bytes);
@@ -228,6 +229,9 @@ function checkScope(scope:PlanScope,sites:readonly MachineId[],run:string,backup
     }
   }
 }
+function scopeProjection(scope:PlanScope):ScopeProjection {
+  return {cohort:scope.cohort,limits:scope.limits,...(Object.hasOwn(scope,"retire")?{retire:scope.retire}:{})};
+}
 async function approvedScope(d:Driver,p:PrepareBindings,sites:readonly MachineId[]):Promise<ScopeProjection> {
   const bytes = await p.scopeDocument(d);
   if (!Buffer.isBuffer(bytes) || bytes.length > 1024*1024 || hash(bytes) !== d.cut.scope) return hold();
@@ -235,6 +239,10 @@ async function approvedScope(d:Driver,p:PrepareBindings,sites:readonly MachineId
   const projection = p.projectScope(value,d.cut);
   if (hash(bytes) !== d.cut.scope || canonicalJson(value) !== seal || !obj(projection) || !keys(projection,["cohort","limits"])) return hold();
   checkProjection(projection,sites);
+  if (obj(value) && Object.hasOwn(value,"retire")) {
+    if (!validRetireScopes(value.retire,sites)) return hold();
+    return structuredClone({...projection,retire:value.retire});
+  }
   return structuredClone(projection);
 }
 async function coldAll(d:Driver,p:PrepareBindings,sites:readonly MachineId[]):Promise<void> {
@@ -456,13 +464,18 @@ async function runPreparation(original:Driver,p:PrepareBindings):Promise<Inhibit
   const prior = await p.completed(d);
   bound.check();
   if (prior) {
-    if (!same({cohort:prior.scope.cohort,limits:prior.scope.limits},approved)) hold();
+    if (!same(scopeProjection(prior.scope),approved)) hold();
     const result = await readPlan(d,p,prior,sites); bound.check(); return result;
   }
   await coldAll(d,p,sites);
   const first:Record<MachineId,Pin> = {}, second:Record<MachineId,Pin> = {};
   const a:Record<MachineId,Pin> = {}, b:Record<MachineId,Pin> = {};
   for (const machine of sites) first[machine] = await effect(d,p,machine,"db:inventory",0,[]);
+  if (d.run.spec.version===3 && d.run.spec.retirement===1) {
+    if (!p.retire) return hold();
+    await coldAll(d,p,sites);
+    for (const machine of sites) {await d.check(); await p.retire(machine); bound.check();}
+  }
   for (const machine of sites) await effect(d,p,machine,"db:settle",0,[first[machine]]);
   for (const machine of sites) a[machine] = await effect(d,p,machine,"db:backup-a",0,[first[machine]]);
   const aProof = await pinSet(d,p,sites,"A",a);
@@ -510,7 +523,7 @@ async function runPreparation(original:Driver,p:PrepareBindings):Promise<Inhibit
   }
   const backupSeal = canonicalJson(backups), scope = await p.planScope(d);
   bound.check();
-  if (canonicalJson(backups) !== backupSeal || !same({cohort:scope.cohort,limits:scope.limits},approved)) hold();
+  if (canonicalJson(backups) !== backupSeal || !same(scopeProjection(scope),approved)) hold();
   checkScope(scope,sites,run,backups);
   await coldAll(d,p,sites);
   const originals:Record<MachineId,Pin> = {}, parts:Pin[] = [], planRefs:Pin[] = [];

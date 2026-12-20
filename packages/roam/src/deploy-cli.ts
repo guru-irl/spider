@@ -1,3 +1,4 @@
+import { driveTrial, type TrialOwnerIO } from "./deploy-trial-compose";
 import { isDeepStrictEqual } from "node:util";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -18,6 +19,7 @@ import { canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, t
 
 export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]; enrollment?:readonly EnrolledMachine[]};
 export type DeployPorts = {
+  trial?:TrialOwnerIO;
   bindOwner?:typeof bindOwner;
   ownDeploy?:typeof ownDeploy;
   drive?:(dir:string)=>Promise<void>;
@@ -219,7 +221,10 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       isAbsolute(args[3]) && resolve(args[3]) === args[3]) {
     try {
       await (ports.bindOwner ?? bindOwner)(args[3],args[1]);
-      await (ports.ownDeploy ?? ownDeploy)(args[3],args[1],ports.drive ?? drive);
+      const trial=ports.trial;
+      const ownerDrive=trial && lstatSync(join(args[3],"roam/deploy/runs",args[1],"cut-pin.json"),{throwIfNoEntry:false})
+        ? (dir:string)=>driveTrial(args[3],args[1],dir,trial) : ports.drive ?? drive;
+      await (ports.ownDeploy ?? ownDeploy)(args[3],args[1],ownerDrive);
       return 0;
     } catch { io.err("Deploy owner unavailable.\n"); return 1; }
   }
@@ -249,7 +254,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     const request = startArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
-      if (request.operation !== "compatible" && !(ports.migrationAvailable?.() ?? request.operation === "trial")) throw Error("migration-unavailable");
+      if (request.operation !== "compatible" && !(ports.migrationAvailable?.() ?? (request.operation === "trial" && !!(ports.trial || ports.launchDeploy)))) throw Error("migration-unavailable");
       if (!(ports.driverAvailable?.() ?? typeof (ports.launchDeploy ?? launchDeploy) === "function")) throw Error("driver-unavailable");
       const current = await (ports.enrollment ?? enrolledScope)(root);
       const release = await (ports.readRelease ?? readRelease)(request.file,root);

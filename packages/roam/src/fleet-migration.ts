@@ -9,7 +9,7 @@ import { actionId, canonicalJson, isArtifact, strictFleetJson, type Phase, type 
 import { recordIO, type CompatibleSpec, type Digest, type Entry, type FleetEvent, type FleetRun, type FleetSpec, type Home, type TargetState } from "./fleet-record";
 import { scheduledActions, type Action } from "./fleet-order";
 import { isMachineId } from "./machine-id";
-import { verifyRetirementInputs, type RetirementAuthority } from "./deploy-retirement";
+import { verifyRetirementInputs, type RetirementAuthority } from "./deploy-retirement-inputs";
 
 export type Cut = {
   id:"ledger-v15"; mode:"trial"|"apply"; attempt:string; approval:Digest; scope:Digest; release:Digest;
@@ -236,9 +236,11 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
   const targets = machines.map((target):TargetState & {history:Entry[]}=>({target,history:[],next:"preflight"}));
   const roots:Root[] = [], planned:Reservation[] = [], children:Child[] = [], proofs:TrialProof[] = [], events:TrialEvent[] = [];
   const pendingInputs:Inputs[] = [], producers:Pin[] = [], transfers:Evidence[] = [];
+  // Compare bytes only at the matching origin. A second value there is a conflict.
+  const producer = (pin:Pin) => producers.find(p=>p.machine===pin.machine && p.ref.from.action===pin.ref.from.action &&
+    p.ref.from.slot===pin.ref.from.slot && p.ref.artifact.name===pin.ref.artifact.name);
   const remember = (pin:Pin) => {
-    const match = producers.find(p=>p.machine===pin.machine && p.ref.from.action===pin.ref.from.action &&
-      p.ref.from.slot===pin.ref.from.slot && p.ref.artifact.name===pin.ref.artifact.name);
+    const match = producer(pin);
     if (match) requireRow(same(match,pin));
     else producers.push(pin);
   };
@@ -336,7 +338,8 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           digest(e.parent) && (e.inputsSha256===null || digest(e.inputsSha256)) && planned.length===children.length);
         requireChild(state,e,at,spec.retirement===1);
         checkPin(e.input,spec,e.target,e.input.ref.from.action,"input");
-        requireRow(producers.filter(p=>same(p,e.input)).length===1);
+        const original=producer(e.input);
+        requireRow(original && same(original,e.input));
         const inputs = pendingInputs.find(p=>p.parent===e.parent && p.pin.machine===e.target);
         if (inputs) requireRow(inputs.verb===e.verb && inputs.pin.ref.artifact.sha256===e.inputsSha256);
         else requireRow(e.inputsSha256===null || e.inputsSha256===e.input.ref.artifact.sha256);
@@ -596,7 +599,7 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
       const lease:Lease={accepting:false,baseRevision:revision};
       return held.run(lease,async()=>{
         const {log,state} = await load();
-        if (!intentKind(event) && log.journal.some(r=>same(r.event,event))) return state;
+        if (!intentKind(event) && log.journal.some(r=>r.event.kind===event.kind && same(r.event,event))) return state;
         if (revision!==log.revision) throw Error("revision-conflict");
         const clock = await recordIO.sample();
         log.journal.push({...clock,event,...(intentKind(event)?{nonce:randomUUID()}:{})});

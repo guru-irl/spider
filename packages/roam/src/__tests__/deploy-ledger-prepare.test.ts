@@ -218,6 +218,17 @@ it("journal bindings transfer each exact producer before pinning one backup set"
 });
 
 describe("first cold plan", () => {
+  it("requires every catalog decision under the cold barrier before the first settlement",async()=>{
+    const f=fixture();
+    f.driver.run.spec={...f.driver.run.spec,version:3,cut:f.driver.cut,retirement:1,cutPin:{attempt:run,sha256:hash("cut"),bytes:1},generations:{}};
+    await expect(prepareLedger(f.driver,f.control)).rejects.toThrow();
+    expect(f.log.some(e=>e.startsWith('db:settle:'))).toBe(false);
+    await prepareLedger(f.driver,{...f.control,async retire(machine){f.log.push(`retire:${machine}`);}});
+    const first=f.log.findIndex(e=>e.startsWith('db:settle:'));
+    const prefix=f.log.slice(0,first);
+    expect(prefix.filter(e=>e.startsWith('retire:'))).toEqual([...machines].sort().map(m=>`retire:${m}`));
+    expect(prefix.filter(e=>e.startsWith('cold:')).slice(-machines.length)).toEqual([...machines].sort().map(m=>`cold:${m}`));
+  });
   it("settles every inventoried site before any A backup",async()=>{
     const f=fixture();await prepareLedger(f.driver,f.control);
     const inventory=f.log.map((v,i)=>v.startsWith('db:inventory:')&&v.endsWith(':0')?i:-1).filter(i=>i>=0);

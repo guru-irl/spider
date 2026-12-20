@@ -593,9 +593,11 @@ export async function verifyStage(site:Site,q:Request):Promise<Artifact> {
     prior.filesSha256 === q.workerSha256 && prior.releaseSha256 === c.spec.releaseSha256);
   return proveLaunch(site,q,c);
 }
-async function facts(site:Site,q:Request) {
+export type TrialInspection = (site:Site,q:Request,inputs:PreflightInputs)=>Promise<Artifact[]>;
+async function facts(site:Site,q:Request,inspect?:TrialInspection) {
   const c = context(site,q), {spec} = c;
-  const artifacts = await inspectSite(site,q,c);
+  if (spec.version===3 && !inspect) throw Error("trial-inspection-unavailable");
+  const artifacts = inspect ? await inspect(site,q,c.inputs) : await inspectSite(site,q,c);
   const common = {run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256,settingsSha256:spec.settings[q.target]};
   if (q.step === "preflight") return {facts:{...common,rosterSha256:spec.rosterSha256,compatible:true},artifacts};
   const at = {run:q.run,action:q.action,slot:"act"};
@@ -609,18 +611,21 @@ async function facts(site:Site,q:Request) {
   requireProof(settings(site) === common.settingsSha256,"settings-mismatch");
   return {facts:{...common,archiveSha256:spec.archiveSha256,workerSha256:q.workerSha256,launchSha256:proof.sha256},artifacts};
 }
-export const preflightProvider:Provider = {
+export function createPreflightProvider(inspect?:TrialInspection):Provider {
+  return {
   async act(site,q){
     requireProof(q.role === "act");
-    const result = await facts(site,q);
+    const result = await facts(site,q,inspect);
     return {...artifact(site,q,"claim.json",Buffer.from(canonicalJson(result.facts)+"\n")),artifacts:result.artifacts};
   },
   async observe(site,q,nonce){
     requireProof(q.role === "observe" && q.nonce === nonce);
-    const current = await facts(site,q);
+    const current = await facts(site,q,inspect);
     return {action:q.action,target:q.target,at:Date.now(),job:nonce,digest:effectDigest(current.facts),facts:current.facts,artifacts:current.artifacts};
   }
-};
+  };
+}
+export const preflightProvider:Provider = createPreflightProvider();
 
 export async function transferSpace(site:Site,activeCli:string,amounts:{transfer:number;unpacked:number;floor:number},remote?:StageTarget["remote"]):Promise<number> {
   const {floor,transfer,unpacked} = amounts;

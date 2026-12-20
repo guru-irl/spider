@@ -1,3 +1,4 @@
+import { verifyRetirementEvidence, verifyRetirementInputs, type RetirementAuthority } from "./deploy-retirement";
 import {parseActionSpec,pendingChild,requireChildIntent} from "./deploy-ledger-grant";
 import {createHash,randomUUID} from "node:crypto";
 import {spawn} from "node:child_process";
@@ -477,7 +478,7 @@ export async function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext):P
 }
 
 /** A child is not a phase receipt. Keep its act and independent readback under the child action. */
-export async function settleMigrationChild(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext):Promise<Extract<import('./fleet-migration').MigrationEvent,{kind:'result'}>> {
+export async function settleMigrationChild(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext,retirement?:RetirementAuthority):Promise<Extract<import('./fleet-migration').MigrationEvent,{kind:'result'}>> {
   q=parseRequest(encodeRequest(q));
   checkGrant(run,q,ctx,true);
   const {site}=ctx, jobs=route??ctx.local;
@@ -506,7 +507,16 @@ export async function settleMigrationChild(run:FleetRun,q:Request,route:DeployRo
       facts.step!==q.step || facts.revision!==q.revision || effectDigest({...facts,specSha256:q.specSha256})!==claim.effectSha256)
     throw Error('evidence-conflict');
   const from={run:q.run,action:q.action};
-  const outputs=claim.artifacts.filter(a=>a.name!=='claim.json');
+  const outputs=claim.artifacts.filter(a=>q.verb==='catalog:retire'?a.name==='retirement.json':a.name!=='claim.json');
+  if (q.verb==='catalog:retire') {
+    const child=pendingChild(run,q);
+    if (!retirement || run.spec.version!==3 || run.spec.retirement!==1 || outputs.length!==1) throw Error('retirement-unverified');
+    const input=verifyRetirementInputs(run.spec,q.target,(child.document??child.input).ref,retirement);
+    const expected=input.mode==='retire'?retirement.read(run.spec,q.target,input.expect):null;
+    const parts=claim.artifacts.filter(a=>a.name!=='claim.json' && a.name!=='retirement.json')
+      .map(artifact=>({artifact,bytes:artifacts.get(artifact.name)!}));
+    verifyRetirementEvidence(q,input,expected,bytes,artifacts.get('retirement.json')!,parts,{...facts,specSha256:q.specSha256});
+  }
   if (outputs.length!==1 || outputs[0].sha256!==facts.outputSha256 || facts.verb!==q.verb || facts.parent!==q.parent ||
       facts.inputsSha256!==q.inputsSha256 || facts.ordinal!==q.ordinal) throw Error('evidence-conflict');
   const ref={from:{...from,slot:'act'},artifact:outputs[0]};

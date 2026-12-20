@@ -6,6 +6,7 @@ import { isRoamUuid } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { evidenceDigest, type Owner, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { retiredNativeCopy } from "@spider/db-core/roam/upgrade-input";
+import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
 import type { Sha } from "@spider/db-core/roam/upgrade-contracts";
 import type { InventoryBundle, Manifest, ManifestPart, UpgradePlan } from "./ledger-upgrade-contracts";
 
@@ -120,13 +121,15 @@ export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>):
       }
     }
   }
+  const sessionTriggers = new Set(GENERATED_SESSION_ROW_TRIGGERS.map(trigger => trigger.name));
   for (const { target } of context) {
     const input = target.inventory!;
     if (input.scope !== "worktree") continue;
     for (const table of ["decisions", "status_reports", "status_pull_requests"]) {
       if (input.schema.some(row => row.type === "table" && row.name === table)) continue;
       const reserved = [table, `idx_${table}_roam_key`, ...(table === "decisions" ? ["idx_decisions_session_answer_seq"] : [])];
-      if (input.schema.some(row => row.type !== "trigger" && typeof row.name === "string" && reserved.includes(row.name.toLowerCase()))) {
+      if (input.schema.some(row => typeof row.name === "string" && (row.type === "trigger"
+        ? sessionTriggers.has(row.name) : reserved.includes(row.name.toLowerCase())))) {
         throw new Error("Conflicting newly introduced session table schema");
       }
     }

@@ -3,9 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exactLaunchArgv } from "@spider/herdr/sessions/launch-limits";
+import { launchHandoffPath } from "@spider/herdr/sessions/launch-handoff";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { deployFakes } from "./deploy-fakes";
-import { checkAdoption, checkFinalAdoption, checkPeerBindings, createHealthProvider, createAdoptionProvider, type AdoptionPorts, type HealthPorts } from "../deploy-health";
+import { adoptionProvider, checkAdoption, checkFinalAdoption, checkPeerBindings, createHealthProvider, createAdoptionProvider, type AdoptionPorts, type HealthPorts } from "../deploy-health";
+import { setAdmission } from "../deploy-admission";
 import { actionId, artifactPath, canonicalJson, type Request, type Session, type Site } from "../deploy-wire";
 
 function replace(file:string, bytes:Buffer):void { const next = `${file}.next`; writeFileSync(next,bytes,{mode:0o600,flag:"wx"}); renameSync(next,file); }
@@ -41,7 +43,9 @@ function fixture() {
   source.observe.mockImplementation(async () => snapshot);
   const run = "00000000-0000-4000-8000-000000000003", action = "f".repeat(64), from = {run,action,slot:"act"};
   mkdirSync(join(site.runDir,run,action,"act"),{recursive:true,mode:0o700});
-  const launch = {run,action,session:sessionId,argv:["/fixture/pi","--session",file,"--provider","fixture","--model","router","--thinking","high"],cwd:root,
+  const launch = {run,action,session:sessionId,argv:[...exactLaunchArgv("/bin/sh","/fixture/pi",file,{soft:65536,hard:65536},
+    {globalRoot:site.root,agentDirectory:site.agentDir,handoffFile:launchHandoffPath(join(site.root,"herdr"),action)},
+    {provider:row.provider,model:row.model,thinking:row.thinking})],cwd:root,
     selection:{provider:"fixture",model:"router",thinking:"high"},terminal:{prior:"old",new:"new"},bound:{pid:11,birth:"new-birth",boot:"boot"}};
   const artifact = {name:"launch.json",sha256:"",bytes:0};
   const writeLaunch = () => { const bytes = Buffer.from(canonicalJson(launch)); replace(artifactPath(site,run,action,"act",artifact.name),bytes); artifact.bytes = bytes.length; artifact.sha256 = createHash("sha256").update(bytes).digest("hex"); };
@@ -67,7 +71,7 @@ test("a failed sync on an eligible peer is a health hold", async () => {
   const site = {...deployFakes().site,root,agentDir:root,runDir:join(root,"runs")};
   const settings = join(root,"settings.json"); writeFileSync(settings,"settings",{mode:0o600});
   const digest = createHash("sha256").update("settings").digest("hex"), run = "00000000-0000-4000-8000-000000000003", sha = "a".repeat(64), peer = "00000000-0000-4000-8000-000000000005";
-  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"health",verb:"health",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,site.machine,"health",sha,1)};
+  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"health",verb:"health",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,inputsSha256: null,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,site.machine,"health",sha,1)};
   const input = {version:1,generation:4,settings:{path:settings,sha256:digest},jobs:[],eligiblePeers:[peer]};
   let sync = "ok";
   const ports:HealthPorts = {readInputs<T>(_site:Site,_q:Request,parse:(v:unknown)=>T):T{return parse(input);},
@@ -87,7 +91,7 @@ test("active service ownership must be new after the prior inventory", async () 
   const site = {...deployFakes().site,root,agentDir:root,runDir:join(root,"runs")}, settings = join(root,"settings.json");
   writeFileSync(settings,"settings",{mode:0o600});
   const sha = "a".repeat(64), run = "00000000-0000-4000-8000-000000000003";
-  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"health",verb:"health",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,site.machine,"health",sha,1)};
+  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"health",verb:"health",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,inputsSha256: null,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,site.machine,"health",sha,1)};
   const prior = {mode:"supervisor" as const,label:"service",definitionSha256:sha,node:"/usr/node",path:"/installed/cli",active:true as const,pid:10,birth:"old"}, current = {...prior,birth:"new"};
   const input = {version:1,generation:4,settings:{path:settings,sha256:createHash("sha256").update("settings").digest("hex")},jobs:[prior],eligiblePeers:[]};
   const ports:HealthPorts = {readInputs<T>(_site:Site,_q:Request,parse:(v:unknown)=>T):T{return parse(input);},
@@ -104,7 +108,7 @@ test("a healthy empty box does not wait for a stopped sibling", async () => {
   const site = {...deployFakes().site,root,agentDir:root,runDir:join(root,"runs")};
   const settings = join(root,"settings.json"); writeFileSync(settings,"settings",{mode:0o600});
   const sha = "a".repeat(64), run = "00000000-0000-4000-8000-000000000003";
-  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"health",verb:"health",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,site.machine,"health",sha,1)};
+  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"health",verb:"health",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,inputsSha256: null,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,site.machine,"health",sha,1)};
   const input = {version:1,generation:4,settings:{path:settings,sha256:createHash("sha256").update("settings").digest("hex")},jobs:[],eligiblePeers:[]};
   const ports:HealthPorts = {readInputs<T>(_site:Site,_q:Request,parse:(v:unknown)=>T):T{return parse(input);},
     async inspect() {return {doctor:"ok",status:"ok",sync:"ok",jobs:[],peers:[]};},async sync(){throw Error("unexpected");},async fence(){return true;},async journal(_site,_q,_n,_d,work){return work();}};
@@ -117,7 +121,7 @@ test("hub sync is journaled once for only the eligible peers", async () => {
   const site = {...deployFakes().site,role:"hub" as const,root,agentDir:root,runDir:join(root,"runs")};
   const settings = join(root,"settings.json"); writeFileSync(settings,"settings",{mode:0o600});
   const digest = createHash("sha256").update("settings").digest("hex"), run = "00000000-0000-4000-8000-000000000003", sha = "a".repeat(64), peer = "00000000-0000-4000-8000-000000000005";
-  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"health",verb:"health",role:"act",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,site.machine,"health",sha,1)};
+  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"health",verb:"health",role:"act",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,inputsSha256: null,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,site.machine,"health",sha,1)};
   mkdirSync(join(site.runDir,run,q.action,"act"),{recursive:true,mode:0o700});
   const input = {version:1,generation:4,settings:{path:settings,sha256:digest},jobs:[],eligiblePeers:[peer]};
   const calls:string[][] = []; let journaled = false;
@@ -145,7 +149,7 @@ function adoptionFixture() {
   writeFileSync(artifactPath(f.site,from.run,from.action,from.slot,roster.artifact.name),rosterBytes,{mode:0o600});
   const settings = join(f.site.agentDir,"settings.json"); writeFileSync(settings,"settings",{mode:0o600});
   const sha = "a".repeat(64), run = f.restart.run;
-  const q:Request = {version:1,run,target:f.site.machine,parent:run,ordinal:2,revision:2,intentAt:100,step:"adoption",verb:"adoption",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,f.site.machine,"adoption",sha,2),session:f.row.home.sessionId};
+  const q:Request = {version:1,run,target:f.site.machine,parent:run,ordinal:2,revision:2,intentAt:100,step:"adoption",verb:"adoption",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256:sha,workerSha256:sha,inputsSha256: null,input:{name:"spec.json",sha256:sha,bytes:100},action:actionId(run,f.site.machine,"adoption",sha,2),session:f.row.home.sessionId};
   const input = {version:1,generation:4,build:f.build,pi:f.restart.pi,launch:f.restart.launch as typeof f.restart.launch|null,roster,writers,settings:{path:settings,sha256:createHash("sha256").update("settings").digest("hex")},brokerSha256:f.restart.brokerSha256,adopted:[] as {session:string;pid:number;birth:string;launch:typeof f.restart.launch}[],mode:"session" as "session"|"final",strictness:"compatible" as "compatible"|"migration"};
   const calls:string[] = [];
   const ports:AdoptionPorts = {readInputs<T>(_site:Site,_q:Request,parse:(v:unknown)=>T):T{return parse(input);},
@@ -172,7 +176,9 @@ function addSecond(f:ReturnType<typeof adoptionFixture>, live:boolean) {
   const roster = f.roster;
   replace(artifactPath(f.site,roster.from.run,roster.from.action,roster.from.slot,roster.artifact.name),rosterBytes);
   roster.artifact.bytes = rosterBytes.length; roster.artifact.sha256 = createHash("sha256").update(rosterBytes).digest("hex");
-  const launch = {run:f.restart.run,action,session:sessionId,argv:[f.restart.pi,"--session",row.file,"--provider",row.provider,"--model",row.model,"--thinking",row.thinking],cwd:row.cwd,
+  const launch = {run:f.restart.run,action,session:sessionId,argv:[...exactLaunchArgv("/bin/sh",f.restart.pi,row.file,{soft:65536,hard:65536},
+    {globalRoot:f.site.root,agentDirectory:f.site.agentDir,handoffFile:launchHandoffPath(join(f.site.root,"herdr"),action)},
+    {provider:row.provider,model:row.model,thinking:row.thinking})],cwd:row.cwd,
     selection:{provider:row.provider,model:row.model,thinking:row.thinking},terminal:{prior:row.terminal,new:"other-new-terminal"},bound:{pid:22,birth:"other-new",boot:row.boot}};
   const from = {run:f.restart.run,action,slot:"act"}, artifact = {name:"launch.json",sha256:"",bytes:0};
   mkdirSync(join(f.site.runDir,from.run,action,"act"),{recursive:true,mode:0o700});
@@ -191,6 +197,39 @@ function addSecond(f:ReturnType<typeof adoptionFixture>, live:boolean) {
   return {row,launch,writeLaunch,reference:{artifact,from}};
 }
 
+test.each(["session","final"] as const)("%s adoption rejects a census owner unlike its launch artifact", async mode => {
+  const f = adoptionFixture();
+  if (mode === "final") {
+    f.input.mode = "final"; f.input.launch = null;
+    f.input.adopted.push({session:f.row.home.sessionId,pid:44,birth:"unexpected",launch:f.restart.launch});
+  }
+  const snapshot = structuredClone(f.snapshot), live = snapshot.rows[0];
+  live.process.pid = 44; live.process.birth = "unexpected";
+  live.presence.pid = 44; live.presence.startIdentity = "unexpected";
+  live.lock.identity = {pid:44,startIdentity:"unexpected"};
+  live.terminal.pid = 44; live.terminal.birth = "unexpected";
+  live.home.owner = {pid:44,birth:"unexpected"};
+  f.ports.census = async () => snapshot as unknown as import("../deploy-processes").ProcessSnapshot;
+  await expect(f.observe(f.site,mode === "final" ? {session:undefined} : {})).rejects.toThrow();
+});
+
+test("production adoption authenticates inputs and requires the active roster fence", async () => {
+  const f = adoptionFixture(), dir = join(f.site.root,"roam");
+  mkdirSync(dir,{mode:0o700}); writeFileSync(join(dir,"config.json"),"{}",{mode:0o600});
+  f.input.generation = 0;
+  source.bound.mockReturnValue({pid:11,birth:"new-birth",session:f.row.home.sessionId,tokenSha256:"b".repeat(64),
+    permit:{run:f.restart.run,action:f.restart.launch.from.action,generation:0,session:f.row.home.sessionId}});
+  const bytes = Buffer.from(canonicalJson(f.input)), digest = createHash("sha256").update(bytes).digest("hex");
+  const inputs = artifactPath(f.site,f.q.run,f.q.action,"inputs","inputs.json");
+  mkdirSync(join(f.site.runDir,f.q.run,f.q.action,"inputs"),{recursive:true,mode:0o700}); writeFileSync(inputs,bytes,{mode:0o600});
+  mkdirSync(join(f.site.runDir,f.q.run,f.q.action,`observe-${f.q.nonce.replaceAll("-","")}`),{recursive:true,mode:0o700});
+  const q = {...f.q,inputsSha256:digest};
+  await expect(adoptionProvider.observe(f.site,q,q.nonce)).rejects.toThrow();
+  await setAdmission(f.site.root,q.run,"roster");
+  await expect(adoptionProvider.observe(f.site,{...q,inputsSha256:"0".repeat(64)},q.nonce)).rejects.toThrow();
+  await expect(adoptionProvider.observe(f.site,q,q.nonce)).resolves.toMatchObject({facts:{generation:0}});
+});
+
 test("per-session adoption permits other roster sessions to remain stopped", async () => {
   const f = adoptionFixture(), other = addSecond(f,false);
   await expect(f.observe()).resolves.toMatchObject({facts:{homes:[{sessionId:f.row.home.sessionId,owner:{pid:11,birth:"new-birth"}},{sessionId:other.row.home.sessionId,owner:null}]}});
@@ -205,7 +244,7 @@ test("per-session adoption rechecks every previously adopted launch", async () =
   const f = adoptionFixture(), other = addSecond(f,true);
   f.input.adopted.push({session:other.row.home.sessionId,pid:22,birth:"other-new",launch:other.reference});
   await expect(f.observe()).resolves.toBeDefined();
-  other.launch.argv[8] = "low"; other.writeLaunch();
+  other.launch.argv[other.launch.argv.indexOf("--thinking")+1] = "low"; other.writeLaunch();
   await expect(f.observe()).rejects.toThrow();
 });
 
@@ -219,7 +258,7 @@ test("final site adoption verifies every successor's launch artifact", async () 
   const f = adoptionFixture(), other = addSecond(f,true);
   f.input.mode = "final"; f.input.adopted.push({session:f.row.home.sessionId,pid:11,birth:"new-birth",launch:f.restart.launch},{session:other.row.home.sessionId,pid:22,birth:"other-new",launch:other.reference}); f.input.launch = null;
   await expect(f.observe(f.site,{session:undefined})).resolves.toMatchObject({facts:{homes:[{sessionId:f.row.home.sessionId,owner:{pid:11,birth:"new-birth"}},{sessionId:other.row.home.sessionId,owner:{pid:22,birth:"other-new"}}]}});
-  other.launch.argv[6] = "physical"; other.writeLaunch();
+  other.launch.argv[other.launch.argv.indexOf("--model")+1] = "physical"; other.writeLaunch();
   await expect(f.observe(f.site,{session:undefined})).rejects.toThrow();
 });
 
@@ -234,7 +273,7 @@ test("adoption reads the referenced launch and holds on changed explicit flags",
   const result = await f.observe();
   expect(result).toMatchObject({facts:{homes:[{sessionId:f.row.home.sessionId,owner:{pid:11,birth:"new-birth"}}]}});
   expect(result.facts.selectionSha256).toBe(createHash("sha256").update(canonicalJson({session:f.row.home.sessionId,provider:f.row.provider,model:f.row.model,thinking:f.row.thinking})).digest("hex"));
-  f.launch.argv[6] = "physical"; f.writeLaunch();
+  f.launch.argv[f.launch.argv.indexOf("--model")+1] = "physical"; f.writeLaunch();
   await expect(f.observe()).rejects.toThrow();
 });
 
@@ -325,17 +364,37 @@ test("adoption holds when the actual launch artifact is absent", async () => {
 
 test("adoption accepts Herdr's wrapper while checking the explicit Pi flags", async () => {
   const {site,row,build,restart,launch,writeLaunch} = fixture();
-  const argv = exactLaunchArgv("/bin/sh",restart.pi,row.file,{soft:65536,hard:65536},{globalRoot:site.root,agentDirectory:site.agentDir,handoffFile:join(site.root,"handoff.json")});
-  launch.argv.splice(0,launch.argv.length,...argv,"--provider",row.provider,"--model",row.model,"--thinking",row.thinking);
+  const argv = exactLaunchArgv("/bin/sh",restart.pi,row.file,{soft:65536,hard:65536},
+    {globalRoot:site.root,agentDirectory:site.agentDir,handoffFile:launchHandoffPath(join(site.root,"herdr"),launch.action)},
+    {provider:row.provider,model:row.model,thinking:row.thinking});
+  launch.argv.splice(0,launch.argv.length,...argv);
   writeLaunch();
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:true});
   launch.argv[launch.argv.length-1] = "low"; writeLaunch();
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:false,reason:"owner-drift"});
 });
 
+test("adoption refuses a modified restart wrapper even when Pi flags match", async () => {
+  const {site,row,build,restart,launch,writeLaunch} = fixture();
+  const argv = exactLaunchArgv("/bin/sh",restart.pi,row.file,{soft:65536,hard:65536},
+    {globalRoot:site.root,agentDirectory:site.agentDir,handoffFile:launchHandoffPath(join(site.root,"herdr"),launch.action)},
+    {provider:row.provider,model:row.model,thinking:row.thinking});
+  launch.argv.splice(0,launch.argv.length,...argv);
+  launch.argv[2] = "unexpected wrapper"; writeLaunch();
+  expect(await checkAdoption(site,row,build,restart)).toEqual({ok:false,reason:"owner-drift"});
+});
+
+test("adoption accepts the saved live selection when the transcript has no selection records", async () => {
+  const {site,row,build,restart} = fixture();
+  const rows = [{type:"session",version:3,id:row.home.sessionId,timestamp:"2026-01-01T00:00:00.000Z",cwd:row.cwd},
+    {type:"message",id:"leaf",parentId:null,timestamp:"2026-01-01T00:00:03.000Z",message:{role:"assistant",provider:"physical",model:"physical",content:[],timestamp:1}}];
+  replace(row.file,Buffer.from(rows.map(value=>JSON.stringify(value)).join("\n")+"\n"));
+  expect(await checkAdoption(site,row,build,restart)).toEqual({ok:true});
+});
+
 test("restart flags must match the saved provider, router and thinking", async () => {
   const {site,row,build,restart,launch,writeLaunch} = fixture();
-  launch.argv[6] = "physical"; writeLaunch();
+  launch.argv[launch.argv.indexOf("--model")+1] = "physical"; writeLaunch();
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:false,reason:"owner-drift"});
 });
 

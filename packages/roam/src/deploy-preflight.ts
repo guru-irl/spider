@@ -10,7 +10,7 @@ import type { Peer } from "./contracts";
 import { workerFor, workerPins, presenceBuild, isReleaseBuild, type FleetRun, type FleetSpec, type Home } from "./fleet-record";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
 import type { PreconditionSource, Preconditions, SitePreconditions } from "./fleet-step";
-import { actionId, artifactPath, canonicalJson, parseRequest, strictFleetJson, type Artifact, type Check, type Job, type Provider, type Request, type Roster, type Site, type Stage } from "./deploy-wire";
+import { actionId, artifactPath, canonicalJson, encodeRequest, parseReceipt, parseRequest, strictFleetJson, type Artifact, type Check, type Job, type Provider, type Request, type Roster, type Site, type Stage } from "./deploy-wire";
 import { journalStep, readInputs } from "./deploy-action";
 import { deployEnv, readRoute } from "./deploy-owner";
 import type { Approval, Release } from "./deploy-release";
@@ -20,6 +20,8 @@ import { gunzipSync } from "node:zlib";
 import { readBounded } from "../../../scripts/release/deploy-manifest.mjs";
 import { readPlatforms, stageInput, stageProvider, stage, type Stage as PreparedStage, type StageTarget, type PlatformIndex } from "./deploy-stage";
 import { captureRoster } from "./deploy-roster";
+import { capturePriorTree, verifyPriorTree } from "./deploy-prior-tree";
+import { parsePauseInputs, type PauseBindings } from "./deploy-pause";
 import { restarters, inhibited, type InhibitionJournal, type PinnedCoreRoute } from "./deploy-inhibit";
 import { createDeployManagerPorts, createManagerJobs } from "./maintenance-jobs";
 import { supervisorServiceDefinition } from "./relocate/service-install";
@@ -258,15 +260,12 @@ function context(site:Site,q:Request) {
     hash(canonicalJson(config)) === inputs.configSha256 && exact(inputs.peerCores,peers.join()) &&
     isDeepStrictEqual(config.peers.map(p=>p.machineId).sort(),site.role === "hub" ? peers : []) &&
     (site.role === "hub" || inputs.peerCores[machine] === inputs.route.coreId),"not-authorized");
-  let stageDir = join(site.root,"roam/deploy/staged",tree.archiveSha256,"package");
-  // The hub may have a local location pin. Never follow an arbitrary package path from it.
+  const stageDir = join(site.root,"roam/deploy/staged",tree.archiveSha256,"package");
   if (site.role === "hub") {
     const location = artifactPath(site,from.run,from.action,"in","location.json");
     if (lstatSync(location,{throwIfNoEntry:false})) {
       const pin = strictFleetJson(privateBytes(location,8192)) as {packageDir:string};
-      const sibling = join(dirname(dirname(dirname(dirname(inputs.activeCli)))),`.spider-${tree.archiveSha256}`);
-      requireProof(exact(pin,"packageDir") && (pin.packageDir === stageDir || pin.packageDir === sibling && !lstatSync(stageDir,{throwIfNoEntry:false})));
-      stageDir = pin.packageDir;
+      requireProof(exact(pin,"packageDir") && pin.packageDir === stageDir);
     }
   }
   requireProof(site.role === "hub" || inputs.archivePath === join(dirname(stageDir),"package.tgz"));
@@ -442,11 +441,12 @@ async function inspectSite(site:Site,q:Request,c:Context) {
   requireProof(roster.strictness === "compatible" && sessionDigest(roster.sessions) === inputs.roster[site.machine] &&
     roster.sessions.length === homes.length && roster.sessions.every(s=>s.home.build === presenceBuild(active) && homes.some(h=>isDeepStrictEqual(s.home,h))),"owner-drift");
   requireProof(isDeepStrictEqual(observed,await serviceJobs(site,inputs.pi)),"job-drift");
-  artifact(site,q,"roster.json",Buffer.from(canonicalJson(roster)));
+  const savedRoster = artifact(site,q,"roster.json",Buffer.from(canonicalJson(roster)));
   if (site.role === "hub") {
     requireProof(isDeepStrictEqual(inputs.route,await readRoute(site.root,q.run)));
     await Promise.all(c.config.peers.map(async peer=>checkBoxTools(await peerRoute(site,q,c,peer),peer)));
   }
+  return [external,roster.writers,savedRoster];
 }
 function peerRoute(site:Site,q:Request,c:Context,peer:Peer) {
   const {config,inputs} = c;
@@ -509,6 +509,72 @@ async function proveLaunch(site:Site,q:Request,c:Context) {
 }
 
 /** The bootstrap provider checks the tree in its own slot. Only the outer job publishes the claim. */
+export type StageProofRef = {artifact:Artifact;from:{run:string;action:string;slot:string}};
+export function pauseProof(run:FleetRun,q:Request,stage:StageProofRef):StageProofRef {
+  q = parseRequest(encodeRequest(q));
+  requireProof(q.step === "pause" && q.role === "act" && q.run === run.spec.run && q.parent === q.run &&
+    q.specSha256 === run.specSha256 && q.workerSha256 === workerFor(run,q.target) && stage.from.run === q.run &&
+    stage.from.slot === "act" && stage.artifact.name === "proof.json");
+  const history = run.targets.find(row=>row.target === q.target)?.history.filter(row=>row.intent.step === "stage" && row.intent.action === stage.from.action);
+  requireProof(history?.length === 1);
+  const entry = history[0], result = entry.result;
+  requireProof(result?.kind === "success");
+  const saved = parseRequest(privateBytes(join(run.directory,"outbox",`${stage.from.action}.json`),65536));
+  requireProof(saved.role === "act" && saved.step === "stage" && saved.run === q.run && saved.parent === q.run && saved.target === q.target &&
+    saved.action === stage.from.action && saved.nonce === entry.nonce && saved.revision === entry.revision && saved.ordinal === entry.ordinal &&
+    saved.intentAt === entry.intentAt && saved.workerSha256 === q.workerSha256 && saved.specSha256 === q.specSha256 &&
+    saved.inputsSha256 === (entry.inputsSha256 ?? null));
+  const base = join(run.directory,"evidence",saved.action,"act"), wire = privateBytes(join(base,"_receipt"),65536), receipt = parseReceipt(wire);
+  const outcome = strictFleetJson(privateBytes(join(run.directory,"inbox",`${saved.action}.outcome`),1024)) as {digest?:unknown};
+  requireProof(outcome.digest === hash(wire) && receipt.outcome === "success" && receipt.run === saved.run && receipt.action === saved.action &&
+    receipt.role === "act" && receipt.nonce === saved.nonce && receipt.machine === saved.target && receipt.workerSha256 === saved.workerSha256 &&
+    receipt.effectSha256 === result.digest && receipt.artifacts.some(ref=>isDeepStrictEqual(ref,stage.artifact)));
+  const claimRef = receipt.artifacts.find(ref=>ref.name === "claim.json"), claim = privateBytes(join(base,"claim.json"),MB);
+  requireProof(claimRef && claim.length === claimRef.bytes && hash(claim) === claimRef.sha256 && hash(claim) === receipt.effectSha256);
+  const facts = strictFleetJson(claim) as Record<string,unknown>;
+  requireProof(facts.run === q.run && facts.step === "stage" && facts.revision === saved.revision && facts.specSha256 === q.specSha256 &&
+    facts.archiveSha256 === run.spec.archiveSha256 && facts.workerSha256 === saved.workerSha256 && facts.launchSha256 === stage.artifact.sha256);
+  const bytes = privateBytes(join(base,stage.artifact.name),MB);
+  requireProof(bytes.length === stage.artifact.bytes && hash(bytes) === stage.artifact.sha256);
+  const wrapper = strictFleetJson(bytes) as {run:string;action:string;workerSha256:string;proof:import("./preflight").PreflightProof};
+  requireProof(exact(wrapper,"action,proof,run,workerSha256") && bytes.equals(Buffer.from(canonicalJson(wrapper))) &&
+    wrapper.run === q.run && wrapper.action === saved.action && wrapper.workerSha256 === saved.workerSha256);
+  const proof = wrapper.proof;
+  requireProof(proof && proof.version === 1 && proof.run === saved.nonce && proof.machine === q.target && proof.releaseSha256 === run.spec.releaseSha256 &&
+    proof.stageSha256 === run.spec.archiveSha256 && proof.mode === "compatible" && proof.result === "pass" && Number.isSafeInteger(proof.observedAt) &&
+    proof.observedAt >= saved.intentAt && proof.expiresAt === proof.observedAt + 120000 && proof.expiresAt > Date.now());
+  return structuredClone(stage);
+}
+
+export function pauseStageRequest(site:Site,q:Request,stage:StageProofRef):Request {
+  q = parseRequest(encodeRequest(q));
+  requireProof(q.step === "pause" && q.role === "act" && q.target === site.machine && stage.from.run === q.run &&
+    stage.from.slot === "act" && stage.artifact.name === "proof.json");
+  const original = parseRequest(privateBytes(artifactPath(site,q.run,stage.from.action,"act","request.json"),65536));
+  requireProof(original.role === "act" && original.step === "stage" && original.run === q.run && original.target === q.target &&
+    original.action === stage.from.action && original.specSha256 === q.specSha256 && original.workerSha256 === q.workerSha256 && original.nonce !== q.nonce);
+  return {...original,role:"observe",nonce:q.nonce};
+}
+export type PauseBindingDependencies = Omit<PauseBindings,"readInputs"|"verifyStage"|"verifyProbe"|"adapters">;
+export function createProductionPauseBindings(site:Site,q:Request,deps:PauseBindingDependencies):PauseBindings {
+  site = {...site}; q = parseRequest(encodeRequest(q));
+  requireProof(q.step === "pause" && q.role === "act" && q.target === site.machine && deps.workerSha256 === q.workerSha256);
+  return {...deps,readInputs,verifyStage:verifyPauseStage,
+    async verifyProbe(file,expected) {
+      try {
+        const inputs = readInputs(site,q,parsePauseInputs), from = inputs.stage.from;
+        const original = parseRequest(privateBytes(artifactPath(site,q.run,from.action,"act","request.json"),65536));
+        if (expected.run !== original.nonce || expected.machine !== site.machine ||
+            file !== join(site.root,"roam/preflight",original.nonce,site.machine,"proof.json")) return false;
+        return isDeepStrictEqual(await verifyPauseStage(site,q),inputs.stage.artifact);
+      } catch {return false;}
+    }};
+}
+export async function verifyPauseStage(site:Site,q:Request):Promise<Artifact> {
+  const inputs = readInputs(site,q,parsePauseInputs);
+  return verifyStage(site,pauseStageRequest(site,q,inputs.stage));
+}
+
 export async function verifyStage(site:Site,q:Request):Promise<Artifact> {
   requireProof(q.step === "stage");
   const c = context(site,q), {bootstrap} = c;
@@ -528,22 +594,30 @@ export async function verifyStage(site:Site,q:Request):Promise<Artifact> {
 }
 async function facts(site:Site,q:Request) {
   const c = context(site,q), {spec} = c;
-  await inspectSite(site,q,c);
+  const artifacts = await inspectSite(site,q,c);
   const common = {run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256,settingsSha256:spec.settings[q.target]};
-  if (q.step === "preflight") return {...common,rosterSha256:spec.rosterSha256,compatible:true};
+  if (q.step === "preflight") return {facts:{...common,rosterSha256:spec.rosterSha256,compatible:true},artifacts};
+  const at = {run:q.run,action:q.action,slot:"act"};
+  if (q.role === "act") artifacts.push(await capturePriorTree(site,at));
+  else {
+    const bytes = privateBytes(artifactPath(site,q.run,q.action,"act","prior-tree.json"),MB);
+    await verifyPriorTree(site,at,{name:"prior-tree.json",bytes:bytes.length,sha256:hash(bytes)});
+  }
   const proof = q.role === "act" ? await journalStep(site,q,0,q.workerSha256,()=>verifyStage(site,q)) : await verifyStage(site,q);
+  if (q.role === "act") artifacts.push(proof);
   requireProof(settings(site) === common.settingsSha256,"settings-mismatch");
-  return {...common,archiveSha256:spec.archiveSha256,workerSha256:q.workerSha256,launchSha256:proof.sha256};
+  return {facts:{...common,archiveSha256:spec.archiveSha256,workerSha256:q.workerSha256,launchSha256:proof.sha256},artifacts};
 }
 export const preflightProvider:Provider = {
   async act(site,q){
     requireProof(q.role === "act");
-    return artifact(site,q,"claim.json",Buffer.from(canonicalJson(await facts(site,q))+"\n"));
+    const result = await facts(site,q);
+    return {...artifact(site,q,"claim.json",Buffer.from(canonicalJson(result.facts)+"\n")),artifacts:result.artifacts};
   },
   async observe(site,q,nonce){
     requireProof(q.role === "observe" && q.nonce === nonce);
     const current = await facts(site,q);
-    return {action:q.action,target:q.target,at:Date.now(),job:nonce,digest:effectDigest(current),facts:current};
+    return {action:q.action,target:q.target,at:Date.now(),job:nonce,digest:effectDigest(current.facts),facts:current.facts,artifacts:current.artifacts};
   }
 };
 

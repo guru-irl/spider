@@ -14,7 +14,7 @@ import { createExactLaunchAdapter } from './launcher';
 import { requireMigrationQuiet, type CensusResult } from './deploy-roster';
 import { requireMigrationRestarters, type RestarterCheck } from './deploy-inhibit';
 import type { ProcessSnapshot } from './deploy-processes';
-import type { Home } from './fleet-record';
+import { presenceBuild, type Home } from './fleet-record';
 import { processStartTime } from '../../subagents/src/process-identity';
 import { readSelection } from './deploy-roster';
 import { inspectSessionSync } from './session-file';
@@ -238,7 +238,8 @@ function verifySpec(site:Site,q:Request,inputs:RestartInputs):void {
   const spec = strictFleetJson(bytes) as {version?:unknown;run?:unknown;hub?:unknown;machines?:unknown;homes?:unknown;settings?:Record<string,unknown>;build?:unknown};
   if (!spec || spec.version !== 2 || spec.run !== q.run || !Array.isArray(spec.machines) || !spec.machines.includes(site.machine) ||
       (spec.hub === site.machine) !== (site.role === 'hub') || !Array.isArray(spec.homes) || !spec.settings ||
-      spec.settings[site.machine] !== inputs.settingsSha256 || spec.build !== inputs.expectedBuild) throw Error('restart-input-invalid');
+      spec.settings[site.machine] !== inputs.settingsSha256 || !Array.isArray(spec.build) || spec.build.length !== 2 ||
+      typeof spec.build[0] !== 'string' || typeof spec.build[1] !== 'string' || presenceBuild([spec.build[0],spec.build[1]]) !== inputs.expectedBuild) throw Error('restart-input-invalid');
   const homes = spec.homes.filter((home:unknown) => !!home && typeof home === 'object' && (home as {machine?:unknown}).machine === site.machine);
   if (homes.length !== inputs.sessions.length || inputs.sessions.some(session => !homes.some(home => isDeepStrictEqual(home,session.home)))) throw Error('restart-input-invalid');
   const target = inputs.sessions.find(session => session.home.sessionId === q.session);
@@ -276,7 +277,7 @@ async function rosterView(site:Site,q:Request,inputs:RestartInputs,ports:Restart
   }
   return {homes,owner};
 }
-function verifyArgv(site:Site,session:Session,q:Request,argv:readonly string[],pi:string):void {
+export function verifyRestartArgv(site:Site,session:Session,q:Pick<Request,'action'>,argv:readonly string[],pi:string):void {
   if (!Array.isArray(argv) || argv.length !== 17 || argv.some(arg => typeof arg !== 'string' || arg.length > 8192 || /[\u0000-\u001f\u007f]/.test(arg) || arg.includes('SPIDER_DEPLOY_LAUNCH')) ||
       !absolute(argv[0]) || !absolute(pi)) throw Error('restart-unverified');
   const raw = argv[4], limit = raw === 'unlimited' ? Infinity : Number(raw);
@@ -289,7 +290,7 @@ function verifyArgv(site:Site,session:Session,q:Request,argv:readonly string[],p
 function verifyTerminal(info:RestartTerminal,site:Site,session:Session,owner:RestartedOwner,q:Request,pi:string):void {
   if (!info || info.core !== session.core || info.terminal !== owner.terminal || !info.live || info.pid !== owner.pid || info.cwd !== session.cwd ||
       info.session !== session.home.sessionId || info.operation !== q.action) throw Error('restart-unverified');
-  verifyArgv(site,session,q,info.argv,pi);
+  verifyRestartArgv(site,session,q,info.argv,pi);
 }
 function publishRestartArtifact(site:Site,q:Request,name:string,value:unknown):Artifact {
   const bytes = Buffer.from(canonicalJson(value)), path = artifactPath(site,q.run,q.action,'act',name);
@@ -407,7 +408,7 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       if (q.role !== 'act') throw Error('restart-input-invalid');
       const inputs = ports.readInputs(site,q,parseRestartInputs);
       const result = await restoreRoster(site,{sessions:inputs.sessions},{q,ports});
-      return publishClaim(site,q,restartFacts(q,inputs,result.homes));
+      return {...publishClaim(site,q,restartFacts(q,inputs,result.homes)),artifacts:result.artifacts};
     },
     async observe(site,request,nonce) {
       const q = parseRequest(encodeRequest(request));
@@ -453,7 +454,7 @@ export function restartArtifacts(site:Site,request:Request,saved:readonly Sessio
       !Array.isArray(raw.argv) || !bytes.equals(Buffer.from(canonicalJson(raw)))) throw Error('restart-evidence-conflict');
   const pi = raw.argv.at(-9);
   if (!absolute(pi)) throw Error('restart-evidence-conflict');
-  verifyArgv(site,session,q,raw.argv as string[],pi);
+  verifyRestartArgv(site,session,q,raw.argv as string[],pi);
   const mappingName = 'terminals.json', mapping = read(mappingName);
   if (!mapping.equals(Buffer.from(canonicalJson({version:1,run:q.run,action:q.action,terminals:{[session.terminal]:raw.terminal.new}})))) throw Error('restart-evidence-conflict');
   return [{name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')},

@@ -52,7 +52,7 @@ it("reopens the exact staged manifest and node pin from their original action", 
   const pins: InstallInputs = { ...parseInstallInputs(base), stage: reference("tree.json", tree), node: reference("node.json", node) };
   const q = { version: 1, run, action: "3".repeat(64), parent: run, ordinal: 1, revision: 1, intentAt: 1,
     step: "install", verb: "install", role: "act", target: site.machine, nonce: "00000000-0000-4000-8000-000000000003",
-    specSha256: one, workerSha256: digest(tree), input: { name: "spec.json", sha256: one, bytes: 42 } } satisfies Request;
+    specSha256: one, workerSha256: digest(tree), inputsSha256: null, input: { name: "spec.json", sha256: one, bytes: 42 } } satisfies Request;
   expect(await readInstallStage(site, q, pins)).toEqual({ archiveSha256: one, workerSha256: digest(tree),
     node: { path: "/runtime/node", sha256: two }, manifest: pins.stage });
   await expect(readInstallStage(site, { ...q, role: "other" as Request["role"] }, pins)).rejects.toThrow();
@@ -86,7 +86,7 @@ it("reopens approved publication materials at their authenticated same-run origi
     before: { ...input().before, tree: hash(priorTree) } };
   const q = { version: 1, run, action: "3".repeat(64), parent: run, ordinal: 1, revision: 1, intentAt: 1,
     step: "install", verb: "install", role: "act", target: site.machine, nonce: "00000000-0000-4000-8000-000000000003",
-    specSha256: one, workerSha256: one, input: { name: "spec.json", sha256: one, bytes: 42 } } satisfies Request;
+    specSha256: one, workerSha256: one, inputsSha256: null, input: { name: "spec.json", sha256: one, bytes: 42 } } satisfies Request;
   const materials = await readPublicationMaterials(site, q, parseInstallInputs(pins));
   expect(materials.priorTree).toEqual(JSON.parse(priorTree.toString())); expect(materials.jobs).toEqual(jobs);
   expect(JSON.parse(materials.record.toString()).approvalSha256).toBe(hash(approval));
@@ -123,7 +123,7 @@ it("persists replacement evidence privately without overwriting an existing arti
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const q = { version: 1, run, action, parent: run, ordinal: 1, revision: 1, intentAt: 1,
     step: "install", verb: "install", role: "act", target: site.machine, nonce: "00000000-0000-4000-8000-000000000003",
-    specSha256: one, workerSha256: one, input: { name: "spec.json", sha256: one, bytes: 42 } } satisfies Request;
+    specSha256: one, workerSha256: one, inputsSha256: null, input: { name: "spec.json", sha256: one, bytes: 42 } } satisfies Request;
   const ports = localReplacementArtifacts(site), bytes = Buffer.from('{"version":1}');
   const ref = await ports.save(q, "replacement.json", bytes);
   expect(ref.from).toEqual({ run, action, slot: "act" });
@@ -149,6 +149,7 @@ function publicationFixture(crashAfter: number) {
   const q = (action: string, ordinal: number): Request => ({ version: 1, run, action, parent: run, ordinal, revision: ordinal,
     intentAt: 1, step: "install", verb: "install", role: "act", target: site.machine,
     nonce: "00000000-0000-4000-8000-000000000003", specSha256: one, workerSha256: one,
+    inputsSha256: null,
     input: { name: "spec.json", sha256: one, bytes: 42 } });
   const ports: ReplacementPorts = {
     async read(name) { return readFileSync(join(root, name), "utf8"); },
@@ -242,7 +243,7 @@ it.each([false, true])("publishes a box pointer only after the injected fresh ga
     },
   };
   const result = publishBox(f.site, f.first, driver);
-  if (allowed) { const claim = await result; expect(claim.name).toBe("claim.json"); }
+  if (allowed) { const claim = await result; expect(claim.name).toBe("publication.json"); }
   else await expect(result).rejects.toThrow("gate-refused");
   expect(readFileSync(join(f.root, "pointer"), "utf8")).toBe(allowed ? "new package" : "old package");
   expect(calls.indexOf("verify-target")).toBeLessThan(calls.indexOf("gate"));

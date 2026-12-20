@@ -67,6 +67,7 @@ async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: stri
   const request = (action: string, ordinal: number): Request => ({ version: 1, run, action, parent: run, ordinal, revision: ordinal,
     intentAt: 1, step: "install", verb: "install", role: "act", target: site.machine,
     nonce: "00000000-0000-4000-8000-000000000003", specSha256: worker, workerSha256: worker,
+    inputsSha256: null,
     input: { name: "spec.json", sha256: worker, bytes: 42 } });
   const first = request("1".repeat(64), 1), second = request("2".repeat(64), 2), observerNonce = "00000000-0000-4000-8000-000000000005";
   for (const dir of [join(site.runDir, run, first.action, "act"), join(site.runDir, run, second.action, "act"),
@@ -164,7 +165,7 @@ it.each([3, 4])("continues the real Mac switch after rename ordinal %i and verif
   await expect(publishedRecord(f.site)).rejects.toThrow();
   const prior = await observeMacReplacements(f.site, { ...f.first, role: "observe", nonce: f.observerNonce }, f.driver);
   f.setInputs({ ...f.inputs, prior });
-  expect((await publishMac(f.site, f.second, f.driver)).name).toBe("claim.json");
+  expect((await publishMac(f.site, f.second, f.driver)).name).toBe("publication.json");
   expect((await publishedRecord(f.site)).sha).toBe(newSha);
   expect(f.ids.map(id => f.slots.get(id))).toEqual(f.after); expect(f.events).toEqual(f.ids); expect(f.gates()).toBe(ordinal === 3 ? 2 : 1);
 });

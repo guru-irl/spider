@@ -2,12 +2,12 @@ import { workerPins, openRun,transition,type FleetSpec } from "../fleet-record";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { createHash,randomUUID } from "node:crypto";
-import { chmodSync,existsSync,readFileSync,watch,mkdtempSync,mkdirSync,realpathSync,renameSync,rmSync,writeFileSync } from "node:fs";
+import { chmodSync,existsSync,readFileSync,readdirSync,watch,mkdtempSync,mkdirSync,realpathSync,renameSync,rmSync,writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname,join } from "node:path";
 import { expect,onTestFinished,test,vi } from "vitest";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
-import { readInputs,journalStep,jobEffect,localJobs,execute,settle,type LocalJobs,type SettleContext } from "../deploy-action";
+import { readInputs,journalStep,jobEffect,successReceipt,localJobs,execute,settle,type LocalJobs,type SettleContext } from "../deploy-action";
 import { actionId,artifactPath,canonicalJson,encodeRequest,encodeReceipt,parseReceipt,type Request,type Site,type WireReceipt,type JobState } from "../deploy-wire";
 import * as admission from "../deploy-admission";
 import type { DeployRoute } from "../deploy-route";
@@ -101,6 +101,81 @@ test("an explicit failure stays failed; a hub without a local adapter refuses",a
   expect((await f.check()).kind).toBe("hold");
 });
 
+test("an action returns every verified provider artifact in its receipt result",async()=>{
+  const f = await setup("hub"), {site} = f.ctx, {q} = f;
+  const file = (name:string)=>artifactPath(site,q.run,q.action,"act",name);
+  put(file("request.json"),encodeRequest(q));
+  put(file("started.json"),Buffer.from(canonicalJson({pid:process.pid,birth:"fixture"})));
+  put(artifactPath(site,q.run,q.action,"in","spec.json"),Buffer.from(canonicalJson(f.run.spec)));
+  const extraBytes = Buffer.from("restart evidence"), extra = ref("launch-0.json",extraBytes);
+  const result = await execute(site,q,{...f.fake.provider,async act(){
+    put(file("claim.json"),f.claim); put(file(extra.name),extraBytes);
+    return {...f.result,artifacts:[extra]};
+  }});
+  expect(result.artifacts).toEqual([f.result,extra]);
+  expect(successReceipt(site,q,result,"boot-1").artifacts).toEqual([f.result,extra]);
+  expect(()=>successReceipt(site,q,{...result,artifacts:[f.result]},"boot-1")).toThrow();
+});
+
+test.each([
+  {step:"stage" as const,names:[],allowed:false},
+  {step:"stage" as const,names:["prior-tree.json"],allowed:true},
+  {step:"install" as const,names:["publication.json","replacement.json"],allowed:false},
+  {step:"install" as const,names:["publication.json","replacement.json","replacements.json"],allowed:true},
+])("receipt requires $step evidence: $allowed",async({step,names,allowed})=>{
+  const f = await setup("hub"), site = f.ctx.site, q = {...f.q,step,verb:step,action:actionId(f.q.parent,f.q.target,step,f.q.input.sha256,f.q.ordinal)};
+  const file = (name:string)=>artifactPath(site,q.run,q.action,"act",name);
+  const primary = ref("claim.json",f.claim); put(file(primary.name),f.claim);
+  const extra = names.map(name=>{const bytes = Buffer.from(name); put(file(name),bytes); return ref(name,bytes);});
+  const result = {...primary,artifacts:[primary,...extra]};
+  put(file("result.json"),Buffer.from(canonicalJson({primary,artifacts:result.artifacts,owner:{pid:1,birth:"x"},boot:"boot-1"})));
+  if (allowed) expect(successReceipt(site,q,result,"boot-1").artifacts).toEqual(result.artifacts);
+  else expect(()=>successReceipt(site,q,result,"boot-1")).toThrow("receipt-invalid");
+});
+
+test.each([
+  {session:undefined,names:[],allowed:true},
+  {session:"00000000-0000-4000-8000-000000000003",names:[],allowed:false},
+  {session:"00000000-0000-4000-8000-000000000003",names:["launch-0.json"],allowed:false},
+  {session:"00000000-0000-4000-8000-000000000003",names:["launch-0.json","terminals.json"],allowed:true},
+])("restart receipt requires launch evidence only for a session: $session $names",async({session,names,allowed})=>{
+  const f = await setup("hub"), site = f.ctx.site, step = "restart" as const;
+  const q = {...f.q,step,verb:step,action:actionId(f.q.parent,f.q.target,step,f.q.input.sha256,f.q.ordinal),...(session === undefined ? {} : {session})};
+  const file = (name:string)=>artifactPath(site,q.run,q.action,"act",name);
+  const primary = ref("claim.json",f.claim); put(file(primary.name),f.claim);
+  const extra = names.map(name=>{const bytes = Buffer.from(name); put(file(name),bytes); return ref(name,bytes);});
+  const result = {...primary,artifacts:[primary,...extra]};
+  put(file("result.json"),Buffer.from(canonicalJson({primary,artifacts:result.artifacts,owner:{pid:1,birth:"x"},boot:"boot-1"})));
+  if (allowed) expect(successReceipt(site,q,result,"boot-1").artifacts).toEqual(result.artifacts);
+  else expect(()=>successReceipt(site,q,result,"boot-1")).toThrow("receipt-invalid");
+});
+
+test.each(["valid","changed"] as const)("settlement verifies and retains each returned artifact: %s",async variant=>{
+  const f = await setup("box"), jobs = f.route!, read = jobs.readReceipt;
+  const extraBytes = Buffer.from("launch evidence"), extra = ref("launch-0.json",extraBytes);
+  const observationBytes = Buffer.from("census evidence"), observation = ref("adoption-census.json",observationBytes);
+  const act = f.wire(f.q); f.set({state:"receipt",receipt:{...act,artifacts:[...act.artifacts,extra]}});
+  jobs.readReceipt = async (site,q,slot)=>{
+    const result = await read(site,q,slot);
+    if (q.role === "observe" && result.state === "receipt") result.receipt.artifacts = [...result.receipt.artifacts,observation];
+    return result;
+  };
+  jobs.transfer = async (_direction,_run,_action,slot,artifact,file)=>{
+    const bytes = slot === "act" ? (artifact.name === "claim.json" ? f.claim : variant === "changed" ? Buffer.from("altered") : extraBytes)
+      : artifact.name === "observation.json" ? f.fake.remote.get(slot)! : observationBytes;
+    put(file,bytes);
+  };
+  const result = await f.check();
+  expect(result.kind).toBe(variant === "valid" ? "success" : "hold");
+  if (variant === "valid") {
+    const base = join(f.run.directory,"evidence",f.q.action);
+    expect(readFileSync(join(base,"act",extra.name))).toEqual(extraBytes);
+    const observer = readdirSync(base).find(name=>name.startsWith("observe-"));
+    expect(observer).toBeDefined();
+    expect(readFileSync(join(base,observer!,observation.name))).toEqual(observationBytes);
+  }
+});
+
 test("a prepared single writer rejects a late grant and an altered input",async()=>{
   const f = await setup("hub"), {site} = f.ctx, {q} = f;
   const file = (name:string)=>artifactPath(site,q.run,q.action,"act",name);
@@ -112,7 +187,7 @@ test("a prepared single writer rejects a late grant and an altered input",async(
   await expect(execute(site,q,provider)).rejects.toThrow();
   expect(f.fake.effects).toHaveLength(0);
   put(artifactPath(site,q.run,q.action,"in","spec.json"),Buffer.from(canonicalJson(f.run.spec)));
-  expect(await execute(site,q,provider)).toEqual(f.result);
+  expect(await execute(site,q,provider)).toEqual({...f.result,artifacts:[f.result]});
   await expect(execute(site,q,provider)).rejects.toThrow();
   expect(f.fake.effects).toEqual([q.action]);
 });
@@ -200,6 +275,21 @@ test.each([true,false])("independent observer reconstructs the digest only for a
   expect(artifact.name).toBe("observation.json");
   expect(jobEffect(site,read,artifact)).toBe(sha(canonicalJson({run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256})+"\n"));
   expect(fake.effects).toHaveLength(0);
+});
+
+test("an observer binds its extra artifact to the successful wire receipt",async()=>{
+  const {ctx,q,fake} = await setup("hub"), {site} = ctx;
+  const read = {...q,role:"observe" as const,nonce:randomUUID()}, readSlot = `observe-${read.nonce.replaceAll("-","")}`;
+  const save = (slot:string,name:string,bytes:Buffer)=>put(artifactPath(site,q.run,q.action,slot,name),bytes);
+  save("in","spec.json",readFileSync(join(site.runDir,q.run,"spec.json")));
+  save("act","request.json",encodeRequest(q)); save("act","started.json",Buffer.from(canonicalJson({pid:47,birth:"old"})));
+  save(readSlot,"request.json",encodeRequest(read)); save(readSlot,"started.json",Buffer.from(canonicalJson({pid:process.pid,birth:"fixture"})));
+  const evidence = Buffer.from("census"), extra = ref("census.json",evidence);
+  const provider = {...fake.provider,async observe(s:Site,request:Request,nonce:string){
+    const result = await fake.provider.observe(s,request,nonce); save(readSlot,extra.name,evidence); return {...result,artifacts:[extra]};
+  }};
+  const result = await execute(site,read,provider), receipt = successReceipt(site,read,result,"boot-1");
+  expect(receipt.artifacts).toEqual([expect.objectContaining({name:"observation.json"}),extra]);
 });
 
 test("a missing observation request gets a fresh nonce, never another action",async()=>{
@@ -371,7 +461,7 @@ test.each(["wrong digest","missing","extra with null","wrong origin","tampered",
     expect(readInputs(site,q,v=>v)).toEqual(value);
     put(file("act","claim.json"),f.claim);return f.result;
   }};
-  if (variant === "valid") expect(await execute(site,q,provider)).toEqual(f.result);
+  if (variant === "valid") expect(await execute(site,q,provider)).toEqual({...f.result,artifacts:[f.result]});
   else {
     await expect(execute(site,q,provider)).rejects.toThrow();
     expect(f.fake.effects).toEqual([]);

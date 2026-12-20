@@ -9,6 +9,7 @@ import { releaseDigest } from "./ledger-upgrade";
 import { isMachineId } from "./machine-id";
 import { recordParsedRelease } from "./release-record";
 import { syncStagingDirectory } from "./staging";
+import { isReleaseBuild } from "./fleet-record";
 
 export type Release = { archiveSha256: string; releaseSha256: string; build: string; pi: string; lockSha256: string;
   readyAt: number; schema: number };
@@ -83,6 +84,25 @@ export function parseApproval(raw: unknown, sha: string): Approval {
       !Array.isArray(raw.peers) || !raw.peers.every(peer => obj(peer) && keys(peer, ["uuid", "core"]) && isMachineId(peer.uuid) && peer.uuid !== raw.hub && typeof peer.core === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(peer.core)) ||
       new Set(raw.peers.map(peer => peer.uuid)).size !== raw.peers.length) throw new Error("approval-invalid");
   return raw as Approval;
+}
+
+export function parseReleaseManifest(bytes:Buffer):Release {
+  try {
+    if (!Buffer.isBuffer(bytes) || bytes.length > 4*1024*1024) throw Error();
+    const v = parse(bytes);
+    if (!obj(v) || !keys(v,["version","archiveSha256","releaseSha256","build","pi","lockSha256","readyAt","schema","entries"]) ||
+        v.version !== 1 || !digest(v.archiveSha256) || !digest(v.releaseSha256) || !isReleaseBuild(v.build) ||
+        typeof v.pi !== "string" || !/^\d+\.\d+\.\d+$/.test(v.pi) || !digest(v.lockSha256) || !integer(v.readyAt) || !integer(v.schema) ||
+        !Array.isArray(v.entries) || !v.entries.length || v.entries.length > 20000) throw Error();
+    let previous = "";
+    for (const row of v.entries) {
+      if (!obj(row) || !keys(row,["path","size","sha256","exec"]) || typeof row.path !== "string" || row.path <= previous ||
+          !/^[\x20-\x7e]{1,2048}$/.test(row.path) || row.path.includes("\\") || row.path.split("/").some(part=>!part || part === "." || part === "..") ||
+          !integer(row.size) || row.size > 256*1024*1024 || !digest(row.sha256) || typeof row.exec !== "boolean") throw Error();
+      previous = row.path;
+    }
+    return {archiveSha256:v.archiveSha256,releaseSha256:v.releaseSha256,build:v.build,pi:v.pi,lockSha256:v.lockSha256,readyAt:v.readyAt,schema:v.schema};
+  } catch { throw Error("manifest-invalid"); }
 }
 
 export async function readRelease(tgz: string, root: string): Promise<Release> {

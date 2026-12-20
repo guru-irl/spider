@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
-import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Check, type Provider, type Request, type Roster, type Site } from "./deploy-wire";
+import { artifactPath, canonicalJson, parseRequest, parseSession, strictFleetJson, type Artifact, type Check, type Provider, type Request, type Roster, type Site } from "./deploy-wire";
 import { effectDigest } from "./fleet-evidence";
 import { privateBytes, publishEvidence, validJob } from "./fleet-observe";
 import { journalStep } from "./deploy-action";
@@ -92,8 +92,15 @@ function context(site:Site,q:Request) {
   }
   bytes(input.external); bytes(input.stage);
   const writers=strictFleetJson(bytes(input.writers)) as {sessions:{session:string;terminalPid:number;terminalBirth:string}[]};
-  const proof=strictFleetJson(bytes(input.proof)) as PreflightProof;
-  check(proof.version===1 && proof.machine===site.machine && proof.run===q.run && proof.releaseSha256===b.releaseSha256 &&
+  check(same(input.stage,input.proof) && input.proof.from.slot==="act" && input.proof.artifact.name==="proof.json");
+  const wrapped=strictFleetJson(bytes(input.proof)) as {run:string;action:string;workerSha256:string;proof:PreflightProof};
+  keys(wrapped,"action proof run workerSha256");
+  const stageRequest=parseRequest(privateBytes(path(input.proof.from,"request.json"),65536));
+  const proof=wrapped.proof;
+  check(stageRequest.role==="act" && stageRequest.step==="stage" && stageRequest.run===q.run && stageRequest.target===site.machine &&
+    stageRequest.action===input.proof.from.action && stageRequest.specSha256===q.specSha256 && stageRequest.workerSha256===q.workerSha256 &&
+    wrapped.run===q.run && wrapped.action===stageRequest.action && wrapped.workerSha256===q.workerSha256 &&
+    proof.version===1 && proof.machine===site.machine && proof.run===stageRequest.nonce && proof.releaseSha256===b.releaseSha256 &&
     proof.mode==="compatible" && proof.result==="pass" && same(proof.jobs,roster.jobs));
   const io={...local,...b.adapters};
   const jobs=()=>createManagerJobs(createDeployManagerPorts(site));
@@ -264,7 +271,7 @@ async function close(c:Context) {
 }
 function maintenance(c:Context):MaintenancePorts {
   const {site,q,proof,io,b}=c;
-  const {version,run,machine,releaseSha256,rosterSha256,observedAt,expiresAt}=proof;
+  const {version,machine,releaseSha256,rosterSha256,observedAt,expiresAt}=proof, run=q.run;
   let closed=false;
   return {
     authority:()=>b.authorize(site,q,c.input),
@@ -296,7 +303,9 @@ function maintenance(c:Context):MaintenancePorts {
       return result;
     },
     async readPreflight(file) {
-      const value=await io.readPreflight(file,{version,run,machine,releaseSha256,rosterSha256,observedAt,expiresAt},b.verifyProbe);
+      check(file===join(site.root,"roam","preflight",run,machine,"proof.json"));
+      const actual=join(site.root,"roam","preflight",proof.run,machine,"proof.json");
+      const value=await io.readPreflight(actual,{version,run:proof.run,machine,releaseSha256,rosterSha256,observedAt,expiresAt},b.verifyProbe);
       check(same(value,proof));
       return value;
     },
@@ -346,7 +355,7 @@ async function pauseFacts(c:Context) {
   return {...common(c,status.generation),jobs};
 }
 function maintenanceRecord(c:Context,action:string) {
-  const {site,proof,b}=c, {version,run,machine,releaseSha256,rosterSha256,observedAt,expiresAt}=proof;
+  const {site,proof,b}=c, {version,machine,releaseSha256,rosterSha256,observedAt,expiresAt}=proof, run=c.q.run;
   const record:MaintenanceRecord={version,run,machine,releaseSha256,rosterSha256,observedAt,expiresAt,action,
     preflight:join(site.root,"roam","preflight",run,machine,"proof.json"),authoritySha256:b.authoritySha256,
     loadersSha256:proof.launchSha256,inhibitionSha256:c.roster.external.sha256};

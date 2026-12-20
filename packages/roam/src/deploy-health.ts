@@ -10,6 +10,9 @@ import type { Job } from "./maintenance-jobs";
 import { observeProcesses } from "./deploy-processes";
 import { readSelection } from "./deploy-roster";
 import { readBoundLaunch } from "./deploy-admission";
+import { verifyRestartArgv } from "./deploy-supervisor";
+import { journalStep, readInputs } from "./deploy-action";
+import { phaseFence } from "./deploy-phase-fence";
 
 export type PeerBindings = {peers:readonly import("./contracts").Peer[];routes:readonly import("./contracts").Peer[];policySha256:string|null};
 export function checkPeerBindings(expected:PeerBindings,actual:PeerBindings):boolean {
@@ -186,18 +189,24 @@ export function createAdoptionProvider(ports:AdoptionPorts):AdoptionProvider {
     healthAssert(knownRows.length === ids.size && new Set(knownRows.map(item => item.presence.sessionId)).size === ids.size && knownRows.every(item => !!item.presence.sessionId && ids.has(item.presence.sessionId)));
     const extras = snapshot.rows.filter(item => !item.presence.sessionId || !wanted.has(item.presence.sessionId)).map(item => ({session:item.presence.sessionId,pid:item.presence.pid,birth:item.presence.startIdentity}));
     healthAssert(input.strictness !== "migration" || snapshot.unknown === 0 && extras.length === 0 && !(snapshot.unknownWriters?.length));
+    const launches = new Map<string,LaunchEvidence>();
     for (const session of sessions.filter(row => ids.has(row.home.sessionId))) {
       const reference = session.home.sessionId === q.session ? input.launch : input.adopted.find(item => item.session === session.home.sessionId)?.launch;
       healthAssert(reference);
-      const checked = await checkAdoption(site,session,input.build,{pi:input.pi,launch:reference,run:q.run,generation:input.generation,previousBrokers,brokerSha256:input.brokerSha256});
+      const proof = {pi:input.pi,launch:reference,run:q.run,generation:input.generation,previousBrokers,brokerSha256:input.brokerSha256};
+      const launch = readLaunch(site,proof);
+      healthAssert(launch.session === session.home.sessionId);
+      const checked = await checkAdoption(site,session,input.build,proof);
       healthAssert(checked.ok);
+      launches.set(session.home.sessionId,launch);
     }
     const homes = sessions.map(session => {
       if (!ids.has(session.home.sessionId)) return {...session.home,owner:null};
       const row = snapshot.rows.find(item => item.presence.sessionId === session.home.sessionId)!;
       const expected = input.adopted.find(item => item.session === session.home.sessionId);
-      const owner = row.process;
-      healthAssert(owner.kind === "live" && owner.pi && owner.uid === session.uid && owner.birth !== session.home.owner?.birth &&
+      const owner = row.process, launch = launches.get(session.home.sessionId);
+      healthAssert(launch && owner.kind === "live" && owner.pi && owner.uid === session.uid && owner.birth !== session.home.owner?.birth &&
+        launch.bound.pid === owner.pid && launch.bound.birth === owner.birth && launch.bound.boot === snapshot.boot && row.terminal?.id === launch.terminal.new &&
         (!expected || expected.pid === owner.pid && expected.birth === owner.birth) && row.presence.pid === owner.pid && row.presence.startIdentity === owner.birth &&
         row.presence.kind === "top-level" && row.presence.mode === "tui" && row.presence.sessionFile === session.file &&
         row.presence.selection?.provider === session.provider && row.presence.selection.model === session.model && row.presence.selection.thinking === session.thinking &&
@@ -258,12 +267,15 @@ export async function checkFinalAdoption(site:Site,q:Request,nonce:string,ports:
   healthAssert(input.mode === "final" && !q.session);
   return createAdoptionProvider(ports).observe(site,q,nonce);
 }
-const unboundAdoption:AdoptionPorts = {readInputs(){throw Error("inputs-unavailable");},census:observeProcesses,async fence(){return false;}};
-export const adoptionProvider:AdoptionProvider = createAdoptionProvider(unboundAdoption);
+export const adoptionProvider:AdoptionProvider = createAdoptionProvider({readInputs,census:observeProcesses,fence:phaseFence});
 
+export type HealthDependencies = Pick<HealthPorts,"inspect"|"sync">;
+export function createProductionHealthProvider(deps:HealthDependencies):Provider {
+  return createHealthProvider({...deps,readInputs,fence:phaseFence,journal:journalStep});
+}
 const unboundHealth:HealthPorts = {
-  readInputs(){throw Error("inputs-unavailable");},async inspect(){throw Error("health-unavailable");},async sync(){throw Error("health-unavailable");},
-  async fence(){return false;},async journal(){throw Error("health-unavailable");},
+  readInputs,async inspect(){throw Error("health-unavailable");},async sync(){throw Error("health-unavailable");},
+  fence:phaseFence,journal:journalStep,
 };
 export const healthProvider:Provider = createHealthProvider(unboundHealth);
 
@@ -309,9 +321,9 @@ export async function checkAdoption(site: Site, saved: Session, build: string, r
         restart.previousBrokers.some(broker => !broker || !Number.isSafeInteger(broker.pid) || broker.pid <= 0 || typeof broker.birth !== "string" || !broker.birth)) return fail("owner-drift");
     const launch = readLaunch(site,restart);
     if (launch.session !== row.home.sessionId || launch.cwd !== row.cwd || launch.terminal.prior !== row.terminal ||
-        !isDeepStrictEqual(launch.selection,{provider:row.provider,model:row.model,thinking:row.thinking}) ||
-        launch.argv.slice(0,-9).some(arg => ["--session","--provider","--model","--thinking"].includes(arg)) ||
-        !isDeepStrictEqual(launch.argv.slice(-9), [restart.pi, "--session", row.file, "--provider", row.provider, "--model", row.model, "--thinking", row.thinking])) return fail("owner-drift");
+        !isDeepStrictEqual(launch.selection,{provider:row.provider,model:row.model,thinking:row.thinking})) return fail("owner-drift");
+    try { verifyRestartArgv(site,row,{action:launch.action},launch.argv,restart.pi); }
+    catch { return fail("owner-drift"); }
     const snapshot = await observeProcesses(site, [row]);
     if (snapshot.boot !== row.boot || snapshot.uid !== row.uid || !snapshot.absent.some(owner => owner.pid === original.pid && owner.birth === original.birth) ||
         snapshot.rosterProblems?.some(problem => problem.session === row.home.sessionId) || restart.previousBrokers.some(broker =>
@@ -341,7 +353,7 @@ export async function checkAdoption(site: Site, saved: Session, build: string, r
     if (brokers.length !== 1 || brokers[0].pid !== identity.pid || brokers[0].birth !== identity.birth || brokers[0].uid !== row.uid) return fail("owner-drift");
     if (identity.sha256 !== restart.brokerSha256) return fail("build-mismatch");
     if (realpathSync(row.cwd) !== row.cwd || realpathSync(row.file) !== row.file) return fail("owner-drift");
-    const header = await readSessionHeader(row.file), selection = readSelection(row.file);
+    const header = await readSessionHeader(row.file), selection = readSelection(row.file,{provider:row.provider,model:row.model,thinking:row.thinking});
     if (header.id !== row.home.sessionId || header.cwd !== row.cwd || !presence.selection ||
         selection.provider !== row.provider || selection.model !== row.model || selection.thinking !== row.thinking ||
         presence.selection.provider !== row.provider || presence.selection.model !== row.model || presence.selection.thinking !== row.thinking) return fail("owner-drift");

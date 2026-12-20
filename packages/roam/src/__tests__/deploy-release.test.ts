@@ -7,7 +7,7 @@ import { expect, it, onTestFinished } from "vitest";
 import { inspectArchive, manifestInventorySha256, sourceInventory, writeDeployManifest as writeManifest } from "../../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error The packaging entry is an untyped JavaScript module.
 import { checkPackageFiles, pinnedSource, preparePackedFile, sealAssumingVerifiedPackage as sealPackage } from "../../../../scripts/release/pack-deploy.mjs";
-import { readApproval, readRelease } from "../deploy-release";
+import { parseReleaseManifest, readApproval, readRelease } from "../deploy-release";
 import { recordRelease } from "../release-record";
 import { RELEASE_ENTRIES } from "../release-request";
 import { SCHEMA_VERSION } from "@spider/db-core";
@@ -59,6 +59,15 @@ async function attempt(tgz: string, root: string): Promise<string> {
   try { await readRelease(tgz, root); return "accepted"; }
   catch (error) { return error instanceof Error ? error.message : "unknown"; }
 }
+
+it("parses the approved manifest without trusting duplicate or missing fields", async () => {
+  const {tgz} = fixture(); await writeDeployManifest(tgz,123);
+  const bytes = readFileSync(`${tgz}.deploy.json`), raw = JSON.parse(bytes.toString());
+  expect(parseReleaseManifest(bytes)).toEqual({archiveSha256:raw.archiveSha256,releaseSha256:raw.releaseSha256,build:raw.build,pi:raw.pi,lockSha256:raw.lockSha256,readyAt:123,schema:raw.schema});
+  expect(()=>parseReleaseManifest(Buffer.from(bytes.toString().replace('"version":1','"version":1,"version":1')))).toThrow();
+  delete raw.entries[0].exec;
+  expect(()=>parseReleaseManifest(Buffer.from(JSON.stringify(raw)))).toThrow();
+});
 
 it("records each packed source file's executable flag in the base manifest", async () => {
   const { root, tgz, pkg } = fixture();

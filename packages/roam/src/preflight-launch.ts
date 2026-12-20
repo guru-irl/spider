@@ -22,6 +22,8 @@ export type LaunchInput = {
 };
 export type LaunchCheck = { ok: true; files: FileDigest[]; deps: DependencyDigest[] } | { ok: false; reason: string };
 const MAX_BYTES = 256 * 1024 * 1024, MAX_FILES = 10_000;
+// macOS may run code-signature and XProtect assessment on newly copied native addons.
+const NATIVE_PROBE_TIMEOUT_MS = 20_000;
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const fail = (reason: string): LaunchCheck => ({ ok: false, reason });
 function readBounded(path: string, max: number): Buffer {
@@ -538,7 +540,7 @@ async function launch(input: LaunchInput): Promise<LaunchCheck> {
     const discovered = new Map<string, DependencyDigest>();
     let childNumber = 0;
     const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
-    const run = (args: string[], stdin?: string, silent = false) => {
+    const run = (args: string[], stdin?: string, silent = false, timeout = 5000) => {
       const refusal = beforeChild(); if (refusal) return { refusal };
       const id = childNumber++, config = join(home, `guard-${id}.json`), output = join(home, `guard-${id}.result`);
       // Staged records take precedence if the installed and staged trees overlap.
@@ -555,7 +557,7 @@ async function launch(input: LaunchInput): Promise<LaunchCheck> {
         }
         if (runtimeIdentity() !== pinnedRuntime) return { refusal: fail("runtime") };
       }
-      const result = spawnSync(node, args, { cwd: home, env, input: stdin, encoding: "utf8", stdio: silent ? "ignore" : "pipe", timeout: 5000, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
+      const result = spawnSync(node, args, { cwd: home, env, input: stdin, encoding: "utf8", stdio: silent ? "ignore" : "pipe", timeout, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
       try {
         const report = JSON.parse(readBounded(output, MAX_BYTES).toString("utf8")) as { refused: boolean; records: DependencyDigest[] };
         if (typeof report.refused !== "boolean" || !Array.isArray(report.records) || report.refused) return { refusal: fail("deps-digest") };
@@ -587,7 +589,7 @@ async function launch(input: LaunchInput): Promise<LaunchCheck> {
       if (!unchanged()) return fail("stage-digest");
       if (!installedUnchanged()) return fail("deps-digest");
     }
-    const nativeRun = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null));
+    const nativeRun = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null), false, NATIVE_PROBE_TIMEOUT_MS);
     if (nativeRun.refusal) return nativeRun.refusal;
     const native = nativeRun.result!;
     if (failed(native)) return fail(native.stdout === "deps-digest" ? "deps-digest" : native.stdout === "vector" ? "vector" : "native");

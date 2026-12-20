@@ -8,6 +8,7 @@ import { localPublicationRecord, publicationRecordBytes } from "../deploy-public
 import { renderSupervisorUnit } from "../systemd";
 import { canonicalJson, type Job, type Request, type Site, type Stage } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
+import { joinInstallProvider, parseInstallActionInputs } from "../deploy-install";
 
 const run = "00000000-0000-4000-8000-000000000001", oldSha = "a".repeat(64), nextSha = "b".repeat(64), worker = "c".repeat(64);
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex"), enc = (value: unknown) => Buffer.from(canonicalJson(value));
@@ -61,6 +62,7 @@ async function fixture(crashOrdinal: number) {
   const request = (action: string, ordinal: number): Request => ({ version: 1, run, action, parent: run, ordinal, revision: ordinal,
     intentAt: 1, step: "install", verb: "install", role: "act", target: site.machine,
     nonce: "00000000-0000-4000-8000-000000000003", specSha256: worker, workerSha256: worker,
+    inputsSha256: null,
     input: { name: "spec.json", sha256: worker, bytes: 42 } });
   const first = request("1".repeat(64), 1), second = request("2".repeat(64), 2), observerNonce = "00000000-0000-4000-8000-000000000004";
   for (const dir of [join(site.runDir, run, first.action, "act"), join(site.runDir, run, second.action, "act"),
@@ -104,8 +106,34 @@ it("replaces owner-controlled readable shims without making the launcher non-exe
 
 it("returns the durable journal and job replacements for receipt binding", async () => {
   const f = await fixture(99), result = await publishBoxArtifacts(f.site, f.first, f.driver);
-  expect(result.claim.name).toBe("claim.json");
-  expect(result.artifacts.map(row => row.name).sort()).toEqual(["claim.json", "inhibited.json", "replacement.json", "replacements.json"]);
+  expect(result.claim.name).toBe("publication.json");
+  expect(result.artifacts.map(row => row.name).sort()).toEqual(["inhibited.json", "publication.json", "replacement.json", "replacements.json"]);
+});
+
+it("binds publication and installed readback to the same approved stage and manifest", async () => {
+  const f = await fixture(99), pin = {path:"/pin",sha256:worker};
+  const verification = {version:1,generation:1,archiveSha256:nextSha,workerSha256:worker,releaseSha256:worker,build:"build",piVersion:"1.2.3",homes:[],
+    installedRoot:"/package",manifest:f.inputs.stage,releaseManifest:f.inputs.manifest,pointer:pin,shim:pin,launcher:pin,service:pin,settings:pin,node:pin,cli:{path:"/cli"}};
+  const combined = {version:1,publication:f.inputs,verification};
+  expect(parseInstallActionInputs(combined)).toEqual(combined);
+  expect(()=>parseInstallActionInputs({...combined,verification:{...verification,archiveSha256:oldSha}})).toThrow();
+  expect(()=>parseInstallActionInputs({...combined,verification:{...verification,releaseManifest:{...verification.releaseManifest,artifact:{...verification.releaseManifest.artifact,sha256:oldSha}}}})).toThrow();
+});
+
+it("joins the publication artifacts to an independently verified install claim and observation", async () => {
+  const f = await fixture(99), proof = {name:"claim.json",bytes:1,sha256:worker};
+  let authenticated = 0, verified = 0;
+  const provider = joinInstallProvider({driver:()=>f.driver,async authenticate(){authenticated++;},verifier:{
+    async act(){verified++; expect(JSON.parse(readFileSync(f.pointer,"utf8"))).toBe(f.newPkg); return proof;},
+    async observe(_site,q,nonce){return {action:q.action,target:q.target,at:1,job:nonce,digest:worker,facts:{}};},
+  }});
+  const result = await provider.act(f.site,f.first);
+  expect({name:result.name,bytes:result.bytes,sha256:result.sha256}).toEqual(proof);
+  expect(result.artifacts?.map(a=>a.name).sort()).toEqual(["inhibited.json","publication.json","replacement.json","replacements.json"]);
+  expect(authenticated).toBe(1); expect(verified).toBe(1);
+  const observed = await provider.observe(f.site,{...f.first,role:"observe",nonce:f.observerNonce},f.observerNonce);
+  expect(observed.job).toBe(f.observerNonce);
+  expect(observed.artifacts?.map(a=>a.name)).toEqual(["replacement-observation.json"]);
 });
 
 it("holds before changing the shim when the supervisor is running", async () => {
@@ -139,7 +167,7 @@ it.each([2, 4, 5])("continues a real box publication after replacement ordinal %
   const prior = await observeBoxReplacements(f.site, observe, f.driver);
   f.setInputs({ ...f.inputs, prior });
   const claim = await publishBox(f.site, f.second, f.driver);
-  expect(claim.name).toBe("claim.json"); expect(JSON.parse(readFileSync(f.pointer, "utf8"))).toBe(f.newPkg);
+  expect(claim.name).toBe("publication.json"); expect(JSON.parse(readFileSync(f.pointer, "utf8"))).toBe(f.newPkg);
   expect(readFileSync(f.shimPath)).toEqual(f.newShim); expect(readFileSync(f.unitPath, "utf8")).toContain(join(f.newPkg, "dist/roam/supervisor.mjs"));
   expect(f.gates()).toBe(1); expect(f.reloads()).toBe(1); expect(f.starts()).toBe(0);
 });

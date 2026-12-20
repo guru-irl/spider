@@ -7,6 +7,11 @@ import type { Release } from "./deploy-release";
 import { privateBytes, publishEvidence, type Observation } from "./fleet-observe";
 import { releaseDigest } from "./ledger-upgrade";
 import type { Home } from "./fleet-record";
+import { readInputs } from "./deploy-action";
+import { phaseFence } from "./deploy-phase-fence";
+import { publishedMarkerPath, readPublishedRecord } from "./deploy-publication-record";
+import { verifyLocalApprovedCopy, verifyLocalPublishedStage } from "./deploy-stage";
+import { parseReleaseManifest } from "./deploy-release";
 
 type Location = {run:string;action:string;slot:string};
 type Reference = {artifact:Artifact;from:Location};
@@ -20,6 +25,7 @@ export type InstalledPorts = {
   parseManifest(bytes:Buffer):Release;
   verifyReleaseTree(site:Site,stage:Stage,pkg:string):Promise<Check>;
   verifyHubBinding(site:Site,input:InstalledInputs,record:Buffer):Promise<boolean>;
+  verifyPublication(site:Site,input:InstalledInputs):Promise<boolean>;
   verifyLaunchBinding(site:Site,input:InstalledInputs):Promise<boolean>;
   offline(site:Site,q:Request,input:InstalledInputs):Promise<{homes:readonly Home[];censusAt:number}>;
   native(site:Site,root:string,input:InstalledInputs):Promise<boolean>;
@@ -95,7 +101,7 @@ async function sample(site:Site,q:Request,ports:InstalledPorts) {
     (site.role !== "box" || input.pointer.path === join(site.root,"roam","active-release.json")) && await ports.fence(site,q,input.generation));
   const pointer = pinnedFile(input.pointer);
   assert((site.role === "box" ? strictFleetJson(pointer) === input.installedRoot : await ports.verifyHubBinding(site,input,pointer)) &&
-    realpathSync(input.installedRoot) === input.installedRoot);
+    realpathSync(input.installedRoot) === input.installedRoot && await ports.verifyPublication(site,input));
   referencedBytes(site,q,input.manifest);
   const manifestBytes = referencedBytes(site,q,input.releaseManifest), release = ports.parseManifest(manifestBytes);
   assert(release.archiveSha256 === input.archiveSha256 && release.releaseSha256 === input.releaseSha256 && release.build === input.build && release.pi === input.piVersion);
@@ -120,13 +126,33 @@ async function sample(site:Site,q:Request,ports:InstalledPorts) {
   assert(uint(offline.censusAt) && offline.censusAt >= began && offline.censusAt <= now && now-offline.censusAt <= 120000 &&
     sameHomes(offline.homes,input.homes,site) && await ports.fence(site,q,input.generation));
   assert((await ports.verifyReleaseTree(site,stage,input.installedRoot)).ok && referencedBytes(site,q,input.releaseManifest).equals(manifestBytes) &&
-    await ports.verifyLaunchBinding(site,input) && (site.role === "box" || await ports.verifyHubBinding(site,input,pointer)));
+    await ports.verifyPublication(site,input) && await ports.verifyLaunchBinding(site,input) && (site.role === "box" || await ports.verifyHubBinding(site,input,pointer)));
   assert(pinnedFile(input.pointer).equals(pointer) && pinnedFile(input.shim).equals(shim) && pinnedFile(input.launcher).equals(launcher) &&
     pinnedFile(input.service).equals(service) && pinnedFile(input.settings).equals(settings) &&
     lstatSync(input.cli.path).isSymbolicLink() && realpathSync(input.cli.path) === join(input.installedRoot,"dist/roam/cli.mjs"));
   return {run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256,generation:input.generation,settingsSha256:sha(settings),
     filesSha256:input.workerSha256,pointerSha256:sha(pointer),shimSha256:sha(shim),launchSha256,releaseSha256:input.releaseSha256,
     native:{ok:true,launchSha256},homes:offline.homes,censusAt:offline.censusAt};
+}
+export async function verifyMacPublication(site:Site,input:InstalledInputs,marker:Buffer):Promise<boolean> {
+  try {
+    if (site.role !== "hub" || input.pointer.path !== publishedMarkerPath(site) || !privateBytes(input.pointer.path,16384).equals(marker) || sha(marker) !== input.pointer.sha256) return false;
+    return await verifyPublication(site,input);
+  } catch { return false; }
+}
+export async function verifyPublication(site:Site,input:InstalledInputs):Promise<boolean> {
+  try {
+    const record = await readPublishedRecord(site), root = dirname(dirname(record.path));
+    const pkg = site.role === "hub" ? root : join(root,"node_modules/@guru-irl/spider");
+    return record.sha === input.archiveSha256 && record.manifestSha256 === input.releaseManifest.artifact.sha256 && pkg === input.installedRoot;
+  } catch { return false; }
+}
+export async function verifyPublishedTree(site:Site,stage:Stage,pkg:string):Promise<Check> {
+  try {
+    const record = await readPublishedRecord(site);
+    if (record.sha !== stage.archiveSha256) return {ok:false,reason:"stage-unverified"};
+    return site.role === "hub" ? verifyLocalPublishedStage(site,stage,pkg,sha(record.bytes)) : verifyLocalApprovedCopy(site,stage,pkg,record.bytes);
+  } catch { return {ok:false,reason:"stage-unverified"}; }
 }
 export function createInstalledVerifier(ports:InstalledPorts):{observeInstalled(site:Site,q:Request,nonce:string):Promise<Observation>;verifyProvider:Provider} {
   async function observeInstalled(site:Site,q:Request,nonce:string):Promise<Observation> {
@@ -147,15 +173,21 @@ export function createInstalledVerifier(ports:InstalledPorts):{observeInstalled(
   return {observeInstalled,verifyProvider};
 }
 
+export type InstalledDependencies = Pick<InstalledPorts,"verifyLaunchBinding"|"offline"|"native">;
+export function createProductionInstalledVerifier(deps:InstalledDependencies):ReturnType<typeof createInstalledVerifier> {
+  return createInstalledVerifier({...deps,readInputs,fence:phaseFence,parseManifest:parseReleaseManifest,verifyReleaseTree:verifyPublishedTree,
+    verifyHubBinding:verifyMacPublication,verifyPublication});
+}
+
 const unavailable:InstalledPorts = {
-  readInputs() {throw Error("inputs-unavailable");},
-  parseManifest() {throw Error("inputs-unavailable");},
-  async verifyReleaseTree() {return {ok:false,reason:"stage-unverified"};},
-  async verifyHubBinding() {return false;},
+  readInputs,
+  parseManifest:parseReleaseManifest,
+  verifyReleaseTree:verifyPublishedTree,
+  verifyHubBinding:verifyMacPublication,verifyPublication,
   async verifyLaunchBinding() {return false;},
   async offline() {throw Error("inputs-unavailable");},
   async native() {return false;},
-  async fence() {return false;},
+  fence:phaseFence,
 };
 const unbound = createInstalledVerifier(unavailable);
 export const observeInstalled:(site:Site,q:Request,nonce:string)=>Promise<Observation> = unbound.observeInstalled;

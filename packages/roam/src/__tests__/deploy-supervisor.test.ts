@@ -167,12 +167,12 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
   const build = {sha:'abcdef0',builtAt:'2026-01-01T00:00:00.000Z',version:'1.0.0',dirty:false};
   const buildLabel = 'abcdef0@2026-01-01T00:00:00.000Z v1.0.0';
   const settings = 'e'.repeat(64), worker = 'f'.repeat(64);
-  const spec = {version:2,run,machines:[site.machine],hub:'00000000-0000-4000-8000-000000000001',homes:[home],settings:{[site.machine]:settings},build:buildLabel};
+  const spec = {version:2,run,machines:[site.machine],hub:'00000000-0000-4000-8000-000000000001',homes:[home],settings:{[site.machine]:settings},build:[`SPIDER_BUILD_ID=${buildLabel}`,`SPIDER_BUILD_COMMIT=abcdef0${'0'.repeat(33)}`]};
   const specBytes = Buffer.from(canonicalJson(spec)), specSha = createHash('sha256').update(specBytes).digest('hex');
   const action = actionId(run,site.machine,'restart',specSha,0);
   const input = {name:'spec.json',sha256:specSha,bytes:specBytes.length};
   const q = {version:1 as const,run,target:site.machine,action,parent:run,ordinal:0,revision:1,intentAt:10,step:'restart' as const,verb:'restart' as const,role:'act' as const,
-    nonce:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',specSha256:specSha,workerSha256:worker,input,session:id};
+    nonce:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',specSha256:specSha,workerSha256:worker,inputsSha256:null,input,session:id};
   const actDir = join(site.runDir,run,action,'act'), inDir = join(site.runDir,run,action,'in');
   mkdirSync(actDir,{recursive:true,mode:0o700}); mkdirSync(inDir,{mode:0o700}); writeFileSync(join(inDir,'spec.json'),specBytes,{mode:0o600});
   const censusAction = 'a'.repeat(64), censusDir = join(site.runDir,run,censusAction,'act'); mkdirSync(censusDir,{recursive:true,mode:0o700});
@@ -279,6 +279,7 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
   const provider = restartProvider(ports);
   const claim = await provider.act(site,q);
   expect(claim.name).toBe('claim.json');
+  expect(claim.artifacts).toEqual(result.artifacts);
   const observeQ = {...q,role:'observe' as const,nonce:'dddddddd-dddd-4ddd-8ddd-dddddddddddd'};
   const observed = await provider.observe(site,observeQ,observeQ.nonce);
   expect(observed.facts).toMatchObject({run,step:'restart',generation:0,selectionSha256:selectionSha,homes:result.homes});

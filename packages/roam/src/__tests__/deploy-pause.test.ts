@@ -7,7 +7,7 @@ import { deployFakes } from "./deploy-fakes";
 import { admitDeploy, readAdmission, setAdmission } from "../deploy-admission";
 import { endPause, readPause } from "../maintenance";
 import { readSavedPause } from "../maintenance-cli";
-import { actionId, canonicalJson, type Job, type Request, type Session } from "../deploy-wire";
+import { actionId, canonicalJson, encodeRequest, type Job, type Request, type Session } from "../deploy-wire";
 import { observePause, pauseProvider, stopProvider, resumePause, withPauseInputs, type PauseBindings } from "../deploy-pause";
 import type { TurnObservation } from "../deploy-roster";
 
@@ -38,11 +38,17 @@ function fixture() {
   const off:Job={...job,active:false,pid:null,birth:null,path:""};
   const child={session,kind:"child" as const,ageMs:200};
   const roster=save("roster.json",{sessions:[row],jobs:[job],busy:[child],external:external.artifact,writers:writers.artifact});
-  const stage=save("stage.json",{verified:true});
-  const proof={version:1 as const,run,machine:site.machine,releaseSha256:sha,rosterSha256:sha,observedAt:Date.now()-1000,
+  const stageQ:Request={...q,step:"stage",verb:"stage",ordinal:0,revision:1,action:actionId(run,site.machine,"stage",sha,0),nonce:randomUUID(),inputsSha256:null};
+  const stageDir=join(site.runDir,run,stageQ.action,"act"), stageFrom={run,action:stageQ.action,slot:"act"};
+  mkdirSync(stageDir,{recursive:true,mode:0o700});
+  writeFileSync(join(stageDir,"request.json"),encodeRequest(stageQ),{mode:0o600});
+  const proof={version:1 as const,run:stageQ.nonce,machine:site.machine,releaseSha256:sha,rosterSha256:sha,observedAt:Date.now()-1000,
     expiresAt:Date.now()+300000,mode:"compatible" as const,result:"pass" as const,stageSha256:sha,launchSha256:sha,transferSha256:sha,jobs:[job]};
+  const proofBytes=Buffer.from(canonicalJson({run,action:stageQ.action,workerSha256:sha,proof}));
+  writeFileSync(join(stageDir,"proof.json"),proofBytes,{mode:0o600});
+  const stage={artifact:{name:"proof.json",bytes:proofBytes.length,sha256:createHash("sha256").update(proofBytes).digest("hex")},from:stageFrom};
   const state={turn:"busy" as TurnObservation["state"],seq:1,renew:()=>f.clock.now(),newTurns:0,reads:0,reparented:false,signals:[] as number[],locked:true,valid:true};
-  const document={roster,external,writers,proof:save("proof.json",proof),stage,pauseAction:q.action};
+  const document={roster,external,writers,proof:stage,stage,pauseAction:q.action};
   q.inputsSha256=createHash("sha256").update(canonicalJson(document)).digest("hex");
   const inputs:PauseBindings={readInputs:(_site,_q,parse)=>parse(document),route:{socket:"/core",coreId:"core"},
     workerSha256:sha,settingsSha256:sha,authoritySha256:sha,releaseSha256:sha,

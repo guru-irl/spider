@@ -11,7 +11,7 @@ import * as roster from "../deploy-roster";
 import * as actions from "../deploy-action";
 import { parseConfig } from "../config";
 import { SCHEMA_VERSION } from "@spider/db-core";
-import { readFileSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { vi, onTestFinished } from "vitest";
@@ -180,7 +180,8 @@ test("the private status snapshot retains busy ages, and newer checks cannot be 
 
 function stageFixture() {
   const f = deployFakes(), root = mkdtempSync(join(realpathSync(tmpdir()),"probe-stage-"));
-  onTestFinished(()=>{vi.restoreAllMocks();rmSync(root,{recursive:true,force:true});});
+  let protectedMeta = "";
+  onTestFinished(()=>{vi.restoreAllMocks();if(protectedMeta) chmodSync(protectedMeta,0o700);rmSync(root,{recursive:true,force:true});});
   const hub = process.platform === "darwin", machine = hub ? machines[0] : f.site.machine;
   const site:Site = {root,machine,agentDir:join(root,"agent"),role:hub?"hub":"box",runDir:join(root,"roam/deploy/runs")};
   const save = (path:string,data:string,mode=0o600)=>{
@@ -192,25 +193,37 @@ function stageFixture() {
   save(join(root,"roam/machine.json"),canonicalJson({machineId:machine}));
   save(join(root,"spider.db"),"fixture");
   save(join(site.agentDir,"settings.json"),"{}");
-  const active = join(root,"active"), activeCli = join(active,"dist/roam/cli.mjs"), loader = join(active,"loader");
+  const previous = hash("previous"), release = join(root,"runtime/spider-releases",previous);
+  const active = hub ? join(root,"active") : join(release,"node_modules/@guru-irl/spider"), activeCli = join(active,"dist/roam/cli.mjs"), loader = join(active,"loader");
   save(activeCli,"cli");save(loader,"loader");
   save(join(active,"dist/extension.js"),live.split("\n").map(line=>`// ${line}\n`).join(""));
   save(join(active,"dist/extension.js.ready"),live.split("\n")[0]);
-  const directory = join(root,"roam/deploy/staged",digest), pkg = hub ? join(root,`.spider-${digest}`) : join(directory,"package");
+  save(join(active,"npm-shrinkwrap.json"),"lock");
+  const oldFiles = ["dist/extension.js","dist/extension.js.ready","dist/roam/cli.mjs","loader","npm-shrinkwrap.json"].map(path=>{
+    const bytes=readFileSync(join(active,path));return {path,size:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex"),exec:false};
+  });
+  const manifest=JSON.stringify({version:1,archiveSha256:previous,lockSha256:hash("lock"),entries:oldFiles}), manifestSha256=hash(manifest);
+  const platforms=JSON.stringify({version:1,archiveSha256:previous,manifestSha256,lockSha256:hash("lock"),platforms:[{os:hub?"darwin":"linux",arch:process.arch,archiveSha256:previous,lockSha256:hash("lock"),inventorySha256:hash("[]"),inventory:[]}]});
+  const record=canonicalJson({version:1,run:id,archiveSha256:previous,manifestSha256,manifest,platformsSha256:hash(platforms),platforms,approvalSha256:digest});
+  protectedMeta=join(hub?active:release,".spider-deploy"); save(join(protectedMeta,"published.json"),record,0o400); chmodSync(protectedMeta,0o500);
+  if (hub) {
+    save(join(site.agentDir,"extensions/spider.ts"),`// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(join(active,"dist/extension.js"))};\n`,0o644);
+    save(join(root,"roam/deploy",`published-${machine.slice(0,8)}.json`),canonicalJson({version:1,machine,packageDir:active,archiveSha256:previous,manifestSha256,recordSha256:hash(record)}));
+  } else save(join(root,"roam/active-release.json"),JSON.stringify(active));
+  const directory = join(root,"roam/deploy/staged",digest), pkg = join(directory,"package");
   const files = ["dist/roam/cli.mjs","node_modules/better-sqlite3/db.node","node_modules/sqlite-vec/vec.so","npm-shrinkwrap.json"].map(path=>{
-    save(join(pkg,path),"archive"); return {path,size:7,sha256:digest};
+    save(join(pkg,path),"archive"); return {path,size:7,sha256:digest,exec:false};
   });
   const native = files.slice(1,3).map(row=>({...row,version:"1.0.0"}));
   const nodeSha256 = createHash("sha256").update(readFileSync(process.execPath)).digest("hex");
   const platform = {os:process.platform,arch:process.arch,node:process.versions.node,abi:process.versions.modules,nodeSha256,
-    archiveSha256:digest,lockSha256:digest,bytes:1,sha256:digest,inventorySha256:digest,native};
+    archiveSha256:digest,lockSha256:digest,bytes:1,sha256:digest,inventorySha256:digest,native,inventory:native};
   const tree = canonicalJson({version:1,archiveSha256:digest,releaseSha256:digest,platform,files}), workerSha256 = hash(tree);
   const all = hub ? [machine] : [machines[0],machine], rosterPins = Object.fromEntries(all.map(m=>[m,hash("[]")]));
   const spec:FleetSpec = {...cohort().run.spec, ...workerPins(id,Object.fromEntries(all.map(m=>[m,workerSha256]))),
     machines:all,settings:Object.fromEntries(all.map(m=>[m,hash("{}")])) ,rosterSha256:hash(canonicalJson(rosterPins)),schema:SCHEMA_VERSION};
   const origin = spec.bootstrap[machine];
   save(artifactPath(site,id,origin.action,"in","tree.json"),tree);
-  if (hub) save(artifactPath(site,id,origin.action,"in","location.json"),canonicalJson({packageDir:pkg}));
   const route = {coreId:"local",socket:"/socket"};
   const inputs = canonicalJson({activeCli,archivePath:join(directory,"package.tgz"),activeSha256:cli,pi:"1.0.0",loader,loaderSha256:hash("loader"),
     route,peerCores:hub?{}:{[machine]:"local"},policySha256:digest,configSha256:hash(canonicalJson(parseConfig(config))),
@@ -236,9 +249,14 @@ function stageFixture() {
   vi.spyOn(moves,"readPendingMoves").mockReturnValue([]);
   vi.spyOn(snapshots,"openDiagnosticSnapshot").mockReturnValue({pragma:()=>SCHEMA_VERSION,close:()=>{}} as unknown as ReturnType<typeof snapshots.openDiagnosticSnapshot>);
   vi.spyOn(policy,"readMovePolicy").mockReturnValue({sha256:digest,policy:{freeBytesFloor:1} as policy.MovePolicyV1});
-  const external = {name:"external.json",sha256:digest,bytes:1};
-  vi.spyOn(controls,"restarters").mockResolvedValue({...external,strictness:"compatible"});
-  vi.spyOn(roster,"captureRoster").mockResolvedValue({sessions:[],jobs:[job],external,writers:external,turns:[],busy:[{session:id,kind:"turn",ageMs:345}],strictness:"compatible"});
+  const external = {name:"external.json",sha256:hash("external"),bytes:8}, writers = {name:"writers.json",sha256:hash("writers"),bytes:7};
+  vi.spyOn(controls,"restarters").mockImplementation(async (_site,_route,at)=>{
+    save(artifactPath(site,at.run,at.action,at.slot,external.name),"external");return {...external,strictness:"compatible"};
+  });
+  vi.spyOn(roster,"captureRoster").mockImplementation(async (_site,_external,_from,at)=>{
+    save(artifactPath(site,at.run,at.action,at.slot,writers.name),"writers");
+    return {sessions:[],jobs:[job],external,writers,turns:[],busy:[{session:id,kind:"turn",ageMs:345}],strictness:"compatible"};
+  });
   save(path("act","started.json"),canonicalJson({pid:process.pid,birth:"fixture"}));
   const launchProbe = vi.spyOn(launch,"probeLaunch").mockImplementation(async input=>{
     expect(input.deployPin).toEqual({nodeSha256,nodeVersion:process.versions.node,abi:process.versions.modules,activeSha256:cli});
@@ -252,6 +270,7 @@ test("the spec action and bootstrap have separate inputs and independently verif
   const {site,q,read,path,pkg,launchProbe,origin} = stageFixture();
   const claim = await actions.execute(site,q,preflightProvider);
   expect(claim.name).toBe("claim.json");
+  expect(claim.artifacts.map(row=>row.name)).toEqual(expect.arrayContaining(["claim.json","roster.json","external.json","writers.json","proof.json","prior-tree.json"]));
   expect(JSON.parse(readFileSync(path("act","roster.json"),"utf8")).busy[0].ageMs).toBe(345);
   expect(JSON.parse(readFileSync(artifactPath(site,q.run,origin.action,"act","stage.json"),"utf8")).filesSha256).toBe(q.workerSha256);
   const observed = await preflightProvider.observe(site,read,read.nonce);

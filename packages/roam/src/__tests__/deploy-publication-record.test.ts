@@ -5,6 +5,7 @@ import { expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Site } from "../deploy-wire";
 import { localPublicationRecord, publicationMarkerBytes, publicationRecordBytes, publishedRecord } from "../deploy-publication-record";
 import { deployFakes } from "./deploy-fakes";
+import { verifyMacPublication, type InstalledInputs } from "../deploy-installed";
 
 const run = "00000000-0000-4000-8000-000000000001", oldSha = "1".repeat(64), newSha = "2".repeat(64);
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -97,8 +98,12 @@ it("holds on an interrupted second Mac rename until the matching marker is commi
   writeFileSync(shim, `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(join(current, "dist/extension.js"))};\n`, { mode: 0o644 });
   chmodSync(shim, 0o644);
   const before = record(current, oldSha, protectedDirs), after = record(sibling, newSha, protectedDirs);
-  marker(site, current, before);
+  const markerFile = marker(site, current, before);
   expect(await publishedRecord(site)).toEqual({ sha: oldSha, manifestSha256: before.manifestSha256, path: before.path });
+  const markerBytes = readFileSync(markerFile), input = {installedRoot:current,archiveSha256:oldSha,
+    pointer:{path:markerFile,sha256:hash(markerBytes)},releaseManifest:{artifact:{sha256:before.manifestSha256}}} as unknown as InstalledInputs;
+  expect(await verifyMacPublication(site,input,markerBytes)).toBe(true);
+  expect(await verifyMacPublication(site,{...input,archiveSha256:newSha},markerBytes)).toBe(false);
   chmodSync(shim, 0o664); await expect(publishedRecord(site)).rejects.toThrow(); chmodSync(shim, 0o644);
   renameSync(current, previous); protectedDirs.push(join(previous, ".spider-deploy"));
   await expect(publishedRecord(site)).rejects.toThrow();

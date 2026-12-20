@@ -15,6 +15,7 @@ import type {Site,Stage,VerifyStage,Request,Artifact,Provider} from "./deploy-wi
 import {workerFor,type FleetRun,type FleetEvent} from "./fleet-record";
 export type LocalJobs = Pick<DeployRoute,"startJob"|"readReceipt">;
 export type SettleContext = {site:Site; stage:Stage; verify:VerifyStage; local:LocalJobs|null};
+export type Executed = Artifact & {artifacts:readonly Artifact[]};
 
 const limit = 1048576;
 const hash = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -25,6 +26,21 @@ function checked(file:string,ref:Artifact) {
   const bytes = privateBytes(file,limit);
   if (bytes.length !== ref.bytes || hash(bytes) !== ref.sha256) throw Error("evidence-conflict");
   return bytes;
+}
+function resultArtifacts(site:Site,q:Request,primary:Artifact,extras:readonly Artifact[] = []):Executed {
+  const artifacts = [primary,...extras];
+  if (artifacts.length > 512 || !artifacts.every(isArtifact) || new Set(artifacts.map(a=>a.name)).size !== artifacts.length ||
+      artifacts.reduce((n,a)=>n+a.bytes,0) > 64*limit) throw Error("evidence-conflict");
+  for (const ref of artifacts) checked(path(site,q,ref.name),ref);
+  return {...primary,artifacts};
+}
+function requiredArtifacts(q:Request,refs:readonly Artifact[]) {
+  const names = refs.map(ref=>ref.name);
+  if (!names.includes(q.role === "act" ? "claim.json" : "observation.json") ||
+      q.role === "act" && q.step === "stage" && !names.includes("prior-tree.json") ||
+      q.role === "act" && q.step === "install" && ["publication.json","replacement.json","replacements.json"].some(name=>!names.includes(name)) ||
+      q.step === "restart" && q.role === "act" && q.session !== undefined && (!names.includes("terminals.json") || names.filter(name=>/^launch-[0-9]+\.json$/.test(name)).length !== 1) ||
+      q.step === "adoption" && !names.includes("adoption-census.json")) throw Error("receipt-invalid");
 }
 function save(file:string,value:unknown) {
   const bytes = json(value);
@@ -84,7 +100,7 @@ async function fence(site:Site,q:Request) {
   return state;
 }
 /** The worker authenticates the grant and exclusively creates started.json first. */
-export async function execute(site:Site,q:Request,p:Provider):Promise<Artifact> {
+export async function execute(site:Site,q:Request,p:Provider):Promise<Executed> {
   q = parseRequest(encodeRequest(q)); site = {...site};
   const owner = started(site,q), boot = await localBootId();
   if (!boot || owner.pid !== process.pid || owner.birth !== processStartIdentity(process.pid)) throw Error("owner-drift");
@@ -109,7 +125,10 @@ export async function execute(site:Site,q:Request,p:Provider):Promise<Artifact> 
     const bytes = json({request:q,boot,facts}), name = "observation.json";
     if (bytes.length > limit) throw Error("evidence-conflict");
     publishEvidence(path(site,q,name),bytes);
-    return {name,bytes:bytes.length,sha256:hash(bytes)};
+    const captured = resultArtifacts(site,q,{name,bytes:bytes.length,sha256:hash(bytes)},result.artifacts);
+    requiredArtifacts(q,captured.artifacts);
+    save(path(site,q,"result.json"),{primary:{name,bytes:bytes.length,sha256:hash(bytes)},artifacts:captured.artifacts,owner,boot});
+    return captured;
   }
   if (lstatSync(join(site.runDir,q.run,`${q.action}.revoked`),{throwIfNoEntry:false})) throw Error("not-authorized");
   const admission = await fence(site,q);
@@ -129,8 +148,11 @@ export async function execute(site:Site,q:Request,p:Provider):Promise<Artifact> 
   const facts = strictFleetJson(bytes) as Record<string,unknown>;
   if (facts.run !== q.run || facts.step !== q.step || facts.revision !== q.revision || facts.specSha256 !== q.specSha256 ||
       effectDigest(facts) !== claim.sha256) throw Error("evidence-conflict");
-  save(path(site,q,"result.json"),{claim,owner,boot});
-  return claim;
+  const primary = {name:claim.name,bytes:claim.bytes,sha256:claim.sha256};
+  const result = resultArtifacts(site,q,primary,claim.artifacts);
+  requiredArtifacts(q,result.artifacts);
+  save(path(site,q,"result.json"),{primary,artifacts:result.artifacts,owner,boot});
+  return result;
 }
 function bound(q:Request,value:WireReceipt) {
   const r = parseReceipt(encodeReceipt(value));
@@ -138,13 +160,28 @@ function bound(q:Request,value:WireReceipt) {
       r.workerSha256 !== q.workerSha256) throw Error("receipt-invalid");
   return r;
 }
-async function artifact(dir:string,route:DeployRoute|null,site:Site,q:Request,r:WireReceipt,name:string) {
-  const ref = r.artifacts.find(a=>a.name === name);
-  if (!ref || ref.bytes > limit) throw Error("receipt-invalid");
-  if (!route) return checked(path(site,q,name),ref);
-  const file = join(dir,`${randomUUID()}.download`);
-  await route.transfer("get",q.run,q.action,slot(q),ref,file,limit);
-  return checked(file,ref);
+async function captureArtifacts(dir:string,route:DeployRoute|null,site:Site,q:Request,r:WireReceipt):Promise<Map<string,Buffer>> {
+  requiredArtifacts(q,r.artifacts);
+  if (r.artifacts.some(a=>a.bytes > limit) || r.artifacts.reduce((n,a)=>n+a.bytes,0) > 64*limit) throw Error("receipt-invalid");
+  const root = join(dir,"evidence"), action = join(root,q.action), target = join(action,slot(q));
+  privateDirectory(root); privateDirectory(action); privateDirectory(target);
+  const captured = new Map<string,Buffer>();
+  for (const ref of r.artifacts) {
+    let bytes:Buffer;
+    if (route) {
+      const file = join(target,`${randomUUID()}.download`);
+      await route.transfer("get",q.run,q.action,slot(q),ref,file,limit);
+      bytes = checked(file,ref);
+    } else bytes = checked(path(site,q,ref.name),ref);
+    const file = join(target,ref.name);
+    if (!lstatSync(file,{throwIfNoEntry:false})) publishEvidence(file,bytes);
+    if (!checked(file,ref).equals(bytes)) throw Error("evidence-conflict");
+    captured.set(ref.name,bytes);
+  }
+  const envelope = encodeReceipt(r), receiptFile = join(target,"_receipt");
+  if (!lstatSync(receiptFile,{throwIfNoEntry:false})) publishEvidence(receiptFile,envelope);
+  if (!privateBytes(receiptFile,65536).equals(envelope)) throw Error("evidence-conflict");
+  return captured;
 }
 function checkGrant(run:FleetRun,q:Request,ctx:SettleContext) {
   const entry = run.targets.find(t=>t.target === q.target)?.history.at(-1);
@@ -194,10 +231,12 @@ export async function settle(run:FleetRun,q:Request,route:DeployRoute|null,ctx:S
     if (state.state !== "receipt") return pending;
     const reply = bound(read,state.receipt);
     if (reply.outcome !== "success" || reply.boot !== claim.boot || reply.effectSha256 !== claim.effectSha256) throw Error("evidence-conflict");
-    const claimBytes = await artifact(inbox,route,site,q,claim,"claim.json");
+    const claimArtifacts = await captureArtifacts(run.directory,route,site,q,claim);
+    const claimBytes = claimArtifacts.get("claim.json")!;
     if (hash(claimBytes) !== claim.effectSha256) throw Error("evidence-conflict");
     const stable = strictFleetJson(claimBytes) as {homes?:FleetRun["spec"]["homes"]};
-    const bytes = await artifact(inbox,route,site,read,reply,"observation.json");
+    const readArtifacts = await captureArtifacts(run.directory,route,site,read,reply);
+    const bytes = readArtifacts.get("observation.json")!;
     const observation = await captureReadback(run.directory,q,nonce,bytes);
     const reference = `${q.target}.${q.action}.json`, file = join(inbox,reference);
     const owner = q.session ? stable.homes?.find(h=>h.sessionId === q.session)?.owner ?? null : null;
@@ -315,6 +354,21 @@ export function jobEffect(site:Site,q:Request,ref:Artifact):string {
   if (!encodeRequest(capture.request).equals(encodeRequest(q))) throw Error("evidence-conflict");
   const {censusAgeMs,...facts} = capture.facts;
   return effectDigest({...facts,specSha256:q.specSha256});
+}
+
+/** Construct the success envelope from the verified result, never a partial list. */
+export function successReceipt(site:Site,q:Request,result:Executed,boot:string):WireReceipt {
+  q = parseRequest(encodeRequest(q));
+  if (site.machine !== q.target) throw Error("receipt-invalid");
+  const primary = {name:result.name,bytes:result.bytes,sha256:result.sha256};
+  const saved = strictFleetJson(privateBytes(path(site,q,"result.json"),limit)) as {primary:Artifact;artifacts:Artifact[];owner:{pid:number;birth:string};boot:string};
+  if (!saved || saved.boot !== boot || canonicalJson(saved.primary) !== canonicalJson(primary) ||
+      canonicalJson(saved.artifacts) !== canonicalJson(result.artifacts)) throw Error("receipt-invalid");
+  const verified = resultArtifacts(site,q,primary,result.artifacts.slice(1));
+  if (canonicalJson(verified.artifacts) !== canonicalJson(result.artifacts)) throw Error("receipt-invalid");
+  requiredArtifacts(q,verified.artifacts);
+  return parseReceipt(encodeReceipt({version:1,run:q.run,action:q.action,role:q.role,nonce:q.nonce,machine:site.machine,boot,
+    workerSha256:q.workerSha256,outcome:"success",effectSha256:jobEffect(site,q,primary),artifacts:verified.artifacts}));
 }
 
 /** Providers call this before each file, permit or manager change. An

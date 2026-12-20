@@ -255,7 +255,7 @@ export async function executePublicationArtifacts(site: Site, q: Request, driver
   const journal = await publishReplacements(site, q, inputs, plan, ports);
   await prepared.verifyFinal();
   const replacements = await writeJobReplacements(site, q, materials.jobs, expected, prepared.readJob, ports.save);
-  const claim = await saved(q, "claim.json", { version: 1, run: q.run, action: q.action, target: q.target,
+  const claim = await saved(q, "publication.json", { version: 1, run: q.run, action: q.action, target: q.target,
     archiveSha256: inputs.archiveSha256, workerSha256: q.workerSha256, recordSha256: sha(materials.record),
     priorTreeSha256: inputs.before.tree, journal, replacements }, ports);
   const artifacts: Artifact[] = [claim.artifact, journal.artifact, replacements.artifact];

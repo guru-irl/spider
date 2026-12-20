@@ -170,6 +170,15 @@ export function publicationMarkerBytes(site: Site, packageDir: string, bytes: Bu
     manifestSha256: record.manifestSha256, recordSha256: hash(bytes) }));
 }
 
+/** Re-read the same validated record after checking the active binding. */
+export async function readPublishedRecord(site:Site):Promise<{sha:string;manifestSha256:string;path:string;bytes:Buffer}> {
+  const first = await publishedRecord(site), bytes = recordBytes(first.path), record = parseRecord(bytes);
+  const second = await publishedRecord(site);
+  if (first.sha !== second.sha || first.path !== second.path || first.manifestSha256 !== second.manifestSha256 ||
+      record.archiveSha256 !== first.sha || record.manifestSha256 !== first.manifestSha256) return bad();
+  return {...first,bytes};
+}
+
 /** Resolve only a complete, read-only record bound to the active platform path. */
 export async function publishedRecord(site: Site): Promise<{ sha: string; manifestSha256: string; path: string }> {
   if (!canonicalPath(site.root) || !canonicalPath(site.agentDir) || !isMachineId(site.machine) ||

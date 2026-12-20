@@ -31,6 +31,7 @@ it("resumes between two proved directory renames in a new action", async () => {
   const request = (action: string, ordinal: number): Request => ({ version: 1, run, action, parent: run, ordinal, revision: ordinal,
     intentAt: 1, step: "install", verb: "install", role: "act", target: site.machine,
     nonce: "00000000-0000-4000-8000-000000000003", specSha256: worker, workerSha256: worker,
+    inputsSha256: null,
     input: { name: "spec.json", sha256: worker, bytes: 42 } });
   const first = request("3".repeat(64), 1), second = request("4".repeat(64), 2), store = new Map<string, Buffer>();
   let journal: InstallRef | undefined, interruption = true, gates = 0;
@@ -67,7 +68,7 @@ it("resumes between two proved directory renames in a new action", async () => {
   expect(existsSync(current)).toBe(false); expect(tree(previous)).toBe(old); expect(tree(sibling)).toBe(next);
   const observation = await observeReplacements(site, { ...first, role: "observe", nonce: "00000000-0000-4000-8000-000000000004" }, journal!, ports);
   bound = { ...inputs, prior: { journal: journal!, observation } };
-  expect((await publishMac(site, second, driver)).name).toBe("claim.json");
+  expect((await publishMac(site, second, driver)).name).toBe("publication.json");
   expect(tree(current)).toBe(next); expect(tree(previous)).toBe(old); expect(existsSync(sibling)).toBe(false); expect(gates).toBe(2);
 });
 

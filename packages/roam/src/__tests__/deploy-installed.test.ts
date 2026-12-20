@@ -46,7 +46,7 @@ function fixture() {
   const pin = (path:string) => ({path,sha256:hash(readFileSync(path))});
   const input = {version:1,generation:4,archiveSha256,workerSha256,releaseSha256,build:`${marker}\n${commit}`,piVersion:"1.2.3",homes:[],installedRoot:dest,
     manifest:{artifact:ref,from},releaseManifest:{artifact:releaseRef,from},pointer:pin(pointer),shim:pin(shim),launcher:pin(launcher),service:pin(service),settings:pin(settings),node:pin(node),cli:{path:cli}};
-  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"verify",verb:"verify",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256,workerSha256,input:{name:"spec.json",sha256:specSha256,bytes:100},action:actionId(run,site.machine,"verify",specSha256,1)};
+  const q:Request = {version:1,run,target:site.machine,parent:run,ordinal:1,revision:1,intentAt:100,step:"verify",verb:"verify",role:"observe",nonce:"00000000-0000-4000-8000-000000000004",specSha256,workerSha256,inputsSha256:null,input:{name:"spec.json",sha256:specSha256,bytes:100},action:actionId(run,site.machine,"verify",specSha256,1)};
   let restarts = 0;
   const ports:InstalledPorts = {
     readInputs<T>(_site:Site,_q:Request,parse:(value:unknown)=>T):T {
@@ -56,6 +56,7 @@ function fixture() {
     },
     parseManifest(bytes) {return JSON.parse(bytes.toString("utf8"));},
     async verifyLaunchBinding(_site,details) {return details.service.path === service && details.launcher.path === launcher && details.cli.path === cli;},
+    async verifyPublication() {return true;},
     async verifyHubBinding(actualSite,details,bytes) {
       const record = JSON.parse(bytes.toString("utf8"));
       return actualSite.role === "hub" && details.installedRoot === dest && record.archiveSha256 === details.archiveSha256 && record.manifestSha256 === details.releaseManifest.artifact.sha256 && record.recordSha256 === "f".repeat(64);

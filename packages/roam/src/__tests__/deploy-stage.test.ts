@@ -610,6 +610,7 @@ function nativeFixture(parent?: string) {
   const candidate = join(root, "native.tgz"); writeFileSync(candidate, encodePack(files), { mode: 0o600 });
   return { candidate, work, root };
 }
+// macOS can assess newly copied native addons before their first execution.
 it("packs only locked packages after loading SQLite and the vector extension from a disposable copy", () => {
   const { candidate, work } = nativeFixture();
   const result = spawnSync(process.execPath, [join(process.cwd(), "scripts/release/deploy-platforms.mjs"), "--pack", candidate],
@@ -623,7 +624,7 @@ it("packs only locked packages after loading SQLite and the vector extension fro
   expect(row.sha256).toBe(hash(readFileSync(path)));
   expect(row.inventorySha256).toBe(hash(Buffer.from(JSON.stringify(row.inventory))));
   expect(row.inventory).toContainEqual(expect.objectContaining({ path: "node_modules/bindings/bindings.js", size: expect.any(Number), version: expect.any(String) }));
-});
+}, 45_000);
 
 it("abandons a short second chunk without replaying it", async () => {
   const b = box("partial"); await expect(b.run()).rejects.toThrow();
@@ -681,16 +682,27 @@ it("refuses a replacement runtime between probe children", async () => {
   expect(await probeLaunch(input)).toEqual({ ok: false, reason: "runtime" });
   expect(existsSync(trace)).toBe(false);
 });
+// macOS can assess newly copied native addons before their first execution.
 it("runs the real native probe with a package-owned dependency directory and only the copied CLI", async () => {
-  const { input, trace } = pinnedProbe();
-  const opens = vi.spyOn(nodeFs, "openSync");
-  onTestFinished(() => { opens.mockRestore(); syncBuiltinESMExports(); });
+  const { input, trace } = pinnedProbe(), spawn = childProcess.spawnSync, timeouts: (number | undefined)[] = [];
+  const opens = vi.spyOn(nodeFs, "openSync"), children = vi.spyOn(childProcess, "spawnSync");
+  children.mockImplementation(((cmd: string, args: readonly string[], opts: SpawnSyncOptions) => {
+    if (cmd === input.node && args[0] === "-e" && args.length === 4) {
+      timeouts.push(opts.timeout);
+      // A simulated assessment outlasts the old limit without sleeping.
+      if ((opts.timeout ?? 0) < 20_000) return {pid:123,output:[],stdout:"",stderr:"",status:null,signal:"SIGKILL" as const,
+        error:Object.assign(new Error("assessment timeout"),{code:"ETIMEDOUT"})};
+    }
+    return spawn(cmd,args,opts);
+  }) as typeof spawn);
+  onTestFinished(() => { opens.mockRestore(); children.mockRestore(); syncBuiltinESMExports(); });
   syncBuiltinESMExports();
   const result = await probeLaunch(input);
   expect(result.ok ? "ok" : result.reason).toBe("ok");
+  expect(timeouts).toEqual([20_000]);
   expect(opens.mock.calls.filter(([file]) => file === input.node)).toHaveLength(1);
   const launched = readFileSync(trace, "utf8"); expect(launched).toContain("/.probe-"); expect(existsSync(launched)).toBe(false);
-});
+}, 45_000);
 
 it("requires the exact approved index even if reordered evidence still validates", async () => {
   const { index, tgz, seal, prepare } = local(); index.platforms.reverse(); seal();

@@ -27,7 +27,9 @@ export type Request = {
   version:1; run:string; target:MachineId; action:Digest; parent:string; ordinal:number; revision:number; intentAt:number;
   step:Phase; verb:Verb; role:Role; nonce:string; specSha256:Digest; workerSha256:Digest; inputsSha256:Digest|null; input:Artifact; session?:string;
 };
-export type Provider = { act(site:Site,q:Request):Promise<Artifact>; observe(site:Site,q:Request,nonce:string):Promise<Observation> };
+export type ProviderArtifact = Artifact & {artifacts?:readonly Artifact[]};
+export type ProviderObservation = Observation & {artifacts?:readonly Artifact[]};
+export type Provider = { act(site:Site,q:Request):Promise<ProviderArtifact>; observe(site:Site,q:Request,nonce:string):Promise<ProviderObservation> };
 export type WireReceipt = {
   version:1; run:string; action:Digest; role:Role; nonce:string; machine:MachineId; boot:string; workerSha256:Digest;
   outcome:"success"|"failed"|"unknown"; effectSha256?:Digest; artifacts:readonly Artifact[];

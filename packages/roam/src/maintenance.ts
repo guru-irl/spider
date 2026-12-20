@@ -40,6 +40,25 @@ export function readPause(root: string): Pause | { closed: true } | null {
   } catch { return { closed: true }; }
 }
 
+type Generation = { version: 1; generation: number; pending?: true };
+function generationState(root: string): Generation {
+  const value = readPrivateProvisionJson(join(directory(root), "maintenance-generation.json"), 1024);
+  if (value === undefined) { directory(root); return { version: 1, generation: 0 }; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid maintenance generation");
+  const state = value as Record<string, unknown>;
+  const keys = Object.keys(state).sort().join(",");
+  if ((keys !== "generation,version" && keys !== "generation,pending,version") || state.version !== 1 ||
+      !Number.isSafeInteger(state.generation) || (state.generation as number) < 0 ||
+      (keys === "generation,pending,version" && state.pending !== true)) throw new Error("Invalid maintenance generation");
+  return state as Generation;
+}
+
+/** Verified absence is generation zero; unsafe or in-progress state is unavailable. */
+export function readPauseGeneration(root: string): number | null {
+  try { const state = generationState(root); return state.pending ? null : state.generation; }
+  catch { return null; }
+}
+
 function readablePause(root: string): Pause | null {
   const pause = readPause(root);
   if (pause && "closed" in pause) throw new Error("Maintenance state unreadable");
@@ -62,6 +81,12 @@ export async function beginPause(root: string, run: string): Promise<Pause & { s
   return locked(root, async () => {
     const current = readablePause(root);
     if (current && current.run !== run) throw new Error("Maintenance owned by another run");
+    const previous = generationState(root);
+    if (previous.generation === Number.MAX_SAFE_INTEGER) throw new Error("Maintenance generation exhausted");
+    const generation = previous.generation + 1;
+    const generationFile = join(directory(root), "maintenance-generation.json");
+    // Pending closes readers until both generation and marker are durable.
+    await writePrivateJson(generationFile, { version: 1, generation, pending: true });
     const pause: Pause = current ?? { version: 1, run };
     let published = current !== null;
     try {
@@ -69,6 +94,7 @@ export async function beginPause(root: string, run: string): Promise<Pause & { s
       else await writePrivateJson(join(directory(root), "maintenance.json"), pause, async (source, target) => {
         await rename(source, target); published = true;
       });
+      await writePrivateJson(generationFile, { version: 1, generation });
     } catch (error) {
       if (!published) throw error;
       return { ...pause, status: "paused-unconfirmed" };
@@ -92,6 +118,8 @@ export async function endPause(root: string, run: string): Promise<"released" | 
 export async function withAdmission<T>(root: string, start: () => Promise<T>): Promise<{ admitted: true; value: T } | { admitted: false; run: string }> {
   return locked(root, async () => {
     const pause = readablePause(root);
-    return pause ? { admitted: false, run: pause.run } : { admitted: true, value: await start() };
+    if (pause) return { admitted: false, run: pause.run };
+    if (readPauseGeneration(root) === null) throw new Error("Maintenance generation unavailable");
+    return { admitted: true, value: await start() };
   });
 }

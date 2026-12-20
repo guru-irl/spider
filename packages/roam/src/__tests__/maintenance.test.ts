@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as registry from "@spider/herdr/sessions/registry";
 import * as processIdentity from "../../../subagents/src/process-identity";
-import { beginPause, endPause, readPause, withAdmission } from "../maintenance";
+import { beginPause, endPause, readPause, readPauseGeneration, withAdmission } from "../maintenance";
 
 const runA = "a1111111-1111-4111-8111-111111111111";
 const runB = "22222222-2222-4222-8222-222222222222";
@@ -231,16 +231,20 @@ it("does not acquire a lock when the paused roam directory is already missing", 
 });
 
 it("reports an unconfirmed pause after publication if directory sync fails", async () => {
-  const root = fixture(true), dir = join(root, "roam"), open = fsPromises.open; let failFile = true;
+  const root = fixture(true), dir = join(root, "roam"), open = fsPromises.open, rename = fsPromises.rename; let failFile = true, published = false;
+  const marker = join(dir, "maintenance.json");
+  const renameSpy = vi.spyOn(fsPromises, "rename").mockImplementation(async (from, to) => { await rename(from, to); if (to === marker) published = true; });
   const spy = vi.spyOn(fsPromises, "open").mockImplementation(async (path, flags, mode) => {
     const handle = await open(path, flags, mode);
-    if ((failFile && typeof path === "string" && path.startsWith(join(dir, "maintenance.json."))) || (!failFile && path === dir)) handle.sync = async () => { throw new Error("sync failed"); };
+    if ((failFile && typeof path === "string" && path.startsWith(join(dir, "maintenance.json."))) || (!failFile && published && path === dir)) handle.sync = async () => { throw new Error("sync failed"); };
     return handle;
   });
-  syncBuiltinESMExports(); await expect(beginPause(root, runA)).rejects.toThrow("sync failed"); expect(readPause(root)).toBeNull(); failFile = false;
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); renameSpy.mockRestore(); syncBuiltinESMExports(); });
+  await expect(beginPause(root, runA)).rejects.toThrow("sync failed"); expect(readPause(root)).toBeNull(); failFile = false;
   await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused-unconfirmed" });
   expect(readPause(root)).toEqual({ version: 1, run: runA });
-  spy.mockRestore(); syncBuiltinESMExports();
+  spy.mockRestore(); renameSpy.mockRestore(); syncBuiltinESMExports();
   await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
 });
 
@@ -352,4 +356,107 @@ it.each(["EACCES", "EIO"])("reports a closed fence on %s", async code => {
   syncBuiltinESMExports();
   expect(readPause(root)).toEqual({ closed: true });
   await expect(withAdmission(root, async () => "unsafe")).rejects.toThrow();
+});
+
+it("retains a durable generation across pause cycles and rejects other owners", async () => {
+  const root = fixture();
+  expect(readPauseGeneration(root)).toBe(0);
+  await beginPause(root, runA);
+  expect(readPauseGeneration(root)).toBe(1);
+  await expect(beginPause(root, runB)).rejects.toThrow();
+  expect(readPauseGeneration(root)).toBe(1);
+  await beginPause(root, runA);
+  expect(readPauseGeneration(root)).toBe(2);
+  await endPause(root, runA);
+  expect(readPauseGeneration(root)).toBe(2);
+  await beginPause(root, runB);
+  expect(readPauseGeneration(root)).toBe(3);
+});
+
+it.each(["malformed", "symlink", "public", "overflow"])("holds for an unsafe %s generation", async kind => {
+  const root = fixture(), file = join(root, "roam", "maintenance-generation.json");
+  const data = kind === "malformed" ? "not json" : JSON.stringify({ version: 1, generation: kind === "overflow" ? Number.MAX_SAFE_INTEGER : 1 });
+  if (kind === "symlink") { const other = join(root, "other"); writeFileSync(other, data, { mode: 0o600 }); symlinkSync(other, file); }
+  else writeFileSync(file, data, { mode: kind === "public" ? 0o644 : 0o600 });
+  if (kind === "overflow") expect(readPauseGeneration(root)).toBe(Number.MAX_SAFE_INTEGER);
+  else expect(readPauseGeneration(root)).toBeNull();
+  await expect(beginPause(root, runA)).rejects.toThrow();
+  expect(readPause(root)).toBeNull();
+});
+
+it("does not publish a pause when generation durability fails", async () => {
+  const root = fixture(true), open = fsPromises.open;
+  const spy = vi.spyOn(fsPromises, "open").mockImplementation(async (path, flags, mode) => {
+    const handle = await open(path, flags, mode);
+    if (typeof path === "string" && path.startsWith(join(root, "roam", "maintenance-generation.json."))) handle.sync = async () => { throw new Error("generation sync failed"); };
+    return handle;
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  await expect(beginPause(root, runA)).rejects.toThrow("generation sync failed");
+  expect(readPause(root)).toBeNull();
+});
+
+it("keeps generation closed if final publication fails, then recovers on retry", async () => {
+  const root = fixture(), rename = fsPromises.rename, file = join(root, "roam", "maintenance-generation.json");
+  let generations = 0;
+  const spy = vi.spyOn(fsPromises, "rename").mockImplementation(async (source, target) => {
+    if (target === file && ++generations === 2) throw new Error("generation finalize failed");
+    await rename(source, target);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused-unconfirmed" });
+  expect(readPause(root)).toEqual({ version: 1, run: runA });
+  expect(readPauseGeneration(root)).toBeNull();
+  spy.mockRestore(); syncBuiltinESMExports();
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
+  expect(readPauseGeneration(root)).toBe(2);
+  await endPause(root, runA);
+  expect(readPauseGeneration(root)).toBe(2);
+});
+
+it("does not publish the marker when generation directory sync fails", async () => {
+  const root = fixture(true), dir = join(root, "roam"), open = fsPromises.open, rename = fsPromises.rename;
+  let generationPublished = false, failed = false;
+  const renameSpy = vi.spyOn(fsPromises, "rename").mockImplementation(async (source, target) => {
+    await rename(source, target);
+    if (target === join(dir, "maintenance-generation.json")) generationPublished = true;
+  });
+  const openSpy = vi.spyOn(fsPromises, "open").mockImplementation(async (path, flags, mode) => {
+    const handle = await open(path, flags, mode);
+    if (path === dir && generationPublished && !failed) handle.sync = async () => { failed = true; throw new Error("generation directory sync failed"); };
+    return handle;
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { openSpy.mockRestore(); renameSpy.mockRestore(); syncBuiltinESMExports(); });
+  await expect(beginPause(root, runA)).rejects.toThrow("generation directory sync failed");
+  expect(readPause(root)).toBeNull();
+  expect(readPauseGeneration(root)).toBeNull();
+  openSpy.mockRestore(); renameSpy.mockRestore(); syncBuiltinESMExports();
+  await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
+  expect(readPauseGeneration(root)).toBe(2);
+});
+
+
+it.each([
+  ["pending", JSON.stringify({ version: 1, generation: 7, pending: true })],
+  ["unreadable", "not json"],
+])("does not start without a marker when generation is %s", async (_kind, data) => {
+  const root = fixture();
+  writeFileSync(join(root, "roam", "maintenance-generation.json"), data, { mode: 0o600 });
+  let starts = 0;
+  await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
+  expect(starts).toBe(0);
+});
+
+it("repairs a pending generation on a pause retry before admitting again", async () => {
+  const root = fixture();
+  writeFileSync(join(root, "roam", "maintenance-generation.json"), JSON.stringify({ version: 1, generation: 7, pending: true }), { mode: 0o600 });
+  await expect(withAdmission(root, async () => "unsafe")).rejects.toThrow();
+  await expect(beginPause(root, runA)).resolves.toMatchObject({ status: "paused" });
+  expect(readPauseGeneration(root)).toBe(8);
+  expect(await withAdmission(root, async () => "unsafe")).toEqual({ admitted: false, run: runA });
+  await endPause(root, runA);
+  expect(await withAdmission(root, async () => "ready")).toEqual({ admitted: true, value: "ready" });
 });

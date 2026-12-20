@@ -49,6 +49,7 @@ function loadVecExtension(db: Database.Database): void {
 }
 
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+export const partSha256 = (content: unknown): string => hash(`${canonicalScopedJson(content)}\n`);
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const inside = (root: string, path: string) => { const rel = relative(root, path); return rel === "" || !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);

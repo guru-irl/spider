@@ -47,13 +47,15 @@ export interface RunningIntentSource {
 export interface LaunchReservation { operationId: string }
 export type SupervisorLaunchOutcome = Outcome<HubOperationReadiness> & { launchExit?: LaunchExit };
 export interface LaunchInvocation {
-  intent: HostIntent; mode: "initial" | "reconcile"; reservation: LaunchReservation;
+  intent: HostIntent; mode: "initial" | "reconcile"; reservation: LaunchReservation; pauseGeneration?: number;
   /** Called only after the exact handoff is durable, immediately before spawn. */
   beforeSpawn(): Promise<ExactLaunchAdmission>;
 }
-export type SupervisorLaunch = { intent: HostIntent; mode: "fresh" } |
-  { intent: HostIntent; mode: "reconcile"; reservation: LaunchReservation };
+export type SupervisorLaunch = ({ intent: HostIntent; mode: "fresh" } |
+  { intent: HostIntent; mode: "reconcile"; reservation: LaunchReservation }) & { pauseGeneration?: number };
 export interface SupervisorPorts {
+  paused?(): boolean;
+  pauseGeneration?(): number | null;
   clock: Clock;
   journal: Journal;
   intents: IntentStore;
@@ -122,7 +124,7 @@ export function createDurableLaunchPort(input: {
       if (!current || current.version !== row.version) return result(intent, "launch-intent-stale", pending.operationId);
     }
     const admitted = row;
-    const outcome = await input.invoke({ intent, mode,
+    const outcome = await input.invoke({ intent, mode, ...(request.pauseGeneration === undefined ? {} : { pauseGeneration: request.pauseGeneration }),
       reservation: { operationId: pending.operationId }, async beforeSpawn() {
         if (!await input.authorize(intent)) return "cancelled";
         const next: IntentState = { ...admitted.value, supervision: { ...pending, phase: "invoking" } };
@@ -150,7 +152,7 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
   const trigger = () => { if (started) void reconcile().catch(() => {}); };
   function cancelRetry(id: string): void { retries.get(id)?.cancel(); retries.delete(id); }
   function retryAt(id: string, at: number): void {
-    if (!started || retries.get(id)?.at === at) return;
+    if (!started || ports.paused?.() || retries.get(id)?.at === at) return;
     cancelRetry(id);
     const cancel = ports.clock.later(Math.max(0, at - ports.clock.now()), () => { retries.delete(id); trigger(); });
     retries.set(id, { at, cancel });
@@ -193,6 +195,7 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
     unpublishedWarnings.delete(id);
   }
   async function recordCrash(id: string, current: VersionedIntent, attempt: { check: HostingCheck }, stableSince?: number): Promise<boolean> {
+    if (ports.paused?.()) return false;
     const state = current.value, now = ports.clock.now();
     if (stableSince !== undefined && now < stableSince || state.failures.some(at => at > now)) {
       await suspend(id, current, "Cannot verify the crash history clock"); return false;
@@ -209,14 +212,16 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
     const nextAttemptAt = now + delay;
     attempt.check = "restart";
     await ports.restart?.(state.intent, state.supervision);
+    if (ports.paused?.()) return false;
     attempt.check = "intent-view";
     const updated = await save(id, current, { ...state, failures, supervision: { kind: "idle", nextAttemptAt } });
     if (updated) retryAt(id, nextAttemptAt);
     return updated;
   }
   async function visit(id: string, attempt: { check: HostingCheck; launchResolved: boolean; earlyExit?: LaunchExit }): Promise<void> {
+    const generation = ports.pauseGeneration?.();
     const authoritative = await ports.runningIntents.get(id);
-    if (!authoritative || authoritative.sessionId !== id) return;
+    if (!authoritative || authoritative.sessionId !== id || authoritative.desired === "running" && ports.paused?.()) return;
     attempt.check = "intent-view";
     let current = await ports.intents.get(id);
     if (!current) {
@@ -233,6 +238,7 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
       if (authoritative.epoch > previous.epoch) {
         attempt.check = "inspection";
         const observed = await ports.inspect(id);
+        if (authoritative.desired === "running" && ports.paused?.()) return;
         if (!sameIntent(observed.intent, authoritative) || observed.owner.kind !== "absent" || observed.unfinishedFreeze ||
             observed.diagnostics.some(row => row.severity === "block") || !permitted(observed, id)) return;
         next = { intent: authoritative, failures: [], supervision: { kind: "idle", nextAttemptAt: null } };
@@ -246,6 +252,7 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
     const state = current.value;
     attempt.check = "inspection";
     const observation = await ports.inspect(id);
+    if (state.intent.desired === "running" && ports.paused?.()) return;
     if (!sameAuthority(state.intent, observation.intent)) return;
     if (state.intent.desired === "stopped") {
       attempt.launchResolved = true;
@@ -293,18 +300,21 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
     const check = await ports.inspect(id);
     attempt.check = "running-intent";
     const rechecked = await ports.runningIntents.get(id);
+    if (ports.paused?.() || generation === null || ports.pauseGeneration?.() !== generation) return;
     if (!rechecked || rechecked.suspended !== null || check.intent.suspended !== null || !sameAuthority(state.intent, rechecked) || !sameAuthority(state.intent, check.intent) || check.owner.kind === "uncertain" || request.mode === "fresh" && check.owner.kind !== "absent" ||
         check.unfinishedFreeze || check.diagnostics.some(item => item.severity === "block") || !permitted(check, id)) return;
     attempt.check = "launch";
-    const outcome = await ports.launch(request);
+    const outcome = await ports.launch(generation === undefined ? request : { ...request, pauseGeneration: generation });
+    if (ports.paused?.()) return;
     attempt.check = "intent-view";
     const latest = await ports.intents.get(id);
+    if (ports.paused?.()) return;
     if (!latest || !sameIntent(latest.value.intent, state.intent) || latest.value.supervision.kind !== "launching") return;
     if (request.mode === "reconcile" && outcome.code === 1 && outcome.reason === "adopted-exited" &&
         outcome.operationId === latest.value.supervision.operationId) {
       attempt.check = "inspection";
       const after = await ports.inspect(id), authorityAfter = await ports.runningIntents.get(id);
-      if (after.owner.kind === "absent" && authorityAfter && authorityAfter.suspended === null && after.intent.suspended === null &&
+      if (!ports.paused?.() && after.owner.kind === "absent" && authorityAfter && authorityAfter.suspended === null && after.intent.suspended === null &&
           sameAuthority(latest.value.intent, authorityAfter) && sameAuthority(latest.value.intent, after.intent)) {
         if (await recordCrash(id, latest, attempt) && outcome.launchExit !== undefined) attempt.earlyExit = outcome.launchExit;
       }
@@ -319,7 +329,7 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
       attempt.check = "inspection";
       const after = await ports.inspect(id);
       const authorityAfter = await ports.runningIntents.get(id);
-      if (authorityAfter && authorityAfter.suspended === null && after.intent.suspended === null && sameAuthority(latest.value.intent, authorityAfter) && after.owner.kind === "live" && sameAuthority(latest.value.intent, after.intent) && permitted(after, id) &&
+      if (!ports.paused?.() && authorityAfter && authorityAfter.suspended === null && after.intent.suspended === null && sameAuthority(latest.value.intent, authorityAfter) && after.owner.kind === "live" && sameAuthority(latest.value.intent, after.intent) && permitted(after, id) &&
           !after.unfinishedFreeze && !after.diagnostics.some(item => item.severity === "block")) {
         if (await save(id, latest, { ...latest.value, supervision: { kind: "live", identity: after.owner.identity, stableSince: ports.clock.now() } })) attempt.launchResolved = true;
       }
@@ -335,7 +345,8 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
           for (const id of await ports.runningIntents.list()) {
             const attempt: { check: HostingCheck; launchResolved: boolean; earlyExit?: LaunchExit } = { check: "running-intent", launchResolved: false };
             try { await visit(id, attempt); }
-            catch (error) { await retryWarning(id); await hostingFailure(id, attempt.check, error); continue; }
+            catch (error) { if (!ports.paused?.()) { await retryWarning(id); await hostingFailure(id, attempt.check, error); } continue; }
+            if (ports.paused?.()) continue;
             if (attempt.earlyExit !== undefined) {
               await hostingFailure(id, "launch", { code: "participant-exited-before-readiness", launchExit: attempt.earlyExit }, true);
               continue;

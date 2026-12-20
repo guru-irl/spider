@@ -39,7 +39,7 @@ function snapshot(dir: string) {
     return { name, dev: stat.dev, ino: stat.ino, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
   });
 }
-function guard(clock = false, large = false, noSpace = false): BackupGuard { // Fixture launcher only; this is not an OS write barrier.
+function guard(clock = false, large = false, noSpace = false, inject = ""): BackupGuard { // Fixture launcher only; this is not an OS write barrier.
   return { async run(request) {
     // The fixture clock advances only at backup steps; the real guard owns the wall-clock deadline.
     const clockSetup = `let tick = 0; globalThis.setTimeout = () => 0; process.hrtime.bigint = () => BigInt(tick) * 1000000n;
@@ -48,7 +48,7 @@ D.prototype.backup = function(file, opts) { return backup.call(this, file, { ...
     const largeSetup = `const D = require(process.argv[1]), pragma = D.prototype.pragma, backup = D.prototype.backup;
 D.prototype.pragma = function(sql, opts) { return sql === 'page_count' ? 1000000 : pragma.call(this, sql, opts); };
 D.prototype.backup = function(file, opts) { return backup.call(this, file, { ...opts, progress(info) { return opts.progress({ ...info, totalPages: 1000000 }); } }); };`;
-    const child = spawn(process.execPath, ["-e", (clock ? clockSetup : large ? largeSetup : noSpace ? `{ require('node:fs').statfsSync = () => ({ bavail: 0n, bsize: 1n }); }` : "") + BACKUP_WORKER, sqlite, binding], { stdio: ["pipe", "pipe", "pipe"], env: { HOME: request.output, PATH: "", TMPDIR: request.output } });
+    const child = spawn(process.execPath, ["-e", inject + (clock ? clockSetup : large ? largeSetup : noSpace ? `{ require('node:fs').statfsSync = () => ({ bavail: 0n, bsize: 1n }); }` : "") + BACKUP_WORKER, sqlite, binding], { stdio: ["pipe", "pipe", "pipe"], env: { HOME: request.output, PATH: "", TMPDIR: request.output } });
     let stdout = "", stderr = "";
     child.stdout.on("data", chunk => { stdout += chunk; });
     child.stderr.on("data", chunk => { stderr += chunk; });
@@ -61,7 +61,7 @@ D.prototype.backup = function(file, opts) { return backup.call(this, file, { ...
 }
 
 // Run the embedded worker with real SQLite and a controlled source stat, without a child process.
-function changedIdentityGuard(field: "uid" | "dev" | "ino"): BackupGuard {
+function changedIdentityGuard(field: "uid" | "dev" | "ino" | null): BackupGuard {
   return { run(request) {
     return new Promise((resolve, reject) => {
       let seen = 0;
@@ -70,7 +70,7 @@ function changedIdentityGuard(field: "uid" | "dev" | "ino"): BackupGuard {
           ? JSON.stringify(request) : Reflect.apply(fs.readFileSync, fs, [path, ...args]),
         lstatSync: (path: fs.PathLike, ...args: unknown[]) => {
           const stat = Reflect.apply(fs.lstatSync, fs, [path, ...args]);
-          return path === request.sources[0] && ++seen === 2
+          return path === request.sources[0] && ++seen === 2 && field !== null
             ? Object.defineProperty(Object.create(stat), field, { value: stat[field] + 1n }) : stat;
         },
       };
@@ -83,7 +83,7 @@ function changedIdentityGuard(field: "uid" | "dev" | "ino"): BackupGuard {
       };
       runInNewContext(BACKUP_WORKER, {
         require: (id: string) => id === "node:fs" ? workerFs : id === sqlite ? Database : require(id),
-        process: workerProcess, setTimeout, clearTimeout,
+        process: workerProcess, Buffer, setTimeout, clearTimeout,
       });
     });
   } };
@@ -105,7 +105,73 @@ it("backs up committed WAL rows, not a pending transaction, without touching the
   expect(rows).toEqual([1, 2]);
   expect(snapshot(f.source)).toEqual(before);
 });
-it.each([{ suffixes: [] }, { suffixes: ["-wal"] }, { suffixes: ["-shm"] }])("refuses an idle WAL source with missing sidecars $suffixes before opening", async ({ suffixes }) => {
+// A pre-open refusal would prevent the guard from backing up an idle WAL database.
+it("backs up an idle WAL database from a private copy without creating sidecars", async () => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (42)"); db.close();
+  const before = snapshot(f.source);
+  expect(before.map(entry => entry.name)).toEqual(["store.db"]);
+  expect([...readFileSync(f.file).subarray(18, 20)]).toEqual([2, 2]);
+  const copies = await backupStores([f.file], f.scratch, guard());
+  const copy = new Database(copies.get(f.file)!, { readonly: true });
+  try { expect(copy.prepare("SELECT id FROM items").all()).toEqual([{ id: 42 }]); } finally { copy.close(); }
+  expect(snapshot(f.source)).toEqual(before);
+});
+it.each([
+  ["group-writable source", "file", 0o660], ["other-writable source", "file", 0o602],
+  ["group-writable ancestor", "root", 0o770], ["other-writable ancestor", "root", 0o702],
+] as const)("refuses an idle WAL database with a %s", async (_label, target, mode) => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  chmodSync(f[target], mode);
+  let calls = 0;
+  await expect(backupStores([f.file], f.scratch, { async run() { calls++; return []; } })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(readdirSync(f.source)).toEqual(["store.db"]);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+it("backs up an idle WAL source with unchanged worker identity", async () => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  const before = snapshot(f.source);
+  const copies = await backupStores([f.file], f.scratch, changedIdentityGuard(null));
+  expect(copies.has(f.file)).toBe(true);
+  expect(snapshot(f.source)).toEqual(before);
+});
+it.each(["uid", "dev", "ino"] as const)("refuses an idle WAL source whose %s changes in the worker", async field => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  const before = snapshot(f.source);
+  await expect(backupStores([f.file], f.scratch, changedIdentityGuard(field))).rejects.toThrow();
+  expect(snapshot(f.source)).toEqual(before);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+it("does not create another sidecar if one appears before the worker opens an idle WAL store", async () => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  await expect(backupStores([f.file], f.scratch, { async run(request) {
+    writeFileSync(`${f.file}-wal`, ""); // Simulates a different writer, not a backup-owned file.
+    return guard().run(request);
+  } })).rejects.toThrow();
+  expect(readdirSync(f.source).sort()).toEqual(["store.db", "store.db-wal"]);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+it.each(["content", "sidecar"]) ("holds an idle copy when source %s changes during copying", async change => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  const inject = `{
+    const fs = require('node:fs'), original = fs.copyFileSync;
+    fs.copyFileSync = function(source, target, flags) {
+      original(source, target, flags);
+      fs.appendFileSync(source + ${JSON.stringify(change === "sidecar" ? "-wal" : "")}, 'x');
+    };
+  }`;
+  await expect(backupStores([f.file], f.scratch, guard(false, false, false, inject))).rejects.toThrow();
+  expect(readdirSync(f.scratch)).toEqual([]);
+  if (change === "sidecar") expect(readFileSync(`${f.file}-wal`, "utf8")).toBe("x");
+  else expect(readFileSync(f.file).subarray(-1).toString()).toBe("x");
+});
+it.each([{ suffixes: ["-wal"] }, { suffixes: ["-shm"] }])("refuses an idle WAL source with missing sidecars $suffixes before opening", async ({ suffixes }) => {
   const f = fixture(), db = new Database(f.file);
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1)"); db.close();
   for (const suffix of suffixes) writeFileSync(f.file + suffix, "");
@@ -322,6 +388,18 @@ it("requires source size plus ten percent and a fixed margin at the destination"
   available = margin + (bytes * 11n + 9n) / 10n;
   const copies = await backupStores([f.file], f.scratch, guard());
   expect(copies.has(f.file)).toBe(true);
+});
+
+// A private idle input and the final backup both need destination space.
+it("reserves space for the idle WAL input as well as the backup", async () => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  const bytes = BigInt(lstatSync(f.file).size), margin = 16n * 1024n * 1024n;
+  const spy = vi.spyOn(fs, "statfsSync").mockImplementation((() => ({ bavail: margin + (bytes * 3n) / 2n, bsize: 1n })) as unknown as typeof fs.statfsSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  await expect(backupStores([f.file], f.scratch, guard())).rejects.toThrow("Insufficient backup space");
+  expect(readdirSync(f.scratch)).toEqual([]);
 });
 
 // A worker that ignores the caller's budget, or transfers the whole DB in one step, publishes instead.

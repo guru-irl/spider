@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi as vitest } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
@@ -13,6 +13,23 @@ import { registerAutoReload } from "../auto-reload.js";
 import { boxReloadFiles, publishFile } from "./fixtures/box-reload.js";
 import { boxNativeShim, macNativeShim } from "./fixtures/mac-native-shim";
 
+// The Pi runtime returns before its queued command finishes; await that command, not a timer.
+const reloadSends = new Set<Promise<void>>();
+const vi = { ...vitest, async advanceTimersByTimeAsync(ms: number) {
+  const result = await vitest.advanceTimersByTimeAsync(ms);
+  await Promise.all([...reloadSends]);
+  return result;
+} };
+function trackSends(target: AgentSession) {
+  const send = target.sendUserMessage.bind(target);
+  vitest.spyOn(target, "sendUserMessage").mockImplementation((...args) => {
+    const result = send(...args);
+    reloadSends.add(result);
+    void result.then(() => reloadSends.delete(result), () => reloadSends.delete(result));
+    return result;
+  });
+}
+
 const initial = { sha: "aaaaaaa", dirty: false, builtAt: "2026-01-01T00:00:00.000Z", version: "0.1.0" };
 const updated = { sha: "bbbbbbb", dirty: false, builtAt: "2026-01-02T00:00:00.000Z", version: "0.1.0" };
 const reloadBridge = Symbol.for("spider.test.box-reload");
@@ -23,6 +40,7 @@ let agentDirBeforeTest: string | undefined;
 let agentDirBeforeBox: string | undefined;
 
 beforeEach(() => {
+  mkdirSync(join(paths.globalRoot, "roam"), { recursive: true, mode: 0o700 });
   agentDirBeforeTest = process.env.PI_CODING_AGENT_DIR;
   const parent = join(paths.scratch("worktree", process.cwd()), "auto-reload-pi");
   mkdirSync(parent, { recursive: true });
@@ -39,6 +57,7 @@ afterEach(async () => {
     session.dispose(); session = undefined;
   }
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   delete (globalThis as Record<symbol, unknown>)[Symbol.for("spider.auto-reload.v1")];
   delete (globalThis as Record<symbol, unknown>)[reloadBridge];
@@ -82,6 +101,7 @@ it("runs the registered command through pi and reloads without input or model tu
   ({ session } = await createAgentSession({ cwd: root, agentDir: join(root, "agent"), resourceLoader: loader,
     modelRuntime: models, model: provider.getModel(), settingsManager: settings,
     sessionManager: SessionManager.inMemory(), noTools: "all" }));
+  trackSends(session);
   const ui = { notify: (message: string, type?: string) => notices.push([message, type]),
     getEditorText: () => "", onTerminalInput: () => () => {} } as unknown as ExtensionUIContext;
   const actions = { reload: () => { reloads++; loaded = updated; reloading = session!.reload(); return reloading; } } as ExtensionCommandContextActions;
@@ -143,6 +163,7 @@ it.each(["unchanged", "changed addon"] as const)("reports a box update on A and 
   ({ session } = await createAgentSession({ cwd: root, agentDir: box.agentDir, resourceLoader: loader,
     modelRuntime: models, model: provider.getModel(), settingsManager: settings,
     sessionManager: SessionManager.inMemory(), noTools: "all" }));
+  trackSends(session);
   const ui = { notify(message: string, type?: string) { notices.push({ message, type, runner: session!.extensionRunner }); },
     getEditorText: () => "", onTerminalInput: () => () => {},
   } as unknown as ExtensionUIContext;
@@ -303,6 +324,7 @@ it.each(["Mac preflight keeps the old runner", "Mac stock reload refuses unprove
     expect(loader.getExtensions().errors).toEqual([]);
     ({ session } = await createAgentSession({ cwd: root, agentDir: join(root, "agent"), resourceLoader: loader,
       modelRuntime: models, model: provider.getModel(), settingsManager: settings, sessionManager: SessionManager.inMemory(), noTools: "builtin" }));
+    trackSends(session);
     const actions = { reload: () => { reloading = session!.reload(); return reloading; } } as ExtensionCommandContextActions;
     const ui = { notify: (message: string) => notices.push(message), getEditorText: () => "", onTerminalInput: () => () => {} } as unknown as ExtensionUIContext;
     vi.useFakeTimers();

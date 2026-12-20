@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -118,6 +118,26 @@ function diskFiles(root: string): FileDigest[] {
   }
   walk(root); return manifest(files);
 }
+// Seal the installed package independently from the staged archive. Dependencies
+// remain governed by the staged dependency root, not this package snapshot.
+function installedFiles(root: string): FileDigest[] {
+  const files: FileDigest[] = []; let total = 0, entries = 0;
+  function walk(dir: string, depth: number): void {
+    if (depth > 128) throw new Error();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (++entries > MAX_FILES) throw new Error();
+      if (entry.name === "node_modules") continue;
+      const file = join(dir, entry.name), stat = lstatSync(file);
+      if (stat.isDirectory()) walk(file, depth + 1);
+      else if (stat.isFile()) {
+        total += stat.size; if (total > MAX_BYTES || files.length >= MAX_FILES) throw new Error();
+        const bytes = readBounded(file, stat.size); if (bytes.length !== stat.size) throw new Error();
+        files.push({ path: relative(root, file).split(sep).join("/"), sha256: hash(bytes) });
+      } else if (!stat.isSymbolicLink()) throw new Error();
+    }
+  }
+  walk(root, 0); return manifest(files);
+}
 // Node does not expose ACLs. An ACL may grant access despite these mode checks.
 export function assertNotPlantable(paths: readonly { path: string; kind: "tree" | "node-dir" | "node-file" | "source-file" | "source-dir" }[]): void {
   if (typeof process.getuid !== "function") throw new Error();
@@ -162,6 +182,65 @@ export function assertNotPlantable(paths: readonly { path: string; kind: "tree" 
     walk(root, 0);
   }
 }
+const loadGuard = String.raw`
+const fs=require('node:fs'), path=require('node:path'), moduleLoader=require('node:module');
+const {createHash}=require('node:crypto'), {fileURLToPath}=require('node:url');
+const config=JSON.parse(fs.readFileSync(process.env.SPIDER_PREFLIGHT_GUARD,'utf8'));
+delete process.env.SPIDER_PREFLIGHT_GUARD; delete process.env.NODE_OPTIONS;
+const records=new Map(), mismatch=Symbol('deps-digest'); let refused=false;
+const expected=config.expected && new Map(config.expected.map(x=>[path.join(config.deps,x.path),x]));
+const fixed=new Map(config.fixed.map(x=>[x.path,x]));
+function verify(file) {
+  try {
+    const real=fs.realpathSync(file);
+    if (real!==file) throw mismatch;
+    const fixedRecord=fixed.get(real), dependency=real.startsWith(config.deps+path.sep);
+    const record=fixedRecord || (dependency && expected && expected.get(real));
+    if (!fixedRecord && (!dependency || expected && !record)) throw mismatch;
+    const fd=fs.openSync(real,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    let bytes;
+    try {
+      const a=fs.fstatSync(fd); if (!a.isFile() || a.size>268435456) throw mismatch;
+      bytes=Buffer.alloc(a.size); for (let n=0;n<bytes.length;) { const k=fs.readSync(fd,bytes,n,bytes.length-n,null); if(!k) throw mismatch; n+=k; }
+      const b=fs.fstatSync(fd); if(a.size!==b.size || a.mtimeMs!==b.mtimeMs || a.ctimeMs!==b.ctimeMs) throw mismatch;
+    } finally { fs.closeSync(fd); }
+    const digest=createHash('sha256').update(bytes).digest('hex');
+    if (record && (record.sha256!==digest || record.size!==undefined && record.size!==bytes.length)) throw mismatch;
+    if (dependency && !fixedRecord) {
+      const row={path:path.relative(config.deps,real).split(path.sep).join('/'),sha256:digest,size:bytes.length};
+      const previous=records.get(row.path);
+      if (previous && JSON.stringify(previous)!==JSON.stringify(row)) throw mismatch;
+      records.set(row.path,row);
+    }
+  } catch { refused=true; throw mismatch; }
+}
+const load=moduleLoader._load;
+moduleLoader._load=function(request,parent,isMain) {
+  const resolved=moduleLoader._resolveFilename(request,parent,isMain);
+  if (!moduleLoader.isBuiltin(resolved)) verify(resolved);
+  return load.apply(this,arguments);
+};
+moduleLoader.registerHooks({
+  resolve(specifier,context,next) {
+    const result=next(specifier,context);
+    if(result.url.startsWith('file:')) verify(fileURLToPath(result.url));
+    else if(!result.url.startsWith('node:')) { refused=true; throw mismatch; }
+    return result;
+  },
+  load(url,context,next) {
+    if(url.startsWith('file:')) verify(fileURLToPath(url));
+    else if(!url.startsWith('node:')) { refused=true; throw mismatch; }
+    return next(url,context);
+  },
+});
+delete require.cache[__filename];
+process.on('exit',()=>{
+  try { fs.writeFileSync(config.result,JSON.stringify({refused,records:[...records.values()]}),{mode:0o600,flag:'wx'}); }
+  catch { process.exitCode=1; }
+  if(refused) process.exitCode=1;
+});
+`;
+
 const nativeProbe = String.raw`
 const {createRequire}=require('node:module'), fs=require('node:fs'), path=require('node:path'), {createHash}=require('node:crypto');
 const r=createRequire(process.argv[1]+'/package.json'), root=fs.realpathSync(process.argv[2]);
@@ -207,6 +286,35 @@ function verifyRecorded(p) {
   if (expected && !expected.some(file=>path.join(root,file.path)===fs.realpathSync(p))) throw mismatch;
 }
 const loaded=[], jsLoaded=new Map(), moduleLoader=require('node:module'), loadNative=moduleLoader._extensions['.node'], loadJs=moduleLoader._extensions['.js'];
+const loadModule=moduleLoader._load, {fileURLToPath}=require('node:url');
+let refused=false;
+function verifyLoad(resolved) {
+  if (!expected) return;
+  try {
+    verifyRecorded(resolved);
+    const record=expected.find(file=>path.join(root,file.path)===fs.realpathSync(resolved));
+    const bytes=read(resolved);
+    if (!record || bytes.length!==record.size || createHash('sha256').update(bytes).digest('hex')!==record.sha256) throw mismatch;
+  } catch { refused=true; throw mismatch; }
+}
+moduleLoader._load=function(request,parent,isMain) {
+  const resolved=moduleLoader._resolveFilename(request,parent,isMain);
+  if (!moduleLoader.isBuiltin(resolved)) verifyLoad(resolved);
+  return loadModule.apply(this,arguments);
+};
+if (expected) moduleLoader.registerHooks({
+  resolve(specifier,context,next) {
+    const result=next(specifier,context);
+    if (result.url.startsWith('file:')) verifyLoad(fileURLToPath(result.url));
+    else if (!result.url.startsWith('node:')) { refused=true; throw mismatch; }
+    return result;
+  },
+  load(url,context,next) {
+    if (url.startsWith('file:')) verifyLoad(fileURLToPath(url));
+    else if (!url.startsWith('node:')) { refused=true; throw mismatch; }
+    return next(url,context);
+  },
+});
 moduleLoader._extensions['.js']=(mod,file)=>{
   const before=evidence(file), previous=jsLoaded.get(before.path);
   if (previous && JSON.stringify(previous)!==JSON.stringify(before)) throw expected?mismatch:0;
@@ -246,7 +354,9 @@ try {
     if (row.size!==current.size || row.sha256!==current.sha256 || prior && (prior.size!==row.size || prior.sha256!==row.sha256)) throw expected?mismatch:0;
     if (!prior) byPath.set(row.path,row);
   }
-  process.stdout.write(JSON.stringify([...byPath.values()]));
+  const result=JSON.stringify([...byPath.values()]);
+  // Publish only after queued imports and timers have drained.
+  process.once('beforeExit',()=>{ if (refused) { process.stdout.write('deps-digest'); process.exitCode=1; } else process.stdout.write(result); });
 } catch (error) { process.stdout.write(error===mismatch?'deps-digest':'vector'); process.exitCode=1; }
 finally { db.close(); }
 `;
@@ -297,7 +407,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     } catch { return false; }
   };
   if (!dependenciesUnchanged()) return fail("deps-digest");
-  let active: string, activePackage: string, activeHash: string;
+  let active: string, activePackage: string, activeHash: string, activeFiles: FileDigest[];
   try {
     if (!isAbsolute(input.activeCli)) throw new Error();
     active = realpathSync(input.activeCli);
@@ -310,8 +420,11 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       dir = parent;
     }
     activePackage = dir;
+    activeFiles = installedFiles(activePackage);
+    if (!activeFiles.some(file => join(activePackage, file.path) === active && file.sha256 === activeHash)) throw new Error();
   } catch { return fail("cli"); }
   const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(stage)); } catch { return false; } };
+  const installedUnchanged = () => { try { return JSON.stringify(activeFiles) === JSON.stringify(installedFiles(activePackage)); } catch { return false; } };
   const beforeChild = (): LaunchCheck | undefined => {
     try {
       const paths: { path: string; kind: "tree" | "node-dir" | "node-file" }[] = [
@@ -336,6 +449,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     if (!unchanged()) return fail("stage-digest");
     try { if (hash(readBounded(active, MAX_BYTES)) !== activeHash) return fail("cli"); }
     catch { return fail("cli"); }
+    if (!installedUnchanged()) return fail("deps-digest");
     return undefined;
   };
   // Node's permission model can add flags back to NODE_OPTIONS during spawn.
@@ -344,12 +458,36 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
   try { home = mkdtempSync(join(tmpdir(), "spider-launch-")); } catch { return fail("runtime"); }
   try {
     const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
-    // Node propagates NODE_V8_COVERAGE even with a supplied environment unless it is explicitly unset.
-    const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1", NODE_V8_COVERAGE: undefined };
+    const preload = join(home, "guard.cjs");
+    writeFileSync(preload, loadGuard, { mode: 0o600, flag: "wx" });
+    const fixed = [{ path: active, sha256: activeHash }, ...files.map(file => ({ path: join(stage, file.path), sha256: file.sha256 }))];
+    const installed = activeFiles.map(file => ({ path: join(activePackage, file.path), sha256: file.sha256 }));
+    const discovered = new Map<string, DependencyDigest>();
+    let childNumber = 0;
     const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
     const run = (args: string[], stdin?: string, silent = false) => {
       const refusal = beforeChild(); if (refusal) return { refusal };
+      const id = childNumber++, config = join(home, `guard-${id}.json`), output = join(home, `guard-${id}.result`);
+      // Staged records take precedence if the installed and staged trees overlap.
+      const allowed = args[0] === active ? [...installed, ...fixed] : fixed;
+      writeFileSync(config, JSON.stringify({ deps, fixed: allowed, expected: expectedDeps ?? null, result: output }), { mode: 0o600, flag: "wx" });
+      // This is our fixed preload, not an inherited Node startup hook. It removes
+      // these two variables before the requested program starts.
+      const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1", NODE_V8_COVERAGE: undefined,
+        NODE_OPTIONS: `--require=${JSON.stringify(preload)}`, SPIDER_PREFLIGHT_GUARD: config };
       const result = spawnSync(node, args, { cwd: home, env, input: stdin, encoding: "utf8", stdio: silent ? "ignore" : "pipe", timeout: 5000, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
+      try {
+        const report = JSON.parse(readBounded(output, MAX_BYTES).toString("utf8")) as { refused: boolean; records: DependencyDigest[] };
+        if (typeof report.refused !== "boolean" || !Array.isArray(report.records) || report.refused) return { refusal: fail("deps-digest") };
+        if (report.records.length) for (const row of dependencyManifest(report.records)) {
+          const previous = discovered.get(row.path);
+          if (previous && (previous.sha256 !== row.sha256 || previous.size !== row.size)) return { refusal: fail("deps-digest") };
+          discovered.set(row.path, row);
+        }
+      } catch {
+        // A child that was killed or failed to start cannot publish a report.
+        if (!failed(result)) return { refusal: fail("deps-digest") };
+      }
       return { result };
     };
     const runtimeRun = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node]))"]);
@@ -366,15 +504,25 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       if (helpRun.refusal) return helpRun.refusal;
       if (failed(helpRun.result!)) return fail("cli");
       if (!unchanged()) return fail("stage-digest");
+      if (!installedUnchanged()) return fail("deps-digest");
     }
     const nativeRun = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null));
     if (nativeRun.refusal) return nativeRun.refusal;
     const native = nativeRun.result!;
     if (failed(native)) return fail(native.stdout === "deps-digest" ? "deps-digest" : native.stdout === "vector" ? "vector" : "native");
     let evidence: DependencyDigest[];
-    try { evidence = dependencyManifest(JSON.parse(native.stdout)); } catch { return fail("native"); }
+    try {
+      const nativeEvidence = dependencyManifest(JSON.parse(native.stdout));
+      for (const row of nativeEvidence) {
+        const previous = discovered.get(row.path);
+        if (previous && (previous.sha256 !== row.sha256 || previous.size !== row.size)) throw new Error();
+        discovered.set(row.path, row);
+      }
+      evidence = dependencyManifest([...discovered.values()]);
+    } catch { return fail("native"); }
     if (expectedDeps && JSON.stringify(expectedDeps) !== JSON.stringify(evidence)) return fail("deps-digest");
     if (!unchanged()) return fail("stage-digest");
+    if (!installedUnchanged()) return fail("deps-digest");
     return { ok: true, files, deps: evidence };
   } catch { return fail("runtime"); }
   finally { rmSync(home, { recursive: true, force: true }); }

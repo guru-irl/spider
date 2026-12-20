@@ -10,6 +10,7 @@ import { parseV0AgentReply, parseV0AgentRequest, parseV0RelayAgentRequest, V0_IN
 import { readPeerRevocation } from "./revocation";
 import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-catalog";
 import { requestV0Services, runV0Service, type V0PlacementControlServices } from "./relocate/service";
+import { startMaintenanceHub } from "./maintenance-hub";
 import { startV0Hub, runV0Agent, V0HubLockRefusal, recoverMacHomeWithoutHub } from "./relocate/runtime";
 import type { V0Result } from "./relocate/types";
 import { corePinDiagnostics, corePinDiagnosticText } from "./core-pin-diagnostics";
@@ -67,6 +68,10 @@ const HELP = `Usage: spider <command>
   spider roam setup [--hc <absolute path>] [--json]
   spider roam status [--json]
   spider roam sync [machine]
+  spider roam preflight --request <file>
+  spider roam maintenance pause|resume --run <uuid> --record <file>
+  spider roam maintenance status --run <uuid>
+  spider roam fleet start|status|resume --run-dir <dir> [--spec <file> | --receipt <file>]
   spider roam enable|disable
   spider roam doctor [machine]
   spider roam enroll <alias> --node <path> --hc <path> --box-root <path>
@@ -251,6 +256,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     io.out(HELP);
     return 0;
   }
+  if (argv[0] === "roam" && argv[1] === "preflight") return (await import("./preflight")).runPreflight(argv.slice(2), io);
+  if (argv[0] === "roam" && argv[1] === "maintenance") return (await import("./maintenance-cli")).runMaintenance(root, argv.slice(2), io);
+  if (argv[0] === "roam" && argv[1] === "fleet") return (await import("./fleet-cli")).runFleet(argv.slice(2), io);
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
     const use = "Use spider roam setup [--hc <absolute path>] [--json].\n";
@@ -356,7 +364,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   }
   if (argv[0] === "roam" && argv[1] === "hub-v0") {
     if(argv.length!==2){io.err("Use spider roam hub-v0.\n");return 2;}
-    try{await runV0Service(()=> (options?.v0?.hub ?? startV0Hub)(root));return 0;}
+    try{await runV0Service(()=>startMaintenanceHub(root, () => (options?.v0?.hub ?? startV0Hub)(root)));return 0;}
     catch(error){io.err(error instanceof V0HubLockRefusal ? `${error.message}\n` : "The v0 hub could not start. Check the local roaming configuration.\n");return 1;}
   }
   if (argv[0] === "roam" && ["relocate", "set-home"].includes(argv[1])) {
@@ -669,13 +677,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   }
   if (argv[0] === "roam" && argv[1] === "hub" && argv.length === 2) {
     try {
-      const hub = await startProductionHub(root, { moveFactory: options?.moveFactory, placementFactory: options?.placementFactory });
-      try {
-        await new Promise<void>(done => {
-          const stop = () => { process.off("SIGINT", stop); process.off("SIGTERM", stop); done(); };
-          process.once("SIGINT", stop); process.once("SIGTERM", stop);
-        });
-      } finally { await hub.stop(); }
+      await runV0Service(() => startMaintenanceHub(root, () => startProductionHub(root, {
+        moveFactory: options?.moveFactory, placementFactory: options?.placementFactory,
+      })));
       return 0;
     } catch { io.err("Cannot start the roaming hub. Run spider roam doctor.\n"); return 1; }
   }

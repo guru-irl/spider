@@ -1,4 +1,5 @@
 import { withPeerPolicy } from "../local-identity";
+import { readPause, readPauseGeneration } from "../maintenance";
 import { assertDispatch, dispatchPeers } from "../peer-policy";
 import { createLinkDispatcher } from "./intercom";
 import { isDeepStrictEqual } from "node:util";
@@ -521,7 +522,9 @@ async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Pr
 export async function startV0Supervisor(root: string, overrides: V0RuntimeOverrides = {}): Promise<{stop():Promise<void>}> {
   const runtime=createV0Runtime(root,overrides);
   try {
-    const supervisor = createHomeSupervisor({ ...runtime.adapters.supervisor, catalog: runtime.options.globalDb });
+    const ports = { ...runtime.adapters.supervisor, catalog: runtime.options.globalDb, paused: () => readPause(root) !== null,
+      pauseGeneration: () => readPauseGeneration(root) };
+    const supervisor = createHomeSupervisor(ports);
     supervisor.start();
     let stopping:Promise<void>|undefined;
     return {stop(){return stopping ??= (async()=>{try{await supervisor.stop();}finally{await runtime.close();}})();}};

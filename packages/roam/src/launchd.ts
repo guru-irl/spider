@@ -126,7 +126,7 @@ function managedDefinition(file: string, root: string, label: string, ignoreUnre
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024 || typeof process.getuid === "function" && stat.uid !== process.getuid())
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024 || (stat.mode & 0o022) !== 0 || typeof process.getuid === "function" && stat.uid !== process.getuid())
       throw new Error("Unsafe service definition");
     const text = readFileSync(fd, "utf8");
     const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1];
@@ -139,6 +139,23 @@ function managedDefinition(file: string, root: string, label: string, ignoreUnre
     }
     return { text, device: stat.dev, inode: stat.ino };
   } finally { closeSync(fd); }
+}
+function maintenanceDefinition(value: ManagedDefinition | null): ManagedDefinition | null {
+  if (!value) return null;
+  const allowed = new Set(["Label", "ProgramArguments", "RunAtLoad", "KeepAlive", "WorkingDirectory", "EnvironmentVariables", "SPIDER_GLOBAL_ROOT", "SPIDER_ROAM_PI", "SPIDER_ROAM_HC", "HC_SESSION", "HC_SOCKET", "PATH", "StandardOutPath", "StandardErrorPath", "Umask"]);
+  const keys = [...value.text.matchAll(/<key\s*>([^<]*)<\/key\s*>/g)].map(match => match[1]);
+  if (/<!ENTITY/i.test(value.text) || keys.length !== [...value.text.matchAll(/<key(?:\s|>)/g)].length || new Set(keys).size !== keys.length || keys.some(key => !allowed.has(key))) throw new Error("Unsafe service definition");
+  return value;
+}
+export function hubServiceDefinition(globalRoot: string, plistDir: string, mode?: "v0"): ManagedDefinition | null {
+  const root = absolute(globalRoot), label = hubServiceLabel(root, mode), file = hubServiceFile(root, plistDir, mode);
+  assertTestConfigPath(file);
+  return maintenanceDefinition(managedDefinition(file, root, label));
+}
+export function legacyHubServiceDefinition(globalRoot: string, plistDir: string): ManagedDefinition | null {
+  const root = absolute(globalRoot), file = join(absolute(plistDir), `${LABEL}.plist`);
+  assertTestConfigPath(file);
+  return maintenanceDefinition(managedDefinition(file, root, LABEL));
 }
 function unchanged(before: ManagedDefinition | null, after: ManagedDefinition | null): boolean {
   return before === null ? after === null : after !== null && before.text === after.text && before.device === after.device && before.inode === after.inode;

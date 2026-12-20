@@ -91,7 +91,8 @@ class MetadataLine {
 }
 
 type Pin = {session:string;leaf:string;bytes:number;sha256:string;terminalPid:number;terminalBirth:string;executable:string};
-type PinnedRoster = {boot:string;bySession:Map<string,Pin>};
+type BrokerOwner = {session:string;pid:number;birth:string};
+type PinnedRoster = {boot:string;bySession:Map<string,Pin>;brokers:BrokerOwner[]};
 function transcript(file:string, prior?:Pin):Transcript {
   if (!isAbsolute(file) || resolve(file) !== file || realpathSync(file) !== file) invalid();
   const fd = openSync(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -156,7 +157,16 @@ function transcript(file:string, prior?:Pin):Transcript {
 export function readSelection(file:string):Selection { return transcript(file).selection; }
 
 export type TurnObservation = {session:string;state:"idle"|"busy"|"unknown"|"stopped";ageMs:number|null;seq:number|null;since:number|null;renewedAt:number|null;observedAt:number;boot:string;owner:{pid:number;birth:string}};
-export type CapturedRoster = Roster & {turns:readonly TurnObservation[]};
+export type CensusStrictness = 'compatible'|'migration';
+export type CapturedRoster = Roster & {turns:readonly TurnObservation[];strictness:CensusStrictness};
+export type QuietResult = {strictness:CensusStrictness;writers:Artifact};
+export type CensusResult = {homes:Home[];writers:Artifact;unknown:number;turns:readonly TurnObservation[];busy:Roster['busy'];strictness:CensusStrictness;valid:boolean};
+function checkStrictness(strict:CensusStrictness):void {
+  if (strict !== 'compatible' && strict !== 'migration') invalid();
+}
+export function requireMigrationQuiet(result:CensusResult):void {
+  if (result.strictness !== 'migration' || !result.valid || result.unknown !== 0 || result.homes.some(home => home.owner !== null) || result.busy.length || result.turns.some(turn => turn.state !== 'stopped')) throw Error('migration-quiet-required');
+}
 type ActionLocation = {run:string;action:Digest;slot:string};
 type RosterSources = {external:ActionLocation;writers:ActionLocation};
 function turnReading(session:Session, turn:import("@spider/herdr/sessions/presence").PresenceMetadata["turn"], now:number):TurnObservation {
@@ -198,9 +208,9 @@ function buildLabel(build:NonNullable<import("@spider/herdr/sessions/presence").
   return `${build.sha}@${build.builtAt} v${build.version}`;
 }
 
-function pins(site:Site, saved:Roster, at:ActionLocation):PinnedRoster {
-  const value = strictFleetJson(readArtifact(site,at,saved.writers)) as {version?:unknown;boot?:unknown;sessions?:unknown};
-  if (!value || value.version !== 1 || typeof value.boot !== "string" || !value.boot || !Array.isArray(value.sessions) || saved.sessions.some(session => session.boot !== value.boot)) invalid();
+function pins(site:Site, saved:Roster, at:ActionLocation, strict:CensusStrictness):PinnedRoster {
+  const value = strictFleetJson(readArtifact(site,at,saved.writers)) as {version?:unknown;strictness?:unknown;boot?:unknown;sessions?:unknown;brokers?:unknown};
+  if (!value || value.version !== 1 || value.strictness !== 'compatible' && value.strictness !== 'migration' || strict === 'migration' && value.strictness !== 'migration' || typeof value.boot !== "string" || !value.boot || !Array.isArray(value.sessions) || saved.sessions.some(session => session.boot !== value.boot)) invalid();
   const result = new Map<string,Pin>();
   for (const raw of value.sessions) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid();
@@ -211,17 +221,27 @@ function pins(site:Site, saved:Roster, at:ActionLocation):PinnedRoster {
     result.set(pin.session,pin);
   }
   if (result.size !== saved.sessions.length) invalid();
-  return {boot:value.boot,bySession:result};
+  const brokers:BrokerOwner[] = [];
+  if (value.brokers !== undefined) {
+    if (!Array.isArray(value.brokers)) invalid();
+    for (const raw of value.brokers) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid();
+      const broker = raw as BrokerOwner;
+      if (Object.keys(raw).sort().join(',') !== 'birth,pid,session' || !result.has(broker.session) || !Number.isSafeInteger(broker.pid) || broker.pid <= 0 || typeof broker.birth !== 'string' || !broker.birth || brokers.some(item => item.pid === broker.pid && item.birth === broker.birth)) invalid();
+      brokers.push(broker);
+    }
+  }
+  return {boot:value.boot,bySession:result,brokers};
 }
 function validDetail(detail:ActivityDetail,snapshot:ProcessSnapshot,known:(session:string)=>boolean):boolean {
   return known(detail.session) && Number.isSafeInteger(detail.ageMs) && detail.ageMs >= 0 &&
     (detail.kind === "child" ? Number.isSafeInteger(detail.pid) && detail.pid > 0 && !!detail.birth : detail.kind === "write" && /^[A-Za-z0-9_-]{1,128}$/.test(detail.id)) &&
     snapshot.busy.some(activity => activity.session === detail.session && activity.kind === detail.kind && activity.ageMs === detail.ageMs);
 }
-async function collect(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, previous?:{roster:Roster;pins:PinnedRoster}, observed?:ProcessSnapshot, controller?:string|null):Promise<CapturedRoster> {
+async function collect(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, strict:CensusStrictness, previous?:{roster:Roster;pins:PinnedRoster}, observed?:ProcessSnapshot, controller?:string|null):Promise<CapturedRoster> {
   readArtifact(site,from,external);
   const snapshot = observed ?? await observeProcesses(site);
-  if (!snapshot.boot || previous && snapshot.boot !== previous.pins.boot || !Number.isSafeInteger(snapshot.uid) || snapshot.uid < 0 || snapshot.unknown !== 0 || !snapshot.jobs.every(validJob)) invalid();
+  if (!snapshot.boot || previous && snapshot.boot !== previous.pins.boot || !Number.isSafeInteger(snapshot.uid) || snapshot.uid < 0 || !Number.isSafeInteger(snapshot.unknown) || snapshot.unknown < 0 || strict === 'migration' && snapshot.unknown !== 0 || !snapshot.jobs.every(validJob) || snapshot.rosterProblems?.some(problem => !previous || previous.roster.sessions.some(session => session.home.sessionId === problem.session))) invalid();
   const sessions:Session[] = [], busy:Roster["busy"][number][] = [], turns:TurnObservation[] = [], evidence:Record<string,unknown>[] = [], seen = new Set<string>();
   for (const row of snapshot.rows) {
     const {presence,lock,process:owner,terminal,home} = row;
@@ -263,40 +283,60 @@ async function collect(site:Site, external:Artifact, from:ActionLocation, at:Act
   for (const detail of snapshot.details) if (!validDetail(detail,snapshot,session => seen.has(session))) invalid();
   for (const auxiliary of snapshot.auxiliaries) if (!Number.isSafeInteger(auxiliary.pid) || auxiliary.pid <= 0 || !auxiliary.birth || auxiliary.uid !== snapshot.uid || !["broker","supervisor"].includes(auxiliary.kind)) invalid();
   for (const holder of snapshot.holders) if (!Number.isSafeInteger(holder.pid) || holder.pid <= 0 || !holder.birth || !isAbsolute(holder.path) || resolve(holder.path) !== holder.path) invalid();
-  const writers = writeArtifact(site,at,"writers",{version:1,boot:snapshot.boot,sessions:evidence,busy,turns,details:snapshot.details,auxiliaries:snapshot.auxiliaries,holders:snapshot.holders});
-  return {sessions,jobs:snapshot.jobs,external,writers,busy,turns};
+  const brokers = snapshot.details.flatMap(detail => detail.kind === 'child' && snapshot.auxiliaries.some(item => item.kind === 'broker' && item.pid === detail.pid && item.birth === detail.birth) ? [{session:detail.session,pid:detail.pid,birth:detail.birth}] : []);
+  const writers = writeArtifact(site,at,"writers",{version:1,strictness:strict,unknown:snapshot.unknown,unknownWriters:snapshot.unknownWriters ?? [],boot:snapshot.boot,sessions:evidence,busy,turns,details:snapshot.details,auxiliaries:snapshot.auxiliaries,holders:snapshot.holders,brokers});
+  return {sessions,jobs:snapshot.jobs,external,writers,busy,turns,strictness:strict};
 }
 
-export async function captureRoster(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, controller:string|null):Promise<CapturedRoster> {
+export async function captureRoster(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, controller:string|null, strict:CensusStrictness):Promise<CapturedRoster> {
+  checkStrictness(strict);
   if (site.role === "hub" ? typeof controller !== "string" || !controller : controller !== null) invalid();
-  return collect(site,external,from,at,undefined,undefined,controller);
+  return collect(site,external,from,at,strict,undefined,undefined,controller);
 }
 
-export async function assertQuiet(site:Site, saved:Roster, from:RosterSources, at:ActionLocation):Promise<void> {
+export async function assertQuiet(site:Site, saved:Roster, from:RosterSources, at:ActionLocation, strict:CensusStrictness):Promise<QuietResult> {
+  checkStrictness(strict);
   try {
-    for (const session of saved.sessions) parseSession(session);
-    const current = await collect(site,saved.external,from.external,at,{roster:saved,pins:pins(site,saved,from.writers)});
-    if (current.busy.length || current.turns.some(turn => turn.state !== "idle" || !turn.renewedAt)) throw Error("busy");
-    writeArtifact(site,at,"quiet",{version:1,quiet:true,writers:current.writers.sha256});
+    let writers:Artifact;
+    if (strict === 'compatible') {
+      const current = await census(site,saved,from,at,strict);
+      if (!current.valid || current.homes.some(home => home.owner !== null) || current.turns.some(turn => turn.state !== 'stopped')) throw Error('busy');
+      writers = current.writers;
+    } else {
+      for (const session of saved.sessions) parseSession(session);
+      const current = await collect(site,saved.external,from.external,at,strict,{roster:saved,pins:pins(site,saved,from.writers,strict)});
+      if (current.busy.length || current.turns.some(turn => turn.state !== "idle" || !turn.renewedAt)) throw Error("busy");
+      writers = current.writers;
+    }
+    writeArtifact(site,at,"quiet",{version:1,strictness:strict,quiet:true,writers:writers.sha256});
+    return {strictness:strict,writers};
   } catch {
-    writeArtifact(site,at,"quiet",{version:1,quiet:false});
+    writeArtifact(site,at,"quiet",{version:1,strictness:strict,quiet:false});
     throw Error("not-quiet");
   }
 }
 
-export async function census(site:Site, saved:Roster, from:RosterSources, at:ActionLocation):Promise<{homes:Home[];writers:Artifact;unknown:number;turns:readonly TurnObservation[];busy:Roster["busy"]}> {
+export async function census(site:Site, saved:Roster, from:RosterSources, at:ActionLocation, strict:CensusStrictness):Promise<CensusResult> {
+  checkStrictness(strict);
   const sessions = saved.sessions.map(parseSession);
   try {
-    const prior = pins(site,saved,from.writers), snapshot = await observeProcesses(site,sessions);
+    const prior = pins(site,saved,from.writers,strict), snapshot = await observeProcesses(site,sessions);
     if (snapshot.boot !== prior.boot || !Number.isSafeInteger(snapshot.unknown) || snapshot.unknown < 0 || !Array.isArray(snapshot.absent) || !Array.isArray(snapshot.busy) || !Array.isArray(snapshot.details) || !Array.isArray(snapshot.auxiliaries) || !Array.isArray(snapshot.holders)) invalid();
     const wanted = new Map(sessions.map(session => [session.home.sessionId,session]));
-    if (wanted.size !== sessions.length) invalid();
+    if (wanted.size !== sessions.length || snapshot.rosterProblems?.some(problem => problem.session && wanted.has(problem.session))) invalid();
     const found = new Map<string,typeof snapshot.rows[number]>();
     let unknown = snapshot.unknown;
+    const unknownSessions:string[] = [], extraWriters:{kind:string;session?:string;pid:number;birth:string}[] = [];
     if (!unknown && !snapshot.rows.length && snapshot.auxiliaries.some(item => item.kind === "broker")) unknown++;
     for (const row of snapshot.rows) {
       const id = row.presence.sessionId;
-      if (!id || !wanted.has(id) || found.has(id)) { unknown++; continue; }
+      if (!id || !wanted.has(id) || found.has(id)) {
+        if (strict === 'compatible' && id && wanted.has(id)) invalid();
+        unknown++;
+        if (id) unknownSessions.push(id);
+        extraWriters.push({kind:'presence',...(id ? {session:id} : {}),pid:row.presence.pid,birth:row.presence.startIdentity});
+        continue;
+      }
       found.set(id,row);
     }
     const live = sessions.filter(session => found.has(session.home.sessionId));
@@ -314,10 +354,10 @@ export async function census(site:Site, saved:Roster, from:RosterSources, at:Act
       candidates.push({session:session.home.sessionId,leaf:drained.leaf,bytes:drained.bytes,sha256:drained.sha256});
       homes.push({...session.home,owner:null});
     }
-    for (const activity of snapshot.busy) if (!wanted.has(activity.session) || !["child","write"].includes(activity.kind) || !Number.isSafeInteger(activity.ageMs) || activity.ageMs < 0) invalid();
-    for (const detail of snapshot.details) if (!validDetail(detail,snapshot,session => wanted.has(session))) invalid();
+    for (const activity of snapshot.busy) if (strict === 'migration' && !wanted.has(activity.session) || !["child","write"].includes(activity.kind) || !Number.isSafeInteger(activity.ageMs) || activity.ageMs < 0) invalid();
+    for (const detail of snapshot.details) if (!validDetail(detail,snapshot,session => strict === 'compatible' || wanted.has(session))) invalid();
     const filtered = {...snapshot,rows:live.map(session => found.get(session.home.sessionId)!),busy:snapshot.busy.filter(activity => found.has(activity.session)),details:snapshot.details.filter(detail => found.has(detail.session)),unknown:0};
-    const current = await collect(site,saved.external,from.external,at,{roster:{...saved,sessions:live},pins:prior},filtered);
+    const current = await collect(site,saved.external,from.external,at,strict,{roster:{...saved,sessions:live},pins:prior},filtered);
     const turns = sessions.map(session => {
       const currentTurn = current.turns.find(turn => turn.session === session.home.sessionId);
       if (currentTurn) return currentTurn;
@@ -325,12 +365,14 @@ export async function census(site:Site, saved:Roster, from:RosterSources, at:Act
       return homes.find(home => home.sessionId === session.home.sessionId)?.owner === null ? {...reading,state:"stopped" as const} : reading;
     });
     unknown += turns.filter(turn => turn.state === "unknown" && found.has(turn.session)).length;
-    const busy = [...current.busy,...snapshot.busy.filter(activity => !found.has(activity.session))];
-    const final = unknown || busy.length ? [] : candidates;
-    const writers = writeArtifact(site,at,"census",{version:1,unknown,homes,turns,busy,details:snapshot.details,auxiliaries:snapshot.auxiliaries,holders:snapshot.holders,final,writers:current.writers});
-    return {homes,writers,unknown,turns,busy};
+    const busy = [...current.busy,...snapshot.busy.filter(activity => !found.has(activity.session) && wanted.has(activity.session))];
+    const tiedBrokers = prior.brokers.filter(broker => homes.some(home => home.sessionId === broker.session && home.owner === null) && snapshot.auxiliaries.some(item => item.kind === 'broker' && item.pid === broker.pid && item.birth === broker.birth));
+    const valid = tiedBrokers.length === 0;
+    const final = (strict === 'migration' ? !!unknown || !!busy.length : !valid || homes.some(home => home.owner !== null)) ? [] : candidates;
+    const writers = writeArtifact(site,at,"census",{version:1,strictness:strict,unknown,unknownSessions,unknownWriters:[...(snapshot.unknownWriters ?? []),...extraWriters],homes,turns,busy,details:snapshot.details,auxiliaries:snapshot.auxiliaries,holders:snapshot.holders,tiedBrokers,final,writers:current.writers});
+    return {homes,writers,unknown,turns,busy,strictness:strict,valid};
   } catch {
-    return {homes:sessions.map(session => session.home),writers:writeArtifact(site,at,"unknown",{version:1,unknown:true}),unknown:1,
+    return {homes:sessions.map(session => session.home),writers:writeArtifact(site,at,"unknown",{version:1,strictness:strict,unknown:true}),unknown:1,strictness:strict,valid:false,
       turns:sessions.map(session => turnReading(session,undefined,Date.now())),busy:[]};
   }
 }

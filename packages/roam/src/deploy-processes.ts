@@ -150,7 +150,8 @@ export async function readDatabaseHolders(uid:number,files:readonly string[],roo
   }
   return first.map(item => ({...item,birth:births.get(item.pid)!}));
 }
-export type ProcessSnapshot = {boot:string;uid:number;rows:readonly RosterProcess[];jobs:readonly Job[];busy:readonly {session:string;kind:"child"|"write";ageMs:number}[];details:readonly ActivityDetail[];auxiliaries:readonly ProcessCandidate[];holders:readonly DatabaseHolder[];unknown:number;absent:readonly {pid:number;birth:string}[]};
+export type UnknownWriter = {kind:string;session?:string;pid?:number;birth?:string;id?:string};
+export type ProcessSnapshot = {boot:string;uid:number;rows:readonly RosterProcess[];jobs:readonly Job[];busy:readonly {session:string;kind:"child"|"write";ageMs:number}[];details:readonly ActivityDetail[];auxiliaries:readonly ProcessCandidate[];holders:readonly DatabaseHolder[];unknown:number;unknownWriters?:readonly UnknownWriter[];rosterProblems?:readonly UnknownWriter[];absent:readonly {pid:number;birth:string}[]};
 export async function ownerAbsences(saved:readonly Session[], boot:string, probe:(pid:number)=>Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean}>):Promise<{pid:number;birth:string}[]> {
   const absent:{pid:number;birth:string}[] = [], seen = new Set<number>();
   for (const session of saved) {
@@ -374,7 +375,7 @@ export async function readFeedWriterRecords(root:string,uid:number):Promise<Awai
   }
   return rows;
 }
-export async function readFeedWriters(root:string,uid:number,ports:FeedWriterSources):Promise<number> {
+export async function readFeedWriters(root:string,uid:number,ports:FeedWriterSources,report?:(writer:UnknownWriter)=>void):Promise<number> {
   if (!isAbsolute(root) || resolve(root) !== root || !Number.isSafeInteger(uid) || uid < 0) throw Error("feed-path-invalid");
   const list = async () => {
     const rows = [...await ports.list(root)].sort((a,b) => a.session.localeCompare(b.session));
@@ -391,16 +392,16 @@ export async function readFeedWriters(root:string,uid:number,ports:FeedWriterSou
     try {
       const before = await ports.probe(row.pid), after = await ports.probe(row.pid);
       if (before.kind === "absent" && after.kind === "absent") continue;
-      if (before.kind !== "live" || after.kind !== "live" || before.startIdentity !== after.startIdentity || await ports.uidOf(row.pid) !== uid) { unknown++; continue; }
-      if (before.startIdentity === row.birth) unknown++;
-    } catch { unknown++; }
+      if (before.kind !== "live" || after.kind !== "live" || before.startIdentity !== after.startIdentity || await ports.uidOf(row.pid) !== uid) { unknown++; report?.({kind:'feed',session:row.session,pid:row.pid,birth:row.birth}); continue; }
+      if (before.startIdentity === row.birth) { unknown++; report?.({kind:'feed',session:row.session,pid:row.pid,birth:row.birth}); }
+    } catch { unknown++; report?.({kind:'feed',session:row.session,pid:row.pid,birth:row.birth}); }
   }
   if (!isDeepStrictEqual(first,await list())) throw Error("feed-writer-drift");
   return unknown;
 }
 type LockOwner = {sessionId:string;identity:{pid:number;startIdentity:string};bootId:string};
 export type KnownProcessSources = {identity(root:string):{machineId:string;role:string}|Promise<{machineId:string;role:string}>;boot():Promise<string>;uid():number|undefined;jobs(root:string):Promise<Job[]>;probe:OwnerProbe;
-  presence(root:string):Promise<PresenceRecord[]>;locks(root:string):Promise<LockOwner[]>;pending(root:string):Promise<{sessionId:string;operationId:string}[]>;candidates(uid:number):Promise<ProcessCandidate[]>;feed(root:string,uid:number):Promise<number>;inspect(root:string,id:string):Promise<IdLockObservation|null>;uidOf(pid:number):Promise<number|null>;executable(pid:number):Promise<string|null>;
+  presence(root:string):Promise<PresenceRecord[]>;locks(root:string):Promise<LockOwner[]>;pending(root:string):Promise<{sessionId:string;operationId:string}[]>;candidates(uid:number):Promise<ProcessCandidate[]>;feed(root:string,uid:number):Promise<number|{unknown:number;writers:UnknownWriter[]}>;inspect(root:string,id:string):Promise<IdLockObservation|null>;uidOf(pid:number):Promise<number|null>;executable(pid:number):Promise<string|null>;
   terminal(site:Site,record:PresenceRecord):Promise<RosterProcess["terminal"]>;home(site:Site,record:PresenceRecord):Promise<Home|null>;
   activity(record:PresenceRecord):Promise<{busy:{session:string;kind:"child"|"write";ageMs:number}[];unknown:number;details:ActivityDetail[]}>;
   detached(session:Session):Promise<{busy:{session:string;kind:"child"|"write";ageMs:number}[];unknown:number;details:ActivityDetail[]}>;holders(site:Site,rows:readonly RosterProcess[]):Promise<DatabaseHolder[]>};
@@ -414,28 +415,37 @@ export async function observeKnownProcesses(site:Site, saved:readonly Session[],
   if (identity.machineId !== site.machine || identity.role !== site.role || !boot || uid === undefined || !Number.isSafeInteger(uid) || uid < 0) throw Error("unavailable");
   const root = join(site.root,"herdr");
   const [absent,records,locks,pending,candidates,feed] = await Promise.all([ownerAbsences(saved,boot,sources.probe),sources.presence(root),sources.locks(root),sources.pending(site.root),sources.candidates(uid),sources.feed(root,uid)]);
-  if (!Number.isSafeInteger(feed) || feed < 0) throw Error("feed-unavailable");
+  const feedCount = typeof feed === 'number' ? feed : feed.unknown;
+  if (!Number.isSafeInteger(feedCount) || feedCount < 0 || typeof feed !== 'number' && !Array.isArray(feed.writers)) throw Error("feed-unavailable");
   const rows:RosterProcess[] = [], busy:ProcessSnapshot["busy"][number][] = [], details:ActivityDetail[] = [], seenSessions = new Set<string>(), seenPids = new Set<number>();
-  let unknown = 1 + feed + new Set(pending.map(item => JSON.stringify([item.sessionId,item.operationId]))).size; // Independent writers are not yet fully inventoried.
+  const unknownWriters:UnknownWriter[] = [{kind:'inventory-incomplete'},...(typeof feed === 'number' ? [] : feed.writers),...pending.map(item => ({kind:'pending',session:item.sessionId,id:item.operationId}))], rosterProblems:UnknownWriter[] = [];
+  let unknown = 1 + feedCount + new Set(pending.map(item => JSON.stringify([item.sessionId,item.operationId]))).size; // Independent writers are not yet fully inventoried.
   for (const presence of records) {
+    const uncertain = () => {
+      unknown++;
+      const writer = {kind:'presence',pid:presence.pid,birth:presence.startIdentity,...(presence.sessionId ? {session:presence.sessionId} : {})};
+      unknownWriters.push(writer);
+      if (presence.kind === 'top-level') rosterProblems.push(writer);
+    };
     let state:Awaited<ReturnType<OwnerProbe>>;
-    try { state = await sources.probe(presence.pid); } catch { unknown++; continue; }
+    try { state = await sources.probe(presence.pid); } catch { uncertain(); continue; }
     if (state.kind === "absent" || state.kind === "live" && state.startIdentity !== presence.startIdentity) continue;
-    if (state.kind !== "live" || !state.pi || presence.kind !== "top-level" || !presence.sessionId || seenSessions.has(presence.sessionId) || seenPids.has(presence.pid)) { unknown++; continue; }
+    if (state.kind !== "live" || !state.pi || presence.kind !== "top-level" || !presence.sessionId || seenSessions.has(presence.sessionId) || seenPids.has(presence.pid)) { uncertain(); continue; }
     seenSessions.add(presence.sessionId); seenPids.add(presence.pid);
     try {
       const lock = await sources.inspect(root,presence.sessionId), ownerUid = await sources.uidOf(presence.pid);
       if (!lock || lock.bootId !== boot || lock.pendingOperationId !== null || lock.identity.pid !== presence.pid || lock.identity.startIdentity !== presence.startIdentity || ownerUid !== uid ||
-          locks.filter(item => item.sessionId === presence.sessionId && item.bootId === boot && item.identity.pid === presence.pid && item.identity.startIdentity === presence.startIdentity).length !== 1) { unknown++; continue; }
+          locks.filter(item => item.sessionId === presence.sessionId && item.bootId === boot && item.identity.pid === presence.pid && item.identity.startIdentity === presence.startIdentity).length !== 1) { uncertain(); continue; }
       const [terminal,home,activity,executable] = await Promise.all([sources.terminal(site,presence),sources.home(site,presence),sources.activity(presence),sources.executable(presence.pid)]);
       if (!executable || !isAbsolute(executable) || resolve(executable) !== executable) throw Error("executable-unavailable");
       const [after,afterUid,afterLock,afterRecords,afterExecutable] = await Promise.all([sources.probe(presence.pid),sources.uidOf(presence.pid),sources.inspect(root,presence.sessionId),sources.presence(root),sources.executable(presence.pid)]);
       const matching = afterRecords.filter(item => item.pid === presence.pid && item.startIdentity === presence.startIdentity);
-      if (after.kind !== "live" || !after.pi || after.startIdentity !== presence.startIdentity || afterUid !== uid || afterExecutable !== executable || !isDeepStrictEqual(lock,afterLock) || matching.length !== 1 || !sameOwnerPresence(presence,matching[0])) { unknown++; continue; }
-      if (!Number.isSafeInteger(activity.unknown) || activity.unknown < 0) { unknown++; continue; }
+      if (after.kind !== "live" || !after.pi || after.startIdentity !== presence.startIdentity || afterUid !== uid || afterExecutable !== executable || !isDeepStrictEqual(lock,afterLock) || matching.length !== 1 || !sameOwnerPresence(presence,matching[0])) { uncertain(); continue; }
+      if (!Number.isSafeInteger(activity.unknown) || activity.unknown < 0) { uncertain(); continue; }
+      if (activity.unknown) unknownWriters.push({kind:'activity',session:presence.sessionId,pid:presence.pid,birth:presence.startIdentity});
       unknown += activity.unknown; busy.push(...activity.busy); details.push(...activity.details);
       rows.push({presence:matching[0],lock,process:{kind:"live",pid:presence.pid,birth:presence.startIdentity,uid,pi:true,executable},terminal,home});
-    } catch { unknown++; }
+    } catch { uncertain(); }
   }
   for (const session of saved) {
     const owner = session.home.owner;
@@ -443,17 +453,20 @@ export async function observeKnownProcesses(site:Site, saved:readonly Session[],
     try {
       const activity = await sources.detached(session);
       if (!Number.isSafeInteger(activity.unknown) || activity.unknown < 0) throw Error("activity-unavailable");
+      if (activity.unknown) unknownWriters.push({kind:'activity',session:session.home.sessionId});
       unknown += activity.unknown; busy.push(...activity.busy); details.push(...activity.details);
-    } catch { unknown++; }
+    } catch { unknown++; unknownWriters.push({kind:'activity',session:session.home.sessionId}); }
   }
   for (const lock of locks) if (!records.some(record => record.sessionId === lock.sessionId && record.pid === lock.identity.pid && record.startIdentity === lock.identity.startIdentity)) {
     try {
       const state = await sources.probe(lock.identity.pid);
-      if (state.kind === "unknown" || state.kind === "live" && state.startIdentity === lock.identity.startIdentity) unknown++;
-    } catch { unknown++; }
+      if (state.kind === "unknown" || state.kind === "live" && state.startIdentity === lock.identity.startIdentity) { unknown++; unknownWriters.push({kind:'lock',session:lock.sessionId,pid:lock.identity.pid,birth:lock.identity.startIdentity}); }
+    } catch { unknown++; unknownWriters.push({kind:'lock',session:lock.sessionId,pid:lock.identity.pid,birth:lock.identity.startIdentity}); }
   }
   const auxiliaries:ProcessCandidate[] = [], seenCandidates = new Set<number>();
   for (const candidate of candidates) {
+    const known = rows.some(row => row.process.kind === 'live' && row.process.pid === candidate.pid && row.process.birth === candidate.birth) || details.some(detail => detail.kind === 'child' && detail.pid === candidate.pid && detail.birth === candidate.birth);
+    if (!known || candidate.kind === 'broker') unknownWriters.push({kind:candidate.kind,pid:candidate.pid,...(candidate.birth ? {birth:candidate.birth} : {})});
     if (!Number.isSafeInteger(candidate.pid) || candidate.pid <= 0 || seenCandidates.has(candidate.pid) || candidate.uid !== uid || !candidate.birth) { unknown++; continue; }
     seenCandidates.add(candidate.pid);
     if (candidate.kind === "pi") {
@@ -473,10 +486,10 @@ export async function observeKnownProcesses(site:Site, saved:readonly Session[],
       details.some(detail => detail.kind === "child" && detail.pid === holder.pid && detail.birth === holder.birth) ||
       jobs.some(job => job.active && job.pid === holder.pid && job.birth === holder.birth) ||
       auxiliaries.some(candidate => candidate.pid === holder.pid && candidate.birth === holder.birth);
-    if (!known) unowned.add(JSON.stringify([holder.pid,holder.birth]));
+    if (!known) { unowned.add(JSON.stringify([holder.pid,holder.birth])); unknownWriters.push({kind:'holder',pid:holder.pid,birth:holder.birth}); }
   }
   unknown += unowned.size;
-  return {boot,uid,jobs,rows,busy,details,auxiliaries,holders,unknown,absent};
+  return {boot,uid,jobs,rows,busy,details,auxiliaries,holders,unknown,unknownWriters,rosterProblems,absent};
 }
 const execute = promisify(execFile);
 async function localUid(pid:number):Promise<number|null> {
@@ -547,7 +560,11 @@ async function localRecordedActivity(site:Site,session:string) {
 export async function observeProcesses(site:Site, saved:readonly Session[] = []):Promise<ProcessSnapshot> {
   return observeKnownProcesses(site,saved,{identity:readLocalIdentity,boot:localBootId,uid:() => process.getuid?.(),jobs:observeJobs,probe:probeLocalProcess,
     presence:root => createProcessPresence(root).list(),locks:listIdLockOwners,inspect:inspectIdLock,uidOf:localUid,executable:localExecutable,terminal:localTerminal,home:readObservedHome,
-    feed:(root,uid) => readFeedWriters(root,uid,{probe:probeLocalProcess,uidOf:localUid,list:base => readFeedWriterRecords(base,uid)}),
+    async feed(root,uid) {
+      const writers:UnknownWriter[] = [];
+      const unknown = await readFeedWriters(root,uid,{probe:probeLocalProcess,uidOf:localUid,list:base => readFeedWriterRecords(base,uid)},writer => writers.push(writer));
+      return {unknown,writers};
+    },
     async pending(root) { const [locks,reservations] = await Promise.all([listPendingIdLocks(join(root,"herdr")),inspectIntentReservations(root)]); return [...locks,...reservations]; },
     candidates:uid => readRelevantProcesses(uid,{probe:probeLocalProcess,uidOf:localUid,async table(owner) {
       const {stdout} = await execute("/bin/ps",["-ww","-U",String(owner),"-o","pid=,comm=,args="],{encoding:"utf8",timeout:5000,maxBuffer:8*1024*1024,env:{PATH:"/usr/bin:/bin",LC_ALL:"C"}});

@@ -14,6 +14,19 @@ const observation = vi.hoisted(() => ({ read: vi.fn<() => Promise<unknown>>() })
 // Load the real evidence helpers while substituting the OS snapshot at the roster boundary.
 vi.mock("../deploy-processes", async importOriginal => ({ ...await importOriginal<typeof import("../deploy-processes")>(), observeProcesses: observation.read }));
 
+test("census entry points reject missing or invalid strictness", async () => {
+  const site = deployFakes().site;
+  const at = {run:'00000000-0000-4000-8000-000000000003',action:'a'.repeat(64),slot:'act'};
+  const from = {external:at,writers:at};
+  const roster = null as unknown as Parameters<typeof census>[1];
+  const external = null as unknown as Parameters<typeof captureRoster>[1];
+  for (const strict of [undefined,'other']) {
+    await expect(captureRoster(site,external,at,at,null,strict as never)).rejects.toThrow();
+    await expect(census(site,roster,from,at,strict as never)).rejects.toThrow();
+    await expect(assertQuiet(site,roster,from,at,strict as never)).rejects.toThrow();
+  }
+});
+
 test("owner absence is tied to boot and process birth", async () => {
   expect('ownerAbsences' in processEvidence).toBe(true);
   const saved = [11,12,13,14].map(pid => ({boot:'boot',home:{owner:{pid,birth:`birth-${pid}`}}}));
@@ -39,7 +52,9 @@ test("partial local process observations remain unknown", async () => {
 test("live or unverifiable feed writers remain unknown", async () => {
   const row = {session:'session',pid:42,birth:'birth',generation:'generation'};
   const ports = {list:async()=>[row],uidOf:async()=>123,probe:async()=>({kind:'live' as const,startIdentity:'birth',pi:true})};
-  expect(await processEvidence.readFeedWriters('/fixture/herdr',123,ports)).toBe(1);
+  const evidence:processEvidence.UnknownWriter[] = [];
+  expect(await processEvidence.readFeedWriters('/fixture/herdr',123,ports,writer => evidence.push(writer))).toBe(1);
+  expect(evidence).toEqual([{kind:'feed',session:'session',pid:42,birth:'birth'}]);
   expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,list:async()=>[]})).toBe(0);
   expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,probe:async()=>({kind:'absent' as const})})).toBe(0);
   expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,probe:async()=>({kind:'live' as const,startIdentity:'reused',pi:true})})).toBe(0);
@@ -365,6 +380,7 @@ test("shell PID is not the Pi owner", async () => {
   expect(holderJoin.unknown).toBe(2);
   const orphan = await api.observeKnownProcesses(site,[],{...sources,candidates:async()=>[{pid:99,birth:'orphan-birth',uid:process.getuid!(),kind:'pi'}]});
   expect(orphan.unknown).toBe(2);
+  expect(orphan).toMatchObject({unknownWriters:[{kind:'inventory-incomplete'},{kind:'pi',pid:99,birth:'orphan-birth'}]});
   const detached = await api.observeKnownProcesses(site,[],{...sources,candidates:async()=>[{pid:98,birth:'supervisor-birth',uid:process.getuid!(),kind:'supervisor'}]});
   expect(detached.unknown).toBe(2);
   const surviving = await api.observeKnownProcesses(site,[],{...sources,presence:async()=>[],locks:async()=>[],candidates:async()=>[{pid:97,birth:'broker-birth',uid:process.getuid!(),kind:'broker'}]});
@@ -393,6 +409,8 @@ test("shell PID is not the Pi owner", async () => {
   const changedJoin = await api.observeKnownProcesses(site,[],changedPresence);
   expect(changedJoin.rows).toEqual([]);
   expect(changedJoin.unknown).toBeGreaterThan(1);
+  observation.read.mockResolvedValue(changedJoin);
+  await expect(captureRoster(site,external,inputFrom,rosterAt,null,'compatible')).rejects.toThrow();
   observation.read.mockResolvedValue(snapshot);
   snapshot.unknown = 1;
   await expect(captureRoster(site,external,inputFrom,rosterAt,null, 'migration')).rejects.toThrow("invalid-session");
@@ -401,12 +419,21 @@ test("shell PID is not the Pi owner", async () => {
   expect(JSON.parse(readFileSync(join(site.runDir,run,action,'act',compatibleRoster.writers.name),'utf8'))).toMatchObject({unknown:1});
   await expect(assertQuiet(site,compatibleRoster,{external:inputFrom,writers:rosterAt},rosterAt,'compatible')).rejects.toThrow('not-quiet');
   snapshot.unknown = 0;
+  await expect(assertQuiet(site,compatibleRoster,{external:inputFrom,writers:rosterAt},rosterAt,'migration')).rejects.toThrow('not-quiet');
+  const relabeled = await census(site,compatibleRoster,{external:inputFrom,writers:rosterAt},rosterAt,'migration');
+  expect(relabeled.valid).toBe(false);
+  expect(() => rosterApi.requireMigrationQuiet(relabeled)).toThrow();
   const captured = captureRoster(site,external,inputFrom,rosterAt,null, 'migration');
   await expect(captured).resolves.toMatchObject({sessions:[{terminal:'terminal'}]});
   const roster = await captured;
   expect(roster.sessions[0]?.home.owner?.pid).toBe(11);
   expect(roster.sessions[0].launcher).toBe("herdr-shell-child");
   expect(roster.turns?.[0]).toMatchObject({session:sessionId,state:'idle',seq:7,renewedAt:100,ageMs:expect.any(Number)});
+  snapshot.busy.push({session:sessionId,kind:'child',ageMs:123});
+  snapshot.details.push({session:sessionId,kind:'child',pid:97,birth:'broker-birth',ageMs:123});
+  snapshot.auxiliaries.push({pid:97,birth:'broker-birth',uid:process.getuid!(),kind:'broker'});
+  const brokerRoster = await captureRoster(site,external,inputFrom,rosterAt,null,'compatible');
+  snapshot.busy = []; snapshot.details = []; snapshot.auxiliaries = [];
   snapshot.rows[0].terminal.members = [];
   const nextAction = 'b'.repeat(64);
   mkdirSync(join(site.runDir,run,nextAction,"act"),{recursive:true,mode:0o700});
@@ -476,7 +503,10 @@ test("shell PID is not the Pi owner", async () => {
   expect(JSON.parse(readFileSync(join(site.runDir,run,nextAction,"act",activeChild.writers.name),'utf8')).details).toEqual(snapshot.details);
   await expect(assertQuiet(site,roster,from,{run,action:nextAction,slot:"act"}, 'migration')).rejects.toThrow();
   snapshot.busy = []; snapshot.details = [];
-  await expect(assertQuiet(site,roster,from,{run,action:nextAction,slot:"act"}, 'migration')).resolves.toBeUndefined();
+  const migrationQuiet = await assertQuiet(site,roster,from,{run,action:nextAction,slot:"act"}, 'migration');
+  expect(migrationQuiet.strictness).toBe('migration');
+  const liveMigration = await census(site,roster,from,{run,action:nextAction,slot:'act'},'migration');
+  expect(() => rosterApi.requireMigrationQuiet(liveMigration)).toThrow();
   snapshot.rows[0].presence.turn = {active:false,since:1,seq:7,renewedAt:0};
   await expect(assertQuiet(site,roster,from,{run,action:nextAction,slot:"act"}, 'migration')).rejects.toThrow();
   snapshot.rows[0].presence.turn = {active:true,since:1,seq:8,renewedAt:0};
@@ -533,18 +563,35 @@ test("shell PID is not the Pi owner", async () => {
   expect(stoppedBusy.homes[0].owner).toBeNull();
   expect(stoppedBusy.busy).toEqual([{session:sessionId,kind:'child',ageMs:123}]);
   expect(JSON.parse(readFileSync(join(site.runDir,run,nextAction,"act",stoppedBusy.writers.name),'utf8')).final).toEqual([]);
+  const compatibleBusy = await census(site,roster,from,{run,action:nextAction,slot:'act'},'compatible');
+  expect(compatibleBusy.busy).toEqual([{session:sessionId,kind:'child',ageMs:123}]);
+  expect(JSON.parse(readFileSync(join(output,compatibleBusy.writers.name),'utf8')).final).toHaveLength(1);
+  await expect(assertQuiet(site,roster,from,{run,action:nextAction,slot:'act'},'compatible')).resolves.toMatchObject({strictness:'compatible'});
   snapshot.busy = []; snapshot.details = [];
   const stopped = await census(site,roster,from,{run,action:nextAction,slot:"act"}, 'migration');
   expect(stopped.homes).toEqual([{...home,owner:null}]);
   expect(stopped.unknown).toBe(0);
-  observation.read.mockResolvedValue({...snapshot,unknown:2,rows:[{...row,presence:{...row.presence,sessionId:'00000000-0000-4000-8000-000000000004'}}]});
+  observation.read.mockResolvedValue({...snapshot,absent:[],unknown:1});
+  await expect(assertQuiet(site,roster,from,{run,action:nextAction,slot:'act'},'compatible')).rejects.toThrow('not-quiet');
+  observation.read.mockResolvedValue(snapshot);
+  expect(() => rosterApi.requireMigrationQuiet(stopped)).not.toThrow();
+  observation.read.mockResolvedValue({...snapshot,unknown:1});
+  const sentinel = await census(site,roster,from,{run,action:nextAction,slot:'act'},'migration');
+  expect(sentinel.unknown).toBe(1);
+  expect(() => rosterApi.requireMigrationQuiet(sentinel)).toThrow();
+  await expect(assertQuiet(site,roster,from,{run,action:nextAction,slot:'act'},'migration')).rejects.toThrow();
+  observation.read.mockResolvedValue({...snapshot,unknown:2,auxiliaries:[{pid:97,birth:'broker-birth',uid:process.getuid!(),kind:'broker'}]});
+  await expect(assertQuiet(site,brokerRoster,from,{run,action:nextAction,slot:'act'},'compatible')).rejects.toThrow('not-quiet');
+  observation.read.mockResolvedValue({...snapshot,unknown:2,auxiliaries:[{pid:97,birth:'replacement',uid:process.getuid!(),kind:'broker'}]});
+  await expect(assertQuiet(site,brokerRoster,from,{run,action:nextAction,slot:'act'},'compatible')).resolves.toMatchObject({strictness:'compatible'});
+  observation.read.mockResolvedValue({...snapshot,unknown:2,rows:[{...row,presence:{...row.presence,sessionId:'00000000-0000-4000-8000-000000000004',pid:99,startIdentity:'extra-birth'},process:{...row.process,pid:99,birth:'extra-birth'}}]});
   const compatible = await census(site,roster,from,{run,action:nextAction,slot:'act'},'compatible');
   expect(compatible.strictness).toBe('compatible');
   expect(compatible.unknown).toBeGreaterThan(0);
-  expect(JSON.parse(readFileSync(join(output,compatible.writers.name),'utf8'))).toMatchObject({unknown:3,unknownSessions:['00000000-0000-4000-8000-000000000004']});
+  expect(JSON.parse(readFileSync(join(output,compatible.writers.name),'utf8'))).toMatchObject({unknown:3,unknownSessions:['00000000-0000-4000-8000-000000000004'],unknownWriters:[{kind:'presence',session:'00000000-0000-4000-8000-000000000004',pid:99,birth:'extra-birth'}]});
   const compatibleQuiet = await assertQuiet(site,roster,from,{run,action:nextAction,slot:'act'},'compatible');
   expect(compatibleQuiet.strictness).toBe('compatible');
-  expect(() => rosterApi.requireMigrationQuiet(compatibleQuiet)).toThrow();
+  expect(() => rosterApi.requireMigrationQuiet(compatible)).toThrow();
   observation.read.mockResolvedValue(snapshot);
   const evidence = JSON.parse(readFileSync(join(site.runDir,run,nextAction,"act",stopped.writers.name),'utf8'));
   expect(evidence.final).toEqual([{session:sessionId,leaf:'drained',bytes:readFileSync(file).length,sha256:createHash('sha256').update(readFileSync(file)).digest('hex')}]);
@@ -586,7 +633,7 @@ test("shell PID is not the Pi owner", async () => {
   const hubCensus = await census(hub,hubRoster,from,{run,action:nextAction,slot:"act"}, 'migration');
   expect(hubCensus.unknown).toBe(0);
   expect(hubCensus.homes[0].role).toBe('controller');
-  await expect(assertQuiet(hub,hubRoster,from,{run,action:nextAction,slot:"act"}, 'migration')).resolves.toBeUndefined();
+  await expect(assertQuiet(hub,hubRoster,from,{run,action:nextAction,slot:"act"}, 'migration')).resolves.toMatchObject({strictness:'migration'});
   appendFileSync(file,JSON.stringify({type:'message',id:'sibling',parentId:'b',timestamp:'2026-01-01T00:00:04.000Z',message:{role:'assistant',content:[]}})+'\n');
   await expect(assertQuiet(hub,hubRoster,from,{run,action:nextAction,slot:"act"}, 'migration')).rejects.toThrow();
   expect((await census(hub,hubRoster,from,{run,action:nextAction,slot:"act"}, 'migration')).unknown).toBe(1);

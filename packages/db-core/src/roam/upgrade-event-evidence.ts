@@ -62,19 +62,21 @@ export function isEventProjection(value: unknown): value is EventProjection {
 export function isEventTable(value: unknown): value is EventTable {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const table = value as Record<string, unknown>;
-  if (!exactKeys(table, ["columns", "rows", "projection"]) || !Array.isArray(table.columns) ||
-      table.columns.length > 256 || !table.columns.every(column => text(column) && Buffer.byteLength(column) <= ROW_BYTES) ||
-      new Set(table.columns.map(column => column.toLowerCase())).size !== table.columns.length ||
-      !REQUIRED.every(column => table.columns.includes(column)) || !Array.isArray(table.rows) ||
+  if (!Array.isArray(table.columns)) return false;
+  const columns = table.columns;
+  if (!exactKeys(table, ["columns", "rows", "projection"]) ||
+      columns.length > 256 || !columns.every(column => text(column) && Buffer.byteLength(column) <= ROW_BYTES) ||
+      new Set(columns.map(column => column.toLowerCase())).size !== columns.length ||
+      !REQUIRED.every(column => columns.includes(column)) || !Array.isArray(table.rows) ||
       !isEventProjection(table.projection) || table.rows.length > LOCATOR_COUNT || table.rows.length > table.projection.total ||
       table.projection.owners !== null && table.projection.owners.length + table.rows.length !== table.projection.total) return false;
   let last: number | undefined, bytes = 2;
   for (const row of table.rows) {
-    if (!row || typeof row !== "object" || Array.isArray(row) || !exactKeys(row, table.columns) ||
+    if (!row || typeof row !== "object" || Array.isArray(row) || !exactKeys(row, columns) ||
         typeof row.id !== "number" || !Number.isSafeInteger(row.id) || last !== undefined && row.id <= last ||
         row.type !== "child_transcript") return false;
     let raw = 0;
-    for (const column of table.columns) {
+    for (const column of columns) {
       const value = (row as Record<string, unknown>)[column];
       if (!eventValue(value)) return false;
       if (typeof value === "string") raw += Buffer.byteLength(value);

@@ -157,7 +157,8 @@ export type SitePorts = {
   restartSelectionSha256(session: string, selection: Selection): string;
   adoptionSelectionDigest(sessions: readonly Session[], sessionId?: string): string;
   parseLaunchEvidence(value: unknown): LaunchEvidence;
-  pauseProof(run: FleetRun, q: Request, stage: Ref): Promise<Ref>;
+  stageProofRef(run: FleetRun, q: Request, stage: Ref): Promise<Ref>;
+  pauseProof(run: FleetRun, q: Request, stage: Ref): Ref | Promise<Ref>;
   pauseJournal(run: FleetRun, q: Request): Promise<Ref | null>;
   cancelled(run: FleetRun, q: Request): Promise<boolean>;
   cleanup(run: FleetRun, site: Site): Promise<void>;
@@ -454,7 +455,7 @@ async function project(run: FleetRun, q: Request, refs: Ref[], ports: SitePorts)
       const value = strictFleetJson(savedBytes(run, roster)) as Roster;
       const external = find(value.external.name), writers = find(value.writers.name);
       check(same(external.artifact, value.external) && same(writers.artifact, value.writers) && value.jobs.every(validJob));
-      const proof = await ports.pauseProof(run, q, stage);
+      const proof = await ports.stageProofRef(run, q, stage);
       check(proof.from.run === q.run);
       return { stage, proof, roster, priorTree, external, writers, jobs: value.jobs, sessions: value.sessions.map(parseSession) };
     }
@@ -513,6 +514,10 @@ export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" 
       check(q.run === run.spec.run && q.role === "act" && q.workerSha256 === pins.stage.workerSha256 && q.specSha256 === run.specSha256 &&
         q.input.name === "spec.json" && q.input.sha256 === q.specSha256 && q.input.bytes === spec.length &&
         (q as Request & { inputsSha256?: string | null }).inputsSha256 === inputsSha256);
+      if (q.step === "pause") {
+        const inputs = strictFleetJson(data) as PauseInputs;
+        check(inputs.pauseAction === q.action && same(inputs.proof, await ports.pauseProof(run, q, inputs.stage)));
+      }
       const effect = strictFleetJson(privateBytes(expected, limit)) as ExpectedEffect | null;
       if (effect) pinExpected(run.directory, q, effect);
       const inputs = { name: "inputs.json", sha256: inputsSha256, bytes: data.length };
@@ -629,6 +634,8 @@ export type ProviderPorts<D, P, R> = {
   finishProvider: Provider;
   finalAdoption(site: Site, q: Request): Promise<Check>;
   readInputs: ReadInputs;
+  parsePauseInputs(value: unknown): PauseInputs;
+  assertQuiet: typeof import("./deploy-roster").assertQuiet;
   parseRestartInputs(value: unknown): RestartInputs;
   restartArtifacts(site: Site, q: Request, saved: readonly Session[]): Artifact[];
 };
@@ -648,16 +655,21 @@ function installProvider<D, P, R>(ports: ProviderPorts<D, P, R>): Provider {
     async act(site, q) {
       const publish = site.role === "hub" ? ports.publishMacArtifacts : ports.publishBoxArtifacts;
       const { claim, artifacts } = await publish(site, q, ports.driver(site, q));
-      check(claim.name === "claim.json" && artifacts.filter(a => a.name === claim.name).length === 1 && artifacts.some(a => same(a, claim)));
+      check((claim.name === "claim.json" || claim.name === "publication.json") &&
+        artifacts.filter(a => a.name === claim.name).length === 1 && artifacts.some(a => same(a, claim)));
       const source = artifactPath(site, q.run, q.action, "act", claim.name), name = "publication.json";
       const destination = artifactPath(site, q.run, q.action, "act", name);
       const data = privateBytes(source, limit);
-      check(data.length === claim.bytes && hash(data) === claim.sha256 && !lstatSync(destination, { throwIfNoEntry: false }));
-      // The slot is still private to this writer. Preserve both proofs before publishing a receipt.
-      renameSync(source, destination);
-      syncDirectory(join(site.runDir, q.run, q.action, "act"));
-      check(privateBytes(destination, limit).equals(data));
-      return ports.verifyProvider.act(site, q);
+      check(data.length === claim.bytes && hash(data) === claim.sha256);
+      // An older publisher used the installed verifier's filename. Keep both proofs.
+      if (source !== destination) {
+        check(!lstatSync(destination, { throwIfNoEntry: false }));
+        renameSync(source, destination);
+        syncDirectory(join(site.runDir, q.run, q.action, "act"));
+        check(privateBytes(destination, limit).equals(data));
+      }
+      const installed = await ports.verifyProvider.act(site, q);
+      return { ...installed, artifacts: artifacts.map(a => a.name === claim.name ? { ...claim, name } : a) };
     },
     async observe(site, q, nonce) {
       const inspect = site.role === "hub" ? ports.observeMacReplacements : ports.observeBoxReplacements;
@@ -670,7 +682,7 @@ function installProvider<D, P, R>(ports: ProviderPorts<D, P, R>): Provider {
 
 /** Construct this registry in each authenticated job, with site-specific bindings. */
 export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<Phase, Provider> {
-  for (const method of [ports.withPauseInputs, ports.pauseBindings, ports.restartProvider, ports.publishBoxArtifacts, ports.publishMacArtifacts, ports.observeBoxReplacements, ports.observeMacReplacements,
+  for (const method of [ports.parsePauseInputs, ports.assertQuiet, ports.withPauseInputs, ports.pauseBindings, ports.restartProvider, ports.publishBoxArtifacts, ports.publishMacArtifacts, ports.observeBoxReplacements, ports.observeMacReplacements,
   ports.driver, ports.observeInstalled, ports.finalAdoption, ports.readInputs, ports.parseRestartInputs, ports.restartArtifacts]) check(typeof method === "function");
   const launcher = ports.restartProvider(ports.restartPorts);
   for (const provider of [ports.preflightProvider, ports.pauseProvider, ports.stopProvider, ports.verifyProvider, ports.resumeProvider,
@@ -678,7 +690,25 @@ export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<P
     check(typeof provider?.act === "function" && typeof provider.observe === "function");
   }
   const fenced = (provider: Provider): Provider => ({
-    act: (site, q) => ports.withPauseInputs(ports.pauseBindings(site, q), () => provider.act(site, q)),
+    act: (site, q) => ports.withPauseInputs(ports.pauseBindings(site, q), async () => {
+      const claim = await provider.act(site, q);
+      if (q.step === "pause") {
+        const name = "journal.json", data = privateBytes(artifactPath(site, q.run, q.action, "act", name), limit);
+        return { ...claim, artifacts: [{ name, bytes: data.length, sha256: hash(data) }] };
+      }
+      // Stop can produce intermediate samples. Return one explicit post-stop census.
+      const { roster, writers, external } = ports.readInputs(site, q, ports.parsePauseInputs);
+      const { from, artifact } = roster;
+      check(from.run === q.run && artifact.name === "roster.json");
+      const data = privateBytes(artifactPath(site, q.run, from.action, from.slot, artifact.name), limit);
+      check(data.length === artifact.bytes && hash(data) === artifact.sha256);
+      const saved = strictFleetJson(data) as Roster;
+      check(same(saved.external, external.artifact) && same(saved.writers, writers.artifact));
+      const quiet = await ports.assertQuiet(site, saved, { external: external.from, writers: writers.from },
+        { run: q.run, action: q.action, slot: "act" }, "compatible");
+      check(quiet.strictness === "compatible");
+      return { ...claim, artifacts: [quiet.writers] };
+    }),
     observe: (site, q, nonce) => ports.withPauseInputs(ports.pauseBindings(site, q), () => provider.observe(site, q, nonce)),
   });
   const restart: Provider = {
@@ -686,18 +716,11 @@ export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<P
       if (!q.session) return ports.emptyRestart.act(site, q);
       const { sessions } = ports.readInputs(site, q, ports.parseRestartInputs);
       const claim = await launcher.act(site, q);
-      check(ports.restartArtifacts(site, q, sessions).length === 2);
-      return claim;
+      const artifacts = ports.restartArtifacts(site, q, sessions);
+      check(artifacts.length === 2);
+      return { ...claim, artifacts };
     },
     observe: (site, q, nonce) => (q.session ? launcher : ports.emptyRestart).observe(site, q, nonce),
-  };
-  // The job enumerates all slot files itself and compares the primary as a strict Artifact.
-  const adoption: Provider = {
-    async act(site, q) {
-      const { name, bytes, sha256 } = await ports.adoptionProvider.act(site, q);
-      return { name, bytes, sha256 };
-    },
-    observe: (site, q, nonce) => ports.adoptionProvider.observe(site, q, nonce),
   };
   const finish: Provider = {
     async act(site, q) {
@@ -709,6 +732,6 @@ export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<P
   return new Map<Phase, Provider>([
     ["preflight", ports.preflightProvider], ["stage", ports.preflightProvider], ["pause", fenced(ports.pauseProvider)], ["stop", fenced(ports.stopProvider)],
     ["install", installProvider(ports)], ["verify", ports.verifyProvider], ["resume", ports.resumeProvider], ["health", ports.healthProvider],
-    ["restart", restart], ["adoption", adoption], ["finish", finish],
+    ["restart", restart], ["adoption", ports.adoptionProvider], ["finish", finish],
   ]);
 }

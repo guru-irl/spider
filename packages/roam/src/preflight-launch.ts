@@ -119,26 +119,23 @@ function diskFiles(root: string): FileDigest[] {
   walk(root); return manifest(files);
 }
 // Node does not expose ACLs. An ACL may grant access despite these mode checks.
-function trustedDependencyTree(root: string): boolean {
-  try {
-    if (typeof process.getuid !== "function") return false;
-    const uid = process.getuid(), ancestors: string[] = [];
+function assertNotPlantable(paths: readonly { path: string; kind: "tree" | "node-dir" | "node-file" }[]): void {
+  if (typeof process.getuid !== "function") throw new Error();
+  const uid = process.getuid();
+  for (const { path: root, kind } of paths) {
+    if (!isAbsolute(root)) throw new Error();
     for (let dir = dirname(root);;) {
-      ancestors.push(dir);
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || stat.uid !== 0 && stat.uid !== uid || (stat.mode & 0o022) !== 0) throw new Error();
       const parent = dirname(dir); if (parent === dir) break;
       dir = parent;
-    }
-    for (const dir of ancestors.reverse()) {
-      const stat = lstatSync(dir);
-      if (!stat.isDirectory() || stat.uid !== 0 && stat.uid !== uid ||
-          (stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0) return false;
     }
     let entries = 0;
     function walk(path: string, depth: number): void {
       if (++entries > MAX_FILES || depth > 128) throw new Error();
       const stat = lstatSync(path);
-      if (stat.uid !== uid || depth === 0 && !stat.isDirectory()) throw new Error();
-      if (stat.isSymbolicLink()) {
+      if (kind === "tree" ? stat.uid !== uid : stat.uid !== uid && stat.uid !== 0) throw new Error();
+      if (stat.isSymbolicLink() && kind === "tree" && depth > 0) {
         const target = readlinkSync(path), absolute = isAbsolute(target);
         if (absolute && target !== root && !target.startsWith(root + sep)) throw new Error();
         let current = absolute ? root : dirname(path);
@@ -150,14 +147,13 @@ function trustedDependencyTree(root: string): boolean {
         }
       } else {
         if ((stat.mode & 0o022) !== 0) throw new Error();
-        if (stat.isDirectory()) {
-          for (const name of readdirSync(path)) walk(join(path, name), depth + 1);
-        } else if (!stat.isFile()) throw new Error();
+        if (stat.isDirectory() && kind !== "node-file") {
+          if (kind === "tree") for (const name of readdirSync(path)) walk(join(path, name), depth + 1);
+        } else if (!stat.isFile() || kind === "node-dir" || kind === "tree" && depth === 0) throw new Error();
       }
     }
     walk(root, 0);
-    return true;
-  } catch { return false; }
+  }
 }
 const nativeProbe = String.raw`
 const {createRequire}=require('node:module'), fs=require('node:fs'), path=require('node:path'), {createHash}=require('node:crypto');
@@ -249,9 +245,10 @@ finally { db.close(); }
 `;
 
 export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
+  let node: string;
   try {
     if (!isAbsolute(input.node)) throw new Error();
-    const expected = realpathSync(input.node); let found: string | undefined;
+    node = realpathSync(input.node); let found: string | undefined;
     for (const dir of input.path.split(delimiter)) {
       if (!isAbsolute(dir)) throw new Error();
       const candidate = join(dir, "node");
@@ -260,7 +257,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
         if (statSync(candidate).isFile()) { found = realpathSync(candidate); break; }
       } catch { /* Continue the service PATH search. */ }
     }
-    if (found !== expected) throw new Error();
+    if (found !== node) throw new Error();
   } catch { return fail("service-path"); }
   let files: FileDigest[];
   try {
@@ -293,36 +290,76 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     } catch { return false; }
   };
   if (!dependenciesUnchanged()) return fail("deps-digest");
-  const permissionsSafe = () => trustedDependencyTree(deps);
-  if (!permissionsSafe()) return fail("deps-permissions");
-  if (!dependenciesUnchanged()) return fail("deps-digest");
-  try { if (JSON.stringify(files) !== JSON.stringify(diskFiles(stage))) return fail("stage-digest"); }
-  catch { return fail("stage-digest"); }
+  let active: string, activePackage: string, activeHash: string;
+  try {
+    if (!isAbsolute(input.activeCli)) throw new Error();
+    active = realpathSync(input.activeCli);
+    activeHash = hash(readBounded(active, MAX_BYTES));
+    let dir = dirname(active);
+    for (;;) {
+      try { lstatSync(join(dir, "package.json")); break; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      const parent = dirname(dir); if (parent === dir) throw new Error();
+      dir = parent;
+    }
+    activePackage = dir;
+  } catch { return fail("cli"); }
+  const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(stage)); } catch { return false; } };
+  const beforeChild = (): LaunchCheck | undefined => {
+    try {
+      const paths: { path: string; kind: "tree" | "node-dir" | "node-file" }[] = [
+        { path: stage, kind: "tree" }, { path: deps, kind: "tree" }, { path: activePackage, kind: "tree" },
+        { path: dirname(node), kind: "node-dir" }, { path: node, kind: "node-file" },
+      ];
+      // Node can resolve packages from node_modules at any ancestor of either CLI.
+      const moduleRoots = new Set<string>();
+      for (const start of [dirname(active), stage]) {
+        for (let dir = start;;) {
+          const candidate = join(dir, "node_modules");
+          try { lstatSync(candidate); moduleRoots.add(candidate); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+          const parent = dirname(dir); if (parent === dir) break;
+          dir = parent;
+        }
+      }
+      for (const path of moduleRoots) paths.push({ path, kind: "tree" });
+      assertNotPlantable(paths);
+    } catch { return fail("deps-permissions"); }
+    if (!dependenciesUnchanged()) return fail("deps-digest");
+    if (!unchanged()) return fail("stage-digest");
+    try { if (hash(readBounded(active, MAX_BYTES)) !== activeHash) return fail("cli"); }
+    catch { return fail("cli"); }
+    return undefined;
+  };
   let home: string;
   try { home = mkdtempSync(join(tmpdir(), "spider-launch-")); } catch { return fail("runtime"); }
   try {
     const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
     const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1" };
     const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
-    const run = (args: string[], stdin?: string) => spawnSync(input.node, args, { cwd: home, env, input: stdin, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
-    const runtime = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node]))"]);
+    const run = (args: string[], stdin?: string, silent = false) => {
+      const refusal = beforeChild(); if (refusal) return { refusal };
+      const result = spawnSync(node, args, { cwd: home, env, input: stdin, encoding: "utf8", stdio: silent ? "ignore" : "pipe", timeout: 5000, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
+      return { result };
+    };
+    const runtimeRun = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node]))"]);
+    if (runtimeRun.refusal) return runtimeRun.refusal;
+    const runtime = runtimeRun.result!;
     try {
       if (failed(runtime)) throw new Error();
       const [node, version] = JSON.parse(runtime.stdout), [major, minor, patch] = version.split(".").map(Number);
       if (realpathSync(node) !== realpathSync(input.node) || !(major > 22 || major === 22 && (minor > 19 || minor === 19 && patch >= 0))) throw new Error();
     } catch { return fail("runtime"); }
-    if (!isAbsolute(input.activeCli)) return fail("cli");
-    const entries = [input.activeCli, join(stage, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(stage, "dist/roam/supervisor.mjs")] : [])];
-    const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(stage)); } catch { return false; } };
+    const entries = [active, join(stage, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(stage, "dist/roam/supervisor.mjs")] : [])];
     for (const file of entries) {
-      if (!permissionsSafe()) return fail("deps-permissions");
-      if (!dependenciesUnchanged()) return fail("deps-digest");
-      if (failed(spawnSync(input.node, [file, "--help"], { cwd: home, env, stdio: "ignore", timeout: 5000, killSignal: "SIGKILL" }))) return fail("cli");
+      const helpRun = run([file, "--help"], undefined, true);
+      if (helpRun.refusal) return helpRun.refusal;
+      if (failed(helpRun.result!)) return fail("cli");
       if (!unchanged()) return fail("stage-digest");
     }
-    if (!permissionsSafe()) return fail("deps-permissions");
-    if (!dependenciesUnchanged()) return fail("deps-digest");
-    const native = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null));
+    const nativeRun = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null));
+    if (nativeRun.refusal) return nativeRun.refusal;
+    const native = nativeRun.result!;
     if (failed(native)) return fail(native.stdout === "deps-digest" ? "deps-digest" : native.stdout === "vector" ? "vector" : "native");
     let evidence: DependencyDigest[];
     try { evidence = dependencyManifest(JSON.parse(native.stdout)); } catch { return fail("native"); }

@@ -1,0 +1,211 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, test, vi, type TestContext } from "vitest";
+import * as identity from "../local-identity";
+import * as launchd from "../launchd";
+import * as manager from "../maintenance-jobs";
+import * as policy from "../relocate/move-policy";
+import * as owners from "../deploy-processes";
+import * as registry from "@spider/herdr/sessions/registry";
+import * as locks from "@spider/herdr/sessions/id-lock";
+import * as presence from "@spider/herdr/sessions/presence";
+import * as hc from "@spider/herdr/client/hc";
+import * as config from "../host-config";
+import { fixtureBuild } from "./deploy-fakes";
+import { sessionDigest } from "../deploy-preflight";
+import { validMigrationSpec, type MigrationSpec } from "../fleet-migration";
+import * as compose from "../deploy-compose";
+import * as stageModule from "../deploy-stage";
+import * as snapshot from "../deploy-snapshot";
+import * as job from "../deploy-job";
+import { snapshotInputs, snapshotSite } from "../deploy-route";
+import { workerPins } from "../fleet-record";
+import { snapshotArgv, canonicalJson, parseReceipt, strictFleetJson, type Site, type Stage } from "../deploy-wire";
+
+const run="00000000-0000-4000-8000-000000000001", hub="00000000-0000-4000-8000-000000000002";
+const sha="a".repeat(64), worker="b".repeat(64), slot=`observe-${"a".repeat(32)}`;
+const digest=(value:unknown)=>createHash("sha256").update(canonicalJson(value)).digest("hex");
+const ref={artifact:{name:"snapshot.json",bytes:50,sha256:sha},from:{run,action:"snapshot",slot}};
+
+test("v3 snapshot refs round trip with complete coverage and exact origins",()=>{
+  const spec={version:3,run,machines:[hub],snapshots:{[hub]:ref}};
+  const parse=(bytes:Buffer)=>{
+    const value=strictFleetJson(bytes) as typeof spec;
+    if (!snapshot.validSnapshots(value.snapshots,value.run,value.machines)) throw Error("snapshot-invalid");
+    return value;
+  };
+  expect(parse(Buffer.from(canonicalJson(spec)))).toEqual(spec);
+  expect(snapshot.parseSnapshots(snapshot.encodeSnapshots(spec.snapshots,run,[hub]),run,[hub])).toEqual(spec.snapshots);
+  for (const invalid of [undefined,{}, {...spec.snapshots,[run]:ref},
+    ...[{action:sha},{run:hub},{slot:"act"},{extra:true}].map(change=>({[hub]:{...ref,from:{...ref.from,...change}}})),
+    {[hub]:{...ref,artifact:{...ref.artifact,bytes:1048577}}}]) {
+    expect(snapshot.validSnapshots(invalid,run,[hub])).toBe(false);
+  }
+});
+
+function fixture({onTestFinished}:TestContext) {
+  const root=mkdtempSync(join(tmpdir(),"snap-")), runDir=join(root,"roam/deploy/runs"), dir=join(runDir,run);
+  onTestFinished(()=>{vi.restoreAllMocks();rmSync(root,{recursive:true,force:true});});
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  const site:Site={root,runDir,machine:hub,role:"hub",agentDir:join(root,"agent")};
+  const pins=workerPins(run,{[hub]:worker});
+  const stage:Stage={archiveSha256:sha,workerSha256:worker,node:{path:process.execPath,sha256:sha},
+    manifest:{artifact:{name:"tree.json",bytes:100,sha256:worker},from:pins.bootstrap[hub]}};
+  const approval={attempt:run,hub,controller:hub,archiveSha256:sha,platformsSha256:sha};
+  const cut={attempt:run,approval:digest(approval),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const retained={cut,context:{router:run},archive:sha,scope:{cohort:[{id:hub,core:"local"}]}};
+  const doc={approval,cut};
+  const save=(name:string,value:unknown)=>writeFileSync(join(dir,name),canonicalJson(value),{mode:0o600});
+  save("cut.json",doc);save("cut-pin.json",{pin:{attempt:run,sha256:digest(doc),bytes:canonicalJson(doc).length},cut});
+  const used=join(root,"roam/deploy/approval-attempts");mkdirSync(used,{mode:0o700});
+  writeFileSync(join(used,`${run}.json`),canonicalJson({version:1,attempt:run,archiveSha256:sha}),{mode:0o600});
+  const member={ctx:{site,stage},route:null,core:"local",peer:null};
+  vi.spyOn(compose,"openDeployment").mockResolvedValue({approval,retained,pins,sites:new Map([[hub,member]])} as unknown as compose.OwnerDeployment);
+  vi.spyOn(stageModule,"verifyLocalStage").mockResolvedValue({ok:true});
+  const facts={homes:[],rosterSha256:digest([]),settingsSha256:sha,policySha256:sha,loader:"/loader",loaderSha256:sha,
+    activeCli:"/active",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),jobs:[],configSha256:sha};
+  const capture=vi.spyOn(snapshot,"captureSnapshot").mockResolvedValue(facts);
+  let code=-1, output="", args:readonly string[]=[];
+  const invoke=(stdin:Buffer)=>job.runDeployJob(site,args,stdin,{out:text=>{output=text;},err:()=>{}});
+  const launch=vi.spyOn(job,"launchLocalSnapshot").mockImplementation(async (_site,q)=>{
+    args=snapshotArgv(_site.root,q).slice(4);
+    code=await invoke(Buffer.alloc(0));
+    const hash=createHash("sha256").update(output).digest("hex");
+    save(join(q.action,args[11],"exit.json"),{pid:process.pid,exit:code,digest:hash});
+  });
+  return {site,dir,stage,launch,capture,facts,cut,save,invoke,code:()=>code,output:()=>output,
+    start:()=>snapshotSite(root,run,hub,"start"),settle:()=>snapshotSite(root,run,hub,"settle")};
+}
+
+test("the staged worker snapshots before a spec with fixed argv and an A08 receipt",async ctx=>{
+  const f=fixture(ctx), result=await f.start();
+  expect(f.code()).toBe(0);
+  const receipt=parseReceipt(Buffer.from(f.output()));
+  expect(receipt).toMatchObject({role:"observe",machine:hub,run,outcome:"success",workerSha256:worker,artifacts:[result.artifact]});
+  expect(result.from).toEqual({run,action:"snapshot",slot:`observe-${receipt.nonce.replaceAll("-","")}`});
+  expect(snapshotArgv(f.site.root,f.launch.mock.calls[0][1])).toEqual([process.execPath,join(f.site.root,"roam/deploy/staged",sha,"package/dist/roam/cli.mjs"),"roam","deploy-job",
+    "--role","observe","--run",run,"--action",receipt.action,"--root",f.site.root,"--request",expect.stringMatching(/^[a-f0-9]{64}$/),"--slot",result.from.slot]);
+  expect(existsSync(join(f.dir,"spec.json"))).toBe(false);
+  expect(await f.invoke(Buffer.from("x"))).toBe(12);
+  expect(await f.invoke(Buffer.alloc(0))).not.toBe(0);
+  expect(f.capture).toHaveBeenCalledTimes(1);
+  const bytes=readFileSync(join(f.dir,receipt.action,result.from.slot,"snapshot.json"));
+  expect(strictFleetJson(bytes)).toMatchObject({facts:f.facts});
+  const inputs=await snapshotInputs(f.site.root,run);
+  expect(inputs.snapshots).toEqual({[hub]:result});
+  expect(inputs.facts[hub]).toEqual(f.facts);
+  expect(f.launch).toHaveBeenCalledTimes(1);
+  const cutSha=createHash("sha256").update(readFileSync(join(f.dir,"cut.json"))).digest("hex");
+  expect(snapshot.readSiteSnapshot(f.site,result,cutSha,worker)).toEqual(f.facts);
+  expect(()=>snapshot.readSiteSnapshot(f.site,result,sha,worker)).toThrow();
+  f.save(join(receipt.action,result.from.slot,"exit.json"),{pid:process.pid,exit:11,digest:sha});
+  await expect(f.settle()).rejects.toThrow();
+});
+
+test("a changed consumption marker closes the gate even after the owner has opened",async ctx=>{
+  const f=fixture(ctx);
+  f.save(`../../approval-attempts/${run}.json`,{version:1,attempt:run,archiveSha256:worker});
+  await expect(f.start()).rejects.toThrow();expect(f.launch).not.toHaveBeenCalled();
+});
+
+test("a second snapshot cannot mint another nonce",async ctx=>{
+  const f=fixture(ctx);await f.start();await expect(f.start()).rejects.toThrow();expect(f.launch).toHaveBeenCalledTimes(1);
+});
+
+test("a pinned spec closes dispatch",async ctx=>{
+  const f=fixture(ctx);f.save("spec.json",{});await expect(f.start()).rejects.toThrow("spec-changed");expect(f.launch).not.toHaveBeenCalled();
+});
+
+test("a worker outside the approved platform pins is refused",async ctx=>{
+  const f=fixture(ctx);f.stage.workerSha256=sha;f.stage.manifest.artifact.sha256=sha;
+  await expect(f.start()).rejects.toThrow("snapshot-authority");expect(f.launch).not.toHaveBeenCalled();
+});
+
+test("an unverified stage cannot run even if its declared pins match",async ctx=>{
+  const f=fixture(ctx);
+  vi.mocked(stageModule.verifyLocalStage).mockResolvedValue({ok:false,reason:"stage-unverified"});
+  await expect(f.start()).rejects.toThrow();
+  await expect(f.settle()).rejects.toThrow();
+  expect(f.launch).not.toHaveBeenCalled();
+});
+
+test("over one MiB holds without publishing a successful receipt",async ctx=>{
+  const f=fixture(ctx);f.facts.activeBuild="a".repeat(1048576);
+  await expect(f.start()).rejects.toThrow();expect(f.code()).toBe(11);
+  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"unknown",artifacts:[]});
+  await expect(f.settle()).rejects.toThrow();expect(f.launch).toHaveBeenCalledTimes(1);
+});
+
+test("a crash after dispatch settles the original receipt without resending",async ctx=>{
+  const f=fixture(ctx), launch=f.launch.getMockImplementation()!;
+  f.launch.mockImplementationOnce(async (...args)=>{await launch(...args);throw Error("interrupted");});
+  await expect(f.start()).rejects.toThrow();
+  const receipt=parseReceipt(Buffer.from(f.output()));
+  const result=await f.settle();expect(result.artifact).toEqual(receipt.artifacts[0]);
+  expect(await f.settle()).toEqual(result);expect(f.launch).toHaveBeenCalledTimes(1);
+  f.save(join(receipt.action,result.from.slot,"snapshot.json"),{});
+  await expect(f.settle()).rejects.toThrow();expect(f.launch).toHaveBeenCalledTimes(1);
+});
+
+test("v3 creation requires every approved site, while the existing header stays strict",()=>{
+  const machines=Array.from({length:8},(_,i)=>`00000000-0000-4000-8000-00000000000${i+2}`);
+  const rows=Object.fromEntries(machines.map(m=>[m,sha]));
+  const spec:MigrationSpec={version:3,run,hub,archiveSha256:sha,releaseSha256:sha,build:fixtureBuild,readyAt:1,schema:15,runtime:"node",
+    machines,homes:[],settings:rows,...workerPins(run,rows),drainBudgetMs:120000,scopeSha256:sha,authoritySha256:sha,rosterSha256:sha,
+    cut:{id:"ledger-v15",mode:"trial",attempt:run,approval:sha,scope:sha,release:sha,old:rows,helper:sha,policy:sha,
+      window:{start:1,end:Number.MAX_SAFE_INTEGER},environment:"isolated"},cutPin:{attempt:run,sha256:sha,bytes:90},generations:Object.fromEntries(machines.map(m=>[m,2]))};
+  const refs=Object.fromEntries(machines.map(m=>[m,{...ref,from:{...ref.from,slot:`observe-${m.replaceAll("-","")}`}}]));
+  const parse=(bytes:Buffer)=>{
+    const {snapshots,...header}=strictFleetJson(bytes) as MigrationSpec & {snapshots:unknown};
+    if (!validMigrationSpec(header)) throw Error("record-invalid");
+    return snapshot.withSnapshots(header,snapshots);
+  };
+  expect(parse(Buffer.from(canonicalJson({...spec,snapshots:refs})))).toEqual({...spec,snapshots:refs});
+  expect(()=>parse(Buffer.from(canonicalJson(spec)))).toThrow("snapshot-invalid");
+  expect(()=>snapshot.withSnapshots(spec,{[hub]:ref})).toThrow("snapshot-invalid");
+  expect(()=>snapshot.withSnapshots(spec,{...refs,[run]:ref})).toThrow("snapshot-invalid");
+});
+
+test("the reader pins the same session digest as preflight, including the launcher and live selection",async({onTestFinished})=>{
+  const root=mkdtempSync(join(tmpdir(),"snap-read-"));
+  onTestFinished(()=>{vi.restoreAllMocks();rmSync(root,{recursive:true,force:true});});
+  const site:Site={root,runDir:join(root,"roam/deploy/runs"),machine:hub,role:"hub",agentDir:join(root,"agent")};
+  const write=(file:string,bytes:string,mode=0o644)=>{
+    mkdirSync(join(file,".."),{recursive:true,mode:0o700});writeFileSync(file,bytes,{mode});
+  };
+  const bundle=join(root,"pkg/dist/extension.js"),file=join(root,"session.jsonl"),loader=join(site.agentDir,"extensions/spider.ts");
+  write(bundle,fixtureBuild.map(line=>`// ${line}`).join("\n"));write(`${bundle}.ready`,fixtureBuild[0]);
+  write(join(root,"pkg/dist/roam/cli.mjs"),"cli");write(loader,`// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(bundle)};`);
+  write(join(site.agentDir,"settings.json"),"{}",0o600);
+  write(file,[{type:"session",id:hub,cwd:root,version:3},{id:"1",parentId:null,type:"model_change",provider:"test",modelId:"small"},
+    {id:"2",parentId:"1",type:"thinking_level_change",thinkingLevel:"low"}].map(row=>canonicalJson({...row,timestamp:"2026-01-01T00:00:00.000Z"})).join("\n")+"\n",0o600);
+  const pid=process.pid,birth=snapshot.snapshotBirth(pid),boot="boot",core="local",address="terminal",selection={provider:"test",model:"small",thinking:"low" as const};
+  const home={machine:hub,role:"ordinary" as const,sessionId:hub,epoch:null,owner:{pid,birth},build:"fixture"};
+  const terminal={coreId:core,address,terminalId:"pane",sessionNamespace:"fixture",socket:join(root,"s")};
+  vi.spyOn(identity,"readLocalRoamIdentity").mockReturnValue({machineId:hub,role:"hub",enabled:true} as ReturnType<typeof identity.readLocalRoamIdentity>);
+  vi.spyOn(config,"loadHerdrConfig").mockReturnValue({core:{binary:"/hc"}} as ReturnType<typeof config.loadHerdrConfig>);
+  vi.spyOn(policy,"readMovePolicy").mockReturnValue({sha256:sha} as ReturnType<typeof policy.readMovePolicy>);
+  vi.spyOn(manager,"observeJobs").mockResolvedValue([{mode:"hub",label:"hub",node:"/node",path:"/bin",active:true,pid,birth,definitionSha256:sha}]);
+  vi.spyOn(owners,"readObservedHome").mockResolvedValue(home);
+  vi.spyOn(locks,"listIdLockOwners").mockResolvedValue([{sessionId:hub,identity:{pid,startIdentity:birth},bootId:boot}]);
+  vi.spyOn(locks,"inspectIdLock").mockResolvedValue({identity:{pid,startIdentity:birth},bootId:boot,pendingOperationId:null} as locks.IdLockObservation);
+  vi.spyOn(presence,"createProcessPresence").mockReturnValue({async list(){return [{sessionId:hub,pid,startIdentity:birth,hcAddress:address,mode:"tui",extensionArguments:[],kind:"top-level",sessionFile:file,build:{dirty:false},selection}];}} as unknown as presence.ProcessPresenceStore);
+  vi.spyOn(registry,"createTerminalRegistry").mockReturnValue({async list(){return [{owner:{terminal,cwd:root,sessionId:hub,sessionFile:file},environment:{agentDirectory:site.agentDir}}];}} as unknown as ReturnType<typeof registry.createTerminalRegistry>);
+  vi.spyOn(hc,"observeCoreIdentity").mockResolvedValue(terminal as unknown as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  vi.spyOn(hc,"invokeCli").mockResolvedValue({address,state:"live",pid,created_ms:12,identity:"terminal"});
+  const signals=vi.spyOn(process,"kill").mockImplementation(()=>{throw Error("unexpected signal");});
+  const facts=await snapshot.captureSnapshot(site,{core,controller:hub},boot);
+  const session={home:{...home,role:"controller" as const},kind:"resident" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:12,boot,core,terminal:"pane",cwd:root,file,...selection};
+  expect(facts).toMatchObject({homes:[session.home],rosterSha256:sessionDigest([session]),settingsSha256:digest({}),policySha256:sha,loader,activeBuild:fixtureBuild.join("\n"),jobs:[{path:"/bin"}]});
+  const text="<key>PATH</key><string>/bin:/usr/bin</string>";
+  vi.spyOn(manager,"createDeployManagerPorts").mockReturnValue({directory:root} as ReturnType<typeof manager.createDeployManagerPorts>);
+  vi.spyOn(launchd,"legacyHubServiceDefinition").mockReturnValue({text} as ReturnType<typeof launchd.legacyHubServiceDefinition>);
+  vi.mocked(manager.observeJobs).mockResolvedValue([{mode:"hub",label:"legacy",node:"/node",path:"",active:false,pid:null,birth:null,
+    definitionSha256:createHash("sha256").update(text).digest("hex")}]);
+  expect((await snapshot.captureSnapshot(site,{core,controller:hub},boot)).jobs[0].path).toBe("/bin:/usr/bin");
+  write(loader,`// unverified\n  const bundle = ${JSON.stringify(bundle)};`);
+  await expect(snapshot.captureSnapshot(site,{core,controller:hub},boot)).rejects.toThrow("snapshot-loader");
+  expect(signals).not.toHaveBeenCalled();
+});

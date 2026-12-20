@@ -191,3 +191,39 @@ export function strictFleetJson(bytes: Buffer): unknown {
   value();
   return result;
 }
+
+// A snapshot uses the observation transport but never enters the spec-authorized provider registry.
+export type SnapshotRequest = Pick<Request,"version"|"run"|"target"|"action"|"nonce"|"workerSha256"> & {
+  role:"observe"; kind:"snapshot"; cutSha256:Digest; approvalSha256:Digest; stage:Stage; controller:string; core:string;
+};
+export function snapshotAction(run:string,target:MachineId):Digest {
+  check(isMachineId(run) && isMachineId(target));
+  return createHash("sha256").update(canonicalJson({run,target,action:"snapshot"})).digest("hex");
+}
+export function encodeSnapshot(q:SnapshotRequest):Buffer {
+  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core") && envelope(q) &&
+    q.kind==="snapshot" && q.role==="observe" && isMachineId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
+    q.action===snapshotAction(q.run,q.target));
+  const s=q.stage;
+  check(shape(s,"archiveSha256 workerSha256 node manifest") && digest(s.archiveSha256) && s.workerSha256===q.workerSha256 &&
+    shape(s.node,"path sha256") && path(s.node.path) && !s.node.path.includes("=") && digest(s.node.sha256) &&
+    shape(s.manifest,"artifact from") && isArtifact(s.manifest.artifact) && s.manifest.artifact.name==="tree.json" &&
+    s.manifest.artifact.sha256===q.workerSha256 && s.manifest.artifact.bytes>0 && s.manifest.artifact.bytes<=4194304 &&
+    shape(s.manifest.from,"run action slot") && s.manifest.from.run===q.run && s.manifest.from.slot==="in" &&
+    s.manifest.from.action===actionId(q.run,q.target,"stage",q.workerSha256,0));
+  const bytes=Buffer.from(canonicalJson(q));
+  check(bytes.length<=limit);
+  return bytes;
+}
+export function parseSnapshot(bytes:Buffer):SnapshotRequest {
+  check(bytes.length<=limit);
+  const q=strictFleetJson(bytes) as SnapshotRequest;
+  check(encodeSnapshot(q).equals(bytes));
+  return q;
+}
+export function snapshotArgv(root:string,q:SnapshotRequest):readonly string[] {
+  check(path(root) && !root.includes("="));
+  const sha=createHash("sha256").update(encodeSnapshot(q)).digest("hex");
+  return [q.stage.node.path,join(root,"roam/deploy/staged",q.stage.archiveSha256,"package/dist/roam/cli.mjs"),
+    "roam","deploy-job","--role","observe","--run",q.run,"--action",q.action,"--root",root,"--request",sha,"--slot",`observe-${q.nonce.replaceAll("-","")}`];
+}

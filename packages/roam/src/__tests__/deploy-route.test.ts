@@ -8,7 +8,11 @@ import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import * as owner from "../deploy-owner";
 import { actionId, canonicalJson, encodeReceipt, encodeRequest, jobArgv, type Request, type Stage } from "../deploy-wire";
-import { openDeployRoute } from "../deploy-route";
+import * as compose from "../deploy-compose";
+import * as stages from "../deploy-stage";
+import { workerPins } from "../fleet-record";
+import { parseSnapshot } from "../deploy-wire";
+import { snapshotSite, openDeployRoute } from "../deploy-route";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
 
 const run = "00000000-0000-4000-8000-000000000003";
@@ -220,7 +224,7 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
 });
 
 type Event = { kind:string; argv?:readonly string[]; path?:string; bytes?:number };
-async function harness(onTestFinished:(fn:()=>void)=>void,root="/synthetic") {
+async function harness(onTestFinished:(fn:()=>void)=>void,root="/synthetic",ownerRoot="/fixture/root") {
   const baseSite = deployFakes().site, site = {...baseSite,root,agentDir:`${root}/agent`,runDir:`${root}/roam/deploy/runs`}, target = site.machine;
   const peer = {machineId:target,alias:"box.invalid",node:"/bin/node",pi:"/bin/pi",cli:"/old/cli",core:"/bin/hc",globalRoot:site.root};
   const input = {name:"spec.json",sha256:sha,bytes:1}, action = actionId(run,target,"preflight",sha,0);
@@ -281,7 +285,7 @@ async function harness(onTestFinished:(fn:()=>void)=>void,root="/synthetic") {
   fixture.channel = channel;
   onTestFinished(() => {fixture.channel = undefined;});
   const route = await openDeployRoute({binary:"/bin/hc",env:{HC_SOCKET:"/fixture/socket"},enrolled:[peer]},peer,
-    {local:"hub-core",remote:"box-core"},{root:"/fixture/root",run});
+    {local:"hub-core",remote:"box-core"},{root:ownerRoot,run});
   return {site,peer,q,stage,events,files,directories,directoryStats,symlinks,route,get launches(){return launches;},set failSync(value:boolean){failSync=value;},set failLaunch(value:boolean){failLaunch=value;},set uncertainWrite(value:boolean){uncertainWrite=value;},set swapOnRead(value:boolean){swapOnRead=value;},set overRead(value:boolean){overRead=value;},set absenceProved(value:boolean){absenceProved=value;},set pauseAction(value:{entered:()=>void;wait:Promise<void>}){pauseAction=value;},set terminalExit(value:number){terminalExit=value;}};
 }
 
@@ -617,4 +621,43 @@ test("missing provider inputs leave the request unpublished",async ({onTestFinis
   await f.route.startJob(f.site,{...f.q,inputsSha256:sha},f.stage,async()=>({ok:true}));
   expect(f.files.has(`${f.site.runDir}/${run}/${f.q.action}/act/request.json`)).toBe(false);
   expect(f.launches).toBe(0);
+});
+
+test("only the enrolled box route can settle a pre-spec snapshot",async({onTestFinished})=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),"snap-box-"))), dir=join(root,"roam/deploy/runs",run);
+  onTestFinished(async()=>{vi.restoreAllMocks();await rm(root,{recursive:true,force:true});});
+  await mkdir(dir,{recursive:true,mode:0o700});
+  const f=await harness(onTestFinished,"/synthetic",root), target=f.site.machine;
+  const pins=workerPins(run,{[target]:sha}), hash=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
+  const stage={...f.stage,manifest:{artifact:{name:"tree.json",sha256:sha,bytes:100},from:pins.bootstrap[target]}};
+  const approval={attempt:run,hub:other,controller:other,archiveSha256:sha};
+  const cut={attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"}]},context:{router:run}};
+  const doc=canonicalJson({approval,cut});
+  await writeFile(join(dir,"cut.json"),doc,{mode:0o600});
+  await writeFile(join(dir,"cut-pin.json"),canonicalJson({pin:{attempt:run,sha256:hash(doc),bytes:doc.length},cut}),{mode:0o600});
+  const used=join(root,"roam/deploy/approval-attempts");await mkdir(used,{mode:0o700});
+  await writeFile(join(used,`${run}.json`),canonicalJson({version:1,attempt:run,archiveSha256:sha}),{mode:0o600});
+  const member={ctx:{site:f.site,stage},core:"box-core",route:f.route};
+  vi.spyOn(compose,"openDeployment").mockResolvedValue({approval,pins,retained,sites:new Map<string,unknown>([[target,member],[other,{core:"hub-core"}]])} as unknown as compose.OwnerDeployment);
+  vi.spyOn(stages,"verifyStage").mockResolvedValue({ok:true});
+  member.core="different";
+  await expect(snapshotSite(root,run,target,"start")).rejects.toThrow();expect(f.launches).toBe(0);
+  member.core="box-core";
+  await expect(snapshotSite(root,run,target,"start")).rejects.toThrow("snapshot-pending");
+  expect(f.launches).toBe(1);
+  const request=[...f.files.keys()].find(file=>file.endsWith("/request.json"))!,q=parseSnapshot(f.files.get(request)!);
+  const slot=request.slice(0,-"request.json".length);
+  const facts={homes:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,loader:"/loader",loaderSha256:sha,
+    activeCli:"/active",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),jobs:[],configSha256:sha};
+  const bytes=Buffer.from(canonicalJson({request:q,boot:other,facts})),artifact={name:"snapshot.json",bytes:bytes.length,sha256:hash(bytes)};
+  f.files.set(`${slot}started.json`,Buffer.from(canonicalJson({pid:123,birth:"linux:42"})));
+  f.files.set(`${slot}snapshot.json`,bytes);
+  f.files.set(`${slot}receipt.json`,encodeReceipt({version:1,run,action:q.action,nonce:q.nonce,role:"observe",machine:target,boot:other,
+    workerSha256:sha,outcome:"success",effectSha256:artifact.sha256,artifacts:[artifact]}));
+  f.terminalExit=11;
+  await expect(snapshotSite(root,run,target,"settle")).rejects.toThrow();
+  f.terminalExit=0;
+  expect(await snapshotSite(root,run,target,"settle")).toEqual({artifact,from:{run,action:"snapshot",slot:`observe-${q.nonce.replaceAll("-","")}`}});
+  expect(f.launches).toBe(1);
 });

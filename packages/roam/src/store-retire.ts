@@ -1,16 +1,204 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync, type BigIntStats } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync, type BigIntStats } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { openSqliteRaw } from "@spider/db-core";
 import type Database from "better-sqlite3";
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import { deployEnrolled, readAdmission } from "./deploy-admission";
 import { withMaintenanceLock } from "./maintenance";
 import { databaseBytes } from "./ledger-upgrade-inventory";
+import { probeLocalProcess } from "./relocate/local";
 
-export type RetireOptions = { root: string; expectFile: string; protectFile: string; confirm?: string };
-export type RetireEntry = { kind: "absent-registration" | "stub-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; evidenceDigest?: string };
+export type RetireHolderPort = { inspect(sessionIds: readonly string[], dbPaths: readonly string[]): Promise<{ sessions: readonly string[]; cwds: readonly string[] }> };
+export type RetireOpenFile = { pid: number; fd: string; path: string; dev?: string; ino?: string };
+export type RetireHolderSources = { scan(): Promise<readonly RetireOpenFile[]>; birth(pid: number): Promise<string | null> };
+export function parseRetireProcessTable(output: string): number[] {
+  const result: number[] = [], seen = new Set<number>();
+  for (const line of output.split("\n")) {
+    if (!line.trim()) continue;
+    const match = /^\s*(\d+)\s+([A-Za-z][A-Za-z+<>]*)\s*$/.exec(line);
+    if (!match) throw Error("holder-output-invalid");
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || seen.has(pid)) throw Error("holder-output-invalid");
+    seen.add(pid);
+    if (pid > 0 && !match[2].startsWith("Z")) result.push(pid);
+  }
+  if (!result.length) throw Error("holder-unavailable");
+  return result;
+}
+export async function verifyRetireCoverage(expected: readonly number[], observed: readonly number[], probe: (pid: number) => Promise<"live" | "absent" | "unknown">): Promise<void> {
+  const seen = new Set(observed);
+  for (const pid of expected) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) throw Error("holder-output-invalid");
+    if (!seen.has(pid) && await probe(pid) !== "absent") throw Error("holder-unavailable");
+  }
+}
+export function parseRetireLsof(output: string): RetireOpenFile[] {
+  if (!output || !/\0\n*$/.test(output)) throw Error("holder-output-invalid");
+  const result: RetireOpenFile[] = [];
+  let pid: number | undefined, fd: string | undefined, type: string | undefined, name: string | undefined, dev: string | undefined, ino: string | undefined, hasCwd = false;
+  const finish = () => {
+    if (fd === undefined) return;
+    if (pid === undefined) throw Error("holder-output-invalid");
+    if (pid > 0 && (fd === "cwd" || fd === "mem" || /^[0-9]+[rwu]?$/.test(fd))) {
+      if (!type) throw Error("holder-output-invalid");
+      if (fd === "cwd" || type === "REG" || type === "DIR") {
+        if (!name || !isAbsolute(name) || name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
+        if (fd === "cwd") {
+          if (type !== "DIR" || hasCwd) throw Error("holder-output-invalid");
+          hasCwd = true; result.push({ pid, fd, path: name });
+        }
+        else if (type === "REG") {
+          if (!dev || !ino || !/^0x[0-9a-f]+$/i.test(dev) || !/^[0-9]+$/.test(ino)) throw Error("holder-output-invalid");
+          result.push({ pid, fd, path: name, dev: String(BigInt(dev)), ino: String(BigInt(ino)) });
+        }
+      } else if (!["CHR", "BLK", "FIFO", "PIPE", "IPv4", "IPv6", "unix", "sock", "KQUEUE", "PSXSEM", "PSXSHM", "NDRV", "systm"].includes(type)) throw Error("holder-output-invalid");
+    }
+    fd = type = name = dev = ino = undefined;
+  };
+  for (const raw of output.split("\0")) {
+    const field = raw.replace(/^\n+/, "");
+    if (!field) continue;
+    if (field.startsWith("p")) {
+      finish();
+      if (pid !== undefined && pid > 0 && !hasCwd) throw Error("holder-output-invalid");
+      if (!/^p(?:0|[1-9][0-9]*)$/.test(field) || !Number.isSafeInteger(Number(field.slice(1)))) throw Error("holder-output-invalid");
+      pid = Number(field.slice(1)); hasCwd = false;
+    } else if (field.startsWith("f")) {
+      finish();
+      if (pid === undefined || field === "fNOFD" || field.length === 1) throw Error("holder-output-invalid");
+      fd = field.slice(1);
+    } else if (field.startsWith("t")) {
+      if (fd === undefined || type !== undefined || field.length === 1) throw Error("holder-output-invalid");
+      type = field.slice(1);
+    } else if (field.startsWith("n")) {
+      if (fd === undefined || name !== undefined || field.length === 1) throw Error("holder-output-invalid");
+      name = field.slice(1);
+    } else if (field.startsWith("D")) {
+      if (fd === undefined || dev !== undefined || field.length === 1) throw Error("holder-output-invalid");
+      dev = field.slice(1);
+    } else if (field.startsWith("i")) {
+      if (fd === undefined || ino !== undefined || field.length === 1) throw Error("holder-output-invalid");
+      ino = field.slice(1);
+    } else throw Error("holder-output-invalid");
+  }
+  finish();
+  if (pid === undefined || pid > 0 && !hasCwd) throw Error("holder-output-invalid");
+  return result;
+}
+function heldFile(row: RetireOpenFile, inspectSession: boolean): { sqlite: boolean; session: string | null } {
+  const file = row.path;
+  if (typeof row.dev !== "string" || !/^[0-9]+$/.test(row.dev) || typeof row.ino !== "string" || !/^[0-9]+$/.test(row.ino)) throw Error("holder-output-invalid");
+  const named = lstatSync(file, { bigint: true });
+  if (!named.isFile()) throw Error("holder-unavailable");
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.dev !== named.dev || before.ino !== named.ino || String(before.dev) !== row.dev || String(before.ino) !== row.ino) throw Error("holder-drift");
+    const buffer = Buffer.alloc(inspectSession ? 16384 : 16), count = readSync(fd, buffer, 0, buffer.length, 0);
+    const prefix = buffer.subarray(0, count), after = fstatSync(fd, { bigint: true }), current = lstatSync(file, { bigint: true });
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
+        current.dev !== before.dev || current.ino !== before.ino || current.size !== before.size || current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs) throw Error("holder-drift");
+    const sqlite = prefix.length >= 16 && prefix.subarray(0, 16).toString("binary") === "SQLite format 3\0";
+    if (!inspectSession || sqlite) return { sqlite, session: null };
+    let index = 0;
+    while (index < prefix.length && [9, 10, 13, 32].includes(prefix[index])) index++;
+    if (prefix[index] !== 123) return { sqlite, session: null };
+    const end = prefix.indexOf(10);
+    if (end < 0 && count === buffer.length) throw Error("holder-unavailable");
+    let header: unknown;
+    try { header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(prefix.subarray(0, end < 0 ? count : end))); }
+    catch { throw Error("holder-unavailable"); }
+    if (!header || typeof header !== "object" || Array.isArray(header)) return { sqlite, session: null };
+    const headerRow = header as Record<string, unknown>;
+    if (headerRow.type !== "session") return { sqlite, session: null };
+    if (typeof headerRow.id !== "string" || !headerRow.id) throw Error("holder-unavailable");
+    return { sqlite, session: headerRow.id };
+  } finally { closeSync(fd); }
+}
+export function createRetireHolderPort(sources: RetireHolderSources): RetireHolderPort {
+  return { async inspect(sessionIds, dbPaths) {
+    if (sessionIds.some(id => typeof id !== "string" || !id) || dbPaths.some(file => !path(file))) throw Error("holder-path-invalid");
+    const wanted = new Set(sessionIds), sensitive = new Set<string>(), insensitive = new Set<string>(), volumes = new Map<number, boolean>();
+    for (const file of dbPaths) for (const suffix of ["", "-wal", "-shm"]) {
+      const candidate = canonicalCandidate(file + suffix), dev = lstatSync(candidate.ancestor).dev;
+      if (!volumes.has(dev)) volumes.set(dev, caseInsensitiveVolume(candidate.ancestor));
+      if (volumes.get(dev)) insensitive.add(foldPath(candidate.canonical)); else sensitive.add(candidate.canonical);
+    }
+    const select = (rows: readonly RetireOpenFile[]) => {
+      const cwd = new Map<number, string>(), matches: Array<{ pid: number; fd: string; path: string; session: string | null; database: boolean }> = [];
+      for (const row of rows) {
+        if (!Number.isSafeInteger(row.pid) || row.pid <= 0 || typeof row.fd !== "string" || typeof row.path !== "string") throw Error("holder-output-invalid");
+        if (row.fd === "cwd") {
+          if (!path(row.path) || cwd.has(row.pid)) throw Error("holder-unavailable");
+          cwd.set(row.pid, row.path);
+        }
+      }
+      for (const row of rows) {
+        if (!(row.fd === "mem" || /^[0-9]+[rwu]?$/.test(row.fd)) || !isAbsolute(row.path)) continue;
+        if (row.path.endsWith(" (deleted)")) throw Error("holder-unavailable");
+        if (!path(row.path)) throw Error("holder-unavailable");
+        const canonical = canonicalCandidate(row.path).canonical, evidence = heldFile(row, wanted.size > 0);
+        const database = evidence.sqlite || sensitive.has(canonical) || insensitive.has(foldPath(canonical)) || /-(?:wal|shm|journal)$/i.test(canonical) || /\/project\.db$/i.test(canonical);
+        const session = evidence.session;
+        if (database || session && wanted.has(session)) matches.push({ ...row, session: session && wanted.has(session) ? session : null, database });
+      }
+      const observations = matches.map(row => {
+        const working = row.database ? cwd.get(row.pid) : undefined;
+        if (row.database && !working) throw Error("holder-unavailable");
+        return { ...row, cwd: working ? realpathSync(working) : null };
+      }).sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b)));
+      return observations;
+    };
+    const first = select(await sources.scan()), births = new Map<number, string>();
+    for (const row of first) if (!births.has(row.pid)) {
+      const birth = await sources.birth(row.pid);
+      if (!birth) throw Error("holder-unavailable");
+      births.set(row.pid, birth);
+    }
+    const last = select(await sources.scan());
+    if (canonicalJson(first) !== canonicalJson(last)) throw Error("holder-drift");
+    for (const [pid, birth] of births) if (await sources.birth(pid) !== birth) throw Error("holder-drift");
+    return { sessions: [...new Set(first.flatMap(row => row.session ? [row.session] : []))].sort(),
+      cwds: [...new Set(first.flatMap(row => row.cwd ? [row.cwd] : []))].sort() };
+  } };
+}
+const executeHolder = promisify(execFile);
+const localRetireHolders = createRetireHolderPort({
+  async scan() {
+    if (process.platform !== "darwin") throw Error("holder-unavailable");
+    const options = { encoding: "utf8" as const, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } };
+    let help: string;
+    try { const result = await executeHolder("/usr/sbin/lsof", ["-h"], options); help = result.stdout + result.stderr; }
+    catch (error) {
+      const failure = error as { code?: string | number; stdout?: string; stderr?: string; signal?: string | null };
+      if (failure.code !== 1 || failure.signal) throw Error("holder-unavailable");
+      help = (failure.stdout ?? "") + (failure.stderr ?? "");
+    }
+    if (!help.includes("Anyone can list all files")) throw Error("holder-unavailable");
+    const processList = await executeHolder("/bin/ps", ["-axo", "pid=,stat="], options);
+    if (processList.stderr.trim()) throw Error("holder-unavailable");
+    const expected = parseRetireProcessTable(processList.stdout);
+    const cacheArgs = /(?:^|\s)-D(?:\s|,|$)/m.test(help) ? ["-Di"] : [];
+    const { stdout, stderr } = await executeHolder("/usr/sbin/lsof", [...cacheArgs, "-nP", "-F0pftnDi"], options);
+    if (stderr.trim()) throw Error("holder-unavailable");
+    const rows = parseRetireLsof(stdout);
+    const observed = stdout.split("\0").map(field => field.replace(/^\n+/, "")).filter(field => /^p[1-9][0-9]*$/.test(field)).map(field => Number(field.slice(1)));
+    await verifyRetireCoverage(expected, observed, async pid => (await probeLocalProcess(pid)).kind);
+    return rows;
+  },
+  async birth(pid) { const state = await probeLocalProcess(pid); return state.kind === "live" && state.startIdentity ? state.startIdentity : null; },
+});
+export type RetireOptions = { root: string; expectFile: string; protectFile: string; confirm?: string; holders?: RetireHolderPort };
+type ProjectEntry = { kind: "absent-registration" | "stub-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; evidenceDigest?: string } |
+  { kind: "legacy-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; fileSha256: string; userVersion: number };
+type BindingEntry = { kind: "stale-binding"; sessionId: string; worktreeRoot: string; rowDigest: string };
+export type RetireEntry = ProjectEntry | BindingEntry;
 type Row = Record<string, unknown>;
 type SavedRow = { id: number; row: Row };
 type Table = { columns: string[]; rows: SavedRow[] } | null;
@@ -48,14 +236,22 @@ function expected(file: string): RetireEntry[] {
   const entries = input.map((item): RetireEntry => {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw Error("expect-invalid");
     const fields = Object.keys(item).sort().join(",");
-    if (fields !== "dbPath,kind,projectKey,realPath,rowDigest" && fields !== "dbPath,evidenceDigest,kind,projectKey,realPath,rowDigest") throw Error("expect-invalid");
     const e = item as RetireEntry;
-    if (!(e.kind === "absent-registration" || e.kind === "stub-store") || !path(e.projectKey) || !path(e.realPath) || !path(e.dbPath) ||
-        !inside(e.projectKey, e.realPath) || !/^[a-f0-9]{64}$/.test(e.rowDigest) ||
-        e.evidenceDigest !== undefined && !/^[a-f0-9]{64}$/.test(e.evidenceDigest)) throw Error("expect-invalid");
+    if (typeof e.rowDigest !== "string" || !/^[a-f0-9]{64}$/.test(e.rowDigest)) throw Error("expect-invalid");
+    if (e.kind === "stale-binding") {
+      if (fields !== "kind,rowDigest,sessionId,worktreeRoot" || typeof e.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(e.sessionId) || !path(e.worktreeRoot)) throw Error("expect-invalid");
+    } else {
+      if (e.kind === "legacy-store") {
+        if (fields !== "dbPath,fileSha256,kind,projectKey,realPath,rowDigest,userVersion" || typeof e.fileSha256 !== "string" || !/^[a-f0-9]{64}$/.test(e.fileSha256) || !Number.isSafeInteger(e.userVersion) || e.userVersion < 0 || e.userVersion >= 14) throw Error("expect-invalid");
+      } else if (!(e.kind === "absent-registration" || e.kind === "stub-store") ||
+          fields !== "dbPath,kind,projectKey,realPath,rowDigest" && fields !== "dbPath,evidenceDigest,kind,projectKey,realPath,rowDigest" ||
+          e.evidenceDigest !== undefined && (typeof e.evidenceDigest !== "string" || !/^[a-f0-9]{64}$/.test(e.evidenceDigest))) throw Error("expect-invalid");
+      if (!path(e.projectKey) || !path(e.realPath) || !path(e.dbPath) || !pathRelations(e.projectKey).overlaps(e.realPath)) throw Error("expect-invalid");
+    }
     return e;
   });
-  if (new Set(entries.map(e => e.projectKey)).size !== entries.length || new Set(entries.map(e => e.dbPath)).size !== entries.length) throw Error("expect-duplicate");
+  const projects = entries.filter((e): e is ProjectEntry => e.kind !== "stale-binding"), bindings = entries.filter((e): e is BindingEntry => e.kind === "stale-binding");
+  if (new Set(projects.map(e => e.projectKey)).size !== projects.length || new Set(projects.map(e => e.dbPath)).size !== projects.length || new Set(bindings.map(e => e.sessionId)).size !== bindings.length) throw Error("expect-duplicate");
   return entries;
 }
 function canonicalCandidate(value: string): { canonical: string; ancestor: string } {
@@ -91,6 +287,22 @@ function caseInsensitiveVolume(ancestor: string): boolean {
   }
 }
 const foldPath = (value: string) => value.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
+const entryPaths = (e: RetireEntry): string[] => e.kind === "stale-binding" ? [e.worktreeRoot] : [e.projectKey, e.realPath, e.dbPath];
+function pathRelations(base: string): { contains(value: unknown): boolean; equal(value: unknown): boolean; overlaps(value: unknown): boolean } {
+  const candidate = canonicalCandidate(base), insensitive = caseInsensitiveVolume(candidate.ancestor);
+  const left = insensitive ? foldPath(candidate.canonical) : candidate.canonical;
+  const checked = (value: unknown) => {
+    if (value === null || value === undefined) return null;
+    if (!path(value)) throw Error("catalog-path-invalid");
+    const canonical = canonicalCandidate(value).canonical;
+    return insensitive ? foldPath(canonical) : canonical;
+  };
+  return {
+    contains(value) { const other = checked(value); return other !== null && inside(left, other); },
+    equal(value) { const other = checked(value); return other !== null && left === other; },
+    overlaps(value) { const other = checked(value); return other !== null && (inside(left, other) || inside(other, left)); },
+  };
+}
 function protection(file: string, entries: readonly RetireEntry[]): Plan["protection"] {
   if (!file) throw Error("protect-required");
   const bytes = readInput(file, 4 * 1024 * 1024);
@@ -98,10 +310,11 @@ function protection(file: string, entries: readonly RetireEntry[]): Plan["protec
   const raw = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
   if (raw.some(item => !path(item))) throw Error("protect-invalid");
   const paths = raw.map(canonicalCandidate);
-  const candidates = entries.flatMap(e => [e.projectKey, e.realPath, e.dbPath]).map(canonicalCandidate);
+  const candidates = entries.flatMap(entryPaths).map(canonicalCandidate);
   if (candidates.some(item => paths.some(p => {
     const fold = caseInsensitiveVolume(p.ancestor) || caseInsensitiveVolume(item.ancestor);
-    return inside(fold ? foldPath(p.canonical) : p.canonical, fold ? foldPath(item.canonical) : item.canonical);
+    const left = fold ? foldPath(p.canonical) : p.canonical, right = fold ? foldPath(item.canonical) : item.canonical;
+    return inside(left, right) || inside(right, left);
   }))) throw Error("protected-path");
   return { file, sha256: hash(bytes), paths: [...new Set(paths.map(p => p.canonical))].sort() };
 }
@@ -110,8 +323,9 @@ function absent(target: string): void {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 }
 function absenceEvidence(target: string): unknown {
-  const home = realpathSync(userInfo().homedir);
-  if (!inside(home, target) || target === home) throw Error("path-outside-home");
+  const home = realpathSync(userInfo().homedir), insensitive = caseInsensitiveVolume(home);
+  const comparable = (value: string) => insensitive ? foldPath(value) : value;
+  if (!inside(comparable(home), comparable(target)) || comparable(target) === comparable(home)) throw Error("path-outside-home");
   absent(target);
   let current = dirname(target);
   while (true) {
@@ -119,16 +333,16 @@ function absenceEvidence(target: string): unknown {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; current = dirname(current); }
   }
   const owner = lstatSync(current);
-  if (!owner.isDirectory() || owner.isSymbolicLink() || realpathSync(current) !== current || owner.uid !== process.getuid?.() || (owner.mode & 0o022) !== 0) throw Error("ancestor-unsafe");
+  if (!owner.isDirectory() || owner.isSymbolicLink() || comparable(realpathSync(current)) !== comparable(current) || owner.uid !== process.getuid?.() || (owner.mode & 0o022) !== 0) throw Error("ancestor-unsafe");
   const device = lstatSync(home).dev, chain: Array<{ path: string; dev: number; ino: number; mode: number; uid: number }> = [];
-  while (inside(home, current)) {
+  while (inside(comparable(home), comparable(current))) {
     const st = lstatSync(current);
     if (!st.isDirectory() || st.isSymbolicLink() || st.dev !== device) throw Error("mount-boundary");
     chain.push({ path: current, dev: st.dev, ino: st.ino, mode: st.mode, uid: st.uid });
-    if (current === home) break;
+    if (comparable(current) === comparable(home)) break;
     current = dirname(current);
   }
-  if (current !== home) throw Error("path-outside-home");
+  if (comparable(current) !== comparable(home)) throw Error("path-outside-home");
   return chain;
 }
 function memoryDb(bytes: Buffer): Database.Database {
@@ -141,8 +355,8 @@ function memoryDb(bytes: Buffer): Database.Database {
   catch (error) { db.close(); throw error; }
   return db;
 }
-function stubEvidence(root: string, e: RetireEntry): { directories: unknown[]; file: unknown; storeKey: string | null } {
-  if (inside(join(root, "roam", "stores"), e.dbPath)) throw Error("private-store");
+function stubEvidence(root: string, e: Extract<ProjectEntry, { kind: "absent-registration" | "stub-store" }>): { directories: unknown[]; file: unknown; storeKey: string | null } {
+  if (pathRelations(join(root, "roam", "stores")).contains(e.dbPath)) throw Error("private-store");
   const directories = [...new Set([e.projectKey, e.realPath])].map(p => {
     const st = lstatSync(p);
     if (!st.isDirectory() || st.isSymbolicLink() || realpathSync(p) !== p || st.uid !== process.getuid?.() || (st.mode & 0o022) !== 0) throw Error("stub-directory-unsafe");
@@ -174,7 +388,56 @@ function stubEvidence(root: string, e: RetireEntry): { directories: unknown[]; f
   } finally { db.close(); }
   return { directories, file: { dev: before.dev, ino: before.ino, mode: before.mode, uid: before.uid, size: before.size, sha256: hash(bytes) }, storeKey };
 }
-const tables = ["projects", "roam_store_links", "roam_folder_associations", "roam_workspace_maps", "roam_repo_maps", "roam_cursors", "session_bindings", "run_routes", "roam_locations"] as const;
+function legacyEvidence(root: string, e: Extract<ProjectEntry, { kind: "legacy-store" }>): { dev: string; ino: string; mode: string; uid: string; size: string; sha256: string; userVersion: number; storeKey: string | null; directories: Array<{ path: string; dev: string; ino: string }> } {
+  if (pathRelations(join(root, "roam", "stores")).contains(e.dbPath)) throw Error("private-store");
+  const directories: Array<{ path: string; dev: string; ino: string }> = [];
+  for (const dir of new Set([e.projectKey, e.realPath])) {
+    try {
+      let info = lstatSync(dir, { bigint: true });
+      if (info.isSymbolicLink()) info = lstatSync(realpathSync(dir), { bigint: true });
+      if (info.isDirectory()) directories.push({ path: dir, dev: String(info.dev), ino: String(info.ino) });
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+  const noSidecars = () => {
+    const dir = dirname(e.dbPath), insensitive = caseInsensitiveVolume(dir);
+    const normalize = (value: string) => insensitive ? foldPath(value) : value;
+    const name = normalize(basename(e.dbPath));
+    if (readdirSync(dir).some(item => { const candidate = normalize(item); return candidate === `${name}-wal` || candidate === `${name}-shm` || candidate === `${name}-journal` || candidate.startsWith(`${name}-mj`); })) throw Error("sqlite-sidecar");
+  };
+  noSidecars();
+  const before = lstatSync(e.dbPath, { bigint: true }), bytes = databaseBytes(e.dbPath, 256 * 1024 * 1024);
+  let storeKey: string | null = null;
+  if (hash(bytes) !== e.fileSha256) throw Error("legacy-drift");
+  const db = new DatabaseSync(`${pathToFileURL(e.dbPath).href}?mode=ro&immutable=1`, { readOnly: true });
+  try {
+    const version = db.prepare("PRAGMA user_version").get()?.user_version;
+    if (version !== e.userVersion || typeof version !== "number" || version >= 14) throw Error("legacy-version");
+    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw Error("database-invalid");
+    const schema = db.prepare("SELECT type FROM sqlite_schema WHERE name=? COLLATE NOCASE AND type IN ('table','view')");
+    const meta = schema.get("roam_meta");
+    if (meta) {
+      if (meta.type !== "table") throw Error("legacy-stream");
+      const columns = db.prepare("PRAGMA table_info(roam_meta)").all();
+      const hasColumn = (name: string) => columns.some(column => typeof column.name === "string" && column.name.toLowerCase() === name);
+      if (!hasColumn("stream_id") || db.prepare("SELECT 1 FROM roam_meta WHERE stream_id IS NOT NULL LIMIT 1").get()) throw Error("legacy-stream");
+      if (hasColumn("store_key")) {
+        const rows = db.prepare("SELECT store_key FROM roam_meta LIMIT 2").all();
+        if (rows.length > 1 || rows.some(row => row.store_key !== null && (typeof row.store_key !== "string" || !/^(worktree|repo):.+/.test(row.store_key)))) throw Error("legacy-key-invalid");
+        storeKey = (rows[0]?.store_key as string | null | undefined) ?? null;
+      }
+    }
+    for (const table of ["roam_changes", "roam_versions", "roam_sessions"]) {
+      const found = schema.get(table);
+      if (found && (found.type !== "table" || db.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get())) throw Error("legacy-stream");
+    }
+  } finally { db.close(); }
+  const again = databaseBytes(e.dbPath, 256 * 1024 * 1024), after = lstatSync(e.dbPath, { bigint: true });
+  noSidecars();
+  if (hash(again) !== e.fileSha256 || before.dev !== after.dev || before.ino !== after.ino || before.mode !== after.mode || before.uid !== after.uid ||
+      before.nlink !== after.nlink || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw Error("legacy-changed");
+  return { dev: String(before.dev), ino: String(before.ino), mode: String(before.mode), uid: String(before.uid), size: String(before.size), sha256: e.fileSha256, userVersion: e.userVersion, storeKey, directories };
+}
+const tables = ["projects", "roam_store_links", "roam_folder_associations", "roam_workspace_maps", "roam_repo_maps", "roam_cursors", "session_bindings", "run_routes", "roam_locations", "session_homes", "roam_home_actions"] as const;
 function safeValue(v: unknown): unknown {
   if (typeof v === "bigint") { const n = Number(v); if (!Number.isSafeInteger(n)) throw Error("catalog-value-invalid"); return n; }
   if (Buffer.isBuffer(v)) return { blobBase64: v.toString("base64") };
@@ -182,10 +445,12 @@ function safeValue(v: unknown): unknown {
   throw Error("catalog-value-invalid");
 }
 function capture(db: Database.Database): Record<string, Table> {
-  const found = new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as { name: string }[]).map(r => r.name));
+  const found = (db.prepare("SELECT name,type FROM sqlite_schema WHERE type IN ('table','view')").all() as { name: string; type: string }[]);
   const result: Record<string, Table> = {};
   for (const name of tables) {
-    if (!found.has(name)) { result[name] = null; continue; }
+    const matching = found.filter(row => row.name.toLowerCase() === name);
+    if (!matching.length) { result[name] = null; continue; }
+    if (matching.length !== 1 || matching[0].type !== "table") throw Error("catalog-schema-incomplete");
     const columns = (db.prepare(`PRAGMA table_info("${name}")`).all() as { name: string }[]).map(r => r.name);
     const rows = (db.prepare(`SELECT rowid AS __retire_rowid, * FROM "${name}" ORDER BY rowid`).safeIntegers().all() as Row[]).map(raw => {
       const { __retire_rowid, ...other } = raw;
@@ -197,6 +462,17 @@ function capture(db: Database.Database): Record<string, Table> {
   }
   for (const name of ["projects", "session_bindings", "run_routes"]) if (!result[name]) throw Error("catalog-schema-incomplete");
   if (!!result.roam_store_links !== !!result.roam_folder_associations) throw Error("catalog-schema-incomplete");
+  const required: Record<string, string[]> = {
+    projects: ["project_key", "real_path", "db_path"], session_bindings: ["session_id", "worktree_root"], run_routes: ["session_id", "db_path"],
+    roam_store_links: ["store_key", "file", "dev", "ino"], roam_folder_associations: ["path", "dev", "ino", "worktree_key", "repo_key"],
+    roam_workspace_maps: ["repo_key", "workspace_id", "path"], roam_repo_maps: ["repo_key", "path"],
+    roam_cursors: ["peer_machine", "peer_stream"], roam_locations: ["session_id", "stores_json", "cwd", "file"],
+    session_homes: ["session_id"], roam_home_actions: ["session_id"],
+  };
+  for (const [name, columns] of Object.entries(required)) if (result[name] && columns.some(column => !result[name]!.columns.includes(column))) throw Error("catalog-schema-incomplete");
+  for (const name of ["session_bindings", "run_routes", "roam_locations", "session_homes", "roam_home_actions"]) {
+    if (result[name]?.rows.some(({ row }) => typeof row.session_id !== "string" || !row.session_id)) throw Error("catalog-liveness-invalid");
+  }
   return result;
 }
 function catalogSnapshot(file: string): { source: CatalogSource; bytes: Buffer; stat: BigIntStats } {
@@ -205,22 +481,62 @@ function catalogSnapshot(file: string): { source: CatalogSource; bytes: Buffer; 
   if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw Error("catalog-changed");
   return { source: { path: file, dev: String(before.dev), ino: String(before.ino), size: bytes.length, sha256: hash(bytes) }, bytes, stat: before };
 }
-function plan(root: string, source: CatalogSource, entries: RetireEntry[], protect: Plan["protection"], db: Database.Database): Plan {
+async function plan(root: string, source: CatalogSource, entries: RetireEntry[], protect: Plan["protection"], db: Database.Database, holders: RetireHolderPort): Promise<Plan> {
   const catalog = capture(db), get = (name: string) => catalog[name]?.rows ?? [];
-  const paths = new Set(entries.flatMap(e => [e.projectKey, e.realPath, e.dbPath]));
-  const projectPaths = new Set(entries.flatMap(e => [e.projectKey, e.realPath]));
+  const projectEntries = entries.filter((e): e is ProjectEntry => e.kind !== "stale-binding"), bindingEntries = entries.filter((e): e is BindingEntry => e.kind === "stale-binding");
+  const paths = new Set(projectEntries.flatMap(entryPaths));
+  const projectPaths = new Set(projectEntries.flatMap(e => [e.projectKey, e.realPath]));
   const selected = (value: unknown) => typeof value === "string" && paths.has(value);
-  const inProject = (value: unknown) => typeof value === "string" && path(value) && entries.some(e => inside(e.projectKey, value) || inside(e.realPath, value) || value === e.dbPath);
-  const projects = entries.map(e => {
+  const relations = projectEntries.map(e => ({ entry: e, roots: [pathRelations(e.projectKey), pathRelations(e.realPath)], db: pathRelations(e.dbPath) }));
+  const inProject = (value: unknown) => relations.some(r => r.roots.some(root => root.contains(value)) || r.db.equal(value));
+  const projects = projectEntries.map(e => {
     const matches = get("projects").filter(r => r.row.project_key === e.projectKey);
     const row = matches[0];
     if (matches.length !== 1 || row.row.real_path !== e.realPath || row.row.db_path !== e.dbPath || digest(row.row) !== e.rowDigest) throw Error("catalog-drift");
     return row;
   });
+  const dbPaths = get("projects").map(r => r.row.db_path);
+  if (dbPaths.some(value => !path(value))) throw Error("catalog-path-invalid");
+  const live = await holders.inspect(bindingEntries.map(e => e.sessionId), dbPaths as string[]);
+  if (!live || !Array.isArray(live.sessions) || !Array.isArray(live.cwds) || live.sessions.some(s => typeof s !== "string") || live.cwds.some(c => !path(c))) throw Error("holder-unavailable");
+  const guarded = entries.flatMap(entryPaths).map(pathRelations);
+  if (live.cwds.some(cwd => guarded.some(candidate => candidate.overlaps(cwd)))) throw Error("live-cwd-protected");
   if (get("projects").some(r => !projects.includes(r) && (selected(r.row.project_key) || selected(r.row.real_path) || selected(r.row.db_path)))) throw Error("shared-registration");
   if (get("session_bindings").some(r => !path(r.row.worktree_root))) throw Error("binding-invalid");
   if (get("run_routes").some(r => !path(r.row.db_path))) throw Error("route-invalid");
-  if (get("session_bindings").some(r => inProject(r.row.worktree_root))) throw Error("binding-reference");
+  const bindings = bindingEntries.map(e => {
+    const matches = get("session_bindings").filter(r => r.row.session_id === e.sessionId);
+    if (matches.length !== 1 || matches[0].row.worktree_root !== e.worktreeRoot || digest(matches[0].row) !== e.rowDigest) throw Error("catalog-drift");
+    const rootRelation = pathRelations(e.worktreeRoot);
+    const registered = get("projects").filter(r => rootRelation.overlaps(r.row.project_key) || rootRelation.overlaps(r.row.real_path));
+    if (registered.some(r => !projects.includes(r) || projectEntries[projects.indexOf(r)].kind !== "absent-registration")) throw Error("binding-retained-project");
+    if ([...get("roam_folder_associations"), ...get("roam_workspace_maps"), ...get("roam_repo_maps")].some(r => rootRelation.overlaps(r.row.path) && !projectPaths.has(String(r.row.path)))) throw Error("binding-retained-map");
+    if (live.sessions.includes(e.sessionId) || get("session_homes").some(r => r.row.session_id === e.sessionId) ||
+        get("roam_locations").some(r => r.row.session_id === e.sessionId) || get("roam_home_actions").some(r => r.row.session_id === e.sessionId) ||
+        get("run_routes").some(r => r.row.session_id === e.sessionId)) throw Error("binding-live");
+    return matches[0];
+  });
+  if (bindingEntries.length) {
+    const ids = new Set(bindingEntries.map(e => e.sessionId));
+    for (const cursor of get("roam_cursors")) {
+      const stream = cursor.row.peer_stream;
+      if (cursor.row.peer_machine !== "" || typeof stream !== "string" || !stream.startsWith("spider-local:")) continue;
+      const separator = stream.indexOf(":", "spider-local:".length);
+      if (separator < 0) throw Error("binding-liveness-invalid");
+      let record: unknown;
+      try { record = JSON.parse(stream.slice(separator + 1)); } catch { throw Error("binding-liveness-invalid"); }
+      if (!Array.isArray(record) || record.length !== 2 || typeof record[0] !== "string") throw Error("binding-liveness-invalid");
+      const pending: unknown[] = [record]; let visited = 0;
+      while (pending.length) {
+        if (++visited > 100000) throw Error("binding-liveness-invalid");
+        const value = pending.pop();
+        if (typeof value === "string" && ids.has(value)) throw Error("binding-live");
+        if (Array.isArray(value)) pending.push(...value);
+        else if (value && typeof value === "object") pending.push(...Object.keys(value), ...Object.values(value));
+      }
+    }
+  }
+  if (get("session_bindings").some(r => !bindings.includes(r) && inProject(r.row.worktree_root))) throw Error("binding-reference");
   if (get("run_routes").some(r => inProject(r.row.db_path))) throw Error("route-reference");
   const folders = get("roam_folder_associations").filter(r => projectPaths.has(String(r.row.path)));
   const workspaces = get("roam_workspace_maps").filter(r => projectPaths.has(String(r.row.path)));
@@ -233,11 +549,12 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
        ...get("roam_repo_maps").filter(r => !repos.includes(r))].some(r => inProject(r.row.path))) throw Error("nested-mapping-reference");
   if (get("projects").some(r => !projects.includes(r) && (inProject(r.row.project_key) || inProject(r.row.real_path) || inProject(r.row.db_path)))) throw Error("nested-registration-reference");
   const workKeys = new Set<string>();
-  const stubs = new Map(entries.filter(e => e.kind === "stub-store").map(e => [e, stubEvidence(root, e)]));
-  for (const stub of stubs.values()) {
-    if (stub.storeKey) {
-      workKeys.add(stub.storeKey);
-      if (stub.storeKey.startsWith("repo:")) repoKeys.add(stub.storeKey);
+  const stubs = new Map(projectEntries.filter((e): e is Exclude<ProjectEntry, { kind: "legacy-store" }> => e.kind === "stub-store").map(e => [e, stubEvidence(root, e)]));
+  const legacies = new Map(projectEntries.filter((e): e is Extract<ProjectEntry, { kind: "legacy-store" }> => e.kind === "legacy-store").map(e => [e, legacyEvidence(root, e)]));
+  for (const evidence of [...stubs.values(), ...legacies.values()]) {
+    if (evidence.storeKey) {
+      workKeys.add(evidence.storeKey);
+      if (evidence.storeKey.startsWith("repo:")) repoKeys.add(evidence.storeKey);
     }
   }
   for (const r of folders) { if (typeof r.row.worktree_key !== "string") throw Error("association-invalid"); workKeys.add(r.row.worktree_key); }
@@ -245,18 +562,18 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
     if (typeof r.row.repo_key !== "string" || typeof r.row.workspace_id !== "string") throw Error("workspace-invalid");
     workKeys.add(`worktree:${r.row.repo_key}:${r.row.workspace_id}`);
   }
-  const dbPaths = new Set(entries.map(e => e.dbPath));
+  const selectedDbPaths = new Set(projectEntries.map(e => e.dbPath));
   const redirectPrefix = "spider-local:mapping-redirect:";
   for (const r of get("roam_cursors")) {
     if (r.row.peer_machine !== "" || typeof r.row.peer_stream !== "string" || !r.row.peer_stream.startsWith(redirectPrefix)) continue;
     let value: unknown;
     try { value = JSON.parse(r.row.peer_stream.slice(redirectPrefix.length)); } catch { throw Error("mapping-invalid"); }
     if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== "string" || !path(value[1])) throw Error("mapping-invalid");
-    if (dbPaths.has(value[1])) workKeys.add(value[0]);
+    if (selectedDbPaths.has(value[1])) workKeys.add(value[0]);
   }
   const links = get("roam_store_links").filter(r => selected(r.row.file) || typeof r.row.store_key === "string" && workKeys.has(r.row.store_key));
   for (const link of links) {
-    if (!entries.some(e => e.dbPath === link.row.file) || typeof link.row.store_key !== "string") throw Error("link-ambiguous");
+    if (!projectEntries.some(e => e.dbPath === link.row.file) || typeof link.row.store_key !== "string") throw Error("link-ambiguous");
     workKeys.add(link.row.store_key);
   }
   if (get("roam_store_links").some(r => !links.includes(r) && inProject(r.row.file))) throw Error("nested-link-reference");
@@ -283,7 +600,8 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
     if (stream.startsWith(managed)) {
       let placement: unknown;
       try { placement = JSON.parse(stream.slice(managed.length)); } catch { throw Error("placement-invalid"); }
-      if (!Array.isArray(placement) || placement.length !== 2 || !placement[1] || typeof placement[1] !== "object" || Array.isArray(placement[1])) throw Error("placement-invalid");
+      if (!Array.isArray(placement) || placement.length !== 2 || typeof placement[0] !== "string" || !placement[1] || typeof placement[1] !== "object" || Array.isArray(placement[1])) throw Error("placement-invalid");
+      if (bindingEntries.some(e => e.sessionId === placement[0])) throw Error("binding-live");
       const value = placement[1] as Row;
       if (!Array.isArray(value.stores) || value.stores.some(s => typeof s !== "string")) throw Error("placement-invalid");
       if (value.stores.some(s => workKeys.has(s) || repoKeys.has(s)) || inProject(value.cwd) || inProject(value.file)) throw Error("placement-reference");
@@ -301,17 +619,19 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
       if (workKeys.has(parsed[0]) || repoKeys.has(parsed[0]) || workKeys.has(String(target.store_key)) || repoKeys.has(String(target.store_key)) || inProject(target.target_path)) throw Error("mapping-intent-reference");
     } else {
       if (!path(parsed[1])) throw Error("mapping-invalid");
-      if (repoKeys.has(parsed[0]) || (workKeys.has(parsed[0]) && !dbPaths.has(parsed[1])) || (inProject(parsed[1]) && !dbPaths.has(parsed[1]))) throw Error("redirect-ambiguous");
-      if (dbPaths.has(parsed[1])) redirects.push(r);
+      if (repoKeys.has(parsed[0]) || (workKeys.has(parsed[0]) && !selectedDbPaths.has(parsed[1])) || (inProject(parsed[1]) && !selectedDbPaths.has(parsed[1]))) throw Error("redirect-ambiguous");
+      if (selectedDbPaths.has(parsed[1])) redirects.push(r);
     }
   }
-  const derivedRepo = (row: Row): string | null => {
-    if (!path(row.project_key) || !path(row.db_path) || row.db_path !== join(row.project_key, ".spider", "project.db")) return null;
+  const derivedRepo = (row: Row, conservative = false): string | null => {
+    if (!path(row.project_key) || !path(row.db_path)) return null;
+    const expected = join(row.project_key, ".spider", "project.db");
+    if (row.db_path !== expected && (!conservative || !pathRelations(expected).equal(row.db_path))) return null;
     if (row.git_common_dir !== null && row.git_common_dir !== undefined) {
       if (!path(row.git_common_dir)) throw Error("repo-location-invalid");
       return join(row.git_common_dir, "spider", "repo.db");
     }
-    return row.real_path === row.project_key ? join(row.project_key, ".spider", "repo.db") : null;
+    return row.real_path === row.project_key || conservative && pathRelations(row.project_key).equal(row.real_path) ? join(row.project_key, ".spider", "repo.db") : null;
   };
   const privatePair = (row: Row, folderRows: SavedRow[], linkRows: SavedRow[]) => {
     const associated = folderRows.filter(f => f.row.path === row.project_key && typeof row.repo_key === "string" && f.row.repo_key === `repo:${row.repo_key}`);
@@ -320,19 +640,40 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
     const repo = linkRows.filter(l => l.row.store_key === associated[0].row.repo_key);
     return work.length === 1 && repo.length === 1 && work[0].row.file === row.db_path && work[0].row.storage === "private" && repo[0].row.storage === "private";
   };
-  const observations = entries.map((e, index) => {
+  for (const [legacy, evidence] of legacies) {
+    const related = [pathRelations(legacy.projectKey), pathRelations(legacy.realPath), pathRelations(legacy.dbPath)], key = evidence.storeKey;
+    const validIdentity = (row: Row) => {
+      if (typeof row.dev !== "string" || !/^[0-9]+$/.test(row.dev) || typeof row.ino !== "string" || !/^[0-9]+$/.test(row.ino)) throw Error("legacy-link-invalid");
+      return { dev: row.dev, ino: row.ino };
+    };
+    const sameIdentity = (a: { dev: string; ino: string }, b: { dev: string; ino: string }) => a.ino === b.ino && (process.platform === "darwin" || a.dev === b.dev);
+    const identityReference = get("roam_store_links").some(({ row }) => sameIdentity(validIdentity(row), evidence)) ||
+      get("roam_folder_associations").some(({ row }) => evidence.directories.some(dir => sameIdentity(validIdentity(row), dir)));
+    if (identityReference || [...folders, ...workspaces, ...repos].some(r => related.some(p => p.overlaps(r.row.path))) ||
+        links.some(r => related.some(p => p.overlaps(r.row.file))) || key && (
+          get("roam_store_links").some(r => r.row.store_key === key) ||
+          get("roam_folder_associations").some(r => r.row.worktree_key === key || r.row.repo_key === key) ||
+          get("roam_workspace_maps").some(r => `worktree:${r.row.repo_key}:${r.row.workspace_id}` === key) ||
+          get("roam_repo_maps").some(r => `repo:${r.row.repo_key}` === key)) || redirects.some(r => {
+          const parsed = JSON.parse(String(r.row.peer_stream).slice(redirectPrefix.length));
+          return key === parsed[0] || related.some(p => p.overlaps(parsed[1]));
+        })) throw Error("legacy-reference");
+  }
+  const observations: unknown[] = projectEntries.map((e, index) => {
     const row = projects[index].row;
     const pair = privatePair(row, get("roam_folder_associations"), get("roam_store_links"));
-    const repo = pair ? null : derivedRepo(row);
+    // A surviving registration must match the collector's exact discovery rules.
+    const repo = pair ? null : derivedRepo(row, true);
     let repoEvidence: unknown = null;
     if (repo) {
+      const sameRepo = pathRelations(repo);
       const independent = get("projects").some(p => !projects.includes(p) &&
-        !privatePair(p.row, get("roam_folder_associations").filter(f => !folders.includes(f)), get("roam_store_links").filter(l => !links.includes(l))) && derivedRepo(p.row) === repo) ||
-        get("roam_store_links").some(l => !links.includes(l) && l.row.file === repo) ||
+        !privatePair(p.row, get("roam_folder_associations").filter(f => !folders.includes(f)), get("roam_store_links").filter(l => !links.includes(l))) && sameRepo.equal(derivedRepo(p.row))) ||
+        get("roam_store_links").some(l => !links.includes(l) && sameRepo.equal(l.row.file)) ||
         get("roam_cursors").some(r => {
           if (redirects.includes(r) || r.row.peer_machine !== "" || typeof r.row.peer_stream !== "string" || !r.row.peer_stream.startsWith(redirectPrefix)) return false;
           const parsed = JSON.parse(r.row.peer_stream.slice(redirectPrefix.length));
-          return Array.isArray(parsed) && parsed[1] === repo;
+          return Array.isArray(parsed) && sameRepo.equal(parsed[1]);
         });
       if (independent) repoEvidence = { path: repo, independentlyRegistered: true };
       else {
@@ -342,18 +683,21 @@ function plan(root: string, source: CatalogSource, entries: RetireEntry[], prote
     }
     return e.kind === "absent-registration"
       ? { entry: e, repo: repoEvidence, project: absenceEvidence(e.projectKey), real: absenceEvidence(e.realPath), db: absenceEvidence(e.dbPath) }
+      : e.kind === "legacy-store" ? { entry: e, repo: repoEvidence, legacy: legacies.get(e) }
       : { entry: e, repo: repoEvidence, stub: stubs.get(e) };
   });
-  const removed = { projects, roam_store_links: links, roam_folder_associations: folders, roam_workspace_maps: workspaces, roam_repo_maps: repos, roam_cursors: redirects };
+  for (const binding of bindingEntries) observations.push({ entry: binding, root: absenceEvidence(binding.worktreeRoot),
+    liveness: { catalog: ["session_homes", "roam_locations", "roam_home_actions", "run_routes", "roam_cursors"], transcript: "no-open-holder" } });
+  const removed = { projects, session_bindings: bindings, roam_store_links: links, roam_folder_associations: folders, roam_workspace_maps: workspaces, roam_repo_maps: repos, roam_cursors: redirects };
   const schemaRows = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Row[];
   const targets = new Set(Object.entries(removed).filter(([, rows]) => rows.length).map(([name]) => name));
-  if (schemaRows.some(r => r.type === "trigger" && targets.has(String(r.tbl_name)))) throw Error("catalog-trigger-unsafe");
+  if (schemaRows.some(r => r.type === "trigger" && targets.has(String(r.tbl_name).toLowerCase()))) throw Error("catalog-trigger-unsafe");
   for (const table of schemaRows.filter(r => r.type === "table")) {
     const name = String(table.name), quoted = `"${name.replaceAll('"', '""')}"`;
     const foreign = db.prepare(`PRAGMA foreign_key_list(${quoted})`).all() as Array<{ table: string; on_delete: string }>;
-    const relevant = foreign.filter(f => targets.has(f.table));
+    const relevant = foreign.filter(f => targets.has(f.table.toLowerCase()));
     if (!relevant.length) continue;
-    if (name === "roam_folder_associations" && relevant.every(f => f.table === "roam_store_links" && ["NO ACTION", "RESTRICT"].includes(f.on_delete))) continue;
+    if (name.toLowerCase() === "roam_folder_associations" && relevant.every(f => f.table.toLowerCase() === "roam_store_links" && ["NO ACTION", "RESTRICT"].includes(f.on_delete))) continue;
     if (db.prepare(`SELECT 1 FROM ${quoted} LIMIT 1`).get()) throw Error("catalog-foreign-reference");
   }
   return { version: 1, source, schema: digest(schemaRows), entries, protection: protect, observations,
@@ -437,9 +781,9 @@ function audit(root: string, plan: Plan, planDigest: string, state: "prepared" |
   } finally { closeSync(fd); }
 }
 function remove(db: Database.Database, p: Plan): void {
-  for (const name of ["roam_folder_associations", "roam_workspace_maps", "roam_repo_maps", "roam_cursors", "roam_store_links", "projects"]) {
+  for (const name of ["session_bindings", "roam_folder_associations", "roam_workspace_maps", "roam_repo_maps", "roam_cursors", "roam_store_links", "projects"]) {
     if (!p.removed[name].length) continue;
-    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=? LIMIT 1").get(name)) throw Error("catalog-trigger-unsafe");
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1").get(name)) throw Error("catalog-trigger-unsafe");
     const del = db.prepare(`DELETE FROM "${name}" WHERE rowid=?`);
     for (const row of p.removed[name]) if (del.run(row.id).changes !== 1) throw Error("catalog-drift");
   }
@@ -449,7 +793,7 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
   const entries = expected(options.expectFile), protect = protection(options.protectFile, entries), file = join(options.root, "spider.db");
   if (options.confirm === undefined) {
     const snapshot = catalogSnapshot(file), db = memoryDb(snapshot.bytes);
-    try { const p = plan(options.root, snapshot.source, entries, protect, db); return { entries, plan: p, digest: digest(p) }; }
+    try { const p = await plan(options.root, snapshot.source, entries, protect, db, options.holders ?? localRetireHolders); return { entries, plan: p, digest: digest(p) }; }
     finally { db.close(); }
   }
   if (!/^[a-f0-9]{64}$/.test(options.confirm)) throw Error("confirm-invalid");
@@ -477,7 +821,7 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       const stillClosed = await readAdmission(options.root);
       if (canonicalJson(stillClosed) !== canonicalJson(closed)) throw Error("admission-changed");
       const currentEntries = expected(options.expectFile), currentProtect = protection(options.protectFile, currentEntries);
-      const p = plan(options.root, snapshot.source, currentEntries, currentProtect, db), currentDigest = digest(p);
+      const p = await plan(options.root, snapshot.source, currentEntries, currentProtect, db, options.holders ?? localRetireHolders), currentDigest = digest(p);
       if (currentDigest !== options.confirm) throw Error("plan-drift");
       remove(db, p);
       preparedPlan = p; preparedDigest = currentDigest;

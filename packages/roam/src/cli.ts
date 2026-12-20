@@ -101,6 +101,7 @@ const HELP = `Usage: spider <command>
   spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
   spider roam stores prune [--confirm]
   spider roam stores retire --expect <file> --protect <file> (--out <file> | --confirm <digest>)
+    The protect file must list every active worktree, one absolute path per line.
   spider roam repo map <repo-key> <local-store>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
@@ -215,7 +216,7 @@ function setupPendingCause(error: unknown): { code: string } {
   return { code: enrollmentCauseCode(error) };
 }
 
-export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
+export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; retireHolders?: import("./store-retire").RetireHolderPort; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
   if (options?.ledgerUpgrade && argv[0] === "control" && argv[1] === "migrate") return runLedgerUpgradeCli(argv.slice(2), io, options.ledgerUpgrade);
   if (argv[0] === "control" && argv[1] === "migrate" && argv[2] === "collect") {
     const use = "Use spider control migrate collect --cohort <name> --sources <file> --out <file> [--format 1|2].\n";
@@ -279,12 +280,12 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       flags.set(argv[i], argv[i + 1]);
     }
     if (!flags.has("--expect") || !flags.has("--protect") || flags.has("--confirm") === flags.has("--out")) { io.err(use); return 2; }
-    const emptyCounts = () => ({ entries: { "absent-registration": 0, "stub-store": 0 }, removed: {
-      projects: 0, roam_store_links: 0, roam_folder_associations: 0, roam_workspace_maps: 0, roam_repo_maps: 0, roam_cursors: 0,
+    const emptyCounts = () => ({ entries: { "absent-registration": 0, "stub-store": 0, "legacy-store": 0, "stale-binding": 0 }, removed: {
+      projects: 0, session_bindings: 0, roam_store_links: 0, roam_folder_associations: 0, roam_workspace_maps: 0, roam_repo_maps: 0, roam_cursors: 0,
     } });
     try {
       const { retireStores, writeRetirePlan } = await import("./store-retire");
-      const result = await retireStores({ root, expectFile: flags.get("--expect")!, protectFile: flags.get("--protect")!, confirm: flags.get("--confirm") });
+      const result = await retireStores({ root, expectFile: flags.get("--expect")!, protectFile: flags.get("--protect")!, confirm: flags.get("--confirm"), holders: options?.retireHolders });
       const out = flags.get("--out") ?? null;
       if (out) writeRetirePlan(out, result);
       const counts = emptyCounts();

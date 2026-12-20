@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
-import fs, { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import fs, { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { userInfo } from "node:os";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openSqliteRaw } from "@spider/db-core";
 import { canonicalJson } from "../deploy-wire";
 import { setAdmission } from "../deploy-admission";
 import { collectOffline } from "../ledger-upgrade-inventory";
 import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
-import { retireStores } from "../store-retire";
-import { main } from "../cli";
+import { createRetireHolderPort, parseRetireLsof, parseRetireProcessTable, retireStores, verifyRetireCoverage } from "../store-retire";
+import { main as cliMain } from "../cli";
+
+const noHolders = { inspect: async () => ({ sessions: [] as string[], cwds: [] as string[] }) };
+const main: typeof cliMain = (argv, io, options) => cliMain(argv, io, { ...options, retireHolders: noHolders });
 
 const machine = "11111111-1111-4111-8111-111111111111";
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -48,13 +53,13 @@ function fixture(kind: "absent-registration" | "stub-store" = "absent-registrati
     const db = openSqliteRaw(catalog, { fileMustExist: true });
     try { return db.prepare(sql).all(...args); } finally { db.close(); }
   };
-  return { root: global.root, anchor, project, dbPath, expectFile, protectFile, entry, edit, rows };
+  return { root: global.root, anchor, project, dbPath, expectFile, protectFile, entry, edit, rows, holders: noHolders };
 }
 
 it("previews an absent project without changing the catalog", async () => {
   const f = fixture(), catalog = join(f.root, "spider.db");
   const before = readFileSync(catalog);
-  const plan = await retireStores({ root: f.root, expectFile: f.expectFile, protectFile: f.protectFile });
+  const plan = await retireStores(f);
   expect(plan.digest).toMatch(/^[a-f0-9]{64}$/);
   expect(plan.entries).toHaveLength(1);
   expect(readFileSync(catalog)).toEqual(before);
@@ -66,6 +71,47 @@ it("refuses an absent registration when its root is still present", async () => 
   const f = fixture(); mkdirSync(f.project);
   await expect(retireStores(f)).rejects.toThrow();
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+
+it("does not prove absence for a case-aliased existing root", async () => {
+  const f = fixture(), existing = join(f.anchor, "DELETED"), dbPath = join(f.project, "custom.db"); mkdirSync(existing);
+  f.edit("UPDATE projects SET db_path=? WHERE project_key=?", dbPath, f.project);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", f.project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, dbPath, rowDigest: rowHash(row) }]), { mode: 0o600 });
+  const original = fs.lstatSync, originalReal = fs.realpathSync, alternate = join(f.root, "Anchor");
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) =>
+    original(name === f.project ? existing : name === alternate ? f.anchor : name, options as never)) as typeof fs.lstatSync);
+  vi.spyOn(fs, "realpathSync").mockImplementation(((name: fs.PathLike, options?: unknown) =>
+    originalReal(name === f.project ? existing : name, options as never)) as typeof fs.realpathSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(retireStores(f)).rejects.toThrow("path-present");
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+
+it("proves absence through a case-aliased ancestor on an insensitive volume", async () => {
+  const f = fixture(), alias = join(f.root, "Anchor"), project = join(alias, "missing"), dbPath = join(project, "custom.db");
+  f.edit("UPDATE projects SET project_key=?,real_path=?,db_path=? WHERE project_key=?", project, project, dbPath, f.project);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, projectKey: project, realPath: project, dbPath, rowDigest: rowHash(row) }]), { mode: 0o600 });
+  const original = fs.lstatSync, originalReal = fs.realpathSync, home = originalReal(userInfo().homedir);
+  const homeName = basename(home), homeAlias = join(dirname(home), homeName.replace(/[A-Za-z]/, c => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()));
+  const actual = (name: fs.PathLike) => name === homeAlias ? home : typeof name === "string" && (name === alias || name.startsWith(`${alias}/`)) ? `${f.anchor}${name.slice(alias.length)}` : name;
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) => original(actual(name), options as never)) as typeof fs.lstatSync);
+  vi.spyOn(fs, "realpathSync").mockImplementation(((name: fs.PathLike, options?: unknown) => originalReal(actual(name), options as never)) as typeof fs.realpathSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(retireStores(f)).resolves.toMatchObject({ entries: [{ projectKey: project }] });
+});
+
+it("rejects an absence proof through a symlinked ancestor", async () => {
+  const f = fixture(), alias = join(f.root, "linked-anchor"), project = join(alias, "missing"), dbPath = join(project, "custom.db");
+  symlinkSync(f.anchor, alias);
+  f.edit("UPDATE projects SET project_key=?,real_path=?,db_path=? WHERE project_key=?", project, project, dbPath, f.project);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, projectKey: project, realPath: project, dbPath, rowDigest: rowHash(row) }]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("ancestor-unsafe");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
 });
 
 it.each(["binding", "route"] as const)("refuses a %s reference without deleting it", async reference => {
@@ -609,10 +655,10 @@ it("binds a preview to the actual catalog, not just equivalent rows", async () =
   const first = fixture(), second = fixture();
   copyFileSync(join(first.root, "spider.db"), join(second.root, "spider.db"));
   const a = await retireStores(first);
-  const b = await retireStores({ root: second.root, expectFile: first.expectFile, protectFile: first.protectFile });
+  const b = await retireStores({ root: second.root, expectFile: first.expectFile, protectFile: first.protectFile, holders: noHolders });
   expect(b.digest).not.toBe(a.digest);
   await setAdmission(second.root, run, "closed");
-  await expect(retireStores({ root: second.root, expectFile: first.expectFile, protectFile: first.protectFile, confirm: a.digest })).rejects.toThrow();
+  await expect(retireStores({ root: second.root, expectFile: first.expectFile, protectFile: first.protectFile, confirm: a.digest, holders: noHolders })).rejects.toThrow();
   expect(second.rows("SELECT project_key FROM projects")).toHaveLength(1);
 });
 
@@ -654,6 +700,43 @@ it("preserves a repo independently discovered by a surviving project", async () 
   await setAdmission(f.root, run, "closed");
   await retireStores({ ...f, confirm: preview.digest });
   expect(existsSync(repoPath)).toBe(true);
+  expect(f.rows("SELECT project_key FROM projects")).toEqual([{ project_key: other }]);
+});
+
+it("checks a derived repository when the selected database path differs in case", async () => {
+  const f = fixture(), common = join(f.root, "common"), dbPath = join(f.project, ".SPIDER", "PROJECT.DB");
+  caseInsensitiveAnchor(f.anchor); mkdirSync(join(common, "spider"), { recursive: true });
+  const db = openSqliteRaw(join(common, "spider", "repo.db"));
+  try { db.exec("CREATE TABLE retained(value TEXT); INSERT INTO retained VALUES ('history')"); } finally { db.close(); }
+  f.edit("UPDATE projects SET db_path=?,git_common_dir=? WHERE project_key=?", dbPath, common, f.project);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", f.project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, dbPath, rowDigest: rowHash(row) }]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("repo-registration-unaccounted");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("does not credit a case-aliased surviving database path as exact collector discovery", async () => {
+  const f = fixture(), common = join(f.root, "common"), other = join(f.anchor, "other");
+  caseInsensitiveAnchor(f.anchor); mkdirSync(join(common, "spider"), { recursive: true });
+  const db = openSqliteRaw(join(common, "spider", "repo.db"));
+  try { db.exec("CREATE TABLE retained(value TEXT); INSERT INTO retained VALUES ('history')"); } finally { db.close(); }
+  f.edit("UPDATE projects SET git_common_dir=? WHERE project_key=?", common, f.project);
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)", other, other, join(other, ".SPIDER", "PROJECT.DB"), common);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", f.project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, rowDigest: rowHash(row) }]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("repo-registration-unaccounted");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(2);
+});
+
+it("recognizes a surviving case-aliased repository discovery", async () => {
+  const f = fixture(), common = join(f.anchor, "common"), otherCommon = join(f.anchor, "COMMON"), other = join(f.anchor, "other");
+  caseInsensitiveAnchor(f.anchor);
+  f.edit("UPDATE projects SET git_common_dir=? WHERE project_key=?", common, f.project);
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)", other, other, join(other, ".spider", "project.db"), otherCommon);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", f.project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, rowDigest: rowHash(row) }]), { mode: 0o600 });
+  const preview = await retireStores(f); await setAdmission(f.root, run, "closed");
+  await retireStores({ ...f, confirm: preview.digest });
   expect(f.rows("SELECT project_key FROM projects")).toEqual([{ project_key: other }]);
 });
 
@@ -782,7 +865,7 @@ it("writes a private digest-bound plan and prints bounded summaries", async () =
   expect(Buffer.byteLength(out)).toBeLessThanOrEqual(2048);
   expect(out).not.toContain(f.project);
   expect(summary.out).toBe(outFile);
-  expect(summary.counts.entries).toEqual({ "absent-registration": 1, "stub-store": 0 });
+  expect(summary.counts.entries).toEqual({ "absent-registration": 1, "stub-store": 0, "legacy-store": 0, "stale-binding": 0 });
   expect(statSync(outFile).mode & 0o777).toBe(0o600);
   expect(createHash("sha256").update(readFileSync(outFile)).digest("hex")).toBe(summary.digest);
   out = ""; err = "";
@@ -895,6 +978,522 @@ it("refuses an existing output symlink, symlink parent and public parent", async
     expect(out).not.toContain(f.project);
   }
   expect(readFileSync(target, "utf8")).toBe("kept");
+});
+
+function rowHash(row: unknown): string { return createHash("sha256").update(canonicalJson(row)).digest("hex"); }
+function legacyEntry(f: ReturnType<typeof fixture>) {
+  return { ...f.entry, kind: "legacy-store", fileSha256: createHash("sha256").update(readFileSync(f.dbPath)).digest("hex"), userVersion: 13 };
+}
+function bindingEntry(f: ReturnType<typeof fixture>, sessionId = "session") {
+  const row = f.rows("SELECT * FROM session_bindings WHERE session_id=?", sessionId)[0];
+  return { kind: "stale-binding", sessionId, worktreeRoot: f.project, rowDigest: rowHash(row) };
+}
+
+it.each(["extra", "hash", "version", "missing"] as const)("rejects a malformed legacy candidate with %s", async bad => {
+  const f = fixture("stub-store"), entry: Record<string, unknown> = legacyEntry(f);
+  if (bad === "extra") entry.extra = true;
+  if (bad === "hash") entry.fileSha256 = "not-a-hash";
+  if (bad === "version") entry.userVersion = 14;
+  if (bad === "missing") delete entry.userVersion;
+  writeFileSync(f.expectFile, canonicalJson([entry]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("expect-invalid");
+});
+
+it.each(["extra", "session", "root"] as const)("rejects a malformed stale binding candidate with %s", async bad => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const entry: Record<string, unknown> = bindingEntry(f);
+  if (bad === "extra") entry.extra = true;
+  if (bad === "session") entry.sessionId = "../session";
+  if (bad === "root") entry.worktreeRoot = "relative";
+  writeFileSync(f.expectFile, canonicalJson([entry]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("expect-invalid");
+});
+
+it("retires a streamless legacy registration while preserving its nonempty file", async () => {
+  const f = fixture("stub-store");
+  const db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec("INSERT INTO sessions VALUES ('retained')"); } finally { db.close(); }
+  const before = readFileSync(f.dbPath), entry = legacyEntry(f);
+  writeFileSync(f.expectFile, canonicalJson([entry]), { mode: 0o600 });
+  const preview = await retireStores(f);
+  await setAdmission(f.root, run, "closed");
+  const result = await retireStores({ ...f, confirm: preview.digest });
+  expect(f.rows("SELECT * FROM projects")).toEqual([]);
+  expect(readFileSync(f.dbPath)).toEqual(before);
+  for (const suffix of ["-wal", "-shm", "-journal"]) expect(existsSync(`${f.dbPath}${suffix}`)).toBe(false);
+  expect(JSON.parse(readFileSync(result.audit!, "utf8")).plan.removed.projects[0].row.project_key).toBe(f.project);
+});
+
+it.each(["stream", "version", "sidecar", "link", "folder", "workspace", "repo", "redirect", "binding", "route"] as const)("refuses a legacy store with %s", async reason => {
+  const f = fixture("stub-store");
+  if (reason === "stream" || reason === "version") {
+    const db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+    try { db.exec(reason === "stream" ? "CREATE TABLE roam_meta(stream_id TEXT); INSERT INTO roam_meta VALUES ('stream')" : "PRAGMA user_version=14"); } finally { db.close(); }
+  }
+  if (reason === "sidecar") writeFileSync(`${f.dbPath}-wal`, "");
+  if (reason === "link" || reason === "folder") f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", "worktree:a:b", f.dbPath, "native", machine, run, "1", "12");
+  if (reason === "folder") {
+    f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", "repo:a", join(f.root, "repo.db"), "native", machine, run, "1", "13");
+    f.edit("INSERT INTO roam_folder_associations VALUES (?,?,?,?,?,?)", f.project, "1", "12", null, "worktree:a:b", "repo:a");
+  }
+  if (reason === "workspace") f.edit("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)", "a", "b", f.project);
+  if (reason === "repo") f.edit("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)", "a", f.project);
+  if (reason === "redirect") f.edit("INSERT INTO roam_cursors VALUES (?,?,0)", "", `spider-local:mapping-redirect:${JSON.stringify(["worktree:a:b", f.dbPath])}`);
+  if (reason === "binding") f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  if (reason === "route") f.edit("INSERT INTO run_routes VALUES (?,?,?)", "run", "session", f.dbPath);
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  const reasons = { stream: "legacy-stream", version: "legacy-version", sidecar: "sqlite-sidecar", link: "legacy-reference", folder: "legacy-reference", workspace: "legacy-reference", repo: "legacy-reference", redirect: "legacy-reference", binding: "binding-reference", route: "route-reference" };
+  await expect(retireStores(f)).rejects.toThrow(reasons[reason]);
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a legacy store whose owner is not the current user", async () => {
+  const f = fixture("stub-store"), entry = legacyEntry(f), original = fs.lstatSync;
+  writeFileSync(f.expectFile, canonicalJson([entry]), { mode: 0o600 });
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) => {
+    const info = original(name, options as never);
+    if (name !== f.dbPath) return info;
+    const uid = typeof info.uid === "bigint" ? BigInt(info.uid) + 1n : Number(info.uid) + 1;
+    return Object.assign(Object.create(Object.getPrototypeOf(info)), info, { uid });
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a hard-linked legacy store without changing either name", async () => {
+  const f = fixture("stub-store"), other = join(f.root, "hardlink.db");
+  const entry = legacyEntry(f), before = readFileSync(f.dbPath); linkSync(f.dbPath, other);
+  writeFileSync(f.expectFile, canonicalJson([entry]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(readFileSync(f.dbPath)).toEqual(before);
+  expect(readFileSync(other)).toEqual(before);
+});
+
+it.each(["-wal", "-shm", "-journal", "-mj42"])("refuses legacy SQLite sidecar %s without modifying the database", async suffix => {
+  const f = fixture("stub-store"), entry = legacyEntry(f), before = readFileSync(f.dbPath);
+  writeFileSync(`${f.dbPath}${suffix}`, "sidecar");
+  writeFileSync(f.expectFile, canonicalJson([entry]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("sqlite-sidecar");
+  expect(readFileSync(f.dbPath)).toEqual(before);
+  expect(readFileSync(`${f.dbPath}${suffix}`, "utf8")).toBe("sidecar");
+});
+
+it("refuses a legacy file replaced after preview even when its bytes match", async () => {
+  const f = fixture("stub-store");
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  const preview = await retireStores(f);
+  const old = `${f.dbPath}.old`; renameSync(f.dbPath, old); copyFileSync(old, f.dbPath);
+  await setAdmission(f.root, run, "closed");
+  await expect(retireStores({ ...f, confirm: preview.digest })).rejects.toThrow();
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("rechecks legacy identity after the confirmation transaction begins", async () => {
+  const f = fixture("stub-store"); writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  let replace = false;
+  const holders = { inspect: async () => {
+    if (replace) { const old = `${f.dbPath}.old`; renameSync(f.dbPath, old); copyFileSync(old, f.dbPath); replace = false; }
+    return { sessions: [] as string[], cwds: [] as string[] };
+  } };
+  const preview = await retireStores({ ...f, holders }); await setAdmission(f.root, run, "closed"); replace = true;
+  await expect(retireStores({ ...f, holders, confirm: preview.digest })).rejects.toThrow("plan-drift");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("rechecks the legacy file hash after the confirmation transaction begins", async () => {
+  const f = fixture("stub-store"); writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  let change = false;
+  const holders = { inspect: async () => {
+    if (change) {
+      const db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+      try { db.exec("INSERT INTO sessions VALUES ('new')"); } finally { db.close(); }
+      change = false;
+    }
+    return { sessions: [] as string[], cwds: [] as string[] };
+  } };
+  const preview = await retireStores({ ...f, holders }); await setAdmission(f.root, run, "closed"); change = true;
+  await expect(retireStores({ ...f, holders, confirm: preview.digest })).rejects.toThrow("legacy-drift");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a legacy registration inside the private store scan", async () => {
+  const f = fixture("stub-store", true);
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("private-store");
+  expect(existsSync(f.dbPath)).toBe(true);
+});
+
+it("retires a stale binding and its absent registration in one audited transaction", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f);
+  writeFileSync(f.expectFile, canonicalJson([f.entry, binding]), { mode: 0o600 });
+  const preview = await retireStores(f);
+  await setAdmission(f.root, run, "closed");
+  const result = await retireStores({ ...f, confirm: preview.digest });
+  expect(f.rows("SELECT * FROM projects")).toEqual([]);
+  expect(f.rows("SELECT * FROM session_bindings")).toEqual([]);
+  expect(JSON.parse(readFileSync(result.audit!, "utf8")).plan.removed.session_bindings[0].row).toEqual({ session_id: "session", worktree_root: f.project, bound_at: 1 });
+});
+
+it("rechecks the session holder inside the confirmation transaction", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  writeFileSync(f.expectFile, canonicalJson([f.entry, bindingEntry(f)]), { mode: 0o600 });
+  let live = false;
+  const holders = { inspect: async () => ({ sessions: live ? ["session"] : [], cwds: [] as string[] }) };
+  const preview = await retireStores({ ...f, holders });
+  await setAdmission(f.root, run, "closed"); live = true;
+  await expect(retireStores({ ...f, holders, confirm: preview.digest })).rejects.toThrow("binding-live");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("retires a stale binding without a registered project", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  const preview = await retireStores(f); await setAdmission(f.root, run, "closed");
+  await retireStores({ ...f, confirm: preview.digest });
+  expect(f.rows("SELECT * FROM session_bindings")).toEqual([]);
+});
+
+it.each([
+  "CREATE TABLE Roam_Meta(Stream_ID TEXT); INSERT INTO Roam_Meta VALUES ('stream')",
+  "CREATE VIEW roam_meta AS SELECT 'stream' AS stream_id",
+  "CREATE TABLE roam_changes(origin_stream TEXT); INSERT INTO roam_changes VALUES ('stream')",
+])("refuses legacy stream evidence in SQLite schema %s", async sql => {
+  const f = fixture("stub-store"), db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec(sql); } finally { db.close(); }
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("legacy-stream");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a legacy store whose own key is referenced by a location", async () => {
+  const f = fixture("stub-store"), db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec("CREATE TABLE roam_meta(stream_id TEXT, store_key TEXT); INSERT INTO roam_meta VALUES(NULL,'worktree:old:one')"); } finally { db.close(); }
+  f.edit("INSERT INTO roam_locations(session_id,stores_json) VALUES (?,?)", "other", JSON.stringify(["worktree:old:one"]));
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a legacy store referenced by link device and inode at another path", async () => {
+  const f = fixture("stub-store"), info = statSync(f.dbPath, { bigint: true });
+  f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", "worktree:other:one", join(f.root, "other.db"), "native", machine, run, String(info.dev), String(info.ino));
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("legacy-reference");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a legacy folder association with the same directory identity", async () => {
+  const f = fixture("stub-store"), info = statSync(f.project, { bigint: true });
+  f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", "worktree:other:one", join(f.root, "work.db"), "native", machine, run, "1", "11");
+  f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", "repo:other", join(f.root, "repo.db"), "native", machine, run, "1", "12");
+  f.edit("INSERT INTO roam_folder_associations VALUES (?,?,?,?,?,?)", join(f.root, "other"), String(info.dev), String(info.ino), null, "worktree:other:one", "repo:other");
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("legacy-reference");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a legacy key used by another selected store link", async () => {
+  const f = fixture("stub-store"), db = openSqliteRaw(f.dbPath, { fileMustExist: true });
+  try { db.exec("CREATE TABLE roam_meta(stream_id TEXT, store_key TEXT); INSERT INTO roam_meta VALUES(NULL,'worktree:old:one')"); } finally { db.close(); }
+  const other = join(f.anchor, "other"), otherDb = join(other, ".spider", "project.db");
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)", other, other, otherDb);
+  f.edit("INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)", "worktree:old:one", otherDb, "native", machine, run, "1", "12");
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", other)[0];
+  const entry = { ...f.entry, kind: "absent-registration", projectKey: other, realPath: other, dbPath: otherDb, rowDigest: rowHash(row) };
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f), entry]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(2);
+});
+
+it("refuses a differently cased legacy sidecar on an insensitive volume", async () => {
+  const f = fixture("stub-store");
+  const directory = dirname(f.dbPath), original = fs.lstatSync, alternate = join(f.project, ".Spider");
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) =>
+    original(name === alternate ? directory : name, options as never)) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  writeFileSync(`${f.dbPath}-WAL`, "");
+  writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a stale binding when a retained map still names its root", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  f.edit("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)", "repo", "workspace", f.project);
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("refuses a stale binding whose session has a managed placement", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  const stream = `spider-local:relocate-managed:${JSON.stringify(["session", { stores: [], cwd: f.root, file: join(f.root, "session.jsonl") }])}`;
+  f.edit("INSERT INTO roam_cursors VALUES (?,?,0)", "", stream);
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("refuses stale binding retirement when catalog liveness rows cannot be attributed", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  f.edit("DROP TABLE roam_home_actions"); f.edit("CREATE TABLE roam_home_actions(unknown TEXT)");
+  f.edit("INSERT INTO roam_home_actions VALUES ('ambiguous')");
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("catalog-schema-incomplete");
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("refuses a catalog view in place of a liveness table", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  f.edit("DROP TABLE roam_home_actions"); f.edit("CREATE VIEW roam_home_actions AS SELECT 'session' AS session_id");
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("catalog-schema-incomplete");
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("detects a liveness table whose SQLite name differs in case", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  f.edit("DROP TABLE roam_home_actions"); f.edit("CREATE TABLE Roam_Home_Actions(session_id TEXT)");
+  f.edit("INSERT INTO Roam_Home_Actions VALUES ('session')");
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("binding-live");
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("refuses a foreign key targeting a differently cased binding table", async () => {
+  const f = fixture(); f.edit("DROP TABLE session_bindings");
+  f.edit("CREATE TABLE Session_Bindings(session_id TEXT PRIMARY KEY, worktree_root TEXT NOT NULL, bound_at INTEGER NOT NULL)");
+  f.edit("INSERT INTO Session_Bindings VALUES (?,?,1)", "session", f.project);
+  f.edit("CREATE TABLE side_effects(session TEXT REFERENCES Session_Bindings(session_id) ON DELETE CASCADE)");
+  f.edit("INSERT INTO side_effects VALUES ('session')");
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("catalog-foreign-reference");
+  expect(f.rows("SELECT * FROM side_effects")).toEqual([{ session: "session" }]);
+});
+
+it("refuses triggers on a differently cased binding table", async () => {
+  const f = fixture(); f.edit("DROP TABLE session_bindings");
+  f.edit("CREATE TABLE Session_Bindings(session_id TEXT PRIMARY KEY, worktree_root TEXT NOT NULL, bound_at INTEGER NOT NULL)");
+  f.edit("INSERT INTO Session_Bindings VALUES (?,?,1)", "session", f.project);
+  f.edit("CREATE TABLE side_effects(value TEXT)");
+  f.edit("CREATE TRIGGER binding_delete AFTER DELETE ON Session_Bindings BEGIN INSERT INTO side_effects VALUES ('changed'); END");
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("catalog-trigger-unsafe");
+  expect(f.rows("SELECT * FROM side_effects")).toEqual([]);
+});
+
+it("refuses a stale binding referenced by a catalog home action", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  f.edit("INSERT INTO roam_home_actions(move_id,session_id,expected_epoch,args_digest) VALUES (?,?,1,?)", "move", "session", "digest");
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("refuses a stale binding referenced by a session transition record", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = bindingEntry(f); f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  const stream = `spider-local:session-transition-operation:${JSON.stringify(["operation", { request: { sessionId: "session" }, state: "running" }])}`;
+  f.edit("INSERT INTO roam_cursors VALUES (?,?,0)", "", stream);
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("refuses a stale binding to a retained registered project", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  writeFileSync(f.expectFile, canonicalJson([bindingEntry(f)]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it.each(["holder", "home", "location"] as const)("refuses a stale binding with %s liveness evidence", async reason => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  if (reason === "home") f.edit("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,1,1,'running')", "session", machine);
+  if (reason === "location") f.edit("INSERT INTO roam_locations(session_id,stores_json) VALUES (?,?)", "session", "[]");
+  writeFileSync(f.expectFile, canonicalJson([f.entry, bindingEntry(f)]), { mode: 0o600 });
+  const holders = { inspect: async () => ({ sessions: reason === "holder" ? ["session"] : [], cwds: [] as string[] }) };
+  await expect(retireStores({ ...f, holders })).rejects.toThrow();
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+function heldRow(pid: number, fd: string, file: string) {
+  const info = statSync(file, { bigint: true });
+  return { pid, fd, path: file, dev: String(info.dev), ino: String(info.ino) };
+}
+
+it("finds a held transcript by its header regardless of its filename", async () => {
+  const f = fixture(), transcript = join(f.root, "custom-name.txt"), cwd = f.anchor;
+  writeFileSync(transcript, `${JSON.stringify({ type: "session", id: "session" })}\n`);
+  const rows = [heldRow(123, "3r", transcript), { pid: 123, fd: "cwd", path: cwd }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  expect(await port.inspect(["session"], [])).toEqual({ sessions: ["session"], cwds: [] });
+});
+
+it("finds the cwd of a process holding a project database", async () => {
+  const f = fixture("stub-store");
+  const rows = [heldRow(123, "4u", f.dbPath), { pid: 123, fd: "cwd", path: f.project }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  expect(await port.inspect([], [f.dbPath])).toEqual({ sessions: [], cwds: [f.project] });
+});
+
+it("protects a process holding an unregistered SQLite store with a nonstandard filename", async () => {
+  const f = fixture("stub-store"), renamed = join(f.root, "custom-store.bin");
+  renameSync(f.dbPath, renamed);
+  const rows = [heldRow(123, "3u", renamed), { pid: 123, fd: "cwd", path: f.project }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  expect(await port.inspect([], [])).toEqual({ sessions: [], cwds: [f.project] });
+});
+
+it("protects a process holding only a registered database sidecar", async () => {
+  const f = fixture(), database = join(f.root, "custom.db");
+  writeFileSync(`${database}-wal`, "");
+  const rows = [heldRow(123, "4u", `${database}-wal`), { pid: 123, fd: "cwd", path: f.anchor }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  expect(await port.inspect([], [database])).toEqual({ sessions: [], cwds: [f.anchor] });
+});
+
+it("refuses holder inventory when an open database process has no cwd", async () => {
+  const f = fixture("stub-store");
+  const port = createRetireHolderPort({ scan: async () => [heldRow(123, "4u", f.dbPath)], birth: async () => "birth" });
+  await expect(port.inspect([], [f.dbPath])).rejects.toThrow();
+});
+
+it("refuses holder inventory if the named file no longer has the open descriptor identity", async () => {
+  const f = fixture("stub-store"), row = heldRow(123, "4u", f.dbPath), old = `${f.dbPath}.old`;
+  renameSync(f.dbPath, old); copyFileSync(old, f.dbPath);
+  const rows = [row, { pid: 123, fd: "cwd", path: f.project }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  await expect(port.inspect([], [f.dbPath])).rejects.toThrow();
+});
+
+it("refuses holder inventory when the process birth changes during the scan", async () => {
+  const f = fixture("stub-store"); let calls = 0;
+  const rows = [heldRow(123, "4u", f.dbPath), { pid: 123, fd: "cwd", path: f.project }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => ++calls === 1 ? "first" : "second" });
+  await expect(port.inspect([], [f.dbPath])).rejects.toThrow();
+});
+
+it("parses holder descriptors and keeps them attached to their processes", () => {
+  expect(parseRetireLsof("p12\0fcwd\0tDIR\0n/project\0\nf3u\0tREG\0D0x7b\0i456\0n/project/.spider/project.db\0\np13\0fcwd\0tDIR\0n/other\0\n"))
+    .toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "3u", path: "/project/.spider/project.db", dev: "123", ino: "456" }, { pid: 13, fd: "cwd", path: "/other" }]);
+});
+
+it("reads the open descriptor of a synthetic database from lsof", () => {
+  if (process.platform !== "darwin") {
+    expect(parseRetireLsof("p1\0fcwd\0tDIR\0n/project\0\nf3\0tREG\0D0x7b\0i456\0n/project.db\0\n"))
+      .toEqual([{ pid: 1, fd: "cwd", path: "/project" }, { pid: 1, fd: "3", path: "/project.db", dev: "123", ino: "456" }]);
+    return;
+  }
+  const f = fixture("stub-store"), fd = openSync(f.dbPath, "r");
+  onTestFinished(() => closeSync(fd));
+  const output = execFileSync("/usr/sbin/lsof", ["-nP", "-a", "-p", String(process.pid), "-F0pftnDi"], { encoding: "utf8", timeout: 5000, maxBuffer: 8 * 1024 * 1024 });
+  expect(parseRetireLsof(output)).toContainEqual(heldRow(process.pid, String(fd), f.dbPath));
+});
+
+it("parses the process table and excludes the kernel task and zombies", () => {
+  expect(parseRetireProcessTable("    0 Ss\n    1 Ss\n   12 Z\n   13 R+\n")).toEqual([1, 13]);
+  expect(() => parseRetireProcessTable("12 ???\n")).toThrow();
+});
+
+it("rejects a process table entry omitted by the holder scan unless it has exited", async () => {
+  await expect(verifyRetireCoverage([12, 13], [12], async () => "live")).rejects.toThrow();
+  await expect(verifyRetireCoverage([12, 13], [12], async () => "unknown")).rejects.toThrow();
+  await expect(verifyRetireCoverage([12, 13], [12], async () => "absent")).resolves.toBeUndefined();
+});
+
+it.each(["p12\0\n", "p12\0f3\0tREG\0D0x1\0i2\0n/project/file\0\n", "p12\0f3u\0tREG\0n/project/file\0\n", "p12\0f3u\0tREG\0\n", "p12\0f3u\0tREG\0n/project/some\\\\040file\0\n", "p12\0f3u\0tunknown\0nunknown\0\n", "p12\0fNOFD\0\n"])("refuses an incomplete or escaped holder record", output => {
+  expect(() => parseRetireLsof(output)).toThrow();
+});
+
+it.each(["equal", "ancestor", "descendant"] as const)("refuses a live project database holder cwd that is %s", async relation => {
+  const f = fixture("stub-store"), cwd = relation === "equal" ? f.project : relation === "ancestor" ? f.anchor : join(f.project, "active");
+  const holders = { inspect: async () => ({ sessions: [] as string[], cwds: [cwd] }) };
+  await expect(retireStores({ ...f, holders })).rejects.toThrow("live-cwd-protected");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("refuses a retained registration whose path differs only in case on an insensitive volume", async () => {
+  const f = fixture(); caseInsensitiveAnchor(f.anchor);
+  const other = join(f.anchor, "DELETED");
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)", other, other, join(other, ".spider", "project.db"));
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(2);
+});
+
+it("refuses a surviving mapping reached through a symlink alias", async () => {
+  const f = fixture("stub-store"), alias = join(f.root, "alias");
+  symlinkSync(f.project, alias);
+  f.edit("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)", "repo", "other", alias);
+  await expect(retireStores(f)).rejects.toThrow();
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("keeps distinct exact case-alias registrations as separate selected rows", async () => {
+  const f = fixture(); caseInsensitiveAnchor(f.anchor);
+  const other = join(f.anchor, "DELETED"), dbPath = join(other, ".spider", "project.db");
+  f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)", other, other, dbPath);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", other)[0];
+  const entry = { ...f.entry, projectKey: other, realPath: other, dbPath, rowDigest: rowHash(row) };
+  writeFileSync(f.expectFile, canonicalJson([f.entry, entry]), { mode: 0o600 });
+  const preview = await retireStores(f); await setAdmission(f.root, run, "closed");
+  const result = await retireStores({ ...f, confirm: preview.digest });
+  expect(f.rows("SELECT * FROM projects")).toEqual([]);
+  expect(JSON.parse(readFileSync(result.audit!, "utf8")).plan.removed.projects).toHaveLength(2);
+});
+
+it("accepts and checks both project and real paths when the project is nested", async () => {
+  const f = fixture(), project = join(f.project, "nested"), dbPath = join(project, ".spider", "project.db");
+  f.edit("UPDATE projects SET project_key=?,real_path=?,db_path=? WHERE project_key=?", project, f.project, dbPath, f.project);
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, projectKey: project, realPath: f.project, dbPath, rowDigest: rowHash(row) }]), { mode: 0o600 });
+  await expect(retireStores(f)).resolves.toMatchObject({ entries: [{ projectKey: project, realPath: f.project }] });
+});
+
+it.each(["legacy-store", "stale-binding"] as const)("reports %s in CLI counts", async kind => {
+  const f = fixture(kind === "legacy-store" ? "stub-store" : "absent-registration"), prior = process.env.SPIDER_GLOBAL_ROOT;
+  process.env.SPIDER_GLOBAL_ROOT = f.root;
+  onTestFinished(() => { if (prior === undefined) delete process.env.SPIDER_GLOBAL_ROOT; else process.env.SPIDER_GLOBAL_ROOT = prior; });
+  if (kind === "legacy-store") writeFileSync(f.expectFile, canonicalJson([legacyEntry(f)]), { mode: 0o600 });
+  else {
+    f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+    writeFileSync(f.expectFile, canonicalJson([f.entry, bindingEntry(f)]), { mode: 0o600 });
+  }
+  let out = "";
+  const io = { out: (s: string) => { out += s; }, err: (_s: string) => {} };
+  const args = ["roam", "stores", "retire", "--expect", f.expectFile, "--protect", f.protectFile];
+  expect(await main([...args, "--out", join(f.root, "new-plan.json")], io)).toBe(0);
+  const preview = JSON.parse(out);
+  expect(preview.counts.entries[kind]).toBe(1);
+  expect(preview.counts.removed.session_bindings).toBe(kind === "stale-binding" ? 1 : 0);
+  expect(preview.counts.removed.projects).toBe(1);
+  await setAdmission(f.root, run, "closed"); out = "";
+  expect(await main([...args, "--confirm", preview.digest], io)).toBe(0);
+  expect(JSON.parse(out).counts).toEqual(preview.counts);
+});
+
+it("checks references under the real path outside a nested project key", async () => {
+  const f = fixture(), project = join(f.project, "nested"), dbPath = join(project, "custom.db");
+  f.edit("UPDATE projects SET project_key=?,real_path=?,db_path=? WHERE project_key=?", project, f.project, dbPath, f.project);
+  f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "retained", join(f.project, "other"));
+  const row = f.rows("SELECT * FROM projects WHERE project_key=?", project)[0];
+  writeFileSync(f.expectFile, canonicalJson([{ ...f.entry, projectKey: project, realPath: f.project, dbPath, rowDigest: rowHash(row) }]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("binding-reference");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
 });
 
 it("dispatches retire through the CLI and rejects duplicate flags", async () => {

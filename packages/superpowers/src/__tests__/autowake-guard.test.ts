@@ -83,9 +83,12 @@ describe("configured dispatch instructions", () => {
     expect(buildSpiderBlock()).not.toMatch(pin);
     for (const rel of instructions) expect(read(rel), rel).not.toMatch(pin);
   });
-  it.each(pstack)("uses researcher for substantive work in %s", rel => {
-    expect(read(rel)).toMatch(/agent:\s*"researcher"/);
-    expect(read(rel)).not.toMatch(/scout role for each job/i);
+  it("uses a fresh researcher for how without making why dispatch a team", () => {
+    const [how, why] = pstack.map(read);
+    expect(how).toMatch(/agent:\s*"researcher"/);
+    expect(how).toMatch(/context:\s*"fresh"/);
+    expect(why).toMatch(/commits and PR discussions/i);
+    expect(why).not.toMatch(/spider run|investigator|synthesizer/i);
   });
 });
 

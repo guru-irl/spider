@@ -97,9 +97,9 @@ Spider ships its own skills and two collections adapted to pi and the `spider` t
 ![The why skill investigates stock alert paging and answers with commit and issue citations](docs/assets/readme/skills.png)
 
 - [superpowers](https://github.com/obra/superpowers) by Jesse Vincent: 14 workflow skills, including brainstorming, writing plans, test-driven development, systematic debugging, and requesting and receiving code review. See the [skill list](packages/superpowers/README.md).
-- [pstack](https://github.com/cursor/plugins) by Lauren Tan, through Michael Denyer's [pstack-claude](https://github.com/michael-denyer/pstack-claude) port: 33 skills. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).
+- [pstack](https://github.com/cursor/plugins/tree/main/pstack) by Lauren Tan: 33 skills from the official plugin. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).
 
-Both collections keep upstream's wording except where it names another host's tools: subagents start through `spider run` and commands run through `spider exec`. The pstack copies also name model roles instead of model IDs and drop references to pstack skills that spider doesn't ship. [UPSTREAM.md](packages/pstack/UPSTREAM.md) records each pstack file as kept, changed, or removed. `spider control upstream-watch` checks both upstreams and returns commits to review; it does not create Ledger work or merge anything.
+Both collections use `spider run` for subagents and `spider exec` for shell commands. See [the pstack source record](packages/pstack/UPSTREAM.md) for the changes needed to run these skills in Pi. `spider control upstream-watch` checks both upstreams. For pstack it reports only changes under `pstack/` in `cursor/plugins`. It does not create Ledger work or merge anything.
 
 Spider also ships two skills under the [MIT license](LICENSE):
 
@@ -141,7 +141,7 @@ Spider builds on these projects. [NOTICE.md](NOTICE.md) has the full notices and
 - [pi](https://github.com/earendil-works/pi), the coding agent that spider extends.
 - [Herdr](https://herdr.dev), the optional workspace. Parts of spider's Herdr look are adapted from Herdr's built-in mods (Apache-2.0).
 - [superpowers](https://github.com/obra/superpowers) by Jesse Vincent (MIT).
-- [pstack](https://github.com/cursor/plugins) by Lauren Tan and [pstack-claude](https://github.com/michael-denyer/pstack-claude) by Michael Denyer (MIT).
+- [pstack](https://github.com/cursor/plugins/tree/main/pstack) by Lauren Tan (MIT). Spider also uses scheduler and sleep guard code adapted from Michael Denyer's [pstack-claude](https://github.com/michael-denyer/pstack-claude) (MIT).
 - [context-mode](https://github.com/mksglu/context-mode) by Mert Koseoglu (Elastic License 2.0), the basis of spider's sandboxed execution, content index, and search.
 - [pi-subagents](https://github.com/nicobailon/pi-subagents) and [pi-intercom](https://github.com/nicobailon/pi-intercom) by Nico Bailon (MIT).
 - [pi-hermes-memory](https://github.com/chandra447/pi-hermes-memory) by Chandra Teja (MIT).

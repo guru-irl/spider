@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, posix } from "node:path";
@@ -7,7 +7,7 @@ import type { Peer } from "./contracts";
 import { encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, strictFleetJson, type Artifact, type JobState, type Request, type Site, type Stage, type VerifyStage } from "./deploy-wire";
 import type { Digest } from "./fleet-record";
 import type { ProbeFileRoute } from "./preflight-transfer";
-import { openDeployChannel, type DeployChannel, type TransportOptions } from "./transport";
+import { openStagingChannel, type StagingChannel, openDeployChannel, type DeployChannel, type TransportOptions } from "./transport";
 import type { ExecResult } from "@spider/herdr/client/bytes";
 
 export interface DeployRoute {
@@ -26,12 +26,12 @@ const digest = (x:string) => /^[a-f0-9]{64}$/.test(x);
 const absolute = (x:string) => typeof x === "string" && x.length > 1 && x.length <= 4096 && posix.isAbsolute(x) &&
   posix.normalize(x) === x && !/[\u0000-\u001f\u007f]/.test(x);
 const success = (r:ExecResult) => r.exit === 0 && r.signal === null && !r.hcError;
-async function checked(channel:DeployChannel,argv:readonly string[]):Promise<Buffer> {
+async function checked(channel:Pick<DeployChannel,"runShort">,argv:readonly string[]):Promise<Buffer> {
   const result = await channel.runShort(argv);
   if (!success(result)) throw Error("route-unavailable");
   return result.stdout;
 }
-async function requireOwned(channel:DeployChannel,path:string,kind:"directory"|"file",bytes?:number,maximum?:number):Promise<string> {
+async function requireOwned(channel:Pick<DeployChannel,"runShort">,path:string,kind:"directory"|"file",bytes?:number,maximum?:number):Promise<string> {
   const text = (await checked(channel,["/usr/bin/stat","-c","%u:%f:%h:%s:%d:%i","--","/proc/self/.",path])).toString("utf8");
   const rows = text.trimEnd().split("\n"), parse = (row:string) => /^(\d+):([a-f0-9]+):(\d+):(\d+):(\d+):(\d+)$/.exec(row);
   const self = rows.length === 2 ? parse(rows[0]) : null, item = rows.length === 2 ? parse(rows[1]) : null;
@@ -61,7 +61,7 @@ async function readOwned(channel:DeployChannel,path:string,maximum:number):Promi
   if (second === null || !first.equals(second) || await requireOwned(channel,path,"file",first.length) !== identity) throw Error("unsafe-path");
   return first;
 }
-async function nodePathIdentity(channel:DeployChannel,path:string,executable = true):Promise<string> {
+async function nodePathIdentity(channel:Pick<DeployChannel,"runShort">,path:string,executable = true):Promise<string> {
   const components = path.slice(1).split("/"), paths = ["/"];
   let current = "";
   for (const component of components) { current += `/${component}`; paths.push(current); }
@@ -77,7 +77,7 @@ async function nodePathIdentity(channel:DeployChannel,path:string,executable = t
   }
   return snapshot.join("|");
 }
-async function verifyHash(channel:DeployChannel,path:string,expected:string):Promise<void> {
+async function verifyHash(channel:Pick<DeployChannel,"runShort">,path:string,expected:string):Promise<void> {
   const out = await checked(channel,["/usr/bin/sha256sum","-z","--",path]);
   if (!out.equals(Buffer.from(`${expected}  ${path}\0`))) throw Error("digest-mismatch");
 }
@@ -366,4 +366,54 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
     },
   };
   return route;
+}
+
+const channels = new WeakMap<DeployRoute, { channel: StagingChannel; machine: string; run: string }>();
+export async function openStagingRoute(opts: TransportOptions, peer: Peer, pin: { local: string; remote: string }, owner: { root: string; run: string }): Promise<DeployRoute> {
+  peer = { ...peer }; pin = { ...pin }; owner = { ...owner };
+  if (!absolute(peer.node) || peer.node.includes("=")) throw Error("unsafe-node");
+  const route = await openDeployRoute(opts, peer, pin, owner);
+  channels.set(route, { channel: await openStagingChannel(opts, peer, pin, owner), machine: peer.machineId, run: owner.run });
+  return route;
+}
+export function stageChannel(route: DeployRoute, site: Site): StagingChannel {
+  const binding = channels.get(route);
+  if (!binding || site.role !== "box" || site.machine !== binding.machine || binding.channel.base !== `${site.root}/roam/deploy/staged`) throw Error("stage-unverified");
+  return binding.channel;
+}
+export async function publishStage(channel: StagingChannel, archive: Buffer, pack: Buffer,
+  tree: readonly { path: string; size: number; sha256: string }[]): Promise<{ transferMs: number; preparationMs: number }> {
+  const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+  archive = Buffer.from(archive); pack = Buffer.from(pack); tree = tree.map(row => ({ ...row }));
+  const sha = hash(archive), deps = hash(pack), tmp = `${channel.base}/.tmp-${sha}-${randomBytes(16).toString("hex")}`;
+  const start = performance.now(); await channel.reserve(tmp);
+  await channel.put(tmp, "package.tgz", archive, sha); await channel.put(tmp, "locked.deps", pack, deps);
+  const transferred = performance.now();
+  for (const [name, sum] of [["package.tgz", sha], ["locked.deps", deps]] as const) {
+    await channel.unpack(tmp, name, sum, tree.filter(row => row.path.startsWith("node_modules/") === (name === "locked.deps")).map(row => row.path));
+  }
+  await channel.verify(tmp, tree, deps, true);
+  await channel.publish(tmp);
+  return { transferMs: Math.ceil(transferred - start), preparationMs: Math.ceil(performance.now() - transferred) };
+}
+
+export async function readStageManifest(route: DeployRoute, peer: Peer, site: Site, stage: Stage): Promise<Buffer> {
+  const { artifact, from } = stage.manifest;
+  if (channels.get(route)?.run !== from.run || site.machine !== peer.machineId || site.root !== peer.globalRoot || site.role !== "box" || site.runDir !== `${site.root}/roam/deploy/runs` ||
+    !absolute(site.root) || !digest(stage.archiveSha256) || !digest(stage.workerSha256) || stage.node.path !== peer.node ||
+    !digest(stage.node.sha256) || !absolute(stage.node.path) || stage.node.path.includes("=") || artifact.name !== "tree.json" || artifact.sha256 !== stage.workerSha256 ||
+    !Number.isSafeInteger(artifact.bytes) || artifact.bytes < 1 || artifact.bytes > 4 * 1024 * 1024 || from.slot !== "in" ||
+    !digest(from.action) || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(from.run)) throw Error("stage-unverified");
+  const channel = { runShort: (args: readonly string[]) => route.runShort(peer, args) };
+  const before = await nodePathIdentity(channel, site.root, false);
+  let dir = site.root;
+  await requireOwned(channel, dir, "directory");
+  for (const name of ["roam", "deploy", "runs", from.run, from.action, from.slot]) {
+    dir = posix.join(dir, name); await requireOwned(channel, dir, "directory");
+  }
+  const file = posix.join(dir, artifact.name), id = await requireOwned(channel, file, "file", artifact.bytes);
+  const bytes = await checked(channel, ["/bin/dd", `if=${file}`, "iflag=skip_bytes,count_bytes", "skip=0", `count=${artifact.bytes}`, `bs=${artifact.bytes}`]);
+  if (bytes.length !== artifact.bytes || createHash("sha256").update(bytes).digest("hex") !== artifact.sha256 ||
+    await requireOwned(channel, file, "file", artifact.bytes) !== id || await nodePathIdentity(channel, site.root, false) !== before) throw Error("stage-unverified");
+  return bytes;
 }

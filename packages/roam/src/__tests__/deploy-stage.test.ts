@@ -1,0 +1,422 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
+  renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { inspectArchive } from "../../../../scripts/release/deploy-manifest.mjs";
+// @ts-expect-error Source packaging utility.
+import { decodePack, encodePack, describePack } from "../../../../scripts/release/deploy-platforms.mjs";
+import { openStagingRoute, publishStage } from "../deploy-route";
+import { readPlatforms, stage, stageInput, stageProvider, verifyStage, type PlatformIndex } from "../deploy-stage";
+import { actionId, artifactPath, canonicalJson, type JobState, type Request, type Site } from "../deploy-wire";
+import { probeLaunch, withVerifiedProbe } from "../preflight-launch";
+import { RELEASE_ENTRIES } from "../release-request";
+import { stagingChannel } from "../transport";
+import { deployFakes } from "./deploy-fakes";
+
+const hash = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+function box(mode = "move") {
+  const { site, manager, effects } = deployFakes();
+  const archive = mode === "partial" ? Buffer.alloc(4 * 1024 * 1024 + 1) : Buffer.from("release"), pack = Buffer.from("locked"), sha = hash(archive);
+  const base = `${site.root}/roam/deploy/staged`, dest = `${base}/${sha}`;
+  const files = new Map<string, Buffer>(), dirs = new Map<string, number>();
+  const cli = "dist/roam/cli.mjs", dep = "node_modules/sqlite/index.js";
+  const tree = [cli, dep].map(path => ({ path, size: 1, sha256: hash(Buffer.from("x")) }));
+  function unpack(dir: string, path: string) {
+    const parts = path.split("/"); parts.pop();
+    let parent = dir;
+    for (const part of parts) { parent += "/" + part; dirs.set(parent, 10); }
+    files.set(`${dir}/${path}`, Buffer.from("x"));
+  }
+  for (const path of [site.root, site.root + "/roam", site.root + "/roam/deploy", base]) dirs.set(path, 1);
+  if (mode === "skip" || mode === "empty") {
+    dirs.set(dest, 22);
+    if (mode === "skip") {
+      dirs.set(dest + "/package", 9); unpack(dest + "/package", cli); unpack(dest + "/package", dep);
+      files.set(dest + "/package.tgz", archive); files.set(dest + "/locked.deps", pack);
+    }
+  }
+  const exec = async (args: readonly string[], input?: Buffer) => {
+    const [cmd, ...a] = args; effects.push(cmd);
+    const last = a.at(-1)!;
+    const reply = (stdout = "", exit = 0) => ({ exit, signal: null, stdout: Buffer.from(stdout) });
+    if (cmd === "/usr/bin/stat") {
+      const paths = a.slice(a.indexOf("--") + 1);
+      if (paths.some(p => p !== "/proc/self/." && !dirs.has(p) && !files.has(p))) return reply("", 1);
+      return reply(paths.map(p => `1:${p === "/node" ? "81c0" : files.has(p) ? "8180" : mode === "symlink" && p === base ? "a1ff" : "41c0"}:1:${files.get(p)?.length ?? 0}:7:${dirs.get(p) ?? 3}\n`).join(""));
+    }
+    if (cmd === "/bin/mkdir") { if (dirs.has(last)) return reply("", 1); dirs.set(last, 42); return reply(); }
+    if (cmd === "/bin/dd") {
+      const path = a[0].slice(3);
+      if (a[0].startsWith("if=")) return { exit: 0, signal: null, stdout: files.get(path)! };
+      expect(input!.length).toBeLessThanOrEqual(4 * 1024 * 1024);
+      const chunk = mode === "partial" && input!.length === 1 ? Buffer.alloc(0) : input!;
+      files.set(path, Buffer.concat([files.get(path) ?? Buffer.alloc(0), chunk])); return reply();
+    }
+    if (cmd === "/usr/bin/sha256sum") return reply(a.slice(2).map(p => `${hash(files.get(p)!)}  ${p}\0`).join(""));
+    if (cmd === "/bin/tar") {
+      if (mode === "integration" && (a[0] === "-tvzf" || a[0] === "-xzf")) {
+        const data = files.get(a[1])!;
+        const entries: Map<string, Buffer> = a[1].endsWith(".deps") ? decodePack(data) : inspectArchive(data).files;
+        if (a[0] === "-tvzf") return reply([...entries].map(([name, bytes]) => `-rw------- 0/0 ${bytes.length} 2020-01-01 00:00 package/${name}\n`).join(""));
+        expect(a).toContain("--no-same-owner"); expect(a).toContain("--no-same-permissions");
+        const pkg = a[a.indexOf("-C") + 1];
+        for (const [name, bytes] of entries) { unpack(pkg, name); files.set(`${pkg}/${name}`, bytes); }
+        return reply();
+      }
+      const path = a[1].endsWith(".deps") ? dep : cli;
+      if (a[0] === "-tvzf" && mode === "device") return reply("crw------- 0/0 1,3 2020-01-01 00:00 package/device\n");
+      if (a[0] === "-tvzf" && mode === "absolute") return reply("-rw------- 0/0 1 2020-01-01 00:00 /package/file\n");
+      if (a[0] === "-tvzf") return reply(mode === "link" ? "lrwxrwxrwx 0/0 0 2020-01-01 00:00 package/link -> /bad\n" :
+        `-rw------- 0/0 1 2020-01-01 00:00 package/${mode === "traversal" ? "../a" : path}\n`);
+      if (a[0] === "-xzf") { unpack(a[a.indexOf("-C") + 1], path); return reply(); }
+      const parent = a[a.indexOf("-C") + 1];
+      return reply("./\n" + [...dirs.keys(), ...files.keys()].filter(p => p.startsWith(parent + "/")).map(p => "." + p.slice(parent.length) + (dirs.has(p) ? "/" : "") + "\n").join(""));
+    }
+    if (cmd === "/bin/sync") return reply("", mode === "sync" || mode === "tree-sync" && a.some(path => path.endsWith("/cli.mjs")) ? 1 : 0);
+    if (cmd === "/bin/chmod") return reply();
+    if (cmd === "/bin/mv") {
+      expect(a.slice(0, 2)).toEqual(["-T", "-n"]);
+      if (dirs.has(last)) return reply();
+      const tmp = a.at(-2)!;
+      for (const [p, id] of [...dirs]) if (p.startsWith(tmp)) { dirs.delete(p); dirs.set(p.replace(tmp, last), mode === "replace" ? 99 : id); }
+      for (const [p, data] of [...files]) if (p.startsWith(tmp)) { files.delete(p); files.set(p.replace(tmp, last), data); }
+      return reply("", 1);
+    }
+    throw Error("unexpected program");
+  };
+  const channel = stagingChannel(site.root, exec, async p => !dirs.has(p) && !files.has(p));
+  return { channel, dirs, dest, files, effects, manager, exec, run: () => publishStage(channel, archive, pack, tree) };
+}
+
+it("stage has no live effects and verifies a move despite a lost result", async () => {
+  const b = box(), activeBefore = { ...b.manager }; await b.run();
+  expect(b.manager).toEqual(activeBefore); expect(b.effects.filter(x => x.includes("npm"))).toHaveLength(0);
+  expect(b.files.get(b.dest + "/package/dist/roam/cli.mjs")).toEqual(Buffer.from("x"));
+});
+it("verifies a skipped move without overwriting the destination", async () => {
+  const b = box("skip"); await b.run(); expect(b.dirs.get(b.dest)).toBe(22);
+  expect([...b.dirs.keys()].some(p => p.includes("/.tmp-"))).toBe(true);
+});
+it.each(["empty", "replace", "sync", "tree-sync", "link", "traversal", "symlink", "device", "absolute"])("holds on %s", async mode => {
+  const b = box(mode); await expect(b.run()).rejects.toThrow();
+  if (!["empty", "replace"].includes(mode)) expect(b.effects).not.toContain("/bin/mv");
+});
+it("refuses paths outside staged before executing", async () => {
+  const b = box();
+  for (const path of ["/other/outside", b.channel.base + "/../outside", b.channel.base + "/x/../.tmp-" + "a".repeat(64) + "-" + "b".repeat(32)]) {
+    await expect(b.channel.reserve(path)).rejects.toThrow();
+  }
+  expect(b.effects).toEqual([]);
+});
+
+
+function inputs(parent = process.env.SPIDER_GLOBAL_ROOT!) {
+  const root = mkdtempSync(join(parent, "stage-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const tgz = join(root, "package.tgz"), json = (v: unknown) => Buffer.from(JSON.stringify(v));
+  const save = (path: string, data: Buffer) => writeFileSync(path, data, { mode: 0o600 });
+  const pkg = { name: "@guru-irl/spider", version: "1.0.0" };
+  const packages: Record<string, unknown> = { "": pkg };
+  for (const name of ["better-sqlite3", "sqlite-vec", "sqlite-vec-linux-x64", "sqlite-vec-darwin-arm64"]) {
+    const parts = name.split("-"); packages[`node_modules/${name}`] = { version: "1.0.0", ...(parts.length === 4 ? { os: [parts[2]], cpu: [parts[3]] } : {}) };
+  }
+  const marker = "SPIDER_BUILD_ID=abcdef0@2026-01-01T00:00:00.000Z v1.0.0", commit = "abcdef0".padEnd(40, "0");
+  const files = new Map(RELEASE_ENTRIES.map(p => [p, Buffer.from("fixture")]));
+  files.set("package.json", json(pkg)); files.set("npm-shrinkwrap.json", json({ ...pkg, packages }));
+  files.set("dist/extension.js", Buffer.from(`// ${marker}\n// SPIDER_BUILD_COMMIT=${commit}\n`));
+  files.set("dist/extension.js.ready", Buffer.from(marker)); files.set("dist/roam/cli-main.mjs", Buffer.from('"spider-box-pi-pin:1.6.0"'));
+  const archive = encodePack(files); save(tgz, archive);
+  const { files: _, header: __, ...release } = inspectArchive(archive);
+  const manifest = json({ version: 1, ...release, readyAt: 123, schema: 14 }); save(tgz + ".deploy.json", manifest);
+  const platforms = ["linux-x64-127", "darwin-arm64-141"].map(id => {
+    const [os, arch, abi] = id.split("-"), vec = `sqlite-vec-${os}-${arch}`;
+    const deps = new Map<string, Buffer>();
+    for (const name of ["better-sqlite3", "sqlite-vec", vec]) {
+      deps.set(`node_modules/${name}/package.json`, json({ name, version: "1.0.0" }));
+      deps.set(`node_modules/${name}/index.js`, Buffer.from("js"));
+    }
+    deps.set("node_modules/better-sqlite3/build/Release/better_sqlite3.node", Buffer.from("binding"));
+    deps.set(`node_modules/${vec}/vec0.${os === "linux" ? "so" : "dylib"}`, Buffer.from("vector"));
+    const pack = encodePack(deps); save(`${tgz}.${id}.deps`, pack);
+    return describePack(archive, pack, { os, arch, abi, node: os === "linux" ? "22.19.0" : "25.0.0", nodeSha256: "b".repeat(64) });
+  });
+  const old = release.build.replaceAll("abcdef0", "1234567");
+  const oldHash = hash(Buffer.from("active")), newHash = hash(files.get("dist/roam/cli.mjs")!);
+  const index = {
+    version: 1, archiveSha256: release.archiveSha256, manifestSha256: hash(manifest), lockSha256: release.lockSha256, platforms,
+    compatibility: [{ hub: old, box: release.build, hubCliSha256: oldHash, boxCliSha256: newHash, result: "pass" }, { hub: release.build, box: old, hubCliSha256: newHash, boxCliSha256: oldHash, result: "pass" }]
+  } satisfies PlatformIndex;
+  const seal = () => save(`${tgz}.deploy.platforms.json`, json(index)); seal();
+  return { root, tgz, index, seal, manifest, release: { ...release, readyAt: 123, schema: 14 } };
+}
+it("binds the native packs and both mixed build directions without resetting readiness", async () => {
+  const { tgz, manifest, index, seal } = inputs(); expect(await readPlatforms(tgz)).toEqual(index);
+  expect(readFileSync(tgz + ".deploy.json")).toEqual(manifest);
+  index.compatibility.pop(); seal(); await expect(readPlatforms(tgz)).rejects.toThrow();
+});
+it.each(["abi", "lock", "native", "missing"])("refuses %s before any installer or pause", async mode => {
+  const { tgz, index, seal } = inputs(); const file = `${tgz}.linux-x64-127.deps`;
+  if (mode === "abi") index.platforms[0].abi = "128";
+  if (mode === "lock") index.lockSha256 = "0".repeat(64);
+  if (mode === "native") writeFileSync(file, "changed");
+  if (mode === "missing") unlinkSync(file);
+  seal(); await expect(readPlatforms(tgz)).rejects.toThrow(mode === "missing" ? "dependency-unavailable" : undefined);
+});
+
+function probeFixture() {
+  const { root } = inputs(), pkg = join(root, "package"), deps = join(pkg, "node_modules");
+  mkdirSync(deps, { recursive: true, mode: 0o700 });
+  const data = Buffer.from("verified");
+  for (const dir of [pkg, deps]) writeFileSync(join(dir, "index.js"), data, { mode: 0o600 });
+  const row = { path: "index.js", sha256: hash(data), size: data.length };
+  return { pkg, deps, row };
+}
+it("opens only a private reverified probe copy and removes it after use", async () => {
+  const { pkg, deps, row } = probeFixture(); let copy = "";
+  await withVerifiedProbe(pkg, deps, [row], [row], async dir => {
+    copy = dir; expect(dir).not.toEqual(pkg); expect(lstatSync(dir).mode & 0o777).toBe(0o700);
+    writeFileSync(join(pkg, "index.js"), "changed");
+    expect(readFileSync(join(dir, "index.js"), "utf8")).toBe("verified");
+    expect(readFileSync(join(dir, "node_modules/index.js"), "utf8")).toBe("verified");
+  });
+  expect(existsSync(copy)).toBe(false);
+});
+it.each(["link", "extra", "changed"])("never calls the probe after a %s dependency", async mode => {
+  const { pkg, deps, row } = probeFixture(); let called = false;
+  if (mode === "link") symlinkSync("../index.js", join(deps, "link"));
+  else writeFileSync(join(deps, mode === "extra" ? "extra" : "index.js"), "changed", { mode: 0o600 });
+  await expect(withVerifiedProbe(pkg, deps, [row], [row], async () => { called = true; })).rejects.toThrow();
+  expect(called).toBe(false);
+});
+
+const run = "00000000-0000-4000-8000-000000000001";
+function local() {
+  const f = inputs(); const { root, release, index, seal } = f;
+  const site: Site = { ...deployFakes().site, role: "hub", root, runDir: join(root, "roam/deploy/runs") };
+  const node = join(root, "node"), activeCli = join(root, "active/dist/roam/cli.mjs");
+  mkdirSync(join(root, "active/dist/roam"), { recursive: true, mode: 0o700 });
+  writeFileSync(activeCli, "active", { mode: 0o600 }); writeFileSync(node, "synthetic", { mode: 0o700 });
+  const action = "e".repeat(64); mkdirSync(join(site.runDir, run, action, "in"), { recursive: true, mode: 0o700 });
+  index.platforms[1].nodeSha256 = hash(readFileSync(node)); seal();
+  const at = {
+    hub: site, run, action, platformsSha256: hash(readFileSync(f.tgz + ".deploy.platforms.json")), slot: "in" as const, node, activeCli, servicePath: root, detachedPath: root, activeSha256: hash(readFileSync(activeCli)),
+    platform: "darwin-arm64-141", pi: release.pi, freeBytes: 2 ** 30, safetyBytes: 4096, activeBuild: index.compatibility[0].hub
+  };
+  return { ...f, site, at, prepare: () => stage(site, release, index, f.tgz, at) };
+}
+it("seals the inactive sibling, node and exact tree; never repairs interrupted bytes", async () => {
+  const { site, at, prepare } = local(); const staged = await prepare();
+  expect(staged.packageDir).not.toContain("/active/");
+  expect(staged.depsRoot).toBe(join(staged.packageDir, "node_modules"));
+  expect(readFileSync(at.activeCli, "utf8")).toBe("active");
+  const artifact = (name: string) => readFileSync(artifactPath(site, at.run, at.action, at.slot, name));
+  expect(JSON.parse(artifact("node.json").toString())).toEqual({ path: at.node, sha256: hash(readFileSync(at.node)) });
+  expect(hash(artifact("tree.json"))).toBe(staged.worker.workerSha256);
+  expect(staged.service.expectedDeps!.length).toBeGreaterThan(0);
+  const cli = join(staged.packageDir, "dist/roam/cli.mjs"); writeFileSync(cli, "interrupted");
+  await expect(prepare()).rejects.toThrow(); expect(readFileSync(cli, "utf8")).toBe("interrupted");
+});
+it.each(["space", "active", "node", "pi", "build", "assignment"])("rejects wrong %s before writing a tree", async mode => {
+  const { at, prepare, site } = local();
+  if (mode === "assignment") { renameSync(at.node, at.node + "=value"); at.node += "=value"; }
+  if (mode === "space") at.freeBytes = 0;
+  if (mode === "active") at.activeSha256 = "e".repeat(64);
+  if (mode === "node") writeFileSync(at.node, "changed");
+  if (mode === "pi") at.pi = "0.0.1";
+  if (mode === "build") at.activeBuild = "*";
+  await expect(prepare()).rejects.toThrow();
+  expect(existsSync(artifactPath(site, at.run, at.action, at.slot, "tree.json"))).toBe(false);
+});
+
+const transport = vi.hoisted(() => ({ channel: undefined as unknown, stage: undefined as unknown }));
+vi.mock("../transport", async original => ({
+  ...await original<typeof import("../transport")>(), openDeployChannel: async () => transport.channel, openStagingChannel: async () => transport.stage,
+}));
+it("re-reads the pinned manifest and the whole worker before each launch", async () => {
+  const b = box("integration"), { tgz, index, release, at, seal } = local();
+  at.hub.machine = "00000000-0000-4000-8000-000000000001";
+  const site = deployFakes().site; site.runDir = site.root + "/roam/deploy/runs";
+  const peer = { machineId: site.machine, alias: "peer", globalRoot: site.root, cli: "/cli", node: "/node", pi: "/pi", core: "core" };
+  b.dirs.set("/", 1); b.files.set(peer.cli, Buffer.from("active")); b.files.set(peer.node, Buffer.from("runtime"));
+  index.platforms[0].nodeSha256 = hash(b.files.get(peer.node)!); seal();
+  at.platformsSha256 = hash(readFileSync(tgz + ".deploy.platforms.json"));
+  const launches: string[][] = [];
+  transport.channel = {
+    runShort: b.exec, read: async (p: string) => b.files.get(p) ?? null,
+    write: async (p: string, bytes: Buffer) => { expect(b.files.has(p)).toBe(false); b.files.set(p, bytes); },
+    run: async (argv: string[]) => { launches.push(argv); return { terminal: "job" }; }
+  };
+  transport.stage = b.channel;
+  onTestFinished(() => { transport.channel = transport.stage = undefined; });
+  const opts = { binary: "/synthetic", env: {}, enrolled: [peer] }, pin = { local: "local", remote: "remote" }, owner = { root: at.hub.root, run };
+  await expect(openStagingRoute(opts, { ...peer, node: "/node=assignment" }, pin, owner)).rejects.toThrow("unsafe-node");
+  const route = await openStagingRoute(opts, peer, pin, owner);
+  const input = stageInput(release, index, tgz, "linux-x64-127", at.platformsSha256);
+  at.action = actionId(run, site.machine, "stage", input.sha256, 0);
+  mkdirSync(join(at.hub.runDir, run, at.action, "in"), { recursive: true, mode: 0o700 });
+  const { worker, packageDir: pkg } = await stage(site, release, index, tgz, { ...at, node: peer.node, activeCli: peer.cli, platform: "linux-x64-127", remote: { route, peer } });
+  const artifact = worker.manifest.artifact, path = join(site.runDir, run, at.action, "in", artifact.name), bytes = b.files.get(path)!;
+  const tree = JSON.parse(bytes.toString());
+  expect(artifact).toEqual(input);
+  const localManifest = artifactPath(at.hub, run, at.action, "in", artifact.name);
+  await expect(route.transfer("put", run, at.action, "in", artifact, localManifest, 4096 * 1024)).rejects.toThrow("slot-exists");
+  const q: Request = {
+    version: 1, run, action: at.action, parent: run, ordinal: 0, revision: 1, intentAt: 1, step: "stage", verb: "stage", role: "act", target: site.machine,
+    nonce: "00000000-0000-4000-8000-000000000002", specSha256: "9".repeat(64), workerSha256: input.sha256, input
+  };
+  const initial: JobState = await route.readReceipt(site, q, "act"); expect(initial).toEqual({ state: "absent" });
+  expect((await route.startJob(site, q, worker, verifyStage)).state).toBe("unknown");
+  expect(launches[0]?.slice(0, 4)).toEqual(["/usr/bin/env", "-i", peer.node, `${pkg}/dist/roam/cli.mjs`]);
+  expect((await route.readReceipt(site, q, "act")).state).toBe("unknown");
+  await route.startJob(site, q, worker, verifyStage); expect(launches).toHaveLength(1);
+  const verify = () => verifyStage(route, peer, site, worker);
+  expect(await verify()).toEqual({ ok: true });
+  b.files.set(path, Buffer.alloc(bytes.length)); expect((await verify()).ok).toBe(false); b.files.set(path, bytes);
+  const cli = `${pkg}/dist/roam/cli.mjs`, original = b.files.get(cli)!;
+  b.files.set(cli, Buffer.alloc(original.length)); expect((await verify()).ok).toBe(false);
+  b.files.set(cli, original);
+  b.files.set(`${pkg}/extra`, Buffer.alloc(0)); expect((await verify()).ok).toBe(false);
+  b.files.delete(`${pkg}/extra`);
+  const content = Buffer.from(canonicalJson({ ...tree, unexpected: 1 })); b.files.set(path, content);
+  worker.workerSha256 = artifact.sha256 = hash(content); artifact.bytes = content.length;
+  expect((await verify()).ok).toBe(false);
+});
+
+it("reconciles an interrupted stage from the existing bytes without an install retry", async () => {
+  const { at, site, prepare } = local(), staged = await prepare();
+  const initial = join(site.runDir, at.run, at.action), manifest = join(initial, "in/tree.json");
+  const tree = JSON.parse(readFileSync(manifest, "utf8"));
+  Object.assign(tree.platform, { os: process.platform, arch: process.arch, node: process.versions.node, abi: process.versions.modules, nodeSha256: hash(readFileSync(process.execPath)) });
+  if (process.platform !== "darwin") {
+    site.role = "box"; const dest = join(site.root, "roam/deploy/staged", tree.archiveSha256);
+    mkdirSync(dest, { recursive: true, mode: 0o700 }); renameSync(staged.packageDir, join(dest, "package")); staged.packageDir = join(dest, "package");
+  }
+  const bytes = Buffer.from(canonicalJson(tree)); writeFileSync(manifest, bytes);
+  at.action = actionId(run, site.machine, "stage", hash(bytes), 0);
+  const dir = join(site.runDir, at.run, at.action); renameSync(initial, dir);
+  const q: Request = {
+    version: 1, run, action: at.action, parent: run, ordinal: 0, revision: 1, intentAt: 1, step: "stage", verb: "stage", role: "act", target: site.machine,
+    nonce: "00000000-0000-4000-8000-000000000002", specSha256: "9".repeat(64), workerSha256: hash(bytes), input: { name: "tree.json", bytes: bytes.length, sha256: hash(bytes) }
+  };
+  mkdirSync(join(dir, "act"), { mode: 0o700 });
+  const result = await stageProvider.act(site, q);
+  const nonce = "00000000-0000-4000-8000-000000000003";
+  const observe = () => stageProvider.observe(site, { ...q, role: "observe", nonce }, nonce);
+  expect((await observe()).digest).toBe(result.sha256);
+  await expect(stageProvider.act(site, q)).rejects.toThrow();
+  writeFileSync(join(staged.packageDir, "dist/roam/cli.mjs"), "tampered");
+  await expect(observe()).rejects.toThrow();
+});
+
+it("does not reuse a tree with a changed archive", async () => {
+  const b = box("skip"); b.files.set(b.dest + "/package.tgz", Buffer.from("drift"));
+  await expect(b.run()).rejects.toThrow(); expect(b.files.get(b.dest + "/package.tgz")).toEqual(Buffer.from("drift"));
+});
+it("refuses a dependency outside the verified package even on reuse", async () => {
+  const b = box("skip"); b.dirs.set(b.dest + "/node_modules", 45);
+  await expect(b.run()).rejects.toThrow();
+});
+
+function nativeFixture(parent?: string) {
+  const { tgz, root } = inputs(parent), work = join(root, "build");
+  const { files } = inspectArchive(readFileSync(tgz));
+  const lock = JSON.parse(files.get("npm-shrinkwrap.json")!.toString());
+  lock.packages = { "": lock.packages[""] };
+  for (const name of ["better-sqlite3", "bindings", "file-uri-to-path", "sqlite-vec", `sqlite-vec-${process.platform}-${process.arch}`]) {
+    const key = `node_modules/${name}`, pkg = join(process.cwd(), key);
+    const { version } = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")); lock.packages[key] = { version };
+    for (const part of name === "better-sqlite3" ? ["lib", "package.json", "build/Release/better_sqlite3.node"] : [""]) {
+      cpSync(join(pkg, part), join(work, key, part), { recursive: true });
+    }
+  }
+  files.set("npm-shrinkwrap.json", Buffer.from(JSON.stringify(lock)));
+  const candidate = join(root, "native.tgz"); writeFileSync(candidate, encodePack(files), { mode: 0o600 });
+  return { candidate, work, root };
+}
+it("packs only locked packages after loading SQLite and the vector extension from a disposable copy", () => {
+  const { candidate, work } = nativeFixture();
+  const result = spawnSync(process.execPath, [join(process.cwd(), "scripts/release/deploy-platforms.mjs"), "--pack", candidate],
+    { cwd: work, env: {}, encoding: "utf8", timeout: 5000 });
+  if (process.platform === "linux" && process.versions.modules !== "127") { expect(result.status).toBe(1); return; }
+  expect(result.status, result.stderr).toBe(0);
+  const path = `${candidate}.${process.platform}-${process.arch}-${process.versions.modules}.deps`;
+  const row = JSON.parse(readFileSync(path + ".json", "utf8"));
+  expect(row.native.map((f: { path: string }) => f.path)).toEqual(["node_modules/better-sqlite3/build/Release/better_sqlite3.node",
+    `node_modules/sqlite-vec-${process.platform}-${process.arch}/vec0.${process.platform === "darwin" ? "dylib" : "so"}`]);
+  expect(row.sha256).toBe(hash(readFileSync(path)));
+  expect(row.inventorySha256).toBe(hash(Buffer.from(JSON.stringify(row.inventory))));
+  expect(row.inventory).toContainEqual(expect.objectContaining({ path: "node_modules/bindings/bindings.js", size: expect.any(Number), version: expect.any(String) }));
+});
+
+it("abandons a short second chunk without replaying it", async () => {
+  const b = box("partial"); await expect(b.run()).rejects.toThrow();
+  expect(b.effects.filter(cmd => cmd === "/bin/dd")).toHaveLength(3);
+  expect(b.effects).not.toContain("/bin/tar");
+});
+it("rejects mismatched Mac ABI and Node versions even with matching pack bytes", async () => {
+  const { index, tgz, seal } = inputs(); index.platforms[1].node = "24.1.0"; seal();
+  await expect(readPlatforms(tgz)).rejects.toThrow();
+});
+it("refuses a locally consistent active digest not covered by the mixed-version proof", async () => {
+  const { at, prepare } = local(); writeFileSync(at.activeCli, "unapproved"); at.activeSha256 = hash(readFileSync(at.activeCli));
+  await expect(prepare()).rejects.toThrow();
+});
+
+it("runs the real native probe with a package-owned dependency directory and only the copied CLI", async () => {
+  // Keep the checkout’s node_modules out of the probe’s ancestor search, as in preflight-launch.test.ts.
+  const { root, work } = nativeFixture(realpathSync(dirname(process.cwd()))), node = join(root, "node"), activeCli = join(root, "active/cli.mjs"), trace = join(root, "launched");
+  copyFileSync(process.execPath, node); chmodSync(node, 0o700);
+  mkdirSync(dirname(activeCli), { mode: 0o700 }); writeFileSync(join(dirname(activeCli), "package.json"), "{}");
+  writeFileSync(activeCli, "process.exit(1)");
+  const cli = `import {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(trace)},process.argv[1],{flag:'wx'});`;
+  const depsRoot = join(work, "node_modules"); mkdirSync(join(work, "dist/roam"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(work, "package.json"), "{}", { mode: 0o600 }); writeFileSync(join(work, "dist/roam/cli.mjs"), cli, { mode: 0o600 });
+  const evidence = (dir: string, paths: string[]) => paths.map(path => {
+    const file = join(dir, path), bytes = readFileSync(file); chmodSync(file, 0o600);
+    return { path, sha256: hash(bytes), size: bytes.length };
+  });
+  const expectedDeps = evidence(depsRoot, readdirSync(depsRoot, { recursive: true, encoding: "utf8" }).filter(p => lstatSync(join(depsRoot, p)).isFile()));
+  const result = await probeLaunch({
+    node: realpathSync(node), path: root, activeCli, stageDir: work, depsRoot, role: "hub", archiveSha256: "a".repeat(64),
+    expectedFiles: evidence(work, ["dist/roam/cli.mjs", "package.json"]), expectedDeps,
+    deployPin: { activeSha256: hash(readFileSync(activeCli)), nodeSha256: hash(readFileSync(node)), nodeVersion: process.versions.node, abi: process.versions.modules }
+  });
+  expect(result.ok ? "ok" : result.reason).toBe("ok");
+  const launched = readFileSync(trace, "utf8"); expect(launched).toContain("/.probe-"); expect(existsSync(launched)).toBe(false);
+});
+
+it("requires the exact approved index even if reordered evidence still validates", async () => {
+  const { index, tgz, seal, prepare } = local(); index.platforms.reverse(); seal();
+  expect(await readPlatforms(tgz)).toEqual(index);
+  await expect(prepare()).rejects.toThrow("platforms-mismatch");
+});
+
+it("rejects a dependency version that differs from the archive lock", () => {
+  const { tgz, index } = inputs();
+  const deps = decodePack(readFileSync(`${tgz}.linux-x64-127.deps`));
+  deps.set("node_modules/sqlite-vec/package.json", Buffer.from('{"name":"sqlite-vec","version":"2.0.0"}'));
+  expect(() => describePack(readFileSync(tgz), encodePack(deps), index.platforms[0])).toThrow();
+});
+
+it("assembles both build records on the hub without replacing the base handoff", async () => {
+  const { tgz, index, manifest } = inputs(), archive = readFileSync(tgz);
+  for (const row of index.platforms) {
+    const pack = `${tgz}.${row.os}-${row.arch}-${row.abi}.deps`;
+    const record = describePack(archive, readFileSync(pack), row, true);
+    writeFileSync(`${pack}.json`, JSON.stringify(record), { mode: 0o600, flag: "wx" });
+  }
+  writeFileSync(`${tgz}.compat.json`, JSON.stringify(index.compatibility), { mode: 0o600, flag: "wx" });
+  unlinkSync(`${tgz}.deploy.platforms.json`);
+  const result = spawnSync(process.execPath, [join(process.cwd(), "scripts/release/deploy-platforms.mjs"), tgz],
+    { env: {}, encoding: "utf8", timeout: 5000 });
+  if (process.platform !== "darwin") { expect(result.status).toBe(1); return; }
+  expect(result.status, result.stderr).toBe(0);
+  const actual = await readPlatforms(tgz);
+  expect(actual.platforms).toEqual(expect.arrayContaining(index.platforms));
+  expect(actual.compatibility).toEqual(index.compatibility);
+  expect(readFileSync(`${tgz}.deploy.json`)).toEqual(manifest);
+});

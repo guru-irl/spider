@@ -174,7 +174,7 @@ export async function observeProvisionRoute(options: Pick<TransportOptions, 'bin
 }
 
 interface DeployRouteTransport {
-  openDeploy(peer:Peer,pin:{local:string;remote:string},owner:{root:string;run:string},socket:string):Promise<DeployChannel>;
+  openDeploy(peer:Peer,pin:{local:string;remote:string},owner:{root:string;run:string},socket:string,stage?:(channel:StagingChannel)=>void):Promise<DeployChannel>;
 }
 function transportPorts(options: TransportOptions, journal?: Journal, reservation?: EnrollmentRoute): ProvisionTransport & IntercomRouteTransport & DeployRouteTransport {
   const pinnedEnrollment = reservation && { alias: reservation.alias, core: { ...reservation.core } };
@@ -409,7 +409,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
 
   return {
     transport,
-    async openDeploy(peer,pin,owner,socket) {
+    async openDeploy(peer,pin,owner,socket,stage) {
       if (!options.policy || options.policy.role !== 'hub' || !validCore(pin)) throw coreChanged();
       const configured = {...enrollment(peer)}, state:Resolved = {peer:configured,core:{...pin}};
       current.set(configured.alias,state);
@@ -507,11 +507,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         if (argv[0] === '/usr/bin/stat') return argv.length === 6 && argv[1] === '-c' && argv[2] === '%u:%f:%h:%s:%d:%i' && argv[3] === '--' && argv[4] === '/proc/self/.' && posix.isAbsolute(argv[5]);
         return false;
       }
-      return {
-        boot() { if (!boot) throw coreChanged(); return boot; },
-        async identity() { return fenced(async () => configured.machineId); },
-        async statAbsent(path) {
-          if (path !== probeNonce) throw new HerdrError('invalid-path','Invalid probe file');
+      const absent = async (path:string) => {
           return fenced(async (signal,timeoutMs) => {
             const target = configured.alias.startsWith('-') ? [`--on=${configured.alias}`] : ['--on',configured.alias];
             const value = object(await invokeCli(binary,['exec','--json',...target,'--timeout',String(Math.max(1,Math.floor(timeoutMs/1000))),
@@ -525,6 +521,20 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
             try { message = new TextDecoder('utf-8',{fatal:true}).decode(bytes); } catch { return false; }
             return /^(?:\/usr\/bin\/)?stat: cannot stat(?:x)? [^\r\n]+: No such file or directory\n$/.test(message);
           });
+      };
+      const execute = (args:readonly string[],input:Buffer|undefined,maxStdout:number) =>
+          fenced(async (signal,timeoutMs) => {
+            const target = configured.alias.startsWith('-') ? [`--on=${configured.alias}`] : ['--on',configured.alias];
+            return invokeExecResult(binary,['exec',...target,'--timeout',String(Math.max(1,Math.floor(timeoutMs/1000))),
+              ...(input === undefined ? [] : ['--stdin']),'--','/usr/bin/env','-i',...args],env,{signal,timeoutMs,maxStdout,...(input === undefined ? {} : {stdin:input})});
+          });
+      stage?.(stagingChannel(configured.globalRoot,execute,absent));
+      return {
+        boot() { if (!boot) throw coreChanged(); return boot; },
+        async identity() { return fenced(async () => configured.machineId); },
+        async statAbsent(path) {
+          if (path !== probeNonce) throw new HerdrError('invalid-path','Invalid probe file');
+          return absent(path);
         },
         async terminal(action,slot) {
           if (!/^[a-f0-9]{64}$/.test(action) || !(slot === 'act' || /^observe-[a-f0-9]{32}$/.test(slot))) throw new HerdrError('invalid-argv','Invalid deploy terminal');
@@ -572,11 +582,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
           if (!allowed(args,input)) throw new HerdrError('invalid-argv','Invalid deploy command');
           const ddRead = args[0] === '/bin/dd' && args[1].startsWith('if=');
           const maxStdout = ddRead ? Number(args[4].slice(6))+1 : args[0] === '/bin/dd' ? 4096 : 65_536;
-          const result = await fenced(async (signal,timeoutMs) => {
-            const target = configured.alias.startsWith('-') ? [`--on=${configured.alias}`] : ['--on',configured.alias];
-            return invokeExecResult(binary,['exec',...target,'--timeout',String(Math.max(1,Math.floor(timeoutMs/1000))),
-              ...(input === undefined ? [] : ['--stdin']),'--','/usr/bin/env','-i',...args],env,{signal,timeoutMs,maxStdout,...(input === undefined ? {} : {stdin:input})});
-          });
+          const result = await execute(args,input,maxStdout);
           if (args[0] === '/bin/mkdir' && result.exit === 0 && result.signal === null && !result.hcError && slotPath(args[3])) reserved.add(args[3]);
           return result;
         },
@@ -1102,4 +1108,185 @@ export async function readIntercomHubCoreIds(connection: Pick<TransportOptions, 
   }
   if (signal.aborted) throw new Error('Core inventory cancelled');
   return ids;
+}
+type StageFiles = readonly { path: string; size: number; sha256: string }[];
+type StageArchive = 'package.tgz' | 'locked.deps';
+export interface StagingChannel {
+  readonly base: string;
+  reserve(dir: string): Promise<void>;
+  put(dir: string, name: StageArchive, data: Buffer, sha: string): Promise<void>;
+  unpack(dir: string, name: StageArchive, sha: string, expected: readonly string[]): Promise<void>;
+  verify(dir: string, tree: StageFiles, packSha256: string, seal?: boolean): Promise<void>;
+  publish(tmp: string): Promise<string>;
+}
+type StageExec = (argv: readonly string[], input: Buffer | undefined, maxStdout: number) => Promise<ExecResult>;
+export async function openStagingChannel(options: TransportOptions, peer: Peer, pin: { local: string; remote: string },
+  owner: { root: string; run: string }): Promise<StagingChannel> {
+  if (!posix.isAbsolute(peer.node) || peer.node.includes('=')) throw Error('unsafe-node');
+  const route = await readRoute(owner.root, owner.run);
+  if (route.coreId !== pin.local) throw coreChanged();
+  let result: StagingChannel | undefined;
+  await transportPorts({ ...options, env: { ...options.env, HC_SOCKET: route.socket } }, undefined, { alias: peer.alias, core: pin })
+    .openDeploy(peer, pin, owner, route.socket, channel => { result = channel; });
+  if (!result) throw coreChanged();
+  return result;
+}
+
+// Only fixed operations are exposed. No caller-supplied argv reaches the transport.
+export function stagingChannel(root: string, exec: StageExec, absent: (path: string) => Promise<boolean>): StagingChannel {
+  function check(value: unknown): asserts value { if (!value) throw Error('stage-unverified'); }
+  check(posix.isAbsolute(root) && root !== '/' && posix.resolve(root) === root && !/[\x00-\x1f\x7f]/.test(root));
+  const base = `${root}/roam/deploy/staged`, reserved = new Set<string>(), written = new Set<string>();
+  const sealed = new Map<string, { id: string; tree: StageFiles; pack: string }>();
+  const uploaded = new Map<string, string>(), extracted = new Set<string>();
+  const ok = (r: ExecResult) => r.exit === 0 && r.signal === null && !r.hcError;
+  async function run(args: string[], input?: Buffer) {
+    check(args.every(x => x.length > 0 && x.length <= 4096 && !/[\x00-\x1f\x7f]/.test(x)));
+    const result = await exec(args, input, 4 * 1024 * 1024);
+    check(ok(result)); return result.stdout;
+  }
+  function scope(dir: string, writing = false) {
+    check(posix.dirname(dir) === base && posix.resolve(dir) === dir &&
+      /^(?:[a-f0-9]{64}|\.tmp-[a-f0-9]{64}-[a-f0-9]{32})$/.test(posix.basename(dir)) && (!writing || reserved.has(dir) && !sealed.has(dir)));
+  }
+  function relative(path: string) {
+    check(path.length <= 2048 && /^[\x20-\x7e]+$/.test(path) && !path.includes('\\') && path.split('/').every(x => x && x !== '.' && x !== '..'));
+  }
+  async function stats(paths: string[], kind: 'parent' | 'dir' | 'file', privateMode = true) {
+    const rows = (await run(['/usr/bin/stat', '-c', '%u:%f:%h:%s:%d:%i', '--', '/proc/self/.', ...paths])).toString().split('\n');
+    check(rows.pop() === '' && rows.length === paths.length + 1);
+    const uid = rows.shift()!.split(':')[0];
+    return rows.map(row => {
+      check(/^\d+:[a-f0-9]+:\d+:\d+:\d+:\d+$/.test(row));
+      const [owner, bits, n, size, dev, ino] = row.split(':'), mode = parseInt(bits, 16);
+      check(owner === uid || kind === 'parent' && owner === '0');
+      check(kind === 'file' ? (mode & 0o170000) === 0o100000 && n === '1' : (mode & 0o170000) === 0o040000);
+      if (kind === 'parent') check(!(mode & 0o022));
+      else if (privateMode) check((mode & 0o7777) === (kind === 'file' ? 0o600 : 0o700));
+      return { id: `${dev}:${ino}`, size: Number(size) };
+    });
+  }
+  async function parents() {
+    const paths = []; for (let p = posix.dirname(root); p !== '/'; p = posix.dirname(p)) paths.unshift(p);
+    if (paths.length) await stats(paths, 'parent');
+    await stats([root, `${root}/roam`, `${root}/roam/deploy`], 'dir');
+  }
+  async function identity(dir: string) {
+    scope(dir); await parents(); return (await stats([base, dir], 'dir'))[1].id;
+  }
+  async function hashes(paths: string[]) {
+    const lines = (await run(['/usr/bin/sha256sum', '-z', '--', ...paths])).toString().split('\0');
+    check(lines.pop() === '' && lines.length === paths.length);
+    return lines.map((line, i) => { check(/^[a-f0-9]{64}  /.test(line) && line.slice(66) === paths[i]); return line.slice(0, 64); });
+  }
+  async function batches<T>(items: string[], fn: (paths: string[]) => Promise<T[]>) {
+    const result: T[] = [];
+    // Bound the literal argv, rather than paying a round trip per file.
+    for (let i = 0; i < items.length;) {
+      let end = i, bytes = 0;
+      while (end < items.length && end - i < 1024 && (bytes += Buffer.byteLength(items[end]) + 1) <= 96 * 1024) end++;
+      check(end > i); result.push(...await fn(items.slice(i, end))); i = end;
+    }
+    return result;
+  }
+  const channel: StagingChannel = {
+    base,
+    async reserve(dir: string) {
+      scope(dir); check(posix.basename(dir).startsWith('.tmp-')); await parents();
+      await exec(['/bin/mkdir', '-m', '700', base], undefined, 4096);
+      await stats([base], 'dir');
+      await run(['/bin/mkdir', '-m', '700', dir]); await identity(dir); reserved.add(dir);
+    },
+    async put(dir: string, name: 'package.tgz' | 'locked.deps', data: Buffer, sha: string) {
+      scope(dir, true); check(name === 'package.tgz' || name === 'locked.deps');
+      const path = `${dir}/${name}`, bytes = Buffer.from(data);
+      check(bytes.length > 0 && bytes.length <= 256 * 1024 * 1024 && !written.has(path));
+      written.add(path); const before = await identity(dir);
+      await run(['/bin/dd', `of=${path}`, 'conv=excl'], Buffer.alloc(0));
+      await stats([path], 'file', false); await run(['/bin/chmod', '600', path]);
+      const [start] = await stats([path], 'file');
+      async function size(expected: number) {
+        const [item] = await stats([path], 'file'); check(item.size === expected && item.id === start.id);
+      }
+      for (let offset = 0; offset < bytes.length;) {
+        const chunk = bytes.subarray(offset, offset + 4 * 1024 * 1024); await size(offset);
+        await run(['/bin/dd', `of=${path}`, 'oflag=append', 'conv=notrunc'], chunk);
+        offset += chunk.length; await size(offset);
+      }
+      await run(['/bin/sync', path, dir, base]); check((await hashes([path]))[0] === sha);
+      await size(bytes.length); check(await identity(dir) === before); uploaded.set(path, sha);
+    },
+    async unpack(dir: string, name: 'package.tgz' | 'locked.deps', sha: string, expected: readonly string[]) {
+      scope(dir, true); check(name === 'package.tgz' || name === 'locked.deps');
+      const path = `${dir}/${name}`, pkg = `${dir}/package`, files = new Set(expected), dirs = new Set(['package']);
+      for (const file of files) {
+        relative(file); check(file.startsWith('node_modules/') === (name === 'locked.deps'));
+        for (let p = posix.dirname(`package/${file}`); p !== '.'; p = posix.dirname(p)) dirs.add(p);
+      }
+      const before = await identity(dir); check(uploaded.get(path) === sha); uploaded.delete(path); await stats([path], 'file');
+      check((await hashes([path]))[0] === sha);
+      const listing = (await run(['/bin/tar', '-tvzf', path, '--numeric-owner', '--quoting-style=escape', '--absolute-names'])).toString().split('\n');
+      check(listing.pop() === '');
+      for (const row of listing) {
+        const match = /^([-d])\S+\s+\d+\/\d+\s+\d+\s+\d{4}-\d\d-\d\d \d\d:\d\d (package\/.*)$/.exec(row);
+        check(match);
+        if (match[1] === 'd') check(dirs.has(match[2].replace(/\/$/, '')));
+        else check(files.delete(match[2].slice(8)));
+      }
+      check(!files.size);
+      if (name === 'package.tgz') await run(['/bin/mkdir', '-m', '700', pkg]);
+      await stats([pkg], 'dir');
+      await run(['/bin/tar', '-xzf', path, '--no-same-owner', '--no-same-permissions', '--strip-components=1', '--keep-old-files', '-C', pkg]);
+      check(await identity(dir) === before); extracted.add(path);
+    },
+    async verify(dir: string, tree: StageFiles, packSha256: string, seal = false) {
+      scope(dir, seal); const before = await identity(dir), dirs = new Set(['package']), rows = tree.map(x => ({ ...x }));
+      const files = rows.map(({ path }) => {
+        relative(path);
+        for (let p = posix.dirname(`package/${path}`); p !== '.'; p = posix.dirname(p)) dirs.add(p);
+        return `package/${path}`;
+      });
+      const expected = ['./', './package.tgz', './locked.deps', ...files.map(f => './' + f), ...Array.from(dirs, d => './' + d + '/')].sort();
+      const archives = [`${dir}/package.tgz`, `${dir}/locked.deps`];
+      if (seal) check(archives.every(path => extracted.has(path)));
+      const archiveId = posix.basename(dir).replace(/^\.tmp-/, '').slice(0, 64);
+      check(/^[a-f0-9]{64}$/.test(packSha256));
+      async function inventory() {
+        const names = (await run(['/bin/tar', '-cvf', '/dev/null', '--quoting-style=escape', '-C', dir, '--', '.'])).toString().split('\n');
+        check(names.pop() === '' && names.length === expected.length && names.sort().every((x, i) => x === expected[i]));
+      }
+      const folders = Array.from(dirs, p => `${dir}/${p}`), paths = files.map(p => `${dir}/${p}`);
+      await stats([folders[0]], 'dir', !seal); await inventory();
+      for (const [items, kind] of [[folders, 'dir'], [paths, 'file']] as const) {
+        await batches(items, async batch => {
+          await stats(batch, kind, !seal);
+          if (seal) await run(['/bin/chmod', kind === 'file' ? '600' : '700', '--', ...batch]);
+          return [];
+        });
+      }
+      if (seal) await batches([...paths, ...folders.reverse(), dir, base], async batch => { await run(['/bin/sync', ...batch]); return []; });
+      const initial = await stats(archives, 'file'), [archive, pack] = await hashes(archives), current = await stats(archives, 'file');
+      check(archive === archiveId && pack === packSha256 && initial.every((item, i) => item.id === current[i].id && item.size === current[i].size));
+      await batches(folders, p => stats(p, 'dir'));
+      const first = await batches(paths, p => stats(p, 'file')), sums = await batches(paths, hashes), last = await batches(paths, p => stats(p, 'file'));
+      check(rows.every((row, i) => row.sha256 === sums[i] && first[i].id === last[i].id && first[i].size === row.size && last[i].size === row.size));
+      await inventory(); check(await identity(dir) === before);
+      if (seal) sealed.set(dir, { id: before, tree: rows, pack: packSha256 });
+    },
+    async publish(tmp: string) {
+      scope(tmp); const proof = sealed.get(tmp); check(proof); sealed.delete(tmp);
+      const dest = `${base}/${posix.basename(tmp).slice(5, 69)}`; scope(dest);
+      const before = await identity(tmp); check(before === proof.id); reserved.delete(tmp);
+      if (!await absent(dest)) await identity(dest);
+      await exec(['/bin/mv', '-T', '-n', tmp, dest], undefined, 4096);
+      const after = await identity(dest);
+      if (await absent(tmp)) check(after === before);
+      else check(await identity(tmp) === before && after !== before);
+      await run(['/bin/sync', dest, base]); check(await identity(dest) === after);
+      await channel.verify(dest, proof.tree, proof.pack);
+      check(await identity(dest) === after);
+      return dest;
+    },
+  };
+  return Object.freeze(channel);
 }

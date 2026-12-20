@@ -103,6 +103,28 @@ test("rewind and original deadline forbid new effects", async ({onTestFinished})
   await expect(transition(dir,2,backup)).rejects.toThrow("transition-invalid");
 });
 
+test("a fitting run persists and reopens after every home is adopted", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  const homes = [10,11].map(id => ({sessionId:`00000000-0000-4000-8000-${String(id).padStart(12,"0")}`,machine,epoch:1,owner:null,role:"ordinary" as const,build:null}));
+  let run = await openRun(dir,{...spec,homes});
+  let id = 100;
+  for (const step of ["preflight","backup","delivery","pause","stop","install","verify","resume","adoption","adoption"] as const) {
+    const session = step === "adoption" ? homes[id - 108].sessionId : undefined;
+    const effect = {target:machine,action:`00000000-0000-4000-8000-${String(id++).padStart(12,"0")}`,step,...(session ? {session} : {})};
+    run = await transition(dir,run.revision,{...effect,kind:"intent"});
+    run = await transition(dir,run.revision,{...effect,kind:"success",digest});
+  }
+  expect((await openRun(dir)).next).toEqual(["done"]);
+});
+
+test("rejects a run whose completed home history exceeds the record limit before writing", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  const homes = Array.from({length:2048}, (_, id) => ({sessionId:`00000000-0000-4000-8000-${String(id).padStart(12,"0")}`,machine,epoch:1,owner:null,role:"ordinary" as const,build:null}));
+  await expect(openRun(dir,{...spec,homes})).rejects.toThrow("record-invalid");
+  expect(await readdir(dir)).not.toContain("fleet.json");
+  expect(await readdir(dir)).not.toContain("spec.json");
+});
+
 test("a sessionless machine can complete its adoption", async ({onTestFinished}) => {
   const {dir} = await fixture(onTestFinished);
   let run = await openRun(dir,spec);

@@ -21,6 +21,7 @@ export type Entry = {intent:Effect;intentAt:Ms;revision:number;result:Exclude<Fl
 export type TargetState = {target:MachineId;history:readonly Entry[];next:Step|"observe"|"hold"|"done"};
 export type FleetRun = {directory:string;spec:FleetSpec;specSha256:Digest;revision:number;deadline:Ms;lastAt:Ms;targets:readonly TargetState[];next:readonly TargetState["next"][]};
 type Stored = Omit<FleetRun,"directory"|"deadline"|"next"|"targets"> & {targets:{target:MachineId;history:Entry[]}[]};
+const RECORD_BYTES = 1024 * 1024;
 const steps: Step[] = ["preflight","backup","delivery","pause","stop","install","verify","resume","adoption"];
 const reasons: Reason[] = ["missing-reply","unknown-effect","explicit-failure","receipt-invalid","evidence-conflict","observation-missing","stale","owner-drift","build-mismatch","settings-mismatch","health-failed","deadline","clock-uncertain","reservation-lost","incompatible","not-authorized","unavailable"];
 const uuid = (x:unknown): x is string => typeof x === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x);
@@ -46,6 +47,20 @@ function validSpec(s:unknown): s is FleetSpec {
     ids.add(h.sessionId);
   }
   return true;
+}
+// Bound a successful history with maximum-width integer fields, including an
+// adoption for each home (or one sessionless adoption for an empty machine).
+function completedRecordFits(spec:FleetSpec):boolean {
+  const max = Number.MAX_SAFE_INTEGER;
+  const targets = spec.machines.map(target => {
+    const entry = (step:Step, session?:string):Entry => {
+      const intent:Effect = {target,action:spec.run,step,...(session ? {session} : {})};
+      return {intent,intentAt:max,revision:max,result:{...intent,kind:"success",digest:spec.releaseSha256}};
+    };
+    const homes = spec.homes.filter(h => h.machine === target);
+    return {target,history:[...steps.slice(0,-1).map(step => entry(step)),...(homes.length ? homes.map(h => entry("adoption",h.sessionId)) : [entry("adoption")])]};
+  });
+  return Buffer.byteLength(JSON.stringify({spec,specSha256:spec.releaseSha256,revision:max,lastAt:max,targets})) <= RECORD_BYTES;
 }
 function validEffect(e:unknown): e is Effect {
   return object(e) && keys(e, ["target","action","step",...(Object.hasOwn(e,"session") ? ["session"] : [])]) && isMachineId(e.target) && uuid(e.action) && steps.includes(e.step as Step) && (!Object.hasOwn(e,"session") || uuid(e.session));
@@ -75,14 +90,14 @@ async function load(dir:string):Promise<Stored> {
   let parsed:unknown;
   await readPrivateJson(join(dir,"fleet.json"), async handle => {
     const st = await handle.stat();
-    if (!st.isFile() || st.size > 1024 * 1024 || st.nlink !== 1 || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
+    if (!st.isFile() || st.size > RECORD_BYTES || st.nlink !== 1 || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
     const bytes = Buffer.alloc(st.size + 1); let pos = 0;
     while (pos < bytes.length) { const result = await handle.read(bytes, pos, bytes.length - pos, pos); if (!result.bytesRead) break; pos += result.bytesRead; }
     if (pos !== st.size) throw Error("record-invalid");
     const end = await handle.stat();
     if (end.size !== st.size || end.mtimeMs !== st.mtimeMs || end.ctimeMs !== st.ctimeMs) throw Error("record-invalid");
     try { parsed = strictFleetJson(bytes.subarray(0, pos)); } catch { throw Error("record-invalid"); }
-  }).catch(error => {
+  }, RECORD_BYTES).catch(error => {
     if (error instanceof SyntaxError || error instanceof Error && error.message === "record-invalid" || object(error) && ["invalid-state-file","unsafe-state-path"].includes(String(error.code))) throw Error("record-invalid");
     throw Error("unavailable");
   });
@@ -126,7 +141,7 @@ async function locked<T>(dir:string,work:()=>Promise<T>):Promise<T> {
 // The observer hashes these exact canonical bytes; never replace an existing seal.
 async function sealSpec(dir:string, spec:FleetSpec):Promise<void> {
   const bytes = Buffer.from(canonical(spec));
-  if (bytes.length > 1024 * 1024) throw Error("record-invalid");
+  if (bytes.length > RECORD_BYTES) throw Error("record-invalid");
   const file = join(dir,"spec.json"), temp = join(dir,`.spec-${randomUUID()}`);
   let created = false;
   try {
@@ -157,9 +172,10 @@ export async function openRun(path:string,spec?:FleetSpec):Promise<FleetRun> {
       const st = await lstat(join(dir,"fleet.json")).catch(e => { if (e.code === "ENOENT") return null; throw e; });
       if (st) throw error;
       if (Date.now() < spec.readyAt || Date.now() >= spec.readyAt + 600000) throw Error("transition-invalid");
+      if (!completedRecordFits(spec)) throw Error("record-invalid");
       state = {spec,specSha256:hash(spec),revision:0,lastAt:spec.readyAt,targets:spec.machines.map(target => ({target,history:[]}))};
       await sealSpec(dir,spec);
-      await writePrivateJson(join(dir,"fleet.json"),state);
+      await writePrivateJson(join(dir,"fleet.json"),state,undefined,RECORD_BYTES);
     }
     if (state.specSha256 !== hash(spec)) throw Error("spec-changed");
     await sealSpec(dir,spec);
@@ -190,7 +206,7 @@ export async function transition(path:string,expectedRevision:number,event:Fleet
       entry.result = event;
     }
     state.revision++; state.lastAt = Math.max(state.lastAt,now);
-    await writePrivateJson(join(dir,"fleet.json"),state);
+    await writePrivateJson(join(dir,"fleet.json"),state,undefined,RECORD_BYTES);
     return view(dir,state);
   });
 }

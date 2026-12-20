@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
-import { constants, lstatSync, openSync, fstatSync, closeSync, readSync, readdirSync } from 'node:fs';
+import { constants, lstatSync, openSync, fstatSync, closeSync, readSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { posix } from 'node:path';
 import { createArgvClient } from '@spider/herdr/client/argv-client';
 import { invokeCli, machineAliases } from '@spider/herdr/client/hc';
 import type { CliRequestOptions } from '@spider/herdr/client/cli-transport';
+import { invokeExecResult, type ExecResult } from '@spider/herdr/client/bytes';
 import { HerdrError, object, parseCore, selectedSocket, text } from '@spider/herdr/client/parse';
 import { identifier } from "@spider/intercom/roam-link";
 import { DEFAULT_LIMITS } from './contracts';
@@ -15,7 +16,10 @@ import { isCorePinStatus } from './enrollment';
 import { isPiUsage, releaseReason, releaseValue } from './release-receipt';
 import { isMachineId } from './machine-id';
 import { normalizeConfiguredClis, normalizeCoreUnit, parseBootstrapInventory, sanitizeBootstrapError } from './bootstrap-reply';
-import { dispatchPeers, matchesDispatchCore } from './peer-policy';
+import { assertDispatch, dispatchPeers, matchesDispatchCore } from './peer-policy';
+import { readLocalRoamIdentity } from './local-identity';
+import { readRoute } from './deploy-owner';
+import { strictFleetJson } from './deploy-wire';
 import type { BootstrapPeer, CallOptions, Journal, Peer, RoamConfig, Transport } from './contracts';
 import type { AgentDirectoryProbe, CoreFence, LegacyPairStatus } from './provision-contracts';
 import type { EnrollmentReservation } from "./peer-reservations";
@@ -97,6 +101,24 @@ function deadline(value: number): void {
 }
 
 export interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; readonly enrolled: readonly Peer[]; policy?: RoamConfig }
+export interface DeployChannel {
+  runShort(argv:readonly string[],stdin?:Buffer):Promise<ExecResult>;
+  write(path:string,bytes:Buffer):Promise<void>;
+  read(path:string,maxBytes:number):Promise<Buffer|null>;
+  run(argv:readonly string[],action:string):Promise<{terminal:string}>;
+  boot():string;
+  identity():Promise<string>;
+  statAbsent(path:string):Promise<boolean>;
+  terminal(action:string,slot:string):Promise<{exit:number;signal:null}|null>;
+  running(pid:number,birth:string):Promise<boolean>;
+}
+export async function openDeployChannel(options:TransportOptions,peer:Peer,pin:{local:string;remote:string},
+  owner:{root:string;run:string}):Promise<DeployChannel> {
+  const route = await readRoute(owner.root,owner.run);
+  if (route.coreId !== pin.local) throw coreChanged();
+  const env = {...options.env,HC_SOCKET:route.socket};
+  return transportPorts({...options,env},undefined,{alias:peer.alias,core:pin}).openDeploy(peer,pin,owner,route.socket);
+}
 const INTERCOM_ROUTE_CHECK_MS = 10_000;
 export interface IntercomRoutePin { handle: Peer; coreId: string }
 export type IntercomPinStatus = 'same' | 'changed' | 'unknown';
@@ -151,7 +173,10 @@ export async function observeProvisionRoute(options: Pick<TransportOptions, 'bin
   catch (error) { throw sanitizeBootstrapError(error); }
 }
 
-function transportPorts(options: TransportOptions, journal?: Journal, reservation?: EnrollmentRoute): ProvisionTransport & IntercomRouteTransport {
+interface DeployRouteTransport {
+  openDeploy(peer:Peer,pin:{local:string;remote:string},owner:{root:string;run:string},socket:string):Promise<DeployChannel>;
+}
+function transportPorts(options: TransportOptions, journal?: Journal, reservation?: EnrollmentRoute): ProvisionTransport & IntercomRouteTransport & DeployRouteTransport {
   const pinnedEnrollment = reservation && { alias: reservation.alias, core: { ...reservation.core } };
   const binary = options.binary;
   const client = createArgvClient({ binary, env: options.env });
@@ -384,6 +409,220 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
 
   return {
     transport,
+    async openDeploy(peer,pin,owner,socket) {
+      if (!options.policy || options.policy.role !== 'hub' || !validCore(pin)) throw coreChanged();
+      const configured = {...enrollment(peer)}, state:Resolved = {peer:configured,core:{...pin}};
+      current.set(configured.alias,state);
+      async function local():Promise<void> {
+        const route = await readRoute(owner.root,owner.run);
+        if (route.socket !== socket || route.coreId !== pin.local || env.HC_SOCKET !== socket) throw coreChanged();
+        const stat = lstatSync(socket);
+        if (!stat.isSocket() || stat.isSymbolicLink() || realpathSync(socket) !== socket ||
+            typeof process.getuid === 'function' && stat.uid !== process.getuid()) throw coreChanged();
+        const config = readLocalRoamIdentity(owner.root);
+        if (config.role !== 'hub' || !config.enabled || config.machineId !== options.policy!.machineId ||
+            !config.peers.some(row => samePeer(row,configured))) throw new HerdrError('machine-not-enrolled','The requested machine is not enrolled');
+        assertDispatch(config,configured);
+        if (config.peerPolicySha256 !== undefined && !matchesDispatchCore(config,configured.alias,pin.remote)) throw coreChanged();
+      }
+      async function readText(path:string,signal:AbortSignal,timeoutMs:number):Promise<string> {
+        const target = configured.alias.startsWith('-') ? [`--on=${configured.alias}`] : ['--on',configured.alias];
+        const value = object(await invokeCli(binary,['file','read','--json',...target,'--',path],env,524_288,undefined,{signal,timeoutMs}));
+        if (typeof value.text !== 'string' || Buffer.byteLength(value.text) > 65_536 || value.first !== 1 ||
+            !Number.isSafeInteger(value.lines) || (value.lines as number) < 0 || value.last !== value.lines) throw coreChanged();
+        const lines = value.text === '' ? 0 : value.text.split('\n').length - (value.text.endsWith('\n') ? 1 : 0);
+        if (lines !== value.lines) throw coreChanged();
+        return value.text;
+      }
+      async function identity(signal:AbortSignal,timeoutMs:number):Promise<string> {
+        let machine:Record<string,unknown>;
+        try {
+          const bytes = Buffer.from(await readText(posix.join(configured.globalRoot,'roam','machine.json'),signal,timeoutMs));
+          if (bytes.length > 4096) throw coreChanged();
+          machine = object(strictFleetJson(bytes));
+        }
+        catch { throw coreChanged(); }
+        if (machine.machineId !== configured.machineId) throw coreChanged();
+        const boot = (await readText('/proc/sys/kernel/random/boot_id',signal,timeoutMs)).trim();
+        if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(boot)) throw coreChanged();
+        return boot;
+      }
+      let boot:string|undefined;
+      async function fenced<T>(call:(signal:AbortSignal,timeoutMs:number)=>Promise<T>):Promise<T> {
+        await local();
+        const outcome = await bracket({kind:'enrolled',peer:configured},state,60_000,async (signal,timeoutMs,core) => {
+          if (!sameCore(core,pin)) throw coreChanged();
+          await local();
+          const before = await identity(signal,timeoutMs);
+          if (boot !== undefined && before !== boot) throw coreChanged();
+          await local();
+          const result = await call(signal,timeoutMs);
+          if (await identity(signal,timeoutMs) !== before) throw coreChanged();
+          await local();
+          boot ??= before;
+          return result;
+        });
+        await local();
+        return outcome.value;
+      }
+      await fenced(async () => undefined);
+      const base = posix.join(configured.globalRoot,'roam');
+      const confined = (path:string) => typeof path === 'string' && posix.isAbsolute(path) && posix.normalize(path) === path &&
+        !/[\u0000-\u001f\u007f]/.test(path) && (path === base || path.startsWith(`${base}/`));
+      const literal = (value:string) => typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(value);
+      const runBase = posix.join(base,'deploy','runs',owner.run), probeSlot = posix.join(base,'preflight',owner.run,configured.machineId),
+        probeNonce = posix.join(probeSlot,'nonce'), reserved = new Set<string>(), written = new Set<string>(), launched = new Set<string>();
+      const slotPath = (path:string) => {
+        if (path === probeSlot) return true;
+        if (!path.startsWith(`${runBase}/`)) return false;
+        const parts = path.slice(runBase.length+1).split('/');
+        return parts.length === 2 && /^[a-f0-9]{64}$/.test(parts[0]) &&
+          (parts[1] === 'in' || parts[1] === 'act' || /^observe-[a-f0-9]{32}$/.test(parts[1]));
+      };
+      const file = (path:string) => confined(path) && (path === probeNonce ||
+        slotPath(posix.dirname(path)) && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(posix.basename(path)));
+      function allowed(argv:readonly string[],stdin?:Buffer):boolean {
+        if (!argv.length || argv.length > 16 || !argv.every(literal)) return false;
+        if (argv[0] === '/bin/dd') {
+          if (argv.length === 4 && argv[1].startsWith('of=') && argv[2] === 'oflag=append' && argv[3] === 'conv=notrunc') {
+            const path = argv[1].slice(3);
+            return !!stdin && stdin.length > 0 && stdin.length <= 4*1024*1024 && file(path) &&
+              reserved.has(posix.dirname(path)) && written.has(path) && !['request.json','started.json','receipt.json'].includes(posix.basename(path));
+          }
+          if (argv.length === 6 && argv[1].startsWith('if=') && argv[2] === 'iflag=skip_bytes,count_bytes' &&
+              /^skip=(0|[1-9][0-9]*)$/.test(argv[3]) && /^count=[1-9][0-9]*$/.test(argv[4]) && /^bs=[1-9][0-9]*$/.test(argv[5])) {
+            const skip = Number(argv[3].slice(5)), count = Number(argv[4].slice(6));
+            return stdin === undefined && file(argv[1].slice(3)) && Number.isSafeInteger(skip) && Number.isSafeInteger(count) &&
+              Number.isSafeInteger(skip+count) && count <= 4*1024*1024 && argv[5] === `bs=${count}`;
+          }
+          return false;
+        }
+        if (stdin !== undefined) return false;
+        if (argv[0] === '/bin/mkdir') return argv.length === 4 && argv[1] === '-m' && argv[2] === '700' && confined(argv[3]);
+        if (argv[0] === '/bin/chmod') return argv.length === 3 && argv[1] === '600' && file(argv[2]) &&
+          reserved.has(posix.dirname(argv[2])) && written.has(argv[2]);
+        if (argv[0] === '/bin/sync') return argv.length >= 2 && argv.slice(1).every(path => path === configured.globalRoot || confined(path));
+        if (argv[0] === '/bin/rm') return argv.length === 3 && argv[1] === '--' && argv[2] === probeNonce && reserved.has(probeSlot) && written.has(probeNonce);
+        if (argv[0] === '/usr/bin/sha256sum') return argv.length === 4 && argv[1] === '-z' && argv[2] === '--' && posix.isAbsolute(argv[3]) && posix.normalize(argv[3]) === argv[3];
+        if (argv[0] === '/usr/bin/stat') return argv.length === 6 && argv[1] === '-c' && argv[2] === '%u:%f:%h:%s:%d:%i' && argv[3] === '--' && argv[4] === '/proc/self/.' && posix.isAbsolute(argv[5]);
+        return false;
+      }
+      return {
+        boot() { if (!boot) throw coreChanged(); return boot; },
+        async identity() { return fenced(async () => configured.machineId); },
+        async statAbsent(path) {
+          if (path !== probeNonce) throw new HerdrError('invalid-path','Invalid probe file');
+          return fenced(async (signal,timeoutMs) => {
+            const target = configured.alias.startsWith('-') ? [`--on=${configured.alias}`] : ['--on',configured.alias];
+            const value = object(await invokeCli(binary,['exec','--json',...target,'--timeout',String(Math.max(1,Math.floor(timeoutMs/1000))),
+              '--','/usr/bin/env','-i','/usr/bin/stat','--',path],env,65_536,undefined,{signal,timeoutMs}));
+            if (value.code !== 1 || value.signal !== null || value.timed_out !== false || value.truncated !== false ||
+                value.stdout !== '' || typeof value.stderr !== 'string' || value.stderr.length > 8192 ||
+                !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value.stderr)) return false;
+            const bytes = Buffer.from(value.stderr,'base64');
+            if (bytes.length > 4096 || bytes.toString('base64') !== value.stderr) return false;
+            let message:string;
+            try { message = new TextDecoder('utf-8',{fatal:true}).decode(bytes); } catch { return false; }
+            return /^(?:\/usr\/bin\/)?stat: cannot stat(?:x)? [^\r\n]+: No such file or directory\n$/.test(message);
+          });
+        },
+        async terminal(action,slot) {
+          if (!/^[a-f0-9]{64}$/.test(action) || !(slot === 'act' || /^observe-[a-f0-9]{32}$/.test(slot))) throw new HerdrError('invalid-argv','Invalid deploy terminal');
+          return fenced(async (signal,timeoutMs) => {
+            const labels = {'spider.operation':action,'spider.machine':configured.machineId,'spider.run':owner.run,'spider.slot':slot};
+            const args = ['ls','--json','--all',...Object.entries(labels).flatMap(([key,value]) => ['--label',`${key}=${value}`])];
+            const list = object(await invokeCli(binary,args,env,1_048_576,undefined,{signal,timeoutMs}));
+            if (!Array.isArray(list.terminals) || list.terminals.length > 1024) return null;
+            const rows = list.terminals.map(object).filter(row => {
+              if (typeof row.address !== 'string') return false;
+              const parts = row.address.split('/');
+              return parts.length === 2 && (parts[0] === configured.alias || parts[0] === pin.remote) && /^[A-Za-z0-9_-]{1,64}$/.test(parts[1]);
+            });
+            if (rows.length !== 1 || typeof rows[0].address !== 'string') return null;
+            const address = rows[0].address;
+            const terminal = object(await invokeCli(binary,['get',address,'--json'],env,65_536,undefined,{signal,timeoutMs}));
+            const saved = object(terminal.labels);
+            if (terminal.address !== address || Object.entries(labels).some(([key,value]) => saved[key] !== value) ||
+                terminal.state !== 'finished' || terminal.reason !== 'exited' || terminal.signal !== null || !Number.isSafeInteger(terminal.exit_code) ||
+                (terminal.exit_code as number) < 0 || (terminal.exit_code as number) > 255) return null;
+            return {exit:terminal.exit_code as number,signal:null};
+          });
+        },
+        async running(pid,birth) {
+          if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 4_194_304 || !/^linux:[0-9]+$/.test(birth)) return false;
+          return fenced(async (signal,timeoutMs) => {
+            const target = configured.alias.startsWith('-') ? [`--on=${configured.alias}`] : ['--on',configured.alias];
+            const path = `/proc/${pid}`;
+            const result = await invokeExecResult(binary,['exec',...target,'--timeout',String(Math.max(1,Math.floor(timeoutMs/1000))),
+              '--','/usr/bin/env','-i','/usr/bin/stat','-c','%u:%f:%h:%s:%d:%i','--','/proc/self/.',path],env,
+              {signal,timeoutMs,maxStdout:4096});
+            if (result.exit !== 0 || result.signal !== null || result.hcError) return false;
+            const rows = result.stdout.toString('utf8').trimEnd().split('\n');
+            const parse = (row:string) => /^(\d+):([a-f0-9]+):(\d+):(\d+):(\d+):(\d+)$/.exec(row);
+            const self = rows.length === 2 ? parse(rows[0]) : null, proc = rows.length === 2 ? parse(rows[1]) : null;
+            if (!self || !proc || self[1] !== proc[1] || (Number.parseInt(proc[2],16) & 0o170000) !== 0o040000) return false;
+            const value = await readText(`${path}/stat`,signal,timeoutMs), end = value.lastIndexOf(') ');
+            if (end < 0 || !value.startsWith(`${pid} (`)) return false;
+            const fields = value.slice(end+2).trim().split(/\s+/);
+            return !['Z','X','x'].includes(fields[0]) && /^[0-9]+$/.test(fields[19] ?? '') && `linux:${fields[19]}` === birth;
+          });
+        },
+        async runShort(argv,stdin) {
+          const args = [...argv], input = stdin === undefined ? undefined : Buffer.from(stdin);
+          if (!allowed(args,input)) throw new HerdrError('invalid-argv','Invalid deploy command');
+          const ddRead = args[0] === '/bin/dd' && args[1].startsWith('if=');
+          const maxStdout = ddRead ? Number(args[4].slice(6))+1 : args[0] === '/bin/dd' ? 4096 : 65_536;
+          const result = await fenced(async (signal,timeoutMs) => {
+            const target = configured.alias.startsWith('-') ? [`--on=${configured.alias}`] : ['--on',configured.alias];
+            return invokeExecResult(binary,['exec',...target,'--timeout',String(Math.max(1,Math.floor(timeoutMs/1000))),
+              ...(input === undefined ? [] : ['--stdin']),'--','/usr/bin/env','-i',...args],env,{signal,timeoutMs,maxStdout,...(input === undefined ? {} : {stdin:input})});
+          });
+          if (args[0] === '/bin/mkdir' && result.exit === 0 && result.signal === null && !result.hcError && slotPath(args[3])) reserved.add(args[3]);
+          return result;
+        },
+        async write(path,bytes) {
+          if (!file(path) || !reserved.has(posix.dirname(path)) || written.has(path) || bytes.length > 65_536 ||
+              !/^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(posix.basename(path))) throw new HerdrError('invalid-path','Invalid deploy file');
+          const input = Buffer.from(bytes);
+          written.add(path);
+          await fenced(async (signal,timeoutMs) => {
+            const target = configured.alias.startsWith('-') ? [`--on=${configured.alias}`] : ['--on',configured.alias];
+            const call:CliRequestOptions = {signal,timeoutMs,strictInput:true};
+            const value = object(await invokeCli(binary,['file','write','--json',...target,'--',path],env,65_536,input,call));
+            if (value.path !== path || value.bytes !== input.length) throw coreChanged();
+          });
+        },
+        async read(path,maxBytes) {
+          if (!file(path) || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 65_536) throw new HerdrError('invalid-path','Invalid deploy file');
+          return fenced(async (signal,timeoutMs) => {
+            try {
+              const content = Buffer.from(await readText(path,signal,timeoutMs));
+              if (content.length > maxBytes) throw new HerdrError('output-limit','Deploy file too large');
+              return content;
+            } catch (error) {
+              if (error instanceof HerdrError && error.code === 'not_found') return null;
+              throw error;
+            }
+          });
+        },
+        async run(argv,action) {
+          const entryPrefix = `${posix.join(base,'deploy','staged')}/`;
+          if (argv.length !== 18 || argv[0] !== '/usr/bin/env' || argv[1] !== '-i' || !posix.isAbsolute(argv[2]) ||
+              !argv[3].startsWith(entryPrefix) || !/^[a-f0-9]{64}\/package\/dist\/roam\/cli\.mjs$/.test(argv[3].slice(entryPrefix.length)) ||
+              argv[4] !== 'roam' || argv[5] !== 'deploy-job' || argv[6] !== '--role' || !['act','observe'].includes(argv[7]) ||
+              argv[8] !== '--run' || argv[9] !== owner.run || argv[10] !== '--action' || argv[11] !== action || !/^[a-f0-9]{64}$/.test(action) ||
+              argv[12] !== '--root' || argv[13] !== configured.globalRoot || argv[14] !== '--request' || !/^[a-f0-9]{64}$/.test(argv[15]) ||
+              argv[16] !== '--slot' || !(argv[17] === 'act' || /^observe-[a-f0-9]{32}$/.test(argv[17])) ||
+              (argv[7] === 'act') !== (argv[17] === 'act') || !argv.every(literal))
+            throw new HerdrError('invalid-argv','Invalid deploy launch');
+          const slot = posix.join(runBase,action,argv[17]);
+          if (!reserved.has(slot) || !written.has(posix.join(slot,'request.json')) || launched.has(slot)) throw new HerdrError('invalid-argv','Invalid deploy launch');
+          launched.add(slot);
+          return fenced((signal) => client.run(configured.alias,argv,{'spider.operation':action,'spider.machine':configured.machineId,
+            'spider.run':owner.run,'spider.slot':argv[17]},{signal}));
+        },
+      };
+    },
     async pin(peer, signal) {
       const handle = await transport.resolve(peer, { signal, timeoutMs: INTERCOM_ROUTE_CHECK_MS });
       const state = resolved(handle);

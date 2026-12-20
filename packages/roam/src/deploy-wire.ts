@@ -5,7 +5,9 @@ import { isMachineId } from "./machine-id";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Digest, Home } from "./fleet-record";
 import type { Observation } from "./fleet-observe";
-import type { Job } from "./maintenance-jobs";
+import type { Check, Job } from "./maintenance-jobs";
+import type { Peer } from "./contracts";
+import type { DeployRoute } from "./deploy-route";
 export type { Job, Check } from "./maintenance-jobs";
 export type IO = { out(text:string):void; err(text:string):void };
 export type Site = { root:string; agentDir:string; machine:MachineId; role:"hub"|"box"; runDir:string };
@@ -32,6 +34,9 @@ export type WireReceipt = {
 };
 export type JobState = {state:"receipt";receipt:WireReceipt} | {state:"in-flight";started:{pid:number;birth:string}} |
   {state:"absent"} | {state:"unknown";reason:string};
+export type Stage = {archiveSha256:Digest;workerSha256:Digest;node:{path:string;sha256:Digest};
+  manifest:{artifact:Artifact;from:{run:string;action:Digest;slot:string}}};
+export type VerifyStage = (route:DeployRoute,peer:Peer,site:Site,stage:Stage)=>Promise<Check>;
 export const jobExit = {success:0,failed:10,unknown:11,invalid:12} as const;
 const limit = 65536;
 const uuid = (v:unknown):v is string => typeof v === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);

@@ -6,6 +6,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { launchctlBinary, systemctlBinary } from "./service-manager";
 import { hubServiceDefinition, hubServiceFile, hubServiceLabel, legacyHubServiceDefinition } from "./launchd";
 import { supervisorServiceDefinition } from "./relocate/service-install";
+import { assertNotPlantable } from "./preflight-launch.js";
 
 export type Job = { mode: "hub" | "hub-v0" | "supervisor" | "supervisor-v0"; label: string; definitionSha256: string; node: string; path: string } &
   ({ active: true; pid: number; birth: string } | { active: false; pid: null; birth: null });
@@ -56,13 +57,19 @@ async function observe(root: string, ports: JobPorts): Promise<Job[]> {
   if (!isAbsolute(root) || resolve(root) !== root || !isAbsolute(ports.directory) || resolve(ports.directory) !== ports.directory || realpathSync(root) !== root) throw new Error("job-unverified");
   const rootStat = lstatSync(root);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || process.getuid && rootStat.uid !== process.getuid() || (rootStat.mode & 0o022) !== 0) throw new Error("job-unverified");
+  let directoryExists = true;
   try { if (realpathSync(ports.directory) !== ports.directory) throw new Error("job-unverified"); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; directoryExists = false; }
+  if (ports.platform === "darwin" && directoryExists) assertNotPlantable([{ path: ports.directory, kind: "node-dir" }]);
   const jobs: Job[] = [];
   for (const entry of names(root, ports)) {
     const v0 = entry.mode.endsWith("-v0");
-    const readDefinition = () => ports.platform === "linux" ? supervisorServiceDefinition(ports.directory, root, v0)
-      : launchdDefinition(root, ports.directory, entry.label);
+    const readDefinition = () => {
+      const definition = ports.platform === "linux" ? supervisorServiceDefinition(ports.directory, root, v0)
+        : launchdDefinition(root, ports.directory, entry.label);
+      if (ports.platform === "darwin" && definition) assertNotPlantable([{ path: ports.directory, kind: "node-dir" }]);
+      return definition;
+    };
     const definition = readDefinition();
     const state = await ports.inspect(entry.label);
     let after;
@@ -148,8 +155,11 @@ function createMaintenanceJobs(ports: JobPorts) {
           if (!await ports.exited(job.pid, job.birth)) return fail("restore-failed");
           const current = (await observe(root, ports)).find(row => row.label === job.label);
           if (!current || !sameBinding(current, job)) return fail("job-drift");
-          if (!current.active) try { await ports.command(command(root, ports, job, "start")); }
-          catch (error) { return fail(error instanceof Error && error.message === "effect-failed" ? "restore-failed" : "observe"); }
+          if (!current.active) {
+            if (ports.platform === "darwin") assertNotPlantable([{ path: ports.directory, kind: "node-dir" }]);
+            try { await ports.command(command(root, ports, job, "start")); }
+            catch (error) { return fail(error instanceof Error && error.message === "effect-failed" ? "restore-failed" : "observe"); }
+          }
         }
         const after = await observe(root, ports);
         if (!compare(jobs, after) || jobs.some(job => {

@@ -1,0 +1,334 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { SessionId, TerminalAddress } from '@spider/herdr/contracts';
+import { afterEach, expect, it, vi } from 'vitest';
+import { deployFakes } from './deploy-fakes';
+import { type Artifact, type Request, type Session } from '../deploy-wire';
+import { migrationPause, checkStopSet, type FencePorts, type StopDriver } from '../deploy-ledger-pause';
+
+const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const run = id(100);
+const artifact = (name: string, bytes = name): Artifact => ({ name, sha256: digest(bytes), bytes: Buffer.byteLength(bytes) });
+const ref = (name: string, action = digest(name)) => ({ artifact: artifact(name), from: { run, action, slot: 'act' } });
+
+const roots: string[] = [];
+// The large fixture checks file contents and exclusive publication, not power loss.
+const fastRoots = new Set<string>();
+vi.mock('../fleet-observe', async importOriginal => {
+  const real = await importOriginal<typeof import('../fleet-observe')>();
+  return { ...real, publishEvidence(file: string, bytes: Buffer) {
+    if ([...fastRoots].some(root => file.startsWith(root + '/'))) {
+      writeFileSync(file, bytes, { mode: 0o600, flag: 'wx' });
+    } else real.publishEvidence(file, bytes);
+  } };
+});
+afterEach(() => { fastRoots.clear(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'ledger-pause-'));
+  roots.push(root);
+  if (size === 8) fastRoots.add(root);
+  const machines = Array.from({ length: size }, (_, i) => id(i + 1));
+  const signals: number[] = [], intents: string[] = [];
+  let revoked = false;
+  const revoke = async () => { revoked = true; };
+  const nodes = machines.map((machine, i) => {
+    const { site, clock } = deployFakes();
+    site.machine = machine;
+    site.runDir = join(root, machine);
+    clock.advance(i * 500000);
+    const owner = { pid: 32 + i, birth: 'pi' };
+    const row: Session = {
+      home: { sessionId: id(30 + i), machine, owner, epoch: 1, role: i === 7 ? 'controller' : 'ordinary', build: 'old' },
+      boot: clock.boot, uid: 100, terminal: 'pane', core: 'core', createdAt: 1, launcher: 'herdr-shell-child',
+      cwd: '/work', file: '/session', kind: 'managed', provider: 'p', model: 'm', thinking: 'low',
+    };
+    const session = row.home.sessionId;
+    const pauseAction = digest(machine);
+    const inputs = { roster: ref('roster.json'), external: ref('external.json'), writers: ref('writers.json'),
+      stage: ref('stage.json'), proof: ref('legacy-capability.json'), pauseAction };
+    const q: Request = { action: pauseAction, target: machine, run, parent: run, version: 1, role: 'act', nonce: id(101),
+      ordinal: 0, revision: 1, specSha256: digest('spec'), workerSha256: digest('worker'), input: artifact('spec.json'),
+      step: 'pause', verb: 'pause', intentAt: clock.now() };
+    const stop: Request = { ...q, action: digest('stop'+machine), step: 'stop', verb: 'stop' };
+    const state = { transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
+      alive: true, replace: false, lateChild: false, newShell: false, shell: false, guarded: true, markerCrash: false, coldUnknown: false,
+      seq: 1, generation: 1, closes: 0, refreshes: 0, coldReads: 0, journal: false, legacy: false, compatible: false };
+    if (empty) state.alive = false;
+    let pin: Artifact | undefined;
+    let ordinal = 200;
+    function slot(request: Request, slot: string) {
+      const dir = join(site.runDir, run, request.action, slot);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return dir;
+    }
+    const permitFile = join(slot(q, 'act'), 'ledger-permit.json');
+    const coldFile = join(slot(stop, 'act'), 'ledger-cold.json');
+    const checks = new Set<string>();
+    const fence = () => ({ startedAt: state.startedAt, generation: state.generation, boot: clock.boot });
+    const manager = () => {
+      const strictness = state.compatible ? 'compatible' as const : 'migration' as const;
+      return state.timer ? { ok: false as const, reason: 'timer', strictness } : { ok: true as const, strictness };
+    };
+    const ports: FencePorts = {
+      readInputs: (_site, request, parse) => parse(request.action === digest('shim'+machine) ? { capability: inputs.proof } : inputs),
+      legacy: { preflight: async () => inputs.proof.artifact, fence: async (_, request) => {
+        expect(request.action).not.toBe(pauseAction);
+        expect(state.startedAt).toBeGreaterThan(0);
+        state.legacy = true;
+        return artifact('shim.json');
+      } },
+      inhibit: async () => ({ check: manager(), journal: ref('journal.json', pauseAction) }),
+      check: async (_site, _prior, _journal, _route, at) => {
+        if (checks.has(at.slot)) throw Error('duplicate-inhibited.json');
+        checks.add(at.slot);
+        if (state.login && checks.size === 2) state.generation++;
+        return manager();
+      },
+      snapshot: async () => ({ boot: clock.boot, uid: row.uid, rows: state.alive ? [{
+        home: { ...row.home, role: 'ordinary' }, presence: { version: 1, sessionId: session as SessionId, pid: owner.pid, startIdentity: owner.birth,
+          mode: 'tui', kind: 'top-level', extensionArguments: [], sessionFile: row.file, sessionName: null, hcAddress: 'a' as TerminalAddress,
+          turn: state.unknown ? undefined : { active: state.busy, since: 1, seq: state.seq,
+            renewedAt: state.frozen ? Math.min(state.startedAt + 1, clock.now()) : clock.now() } },
+        process: { kind: 'live', pid: owner.pid, birth: owner.birth, uid: row.uid, pi: true, executable: '/pi' },
+        lock: { identity: { pid: owner.pid, startIdentity: owner.birth }, bootId: clock.boot,
+          pendingOperationId: null, pendingFile: null, pendingCoreId: null, operationId: null },
+        terminal: { id: row.terminal, address: 'a', core: row.core, createdAt: 1, pid: state.shell ? owner.pid : 12,
+          birth: state.newShell ? 'replaced' : 'sh', cwd: row.cwd, members: [owner] },
+      }] : [], jobs: [], unknown: state.detached ? 1 : 0,
+        busy: state.transaction ? [{ session, kind: 'write', ageMs: 0 }] : [], details: [], auxiliaries: [], holders: [],
+        absent: state.alive || empty ? [] : [owner], brokers: [], coverage: digest('coverage') }),
+      cold: async () => {
+        state.coldReads++;
+        return { restarters: manager(), census: { homes: empty ? [] : [{ ...row.home, owner: null }], writers: artifact('cold.json'),
+          unknown: state.coldUnknown ? 1 : 0, turns: empty ? [] : [{ session, owner, boot: row.boot, state: 'stopped', ageMs: null,
+            seq: null, since: null, renewedAt: null, observedAt: clock.now() }], busy: [], strictness: 'migration', valid: true } };
+      },
+      local: {
+        parsePauseInputs: () => inputs, revoke,
+        authorize: async () => ({
+          proof: inputs.proof, roster: { sessions: empty ? [] : [row], jobs: [], busy: [], external: inputs.external.artifact, writers: inputs.writers.artifact },
+          owners: new Map(empty ? [] : [[session, { terminalPid: 12, terminalBirth: 'sh', executable: '/pi' }]]),
+          route: { socket: '/socket', coreId: 'core' },
+          inventory: { sources: { version: 1, machine, globalRoot: site.root, projects: [], repos: [], transcriptRoots: [], additional: [] },
+            stores: [], state: [], replyBytes: 1, digest: digest('inventory') },
+          io: { table: async () => '', probe: async () => null, descriptors: async () => [], snapshot: async () => { throw Error(); } },
+          legacyRequest: { ...q, action: digest('shim'+machine) },
+          close: async () => {
+            if (!state.startedAt) { state.startedAt = clock.now(); state.closes++; }
+            if (state.markerCrash) throw Error('marker');
+            return fence();
+          },
+          guard: async () => state.guarded && state.legacy && state.startedAt ? fence() : null,
+          journal: async () => { state.journal = true; },
+          readback: async at => ({ ...at, slot: 'observe-' + digest(String(ordinal++)).slice(0,32) }),
+          permit: async () => pin && { artifact: pin, from: { run, action: pauseAction, slot: 'act' } },
+          cohort: async () => checkStopSet(driver, pins()),
+          drain: async (_s, roster, p) => {
+            if (!p) throw Error();
+            for (const r of roster.sessions) {
+              await p.permit(r, new Set());
+              await p.intent(r, async () => p.signal(owner.pid, 'SIGTERM'));
+              await p.permit(r, new Set([session]));
+            }
+          },
+          process: { now: clock.now, wait: async ms => clock.advance(ms), tree: async () => ({ descendants: state.lateChild && intents.length ?
+              [{ pid: 107, startIdentity: 'new', command: 'job' }] : [], groups: [] }),
+            released: async () => !state.alive, permit: async () => {},
+            intent: async (_, work) => { intents.push(machine); await work(); },
+            probe: async () => ({ kind: 'live', pi: true, startIdentity: state.replace && intents.includes(machine) ? 'other' : owner.birth }),
+            signal: async pid => { signals.push(pid); state.alive = false; },
+          },
+        }),
+      },
+    };
+    const api = migrationPause(ports);
+    const observeAction = (request: Request) => {
+      const nonce = id(ordinal++);
+      slot(request, `observe-${nonce.replaceAll('-', '')}`);
+      return api[request === q ? 'pause' : 'stop'].observe(site, { ...request, role: 'observe', nonce }, nonce);
+    };
+    const observe = () => observeAction(q);
+    const pause = async () => { pin = await api.pause.act(site, q); return pin; };
+    const halt = () => api.stop.act(site, stop);
+    const verify = () => observeAction(stop);
+    return { machine, q, clock, state, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
+  });
+  function pins() {
+    return nodes.flatMap(n => {
+      const artifact = n.pin();
+      return artifact ? [{ machine: n.machine, ref: { artifact, from: { run, action: n.q.action, slot: 'act' } } }] : [];
+    });
+  }
+  const driver: StopDriver = {
+    run: { spec: { machines, run } }, sites: machines,
+    check: async () => { if (revoked) throw Error('revoked'); },
+    stopSet: { revoke, refresh: async pin => {
+      const n = nodes.find(v => v.machine === pin.machine)!;
+      if (pin.ref.artifact.sha256 !== n.pin()?.sha256 || pin.ref.from.action !== n.q.action) throw Error('wrong-permit');
+      if (scriptedPeers) {
+        // Model an independent remote read without fsyncing a second fleet on every signal.
+        const s = n.state;
+        if (!s.guarded || !s.journal || !s.legacy || s.busy || s.timer || s.detached || s.unknown ||
+          s.coldUnknown || s.generation !== 1 || s.seq !== 1 || n.clock.now() - s.startedAt >= 120000) throw Error('peer');
+        s.refreshes++;
+      } else if (n.state.alive || empty) await n.observe();
+      else await n.verify();
+      return pin;
+    } },
+  };
+  return { nodes, signals, intents, revoked: () => revoked, gate: (set = pins()) => checkStopSet(driver, set), pins };
+}
+
+it('eighth site busy after seven permits', async () => {
+  const f = fleet(8);
+  for (const n of f.nodes.slice(0, 7)) await n.pause();
+  expect(f.pins()).toHaveLength(7);
+  f.nodes[7].state.busy = true;
+  await expect(f.nodes[7].pause()).rejects.toThrow('busy');
+  expect(f.revoked()).toBe(true);
+  await expect(f.nodes[0].halt()).rejects.toThrow();
+  expect(f.intents).toEqual([]);
+  expect(f.signals).toEqual([]);
+});
+
+it('stale idle after login', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  n.state.frozen = true;
+  await expect(n.pause()).rejects.toThrow('busy');
+  expect(n.clock.now() - n.state.startedAt).toBe(120000);
+  expect(f.pins()).toEqual([]);
+  expect(f.signals).toEqual([]);
+});
+
+it('owner birth changes before signal', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  await n.pause(); n.state.replace = true;
+  await expect(n.halt()).rejects.toThrow();
+  expect(f.intents).toEqual([n.machine]);
+  expect(f.signals).toEqual([]);
+});
+
+it.each(['timer', 'detached', 'unknown', 'shell', 'newShell', 'compatible'] as const)('holds the whole set on %s before an intent', async fault => {
+  const f = fleet(2);
+  for (const n of f.nodes) await n.pause();
+  f.nodes[1].state[fault] = true;
+  await expect(f.nodes[0].halt()).rejects.toThrow();
+  expect(f.revoked()).toBe(true);
+  expect(f.intents).toEqual([]);
+  expect(f.signals).toEqual([]);
+});
+
+it('does not restart the deadline after a marker-only crash', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  n.state.markerCrash = true;
+  await expect(n.pause()).rejects.toThrow('marker');
+  n.clock.advance(120000); n.state.markerCrash = false;
+  await expect(n.pause()).rejects.toThrow();
+  expect(n.state.closes).toBe(1);
+  expect(n.state.legacy).toBe(false);
+  expect(f.pins()).toEqual([]);
+});
+
+it('rechecks every permit, then independently records all eight cold proofs', async () => {
+  const f = fleet(8, { scriptedPeers: true });
+  for (const n of f.nodes) { await n.pause(); await n.observe(); }
+  await f.gate();
+  for (const n of f.nodes) {
+    await n.halt();
+    const reads = n.state.coldReads;
+    const result = await n.verify();
+    expect(n.state.coldReads).toBeGreaterThan(reads);
+    expect(result.facts.quiet).toBe(true);
+    expect(readFileSync(n.coldFile, 'utf8')).toContain('cold.json');
+  }
+  expect(f.signals).toEqual([32, 33, 34, 35, 36, 37, 38, 39]);
+  expect(f.nodes.every(n => n.state.refreshes >= 8)).toBe(true);
+  expect(f.revoked()).toBe(false);
+  f.nodes[0].state.coldUnknown = true;
+  await expect(f.nodes[0].verify()).rejects.toThrow();
+});
+
+it('requires a fresh strict empty census even without saved Pi', async () => {
+  const f = fleet(1, { empty: true }); const n = f.nodes[0];
+  await n.pause(); await n.halt();
+  expect((await n.verify()).facts.quiet).toBe(true);
+  n.state.coldUnknown = true;
+  await expect(n.verify()).rejects.toThrow();
+  expect(f.signals).toEqual([]);
+});
+
+it('holds a mismatched permit, never inferring its origin by name', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  await n.pause();
+  writeFileSync(n.permitFile, '{}');
+  await expect(n.halt()).rejects.toThrow();
+  expect(f.intents).toEqual([]);
+});
+
+it('keeps a partial inhibition journal without issuing a permit', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  n.state.timer = true;
+  await expect(n.pause()).rejects.toThrow();
+  expect(n.state.journal).toBe(true);
+  expect(f.pins()).toEqual([]);
+});
+
+it.each(['generation', 'seq'] as const)('rejects changed %s after the permit', async key => {
+  const f = fleet(); const n = f.nodes[0];
+  await n.pause(); n.state[key]++;
+  await expect(n.halt()).rejects.toThrow();
+  expect(f.intents).toEqual([]);
+});
+
+it('refuses duplicate machines before an intent', async () => {
+  const f = fleet(2);
+  for (const n of f.nodes) await n.pause();
+  await expect(f.gate([f.pins()[0], f.pins()[0]])).rejects.toThrow();
+  expect(f.revoked()).toBe(true);
+});
+
+it('does not signal through a new child after the leaf was selected', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  await n.pause(); n.state.lateChild = true;
+  await expect(n.halt()).rejects.toThrow();
+  expect(f.signals).toEqual([]);
+});
+
+it('never upgrades compatible proof or switches the original pause action', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  n.inputs.proof = ref('proof.json');
+  await expect(n.pause()).rejects.toThrow();
+  expect(n.state.closes).toBe(0);
+  const other = fleet(); const second = other.nodes[0];
+  await second.pause(); second.inputs.pauseAction = digest('another');
+  await expect(second.halt()).rejects.toThrow();
+  expect(other.intents).toEqual([]);
+});
+
+it('requires positive control of existing owners before inhibition', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  n.state.guarded = false;
+  await expect(n.pause()).rejects.toThrow();
+  expect(n.state.journal).toBe(false);
+  expect(f.pins()).toEqual([]);
+});
+
+it('cannot combine idle readings across a login generation change', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  n.state.login = true;
+  await expect(n.pause()).rejects.toThrow();
+  expect(f.pins()).toEqual([]);
+});
+
+it('waits out the original budget without forcing a transaction', async () => {
+  const f = fleet(); const n = f.nodes[0];
+  n.state.transaction = true;
+  await expect(n.pause()).rejects.toThrow('busy');
+  expect(n.clock.now() - n.state.startedAt).toBe(120000);
+  expect(f.intents).toEqual([]);
+  expect(f.signals).toEqual([]);
+});

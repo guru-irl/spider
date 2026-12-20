@@ -329,6 +329,8 @@ it('does not reopen the parent ledger after the work fence closes', async () => 
   await starts[0]({ reason: 'startup' }, host.ctx); await starts[2]({ reason: 'startup' }, host.ctx);
   expect(opens).toHaveBeenCalledOnce();
   await setAdmission(root, run, 'closed');
+  await starts[2]({ reason: 'reload' }, host.ctx);
+  expect(opens).toHaveBeenCalledOnce();
   const turn = host.hooks.get('before_agent_start')!;
   await turn[0]({}, host.ctx); await turn[1]({}, host.ctx);
   expect(opens).toHaveBeenCalledOnce();

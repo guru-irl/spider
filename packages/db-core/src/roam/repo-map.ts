@@ -603,24 +603,37 @@ function proveOldReplica(file: string, key: StoreKey, source: StoreLink, checkou
   const replica = openRoamPathReadOnly(file);
   if (!replica) throw new Error("The old replica is unavailable");
   try {
+    const hint = readLocal<MappingFenceTarget>(replica, FENCE_TARGET, key);
+    const renumbered = !!hint && hint.device !== source.dev;
+    const ambiguous = () => new Error("The checkout and private replica have ambiguous authority" +
+      (renumbered ? ": device renumbered but identity unproved" : ""));
+    const checkCheckout = () => {
+      try {
+        const stat = lstatSync(source.file, { bigint: true });
+        if (!stat.isFile() || stat.isSymbolicLink() || typeof process.getuid !== "function" || stat.uid !== BigInt(process.getuid()) ||
+            String(stat.dev) !== source.dev || String(stat.ino) !== source.ino || realpathSync(source.file) !== source.file) throw ambiguous();
+      } catch { throw ambiguous(); }
+    };
+    // A reboot may renumber a volume; only relax the saved device at this exact path.
+    if (renumbered) checkCheckout();
     const meta = replica.prepare("SELECT machine_id,store_key,stream_id FROM roam_meta WHERE id=1").get() as
       { machine_id: unknown; store_key: unknown; stream_id: string } | undefined;
-    const hint = readLocal<MappingFenceTarget>(replica, FENCE_TARGET, key);
-    if (meta?.machine_id !== source.machineId || meta.store_key !== key || !hint ||
-        hint.file !== source.file || hint.device !== source.dev || hint.inode !== source.ino ||
-        !replica.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM))
-      throw new Error("The checkout and private replica have ambiguous authority");
-    if (!pending) return; // A committed redirect followed the verified merge.
-    const cursor = checkout.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(meta.machine_id, meta.stream_id);
-    const last = replica.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number;
-    if (Number(cursor ?? 0) < last) throw new Error("The old checkout merge is unfinished");
-    const find = checkout.prepare("SELECT entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted FROM roam_versions WHERE entity=? AND row_key=?");
-    const clock = (row: Version) => ({ ms: row.hlc_ms, count: row.hlc_count, machine: row.origin_machine, stream: row.origin_stream });
-    for (const version of replica.prepare("SELECT entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted FROM roam_versions").iterate() as Iterable<Version>) {
-      const winner = find.get(version.entity, version.row_key) as Version | undefined;
-      if (!winner || winner.change_id !== version.change_id && compareHlc(clock(winner), clock(version)) <= 0)
-        throw new Error("The old checkout merge lacks a replica version");
+    if (meta?.machine_id !== source.machineId || meta.store_key !== key || !hint || hint.file !== source.file || hint.inode !== source.ino ||
+        (renumbered && (typeof hint.device !== "string" || !/^(0|[1-9][0-9]*)$/.test(hint.device))) ||
+        !replica.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM)) throw ambiguous();
+    if (pending) { // A committed redirect already followed the verified merge.
+      const cursor = checkout.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(meta.machine_id, meta.stream_id);
+      const last = replica.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number;
+      if (Number(cursor ?? 0) < last) throw new Error("The old checkout merge is unfinished");
+      const find = checkout.prepare("SELECT entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted FROM roam_versions WHERE entity=? AND row_key=?");
+      const clock = (row: Version) => ({ ms: row.hlc_ms, count: row.hlc_count, machine: row.origin_machine, stream: row.origin_stream });
+      for (const version of replica.prepare("SELECT entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted FROM roam_versions").iterate() as Iterable<Version>) {
+        const winner = find.get(version.entity, version.row_key) as Version | undefined;
+        if (!winner || winner.change_id !== version.change_id && compareHlc(clock(winner), clock(version)) <= 0)
+          throw new Error("The old checkout merge lacks a replica version");
+      }
     }
+    if (renumbered) checkCheckout();
   } finally { replica.close(); }
 }
 

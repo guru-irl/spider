@@ -45,16 +45,23 @@ it("skips terminal capture JSONL while retaining a real child transcript", () =>
 
 it.each([
   { name: "unproved.jsonl", kind: "file" },
-  { name: "notes.txt", kind: "file" },
+  { name: "notes.txt", kind: "placed-file" },
   { name: "subagent-sessions", kind: "directory" },
   { name: "worker", kind: "child" },
 ] as const)("holds an unproved $kind symlink named $name without following it", ({ name, kind }) => {
   const f = fixture(), target = join(f.outside, "target");
-  if (kind === "file") writeFileSync(target, `${f.header("target")}\n`);
+  if (kind === "file" || kind === "placed-file") writeFileSync(target, `${f.header("target")}\n`);
   else { mkdirSync(target); writeFileSync(join(target, `${RUN}.jsonl`), `${f.header(RUN)}\n`); }
   const parent = kind === "child" ? join(f.root, "subagent-sessions") : f.root;
   if (kind === "child") mkdirSync(parent);
   const link = join(parent, name); symlinkSync(target, link);
+  if (kind === "placed-file") {
+    const db = openDb(join(f.global.root, "spider.db"), { fileMustExist: true });
+    try { writeLocal(db, "relocate-managed", "owner", { version: 1, sessionId: "owner", machineId: MACHINE,
+      historyMachine: MACHINE, logicalPath: null, cwd: f.global.root, file: link,
+      stores: ["worktree:fixture:workspace", "repo:fixture"], nativeOrigin: null }); }
+    finally { db.close(); }
+  }
   let followed = false;
   const originalOpen = fs.openSync, originalReadDir = fs.readdirSync;
   const accessed = (path: unknown) => typeof path === "string" && (path === link || path.startsWith(`${link}/`));
@@ -73,6 +80,45 @@ it.each([
     expect.objectContaining({ code: "unsafe-transcript", path: link, detail: "Unproved transcript symlink" }),
   ]));
   expect(part.headers).toEqual([]);
+  expect(followed).toBe(false);
+});
+
+it("ignores a path-excluded symlink without following it", () => {
+  const f = fixture(), link = join(f.root, "notes.txt"), target = join(f.outside, "target");
+  writeFileSync(target, "not a transcript"); symlinkSync(target, link);
+  const original = fs.openSync; let followed = false;
+  const spy = vi.spyOn(fs, "openSync").mockImplementation(((path: Parameters<typeof fs.openSync>[0], ...args: unknown[]) => {
+    if (path === link) { followed = true; throw new Error("Followed excluded link"); }
+    return (original as (...values: unknown[]) => unknown)(path, ...args);
+  }) as typeof fs.openSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  const part = f.collect();
+  expect(part.errors.filter(error => error.path === link)).toEqual([]);
+  expect(followed).toBe(false);
+});
+
+it("ignores links in excluded subtrees but scans an explicitly selected root", () => {
+  const f = fixture(), excluded = join(f.root, "worktree"), selected = join(excluded, "node_modules");
+  mkdirSync(selected, { recursive: true });
+  const link = join(selected, "unproved.jsonl"), target = join(f.outside, "target");
+  writeFileSync(target, `${f.header("target")}\n`); symlinkSync(target, link);
+  const original = fs.readdirSync; let traversedExcluded = false, followed = false;
+  const spy = vi.spyOn(fs, "readdirSync").mockImplementation(((path: Parameters<typeof fs.readdirSync>[0], ...args: unknown[]) => {
+    if (path === excluded) { traversedExcluded = true; throw new Error("Traversed excluded worktree"); }
+    if (path === link) { followed = true; throw new Error("Followed transcript link"); }
+    return (original as (...values: unknown[]) => unknown)(path, ...args);
+  }) as typeof fs.readdirSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  const excludedPart = f.collect();
+  expect(excludedPart.errors.filter(error => error.path === link || error.code.startsWith("transcript"))).toEqual([]);
+  f.source.transcriptRoots.push(selected);
+  const selectedPart = f.collect();
+  expect(selectedPart.errors).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: "unsafe-transcript", path: link, detail: "Unproved transcript symlink" }),
+  ]));
+  expect(traversedExcluded).toBe(false);
   expect(followed).toBe(false);
 });
 

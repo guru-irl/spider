@@ -90,7 +90,7 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
     const boot = await ports.boot(), owner = site.role === "hub" ? await ports.owner(run) : null;
     check(boot && (!owner || owner.label===`com.spider.deploy.${run}` && positive(owner.pid) && owner.birth));
     const config = ports.config(), backend = managers(ports.manager,config);
-    const identity = {machine:site.machine,boot,route,owner,config:config && createHash("sha256").update(config).digest("hex")};
+    const identity = {machine:site.machine,boot,route,owner,tolerate:await backend.tolerated(),config:config && createHash("sha256").update(config).digest("hex")};
     const other = await backend.inventory(owner?.label ?? null);
     return {identity,other,backend};
   }

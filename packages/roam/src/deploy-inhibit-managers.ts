@@ -13,19 +13,27 @@ function check(ok:unknown): asserts ok { if (!ok) throw Error("manager-unverifie
 const valid = (s:unknown):s is string => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(s);
 const service = (s:unknown) => valid(s) && s.endsWith(".service");
 export function serviceMode(id:string):"hub-v0"|"supervisor-v0"|null { return id === hub ? "hub-v0" : id === supervisor ? "supervisor-v0" : null; }
-function specs(mac:boolean, config:Buffer|null):Spec[] {
-  const result:Spec[] = [mac ? {kind:"launchd",id:hub} : {kind:"systemd-service",id:supervisor}];
-  if (!config) return result;
-  const value = strictFleetJson(config) as {version:number;extras:Spec[]};
-  check(value && Object.keys(value).sort().join() === "extras,version" && value.version === 1 && Array.isArray(value.extras) && value.extras.length <= 64);
-  for (const row of value.extras) {
-    check(row && Object.keys(row).every(k=>["kind","id","drain"].includes(k)) && valid(row.id) && !serviceMode(row.id) && !result.some(s=>s.id===row.id));
-    check(mac ? row.kind === "launchd" && !row.id.startsWith("com.spider.deploy.") :
-      row.kind === "systemd-timer" ? row.id.endsWith(".timer") : row.kind === "systemd-service" && service(row.id));
-    check(row.drain === undefined || !mac && service(row.drain));
-    result.push(row);
+function specs(mac:boolean, config:Buffer|null) {
+  const targets:Spec[] = [mac ? {kind:"launchd",id:hub} : {kind:"systemd-service",id:supervisor}];
+  if (!config) return {targets,tolerate:[]};
+  const value = strictFleetJson(config) as {version:number;extras:Spec[];tolerate?:Spec[]};
+  check(value && ["extras,version","extras,tolerate,version"].includes(Object.keys(value).sort().join()) && value.version === 1);
+  const {extras,tolerate=[]} = value, seen = new Set<string>();
+  for (const [rows,observeOnly] of [[extras,false],[tolerate,true]] as const) {
+    check(Array.isArray(rows) && rows.length<=64);
+    for (const row of rows) {
+      check(row && valid(row.id) && !serviceMode(row.id) && !seen.has(row.id));
+      seen.add(row.id);
+      check(mac ? row.kind === "launchd" && !row.id.startsWith("com.spider.deploy.") :
+        row.kind === "systemd-timer" ? row.id.endsWith(".timer") : row.kind === "systemd-service" && service(row.id));
+      if (observeOnly) {
+        check(Object.keys(row).sort().join()==="id,kind" && row.id.startsWith(mac ? "com.spider." : "spider-"));
+      } else {
+        check(Object.keys(row).every(k=>["kind","id","drain"].includes(k)) && (row.drain === undefined || !mac && service(row.drain)));
+      }
+    }
   }
-  return result;
+  return {targets:[...targets,...extras],tolerate};
 }
 function definition(path:string, uid:number, label?:string, idle=false):string {
   check(isAbsolute(path) && resolve(path) === path && realpathSync(path) === path);
@@ -50,16 +58,19 @@ function optionalDefinition(path:string,uid:number,id:string) {
 }
 type ManagerBackend = {
   targets:readonly Spec[];
+  tolerated():Promise<(Spec & {path:string;sha:string})[]>;
   inventory(owner:string|null):Promise<{jobs:string[];count:number;cron:string[];cronCount:number}>;
-  read(spec:Spec,prior?:Managed):Promise<Managed>;
+  read(spec:Spec):Promise<Managed>;
   off(spec:Spec,prior:Managed):Promise<void>;
   change(spec:Spec,prior:Managed,restore:boolean,authorize:()=>Promise<void>):Promise<void>;
 };
 export function managers(manager:ManagerCommandPorts, config:Buffer|null):ManagerBackend {
-  const mac = manager.platform === "darwin", domain = `gui/${manager.uid}`, targets = specs(mac,config);
+  const mac = manager.platform === "darwin", domain = `gui/${manager.uid}`, {targets,tolerate} = specs(mac,config);
   const ctl = mac ? ["/bin/launchctl"] : ["/usr/bin/systemctl","--user"];
-  async function command(argv:string[], absent?:"cron"|"job") {
-    const {code,stdout,stderr} = await manager.run(argv);
+  async function command(argv:string[], absent?:"cron"|"job", deadline?:number) {
+    const timeout = deadline === undefined ? undefined : Math.ceil(deadline-performance.now());
+    check(timeout === undefined || timeout>0);
+    const {code,stdout,stderr} = await manager.run(argv,undefined,timeout);
     check(stdout.length <= 512*1024 && stderr.length <= 4096);
     const decode = new TextDecoder("utf8",{fatal:true}), out = decode.decode(stdout), err = decode.decode(stderr).trim();
     if (!out && absent === "cron" && code === 1 && /^(?:crontab:\s*)?no crontab for [^\r\n]+$/i.test(err)) return "";
@@ -76,7 +87,7 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
       for (const line of lines) {
         const fields = line.trim().split(/\s+/), id = fields[mac ? 2 : 0];
         check(fields.length >= 2 && (!mac || fields.length === 3) && id && id.length<=512 && !/[\x00-\x1f]/.test(id));
-        if (id === owner || targets.some(row=>row.id===id)) continue;
+        if (id === owner || targets.some(row=>row.id===id) || tolerate.some(row=>row.id===id)) continue;
         check(!id.startsWith(mac ? "com.spider." : "spider-"));
         ids.add(id); check(ids.size <= 4096);
       }
@@ -85,21 +96,37 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
     check(cron.length<=4096);
     return {jobs:[...ids].sort(),count:ids.size,cron,cronCount:cron.length};
   }
-  async function show(id:string, keys:string) {
-    const output = await command([...ctl,"show",id,`--property=${keys}`,"--all","--no-pager"]);
+  async function show(id:string, keys:string, deadline?:number) {
+    const output = await command([...ctl,"show",id,`--property=${keys}`,"--all","--no-pager"],undefined,deadline);
     const fields:Record<string,string> = Object.create(null);
     for (const line of output.split("\n").filter(Boolean)) {
       const at = line.indexOf("="), key = line.slice(0,at);
       check(at>0 && !(key in fields)); fields[key] = line.slice(at+1);
     }
-    check(Object.keys(fields).sort().join() === keys.split(",").sort().join() && fields.Id === id && !fields.Job && ["inactive","active"].includes(fields.ActiveState));
+    check(Object.keys(fields).sort().join() === keys.split(",").sort().join() && fields.Id === id);
     return fields;
   }
-  async function read(spec:Spec, prior?:Managed):Promise<Managed> {
+  async function tolerated() {
+    const rows = [];
+    for (const spec of tolerate) {
+      // Pin definitions, not the changing process state of independent jobs.
+      if (mac) {
+        const {path,sha} = await read(spec);
+        check(sha);
+        rows.push({...spec,path,sha});
+      } else {
+        const f = await show(spec.id,"Id,FragmentPath,DropInPaths,NeedDaemonReload");
+        check(!f.DropInPaths && f.NeedDaemonReload==="no");
+        rows.push({...spec,path:f.FragmentPath,sha:definition(f.FragmentPath,manager.uid)});
+      }
+    }
+    return rows;
+  }
+  async function read(spec:Spec, deadline?:number):Promise<Managed> {
     const {id} = spec;
     if (mac) {
       const path = join(manager.directory,`${id}.plist`), sha = optionalDefinition(path,manager.uid,id);
-      const target = `${domain}/${id}`, out = await command([...ctl,"print",target],"job");
+      const target = `${domain}/${id}`, out = await command([...ctl,"print",target],"job",deadline);
       let pid:number|null = null;
       if (out) {
         const fields = new Map<string,string>();
@@ -111,18 +138,19 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
           pid = Number(fields.get("pid")); check(Number.isSafeInteger(pid) && pid>0);
         } else {
           check(!fields.has("pid") && ["waiting","not running"].includes(fields.get("state") ?? ""));
-          check(definition(path,manager.uid,id,true)===sha);
+          if (!tolerate.some(job=>job.id===id)) check(definition(path,manager.uid,id,true)===sha);
         }
       }
       return {...spec,path,sha,pid,loaded:!!out,active:pid!==null,enabled:"",masked:false};
     }
     const timer = spec.kind === "systemd-timer";
     const f = await show(id,"Id,ActiveState,Job,UnitFileState,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,"+(timer ? "Triggers" : "MainPID"));
+    check(!f.Job && ["inactive","active"].includes(f.ActiveState));
     const active = f.ActiveState === "active", masked = f.LoadState === "masked", loaded = f.LoadState === "loaded";
     check(!f.DropInPaths && f.NeedDaemonReload === "no" && (loaded || !active && (masked || f.LoadState === "not-found")));
     check(masked ? ["masked-runtime","masked"].includes(f.UnitFileState) : loaded ? ["enabled","enabled-runtime","disabled","static","indirect"].includes(f.UnitFileState) : !f.UnitFileState && !f.FragmentPath);
-    const path = masked && prior && !prior.masked ? prior.path : f.FragmentPath;
-    const sha = loaded || masked && prior && !prior.masked ? definition(path,manager.uid) : "";
+    const path = f.FragmentPath;
+    const sha = loaded ? definition(path,manager.uid) : "";
     check(timer || /^(0|[1-9][0-9]*)$/.test(f.MainPID));
     const pid = timer ? null : Number(f.MainPID);
     check(timer || Number.isSafeInteger(pid) && (active ? pid!>0 : pid===0));
@@ -133,40 +161,57 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null):Manage
   function same(a:Managed,b:Managed,includePid=false) {
     return canonicalJson({...a,pid:includePid?a.pid:null}) === canonicalJson({...b,pid:includePid?b.pid:null});
   }
-  async function off(spec:Spec,prior:Managed) {
-    const row = await read(spec,prior);
-    if (mac) {
-      check(same({...prior,loaded:false,active:false},row));
-      if (prior.pid) {
-        const pids = (await command(["/bin/ps","-axo","pid="])).trim().split(/\s+/);
-        check(pids.every(p=>/^\d+$/.test(p)) && !pids.includes(String(prior.pid)));
-      }
-    } else if (spec.kind === "systemd-timer" || !prior.loaded) check(same({...prior,active:false},row));
-    else check(same({...prior,loaded:false,masked:true,enabled:"masked-runtime",active:false},row));
+  // Only observations are retried. A missing effect reply always returns to the journal owner.
+  async function waitFor(ms:number, ready:(deadline:number)=>Promise<boolean>) {
+    const deadline = performance.now()+ms;
+    while (performance.now()<deadline) {
+      if (await ready(deadline) && performance.now()<=deadline) return;
+      const left = deadline-performance.now();
+      if (left>0) await new Promise(resolve=>setTimeout(resolve,Math.min(250,Math.ceil(left))));
+    }
+    throw Error("manager-unverified");
+  }
+  async function off(spec:Spec,prior:Managed,deadline?:number) {
+    const row = await read(spec,deadline);
+    check(same({...prior,loaded:mac ? false : prior.loaded,active:false},row));
+    if (mac && prior.pid) {
+      const pids = (await command(["/bin/ps","-axo","pid="],undefined,deadline)).trim().split(/\s+/);
+      check(pids.every(p=>/^\d+$/.test(p)) && !pids.includes(String(prior.pid)));
+    }
     if (prior.drain) {
-      const drain = await show(prior.drain,"Id,LoadState,ActiveState,Job");
-      check(drain.ActiveState === "inactive" && ["loaded","masked"].includes(drain.LoadState));
+      const id = prior.drain;
+      await waitFor(60_000,async end=>{
+        const drain = await show(id,"Id,LoadState,ActiveState,Job",end);
+        check(["loaded","masked"].includes(drain.LoadState));
+        return !drain.Job && drain.ActiveState === "inactive";
+      });
+      // The timer or its definition may have changed while the dispatch drained.
+      check(same({...prior,active:false},await read(spec)));
     }
   }
   async function change(spec:Spec,prior:Managed,restore:boolean, authorize:()=>Promise<void>) {
     const {id} = spec;
     const effect = async (...args:string[]) => { await authorize(); await command([...ctl,...args]); };
-    const current = await read(spec,prior);
-    if (restore && same(prior,current)) return;
-    if (restore) await off(spec,prior); else check(same(prior,current,true));
-    if (prior.loaded) {
-      if (mac) {
-        if (restore) await effect("bootstrap",domain,prior.path);
-        else await effect("bootout",`${domain}/${id}`);
-      } else {
-        if (spec.kind === "systemd-service") {
-          await effect(restore ? "unmask" : "mask","--runtime",id,"--quiet");
-          if (restore) check(same({...prior,active:false},await read(spec,prior)));
-        }
-        if (prior.active || !restore && spec.kind === "systemd-service") await effect(restore ? "start" : "stop",id);
-      }
+    const current = await read(spec);
+    if (restore) {
+      // A lost reply can leave each control independently at either end of its transition.
+      if (same(prior,current)) return;
+      check(prior.loaded && (mac || prior.active));
+      await off(spec,prior);
+    } else check(same(prior,current,true));
+    if (mac && prior.loaded) {
+      if (restore) await effect("bootstrap",domain,prior.path);
+      else await effect("bootout",`${domain}/${id}`);
+      return waitFor(5_000,async end=>{
+        try {
+          if (restore) return same(prior,await read(spec,end));
+          await off(spec,prior,end);
+          return true;
+        } catch { return false; } // launchd can still be scheduling or removing the job.
+      });
     }
-    if (restore) check(same(prior,await read(spec,prior))); else await off(spec,prior);
+    if (prior.loaded && (prior.active || spec.kind==="systemd-service")) await effect(restore ? "start" : "stop",id);
+    if (restore) check(same(prior,await read(spec))); else await off(spec,prior);
   }
-  return {targets,inventory,read,off,change};
+  return {targets,tolerated,inventory,read,off,change};
 }

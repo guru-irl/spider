@@ -27,9 +27,9 @@ export function createDeployManagerPorts(site:Site):ManagerCommandPorts {
     } catch { runtimeVerified = false; }
   }
   const ports = localPorts(env);
-  return {...ports,run(argv,input) {
+  return {...ports,run(argv,input,timeoutMs) {
     if (!runtimeVerified && argv[0] === "/usr/bin/systemctl") return Promise.resolve({code:-1,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)});
-    return ports.run(argv,input);
+    return ports.run(argv,input,timeoutMs);
   }};
 }
 
@@ -37,7 +37,7 @@ export interface ManagerCommandPorts {
   platform: "darwin" | "linux";
   directory: string;
   uid: number;
-  run(argv: readonly string[], input?:Buffer): Promise<{ code: number; stdout: Buffer; stderr: Buffer }>;
+  run(argv: readonly string[], input?:Buffer, timeoutMs?:number): Promise<{ code: number; stdout: Buffer; stderr: Buffer }>;
 }
 interface JobPorts {
   platform: "darwin" | "linux";
@@ -361,14 +361,15 @@ function localPorts(cleanEnv?:NodeJS.ProcessEnv):ManagerCommandPorts {
   if (!isAbsolute(directory) || selected.SPIDER_TEST_FIXTURE_CHECKOUT && !(platform === "darwin" ? selected.SPIDER_TEST_ROAM_LAUNCHCTL : selected.SPIDER_TEST_ROAM_SYSTEMCTL)) throw new Error("job-unverified");
   const env = cleanEnv ?? { HOME: homedir(), PATH: "/usr/bin:/bin", LC_ALL: "C", TZ: "UTC", XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS };
-  return { platform, directory, uid, run(argv, input) {
+  return { platform, directory, uid, run(argv, input, timeoutMs = 15_000) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs<1) throw Error("manager-timeout-invalid");
     if (input !== undefined && (!Buffer.isBuffer(input) || input.length > 65536 || argv.length !== 2 || argv[0] !== "/usr/bin/crontab" || argv[1] !== "-")) throw Error("manager-input-invalid");
     const binary = argv[0] === "/bin/launchctl" ? launchctlBinary() : argv[0] === "/usr/bin/systemctl" ? systemctlBinary() : argv[0];
     if (cleanEnv && argv[0] === "/bin/launchctl" && binary !== (cleanEnv.SPIDER_TEST_ROAM_LAUNCHCTL ?? "/bin/launchctl") ||
         cleanEnv && argv[0] === "/usr/bin/systemctl" && binary !== (cleanEnv.SPIDER_TEST_ROAM_SYSTEMCTL ?? "/usr/bin/systemctl")) throw Error("manager-binary-drift");
     return new Promise(done => {
       const args = cleanEnv ? ["-i", ...Object.entries(cleanEnv).map(([k,v]) => `${k}=${v}`), ...(binary === "/bin/ps" ? ["TZ=UTC"] : []), binary, ...argv.slice(1)] : argv.slice(1);
-      const child = execFile(cleanEnv ? "/usr/bin/env" : binary, args, { encoding: "buffer", timeout: 15_000, maxBuffer: MAX_OUTPUT, env: cleanEnv ? {} : env }, (error, stdout, stderr) => {
+      const child = execFile(cleanEnv ? "/usr/bin/env" : binary, args, { encoding: "buffer", timeout: Math.min(15_000,timeoutMs), maxBuffer: MAX_OUTPUT, env: cleanEnv ? {} : env }, (error, stdout, stderr) => {
         done({ code: error ? typeof error.code === "number" ? error.code : -1 : 0, stdout: stdout ?? Buffer.alloc(0), stderr: stderr ?? Buffer.alloc(0) });
       });
       if (input !== undefined) { child.stdin?.on("error",() => {}); child.stdin?.end(input); }

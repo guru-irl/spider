@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { createHash, randomUUID } from "node:crypto";
 import nodeFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
@@ -6,6 +8,11 @@ import { dirname, join } from "node:path";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { claimIdLock } from "@spider/herdr/sessions/id-lock";
+import { createProcessPresence } from "@spider/herdr/sessions/presence";
+import { createTerminalRegistry } from "@spider/herdr/sessions/registry";
+import type { Owner } from "@spider/herdr/contracts";
+import * as local from "../relocate/local";
 import * as admission from "../deploy-admission";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { deployFakes } from "./deploy-fakes";
@@ -14,7 +21,7 @@ import { beginPause, endPause, readPauseGeneration } from "../maintenance";
 import { createDeployManagerPorts, createManagerJobs, type Job } from "../maintenance-jobs";
 import { renderSupervisorUnit } from "../systemd";
 import { canonicalJson, type Artifact, type Stage } from "../deploy-wire";
-import { requireMigrationRestarters, callPinnedCore, createCoreProbe, createCrontabRestarter, createPinnedTerminalKeepClient, createPlatformRestarterPorts, createRestarterControl, createServiceRestarter, createSystemdTimerRestarter, createTerminalKeepRestarter, inspectCrontab, inspectManagerRestarters, parseCoreLockDescriptors, proveCoreDirectory, proveDeployOwner, syncTerminalKeep, terminalRestarters, type RestarterInventory, type RestarterPorts } from "../deploy-inhibit";
+import { pinnedPanes, requireMigrationRestarters, callPinnedCore, createCoreProbe, createCrontabRestarter, createPinnedTerminalKeepClient, createPlatformRestarterPorts, createRestarterControl, createServiceRestarter, createSystemdTimerRestarter, createTerminalKeepRestarter, inspectCrontab, inspectManagerRestarters, parseCoreLockDescriptors, proveCoreDirectory, proveDeployOwner, syncTerminalKeep, terminalRestarters, type RestarterInventory, type RestarterPorts } from "../deploy-inhibit";
 
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const captureAt:Stage["manifest"]["from"] = {run, action:"a".repeat(64), slot:"act"};
@@ -540,6 +547,7 @@ it("classifies a kept terminal from a proved identity binding", () => {
 it("reads closed admission during an active deploy pause", async () => {
   const f = fixture();
   await beginPause(f.site.root,run);
+  expect((await readAdmission(f.site.root)).state).toBe("invalid");
   await setAdmission(f.site.root,run,"closed");
   expect(await readAdmission(f.site.root)).toMatchObject({state:"valid",mode:"closed",run});
 });
@@ -1168,43 +1176,50 @@ function compatible(platform:"darwin"|"linux" = "linux", present = true) {
     active.add(label); active.add(extra);
     replaceFixtureFile(config,JSON.stringify({version:1,extras:mac ? [{kind:"launchd",id:extra}] : [{kind:"systemd-timer",id:extra,drain:"work.service"},{kind:"systemd-service",id:"idle.service"}]}));
   }
-  const state = {moved:false,waiting:false,dispatched:false,keep:present,holder:true,gone:false,address:"t1",ignore:false,drain:false,foreign:false,fail:"",timeout:false};
+  const hooks = {command:(_verb:string,_id:string)=>{},snapshot:()=>{},sync:()=>{}};
+  const state = {boot:"boot",birth:"shell",lostAfter:0,lingering:false,scheduled:false,moved:false,waiting:false,dispatched:false,keep:present,holder:true,gone:false,address:"t1",ignore:false,drain:false,foreign:false,fail:"",timeout:false};
   const reply = (s="",code=0,err="") => ({code,stdout:Buffer.from(s),stderr:Buffer.from(err)});
   const manager = {...f.manager,platform,async run(argv:readonly string[]) {
     const verb = argv[mac || argv[0] !== "/usr/bin/systemctl" ? 1 : 2], id = argv[3] ?? "";
+    hooks.command(verb,id);
     if (state.fail === verb) { if (state.timeout) throw Error("timeout"); return reply("",2); }
     if (argv[0] === "/usr/bin/crontab") return reply("0 1 * * * secret-command\n");
+    if (argv[0] === "/bin/ps" && state.lingering) return reply("55\n");
     if (argv[0] === "/bin/ps") return reply(active.has(label) || active.has(extra) ? [label,extra].filter(x=>active.has(x)).map(x=>x===label?"55":"56").join("\n") : "1\n");
     if (mac) {
       const domain = `gui/${manager.uid}`, name = argv[2]?.slice(domain.length+1);
       if (verb === "list") return reply(`PID\tStatus\tLabel\n-\t0\tother.job\n${[...active].map(x=>`${x===label?55:56}\t0\t${x}\n`).join("")}`);
-      if (verb === "print" && state.waiting && name===extra && active.has(name)) return reply(`${domain}/${name} = {\n\tpath = ${file(name)}\n\tstate = waiting\n}\n`);
+      if (verb === "print" && state.scheduled && name===label && active.has(name)) return reply(`${domain}/${name} = {\n\tpath = ${file(name)}\n\tstate = spawn scheduled\n}\n`);
+      if (verb === "print" && state.waiting && name!==label && active.has(name)) return reply(`${domain}/${name} = {\n\tpath = ${file(name)}\n\tstate = waiting\n}\n`);
       if (verb === "print") return active.has(name) ? reply(`${domain}/${name} = {\n\tpath = ${file(name)}\n\tstate = running\n\tpid = ${name===label?55:56}\n}\n`) : reply("",113,`Could not find service "${name}" in domain for user gui: ${manager.uid}`);
-      if (verb === "bootout") { effects.push(verb); active.delete(name); return reply(); }
-      if (verb === "bootstrap" && argv[2] === domain) { effects.push(verb); active.add(id === file(label) ? label : extra); return reply(); }
+      if (verb === "bootout") { effects.push(verb); active.delete(name); lostReply(); return reply(); }
+      if (verb === "bootstrap" && argv[2] === domain) { effects.push(verb); active.add(id === file(label) ? label : extra); lostReply(); return reply(); }
     } else {
       if (verb === "list-unit-files" || verb === "list-units") return reply(`other.service enabled enabled\n${state.foreign ? "spider-other.service disabled disabled\n" : ""}`);
       if (verb === "show") {
         const drain = id === "work.service", running = drain ? state.drain : active.has(id), masked = masks.has(id);
-        const fields:Record<string,string> = {Id:id,ActiveState:running?"active":"inactive",Job:drain && state.dispatched ? "9" : "",UnitFileState:masked?"masked-runtime":present?"enabled":"",LoadState:masked?"masked":present?"loaded":"not-found",FragmentPath:masked?`/run/user/${manager.uid}/systemd/user/${id}`:present?file(id):"",DropInPaths:"",NeedDaemonReload:"no",MainPID:running && id===label?"55":"0",Triggers:"work.service"};
+        const fields:Record<string,string> = {Id:id,ActiveState:running?"active":"inactive",Job:drain && state.dispatched ? "9" : "",UnitFileState:masked?"masked":present?"enabled":"",LoadState:masked?"masked":present?"loaded":"not-found",FragmentPath:masked?"/dev/null":present?file(id):"",DropInPaths:"",NeedDaemonReload:"no",MainPID:running ? id===label?"55":"56" :"0",Triggers:"work.service"};
         return reply(argv[4].slice("--property=".length).split(",").map(key=>`${key}=${fields[key]}\n`).join(""));
       }
-      if (["mask","unmask"].includes(verb) && id === "--runtime") { if (!argv.includes("--quiet")) return reply("",0,"Created symlink.\n"); effects.push(verb); if (verb==="mask") masks.add(argv[4]); else masks.delete(argv[4]); return reply(); }
-      if (["stop","start"].includes(verb)) { effects.push(verb); if (verb==="stop") active.delete(id); else active.add(id); return reply(); }
+      if (["stop","start"].includes(verb)) { effects.push(verb); if (verb==="stop") active.delete(id); else active.add(id); lostReply(); return reply(); }
     }
     throw Error("unexpected command");
   }};
+  function lostReply() {
+    if (state.lostAfter===effects.length) throw Error("timeout");
+  }
   const route = {socket:f.inventory.core.socket,coreId:"core-1"};
-  const ports = createPlatformRestarterPorts(site,route,{manager,async boot(){return "boot";},async owner(){return {label:`com.spider.deploy.${run}`,pid:42,birth:"birth"};},
-    terminals:{async roster(){return state.gone || state.moved || !present ? [] : [{address:state.address,createdAt:1,pid:92,birth:"shell",session:run,ownerPid:93,ownerBirth:"pi"}];},
-      async snapshot(){return state.gone || !present ? [] : [{address:state.address,createdAt:1,pid:92,live:true,holder:state.holder,keep:state.keep}];},
+  const ports = createPlatformRestarterPorts(site,route,{manager,async boot(){return state.boot;},async owner(){return {label:`com.spider.deploy.${run}`,pid:42,birth:"birth"};},
+    terminals:{async roster(){return state.gone || state.moved || !present ? [] : [{address:state.address,createdAt:1,pid:92,birth:state.birth,session:run,ownerPid:93,ownerBirth:"pi"}];},
+      async snapshot(){hooks.snapshot();return state.gone || !present ? [] : [{address:state.address,createdAt:1,pid:92,live:true,holder:state.holder,keep:state.keep}];},
       async setKeep(address:string,keep:boolean) {
         const journal = JSON.parse(readFileSync(join(site.runDir,run,"b".repeat(64),"act","journal.json"),"utf8"));
         expect(journal.prior.from).toEqual(captureAt);
         if (state.fail==="keep") throw Error("timeout");
         expect(address).toBe(state.address); effects.push(`keep-${keep}`);
         if (!state.ignore) state.keep=keep;
-      },async sync(){}}});
+        lostReply();
+      },async sync(){hooks.sync();}}});
   const api = createRestarterControl(ports), strict = "compatible" as const;
   const capture = () => api.restarters(site,captureAt,strict);
   async function close() {
@@ -1214,7 +1229,7 @@ function compatible(platform:"darwin"|"linux" = "linux", present = true) {
     const restore = (slot:string,verified=false,map?:Record<string,string>) => api.restoreExternal(site,prior,captureAt,journal,verified,f.slotFor(slot),strict,map);
     return {prior,result,restore,observe:()=>api.inhibited(site,prior,captureAt,journal,f.slotFor("c"),strict)};
   }
-  return {...f,site,config,file,state,effects,active,masks,label,extra,api,capture,close,sha:createHash("sha256").update(definition(label)).digest("hex")};
+  return {...f,site,config,file,state,hooks,definition,effects,active,masks,label,extra,api,capture,close,sha:createHash("sha256").update(definition(label)).digest("hex")};
 }
 
 it.each(["darwin","linux"] as const)("compatible %s journals before effects and restores by admission",async platform=>{
@@ -1236,6 +1251,7 @@ it.each(["darwin","linux"] as const)("compatible %s absent entries need no effec
   await setAdmission(f.site.root,run,"normal");expect((await restore("d",true)).ok).toBe(true);expect(f.effects).toEqual([]);
 });
 it.each(["foreign","config","lost","drain","mismatch","changed","gone","off"])("compatible handles %s",async kind=>{
+  if(kind==="drain") fakeReadbackTime();
   const f=compatible();
   if(kind==="foreign") f.state.foreign=true;
   if(kind==="config") replaceFixtureFile(f.config,'{"version":1,"extras":[{"kind":"launchd","id":"../bad"}]}');
@@ -1246,20 +1262,23 @@ it.each(["foreign","config","lost","drain","mismatch","changed","gone","off"])("
   const {result,restore}=await f.close();
   if(f.state.ignore||f.state.drain){expect(result.check.ok).toBe(false);return;}
   expect(result.check.ok).toBe(true);await setAdmission(f.site.root,run,"normal");
+  const before=f.effects.length;
   if(kind==="changed") replaceFixtureFile(f.file(f.label),"different");
   f.state.gone=kind==="gone";const check=await restore("d",true);expect(check.ok).toBe(kind!=="changed");
+  if(kind==="changed") expect(f.effects.slice(before)).toEqual([]);
   if(kind==="gone") expect(check.warnings).toContain("keep not restored: terminal replaced");
   if(kind==="off") expect(f.effects.some(x=>x.startsWith("keep"))).toBe(false);
 });
 
-it.each(["list","print","bootout","bootstrap","-axo","list-unit-files","list-units","show","mask","stop","unmask","start","-l"])("compatible holds on failure or timeout of %s",async verb=>{
+it.each(["list","print","bootout","bootstrap","-axo","list-unit-files","list-units","show","stop","start","-l"])("compatible holds on failure or timeout of %s",async verb=>{
+  if(verb==="-axo") fakeReadbackTime();
   for (const timeout of [false,true]) {
     const f=compatible(["list","print","bootout","bootstrap","-axo"].includes(verb)?"darwin":"linux");
     f.state.timeout=timeout;
     if(["list","print","list-unit-files","list-units","show","-l"].includes(verb)) {
       f.state.fail=verb;await expect(f.capture()).rejects.toThrow();continue;
     }
-    const restoring=["bootstrap","unmask","start"].includes(verb);
+    const restoring=["bootstrap","start"].includes(verb);
     if(!restoring) f.state.fail=verb;
     const {result,restore}=await f.close();
     if(!restoring){expect(result.check.ok).toBe(false);continue;}
@@ -1299,7 +1318,7 @@ it("never starts an enabled but inactive supervisor or unmasks an existing mask"
   const f=compatible();f.active.delete(f.label);f.masks.add("idle.service");
   const {result,restore}=await f.close();expect(result.check.ok).toBe(true);
   await setAdmission(f.site.root,run,"services");expect((await restore("c")).ok).toBe(true);
-  expect(f.masks.has(f.label)).toBe(true);await setAdmission(f.site.root,run,"normal");
+  expect(f.masks.has(f.label)).toBe(false);await setAdmission(f.site.root,run,"normal");
   expect((await restore("d",true)).ok).toBe(true);expect([...f.masks]).toEqual(["idle.service"]);expect([...f.active]).toEqual([f.extra]);
 });
 it("refuses a mismatched permit definition and records only hashed cron lines and definitions",async()=>{
@@ -1313,6 +1332,7 @@ it("refuses a mismatched permit definition and records only hashed cron lines an
 });
 
 it("requires a drained timer even when the dispatched service is still queued",async()=>{
+  fakeReadbackTime();
   const f=compatible(); f.state.dispatched=true;
   const {result}=await f.close();expect(result.check.ok).toBe(false);expect(f.active.has(f.extra)).toBe(false);
 });
@@ -1354,4 +1374,265 @@ it("restores an unmapped surviving shell after its Pi moved",async()=>{
   const f=compatible(),{result,restore}=await f.close();expect(result.check.ok).toBe(true);
   await setAdmission(f.site.root,run,"normal");f.state.moved=true;
   expect((await restore("c",true)).ok).toBe(true);expect(f.state.keep).toBe(true);
+});
+
+function fakeReadbackTime() {
+  vi.useFakeTimers({toFake:["performance","setTimeout","clearTimeout"]});
+  onTestFinished(()=>{vi.useRealTimers();});
+  vi.setTimerTickMode("nextTimerAsync");
+}
+
+it("stops the enabled supervisor without changing its unit file state and detects reactivation",async()=>{
+  const f=compatible(), {result,observe}=await f.close();
+  expect(result.check.ok).toBe(true);
+  expect(f.effects).toEqual(["keep-false","stop","stop","stop"]);
+  f.active.add(f.label);
+  expect((await observe()).ok).toBe(false);
+});
+
+it("explicit stop leaves a Restart=always user service inactive for three seconds",async({skip})=>{
+  if(process.platform!=="linux") return skip("Requires Linux user systemd");
+  const ctl=(...args:string[])=>spawnSync("/usr/bin/systemctl",["--user",...args],{encoding:"utf8",timeout:3000});
+  const manager=ctl("is-system-running");
+  if(manager.status!==0 && manager.stdout?.trim()!=="degraded") return skip("No reachable user systemd manager");
+  const unit=`test-stop-${randomUUID()}.service`;
+  const start=spawnSync("/usr/bin/systemd-run",["--user",`--unit=${unit}`,"--property=Restart=always","--property=RestartSec=100ms","--property=Type=exec","/usr/bin/sleep","60"],{timeout:3000});
+  try {
+    expect(start.status).toBe(0);
+    expect(ctl("is-active",unit).stdout.trim()).toBe("active");
+    expect(ctl("stop",unit).status).toBe(0);
+    const inactive=()=>{
+      const result=ctl("show",unit,"--property=ActiveState","--value");
+      // systemctl can return EXIT_PROGRAM_NOT_INSTALLED after transient unit collection.
+      expect([0,4]).toContain(result.status);
+      expect(result.stdout.trim()).toBe("inactive");
+    };
+    inactive();
+    await delay(3000);
+    inactive();
+  } finally { ctl("stop",unit); }
+});
+
+for(const platform of ["darwin","linux"] as const) {
+  const stop=platform==="darwin"?"bootout":"stop", start=platform==="darwin"?"bootstrap":"start";
+  for(const prefix of [0,1,2,3,...(platform==="linux"?[4]:[])]) {
+    it(`restores ${platform} after ${prefix} inhibit effects without repeating completed steps`,async()=>{
+      const f=compatible(platform);
+      if(!prefix) f.state.fail="keep";
+      f.state.lostAfter=prefix;
+      const {result,restore}=await f.close();
+      expect(result.check.ok).toBe(false); expect(result.journal).not.toBeNull();
+      expect(f.effects).toEqual(["keep-false",stop,stop,stop].slice(0,prefix));
+      f.state.fail=""; f.state.lostAfter=0;
+      await setAdmission(f.site.root,run,"normal");
+      expect((await restore("c",false)).ok).toBe(false);
+      expect((await restore("d",true)).ok).toBe(true);
+      expect((await restore("e",true)).ok).toBe(true);
+      expect(f.effects.slice(prefix)).toEqual(prefix?[...Array(Math.min(prefix-1,2)).fill(start),"keep-true"]:[]);
+      expect([...f.active].sort()).toEqual([f.label,f.extra].sort()); expect(f.state.keep).toBe(true);
+    });
+  }
+  it.each([1,2,3])(`resumes ${platform} restore after lost reply %i`,async n=>{
+    const f=compatible(platform), {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+    await setAdmission(f.site.root,run,"normal");
+    const before=f.effects.length; f.state.lostAfter=before+n;
+    expect((await restore("c",true)).ok).toBe(false); expect(f.effects.length).toBe(before+n);
+    expect((await restore("d",true)).ok).toBe(true);
+    expect(f.effects.slice(before)).toEqual([start,start,"keep-true"]);
+  });
+  it(`never starts a changed ${platform} definition`,async()=>{
+    const f=compatible(platform), {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+    await setAdmission(f.site.root,run,"normal");
+    replaceFixtureFile(f.file(f.label),f.definition(f.label)+"\n");
+    const before=f.effects.length;
+    expect((await restore("c",true)).ok).toBe(false); expect(f.effects.slice(before)).toEqual([]);
+  });
+}
+
+it("waits for the old hub PID after bootout and holds if it survives",async()=>{
+  fakeReadbackTime(); const f=compatible("darwin"); f.state.lingering=true;
+  const {result}=await f.close(); expect(result.check.ok).toBe(false);
+  expect(f.effects).toEqual(["keep-false","bootout"]);
+  expect(performance.now()).toBe(5000);
+});
+it("rechecks delayed launchd exit and startup without repeating either effect",async()=>{
+  fakeReadbackTime(); const f=compatible("darwin"); f.state.lingering=true;
+  f.hooks.command=verb=>{
+    if(verb==="bootout") setTimeout(()=>{f.state.lingering=false;},4000);
+    if(verb==="bootstrap") setTimeout(()=>{f.state.scheduled=false;},4000);
+  };
+  const {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+  await setAdmission(f.site.root,run,"normal"); f.state.scheduled=true;
+  expect((await restore("c",true)).ok).toBe(true);
+  expect(f.effects).toEqual(["keep-false","bootout","bootout","bootstrap","bootstrap","keep-true"]);
+});
+it.each([false,true])("waits for a timer dispatch to drain, finishes: %s",async finishes=>{
+  fakeReadbackTime(); const f=compatible(); f.state.drain=true;
+  f.hooks.command=(verb,id)=>{
+    if(verb==="stop" && id===f.extra && finishes) setTimeout(()=>{f.state.drain=false;},59000);
+  };
+  const {result}=await f.close(); expect(result.check.ok).toBe(finishes);
+  if(!finishes) expect(performance.now()).toBe(60000);
+});
+
+it.each(["darwin","linux"] as const)("records exact tolerated %s jobs and leaves them alone",async platform=>{
+  const f=compatible(platform), mac=platform==="darwin", id=mac?"com.spider.side":"spider-other.service";
+  const spec={kind:mac?"launchd":"systemd-service",id};
+  if(mac) { f.active.add(id); f.state.waiting=true; } else f.state.foreign=true;
+  const bytes=mac?f.definition(id).replace("</dict>","<key>StartInterval</key><integer>30</integer></dict>"):f.definition(id);
+  replaceFixtureFile(f.file(id),bytes);
+  await expect(f.capture()).rejects.toThrow();
+  replaceFixtureFile(f.config,JSON.stringify({version:1,extras:[],tolerate:[spec]}));
+  const {prior,result,observe,restore}=await f.close(); expect(result.check.ok).toBe(true);
+  const saved=JSON.parse(readFileSync(join(f.site.runDir,run,captureAt.action,captureAt.slot,prior.name),"utf8"));
+  expect(saved.inventory.identity.tolerate).toEqual([{...spec,path:f.file(id),sha:createHash("sha256").update(bytes).digest("hex")}]);
+  expect((await observe()).ok).toBe(true);
+  await setAdmission(f.site.root,run,"normal");
+  expect((await restore("d",true)).ok).toBe(true);
+  expect(f.effects).toEqual(["keep-false",mac?"bootout":"stop",mac?"bootstrap":"start","keep-true"]);
+  replaceFixtureFile(f.file(id),bytes+"\n");
+  expect((await restore("e",true)).ok).toBe(false);
+});
+it.each(["duplicate","overlap","platform","field","builtin","prefix","array","invalid","suffix"])("rejects %s in tolerate",async kind=>{
+  const f=compatible(), spec={kind:"systemd-service",id:"spider-other.service"};
+  const invalid="spider-!bad.service";
+  for (const id of [spec.id,invalid]) replaceFixtureFile(f.file(id),f.definition(id));
+  const bad:Record<string,unknown>={duplicate:[spec,spec],overlap:[spec],platform:[{...spec,kind:"launchd"}],field:[{...spec,drain:"work.service"}],
+    builtin:[{...spec,id:f.label}],prefix:[{...spec,id:"idle.service"}],array:null,invalid:[{...spec,id:invalid}],suffix:[{...spec,kind:"systemd-timer"}]};
+  replaceFixtureFile(f.config,JSON.stringify({version:1,extras:kind==="overlap"?[spec]:[],tolerate:bad[kind]}));
+  await expect(f.capture()).rejects.toThrow(); expect(f.effects).toEqual([]);
+});
+
+it.each(["keep","manager"])("rechecks admission between observing and changing %s during restore",async control=>{
+  const f=compatible(), {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+  await setAdmission(f.site.root,run,"normal");
+  const moved=moveAdmissionBeforeEffect(f,control);
+  const before=f.effects.length;
+  expect((await restore("c",true)).ok).toBe(false); expect(moved()).toBe(true);
+  expect(f.effects.slice(before)).toEqual(control==="manager"?[]:["start","start"]);
+});
+it.each(["keep","manager"])("rechecks admission between observing and changing %s during inhibition",async control=>{
+  const f=compatible(), moved=moveAdmissionBeforeEffect(f,control);
+  const {result}=await f.close();
+  expect(result.journal).not.toBeNull(); expect(result.check.ok).toBe(false); expect(moved()).toBe(true);
+  expect(f.effects).toEqual(control==="manager"?["keep-false"]:[]);
+});
+function moveAdmissionBeforeEffect(f:ReturnType<typeof compatible>,control:string) {
+  const journal=join(f.site.runDir,run,"b".repeat(64),"act","journal.json");
+  let moved=false;
+  f.hooks.command=(verb,id)=>{ if(control==="manager" && verb==="show" && id===f.label && nodeFs.existsSync(journal)) moved=true; };
+  f.hooks.snapshot=()=>{ if(control==="keep" && nodeFs.existsSync(journal)) moved=true; };
+  const actual=admission.readAdmission;
+  const spy=vi.spyOn(admission,"readAdmission").mockImplementation(async root=>{
+    const state=await actual(root);
+    return moved && state.state==="valid" ? {...state,generation:state.generation+1} : state;
+  });
+  onTestFinished(()=>spy.mockRestore());
+  return ()=>moved;
+}
+it("rejects a restricted restore from another run even with no active service",async()=>{
+  const f=compatible(); f.active.delete(f.label);
+  const {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+  await setAdmission(f.site.root,run,"services");
+  const state=await readAdmission(f.site.root);
+  if(state.state!=="valid") throw Error("invalid state");
+  const spy=vi.spyOn(admission,"readAdmission").mockResolvedValue({...state,run:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"});
+  onTestFinished(()=>spy.mockRestore());
+  expect((await restore("c")).ok).toBe(false);
+});
+it("refuses an idle controlled launch agent with a trigger",async()=>{
+  const f=compatible("darwin"); f.state.waiting=true;
+  replaceFixtureFile(f.file(f.extra),f.definition(f.extra).replace("</dict>","<key>StartInterval</key><integer>30</integer></dict>"));
+  await expect(f.capture()).rejects.toThrow(); expect(f.effects).toEqual([]);
+});
+it("does not toggle a reused original terminal with a different process birth",async()=>{
+  const f=compatible(), {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+  await setAdmission(f.site.root,run,"normal"); f.state.birth="replacement";
+  expect((await restore("c",true)).ok).toBe(false); expect(f.effects).not.toContain("keep-true");
+});
+it.each(["ignored","after-sync","boot"])("holds on keep restore drift: %s",async kind=>{
+  const f=compatible(), {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+  await setAdmission(f.site.root,run,"normal"); f.state.ignore=kind==="ignored";
+  let synced=false;
+  f.hooks.sync=()=>{
+    synced=true;
+    if(kind==="boot") f.state.boot="changed";
+    if(kind==="after-sync") f.state.keep=false;
+  };
+  expect((await restore("c",true)).ok).toBe(false); expect(f.effects).toContain("keep-true");
+  expect(synced).toBe(kind!=="ignored");
+});
+
+async function paneFixture() {
+  const {site,manager}=fixture(), dir=manager.directory, root=join(site.root,"herdr");
+  const route={coreId:"core-1",socket:join(dir,"core.sock")}, lock=join(dir,"core.lock");
+  replaceFixtureFile(lock,route.socket); replaceFixtureFile(join(dir,"core.json"),JSON.stringify({id:route.coreId}));
+  const stat=lstatSync(lock,{bigint:true}), registry=join(dir,"terminals.json");
+  const pane={address:"t1",pid:123,created_ms:10,state:"live",keep:true,holder:"holder"};
+  const save=(changes:Partial<typeof pane>={},pid=45)=>replaceFixtureFile(registry,JSON.stringify({next_id:2,terminals:{1:{...pane,...changes}},holder_pids:{holder:pid}}));
+  save();
+  const owner={sessionId:run,generation:"1",name:null,cwd:site.root,sessionFile:join(site.root,"session.jsonl"),
+    terminal:{...route,terminalId:"1",address:pane.address,sessionNamespace:"test"}} as Owner;
+  const processId={pid:pane.pid,startIdentity:"birth"};
+  await createProcessPresence(root).record({...processId,kind:"top-level",sessionId:owner.sessionId,sessionName:null,sessionFile:owner.sessionFile,hcAddress:owner.terminal.address});
+  await createTerminalRegistry(root).record({owner,recordedAt:1,coreStartedAt:1,environment:{agentDirectory:site.agentDir,extensionArguments:[]}});
+  const held=await claimIdLock(root,run,processId,async()=>({kind:"absent"}),{bootId:async()=>"boot"});
+  onTestFinished(()=>held.release());
+  const spy=vi.spyOn(local,"probeLocalProcess").mockResolvedValue({kind:"live",startIdentity:"birth",pi:true});
+  onTestFinished(()=>spy.mockRestore());
+  const state={hello:()=>{},lost:false,boot:"boot",attached:true}, sent:{address:string;keep:boolean}[]=[];
+  const ports=pinnedPanes(site,route,async()=>state.boot,{
+    async snapshot(){return {seq:1,channel:null,terminals:[{...pane}]};},
+    async setKeep(address,keep,guard){
+      state.hello(); guard?.(dir); sent.push({address,keep}); pane.keep=keep; save();
+      if(state.lost) throw Error("reply lost");
+    },
+    async sync(address,createdAt,keep){syncTerminalKeep(dir,address,createdAt,keep);},
+  },{
+    async status(){return {core:{id:route.coreId},pid:42,holders:state.attached?[{instance:"holder",pid:45,terminals:1}]:[]};},
+    async birth(){return "birth";}, async descriptors(){return [{path:lock,dev:stat.dev,ino:stat.ino}];},
+  });
+  return {ports,state,sent,save};
+}
+
+it("pinned panes prove the roster against the ID lock boot and live holder",async()=>{
+  const {ports,state}=await paneFixture();
+  expect(await ports.roster()).toEqual([{address:"t1",pid:123,birth:"birth",session:run,createdAt:10,ownerPid:123,ownerBirth:"birth"}]);
+  state.boot="other"; await expect(ports.roster()).rejects.toThrow("terminal-unverified");
+  state.boot="boot"; state.attached=false; await expect(ports.roster()).rejects.toThrow("terminal-unverified");
+});
+it.each(["holder","holder-pid","registry"])("pinned panes reject %s drift after hello without sending keep",async kind=>{
+  const {ports,state,sent,save}=await paneFixture(), [bound]=await ports.roster();
+  state.hello=()=>{
+    if(kind==="holder") save({holder:"replacement"});
+    if(kind==="holder-pid") save({},46);
+    if(kind==="registry") save({created_ms:11});
+  };
+  await expect(ports.setKeep("t1",false,bound)).rejects.toThrow("terminal-drift"); expect(sent).toEqual([]);
+});
+it("pinned panes surface a lost keep reply once and compare registry with the core",async()=>{
+  const {ports,state,sent,save}=await paneFixture(), [bound]=await ports.roster();
+  state.lost=true;
+  await expect(ports.setKeep("t1",false,bound)).rejects.toThrow("reply lost");
+  expect(sent).toEqual([{address:"t1",keep:false}]); expect(await ports.snapshot()).toMatchObject([{keep:false,holder:true}]);
+  save({keep:true}); await expect(ports.snapshot()).rejects.toThrow("terminal-drift");
+});
+
+it("restores only a missing extra service after independent recoveries",async()=>{
+  const f=compatible(); f.active.add("idle.service"); f.state.lostAfter=4;
+  const {result,restore}=await f.close(); expect(result.check.ok).toBe(false); expect(result.journal).not.toBeNull();
+  expect(f.active.size).toBe(0);
+  f.active.add(f.label); f.active.add(f.extra); f.state.keep=true;
+  await setAdmission(f.site.root,run,"normal");
+  const before=f.effects.length;
+  expect((await restore("d",true)).ok).toBe(true);
+  expect(f.effects.slice(before)).toEqual(["start"]); expect(f.active.has("idle.service")).toBe(true);
+});
+it("holds if launchd does not finish startup within the readback budget",async()=>{
+  fakeReadbackTime(); const f=compatible("darwin"), {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+  await setAdmission(f.site.root,run,"normal"); f.state.scheduled=true;
+  expect((await restore("c",true)).ok).toBe(false); expect(performance.now()).toBe(5000);
+  f.state.scheduled=false;
+  expect((await restore("d",true)).ok).toBe(true);
+  expect(f.effects).toEqual(["keep-false","bootout","bootout","bootstrap","bootstrap","keep-true"]);
 });

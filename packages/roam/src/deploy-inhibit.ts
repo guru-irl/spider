@@ -147,17 +147,17 @@ function pinnedKeepClient(route:PinnedCoreRoute,manager:ManagerCommandPorts) {
   const pinned = {...route}, probe = createCoreProbe(pinned,manager);
   const directory = () => proveCoreDirectory(pinned,probe);
   return {
-    async snapshot() {
+    async snapshot():Promise<unknown> {
       const before = await directory(), result = await callPinnedCore(pinned.socket,pinned.coreId,"events.subscribe",{});
       if (await directory() !== before) throw Error("core-drift");
       return result;
     },
-    async setKeep(address:string,keep:boolean,guard?:(directory:string)=>void) {
+    async setKeep(address:string,keep:boolean,guard?:(directory:string)=>void):Promise<void> {
       const before = await directory();
       await coreRequest(pinned.socket,pinned.coreId,"terminal.keep",{terminal:address,keep},()=>guard?.(before));
       if (await directory() !== before) throw Error("core-drift");
     },
-    async sync(address:string,createdAt:number,keep:boolean) {
+    async sync(address:string,createdAt:number,keep:boolean):Promise<void> {
       const before = await directory();
       syncTerminalKeep(before,address,createdAt,keep);
       if (await directory() !== before) throw Error("core-drift");
@@ -560,8 +560,8 @@ export async function inspectCrontab(manager:import("./maintenance-jobs").Manage
     return out.split(/\r?\n/).some(line => line.trim() && !line.trimStart().startsWith("#")) ? ["crontab-active"] : [];
   } catch { return ["crontab-unavailable"]; }
 }
-function pinnedPanes(site:Site,route:PinnedCoreRoute,manager:ManagerCommandPorts,boot:()=>Promise<string>):TerminalPorts {
-  const client = pinnedKeepClient(route,manager), probe = createCoreProbe(route,manager);
+export function pinnedPanes(site:Site,route:PinnedCoreRoute,boot:()=>Promise<string>,
+  client:ReturnType<typeof pinnedKeepClient>,probe:ReturnType<typeof createCoreProbe>):TerminalPorts {
   const registryAt = (dir:string) => strictFleetJson(privateJsonBytes(join(dir,"terminals.json"),8*1024*1024)) as {
     terminals:Record<string,Record<string,unknown>>;holder_pids:Record<string,number>;
   };
@@ -573,7 +573,7 @@ function pinnedPanes(site:Site,route:PinnedCoreRoute,manager:ManagerCommandPorts
   return {
     ...client,
     async roster() {
-      // Use the pinned core only. A full census also queries the service being masked.
+      // Use the pinned core only. A full census also queries the service being stopped.
       const root = join(site.root,"herdr"), bindings = [];
       const records = await createProcessPresence(root).list(), currentBoot = await boot();
       const associations = await createTerminalRegistry(root).list((_file,error)=>{throw error;});
@@ -646,7 +646,7 @@ export function createPlatformRestarterPorts(site:Site, route:{socket:string;cor
     compatible(target) {
       if (canonicalJson(target)!==bound) throw Error("restarter-unverified");
       return compatibleControl(site,route,{
-        ...sources,terminals:sources.terminals ?? pinnedPanes(site,route,manager,()=>sources.boot()),
+        ...sources,terminals:sources.terminals ?? pinnedPanes(site,route,()=>sources.boot(),pinnedKeepClient(route,manager),createCoreProbe(route,manager)),
         owner:sources.owner ?? (async run=>{
           const proof = await proveDeployOwner(site,run,{uid:manager.uid,run:argv=>manager.run(argv),birth:pid=>createCoreProbe(route,manager).birth(pid)});
           if (proof.route.socket!==route.socket || proof.route.coreId!==route.coreId) throw Error("owner-unverified");

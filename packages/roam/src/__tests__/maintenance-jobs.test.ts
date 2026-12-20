@@ -34,7 +34,7 @@ function fixture(platform: "linux" | "darwin", nested = false) {
   const states: Record<string, State> = { [labels[0]]: { ...original }, [labels[1]]: { ...original, active: false, pid: null, birth: null } };
   const effects: string[][] = [];
   let oldAlive = false, loseReply = false, failEffect = false, keepAlive = false, keepLoaded = false, mutateDefinition = false, afterStart: Partial<State> = {};
-  let changeParentAfterExit = false, changeParentOnLegacyPrint = false;
+  let changeParentAfterExit = false, changeParentOnLegacyPrint = false, changeParentOnNextPrint = false;
   const mutate = () => { if (mutateDefinition) { mutateDefinition = false; writeFileSync(files[0], readFileSync(files[0], "utf8") + "\n# changed\n"); } };
   const response = (value: string | Buffer, code = 0, error = "") => ({ code, stdout: Buffer.from(value), stderr: Buffer.from(error) });
   const processFor = (pid: number) => Object.values(states).find(s => s.active && s.pid === pid) ?? (pid === 123 && oldAlive ? original : undefined);
@@ -48,8 +48,8 @@ function fixture(platform: "linux" | "darwin", nested = false) {
     if (argv[0] === "/bin/launchctl" && argv[1] === "print") {
       mutate();
       const label = argv[2].slice(argv[2].lastIndexOf("/") + 1), state = states[label], index = labels.indexOf(label);
-      if (changeParentOnLegacyPrint && label === "com.spider.roam.hub") {
-        changeParentOnLegacyPrint = false; chmodSync(dirname(directory), 0o770);
+      if (changeParentOnNextPrint || changeParentOnLegacyPrint && label === "com.spider.roam.hub") {
+        changeParentOnNextPrint = false; changeParentOnLegacyPrint = false; chmodSync(dirname(directory), 0o770);
       }
       if (!state?.loaded) return response("", 113, "Could not find service");
       return response(`gui/${process.getuid!()}/${label} = {
@@ -97,6 +97,7 @@ ${state.pid ? `\tpid = ${state.pid}\n` : ""}	resource coalition = {
   }});
   return { root, directory, labels, files, states, effects, api, original,
     changeParentBeforeBootstrap() { changeParentAfterExit = true; },
+    changeParentDuringObservation() { changeParentOnNextPrint = true; },
     keepAlive() { keepAlive = true; }, keepLoaded() { keepLoaded = true; }, loseReply() { loseReply = true; }, failEffect() { failEffect = true; }, changeDefinition() { mutateDefinition = true; },
     activateV0() { Object.assign(states[labels[1]], { active: true, loaded: true, pid: 789, birth: birth(333) }); },
     holdLock() { const dir = join(root, "roam", "locks", createHash("sha256").update("roam-hub").digest("hex")); mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(join(dir, "ticket.json"), "{}"); },
@@ -126,6 +127,13 @@ it("rejects a launchd definition under a foreign-owned ancestor", async () => {
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   await expect(f.api.observeJobs(f.root)).rejects.toThrow("job-unverified");
+  expect(f.effects).toHaveLength(0);
+});
+
+it("rejects an ancestor that becomes writable while a definition is observed", async () => {
+  const f = fixture("darwin", true);
+  f.changeParentDuringObservation();
+  await expect(f.api.observeJobs(f.root)).rejects.toThrow("job-drift");
   expect(f.effects).toHaveLength(0);
 });
 

@@ -13,6 +13,7 @@ import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import { collectChildBindings, fileImpact, inspectLegacyFile, legacyTables, retiredNativeCopy, verifyInputs, type ChildBinding, type CohortEvidence, type EvidenceReference, type LegacyInventory, type ReplayPart } from "@spider/db-core/roam/upgrade-input";
+import { isEventTable } from "@spider/db-core/roam/upgrade-event-evidence";
 import { EVIDENCE_PART_LIMIT, estimateEvidenceTables } from "@spider/db-core/roam/upgrade-budget";
 import type { Scope } from "@spider/db-core/roam/types";
 import { parseConfig, withoutWorkspaceLimit } from "./config";
@@ -1031,21 +1032,27 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
       if (missing(file.path)) { file.kind = "missing"; file.errors.push({ code: "missing" }); continue; }
       const snapshot = retain(file.path), db = openSnapshot(snapshot);
       let size: number;
-      // SLIM-JOIN: use the compact event budget before loading any legacy rows.
-      try { size = estimateEvidenceTables(db, legacyTables, EVIDENCE_PART_LIMIT - evidenceBytes); } finally { db.close(); }
+      try {
+        const compact = format === 2 && file.scope === "worktree" && db.pragma("user_version", { simple: true }) === 14;
+        size = estimateEvidenceTables(db, compact ? legacyTables.filter(name => name !== "run_events") : legacyTables,
+          EVIDENCE_PART_LIMIT - evidenceBytes);
+      } finally { db.close(); }
       const restored = options.recovery?.get(file.path);
       if (restored) {
         if (restored.inventory.file.path !== file.path || restored.inventory.scope !== file.scope) throw new Error("Invalid recovered source");
-        if (format === 2) checkTables(restored.inventory.tables, 2, true);
+        if (format === 2) checkTables(restored.inventory.tables, file.scope === "worktree" && restored.inventory.version === 14);
         const { digest: _digest, ...body } = restored.inventory;
         const observed = { ...body, nativeProject: file.project };
         file.inventory = { ...observed, digest: hash(canonicalScopedJson(observed)) };
       } else {
-        // SLIM-JOIN: pass format 2 to inspectLegacyFile once the compact reader lands.
-        if (format === 2) throw new Error("Compact source reader is unavailable");
-        const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, evidenceBudget: true, ...(file.project ? { nativeProject: file.project } : {}) });
+        const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, format, evidenceBudget: true,
+          remainingBytes: EVIDENCE_PART_LIMIT - evidenceBytes, ...(file.project ? { nativeProject: file.project } : {}) });
         if (inspected.kind === "missing" || snapshot.sha256 !== inspected.inventory.file.sha256) throw new Error("Changed source");
         file.inventory = inspected.inventory;
+      }
+      if (format === 2 && file.inventory.tables.run_events?.projection) {
+        size += Buffer.byteLength(canonicalScopedJson(file.inventory.tables.run_events));
+        if (size > EVIDENCE_PART_LIMIT - evidenceBytes) throw new Error("Event evidence exceeds part byte budget");
       }
       evidenceBytes += size;
       file.kind = "present";
@@ -1088,7 +1095,7 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
       try { file.cutoverDigest = cutoverDigest(snapshot, link.store_key); } catch { /* Incomplete comparison remains a hold. */ }
     }
   }
-  const proofPart = { machine: sources.machine, sources, files: fileList, catalog };
+  const proofPart = { version: format, machine: sources.machine, sources, files: fileList, catalog };
   const retired = (file: FileEntry) => retiredNativeCopy(proofPart, file);
   const markAliases = () => {
     const keyOwners = new Map<string, FileEntry>();
@@ -1406,9 +1413,8 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
     });
     for (const file of dispatches) {
       if (incompleteStores) { file.errors.push({ code: "child-evidence", detail: "Origin worktree or project binding is incomplete" }); continue; }
-      // SLIM-JOIN: enforce the compact locator budget before this read.
       try { childBindings.push(...collectChildBindings(open.get(file.path)!, { machine: sources.machine,
-        dispatchStore: file.inventory?.storeKey ?? file.path, transcriptRoots: sources.transcriptRoots, stores, remote: [] }, { evidenceBudget: true })); }
+        dispatchStore: file.inventory?.storeKey ?? file.path, transcriptRoots: sources.transcriptRoots, stores, remote: [] }, { format, evidenceBudget: true })); }
       catch (error) { file.errors.push({ code: "child-evidence", detail: error instanceof Error ? error.message : "Child evidence unavailable" }); }
     }
   } finally { for (const db of open.values()) db.close(); }
@@ -1421,9 +1427,7 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
       if (recovered !== undefined) {
         if (copyDatabase(file.path).sha256 !== recovered) throw new Error("Changed recovered source");
       } else {
-        // SLIM-JOIN: repeat the compact read on the second source observation.
-        if (format === 2) throw new Error("Compact source reader is unavailable");
-        const again = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, evidenceBudget: true, ...(file.project ? { nativeProject: file.project } : {}) });
+        const again = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, format, evidenceBudget: true, ...(file.project ? { nativeProject: file.project } : {}) });
         if (again.kind !== "present" || canonicalScopedJson(again.inventory) !== canonicalScopedJson(file.inventory)) throw new Error("Changed source");
       }
     } catch { throw new Error(`Source changed during collection: ${file.path}`); }
@@ -1506,38 +1510,21 @@ function checkIssue(value: unknown): void {
     throw new Error("Invalid collector issue");
   }
 }
-function checkTables(value: unknown, format: 1 | 2 = 1, inventory = false): void {
+function checkTables(value: unknown, compactEvents = false): void {
   if (!record(value) || Object.keys(value).length > ENTRY_LIMIT) throw new Error("Invalid evidence tables");
+  if (compactEvents) {
+    const table = value.run_events;
+    if (!isEventTable(table) || table.projection.total > ROW_LIMIT || table.projection.owners?.some(pair => !pair.every(text))) {
+      throw new Error("Invalid event projection");
+    }
+    strings(table.columns);
+  }
   for (const [name, table] of Object.entries(value)) {
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) throw new Error("Invalid evidence table name");
-    if (table === null) continue;
-    const projected = format === 2 && inventory && name === "run_events";
-    shape(table, projected ? ["columns", "rows", "projection"] : ["columns", "rows"]); strings(table.columns);
+    if (table === null || compactEvents && name === "run_events") continue;
+    shape(table, ["columns", "rows"]); strings(table.columns);
     if (!Array.isArray(table.rows) || table.rows.length > ROW_LIMIT) throw new Error("Evidence table exceeds limit");
     const columns = table.columns;
-    if (projected) {
-      if (!["id", "uuid", "run_id", "session_id", "type", "payload"].every(column => columns.includes(column))) throw new Error("Invalid event columns");
-      const p = table.projection;
-      shape(p, ["kind", "total", "allRowsSha256", "owners"]);
-      if (p.kind !== "locators-v1" || !Number.isSafeInteger(p.total) || Number(p.total) < 0 || Number(p.total) > ROW_LIMIT ||
-          !digestText(p.allRowsSha256) || !(p.owners === null || Array.isArray(p.owners))) throw new Error("Invalid event projection");
-      if (Array.isArray(p.owners)) {
-        if (p.owners.length + table.rows.length !== p.total) throw new Error("Invalid event owners");
-        let bytes = 2 + Math.max(0, p.owners.length - 1);
-        for (const pair of p.owners) {
-          if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(text)) throw new Error("Invalid event owners");
-          bytes += Buffer.byteLength(canonicalScopedJson(pair));
-          if (bytes > 1024 * 1024) throw new Error("Invalid event owners");
-        }
-      }
-      if (table.rows.length > Number(p.total)) throw new Error("Invalid event total");
-      let previous: number | undefined;
-      for (const row of table.rows) {
-        if (!record(row) || row.type !== "child_transcript" || !Number.isSafeInteger(row.id) ||
-            previous !== undefined && Number(row.id) <= previous) throw new Error("Invalid event locator");
-        previous = Number(row.id);
-      }
-    }
     for (const row of table.rows) {
       if (!record(row) || Object.keys(row).length !== columns.length ||
           columns.some(column => !Object.hasOwn(row, column))) throw new Error("Invalid evidence row");
@@ -1565,7 +1552,7 @@ function checkInventory(value: unknown, path: string, scope: string, format: 1 |
     shape(row, ["type", "name", "tbl_name", "sql"]);
     if (!text(row.type) || !text(row.name) || !text(row.tbl_name) || !(row.sql === null || typeof row.sql === "string")) throw new Error("Invalid schema evidence");
   }
-  checkTables(value.tables, format, true);
+  checkTables(value.tables, format === 2 && scope === "worktree" && value.version === 14);
   const { digest, ...body } = value;
   if (hash(canonicalScopedJson(body)) !== digest) throw new Error("Inventory digest mismatch");
 }
@@ -1825,7 +1812,6 @@ export function inspectBundleFile(file: string, options: { compactBytes?: number
     const content = { ...entry.content, machineDirectory: entry.content.machineDirectory ?? missingDirectory,
       configuration: entry.content.configuration ?? [],
       errors: complete ? entry.content.errors : [...entry.content.errors, { code: "legacy-part-incomplete" }] };
-    // SLIM-JOIN: db-core must recognize v2 during history classification.
     parts.push({ sha256: entry.sha256, content: content as unknown as ReplayPart });
   }
   for (const part of parts) for (const binding of part.content.childBindings) {

@@ -464,7 +464,7 @@ it("projects completed non-moves while retaining moves, pending and invalid omit
     return byteLength(input, encoding);
   });
   onTestFinished(() => spy.mockRestore());
-  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 });
   spy.mockRestore();
   const journalBytes = Buffer.byteLength(JSON.stringify(part.journal));
   if (process.env.SLIM_MEASURE_FILE) writeFileSync(process.env.SLIM_MEASURE_FILE,
@@ -526,16 +526,11 @@ it("validates compact summaries and event projections at the bundle boundary", (
   const journal = openDb(join(f.global.root, "roam", "journal.db"));
   journal.exec("CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT); CREATE TABLE roam_operation_actions(operation_id TEXT, seq INTEGER, action TEXT, result_json TEXT)");
   journal.close();
-  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
-  // Hand-build the worker-1 table shape from the full fixture until the join.
-  const full = f.collect();
-  part.files = full.files;
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 });
   const inventory = part.files.find(file => file.path === path)!.inventory!;
   const events = inventory.tables.run_events!;
   expect(events.rows).toHaveLength(0);
-  (events as typeof events & { projection: unknown }).projection = {
-    kind: "locators-v1", total: 0, allRowsSha256: "a".repeat(64), owners: [],
-  };
+  expect(events.projection).toMatchObject({ kind: "locators-v1", total: 0, owners: [] });
   const publish = () => {
     const { digest: _, ...body } = inventory;
     inventory.digest = createHash("sha256").update(canonicalScopedJson(body)).digest("hex");
@@ -550,9 +545,15 @@ it("validates compact summaries and event projections at the bundle boundary", (
   delete (part as Partial<typeof part>).machineDirectory;
   expect(publish()).toThrow();
   part.machineDirectory = directory;
-  const projection = (events as typeof events & { projection: Record<string, unknown> }).projection;
+  const projection = events.projection as unknown as Record<string, unknown>;
   projection.total = 1;
   expect(publish()).toThrow();
+  projection.owners = [["uuid", ""]];
+  expect(publish()).toThrow();
+  projection.owners = null;
+  projection.total = 2_000_001;
+  expect(publish()).toThrow();
+  projection.owners = [];
   projection.total = 0;
   projection.allRowsSha256 = "invalid";
   expect(publish()).toThrow();
@@ -617,7 +618,7 @@ it("detects a changed omitted operation on local source recheck before writing",
     INSERT INTO roam_operations VALUES ('omitted', '{"ok":true}');
     INSERT INTO roam_operation_actions VALUES ('omitted', 1, 'done', '{"ok":true}');`);
   db.close();
-  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 });
   expect(part.journal?.tables.roam_operations?.rows).toHaveLength(0);
   expect(() => verifyCollectedSources(part, f.outside)).not.toThrow();
   const global = readFileSync(join(f.global.root, "spider.db"));
@@ -664,7 +665,7 @@ it("preflights every compact journal table before loading the first journal row"
   });
   onTestFinished(() => spy.mockRestore());
   db.close();
-  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 });
   expect(part.journal).toBeNull();
   expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "journal-unavailable", detail: expect.stringMatching(/row.*size.*limit/i) })]));
   expect(loaded).toBe(0);
@@ -691,7 +692,7 @@ it("scans omitted and unrelated journal fields for all location mentions and hol
     CREATE TABLE roam_journal_sweep(id INTEGER); INSERT INTO roam_journal_sweep VALUES (1);
     CREATE TABLE freeze_journal(session_id TEXT, state TEXT); INSERT INTO freeze_journal VALUES ('other', 'frozen');`);
   db.close();
-  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 });
   expect(part.journal?.projection).toMatchObject({ locationIds: ["session-alpha", "session-beta"],
     mentioned: ["session-alpha", "session-beta"], operations: { total: 1, omittedComplete: 1 }, actions: { total: 1, omitted: 1 } });
   expect(part.journal?.tables.roam_journal_sweep?.rows).toHaveLength(1);
@@ -822,15 +823,10 @@ it("budgets a compact journal independently of conservative project estimates", 
     INSERT INTO sessions(id,started_at,origin_machine,extra) VALUES ('parent',1,'${MACHINE}',printf('%.*c',12582912,'x'))`);
   work.db.close();
   f.source.projects.push({ path, project: work.root });
-  const observed = inspectLegacyFile(path, "worktree", { scratchRoot: f.outside, nativeProject: work.root });
+  const observed = inspectLegacyFile(path, "worktree", { scratchRoot: f.outside, nativeProject: work.root, format: 2, evidenceBudget: true });
   if (observed.kind !== "present") throw new Error("Missing fixture inventory");
-  const inventory = observed.inventory, events = inventory.tables.run_events!;
-  (events as typeof events & { projection: unknown }).projection = {
-    kind: "locators-v1", total: 0, allRowsSha256: "a".repeat(64), owners: [],
-  };
-  const { digest: _, ...body } = inventory;
-  inventory.digest = createHash("sha256").update(canonicalScopedJson(body)).digest("hex");
-  // Synthetic recovery stands in for worker 1's compact inventory at the join.
+  const inventory = observed.inventory;
+  expect(inventory.tables.run_events?.projection?.total).toBe(0);
   const backup = join(f.outside, "fixture-backup.db");
   fs.copyFileSync(path, backup); chmodSync(backup, 0o600);
   const recovery = new Map([[path, { inventory, path: backup, sha256: createHash("sha256").update(readFileSync(backup)).digest("hex") }]]);

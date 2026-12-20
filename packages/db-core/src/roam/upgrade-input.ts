@@ -393,17 +393,17 @@ function legacyRows(db: Db, sql: string): Record<string, unknown>[] {
   return rows;
 }
 
-function inventorySnapshot(db: Db, scope: Scope, file: LegacyInventory["file"], nativeProject: string | null, format: EvidenceFormat, evidenceBudget: boolean): LegacyInventory {
+function inventorySnapshot(db: Db, scope: Scope, file: LegacyInventory["file"], nativeProject: string | null, format: EvidenceFormat, evidenceBudget: boolean, remainingBytes: number = EVIDENCE_PART_LIMIT): LegacyInventory {
   if (!db.raw.readonly) throw new Error("Legacy inventory requires a read only snapshot");
   const read = () => {
     const version = Number(db.pragma("user_version"));
     if (!Number.isSafeInteger(version) || version < 0 || version > 14) throw new Error("Not a legacy schema");
     const compactEvents = format === 2 && version === 14 && scope === "worktree";
-    const otherBytes = evidenceBudget ? estimateEvidenceTables(db.raw, compactEvents ? legacyTables.filter(name => name !== "run_events") : legacyTables) : 0;
+    const otherBytes = evidenceBudget ? estimateEvidenceTables(db.raw, compactEvents ? legacyTables.filter(name => name !== "run_events") : legacyTables, remainingBytes) : 0;
     if (db.pragma("quick_check") !== "ok") throw new Error("Inconsistent SQLite snapshot");
     const schema = legacyRows(db, "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name");
     const names = new Set(schema.filter(row => row.type === "table").map(row => row.name));
-    const events = compactEvents && names.has("run_events") ? projectRunEvents(db, EVIDENCE_PART_LIMIT - otherBytes) : null;
+    const events = compactEvents && names.has("run_events") ? projectRunEvents(db, remainingBytes - otherBytes) : null;
     const tables: LegacyInventory["tables"] = {};
     for (const name of legacyTables) {
       if (!names.has(name)) { tables[name] = null; continue; }
@@ -504,7 +504,7 @@ export function inspectLegacy(db: Db, scope: Scope, options: { format?: Evidence
  * project against the catalog. An absent project is unknown, not a new store.
  */
 export function inspectLegacyFile(
-  file: string, scope: Scope, options: { scratchRoot?: string; nativeProject?: string; format?: EvidenceFormat; evidenceBudget?: boolean } = {},
+  file: string, scope: Scope, options: { scratchRoot?: string; nativeProject?: string; format?: EvidenceFormat; evidenceBudget?: boolean; remainingBytes?: number } = {},
 ): { kind: "missing"; file: string } | { kind: "present"; inventory: LegacyInventory } {
   const format = evidenceFormat(options.format);
   if (!isAbsolute(file) || resolve(file) !== file) throw new Error("Expected an absolute legacy file path");
@@ -536,7 +536,7 @@ export function inspectLegacyFile(
       const snapshot = openDbReadOnly(copy);
       if (!snapshot) throw new Error("Missing private SQLite snapshot");
       let inventory: LegacyInventory;
-      try { inventory = inventorySnapshot(snapshot, scope, { ...physical, sha256 }, options.nativeProject ?? null, format, options.evidenceBudget === true); }
+      try { inventory = inventorySnapshot(snapshot, scope, { ...physical, sha256 }, options.nativeProject ?? null, format, options.evidenceBudget === true, options.remainingBytes); }
       finally { snapshot.close(); }
       checkUnchanged(file, physical, fd, before, sha256);
       return { kind: "present", inventory };

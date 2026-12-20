@@ -50,9 +50,10 @@ function temporaryRelease(control: string) {
   return pkg;
 }
 
-function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
+function fixture(mode: "first" | "memory" | "compact" = "first", f = roamingInput(mode === "compact" ? "first" : mode), hold?: string, candidates = 2,
   alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>, third: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
-  privateRegistration = false, skipVerdictAssertions = false, allowHolds = false, format: 1 | 2 = 1) {
+  privateRegistration = false, skipVerdictAssertions = false, allowHolds = false) {
+  const format = mode === "compact" ? 2 : 1;
   const pkg = temporaryRelease(f.control);
   const cohort = "joined";
   const contents = f.sources.map(source => {
@@ -87,7 +88,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key,
     parts: parts.filter(p => p.content.files.some(file => file.inventory?.storeKey === key)).map(p => p.sha256) }));
   const bundle = { version: 1, cohort, parts, writers: refs, stores: refs, holders, resolutions: [] };
-  const manifest = join(f.control, "bundle.json"), output = join(f.control, "plan.json");
+  const manifest = join(f.control, "bundle.json"), output = join(f.control, mode === "compact" ? "compact-plan.json" : "plan.json");
   writeFileSync(manifest, canonicalScopedJson(bundle), { mode: 0o600 });
   const inspection = inspectBundleFile(manifest);
   if (!skipVerdictAssertions) {
@@ -145,9 +146,9 @@ function retiredWorktree(f: ReturnType<typeof roamingInput>, association = true)
   return { ...pairs[0], repo: pairs[1] };
 }
 
-it("retains a proved retired copy as context while confirming and applying its active copy", () => {
+it.each(["first", "compact"] as const)("retains a proved retired copy as context while confirming and applying its active copy: %s", mode => {
   const f = roamingInput("first"), { source, target } = retiredWorktree(f);
-  const { inspection, plan, apply, manifest, output } = fixture("first", f);
+  const { inspection, plan, apply, manifest, output } = fixture(mode, f);
   expect(inspection.impacts.find(item => item.file === source)).toMatchObject({ status: "context", mustStayIntact: true });
   expect(inspection.verdicts.find(item => item.file === target)).toMatchObject({ candidate: true });
   const before = readFileSync(source), planned = plan();
@@ -1155,6 +1156,10 @@ it.each([
   const input = fixture("first", f, reason);
   if (problem === "unmatched") expect(input.inspection.verdicts.filter(v => v.root === "parent").every(v => v.reasons.length === 0)).toBe(true);
   expect(input.plan().code).not.toBe(0);
+  if (["different cuts", "unmatched", "role", "receipt", "gap", "undo"].includes(problem)) {
+    const compact = fixture("compact", f, reason);
+    expect(compact.plan().code).not.toBe(0);
+  }
 });
 
 it.each(["digest", "result"] as const)("rejects a hub %s inconsistent with the checkpoint", async problem => {
@@ -1174,13 +1179,22 @@ it.each(["digest", "result"] as const)("rejects a hub %s inconsistent with the c
   expect(input.plan().code).not.toBe(0);
 });
 
-it.each(["mixed", "mixed-runs"] as const)("holds only the root whose hub move record was pruned: %s", async mode => {
-  const f = await movedInput(mode), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const { inspection, plan } = fixture("first", f, undefined, 0, (_box, hub) => {
-    for (const table of ["roam_operations", "roam_operation_actions"]) {
-      const rows = hub.journal!.tables[table]!.rows;
-      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
+function pruneHubMove(hub: ReturnType<typeof collectOffline>, id: string) {
+  for (const table of ["roam_operations", "roam_operation_actions"]) {
+    const rows = hub.journal!.tables[table]!.rows;
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) {
+      rows.splice(i, 1);
+      const summary = hub.journal!.projection;
+      if (summary) (table === "roam_operations" ? summary.operations : summary.actions).total--;
     }
+  }
+}
+
+it.each([["mixed", "first"], ["mixed-runs", "first"], ["mixed", "compact"], ["mixed-runs", "compact"]] as const)(
+  "holds only the root whose hub move record was pruned: %s %s", async (mode, evidence) => {
+  const f = await movedInput(mode), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const { inspection, plan } = fixture(evidence, f, undefined, 0, (_box, hub) => {
+    pruneHubMove(hub, id);
   }, false, false, true);
   const affected = inspection.verdicts.filter(v => v.root === "parent");
   const other = inspection.verdicts.filter(v => v.root === "other");
@@ -1191,15 +1205,14 @@ it.each(["mixed", "mixed-runs"] as const)("holds only the root whose hub move re
   expect(plan().code).not.toBe(0);
 });
 
-it("does not isolate a pruned root when its live row names another owner", async () => {
+it.each(["first", "compact"] as const)("does not isolate a pruned root when its live row names another owner: %s", async evidence => {
   const f = await movedInput("mixed-runs"), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const { inspection } = fixture("first", f, undefined, 0, (_box, hub) => {
-    for (const table of ["roam_operations", "roam_operation_actions"]) {
-      const rows = hub.journal!.tables[table]!.rows;
-      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
-    }
+  const { inspection } = fixture(evidence, f, undefined, 0, (_box, hub) => {
+    pruneHubMove(hub, id);
     const inventory = hub.files.find(file => file.path === f.workFiles[0])!.inventory!;
-    inventory.tables.run_events!.rows[0].session_id = "other";
+    const events = inventory.tables.run_events!;
+    if (events.projection) events.projection.owners![0][1] = "other";
+    else events.rows[0].session_id = "other";
     const { digest: _digest, ...body } = inventory;
     inventory.digest = evidenceDigest(body);
   }, false, false, true);
@@ -1208,13 +1221,10 @@ it("does not isolate a pruned root when its live row names another owner", async
   expect(other.every(v => !v.candidate)).toBe(true);
 });
 
-it("holds the cohort when a pruned participant cannot identify its root", async () => {
+it.each(["first", "compact"] as const)("holds the cohort when a pruned participant cannot identify its root: %s", async evidence => {
   const f = await movedInput("mixed"), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const { inspection } = fixture("first", f, undefined, 0, (box, hub) => {
-    for (const table of ["roam_operations", "roam_operation_actions"]) {
-      const rows = hub.journal!.tables[table]!.rows;
-      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
-    }
+  const { inspection } = fixture(evidence, f, undefined, 0, (box, hub) => {
+    pruneHubMove(hub, id);
     box.journal!.tables.roam_operation_actions!.rows.find(row => row.operation_id === id && row.action === incomingMoveAction)!.result_json = '{"plan":null}';
   }, false, false, true);
   const other = inspection.verdicts.filter(v => v.root === "other");
@@ -2589,10 +2599,23 @@ it("refuses store commits when the cold journal changes during backup", () => {
 
 
 it.each(["returned", "undo-return"] as const)("replays %s move journals identically after projection", async mode => {
-  const f = await movedInput(mode), { parts } = fixture("first", f);
-  const full = parts.map(part => part.content);
-  const compact = full.map(part => ({ ...part, journal: collectOffline(part.sources,
-    { cohort: part.cohort, scratchRoot: f.control, format: 2 }).journal }));
+  const f = await movedInput(mode);
+  const replay = (input: ReturnType<typeof fixture>) => {
+    const planned = input.plan();
+    expect(planned.code, planned.err).toBe(0);
+    const files = confirmedFiles(confirmedManifest(input.manifest, input.output), "joined", planned.out, []);
+    const owners = input.inspection.verdicts.map(({ file, root, owner, candidate, unresolved }) => ({ file, root, owner, candidate, unresolved }));
+    const cuts = files.map(({ machine, roots, dispositions, childRoots }) => ({ machine, roots, dispositions, childRoots }));
+    return { digest: planned.out, owners, cuts };
+  };
+  const original = fixture("first", f), expected = replay(original);
+  const full = original.parts.map(part => part.content);
+  const projected = fixture("compact", f), actual = replay(projected);
+  const compact = projected.parts.map(part => part.content);
+  expect(actual.owners).toEqual(expected.owners);
+  expect(actual.cuts).toEqual(expected.cuts);
+  const applied = projected.apply(actual.digest);
+  expect(applied.code, applied.err).toBe(0);
   const ids = ["v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"];
   const pendingFor = (input: typeof full) => new Set(input.flatMap(part =>
     (part.journal?.tables.roam_operations?.rows ?? []).filter(row => row.result_json === null)
@@ -2689,7 +2712,7 @@ function compactInput() {
 
 it("upgrades compact evidence on two machines after a backups-only interruption and exports the home", () => {
   const { f } = compactInput();
-  const { parts, plan, apply, run, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, false, false, 2);
+  const { parts, plan, apply, run, manifest, output } = fixture("compact", f);
   expect(parts.map(part => part.content.version)).toEqual([2, 2]);
   expect(parts[0].content.journal!.projection).toMatchObject({ operations: { omittedComplete: 1 }, actions: { omitted: 1 } });
   const events = parts[0].content.files.find(file => file.path === f.workFiles[0])!.inventory!.tables.run_events!;
@@ -2717,11 +2740,25 @@ it("upgrades compact evidence on two machines after a backups-only interruption 
   const peer = run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", result.out, "--home-proof", proof);
   expect(peer.code, peer.err).toBe(0);
   expect(f.workFiles.map(path => readFileSync(path).readUInt32BE(60))).toEqual([15, 15]);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const directory = join(f.sources[0].globalRoot, "roam", "backups");
+  const backups = readdirSync(directory).filter(name => name.startsWith("worktree-") && name.endsWith(".db"));
+  expect(backups.length).toBeGreaterThan(0);
+  for (const name of backups) {
+    const backup = openDb(join(directory, name), { fileMustExist: true });
+    try {
+      backup.exec("UPDATE roam_meta SET capture_enabled=0");
+      expect(backup.prepare("UPDATE run_events SET payload='tampered' WHERE payload='ordinary'").run().changes).toBe(1);
+      backup.exec("UPDATE roam_meta SET capture_enabled=1");
+    } finally { backup.close(); }
+  }
+  expect(apply(result.out).code).not.toBe(0);
+  expect(run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", `${proof}.changed`).code).not.toBe(0);
 });
 
 it.each(["operation", "action", "event"])("rejects an omitted %s mutation after compact planning before any local writes", kind => {
   const { f, journal } = compactInput();
-  const { plan, apply, parts } = fixture("first", f, undefined, 2, undefined, false, false, false, false, 2);
+  const { plan, apply, parts } = fixture("compact", f);
   const result = plan();
   expect(result.code, result.err).toBe(0);
   const db = openDb(kind === "event" ? f.workFiles[0] : journal);
@@ -2735,5 +2772,21 @@ it.each(["operation", "action", "event"])("rejects an omitted %s mutation after 
   const before = parts.flatMap(part => part.content.files.map(file => [file.path, readFileSync(file.path)] as const));
   expect(apply(result.out).code).not.toBe(0);
   for (const [path, bytes] of before) expect(readFileSync(path).equals(bytes)).toBe(true);
+  for (const source of f.sources) expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
+});
+
+it("refuses a rehashed compact peer projection at its origin before backups", () => {
+  const f = roamingInput("first");
+  const { plan, run, apply, manifest, output } = fixture("compact", f, undefined, 2, box => {
+    const inventory = box.files.find(file => file.path === f.workFiles[1])!.inventory!;
+    inventory.tables.run_events!.projection!.allRowsSha256 = "f".repeat(64);
+    const { digest: _, ...body } = inventory;
+    inventory.digest = evidenceDigest(body);
+  });
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(run("preflight", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", planned.out).code).not.toBe(0);
+  expect(apply(planned.out).code).not.toBe(0);
   for (const source of f.sources) expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
 });

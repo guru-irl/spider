@@ -83,12 +83,9 @@ function assertAlreadyWal(file: { inventory: LegacyInventory }): void {
   } finally { closeSync(fd); }
 }
 
-// SLIM-JOIN: pass format to db-core's compact source/backup reader here.
-// Until that reader is joined, never compare a v1 inventory as if it were v2.
 function inspectOfflineLegacy(path: string, scope: Scope, options: Parameters<typeof inspectLegacyFile>[2], format: 1 | 2):
   ReturnType<typeof inspectLegacyFile> {
-  if (format === 2) throw new Error("Compact source reader is unavailable");
-  return inspectLegacyFile(path, scope, options);
+  return inspectLegacyFile(path, scope, { ...options, format, evidenceBudget: true });
 }
 
 /** Reinspect the complete local set before creating a backup or opening for writes. */
@@ -96,7 +93,6 @@ export function preflightConfirmedLocal(files: readonly CheckedFile[], manifestH
   const binding = confirmedLocalBinding(files, manifestHub);
   for (const file of files) {
     try {
-      // SLIM-JOIN: local preflight must re-read in the part's format.
       const current = inspectOfflineLegacy(file.inventory.file.path, file.inventory.scope,
         { nativeProject: file.inventory.nativeProject ?? undefined }, format);
       if (current.kind !== "present" || canonicalScopedJson(current.inventory) !== canonicalScopedJson(file.inventory)) {
@@ -147,7 +143,6 @@ export function prepareConfirmedBackups(files: readonly CheckedFile[], manifestH
     let path: string;
     try { path = backupBeforeMigration(source, file.inventory.scope, file.globalRoot, file.inventory.version); }
     finally { source.close(); }
-    // SLIM-JOIN: re-read the source in the part's format after backup.
     const current = inspectOfflineLegacy(file.inventory.file.path, file.inventory.scope,
       { nativeProject: file.inventory.nativeProject ?? undefined }, format);
     if (current.kind !== "present" || canonicalScopedJson(current.inventory) !== canonicalScopedJson(file.inventory)) {
@@ -159,7 +154,6 @@ export function prepareConfirmedBackups(files: readonly CheckedFile[], manifestH
 }
 
 function verifyPreparedBackup(file: CheckedFile, path: string, cutover?: string, format: 1 | 2 = 1): PreparedBackup {
-  // SLIM-JOIN: backup logical comparison needs the same compact projection.
   const backup = inspectOfflineLegacy(path, file.inventory.scope, undefined, format);
   if (backup.kind !== "present" || logicalInventory(backup.inventory) !== logicalInventory(file.inventory)) {
     throw new Error("Confirmed backup does not match the source");
@@ -245,7 +239,6 @@ function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 |
     if (name !== `${prefix}.db` && !(name.startsWith(`${prefix}-`) && name.endsWith(".db"))) continue;
     const path = join(directory, name);
     if (backupSha(path) !== sha) continue;
-    // SLIM-JOIN: retry and export must inspect the backup in the part's format.
     const backup = inspectOfflineLegacy(path, inventory.scope, undefined, format);
     if (backup.kind !== "present" || backup.inventory.file.sha256 !== sha ||
         logicalInventory(backup.inventory) !== logicalInventory(inventory)) continue;
@@ -406,7 +399,6 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
     // Lock retained sources as evidence, never as migration or backup targets.
     for (const copy of [...context].sort((a, b) => a.source.path < b.source.path ? -1 : 1)) {
       const inventory = copy.source.inventory!;
-      // SLIM-JOIN: inspect fenced retired sources in the cohort format.
       const observed = inspectOfflineLegacy(inventory.file.path, inventory.scope,
         { nativeProject: inventory.nativeProject ?? undefined }, format);
       if (observed.kind !== "present" || canonicalScopedJson(observed.inventory) !== canonicalScopedJson(inventory)) {
@@ -632,7 +624,6 @@ function preflightPlan(path: string, manifest: Manifest, cohort: string, confirm
     if (coldVersion(copy.target.path) !== 15) continue;
     const source = copy.source.inventory!, file = localFiles.find(item => item.inventory.file.path === copy.target.path);
     if (!file || !source.storeKey || !copy.source.cutoverDigest) throw new Error("Missing retired-copy recovery evidence");
-    // SLIM-JOIN: recovery must inspect the retained source in the part's format.
     const observed = inspectOfflineLegacy(source.file.path, source.scope, { nativeProject: source.nativeProject ?? undefined }, local.version);
     if (observed.kind !== "present" || canonicalScopedJson(observed.inventory) !== canonicalScopedJson(source) ||
         cutoverFileDigest(source.file.path, source.storeKey) !== copy.source.cutoverDigest) {

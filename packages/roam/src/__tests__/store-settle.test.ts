@@ -1,12 +1,13 @@
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import fs, { appendFileSync, chmodSync, copyFileSync, existsSync, linkSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import Database from "better-sqlite3";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { assertVisibleProcMounts, planSettle, productionHolders, runSettleCli, settleOne, settleStores } from "../store-settle";
+import { assertVisibleProcMounts, planSettle, productionHolders, runSettleCli, settleDigest, settleOne, settleStores } from "../store-settle";
 import { main } from "../cli";
 import { collectOffline } from "../ledger-upgrade-inventory";
 
@@ -24,8 +25,15 @@ function leftover(path: string): void {
     db.pragma('wal_checkpoint(TRUNCATE)');
     process.exit(0);
   `, path]);
+  for (const suffix of ["", "-wal", "-shm"]) chmodSync(`${path}${suffix}`, 0o600);
 }
 const noHolders = { holders: () => new Map<string, readonly number[]>() };
+
+it("loads the standalone source with native TypeScript stripping", () => {
+  const url = pathToFileURL(join(process.cwd(), "packages/roam/src/store-settle.ts")).href;
+  const output = execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", `const m = await import(${JSON.stringify(url)}); process.stdout.write(typeof m.runSettleCli);`], { encoding: "utf8" });
+  expect(output).toBe("function");
+});
 
 it("plans a cold empty WAL and SHM without opening the store", () => {
   const path = fixture(); leftover(path);
@@ -72,6 +80,17 @@ it("holds a store not owned by the current user", () => {
   const uid = process.getuid!();
   const spy = vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
   onTestFinished(() => spy.mockRestore());
+  expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "owner" }]);
+});
+
+it("holds an unowned main even when its sidecars are owned", () => {
+  const path = fixture(); leftover(path);
+  const original = fs.lstatSync.bind(fs);
+  const spy = vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    const stat = Reflect.apply(original, fs, [file, ...args]);
+    return String(file) === path ? Object.assign(Object.create(stat as object), { uid: process.getuid!() + 1 }) : stat;
+  }) as typeof fs.lstatSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
   expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "owner" }]);
 });
 
@@ -232,7 +251,7 @@ it("returns a canonical deploy artifact containing settled hashes and holds", ()
   appendFileSync(`${hot}-wal`, "pending");
   const hash = createHash("sha256").update(readFileSync(ready)).digest("hex");
   const entries = planSettle([hot, ready], noHolders);
-  expect(settleStores(entries, noHolders)).toEqual({ version: 1,
+  expect(settleStores(entries, noHolders)).toEqual({ version: 1, digest: settleDigest(entries), clean: [],
     settled: [{ path: ready, mainSha256: hash }], held: [{ path: hot, reason: "wal-nonempty" }] });
   expect(existsSync(`${ready}-shm`)).toBe(false);
   expect(existsSync(`${hot}-wal`)).toBe(true);
@@ -278,7 +297,7 @@ it("reports post-plan hold reasons in bounded path-free output", () => {
     return db;
   } };
   expect(runSettleCli(["--paths-file", input, "--out", join(root, "result.json"), "--confirm", digest], io, deps)).toBe(0);
-  expect(JSON.parse(output).results).toEqual({ settled: 0, held: 1, reasons: { "sidecars-remain": 1 } });
+  expect(JSON.parse(output).results).toEqual({ settled: 0, held: 1, clean: 0, reasons: { "sidecars-remain": 1 } });
   expect(Buffer.byteLength(output)).toBeLessThanOrEqual(2048);
   expect(output).not.toContain(path);
 });
@@ -340,6 +359,393 @@ it("allows the format-2 collector to retain a settled store", () => {
   const after = collect().files.find(file => file.path === path);
   expect(after).toMatchObject({ kind: "present" });
   expect(after?.errors ?? []).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: "sqlite-sidecar" })]));
+});
+
+function fakeProc(): string {
+  const root = dirname(fixture()), proc = join(root, "proc");
+  mkdirSync(proc); writeFileSync(join(proc, "mounts"), "proc /proc proc rw,relatime 0 0\n");
+  writeFileSync(join(proc, "locks"), "");
+  return proc;
+}
+function procProcess(proc: string, pid: number, uid: number): string {
+  const root = join(proc, String(pid)); mkdirSync(root); mkdirSync(join(root, "fd"));
+  writeFileSync(join(root, "status"), `Name:\tfixture\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+  return join(root, "fd");
+}
+function lockLine(path: string, pid: number): string {
+  const { dev, ino } = statSync(path, { bigint: true });
+  const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+  const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+  return `1: POSIX ADVISORY READ ${pid} ${major.toString(16)}:${minor.toString(16)}:${ino} 0 EOF\n`;
+}
+
+it("holds a foreign process lock by device and inode and records skipped uids", () => {
+  const path = fixture(); leftover(path);
+  for (const file of [path, `${path}-wal`, `${path}-shm`]) chmodSync(file, 0o600);
+  const proc = fakeProc(), foreignFd = procProcess(proc, 101, 60000); procProcess(proc, 102, 0);
+  const original = fs.readdirSync.bind(fs);
+  const spy = vi.spyOn(fs, "readdirSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file) === foreignFd) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return Reflect.apply(original, fs, [file, ...args]);
+  }) as typeof fs.readdirSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  writeFileSync(join(proc, "locks"), lockLine(`${path}-wal`, 101));
+  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "held:1" }]);
+  const root = dirname(path), input = join(root, "paths.txt"), output = join(root, "plan.json");
+  writeFileSync(input, `${path}\n`, { mode: 0o600 });
+  expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err() {} }, { holders })).toBe(0);
+  expect(JSON.parse(readFileSync(output, "utf8")).skippedUids).toEqual({ "0": 1, "60000": 1 });
+});
+
+it("scans same-uid descriptors and refuses an unreadable same-uid directory", () => {
+  const path = fixture(); leftover(path);
+  const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!());
+  symlinkSync(`${path}-shm`, join(fd, "4"));
+  expect(planSettle([path], { holders: paths => productionHolders(paths, { platform: "linux", procRoot: proc }) }))
+    .toEqual([{ path, kind: "hold", reason: "held:1" }]);
+  const original = fs.readdirSync.bind(fs);
+  const spy = vi.spyOn(fs, "readdirSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file) === fd) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return Reflect.apply(original, fs, [file, ...args]);
+  }) as typeof fs.readdirSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
+});
+
+it("scans a process whose effective UID matches the current user", () => {
+  const path = fixture(); leftover(path);
+  const proc = fakeProc(), fd = procProcess(proc, 111, 60000), uid = process.getuid!();
+  writeFileSync(join(proc, "111", "status"), `Name:\tfixture\nUid:\t60000\t${uid}\t${uid}\t${uid}\n`);
+  symlinkSync(`${path}-shm`, join(fd, "4"));
+  expect(planSettle([path], { holders: paths => productionHolders(paths, { platform: "linux", procRoot: proc }) }))
+    .toEqual([{ path, kind: "hold", reason: "held:1" }]);
+});
+
+it("refuses an unreadable lock list when foreign processes exist", () => {
+  const path = fixture(); leftover(path);
+  const proc = fakeProc(); procProcess(proc, 101, 60000); unlinkSync(join(proc, "locks"));
+  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
+});
+
+it("fails closed when a process status or descriptor cannot be read", () => {
+  const path = fixture(); leftover(path);
+  const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!());
+  symlinkSync(path, join(fd, "4")); symlinkSync(`${path}-wal`, join(fd, "5"));
+  const originalRead = fs.readFileSync.bind(fs), originalLink = fs.readlinkSync.bind(fs);
+  const statusSpy = vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (String(file) === join(proc, "111", "status")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return Reflect.apply(originalRead, fs, [file, ...args]);
+  }) as typeof fs.readFileSync);
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
+  statusSpy.mockRestore(); syncBuiltinESMExports();
+  const linkSpy = vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file) === join(fd, "4")) throw Object.assign(new Error("vanished"), { code: "ENOENT" });
+    if (String(file) === join(fd, "5")) throw Object.assign(new Error("denied"), { code: "EPERM" });
+    return Reflect.apply(originalLink, fs, [file, ...args]);
+  }) as typeof fs.readlinkSync);
+  syncBuiltinESMExports();
+  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
+  linkSpy.mockRestore(); syncBuiltinESMExports();
+  writeFileSync(join(proc, "locks"), "not a lock record\n");
+  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
+});
+
+it("holds insecure stores if foreign non-root processes were skipped", () => {
+  const path = fixture(); leftover(path);
+  chmodSync(path, 0o644);
+  const proc = fakeProc(); procProcess(proc, 101, 60000);
+  expect(planSettle([path], { holders: paths => productionHolders(paths, { platform: "linux", procRoot: proc }) }))
+    .toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
+});
+
+it("requires private main, sidecars and ancestors when skipping a foreign UID", () => {
+  const path = fixture(); leftover(path);
+  const proc = fakeProc(); procProcess(proc, 101, 60000);
+  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
+  expect(planSettle([path], { holders })[0].kind).toBe("settle");
+  for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+    chmodSync(file, 0o640);
+    expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
+    chmodSync(file, 0o600);
+  }
+  chmodSync(dirname(path), 0o770);
+  onTestFinished(() => chmodSync(dirname(path), 0o700));
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
+});
+
+it("rechecks foreign-user exclusion immediately before opening", () => {
+  const path = fixture(); leftover(path);
+  const root = dirname(path), ino = statSync(path).ino, original = fs.readSync.bind(fs);
+  const holders = () => Object.assign(new Map<string, readonly number[]>(), { requiresPrivate: true });
+  const entries = planSettle([path], { holders });
+  const spy = vi.spyOn(fs, "readSync").mockImplementation(((fd: number, ...args: unknown[]) => {
+    const count = Reflect.apply(original, fs, [fd, ...args]);
+    if (fs.fstatSync(fd).ino === ino) chmodSync(root, 0o777);
+    return count;
+  }) as typeof fs.readSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); chmodSync(root, 0o700); }); syncBuiltinESMExports();
+  expect(settleStores(entries, { holders, open: () => { throw new Error("must not open"); } }).held)
+    .toEqual([{ path, reason: "holder-unknown" }]);
+  expect(existsSync(`${path}-wal`)).toBe(true);
+});
+
+it("matches Linux locks with a high-bit major and minor device number", () => {
+  const path = fixture(); leftover(path);
+  const proc = fakeProc(); procProcess(proc, 101, 60000);
+  const wal = `${path}-wal`, original = fs.lstatSync.bind(fs);
+  const spy = vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    const stat = Reflect.apply(original, fs, [file, ...args]);
+    const options = args[0] as { bigint?: boolean } | undefined;
+    return String(file) === wal && options?.bigint ? Object.assign(Object.create(stat as object), { dev: 0x100023423456n, ino: 777n }) : stat;
+  }) as typeof fs.lstatSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  // Linux makedev(0x1234, 0x23456) is 0x100023423456.
+  writeFileSync(join(proc, "locks"), "1: POSIX ADVISORY READ 101 1234:23456:777 0 EOF\n");
+  expect(productionHolders([wal], { platform: "linux", procRoot: proc }).get(wal)).toEqual([101]);
+  writeFileSync(join(proc, "locks"), "1: POSIX ADVISORY READ 101 0234:23456:777 0 EOF\n");
+  expect(productionHolders([wal], { platform: "linux", procRoot: proc }).has(wal)).toBe(false);
+});
+
+it("distinguishes locks on each sidecar by both device and inode", () => {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const path = fixture(); leftover(path);
+    const proc = fakeProc(); procProcess(proc, 101, 60000);
+    const scan = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
+    const line = lockLine(`${path}${suffix}`, 101);
+    writeFileSync(join(proc, "locks"), line.replace(/([0-9a-f]+):([0-9a-f]+):(\d+)/, (_m, major, minor, ino) => `${major}:${(BigInt(`0x${minor}`) + 1n).toString(16)}:${ino}`));
+    expect(planSettle([path], { holders: scan })[0].kind).toBe("settle");
+    writeFileSync(join(proc, "locks"), line);
+    expect(planSettle([path], { holders: scan })).toEqual([{ path, kind: "hold", reason: "held:1" }]);
+  }
+});
+
+it("checks a sidecar's owner and link count independently of the main file", () => {
+  const path = fixture(); leftover(path);
+  const original = fs.lstatSync.bind(fs);
+  const spy = vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    const stat = Reflect.apply(original, fs, [file, ...args]);
+    return String(file) === `${path}-wal` ? Object.assign(Object.create(stat as object), { uid: process.getuid!() + 1 }) : stat;
+  }) as typeof fs.lstatSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "owner" }]);
+  spy.mockRestore(); syncBuiltinESMExports();
+  unlinkSync(`${path}-wal`); const unrelated = `${path}.unrelated`; writeFileSync(unrelated, ""); linkSync(unrelated, `${path}-wal`);
+  expect(statSync(path).nlink).toBe(1);
+  expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "multi-link" }]);
+});
+
+it("records foreign process counts for the macOS lsof plan", () => {
+  const path = fixture(); leftover(path);
+  const root = dirname(path), input = join(root, "paths.txt"), output = join(root, "plan.json");
+  writeFileSync(input, `${path}\n`, { mode: 0o600 });
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(((command: string) => command === "/bin/ps"
+    ? { status: 0, signal: null, stdout: `0\n60000\n60000\n${process.getuid!()}\n`, stderr: "" }
+    : { status: 1, signal: null, stdout: "", stderr: "" }) as typeof childProcess.spawnSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "darwin" });
+  expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err() {} }, { holders })).toBe(0);
+  expect(JSON.parse(readFileSync(output, "utf8")).skippedUids).toEqual({ "0": 1, "60000": 2 });
+});
+
+it("fails closed on lsof errors, stderr and unmapped fields", () => {
+  const path = fixture(); leftover(path);
+  const spy = vi.spyOn(childProcess, "spawnSync");
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  for (const result of [
+    { status: 1, signal: null, stdout: "", stderr: "denied" },
+    { status: 2, signal: null, stdout: "", stderr: "" },
+    { status: 0, signal: null, stdout: "p12\nf3\nn/unmapped\n", stderr: "" },
+  ]) {
+    spy.mockImplementation(((command: string) => command === "/bin/ps"
+      ? { status: 0, signal: null, stdout: `${process.getuid!()}\n`, stderr: "" }
+      : result) as typeof childProcess.spawnSync);
+    expect(() => productionHolders([path], { platform: "darwin" })).toThrow(/holder-scan-(failed|invalid)/);
+  }
+});
+
+it("holds case-variant SQLite sidecars before opening", () => {
+  for (const suffix of ["-WAL", "-sHm", "-JOURNAL", "-Mj-123"]) {
+    const path = fixture(); leftover(path);
+    unlinkSync(`${path}-wal`); unlinkSync(`${path}-shm`);
+    const variant = `${path}${suffix}`;
+    writeFileSync(variant, "foreign bytes");
+    expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "case-variant" }]);
+    expect(settleOne(path, { ...noHolders, open: () => { throw new Error("must not open"); } }))
+      .toEqual({ path, kind: "held-after", reason: "case-variant" });
+    expect(readFileSync(variant, "utf8")).toBe("foreign bytes");
+  }
+});
+
+it("reports a clean store separately from holds and binds the plan digest", () => {
+  const path = fixture(); leftover(path);
+  const entries = planSettle([path], noHolders), digest = settleDigest(entries);
+  unlinkSync(`${path}-wal`); unlinkSync(`${path}-shm`);
+  expect(settleStores(entries, noHolders)).toEqual({ version: 1, digest, settled: [], held: [], clean: [path] });
+});
+
+it("does not report a previously clean store as clean after sidecars appear", () => {
+  const path = fixture();
+  const db = new Database(path); db.exec("CREATE TABLE data (value INTEGER)"); db.close();
+  const entries = planSettle([path], noHolders);
+  expect(entries).toEqual([{ path, kind: "clean" }]);
+  writeFileSync(`${path}-wal`, "pending");
+  const result = settleStores(entries, { ...noHolders, open: () => { throw new Error("must not open"); } });
+  expect(result).toEqual({ version: 1, digest: settleDigest(entries), settled: [], clean: [], held: [{ path, reason: "wal-nonempty" }] });
+  expect(readFileSync(`${path}-wal`, "utf8")).toBe("pending");
+});
+
+it("keeps completed results in the outcome when a later store changes", () => {
+  const root = dirname(fixture()), first = join(root, "a.db"), second = join(root, "b.db");
+  leftover(first); leftover(second);
+  const entries = planSettle([first, second], noHolders), digest = settleDigest(entries);
+  let failure: any;
+  try { settleStores(entries, { ...noHolders, open(path) {
+    const db = new Database(path, { fileMustExist: true });
+    return { prepare: (sql: string) => db.prepare(sql), close() { db.close(); if (path === second) appendFileSync(path, "changed"); } };
+  } }); } catch (error) { failure = error; }
+  expect(failure?.message).toContain("main-changed");
+  expect(failure?.artifact).toMatchObject({ version: 1, digest, settled: [{ path: first }], held: [], clean: [], stopped: { path: second, code: "main-changed" } });
+  expect(existsSync(`${first}-wal`)).toBe(false);
+});
+
+it("holds an SQLite open error without losing other outcomes or exposing its message", () => {
+  const path = fixture(); leftover(path);
+  const entries = planSettle([path], noHolders), before = readFileSync(path);
+  const result = settleStores(entries, { ...noHolders, open: () => { throw new Error("secret detail"); } });
+  expect(result).toEqual({ version: 1, digest: settleDigest(entries), settled: [], clean: [], held: [{ path, reason: "open-failed" }] });
+  expect(JSON.stringify(result)).not.toContain("secret detail");
+  expect(readFileSync(path)).toEqual(before);
+  expect(existsSync(`${path}-wal`)).toBe(true);
+});
+
+it("writes confirmed outcomes with the plan and protects the output", () => {
+  const path = fixture(); leftover(path);
+  const root = dirname(path), input = join(root, "paths.txt"), preview = join(root, "preview.json"), output = join(root, "result.json");
+  writeFileSync(input, `${path}\n`, { mode: 0o600 });
+  const io = { out: (_text: string) => {}, err: (_text: string) => {} };
+  expect(runSettleCli(["--paths-file", input, "--out", preview], io, noHolders)).toBe(0);
+  const plan = JSON.parse(readFileSync(preview, "utf8"));
+  expect(runSettleCli(["--paths-file", input, "--out", output, "--confirm", plan.digest], io, noHolders)).toBe(0);
+  expect(JSON.parse(readFileSync(output, "utf8"))).toMatchObject({ plan: { digest: plan.digest }, results: { digest: plan.digest, settled: [{ path }], held: [], clean: [] } });
+  expect(statSync(output).mode & 0o777).toBe(0o600);
+  expect(runSettleCli(["--paths-file", input, "--out", output, "--confirm", plan.digest], io, noHolders)).toBe(1);
+});
+
+it("persists a partial result and bounded reason when a later store changes", () => {
+  const root = dirname(fixture()), first = join(root, "a.db"), second = join(root, "b.db");
+  leftover(first); leftover(second);
+  const input = join(root, "paths.txt"), preview = join(root, "preview.json"), output = join(root, "result.json");
+  writeFileSync(input, `${first}\n${second}\n`, { mode: 0o600 });
+  let error = ""; const io = { out() {}, err: (s: string) => { error += s; } };
+  expect(runSettleCli(["--paths-file", input, "--out", preview], io, noHolders)).toBe(0);
+  const { digest } = JSON.parse(readFileSync(preview, "utf8"));
+  const deps = { ...noHolders, open(path: string) {
+    const db = new Database(path, { fileMustExist: true });
+    return { prepare: (sql: string) => db.prepare(sql), close() { db.close(); if (path === second) appendFileSync(path, "changed"); } };
+  } };
+  expect(runSettleCli(["--paths-file", input, "--out", output, "--confirm", digest], io, deps)).toBe(1);
+  expect(JSON.parse(readFileSync(output, "utf8"))).toMatchObject({ plan: { digest }, results: { digest, settled: [{ path: first }], stopped: { path: second, code: "main-changed" } } });
+  expect(error).toContain("main-changed"); expect(error).not.toContain(root);
+  expect(statSync(output).mode & 0o777).toBe(0o600);
+});
+
+it("uses a bounded reason code even for invalid argument syntax", () => {
+  let error = "";
+  expect(runSettleCli(["--paths-file", "/private/path"], { out() {}, err(s) { error += s; } }, noHolders)).toBe(2);
+  expect(error).toBe("Invalid settle arguments: invalid-input.\n");
+  expect(error).not.toContain("/private/path");
+});
+
+it("refuses an existing confirmation output before any store is opened", () => {
+  const path = fixture(); leftover(path);
+  const root = dirname(path), input = join(root, "paths.txt"), output = join(root, "result.json");
+  writeFileSync(input, `${path}\n`, { mode: 0o600 }); writeFileSync(output, "keep", { mode: 0o600 });
+  let error = "";
+  const digest = settleDigest(planSettle([path], noHolders));
+  expect(runSettleCli(["--paths-file", input, "--out", output, "--confirm", digest], { out() {}, err(s) { error += s; } }, noHolders)).toBe(1);
+  expect(readFileSync(output, "utf8")).toBe("keep"); expect(existsSync(`${path}-wal`)).toBe(true);
+  expect(error).toBe("Settle refused: invalid-input.\n");
+});
+
+it("holds one store if a sidecar vanishes during the initial inspection", () => {
+  const root = dirname(fixture()), first = join(root, "a.db"), second = join(root, "b.db");
+  leftover(first); leftover(second);
+  const original = fs.lstatSync.bind(fs);
+  let vanished = false;
+  const spy = vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (!vanished && String(file) === `${second}-wal`) { vanished = true; return undefined; }
+    return Reflect.apply(original, fs, [file, ...args]);
+  }) as typeof fs.lstatSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  expect(planSettle([first, second], noHolders)).toEqual([
+    { path: first, kind: "settle" }, { path: second, kind: "hold", reason: "changed" },
+  ]);
+});
+
+it("rechecks each store after a chunk scan before opening it", () => {
+  const root = dirname(fixture()), first = join(root, "a.db"), second = join(root, "b.db");
+  leftover(first); leftover(second);
+  const entries = planSettle([first, second], noHolders), opened: string[] = [];
+  const result = settleStores(entries, { ...noHolders, open(path) {
+    opened.push(path);
+    if (path === first) appendFileSync(`${second}-wal`, "pending");
+    return new Database(path, { fileMustExist: true });
+  } });
+  expect(opened).toEqual([first]);
+  expect(result.held).toEqual([{ path: second, reason: "wal-nonempty" }]);
+  expect(readFileSync(`${second}-wal`, "utf8")).toBe("pending");
+});
+
+it("holds only a store whose holder appears after the chunk scan", () => {
+  const root = dirname(fixture()), first = join(root, "a.db"), second = join(root, "b.db");
+  leftover(first); leftover(second); unlinkSync(`${second}-shm`);
+  const entries = planSettle([first, second], noHolders), opened: string[] = [];
+  let other: Database.Database | undefined;
+  onTestFinished(() => { other?.close(); });
+  const result = settleStores(entries, { ...noHolders, open(path) {
+    opened.push(path);
+    if (path === first) {
+      other = new Database(second, { fileMustExist: true });
+      other.prepare("SELECT count(*) FROM sqlite_schema").get();
+    }
+    return new Database(path, { fileMustExist: true });
+  } });
+  expect(opened).toEqual([first]);
+  expect(result.settled.map(row => row.path)).toEqual([first]);
+  expect(result.held).toEqual([{ path: second, reason: "changed" }]);
+});
+
+it("preserves earlier chunks if a later holder scan fails", () => {
+  const root = dirname(fixture()), seed = join(root, "seed.db"); leftover(seed);
+  const paths = Array.from({ length: 51 }, (_, n) => join(root, `${String(n).padStart(3, "0")}.db`));
+  for (const path of paths) for (const suffix of ["", "-wal", "-shm"]) copyFileSync(`${seed}${suffix}`, `${path}${suffix}`);
+  const entries = planSettle(paths, noHolders); let scans = 0, failure: any;
+  try { settleStores(entries, { holders: () => { if (++scans === 2) throw new Error("holder-scan-failed"); return new Map(); } }); }
+  catch (error) { failure = error; }
+  expect(failure?.artifact).toMatchObject({ digest: settleDigest(entries), stopped: { path: paths[50], code: "holder-scan-failed" } });
+  expect(failure?.artifact.settled).toHaveLength(50);
+  expect(existsSync(`${paths[50]}-wal`)).toBe(true);
+});
+
+it("holds only a store whose sidecars appear during the scan", () => {
+  const root = dirname(fixture()), cold = join(root, "a.db"), changed = join(root, "b.db");
+  leftover(cold); leftover(changed); unlinkSync(`${changed}-wal`); unlinkSync(`${changed}-shm`);
+  expect(planSettle([cold, changed], { holders: () => { writeFileSync(`${changed}-wal`, ""); return new Map(); } })).toEqual([
+    { path: cold, kind: "settle" }, { path: changed, kind: "hold", reason: "changed" },
+  ]);
+});
+
+it("scans once per chunk of at most fifty stores during confirmation", () => {
+  const root = dirname(fixture()), seed = join(root, "seed.db"); leftover(seed);
+  const paths = Array.from({ length: 51 }, (_, n) => join(root, `${String(n).padStart(3, "0")}.db`));
+  for (const path of paths) for (const suffix of ["", "-wal", "-shm"]) copyFileSync(`${seed}${suffix}`, `${path}${suffix}`);
+  const entries = planSettle(paths, noHolders);
+  const scans: number[] = [];
+  const result = settleStores(entries, { holders: files => { scans.push(files.length); return new Map(); } });
+  expect(scans).toEqual([150, 3]);
+  expect(result.settled).toHaveLength(51);
 });
 
 it("settles cold sidecars with unchanged main bytes", () => {

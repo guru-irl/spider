@@ -2,7 +2,7 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import type { Check } from "./maintenance-jobs";
 export type { Check } from "./maintenance-jobs";
 import { constants } from "node:fs";
-import { link, lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, realpath, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { isMachineId } from "./machine-id";
@@ -104,16 +104,51 @@ export function pinnedRequest(run:FleetRun,action:Action):Request {
     ordinal:entry.ordinal,revision:entry.revision,intentAt:entry.intentAt,specSha256:run.specSha256,workerSha256:run.spec.runtimeSha256,
     input:{name:"spec.json",sha256:run.specSha256,bytes:Buffer.byteLength(canonicalJson(run.spec))}};
 }
+async function checkDir(path:string) {
+  const s = await lstat(path);
+  if (!s.isDirectory() || s.isSymbolicLink() || (process.getuid && s.uid !== process.getuid()) ||
+      (process.platform !== "win32" && (s.mode & 0o7777) !== 0o700) || await realpath(path) !== path) throw Error("unavailable");
+  return s;
+}
+async function recoverInstructions(run:FleetRun):Promise<FleetRun> {
+  const pending = run.targets.flatMap(t => {
+    const last = t.history.at(-1);
+    return last && (!last.result || last.result.kind === "observe") ? [last.intent.action] : [];
+  });
+  if (!pending.length) return run;
+  const dir = join(run.directory,"outbox"), prefix = ".instruction-";
+  await checkDir(run.directory);
+  const before = await checkDir(dir).catch(error => { if (error.code !== "ENOENT") throw error; });
+  if (!before) return run;
+  const names = (await readdir(dir)).filter(n => n.startsWith(prefix) && isMachineId(n.slice(prefix.length)));
+  if (!names.length) return run;
+  return withProcessLock(run.directory,"fleet-record",async () => {
+    const after = await checkDir(dir);
+    if (before.dev !== after.dev || before.ino !== after.ino) throw Error("unavailable");
+    for (const name of names) {
+      const temp = join(dir,name);
+      const st = await lstat(temp).catch(error => { if (error.code !== "ENOENT") throw error; });
+      if (!st || !st.isFile() || st.nlink !== 2 || (st.mode & 0o7777) !== 0o600 || (process.getuid && st.uid !== process.getuid())) continue;
+      for (const action of pending) {
+        const file = join(dir,`${action}.json`);
+        const published = await lstat(file).catch(error => { if (error.code !== "ENOENT") throw error; });
+        if (!published || published.dev !== st.dev || published.ino !== st.ino) continue;
+        await unlink(temp);
+        const final = await lstat(file);
+        if (final.nlink !== 1 || final.dev !== st.dev || final.ino !== st.ino) throw Error("unavailable");
+        const parent = await open(dir,constants.O_RDONLY | constants.O_NOFOLLOW);
+        try { await parent.sync(); } finally { await parent.close(); }
+        break;
+      }
+    }
+    return run;
+  });
+}
 // The exclusive hard link publishes a fully written file, not a partial instruction.
 async function publish(run: FleetRun, action: Action, ports:AdvancePorts, proofs:Preconditions): Promise<FleetRun> {
   let linkAttempted = false;
   try {
     const root = resolve(run.directory), dir = join(root, "outbox");
-    const checkDir = async (path: string) => {
-      const s = await lstat(path);
-      if (!s.isDirectory() || s.isSymbolicLink() || (process.getuid && s.uid !== process.getuid()) || (process.platform !== "win32" && (s.mode & 0o777) !== 0o700) || await realpath(path) !== path) throw new Error("unavailable");
-      return s;
-    };
     await checkDir(root);
     try {
       await mkdir(dir, { mode: 0o700 });
@@ -158,6 +193,7 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
     let run = await ports.openRun(input.directory);
     if (run.revision !== input.revision || run.specSha256 !== input.specSha256) throw new Error("revision-conflict");
     if (run.outcome !== "active" && run.outcome !== "blocked") return run;
+    await serialized(run.directory, () => recoverInstructions(run));
     let localRefusal:Reason|undefined;
     if (receipt !== undefined) {
       const s = selection(receipt);

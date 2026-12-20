@@ -1,6 +1,6 @@
 import { actionId, canonicalJson } from "../deploy-wire";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
@@ -316,4 +316,17 @@ for (const fault of ["clock reversal","nonce reuse","changed seal","v1 spec","fi
 test("rejects direction overrides in the pinned build", async ({onTestFinished}) => {
   const {dir} = await fixture(onTestFinished);
   await expect(openRun(dir,{...spec,build:"build\u20661"})).rejects.toThrow("record-invalid");
+});
+
+test("a writer recovers a linked seal before the first journal write", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  const seal = join(dir,"spec.json"), temp = join(dir,`.spec-${hub}`);
+  await writeFile(temp,canonicalJson(spec),{flag:"wx",mode:0o600});
+  await link(temp,seal);
+  await writeFile(join(dir,`.spec-${machine}`),"other",{flag:"wx",mode:0o600});
+  const run = await openRun(dir,spec);
+  expect(await openRun(dir)).toEqual(run);
+  expect((await lstat(seal)).nlink).toBe(1);
+  expect(await readdir(dir)).not.toContain(`.spec-${hub}`);
+  expect(await readFile(join(dir,`.spec-${machine}`),"utf8")).toBe("other");
 });

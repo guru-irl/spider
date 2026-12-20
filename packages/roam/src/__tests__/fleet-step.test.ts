@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished, test, expect, vi } from "vitest";
@@ -363,4 +363,18 @@ test.each(["expired proof","changed request"])("refuses publication under lock: 
   const run = await advance(f.read(),undefined,f.ports);
   expect(run.targets[0].history[0].result?.kind).toBe("unpublished");
   expect(readdirSync(outbox)).not.toContain(`${actions[0]}.json`);
+});
+
+test("resuming a linked instruction removes only its matching temporary without another grant", async () => {
+  const f = fixture();
+  const run = await advance(f.read(),undefined,f.ports);
+  const dir = join(f.directory,"outbox"), file = join(dir,`${actions[0]}.json`);
+  const bytes = readFileSync(file);
+  linkSync(file,join(dir,`.instruction-${targets[0]}`));
+  writeFileSync(join(dir,`.instruction-${targets[1]}`),"other",{flag:"wx",mode:0o600});
+  const resumed = await advance(run,undefined,f.ports);
+  expect(resumed.revision).toBe(run.revision);
+  expect(lstatSync(file).nlink).toBe(1);
+  expect(readFileSync(file)).toEqual(bytes);
+  expect(readFileSync(join(dir,`.instruction-${targets[1]}`),"utf8")).toBe("other");
 });

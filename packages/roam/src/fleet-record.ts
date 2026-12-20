@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, open, realpath, unlink } from "node:fs/promises";
+import { link, lstat, open, readdir, realpath, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
@@ -243,6 +243,22 @@ async function locked<T>(dir:string,work:()=>Promise<T>):Promise<T> {
     throw Error("unavailable");
   }
 }
+// A crash after link but before unlink leaves both private names for one seal.
+async function recoverSeal(dir:string):Promise<void> {
+  const file = join(dir,"spec.json");
+  const seal = await lstat(file).catch(error => { if (error.code !== "ENOENT") throw error; });
+  if (!seal || seal.nlink !== 2 || !seal.isFile() || (seal.mode & 0o7777) !== 0o600 ||
+      (process.getuid && seal.uid !== process.getuid())) return;
+  for (const name of await readdir(dir)) {
+    if (!name.startsWith(".spec-") || !isMachineId(name.slice(6))) continue;
+    const temp = join(dir,name), st = await lstat(temp);
+    if (st.dev !== seal.dev || st.ino !== seal.ino) continue;
+    await unlink(temp);
+    const parent = await open(dir, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { await parent.sync(); } finally { await parent.close(); }
+    return;
+  }
+}
 // The observer hashes these exact canonical bytes; never replace an existing seal.
 async function sealSpec(dir:string, spec:FleetSpec):Promise<void> {
   const bytes = Buffer.from(canonicalJson(spec));
@@ -297,6 +313,7 @@ export async function openRun(path:string,spec?:FleetSpec):Promise<FleetRun> {
   if (!validSpec(spec)) throw Error("record-invalid");
   const pinned = structuredClone(spec), specSha256 = hash(pinned);
   return locked(dir,async () => {
+    await recoverSeal(dir);
     const exists = await lstat(join(dir,"fleet.json")).catch(e => {if (e.code === "ENOENT") return null; throw e;});
     if (exists) {
       const {run} = await load(dir);

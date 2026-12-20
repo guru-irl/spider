@@ -518,7 +518,12 @@
       "packages/superpowers/src/__tests__/packaging.test.ts",
       "packages/superpowers/src/__tests__/skills-dir.test.ts",
       "packages/ui/src/__tests__/intro-header.test.ts",
-      "packages/ui/src/__tests__/runtime-boundary.test.ts"
+      "packages/ui/src/__tests__/runtime-boundary.test.ts",
+      "packages/roam/src/__tests__/deploy-action.test.ts",
+      "packages/roam/src/__tests__/deploy-release.test.ts",
+      "packages/roam/src/__tests__/deploy-roster.test.ts",
+      "packages/roam/src/__tests__/deploy-route.test.ts",
+      "packages/roam/src/__tests__/deploy-stage.test.ts"
     ],
     "reason": "Vite entry graphs provide source-to-output edges; listed runtime tests and helper importers consume those outputs."
   }

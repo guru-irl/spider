@@ -427,11 +427,11 @@ it("uses locks for an inaccessible same-uid descriptor directory and records the
 it("uses locks for an inaccessible same-uid descriptor without double-counting the process", () => {
   const path = fixture(); writeFileSync(path, "main", { mode: 0o600 }); writeFileSync(`${path}-shm`, "", { mode: 0o600 });
   const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!());
-  symlinkSync(path, join(fd, "4")); symlinkSync(`${path}-shm`, join(fd, "5"));
+  symlinkSync(path, join(fd, "4")); symlinkSync(`${path}-shm`, join(fd, "5")); symlinkSync(path, join(fd, "6"));
   writeFileSync(join(proc, "locks"), lockLine(`${path}-shm`, 111));
   const original = fs.readlinkSync.bind(fs);
   const spy = vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
-    if (String(file) === join(fd, "5")) throw Object.assign(new Error("private path"), { code: "EPERM" });
+    if ([join(fd, "5"), join(fd, "6")].includes(String(file))) throw Object.assign(new Error("private path"), { code: "EPERM" });
     return Reflect.apply(original, fs, [file, ...args]);
   }) as typeof fs.readlinkSync);
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
@@ -440,6 +440,20 @@ it("uses locks for an inaccessible same-uid descriptor without double-counting t
   writeFileSync(input, `${path}\n`, { mode: 0o600 });
   expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err() {} }, { holders })).toBe(0);
   expect(JSON.parse(readFileSync(output, "utf8"))).toMatchObject({ entries: [{ path, kind: "hold", reason: "held:1" }], fallbackProcesses: 1 });
+});
+
+it("does not hide unexpected descriptor errors after a permission failure", () => {
+  const path = fixture(); writeFileSync(path, "main", { mode: 0o600 }); writeFileSync(`${path}-shm`, "", { mode: 0o600 });
+  const proc = fakeProc(), fd = procProcess(proc, 111, process.getuid!());
+  symlinkSync(path, join(fd, "4")); symlinkSync(path, join(fd, "5"));
+  const original = fs.readlinkSync.bind(fs);
+  const spy = vi.spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file) === join(fd, "4")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    if (String(file) === join(fd, "5")) throw Object.assign(new Error("io"), { code: "EIO" });
+    return Reflect.apply(original, fs, [file, ...args]);
+  }) as typeof fs.readlinkSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed:EIO");
 });
 
 it("ignores vanished descriptor entries and process directories", () => {
@@ -577,7 +591,7 @@ it("rechecks foreign-user exclusion immediately before opening", () => {
   const entries = planSettle([path], { holders });
   const spy = vi.spyOn(fs, "readSync").mockImplementation(((fd: number, ...args: unknown[]) => {
     const count = Reflect.apply(original, fs, [fd, ...args]);
-    if (fs.fstatSync(fd).ino === ino) chmodSync(path, 0o644);
+    if (fs.fstatSync(fd).ino === ino) chmodSync(`${path}-shm`, 0o644);
     return count;
   }) as typeof fs.readSync);
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
@@ -671,6 +685,20 @@ it("holds a sidecar resolved through a normalization alias", () => {
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
   expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "sidecar-alias" }]);
   expect(readFileSync(alias, "utf8")).toBe("pending");
+});
+
+it("reports remaining sidecars if a normalization alias appears on close", () => {
+  const path = join(dirname(fixture()), "caf\u00e9.db"); leftover(path);
+  const alias = `${path.normalize("NFD")}-wal`, exact = `${path}-wal`;
+  const original = fs.lstatSync.bind(fs);
+  const spy = vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
+    Reflect.apply(original, fs, [String(file) === exact && existsSync(alias) ? alias : file, ...args])) as typeof fs.lstatSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  expect(settleOne(path, { ...noHolders, open(file) {
+    const db = new Database(file, { fileMustExist: true });
+    return { prepare: (sql: string) => db.prepare(sql), close() { db.close(); writeFileSync(alias, "new"); } };
+  } })).toEqual({ path, kind: "held-after", reason: "sidecars-remain" });
+  expect(readFileSync(alias, "utf8")).toBe("new");
 });
 
 it.skipIf(process.platform !== "darwin")("holds an NFD WAL for an NFC store on a normalizing filesystem", ({ skip }) => {

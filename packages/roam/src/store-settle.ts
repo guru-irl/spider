@@ -2,14 +2,13 @@ import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readlinkSync, readSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, relative } from "node:path";
-import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 
 const MAIN_CHANGED = "main-changed: concurrent writer or unexpected write; run stopped";
 
-export type HoldReason = "wal-nonempty" | "hot-journal" | `held:${number}` | "not-regular" | "owner" | "symlink" | "multi-link" | "case-variant" | "holder-unknown" | "changed";
+export type HoldReason = "wal-nonempty" | "hot-journal" | `held:${number}` | "not-regular" | "owner" | "symlink" | "multi-link" | "case-variant" | "sidecar-alias" | "holder-unknown" | "changed";
 export type SettleEntry = { path: string; kind: "clean" } | { path: string; kind: "settle" } | { path: string; kind: "hold"; reason: HoldReason };
-type HolderScan = Map<string, readonly number[]> & { skippedUids?: Record<string, number>; requiresPrivate?: boolean };
+type HolderScan = Map<string, readonly number[]> & { skippedUids?: Record<string, number>; fallbackProcesses?: number; requiresPrivate?: boolean };
 export type SettleDeps = { holders(paths: readonly string[]): HolderScan; open?: (path: string) => { prepare(sql: string): { get(): unknown }; close(): void } };
 export type AfterHoldReason = HoldReason | "already-clean" | "sidecars-remain" | "open-failed";
 export type SettleResult = { path: string; kind: "settled"; mainSha256: string } | { path: string; kind: "held-after"; reason: AfterHoldReason };
@@ -88,7 +87,7 @@ export function assertVisibleProcMounts(mounts: string): void {
 export function productionHolders(paths: readonly string[], options: { platform?: NodeJS.Platform; procRoot?: string } = {}): HolderScan {
   const files = [...new Set(paths)], wanted = new Set(files);
   const skippedUids: Record<string, number> = {};
-  let requiresPrivate = false;
+  let requiresPrivate = false, fallbackProcesses = 0;
   if (!files.length) return new Map();
   const found = new Map<string, Set<number>>();
   const add = (path: string, pid: number) => {
@@ -105,11 +104,12 @@ export function productionHolders(paths: readonly string[], options: { platform?
       const text = line.trim();
       if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) throw new Error("holder-scan-invalid");
       const other = Number(text);
-      if (other !== uid) skippedUids[other] = (skippedUids[other] ?? 0) + 1;
+      if (other !== uid) {
+        skippedUids[other] = (skippedUids[other] ?? 0) + 1;
+        if (other >= 501) requiresPrivate = true;
+      }
     }
-    // lsof is scoped to this UID. Root is trusted; a new foreign user could
-    // appear after ps, so require private paths even if none was listed.
-    requiresPrivate = true;
+    // lsof is scoped to this UID; system accounts and root are trusted.
     for (let i = 0; i < files.length; i += 200) {
       const chunk = files.slice(i, i + 200), requested = new Set(chunk);
       const output = spawnSync("/usr/sbin/lsof", ["-a", "-u", String(uid), "-F", "pn", "--", ...chunk], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
@@ -131,34 +131,62 @@ export function productionHolders(paths: readonly string[], options: { platform?
     }
   } else if ((options.platform ?? process.platform) === "linux") {
     const proc = options.procRoot ?? "/proc";
-    const vanished = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
+    const errno = (error: unknown) => (error as NodeJS.ErrnoException | null)?.code ?? "";
+    const vanished = (error: unknown) => ["ENOENT", "ESRCH"].includes(errno(error));
+    const denied = (error: unknown) => ["EACCES", "EPERM"].includes(errno(error));
+    const failed = (error: unknown): Error => {
+      const code = errno(error);
+      return new Error(`holder-scan-failed:${/^[A-Z][A-Z0-9]{0,15}$/.test(code) ? code : "UNKNOWN"}`);
+    };
     let mounts: string, names: string[], locks: string;
     try { mounts = readFileSync(join(proc, "mounts"), "utf8"); names = readdirSync(proc); }
     catch { throw new Error("holder-scan-failed"); }
     assertVisibleProcMounts(mounts);
     for (const name of names) {
       if (!/^[1-9][0-9]*$/.test(name)) continue;
-      let status: string;
+      let stat: string, status: string;
+      try { stat = readFileSync(join(proc, name, "stat"), "utf8"); }
+      catch (error) {
+        if (vanished(error)) continue;
+        if (denied(error)) { fallbackProcesses++; continue; }
+        throw failed(error);
+      }
+      const state = /^\d+ \([\s\S]*\) ([A-Za-z]) /.exec(stat)?.[1];
+      if (!state) throw new Error("holder-scan-failed");
+      if (state === "Z" || state === "X" || state === "x") continue;
       try { status = readFileSync(join(proc, name, "status"), "utf8"); }
-      catch (error) { if (vanished(error)) continue; throw new Error("holder-scan-failed"); }
+      catch (error) {
+        if (vanished(error)) continue;
+        if (denied(error)) { fallbackProcesses++; continue; }
+        throw failed(error);
+      }
       const match = /^Uid:[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]*$/m.exec(status);
       if (!match || !process.getuid) throw new Error("holder-scan-failed");
       const uids = match.slice(1).map(Number), uid = uids[0];
       if (uids.some(value => !Number.isSafeInteger(value))) throw new Error("holder-scan-failed");
       if (!uids.includes(process.getuid())) {
         skippedUids[uid] = (skippedUids[uid] ?? 0) + 1;
-        // Root is trusted. Other users are excluded only by private permissions.
-        if (uids.some(value => value !== 0)) requiresPrivate = true;
+        fallbackProcesses++;
         continue;
       }
       const dir = join(proc, name, "fd");
       let descriptors: string[];
-      try { descriptors = readdirSync(dir); } catch (error) { if (vanished(error)) continue; throw new Error("holder-scan-failed"); }
+      try { descriptors = readdirSync(dir); } catch (error) {
+        if (vanished(error)) continue;
+        if (denied(error)) { fallbackProcesses++; continue; }
+        throw failed(error);
+      }
+      let usedFallback = false;
       for (const descriptor of descriptors) {
         let target: string;
-        try { target = readlinkSync(join(dir, descriptor)); } catch (error) { if (vanished(error)) continue; throw new Error("holder-scan-failed"); }
+        try { target = readlinkSync(join(dir, descriptor)); } catch (error) {
+          if (vanished(error)) continue;
+          if (denied(error)) { usedFallback = true; continue; }
+          throw failed(error);
+        }
         if (wanted.has(target)) add(target, Number(name));
       }
+      if (usedFallback) fallbackProcesses++;
     }
     try { locks = readFileSync(join(proc, "locks"), "utf8"); }
     catch { throw new Error("holder-scan-failed"); }
@@ -184,10 +212,16 @@ export function productionHolders(paths: readonly string[], options: { platform?
       for (const file of inodes.get(key) ?? []) add(file, pid);
     }
   } else throw new Error("holder-scan-unsupported");
-  return Object.assign(new Map([...found].map(([path, pids]) => [path, [...pids].sort((a, b) => a - b)])), { skippedUids, requiresPrivate });
+  return Object.assign(new Map([...found].map(([path, pids]) => [path, [...pids].sort((a, b) => a - b)])), { skippedUids, fallbackProcesses, requiresPrivate });
 }
 
 type Candidate = { entry: SettleEntry; files: string[] };
+
+function hasSidecarAlias(path: string, names: readonly string[]): boolean {
+  const name = basename(path);
+  return ["-wal", "-shm", "-journal"].some(suffix =>
+    !names.includes(`${name}${suffix}`) && lstatSync(`${path}${suffix}`, { throwIfNoEntry: false }) !== undefined);
+}
 
 function inspect(path: string): Candidate {
   if (!isAbsolute(path) || normalize(path) !== path || /[\0-\x1f\x7f]/.test(path)) throw new Error("invalid-path");
@@ -208,6 +242,7 @@ function inspect(path: string): Candidate {
   };
   if (names.some(n => sidecarFolded(n) && !sidecarName(n))) return hold("case-variant");
   if (!names.includes(name)) return hold("not-regular");
+  if (hasSidecarAlias(path, names)) return hold("sidecar-alias");
   const sidecars = names.filter(sidecarName).sort().map(n => join(dirname(path), n));
   const main = lstatSync(path, { throwIfNoEntry: false });
   if (!main) return hold("not-regular");
@@ -302,7 +337,7 @@ function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: Settle
   if (before.sha256 !== after.sha256 || before.size !== after.size || before.dev !== after.dev || before.ino !== after.ino) throw new Error(MAIN_CHANGED);
   if (failed) return { path, kind: "held-after", reason: "open-failed" };
   const names = readdirSync(dirname(path)), name = basename(path);
-  if (names.some(n => {
+  if (hasSidecarAlias(path, names) || names.some(n => {
     const lower = n.toLowerCase(), base = name.toLowerCase();
     return lower === `${base}-wal` || lower === `${base}-shm` || lower === `${base}-journal` || lower.startsWith(`${base}-mj`);
   })) {
@@ -313,22 +348,11 @@ function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: Settle
 
 function privateFromOtherUsers(files: readonly string[]): boolean {
   try {
-    if (files.some(file => (lstatSync(file).mode & 0o777) !== 0o600)) return false;
-    const home = realpathSync(homedir());
-    let dir = dirname(files[0]);
-    const rel = relative(home, dir);
-    if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return false;
-    for (;;) {
-      if ((lstatSync(dir).mode & 0o022) !== 0) return false;
-      if (dir === home) return true;
-      const parent = dirname(dir);
-      if (parent === dir) return false;
-      dir = parent;
-    }
+    return files.every(file => (lstatSync(file).mode & 0o777) === 0o600);
   } catch { return false; }
 }
 
-type PlanEvidence = { entries: SettleEntry[]; skippedUids: Record<string, number>; requiresPrivate: boolean; files: Map<string, readonly string[]> };
+type PlanEvidence = { entries: SettleEntry[]; skippedUids: Record<string, number>; fallbackProcesses: number; requiresPrivate: boolean; files: Map<string, readonly string[]> };
 
 function planWithEvidence(paths: string[], deps: SettleDeps): PlanEvidence {
   checkPathSet(paths);
@@ -358,7 +382,7 @@ function planWithEvidence(paths: string[], deps: SettleDeps): PlanEvidence {
     scannedFiles.set(entry.path, current.files);
     return current.entry;
   });
-  return { entries, skippedUids: holders.skippedUids ?? {}, requiresPrivate: holders.requiresPrivate ?? false, files: scannedFiles };
+  return { entries, skippedUids: holders.skippedUids ?? {}, fallbackProcesses: holders.fallbackProcesses ?? 0, requiresPrivate: holders.requiresPrivate ?? false, files: scannedFiles };
 }
 
 export function planSettle(paths: string[], deps: SettleDeps): SettleEntry[] {
@@ -479,8 +503,8 @@ export function runSettleCli(args: readonly string[], io: { out(text: string): v
   try {
     const paths = readPaths(input);
     if (paths.some(path => output === path || output === `${path}-wal` || output === `${path}-shm` || output === `${path}-journal` || output.startsWith(`${path}-mj`))) throw new Error("invalid-output");
-    const { entries, skippedUids } = planWithEvidence(paths, deps), digest = settleDigest(entries);
-    const plan = { version: 1, digest, entries, skippedUids };
+    const { entries, skippedUids, fallbackProcesses } = planWithEvidence(paths, deps), digest = settleDigest(entries);
+    const plan = { version: 1, digest, entries, skippedUids, fallbackProcesses };
     let result: SettleArtifact | undefined, stopped: SettleStopped | undefined;
     writePlan(output, () => {
       if (confirm === undefined) return plan;
@@ -501,7 +525,9 @@ export function runSettleCli(args: readonly string[], io: { out(text: string): v
     return 0;
   } catch (error) {
     const code = error instanceof SettleStopped ? error.artifact.stopped!.code : reasonCode(error);
-    io.err(code === "main-changed" ? `Settle failed: ${MAIN_CHANGED}.\n` : `Settle refused: ${code}.\n`);
+    const cause = error instanceof SettleStopped ? error.cause : error;
+    const detail = cause instanceof Error && /^holder-scan-failed:[A-Z][A-Z0-9]{0,15}$/.test(cause.message) ? cause.message : code;
+    io.err(code === "main-changed" ? `Settle failed: ${MAIN_CHANGED}.\n` : `Settle refused: ${detail}.\n`);
     return 1;
   }
 }

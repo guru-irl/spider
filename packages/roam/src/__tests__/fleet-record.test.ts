@@ -261,3 +261,21 @@ test("unknown replies remain observable, never become a known abort", async ({on
   await expect(transition(dir,run.revision,{...effect,kind:"abort",digest,reason:"busy",affected:[]})).rejects.toThrow();
   expect((await openRun(dir)).next).toEqual(["observe"]);
 });
+
+for (const step of ["pause","stop"] as const) test(`hub waits for recovery after a failed ${step}`, async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  let run = await openRun(dir,{...spec,hub,machines:[machine,hub],settings:{[machine]:digest,[hub]:digest}});
+  for (const phase of ["preflight","stage"] as const) for (const site of [machine,hub]) run = await succeed(run,site,phase);
+  if (step === "stop") run = await succeed(run,machine,"pause");
+  const effect = planned(run,machine,step);
+  const reason = step === "pause" ? "busy" : "explicit-failure";
+  run = await transition(dir,run.revision,{...effect,kind:"intent"});
+  run = await transition(dir,run.revision,{...effect,kind:"failed",reason});
+  await expect(succeed(run,hub,"pause")).rejects.toThrow("transition-invalid");
+  run = await transition(dir,run.revision,{...effect,kind:"abort",reason,affected:[],digest});
+  await expect(succeed(run,hub,"pause")).rejects.toThrow("transition-invalid");
+  for (const phase of ["resume","health","finish"] as const) run = await succeed(run,machine,phase);
+  for (const phase of ["pause","stop","install","verify","resume","health","restart","adoption","finish"] as const) run = await succeed(run,hub,phase);
+  const outcome = step === "pause" ? "cancelled" : "restored";
+  expect((await closeRun(run,outcome)).outcome).toBe(outcome);
+});

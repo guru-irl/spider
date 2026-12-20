@@ -121,6 +121,12 @@ function progress(spec:FleetSpec,t:TargetState):Unit|Exclude<TargetState["next"]
   }
   return plan[position] ?? (!t.abort ? "done" : t.abort.reason === "busy" ? "cancelled":"restored");
 }
+function accounted(site:TargetState):boolean {
+  if (site.next !== "hold") return ["done","cancelled","restored"].includes(site.next);
+  const last = site.history.at(-1);
+  // A failed pause or stop still needs an abort and restoration before the hub can pause.
+  return !!site.abort || last?.result?.kind !== "failed" || (last.intent.step !== "pause" && last.intent.step !== "stop");
+}
 export function eligible(spec:FleetSpec,targets:readonly TargetState[],t:TargetState):Unit|undefined {
   const unit = progress(spec,t);
   if (typeof unit === "string" || unit.step !== t.next) return;
@@ -128,7 +134,7 @@ export function eligible(spec:FleetSpec,targets:readonly TargetState[],t:TargetS
   if (unit.step !== "preflight" && !allPassed("preflight")) return;
   if (unit.step !== "preflight" && unit.step !== "stage") {
     if (!allPassed("stage")) return;
-    if (t.target === spec.hub && targets.some(site => site !== t && !["done","hold","cancelled","restored"].includes(site.next))) return;
+    if (t.target === spec.hub && targets.some(site => site !== t && !accounted(site))) return;
   }
   return unit;
 }
@@ -150,7 +156,7 @@ function apply(state:Stored,targets:Target[],row:Row,revision:number):void {
   } else {
     if (!last || !matches(last.intent,e)) throw Error("receipt-conflict");
     if (e.kind === "abort") {
-      if (t.abort || (t.target !== state.spec.hub && targets.some(site => site.target === state.spec.hub && site.history.some(entry => entry.intent.step === "pause"))) ||
+      if (t.abort ||
         (e.step !== "pause" && e.step !== "stop") || (e.reason === "busy" && e.step !== "pause") ||
         (last.result?.kind !== "success" && last.result?.kind !== "failed") ||
         (last.result.kind === "failed" && last.result.reason !== e.reason) ||

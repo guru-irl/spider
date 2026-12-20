@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { ledgerFixture } from '../fixtures/roam-deploy-ledger.js';
-import { HarnessError } from '../harness/environment.js';
+import { assertFixtureRefusal, ledgerFixture } from '../fixtures/roam-deploy-ledger.js';
 import { registerScenarios, storyId, type ScenarioDefinition } from '../harness/scenario.js';
 import type { Suite } from '../harness/suite.js';
 
 async function trialHold(suite: Suite): Promise<void> {
-  const fixture = await ledgerFixture(suite);
-  try {
-    // An A24 snapshot cannot prove cold plans, delivery, selection or restoration.
-    throw new HarnessError('missing-adapter', 'independent trial and restoration observations are not joined');
-  } finally { await fixture.close(); }
+  const refusal = await assertFixtureRefusal(() => ledgerFixture(suite));
+  // Refusal is not evidence that the packed trial or restoration completed.
+  throw refusal;
 }
 
 export const scenarios: readonly ScenarioDefinition[] = [

@@ -4,9 +4,10 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { expect, it, onTestFinished } from 'vitest';
-import { verifyFleetV14 } from '../fixtures/roam-deploy-ledger.js';
-import { scratchRoot } from '../harness/environment.js';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { assertFixtureRefusal, ledgerFixture, verifyFleetV14 } from '../fixtures/roam-deploy-ledger.js';
+import { HarnessError, scratchRoot } from '../harness/environment.js';
+import type { Suite } from '../harness/suite.js';
 
 const revision = '1234567890abcdef1234567890abcdef12345678';
 const files = [
@@ -36,6 +37,31 @@ async function seed(root: string) {
   await writeFile(join(root, 'manifest.json'), manifest, { flag: 'wx', mode: 0o600 });
   return sha(manifest);
 }
+
+it('holds the fixture when required fleet inputs are missing', async () => {
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  vi.stubEnv('SPIDER_HERDR_E2E_FLEET_V14_MANIFEST_SHA256', '');
+  const refusal = await assertFixtureRefusal(() => ledgerFixture({} as Suite));
+  expect(refusal).toBeInstanceOf(HarnessError);
+  expect(refusal.code).toBe('missing-prerequisite');
+});
+
+it('recognizes the unjoined adapter as a refusal', async () => {
+  const refusal = new HarnessError('missing-adapter', 'fixture unavailable');
+  await expect(assertFixtureRefusal(async () => { throw refusal; })).resolves.toBe(refusal);
+});
+
+it('closes a fixture that unexpectedly starts instead of reporting a hold', async () => {
+  let closed = false;
+  const start = async () => ({ close: async () => { closed = true; } });
+  await expect(assertFixtureRefusal(start)).rejects.toThrow('unexpectedly started');
+  expect(closed).toBe(true);
+});
+
+it('does not classify unrelated errors as a fixture refusal', async () => {
+  const failure = new Error('unrelated failure');
+  await expect(assertFixtureRefusal(async () => { throw failure; })).rejects.toBe(failure);
+});
 
 it('missing fleet archive fails rather than skips', async () => {
   const root = await directory();

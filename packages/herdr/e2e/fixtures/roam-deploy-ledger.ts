@@ -63,6 +63,17 @@ export async function verifyFleetV14(directory: string, revision: string, manife
   }
 }
 
+export async function assertFixtureRefusal(start: () => Promise<{ close(): Promise<void> }>): Promise<HarnessError> {
+  let fixture: { close(): Promise<void> };
+  try { fixture = await start(); }
+  catch (error) {
+    if (error instanceof HarnessError && (error.code === 'missing-prerequisite' || error.code === 'missing-adapter')) return error;
+    throw error;
+  }
+  await fixture.close();
+  throw new Error('unjoined trial fixture unexpectedly started');
+}
+
 /** A24 currently selects a different legacy package and cannot accept this fleet pin. */
 export async function ledgerFixture(_suite: Suite): Promise<DeployFixture> {
   let revision: unknown;

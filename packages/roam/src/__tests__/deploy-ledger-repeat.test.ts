@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import type { MachineId } from "@spider/db-core/roam/types";
-import type { FleetRun } from "../fleet-record";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import type { PlanScope } from "../deploy-cut-approval";
+import { workerPins, type FleetRun } from "../fleet-record";
+import { fixtureBuild } from "./deploy-fakes";
 import { canonicalJson, strictFleetJson, type Artifact } from "../deploy-wire";
 import { createRepeatLedger, createRepeatProviders, type Driver, type LedgerPlan, type RepeatPorts, type Unit, type MigrationRequest } from "../deploy-ledger-repeat";
 import { createCutDecision, fileCutDecisionPorts, encodePlanAnswer, parseCutRequest, type CutBinding, type CutDecisionPorts } from "../deploy-cut-decision";
@@ -13,11 +16,20 @@ import { createApprovePlan } from "../../../host/src/roam/deploy-cut-screen";
 const digest = (c: string) => c.repeat(64);
 const artifact = (name: string, c: string): Artifact => ({ name, sha256: digest(c), bytes: 42 });
 const sites: MachineId[] = Array.from({length: 8}, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`);
+const runId = "00000000-0000-4000-8000-000000000099";
+const backupRef = (site:MachineId,generation:"a"|"b") => ({
+  artifact:artifact(`backup-${generation}.json`,generation === "a" ? "d" : "e"),
+  from:{run:runId,action:createHash("sha256").update(`${site}-${generation}`).digest("hex"),slot:"act"},
+});
+const scope:PlanScope = {cohort:sites,limits:Object.fromEntries(sites.map(site=>[site,{partBytes:1024,planBytes:1024}])),
+  backups:Object.fromEntries(sites.map(site=>[site,{a:backupRef(site,"a"),b:backupRef(site,"b")}]))};
 const plan: LedgerPlan = {
-  cohort: "ledger-00000000-0000-4000-8000-000000000099", manifest: artifact("manifest.json", "a"), plan: artifact("plan.json", "b"),
+  cohort: `ledger-${runId}`, manifest: artifact("manifest.json", "a"), plan: artifact("plan.json", "b"),
   confirm: digest("c"), parts: sites.map((_, i) => artifact(`part-${i}.json`, i.toString(16))), release: digest("e"), limit: 1024,
+  scopeSha256:createHash("sha256").update(canonicalScopedJson(scope)).digest("hex"),
+  backups:Object.fromEntries(sites.map(site=>[site,{a:scope.backups[site].a.artifact.sha256,b:scope.backups[site].b.artifact.sha256}])),
 };
-const units: Unit[] = [{ id: "base", machine: sites[0], pass: "base", files: ["global"], requires: [], exports: [] }];
+const units: Unit[] = [{ id: "base", machine: sites[0], pass: "base", files: ["global"], requires: [], proofs: [], exports: [] }];
 const pin = artifact("summary.json", "f");
 
 function fixture(drift = false) {
@@ -27,8 +39,9 @@ function fixture(drift = false) {
     directory: "/synthetic", revision: 3, deadline: 9000, lastAt: 1000, specSha256: digest("1"),
     targets: [], next: [], outcome: "active", sleepMs: 0, unknownMs: 0,
     spec: {version: 2, run: "00000000-0000-4000-8000-000000000099", hub: sites[0], readyAt: 1,
-      archiveSha256: digest("2"), releaseSha256: digest("e"), schema: 15, runtime: "node", runtimeSha256: digest("3"),
-      build: "test", drainBudgetMs: 120000, machines: sites, homes: [], rosterSha256: digest("4"), scopeSha256: digest("5"),
+      archiveSha256: digest("2"), releaseSha256: digest("e"), schema: 15, runtime: "node",
+      ...workerPins("00000000-0000-4000-8000-000000000099", Object.fromEntries(sites.map(site => [site, digest("3")]))),
+      build: fixtureBuild, drainBudgetMs: 120000, machines: sites, homes: [], rosterSha256: digest("4"), scopeSha256: digest("5"),
       authoritySha256: digest("6"), settings: Object.fromEntries(sites.map(s => [s, digest("7")]))},
   };
   const cut: Driver["cut"] = {id: "ledger-v15", mode: "apply", attempt: "attempt", approval: digest("8"), scope: digest("5"),
@@ -40,7 +53,7 @@ function fixture(drift = false) {
     async check() { events.push("check"); },
   };
   const ports: RepeatPorts = {
-    async baseline() { return {plan, units, parts: sites.map((machine, i) => ({machine, artifact: plan.parts[i]}))}; },
+    async baseline() { return {plan, scope, units, parts: sites.map((machine, i) => ({machine, artifact: plan.parts[i]}))}; },
     async distributed(_d,site) {events.push(`distributed:${site}`);},
     async sealed(_d, site) {events.push(`sealed:${site}`);},
     async input(_d, _site, _kind) { return pin; },
@@ -48,7 +61,6 @@ function fixture(drift = false) {
     async part(_d, machine) { return plan.parts[sites.indexOf(machine)]; },
     async repeatedPlan() { return drift ? {...plan, manifest: artifact("manifest.json", "f")} : plan; },
     async preflight(_d, machine) { return {machine, partDigest: plan.parts[sites.indexOf(machine)].sha256, planDigest: plan.confirm, releaseDigest: plan.release}; },
-    comparePlans() {},
   };
   return {d, ports, events, state};
 }
@@ -82,7 +94,7 @@ describe("sealed Ledger repeat", () => {
   it("does not distribute a cut pinned to a different fleet release", async () => {
     const f = fixture();
     f.d.cut.release = digest("f");
-    f.ports.baseline = async () => ({plan:{...plan,release:digest("f")},units,parts:sites.map((machine,i) => ({machine,artifact:plan.parts[i]}))});
+    f.ports.baseline = async () => ({plan:{...plan,release:digest("f")},scope,units,parts:sites.map((machine,i) => ({machine,artifact:plan.parts[i]}))});
     await expect(createRepeatLedger(f.ports).distributeLedger(f.d,pin)).rejects.toThrow();
     expect(f.events.some(x => x.startsWith("db:"))).toBe(false);
   });
@@ -134,7 +146,8 @@ describe("sealed Ledger repeat", () => {
   it("rejects changed plan fields and cross-site preflight receipts", async () => {
     const changes: Partial<LedgerPlan>[] = [
       {manifest:artifact("manifest.json","f")}, {plan:artifact("plan.json","f")}, {confirm:digest("f")},
-      {release:digest("f")}, {limit:1023}, {cohort:"other"},
+      {release:digest("f")}, {limit:1023}, {cohort:"other"}, {scopeSha256:digest("f")},
+      {backups:{...plan.backups,[sites[0]]:{...plan.backups[sites[0]],a:digest("f")}}},
       {parts:plan.parts.map((a,i) => i === 3 ? artifact("part-3.json","f") : a)},
     ];
     for (const change of changes) {
@@ -156,7 +169,7 @@ describe("sealed Ledger repeat", () => {
   it("duplicate part substitution blocks a missing first-plan part", async () => {
     const f = fixture();
     const distinct = {...plan, parts: plan.parts.map((a,i) => i === 1 ? artifact("part-1.json", "1") : a)};
-    f.ports.baseline = async () => ({plan:distinct,units,parts:sites.map(machine => ({machine,artifact:distinct.parts[0]}))});
+    f.ports.baseline = async () => ({plan:distinct,scope,units,parts:sites.map(machine => ({machine,artifact:distinct.parts[0]}))});
     await expect(createRepeatLedger(f.ports).repeatLedger(f.d,pin)).rejects.toThrow("invalid-baseline");
     expect(f.events.some(x => x.startsWith("db:"))).toBe(false);
     expect(f.state.firstApply).toBeNull();

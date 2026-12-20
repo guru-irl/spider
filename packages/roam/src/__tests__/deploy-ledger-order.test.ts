@@ -49,6 +49,7 @@ it("same-host repo waits for home export", () => {
   expect(order.map(unit => unit.pass)).toEqual(["base", "repo"]);
   expect(order[1].requires).toContain(order[0].id);
   expect(order[0].exports).toHaveLength(1);
+  expect(order[1].proofs).toEqual(order[0].exports);
 });
 
 it("missing repo todo evidence cannot be treated as an empty repo", () => {

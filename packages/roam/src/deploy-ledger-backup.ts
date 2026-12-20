@@ -1,17 +1,18 @@
+import type { At, Cold } from './deploy-migration';
+export type { Cold } from './deploy-migration';
+import type { Inventory } from './deploy-ledger-sources';
+export type { Inventory } from './deploy-ledger-sources';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statfsSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import Database from "better-sqlite3";
 import type { Digest } from "./fleet-record";
-import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
-import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
-import { parseSourceList, type SourceList } from "./ledger-upgrade-inventory";
+import { requireMigrationQuiet } from "./deploy-roster";
+import { requireMigrationRestarters, type InhibitionJournal } from "./deploy-inhibit";
+import { parseSourceList } from "./ledger-upgrade-inventory";
 import { assertNotPlantable } from "./preflight-launch";
-import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage } from "./deploy-wire";
+import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site } from "./deploy-wire";
 
-type At = Stage["manifest"]["from"];
-export type Inventory = { sources: SourceList; stores: readonly string[]; state: readonly string[]; replyBytes: number; digest: Digest };
-export type Cold = (site: Site, at: At) => Promise<{ census: CensusResult; restarters: RestarterCheck }>;
 // This synthetic port requires an immutable pin and must not recreate a lost pin.
 // Production needs separate hub-initiated publication and readback actions.
 export type BackupPorts = { cold: Cold; pin(site: Site, generation: "A" | "B", digest: Digest): Promise<Digest> };

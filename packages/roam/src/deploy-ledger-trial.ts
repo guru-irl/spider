@@ -1,25 +1,15 @@
+import type { At, Pin, Cut, Driver } from './deploy-migration';
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { MachineId } from '@spider/db-core/roam/types';
 import type { InhibitionJournal as Ref } from './deploy-inhibit';
 import type { Approval } from './deploy-release';
-import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Session, type Site, type Stage } from './deploy-wire';
+import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Session, type Site } from './deploy-wire';
 import { privateBytes, privateDirectory, publishEvidence } from './fleet-observe';
-import type { Digest, FleetRun } from './fleet-record';
+import type { Digest } from './fleet-record';
 import { isMachineId } from './machine-id';
-
-// Structural ports until the migration journal and launcher are joined.
-type At = Stage['manifest']['from'];
-type Pin = {machine:MachineId; ref:Ref};
-type Cut = {id:'ledger-v15'; mode:'trial'|'apply'; attempt:string; approval:Digest; scope:Digest; release:Digest;
-  old:Readonly<Record<MachineId,Digest>>; helper:Digest; policy:Digest; window:{start:number;end:number}; environment:'isolated'|'live'};
-type DbVerb = 'db:inventory'|'db:backup-a'|'db:sync'|'db:streams'|'db:backup-b'|'db:collect'|'db:plan'|'db:distribute'|
-  'db:repeat'|'db:preflight'|'db:apply'|'db:export'|'db:proof'|'db:committed';
-type Driver = {run:FleetRun; cut:Cut; sites:readonly MachineId[];
-  effect(target:MachineId,verb:DbVerb,input:Artifact,ordinal:number):Promise<Artifact>;
-  read(target:MachineId,ref:Artifact):Promise<Buffer>;
-  transfer(from:MachineId,to:MachineId,ref:Artifact):Promise<Artifact>; check():Promise<void>};
+import { parseCutContext, parseScopeDocument, type RetainedCut, type TrialEvidence } from './deploy-cut-approval';
 
 export type RestorePorts = {
   // Settle and revoke under the driver lock. Unknown actions must not return.
@@ -313,10 +303,13 @@ export async function restoreTrial(d:Driver,plan:Artifact|null,roster:readonly S
   return publish(d,{version:1,cut,from:states[0].prior.at,plan,restored});
 }
 
+// The driver supplies records reopened through B00d's authenticated cut reader.
+export type TrialScopeBindings = () => Promise<{trial:RetainedCut;apply:RetainedCut}>;
+
 // An apply claim must pin an explicit terminal producer. Never scan old runs
 // for a matching filename or let a caller supply a receipt path.
-export async function requireTrial(root:string,approval:Approval,cut:Cut):Promise<Artifact> {
-  check(cut.mode==='apply'); approved(approval,cut);
+export async function readTrialEvidence(root:string,approval:Approval,cut:Cut,bindings?:TrialScopeBindings):Promise<TrialEvidence> {
+  check(typeof bindings === 'function' && cut.mode==='apply'); approved(approval,cut);
   const site = hubSite(root,approval.hub);
   const selector = join(root,'roam/deploy/cuts',`${cut.attempt}.trial.json`);
   const claim = parse(privateBytes(selector,limit)) as {ref:Ref;scope:Record<string,unknown>;requested:Record<string,unknown>};
@@ -330,14 +323,24 @@ export async function requireTrial(root:string,approval:Approval,cut:Cut):Promis
   const previous = trial.cut;
   check(trial.version===1 && trial.plan && previous.attempt!==cut.attempt && previous.window.end<=cut.window.start);
   equal(previous,{...cut,mode:'trial',scope:previous.scope,attempt:previous.attempt,approval:previous.approval,window:previous.window});
-  check(hash(encode(scope))===previous.scope && hash(encode(requested))===cut.scope && digest(scope.command));
-  const {window:trialWindow,...before} = scope;
-  const {window:applyWindow,...after} = requested;
+  const trialScope = parseScopeDocument(scope), applyScope = parseScopeDocument(requested);
+  check(hash(encode(trialScope))===previous.scope && hash(encode(applyScope))===cut.scope);
+  const {window:trialWindow,...before} = trialScope;
+  const {window:applyWindow,...after} = applyScope;
   equal(trialWindow,previous.window); equal(applyWindow,cut.window); equal(before,after);
+  const records = await bindings();
+  check(records && records.trial && records.apply && records.trial.archive===approval.archiveSha256 && records.apply.archive===approval.archiveSha256);
+  equal(records.trial.cut,previous); equal(records.apply.cut,cut);
+  equal(records.trial.scope,trialScope); equal(records.apply.scope,applyScope);
+  equal(parseCutContext(records.trial.context),parseCutContext(records.apply.context));
   const original = {...approval,attempt:previous.attempt};
   approved(original,previous);
   validateReceipt(trial,original);
-  return ref.artifact;
+  return {...records.trial,receipt:ref};
+}
+
+export async function requireTrial(root:string,approval:Approval,cut:Cut,bindings?:TrialScopeBindings):Promise<Artifact> {
+  return (await readTrialEvidence(root,approval,cut,bindings)).receipt.artifact;
 }
 
 function stable(r:Receipt) {

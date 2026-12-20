@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { privateBytes } from "./fleet-observe";
-import { canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
+import { canonicalJson, strictFleetJson, type Request, type Site } from "./deploy-wire";
+import type { LegacyPublication } from "./deploy-ledger-publication";
 import { isMachineId } from "./machine-id";
 import { parseApproval } from "./deploy-release";
 import { assertNotPlantable } from "./preflight-launch";
@@ -64,7 +65,7 @@ export function publishedMarkerPath(site: Site): string {
   if (!canonicalPath(site.root) || !isMachineId(site.machine)) return bad();
   return join(site.root, "roam/deploy", `published-${site.machine.slice(0, 8)}.json`);
 }
-function shimBundle(site: Site): string {
+function shimBytes(site: Site): Buffer {
   const path = join(site.agentDir, "extensions/spider.ts"), parent = directory(dirname(path));
   try { assertNotPlantable([{ path: dirname(path), kind: "node-dir" }]); } catch { return bad(); }
   const before = lstatSync(path, { bigint: true });
@@ -81,7 +82,10 @@ function shimBundle(site: Site): string {
         before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
         named.dev !== before.dev || named.ino !== before.ino || named.nlink !== 1n || parent.dev !== parentAfter.dev || parent.ino !== parentAfter.ino) return bad();
   } finally { closeSync(fd); }
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes), lines = text.split("\n");
+  return bytes;
+}
+function shimBundle(site: Site): string {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(shimBytes(site)), lines = text.split("\n");
   const rows = lines.filter(line => line.startsWith("  const bundle = "));
   if (lines[0] !== "// spider STABLE shim, generated from scripts/extension-shim.mjs." || rows.length !== 1 || !rows[0].endsWith(";")) return bad();
   const raw = rows[0].slice("  const bundle = ".length, -1), bundle = strictFleetJson(Buffer.from(raw));
@@ -179,8 +183,51 @@ export async function readPublishedRecord(site:Site):Promise<{sha:string;manifes
   return {...first,bytes};
 }
 
+type PublishedRecord = { sha: string; manifestSha256: string; path: string };
+
 /** Resolve only a complete, read-only record bound to the active platform path. */
-export async function publishedRecord(site: Site): Promise<{ sha: string; manifestSha256: string; path: string }> {
+export async function publishedRecord(site: Site): Promise<PublishedRecord> {
+  return resolvePublishedRecord(site,(s,pkg) => {if (shimBundle(s) !== join(pkg,"dist/extension.js")) bad();});
+}
+
+export type PublicationRecordBinding = {packageDir:string;archiveSha256:string;manifestSha256:string};
+
+/** Read back a box pointer and its record against the authenticated install binding. */
+export async function publishedBoxRecord(site:Site,run:string,expected:PublicationRecordBinding):Promise<PublishedRecord> {
+  const boundSite = structuredClone(site), {packageDir,archiveSha256,manifestSha256} = expected;
+  if (boundSite.role !== "box" || !uuid(run) || !canonicalPath(packageDir) || !digest(archiveSha256) || !digest(manifestSha256)) return bad();
+  const pointer = () => strictFleetJson(privateBytes(join(boundSite.root,"roam/active-release.json"),16384));
+  if (pointer() !== packageDir) return bad();
+  const first = await publishedRecord(boundSite);
+  if (first.sha !== archiveSha256 || first.manifestSha256 !== manifestSha256 || pointer() !== packageDir || parseRecord(recordBytes(first.path)).run !== run) return bad();
+  const second = await publishedRecord(boundSite);
+  if (pointer() !== packageDir || canonicalJson(first) !== canonicalJson(second) || parseRecord(recordBytes(second.path)).run !== run) return bad();
+  return first;
+}
+
+/** Readback only: the publication port must authenticate the saved apply cut and B08 pin. */
+export async function publishedInertRecord(site:Site,q:Request,publication:LegacyPublication,
+  expected:PublicationRecordBinding):Promise<PublishedRecord> {
+  const boundSite = structuredClone(site), request = structuredClone(q), {packageDir,archiveSha256,manifestSha256} = expected;
+  const bound = canonicalJson({site:boundSite,q:request});
+  if (boundSite.role !== "hub" || !uuid(request.run) || request.target !== boundSite.machine || request.role !== "act" || request.step !== "install" ||
+      request.verb !== "install" || !canonicalPath(packageDir) || !digest(archiveSha256) || !digest(manifestSha256)) return bad();
+  const pin = await publication.inert(boundSite,request);
+  if (canonicalJson({site:boundSite,q:request}) !== bound || !pin || !Buffer.isBuffer(pin.bytes) || !pin.bytes.length ||
+      pin.bytes.length > 1024 * 1024 || !digest(pin.sha256) || hash(pin.bytes) !== pin.sha256) return bad();
+  const bytes = Buffer.from(pin.bytes), pinSha = pin.sha256, successor = canonicalJson(pin.successor);
+  const verify = (s:Site,pkg:string) => {if (pkg !== packageDir || !shimBytes(s).equals(bytes)) bad();};
+  const first = await resolvePublishedRecord(boundSite,verify);
+  if (first.sha !== archiveSha256 || first.manifestSha256 !== manifestSha256 || parseRecord(recordBytes(first.path)).run !== request.run) return bad();
+  const fresh = await publication.inert(boundSite,request);
+  if (canonicalJson({site:boundSite,q:request}) !== bound || !fresh || !Buffer.isBuffer(fresh.bytes) || !fresh.bytes.equals(bytes) ||
+      fresh.sha256 !== pinSha || canonicalJson(fresh.successor) !== successor) return bad();
+  const second = await resolvePublishedRecord(boundSite,verify);
+  if (canonicalJson(first) !== canonicalJson(second) || parseRecord(recordBytes(second.path)).run !== request.run) return bad();
+  return first;
+}
+
+async function resolvePublishedRecord(site: Site, verifyHub:(site:Site,pkg:string)=>void): Promise<PublishedRecord> {
   if (!canonicalPath(site.root) || !canonicalPath(site.agentDir) || !isMachineId(site.machine) ||
       site.runDir !== join(site.root, "roam/deploy/runs") || !(site.role === "hub" || site.role === "box")) return bad();
   directory(site.root);
@@ -198,7 +245,7 @@ export async function publishedRecord(site: Site): Promise<{ sha: string; manife
         marker.version !== 1 || marker.machine !== site.machine || !canonicalPath(marker.packageDir) || !digest(marker.archiveSha256) ||
         !digest(marker.manifestSha256) || !digest(marker.recordSha256) || !bytes.equals(Buffer.from(canonicalJson(marker)))) return bad();
     directory(marker.packageDir);
-    if (shimBundle(site) !== join(marker.packageDir, "dist/extension.js")) return bad();
+    verifyHub(site,marker.packageDir);
     expectedSha = marker.archiveSha256; expectedManifest = marker.manifestSha256; expectedRecord = marker.recordSha256;
     path = join(marker.packageDir, ".spider-deploy/published.json");
   }

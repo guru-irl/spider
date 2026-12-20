@@ -1,21 +1,20 @@
+import type { At, Ref, Pin } from './deploy-migration';
+import type { Inventory } from './deploy-ledger-sources';
 import { createHash } from 'node:crypto';
 import type { MachineId } from '@spider/db-core/roam/types';
-import { requireMigrationRestarters, type InhibitionJournal, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
+import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
 import type { ProcessSnapshot } from './deploy-processes';
 import type { Release } from './deploy-release';
 import { requireMigrationQuiet, type CensusResult } from './deploy-roster';
-import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Provider, type Request, type Roster, type Session, type Site, type Stage } from './deploy-wire';
+import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Provider, type Request, type Roster, type Session, type Site } from './deploy-wire';
 import { privateBytes, publishEvidence } from './fleet-observe';
 import type { Digest, FleetRun } from './fleet-record';
-import type { SourceList } from './ledger-upgrade-inventory';
+
 import type { LocalIO } from './relocate/local';
 import type { SessionProcessTree } from './relocate/local-process';
 
-type At = Stage['manifest']['from'];
-type Ref = InhibitionJournal;
-type Pin = { machine: MachineId; ref: Ref };
 type PauseInputs = { roster: Ref; external: Ref; writers: Ref; proof: Ref; stage: Ref; pauseAction: string };
-type Inventory = { sources: SourceList; stores: readonly string[]; state: readonly string[]; replyBytes: number; digest: Digest };
+
 type Identity = { uid: number; boot: string; birth: string; executable: Digest; path?: string };
 type Descriptor = { path: string; dev: bigint; ino: bigint; deleted: boolean };
 type WriterPin = Identity & { pid: number; role: 'owner' | 'broker' | 'excluded' | 'service' };

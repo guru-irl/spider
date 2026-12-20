@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import nodeUrl from "node:url";
@@ -16,8 +16,11 @@ import { collectOffline, type SourceList } from "../ledger-upgrade-inventory";
 import { openJournal } from "../journal";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, runLedgerUpgradeCli } from "../ledger-upgrade";
-import { createLocal, type LedgerPlan, type LocalCut, type LocalPorts, type Unit } from "../deploy-ledger-local";
-import type { Artifact, Site } from "../deploy-wire";
+import { createLocal, createOrderedLocal, type LedgerPlan, type LocalCut, type LocalPorts, type Unit } from "../deploy-ledger-local";
+import { orderLedger } from "../deploy-ledger-order";
+import { bindLocalWritePorts, createApplyProviders, type WritePorts } from "../deploy-ledger-apply";
+import type { Cut } from "../deploy-migration";
+import { canonicalJson, type Artifact, type Request, type Site } from "../deploy-wire";
 
 const runId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -25,6 +28,7 @@ const ref = (name:string, bytes:string):Artifact => ({name,sha256:digest(bytes),
 const archivedScript = nodeUrl.fileURLToPath(new URL("../../../db-core/src/__tests__/fixtures/ledger-v14-process.mjs",import.meta.url));
 type ArchiveFile = {mode:string;scope:string;machineId:string;file:string;version:number};
 let seeds:ArchiveFile[] = [], seedRoot = "";
+const repoSeeds = new Map<string,string>(), seedHashes = new Map<string,string>();
 
 beforeAll(() => {
   seedRoot = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!,"local-seeds-"));
@@ -34,8 +38,28 @@ beforeAll(() => {
   expect(child.status,child.stderr).toBe(0);
   seeds = JSON.parse(child.stdout) as ArchiveFile[];
   expect(seeds).toHaveLength(10);
+  for (const {machineId} of seeds.filter(row => row.scope === "global")) {
+    const replica = legacyReplica("repo",machineId,() => {}), file = join(seedRoot,`${machineId}.db`);
+    try {
+      replica.db.exec(`UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1;
+        CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER);
+        INSERT INTO todos VALUES (7,'parent',7,'${"c".repeat(32)}','Repo original',0,10,NULL);
+        INSERT INTO todos VALUES (8,'parent',8,'${"d".repeat(32)}','Repo done',1,11,12)`);
+      replica.db.close();
+      copyFileSync(join(replica.root,"store.db"),file);
+    } finally { replica.close(); }
+    repoSeeds.set(machineId,file);
+  }
+  for (const file of [...seeds.map(seed => seed.file),...repoSeeds.values()]) {
+    chmodSync(file,0o400);
+    seedHashes.set(file,digest(readFileSync(file)));
+  }
 });
-afterAll(() => { if (seedRoot) rmSync(seedRoot,{recursive:true,force:true}); });
+afterAll(() => {
+  try { for (const [file,hash] of seedHashes) expect(digest(readFileSync(file))).toBe(hash); }
+  finally { if (seedRoot) rmSync(seedRoot,{recursive:true,force:true}); }
+});
 
 // The historical process creates immutable exchange bytes once. Each case copies
 // them into its own roots and constructs its own catalog, journal and transcript.
@@ -56,14 +80,15 @@ function sourceFixture() {
     mkdirSync(globalRoot,{recursive:true}); mkdirSync(projectDir,{recursive:true});
     const globalFile = join(globalRoot,"spider.db"), workFile = join(projectDir,"project.db"), repoFile = join(projectDir,"repo.db");
     copyFileSync(sourceFile("global"),globalFile); copyFileSync(sourceFile("first"),workFile);
+    chmodSync(globalFile,0o600); chmodSync(workFile,0o600);
     const roam = join(globalRoot,"roam"); mkdirSync(roam,{recursive:true});
     writeFileSync(join(roam,"machine.json"),JSON.stringify({machineId:machine}),{mode:0o600});
     writeFileSync(join(roam,"config.json"),JSON.stringify({enabled:true,role:machine === HUB ? "hub" : "box",
       machineId:machine,hubMachineId:HUB,peers:[],coreUnit:"fixture"}),{mode:0o600});
     openJournal(join(roam,"journal.db"));
-    const repo = legacyReplica("repo",machine);
-    repo.db.prepare("UPDATE roam_meta SET store_key=NULL").run(); repo.db.close();
-    renameSync(join(repo.root,"store.db"),repoFile);
+    const repo = repoSeeds.get(machine);
+    if (!repo) throw new Error("Missing repository seed");
+    copyFileSync(repo,repoFile); chmodSync(repoFile,0o600);
     const global = openDb(globalFile,{fileMustExist:true});
     try {
       global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,NULL,?,1,1)")
@@ -83,18 +108,7 @@ function sourceFixture() {
 
 function fixture() {
   const f = sourceFixture(), root = f.sources[0].globalRoot, repoPath = f.sources[0].repos[0].path;
-  for (const source of f.sources.slice(0, 2)) {
-    chmodSync(join(source.globalRoot, "roam"), 0o700);
-    const db = openDb(source.repos[0].path, {fileMustExist:true});
-    try {
-      db.exec(`UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1;
-        CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
-        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER);
-        INSERT INTO todos VALUES (7,'parent',7,'${"c".repeat(32)}','Repo original',0,10,NULL);
-        INSERT INTO todos VALUES (8,'parent',8,'${"d".repeat(32)}','Repo done',1,11,12)`);
-    } finally { db.close(); }
-  }
-  for (const source of f.sources.slice(2)) chmodSync(join(source.globalRoot,"roam"), 0o700);
+  for (const source of f.sources) chmodSync(join(source.globalRoot,"roam"), 0o700);
   const pkg = join(f.control,"package"), entries = join(pkg,"dist","roam");
   mkdirSync(entries,{recursive:true});
   writeFileSync(join(pkg,"package.json"),JSON.stringify({name:"@guru-irl/spider",version:"1.2.3"}));
@@ -123,17 +137,18 @@ function fixture() {
   expect(planned.code,planned.err).toBe(0);
   const manifest = confirmedManifest(manifestPath,planPath), planBytes = readFileSync(planPath,"utf8");
   const ledger:LedgerPlan = {cohort,manifest:ref("bundle.json",readFileSync(manifestPath,"utf8")),plan:ref("plan.json",planBytes),
-    confirm:planned.out,parts:[],release:manifest.evidence!.plan.releaseDigest,limit:65536};
+    confirm:planned.out,parts:[],release:manifest.evidence!.plan.releaseDigest,limit:65536,scopeSha256:digest(Buffer.from("scope")),backups:{}};
   expect(evidenceDigest(manifest.evidence!.plan)).toBe(planned.out);
   const allFiles = confirmedFiles(manifest,cohort,planned.out,[]);
   const files = allFiles.filter(file => file.machine === HUB);
+  const ordered = orderLedger(manifest,planned.out), repoProofs = ordered.filter(unit => unit.machine === HUB && unit.pass === "repo").flatMap(unit => unit.proofs);
   const units:Unit[] = ["base","repo"].map(pass => ({id:pass,machine:HUB,pass:pass as "base"|"repo",
     files:files.filter(file => pass === "repo" ? file.inventory.scope === "repo" : file.inventory.scope !== "repo")
-      .map(file => file.inventory.file.path),requires:pass === "repo" ? ["base"] : [],exports:pass === "base" ? ["home"] : []}));
+      .map(file => file.inventory.file.path),requires:pass === "repo" ? ["base"] : [],proofs:pass === "repo" ? repoProofs : [],exports:pass === "base" ? repoProofs : []}));
   const remoteUnits:Unit[] = [...new Set(allFiles.filter(file => file.machine !== HUB).map(file => file.machine))].flatMap((machine,index) =>
     (["base","repo"] as const).map(pass => ({id:`remote-${index}-${pass}`,machine,pass,
       files:allFiles.filter(file => file.machine === machine && (pass === "repo") === (file.inventory.scope === "repo"))
-        .map(file => file.inventory.file.path),requires:[],exports:[]})).filter(unit => unit.files.length));
+        .map(file => file.inventory.file.path),requires:[],proofs:[],exports:[]})).filter(unit => unit.files.length));
   const site:Site = {root,agentDir:root,machine:HUB,role:"hub",runDir:join(f.control,"runs")};
   const proofs = new Map<string,readonly HomeProof[]>();
   const ports:LocalPorts = {
@@ -170,6 +185,52 @@ function fixture() {
   return {f,site,repoPath,manifestPath,planPath,planned,cli,ports,units,remoteUnits,cut,read,version,exportProof,root};
 }
 
+it("uses real ordered units and refuses an unproved predecessor", async () => {
+  const f = fixture();
+  f.ports.order = () => {throw Error("untrusted order");};
+  const local = createOrderedLocal(f.ports), check = f.cut();
+  const receipt = await local.checkLocal(check);
+  expect(f.read(check,receipt).files.every((file:{status:string}) => file.status === "untouched")).toBe(true);
+  const order = orderLedger(confirmedManifest(f.manifestPath,f.planPath),f.planned.out);
+  const dependent = order.find(unit => unit.machine === HUB && unit.requires.length > 0);
+  expect(dependent).toBeDefined();
+  if (!dependent) throw Error("Missing dependent unit");
+  await expect(local.applyUnit(f.cut(),dependent)).rejects.toThrow("Missing prerequisite evidence");
+  expect(f.version(f.repoPath)).toBe(14);
+});
+
+it("dispatches an authorized apply through real ordered local operations", async () => {
+  const f = fixture(), location = f.cut(), plan = location.plan;
+  const unit = orderLedger(confirmedManifest(f.manifestPath,f.planPath),f.planned.out).find(value => value.machine === HUB && !value.requires.length);
+  expect(unit).toBeDefined(); if (!unit) throw Error("Missing initial unit");
+  const from = {run:runId,action:location.at.action,slot:"act"}, planRef = {artifact:plan.plan,from};
+  const inputs = {unit:unit.id,plan:planRef,key:null,proof:null,exports:[],completed:[]}, input = ref("inputs.json",canonicalJson(inputs));
+  const q:Request = JSON.parse(canonicalJson({version:1,run:runId,target:HUB,action:location.at.action,parent:runId,ordinal:0,revision:0,intentAt:10,
+    step:"convert",verb:"db:apply",role:"act",nonce:runId,specSha256:input.sha256,workerSha256:input.sha256,inputsSha256:input.sha256,input}));
+  const cut:Cut = {id:"ledger-v15",mode:"apply",attempt:runId,approval:input.sha256,scope:input.sha256,release:plan.release,
+    old:{[HUB]:input.sha256},helper:input.sha256,policy:input.sha256,window:{start:1,end:20},environment:"isolated"};
+  const intent = {unit:unit.id,plan:plan.confirm,answer:planRef,firstApply:input,child:{parent:runId,ordinal:0,target:HUB,
+    inputsSha256:input.sha256,step:"convert" as const,verb:"db:apply" as const}};
+  let authorized = false, coldCalls = 0;
+  const ports:Omit<WritePorts,"checkLocal"|"applyUnit"|"observeUnit"> = {
+    async bind(){return {cut,plan,unit,inputs,intent};},
+    async cold(site,at){coldCalls++;return f.ports.cold(site,at);},
+    async authorize(){if(!authorized) throw Error("unbound authorization");},
+    async exportHome(){throw Error("unused");},async readHomes(){throw Error("unused");},async readCompleted(){throw Error("unused");},
+    async writeProof(){throw Error("unused");},async checked(){throw Error("unused");},
+  };
+  const bound = bindLocalWritePorts(ports,{materialize:f.ports.materialize,proof:f.ports.proof});
+  const provider = createApplyProviders(bound)((_site,_q,parse)=>parse(inputs)).get("db:apply");
+  if (!provider) throw Error("Missing apply provider");
+  await expect(provider.act(f.site,q)).rejects.toThrow("unbound authorization");
+  expect(f.version(unit.files[0])).toBe(14);
+  authorized = true; coldCalls = 0;
+  const receipt = await provider.act(f.site,q);
+  expect(f.read(location,receipt).files[0].status).toBe("committed");
+  expect(f.version(unit.files[0])).toBe(15);
+  expect(coldCalls).toBeGreaterThanOrEqual(4);
+});
+
 it("home committed and repo still v14", async () => {
   const f = fixture(), local = createLocal(f.ports), baseCut = f.cut();
   const first = await local.applyUnit(baseCut,f.units[0]);
@@ -187,6 +248,15 @@ it("home committed and repo still v14", async () => {
       `work:${JSON.stringify(["todo","parent","c".repeat(32)])}`,
     ]);
   } finally {home.close();}
+});
+
+it("rejects a home proof that does not match the ordered dependency", async () => {
+  const f = fixture(), local = createLocal(f.ports);
+  await local.applyUnit(f.cut(),f.units[0]);
+  const proof = f.exportProof();
+  f.units[1] = {...f.units[1],proofs:["unbound"]};
+  await expect(local.applyUnit(f.cut(proof),f.units[1])).rejects.toThrow();
+  expect(f.version(f.repoPath)).toBe(14);
 });
 
 it("observes an untouched dependent without granting a write", async () => {

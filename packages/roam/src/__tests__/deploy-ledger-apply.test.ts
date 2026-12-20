@@ -5,18 +5,19 @@ import { expect, test } from "vitest";
 import type { CheckedFile, HomeProof, Pin } from "@spider/db-core/roam/upgrade-contracts";
 import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
 import { canonicalJson, type Request, type Artifact } from "../deploy-wire";
-import type { FleetRun } from "../fleet-record";
+import { workerPins, type FleetRun } from "../fleet-record";
 import { createApplyProviders, type WritePorts, createLedgerApply, type ApplyPorts, type Driver } from "../deploy-ledger-apply";
+import { homeProofKey } from "../deploy-ledger-order";
 import { createCommitApply, ForwardOnly, type ApplyIntent } from "../deploy-ledger-intent";
-import { deployFakes } from "./deploy-fakes";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 
 const hub = "00000000-0000-4000-8000-000000000001";
 const box = deployFakes().site.machine;
 const run = "00000000-0000-4000-8000-000000000003";
 const sha = evidenceDigest("release");
 const artifact = (name:string):Artifact => ({name,sha256:evidenceDigest(name),bytes:Buffer.byteLength(canonicalJson(name))});
-const plan = {plan:artifact("plan"),manifest:artifact("manifest"),confirm:evidenceDigest("confirmation"),
-  cohort:"fixture",parts:[artifact("part")],release:sha,limit:1000};
+const plan = {plan:artifact("plan"),manifest:artifact("manifest"),confirm:sha,
+  cohort:"fixture",parts:[artifact("part")],release:sha,limit:1000,scopeSha256:sha,backups:{}};
 const pin:Pin = {machine:box,key:"global",instance:"home",stream:"stream"};
 const origin = {home:{...pin,through:0,digest:sha},epoch:1,history:{count:0,sha256:sha},project:"project",root:"root",input:sha};
 const completion = {...origin,after:0,through:0,ids:[],envelopes:[],count:0,rows:evidenceDigest([])};
@@ -46,18 +47,25 @@ function durableRecord(directory:string) {
     }
   };
 }
-function fixture(record?:ReturnType<typeof durableRecord>) {
+function fixture(record?:ReturnType<typeof durableRecord>,pathMode:"legacy"|"absolute"|"shared" = "legacy") {
   const { clock } = deployFakes();
   const sites = [hub,box];
   const base:FleetRun = {directory:"/synthetic",specSha256:sha,revision:7,lastAt:1000,deadline:2000,sleepMs:0,unknownMs:0,
     next:[],targets:[],outcome:"active",spec:{version:2,hub,run,readyAt:1000,releaseSha256:sha,archiveSha256:sha,schema:1,
-      runtime:"node",runtimeSha256:sha,build:"build",machines:sites,homes:[],scopeSha256:sha,authoritySha256:sha,
+      runtime:"node",...workerPins(run,Object.fromEntries(sites.map(machine => [machine,sha]))),build:fixtureBuild,machines:sites,homes:[],scopeSha256:sha,authoritySha256:sha,
       settings:{[hub]:sha,[box]:sha},rosterSha256:sha,drainBudgetMs:120000}};
-  const units = [{id:"base",machine:box,pass:"base",files:["home","other"],requires:[],exports:["root"]},
-    {id:"repo",machine:hub,pass:"repo",files:["repo"],requires:["root","root"],exports:[]}] as const;
+  const home = pathMode === "shared" ? "/synthetic/shared" : pathMode === "absolute" ? "/synthetic/home" : "home";
+  const other = pathMode === "legacy" ? "other" : "/synthetic/other";
+  const repo = pathMode === "shared" ? "/synthetic/shared" : pathMode === "absolute" ? "/synthetic/repo" : "repo";
   const files = [checked("home",box),checked("other",box),checked("repo",hub)];
+  files[0].inventory.file.path = home; files[1].inventory.file.path = other; files[2].inventory.file.path = repo;
+  const homeKey = homeProofKey(files,proof);
+  const units = [{id:"base",machine:box,pass:"base",files:[home,other],requires:[],proofs:[],exports:[homeKey]},
+    {id:"repo",machine:hub,pass:"repo",files:[repo],requires:["base"],proofs:[homeKey],exports:[]}] as const;
   const flags = {crash:"",drift:"",unknown:"",missing:false,unsafe:false,ambiguous:false,renewed:false,stale:false};
-  const converted:string[] = [], effects:string[] = [], copies:string[] = [];
+  const converted:string[] = [], convertedByMachine = new Set<string>(), effects:string[] = [], copies:string[] = [];
+  const key = (machine:string,file:string) => canonicalJson([machine,file]);
+  const isConverted = (machine:string,file:string) => pathMode === "shared" ? convertedByMachine.has(key(machine,file)) : converted.includes(file);
   let journal = "", observed = 0, closed = 0, revision = base.revision;
   const reopen = ():ApplyIntent|null => {
     const raw = record?.read() ?? journal;
@@ -66,9 +74,10 @@ function fixture(record?:ReturnType<typeof durableRecord>) {
   const current = () => ({...base,revision});
   function apply(id:string) {
     if (!reopen()) throw Error("unlatched");
-    for (const file of units.find(u=>u.id===id)!.files) {
-      if (converted.includes(file)) continue;
-      converted.push(file);
+    const unit = units.find(u=>u.id===id)!;
+    for (const file of unit.files) {
+      if (isConverted(unit.machine,file)) continue;
+      converted.push(file); convertedByMachine.add(key(unit.machine,file));
       if (flags.crash===file) throw Error("lost reply");
     }
   }
@@ -107,22 +116,55 @@ function fixture(record?:ReturnType<typeof durableRecord>) {
     async checked(){return files;},
     async cold(){return {census:{strictness:"migration",valid:true,homes:[],writers:artifact("writers"),unknown:+flags.unsafe,turns:[],busy:[]},
       restarters:{ok:true,strictness:"migration"}};},
-    async observe(){observed++; return files.map(({machine,inventory:{file:{instance:file}}})=>({machine,file,...(
-      flags.unknown===file ? {state:"unknown" as const} : converted.includes(file) ?
+    async observe(){observed++; return files.map(({machine,inventory:{file:{path:file}}})=>({machine,file,...(
+      flags.unknown===file ? {state:"unknown" as const} : isConverted(machine,file) ?
         {state:"committed" as const,schema:15,backup:artifact("product")} : {state:"untouched" as const})}));},
     async verifyBackupSet(_,untouched){if (untouched.includes(flags.drift)) throw Error("changed B");},
     async verifyRetired(){},async authorize(){if (clock.now()>=2000 && !flags.renewed) throw Error("expired");},
     async prepare(_,__,job){
-      if (job.verb==="db:proof") expect(job.proofs).toEqual([exported]);
+      if (job.verb==="db:proof") {
+        expect(job.proofs).toEqual([exported]);
+        expect(job.completed).toEqual([{unit:"base",machine:box,artifact:artifact("db:committed")}]);
+      }
       return {input:artifact(job.unit.id),ordinal:revision,parent:sha};
     },
     async dispatchRecorded(_,intent){effects.push("first:"+intent.unit); apply(intent.unit);},
-    proof(b){return JSON.parse(b.toString());},exportKey(h){if(h.kind!=="roaming") throw Error(); return h.root.value.root;},
-    async verifyCommitted(unit){if (!unit.files.every(f=>converted.includes(f))) throw Error("incomplete");}
+    proof(b){return JSON.parse(b.toString());},
+    async verifyCommitted(unit){if (!unit.files.every(f=>isConverted(unit.machine,f))) throw Error("incomplete");}
   };
-  return {p,d,flags,clock,converted,effects,copies,reopen,observed:()=>observed,closed:()=>closed,
+  return {p,d,flags,clock,converted,effects,copies,reopen,homeKey,observed:()=>observed,closed:()=>closed,
     start:()=>createLedgerApply(p)({...d,run:current()},plan.plan)};
 }
+
+test("applies path-based units without conflating equal paths on different machines",async()=>{
+  const absolute = fixture(undefined,"absolute");
+  await absolute.start();
+  expect(absolute.converted).toEqual(["/synthetic/home","/synthetic/other","/synthetic/repo"]);
+  const shared = fixture(undefined,"shared");
+  await shared.start();
+  expect(shared.converted).toEqual(["/synthetic/shared","/synthetic/other","/synthetic/shared"]);
+});
+
+test("ordered predecessor IDs use their independently verified home proof",async()=>{
+  const f=fixture(), key=homeProofKey(await f.p.checked(plan),proof);
+  f.p.repeatLedger=async()=>({plan,units:[
+    {id:"base",machine:box,pass:"base",files:["home","other"],requires:[],proofs:[],exports:[key]},
+    {id:"repo",machine:hub,pass:"repo",files:["repo"],requires:["base"],proofs:[key],exports:[]},
+  ]});
+  await f.start();
+  expect(f.converted).toEqual(["home","other","repo"]);
+});
+
+test("predecessor unit IDs do not authorize an unbound home proof",async()=>{
+  const f=fixture();
+  f.p.repeatLedger=async()=>({plan,units:[
+    {id:"base",machine:box,pass:"base",files:["home","other"],requires:[],proofs:[],exports:[f.homeKey]},
+    {id:"repo",machine:hub,pass:"repo",files:["repo"],requires:["base"],proofs:["unbound"],exports:[]},
+  ]});
+  await expect(f.start()).rejects.toThrow();
+  expect(f.reopen()).toBeNull();
+  expect(f.effects).toEqual([]);
+});
 
 test("crash before and after first intent", async ({onTestFinished}) => {
   for (const edge of ["before","after"]) {
@@ -235,8 +277,8 @@ function worker() {
   const {site}=deployFakes();
   const f=fixture(), writes:string[]=[];
   const ref = f.p.locate(box,plan.plan);
-  const unit = {id:"base",pass:"base",machine:box,files:["home"],requires:[],exports:["root"]} as const;
-  const inputs = {unit:unit.id,plan:ref,key:null,proof:null,exports:[]};
+  const unit = {id:"base",pass:"base",machine:box,files:["home"],requires:[],proofs:[],exports:[f.homeKey]} as const;
+  const inputs = {unit:unit.id,plan:ref,key:null,proof:null,exports:[],completed:[]};
   const intent:ApplyIntent = {unit:unit.id,plan:plan.confirm,firstApply:artifact("input"),answer:ref,
     child:{parent:sha,step:"convert",verb:"db:apply",target:box,inputsSha256:evidenceDigest(inputs),ordinal:1}};
   const ports:WritePorts = {
@@ -246,7 +288,7 @@ function worker() {
     async applyUnit(){writes.push("apply");return artifact("claim");},
     async observeUnit(c){return artifact(c.at.slot);},
     async exportHome(){return exported;},async readHomes(){return [proof];},
-    async writeProof(){return artifact("proof");},checked:f.p.checked,exportKey:f.p.exportKey
+    async readCompleted(){return ["source"];},async writeProof(){return artifact("proof");},checked:f.p.checked
   };
   // Simulate the decoded convert child until the shared wire includes DB verbs.
   const request = (role:Request["role"]):Request=>JSON.parse(canonicalJson({version:1,run,action:sha,role,nonce:hub,
@@ -304,11 +346,11 @@ test("a lost export reply cannot replay the home conversion",async()=>{
 
 test("the proof worker verifies the exact home set on act and fresh observation",async()=>{
   const {ports,site,providers,request,inputs,ref}=worker();
-  const body = {...inputs,exports:[{...ref,artifact:exported}]};
+  const body = {...inputs,exports:[{...ref,artifact:exported}],completed:[{...ref,artifact:artifact("committed")} ]};
   const original=ports.bind;
   ports.bind=async(...args)=>{
     const bound=await original(...args);
-    return {...bound,unit:{...bound.unit,requires:["root","root"]},inputs:body};
+    return {...bound,unit:{...bound.unit,requires:["source"],proofs:[homeProofKey(await ports.checked(plan),proof)]},inputs:body};
   };
   const provider=providers(body).get("db:proof")!;
   const child=(role:Request["role"]):Request=>JSON.parse(canonicalJson({...request(role),verb:"db:proof",inputsSha256:evidenceDigest(body)}));
@@ -317,6 +359,25 @@ test("the proof worker verifies the exact home set on act and fresh observation"
   await expect(provider.observe(site,child("observe"),hub)).rejects.toThrow();
   ports.readHomes=async()=>[];
   await expect(provider.act(site,child("act"))).rejects.toThrow();
+  ports.readHomes=async()=>[proof]; ports.readCompleted=async()=>[];
+  await expect(provider.act(site,child("act"))).rejects.toThrow();
+  ports.readCompleted=async()=>["other"];
+  await expect(provider.act(site,child("act"))).rejects.toThrow();
+});
+
+test("ordering-only dependencies require completion but no fabricated home proof",async()=>{
+  const {ports,site,providers,request,inputs,ref}=worker();
+  const body = {...inputs,completed:[{...ref,artifact:artifact("committed")} ]};
+  const original=ports.bind;
+  ports.bind=async(...args)=>{const bound=await original(...args); return {...bound,unit:{...bound.unit,requires:["source"],proofs:[]},inputs:body};};
+  ports.readHomes=async()=>[];
+  const child:Request=JSON.parse(canonicalJson({...request("act"),verb:"db:proof",inputsSha256:evidenceDigest(body)}));
+  await expect(providers(body).get("db:proof")!.act(site,child)).resolves.toEqual(artifact("proof"));
+  const duplicated={...body,completed:[body.completed[0],body.completed[0]]};
+  ports.bind=async(...args)=>{const bound=await original(...args); return {...bound,unit:{...bound.unit,requires:["source","other"],proofs:[]},inputs:duplicated};};
+  ports.readCompleted=async()=>["source","other"];
+  const badChild:Request=JSON.parse(canonicalJson({...child,inputsSha256:evidenceDigest(duplicated)}));
+  await expect(providers(duplicated).get("db:proof")!.act(site,badChild)).rejects.toThrow();
 });
 
 test("the record boundary refuses trial and reports uncertain append as forward-only",async()=>{

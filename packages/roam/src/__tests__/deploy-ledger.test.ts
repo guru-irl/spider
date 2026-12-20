@@ -7,7 +7,8 @@ import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import type { Plan, Release, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
 import type { CensusResult, TurnObservation } from "../deploy-roster";
 import type { Session } from "../deploy-wire";
-import { createLedgerMigration, ledgerReady, ledgerReaders, migrationProviders, requireFinalAdoption, requireRestartReadiness, verifyLedgerReleases, type DbVerb, type Driver, type LedgerBindings, type LedgerExpectations, type LedgerReaders, type ReadyPorts, type SiteReadback } from "../deploy-ledger";
+import { bindReadyPublication, createLedgerMigration, ledgerReady, ledgerReaders, migrationProviders, requireFinalAdoption, requireRestartReadiness, verifyLedgerReleases, type DbVerb, type Driver, type LedgerBindings, type LedgerExpectations, type LedgerReaders, type ReadyPorts, type SiteReadback } from "../deploy-ledger";
+import type { PublicationPorts } from "../deploy-ledger-publication";
 import { proveStore } from "../ledger-upgrade-sync";
 import { selectLedgerMigration } from "../../../host/src/roam/deploy-ledger";
 import { deployFakes } from "./deploy-fakes";
@@ -52,6 +53,19 @@ function fixture() {
   async function tryLaunch() {await ledgerReady(driver,ports);launches++;}
   return {expected,acks,release,readers,sites,events,installed,driver,ports,tryLaunch,launches:()=>launches};
 }
+
+test("an unbound installed cohort cannot reach service restoration", async () => {
+  const f=fixture();
+  const publication:PublicationPorts = {
+    async committed(){throw Error("unused");},async installReady(){throw Error("publication-unbound");},async legacy(){throw Error("unused");},
+    async verifyPrior(){throw Error("unused");},async readShim(){throw Error("unused");},async switchCold(){throw Error("unused");},
+    async installHistory(){throw Error("unused");},async siteRole(){throw Error("unused");},async installContext(){throw Error("unused");},
+    async installCold(){throw Error("unused");},async publicationBinding(){throw Error("unused");},async installed(){throw Error("unused");},
+  };
+  const ready=bindReadyPublication(f.ports,publication);
+  await expect(ledgerReady(f.driver,ready)).rejects.toThrow("publication-unbound");
+  expect(f.events).not.toContain("services");
+});
 
 test("commit is not release", async () => {
   const f=fixture();

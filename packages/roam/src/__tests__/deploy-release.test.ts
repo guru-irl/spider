@@ -6,7 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, it, onTestFinished } from "vitest";
 import { inspectArchive, manifestInventorySha256, sourceInventory, writeDeployManifest as writeManifest } from "../../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error The packaging entry is an untyped JavaScript module.
-import { checkPackageFiles, pinnedSource, preparePackedFile, sealAssumingVerifiedPackage as sealPackage } from "../../../../scripts/release/pack-deploy.mjs";
+import { checkLegacyTools, checkPackageFiles, pinnedSource, preparePackedFile, sealAssumingVerifiedPackage as sealPackage } from "../../../../scripts/release/pack-deploy.mjs";
 import { parseReleaseManifest, readApproval, readRelease } from "../deploy-release";
 import { recordRelease } from "../release-record";
 import { RELEASE_ENTRIES } from "../release-request";
@@ -132,6 +132,20 @@ it("does not change linked files when preparing the packed archive", () => {
   unlinkSync(hardlink);
   preparePackedFile(tgz);
   expect(statSync(tgz).mode & 0o777).toBe(0o600);
+});
+
+it("refuses a deployment archive missing either Ledger utility", () => {
+  const {tgz} = fixture(), files = inspectArchive(readFileSync(tgz)).files;
+  const paths = ["scripts/release/legacy-selection-probe.mjs", "scripts/release/ledger-readiness.mjs"];
+  expect(() => checkLegacyTools(files)).toThrow("release-entry-missing");
+  for (const path of paths) files.set(path,Buffer.from("fixture"));
+  expect(() => checkLegacyTools(files)).not.toThrow();
+  for (const path of paths) {
+    const bytes = files.get(path)!;
+    files.delete(path);
+    expect(() => checkLegacyTools(files)).toThrow("release-entry-missing");
+    files.set(path,bytes);
+  }
 });
 
 it("runs package-file checks away from the source checkout", () => {

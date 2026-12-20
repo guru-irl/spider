@@ -1,3 +1,5 @@
+import type { Mode, Cut, PrepareVerb, WriteVerb, DbVerb, Driver } from './deploy-migration';
+export type { Mode, Cut, PrepareVerb, WriteVerb, DbVerb, Driver } from './deploy-migration';
 import { createHash } from "node:crypto";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { canonicalJson } from "./deploy-wire";
@@ -5,11 +7,6 @@ import type { Artifact, Request } from "./deploy-wire";
 import type { Digest, FleetRun } from "./fleet-record";
 import { requireEvidencePin, type Pin } from "./deploy-ledger-transfer";
 
-export type Mode = "trial"|"apply";
-export type Cut = {id:"ledger-v15";mode:Mode;attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:{start:number;end:number};environment:"isolated"|"live"};
-export type PrepareVerb = "db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";
-export type WriteVerb = "db:apply"|"db:export"|"db:proof"|"db:committed";
-export type DbVerb = PrepareVerb|WriteVerb;
 export type Child = {parent:Digest;step:"prepare"|"convert";verb:DbVerb;target:MachineId;ordinal:number;inputsSha256:Digest};
 export type MigrationRequest = Omit<Request,"step"|"verb"> & {step:Child["step"];verb:DbVerb;inputsSha256:Digest};
 export type Settlement = {primary:Pin;artifacts:readonly Artifact[];observation:Pin;nonce:string};
@@ -35,7 +32,7 @@ export type DriverPorts = {
   read(pin:Pin,limit:number):Promise<Buffer>;
   check():Promise<void>;
 };
-export type Driver = {run:FleetRun;cut:Cut;sites:readonly MachineId[];effect(target:MachineId,verb:DbVerb,input:Artifact,ordinal:number):Promise<Artifact>;read(target:MachineId,ref:Artifact):Promise<Buffer>;transfer(from:MachineId,to:MachineId,ref:Artifact):Promise<Artifact>;check():Promise<void>};
+
 const digest = (v:string) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const uuid = (v:string) => typeof v === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
 const uint = (v:number) => Number.isSafeInteger(v) && v >= 0 && !Object.is(v,-0);

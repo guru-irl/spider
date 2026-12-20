@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
-import { canonicalJson, type Site } from "../deploy-wire";
-import { localPublicationRecord, publicationMarkerBytes, publicationRecordBytes, publishedRecord } from "../deploy-publication-record";
+import { canonicalJson, type Request, type Site } from "../deploy-wire";
+import { localPublicationRecord, publicationMarkerBytes, publicationRecordBytes, publishedBoxRecord, publishedInertRecord, publishedRecord } from "../deploy-publication-record";
+import { createLedgerPublication, type Cut, type LegacyEvidence, type PublicationPorts } from "../deploy-ledger-publication";
 import { deployFakes } from "./deploy-fakes";
 import { verifyMacPublication, type InstalledInputs } from "../deploy-installed";
 
@@ -82,12 +83,65 @@ it("binds the unchanged box pointer to its hash-named release and read-only reco
   const row = record(release, oldSha, protectedDirs), pointer = join(root, "roam/active-release.json");
   writeFileSync(pointer, JSON.stringify(pkg), { mode: 0o600 });
   expect(await publishedRecord(site)).toEqual({ sha: oldSha, manifestSha256: row.manifestSha256, path: row.path });
+  const expected = {packageDir:pkg,archiveSha256:oldSha,manifestSha256:row.manifestSha256};
+  expect(await publishedBoxRecord(site,run,expected)).toEqual({sha:oldSha,manifestSha256:row.manifestSha256,path:row.path});
+  await expect(publishedBoxRecord(site,"00000000-0000-4000-8000-000000000099",expected)).rejects.toThrow();
+  await expect(publishedBoxRecord(site,run,{...expected,packageDir:root})).rejects.toThrow();
+  await expect(publishedBoxRecord(site,run,{...expected,archiveSha256:newSha})).rejects.toThrow();
   const meta = join(release, ".spider-deploy"), extra = join(meta, "extra");
   chmodSync(meta, 0o700); writeFileSync(extra, "unexpected", { mode: 0o600 }); chmodSync(meta, 0o500);
   await expect(publishedRecord(site)).rejects.toThrow();
   chmodSync(meta, 0o700); unlinkSync(extra); chmodSync(meta, 0o500);
   writeFileSync(pointer, JSON.stringify(pkg.replace(oldSha, newSha)));
   await expect(publishedRecord(site)).rejects.toThrow();
+});
+
+it("verifies a Mac record with the independently pinned inert shim, without changing ordinary verification", async () => {
+  const {root,site,protectedDirs} = fixture("hub"), pkg = join(root,"spider"); mkdirSync(pkg,{mode:0o700});
+  mkdirSync(join(site.agentDir,"extensions"),{recursive:true,mode:0o700});
+  const shim = join(site.agentDir,"extensions/spider.ts"), inert = Buffer.from("inert loader\n");
+  writeFileSync(shim,inert,{mode:0o600});
+  const row = record(pkg,oldSha,protectedDirs); marker(site,pkg,row);
+  const input = {name:"inputs.json",sha256:hash(Buffer.from("input")),bytes:5};
+  const q:Request = {version:1,run,target:site.machine,action:"a".repeat(64),parent:run,ordinal:0,revision:0,intentAt:10,
+    step:"install",verb:"install",role:"act",nonce:run,specSha256:"b".repeat(64),workerSha256:"c".repeat(64),inputsSha256:input.sha256,input};
+  const cut:Cut = {id:"ledger-v15",mode:"apply",attempt:run,approval:"d".repeat(64),scope:"e".repeat(64),release:newSha,
+    old:{[site.machine]:oldSha},helper:"f".repeat(64),policy:"1".repeat(64),window:{start:1,end:20},environment:"isolated"};
+  const ref = (name:string) => ({artifact:{name,sha256:hash(Buffer.from(name)),bytes:name.length},from:{run,action:q.action,slot:"act"}});
+  const evidence:LegacyEvidence = {run,machine:site.machine,attempt:cut.attempt,schema:14,build:oldSha,
+    prior:{tree:ref("tree.json"),sha:oldSha,path:join(root,"prior")},inert:{bytes:inert,sha256:hash(inert),successor:ref("successor.json")}};
+  let committed = true;
+  const ports:PublicationPorts = {
+    async committed(){return committed ? {ok:true} : {ok:false,reason:"unverified"};}, async legacy(){return evidence;},
+    async installReady(){throw Error("unused");},async verifyPrior(){throw Error("unused");},async readShim(){throw Error("unused");},
+    async switchCold(){throw Error("unused");},async installHistory(){throw Error("unused");},async siteRole(){throw Error("unused");},
+    async installContext(){throw Error("unused");},async installCold(){throw Error("unused");},
+    async publicationBinding(){throw Error("unused");},async installed(){throw Error("unused");},
+  };
+  const publication = await createLedgerPublication(ports).ledgerPublication(site,q,cut);
+  const expected = {packageDir:pkg,archiveSha256:oldSha,manifestSha256:row.manifestSha256};
+  await expect(publishedRecord(site)).rejects.toThrow();
+  expect(await publishedInertRecord(site,q,publication,expected)).toEqual({sha:oldSha,manifestSha256:row.manifestSha256,path:row.path});
+  const otherRun = "00000000-0000-4000-8000-000000000099", otherQ = {...q,run:otherRun};
+  const otherEvidence:LegacyEvidence = {...evidence,run:otherRun,
+    prior:{...evidence.prior,tree:{...evidence.prior.tree,from:{...evidence.prior.tree.from,run:otherRun}}},
+    inert:{...evidence.inert,successor:{...evidence.inert.successor,from:{...evidence.inert.successor.from,run:otherRun}}}};
+  ports.legacy = async()=>otherEvidence;
+  const otherPublication = await createLedgerPublication(ports).ledgerPublication(site,otherQ,cut);
+  await expect(publishedInertRecord(site,otherQ,otherPublication,expected)).rejects.toThrow();
+  ports.legacy = async()=>evidence;
+  committed = false; await expect(publishedInertRecord(site,q,publication,expected)).rejects.toThrow(); committed = true;
+  await expect(publishedInertRecord(site,{...q,run:"00000000-0000-4000-8000-000000000099"},publication,expected)).rejects.toThrow();
+  await expect(publishedInertRecord(site,q,publication,{...expected,archiveSha256:newSha})).rejects.toThrow();
+  await expect(publishedInertRecord(site,q,publication,{...expected,packageDir:root})).rejects.toThrow();
+  await expect(publishedInertRecord(site,q,publication,{...expected,manifestSha256:newSha})).rejects.toThrow();
+  const drifting = {...publication,async inert(actual:Site,request:Request) {
+    const value = await publication.inert(actual,request); actual.root = join(root,"other"); return value;
+  }};
+  await expect(publishedInertRecord(site,q,drifting,expected)).rejects.toThrow();
+  writeFileSync(shim,"active loader\n"); await expect(publishedInertRecord(site,q,publication,expected)).rejects.toThrow();
+  writeFileSync(shim,inert); chmodSync(shim,0o664); await expect(publishedInertRecord(site,q,publication,expected)).rejects.toThrow(); chmodSync(shim,0o600);
+  writeFileSync(marker(site,pkg,row),"{}"); await expect(publishedInertRecord(site,q,publication,expected)).rejects.toThrow();
 });
 
 it("holds on an interrupted second Mac rename until the matching marker is committed", async () => {

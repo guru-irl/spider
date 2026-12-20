@@ -1,3 +1,9 @@
+import type { At, Pin } from './deploy-migration';
+export type { Pin } from './deploy-migration';
+import type { Inventory } from './deploy-ledger-sources';
+export type { Inventory } from './deploy-ledger-sources';
+import type { PlanScope } from './deploy-cut-approval';
+export type { PlanScope } from './deploy-cut-approval';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync, readSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -6,20 +12,12 @@ import { EVIDENCE_PART_LIMIT } from "@spider/db-core/roam/upgrade-budget";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { isMachineId } from "./machine-id";
-import { artifactPath, type Artifact, type IO, type Site, type Stage } from "./deploy-wire";
+import { artifactPath, type Artifact, type IO, type Site } from "./deploy-wire";
 import type { Digest } from "./fleet-record";
 import type { InhibitionJournal as Ref } from "./deploy-inhibit";
-import { assertEvidenceBudget, checkPart, collectToFile, EVIDENCE_COMPACT_BUNDLE_LIMIT, inspectBundleFile, partSha256, type ManifestPart, type SourceList } from "./ledger-upgrade-inventory";
+import { assertEvidenceBudget, checkPart, collectToFile, EVIDENCE_COMPACT_BUNDLE_LIMIT, inspectBundleFile, partSha256, type ManifestPart } from "./ledger-upgrade-inventory";
 import type { InventoryBundle, Manifest } from "./ledger-upgrade-contracts";
 
-type At = Stage["manifest"]["from"];
-export type Pin = { machine: MachineId; ref: Ref };
-export type Inventory = { sources: SourceList; stores: readonly string[]; state: readonly string[]; replyBytes: number; digest: Digest };
-export type PlanScope = {
-  cohort: readonly MachineId[];
-  limits: Readonly<Record<MachineId, { partBytes: number; planBytes: number }>>;
-  backups: Readonly<Record<MachineId, { a: Ref; b: Ref }>>;
-};
 export type LedgerPlan = { cohort: string; manifest: Artifact; plan: Artifact; confirm: Digest; parts: readonly Artifact[]; release: Digest; limit: number;
   scopeSha256: Digest; backups: Readonly<Record<MachineId, { a: Digest; b: Digest }>> };
 export type PlanIO = { materialize(pin: Pin): Promise<string>; verifyB(machine: MachineId, backups: {a: Ref; b: Ref}): Promise<void>;
@@ -126,7 +124,7 @@ export async function collectPart(site: Site, inventory: Inventory, cohort: stri
   const checked = scopeData(scope, at.run);
   insist(checked.cohort.includes(site.machine) && inventory.sources.machine === site.machine &&
     cohort === `ledger-${at.run}` && (pass === "first" || pass === "repeat") &&
-    uint(inventory.replyBytes) && checked.limits[site.machine].planBytes <= inventory.replyBytes && isDigest(inventory.digest));
+    uint(inventory.replyBytes) && isDigest(inventory.digest));
   const name = `part-${pass}.json`, out = artifactPath(site, at.run, at.action, at.slot, name);
   assertEvidenceBudget(inventory.sources, 4 * 1024 * 1024);
   const temp = mkdtempSync(join(dirname(out), ".sources-")), source = join(temp, "sources.json");

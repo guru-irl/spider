@@ -1,20 +1,20 @@
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
-import type { MachineId } from "@spider/db-core/roam/types";
 import type { HomeProof } from "@spider/db-core/roam/upgrade-contracts";
 import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
 import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 import { artifactPath, canonicalJson, type Site, type Artifact, type Stage } from "./deploy-wire";
-import type { Digest } from "./fleet-record";
 import type { Manifest } from "./ledger-upgrade-contracts";
+import type { LedgerPlan } from "./deploy-ledger-plan";
+import { homeProofKey, orderLedger, type Unit } from "./deploy-ledger-order";
+export type { LedgerPlan } from "./deploy-ledger-plan";
+export type { Unit } from "./deploy-ledger-order";
 import { confirmedManifest, localFileStatus, preflightPlan, selectLocalUnit, upgradeLocalPass } from "./ledger-upgrade";
 import { confirmUpgrade } from "./ledger-upgrade-check";
 
 type At = Stage["manifest"]["from"];
-export type LedgerPlan = {cohort:string;manifest:Artifact;plan:Artifact;confirm:Digest;parts:readonly Artifact[];release:Digest;limit:number};
-export type Unit = {id:string;machine:MachineId;pass:"base"|"repo";files:readonly string[];requires:readonly string[];exports:readonly string[]};
 export type LocalCut = {site:Site;plan:LedgerPlan;proof?:InhibitionJournal;at:At};
 export type LocalPorts = {
   /** Materialize the exact producer-bound artifacts through the deployment driver. */
@@ -72,6 +72,10 @@ function publish(c:LocalCut, value:unknown):Artifact {
   return artifact;
 }
 
+export function createOrderedLocal(ports:Omit<LocalPorts,"order">):ReturnType<typeof createLocal> {
+  return createLocal({...ports,order:orderLedger});
+}
+
 export function createLocal(ports:LocalPorts): {
   checkLocal(c:LocalCut):Promise<Artifact>;
   applyUnit(c:LocalCut,u:Unit):Promise<Artifact>;
@@ -102,6 +106,9 @@ export function createLocal(ports:LocalPorts): {
     if (c.proof && (new Set(proof.completed).size !== proof.completed.length || proof.completed.length !== requires.length ||
         requires.some(required => !proof.completed.includes(required.id)))) throw new Error("Incorrect prerequisite evidence");
     const checked = confirmUpgrade(manifest,c.plan.cohort,c.plan.confirm,proof.homes).files;
+    if (chosen && c.proof && canonicalJson(proof.homes.map(home => homeProofKey(checked,home)).sort()) !== canonicalJson([...chosen.proofs].sort())) {
+      throw new Error("Incorrect home proof evidence");
+    }
     const machines = new Set(checked.map(file => file.machine));
     for (const machine of machines) {
       const files = checked.filter(file => file.machine === machine);

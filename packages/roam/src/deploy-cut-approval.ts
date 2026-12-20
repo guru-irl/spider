@@ -1,3 +1,5 @@
+import type { Mode, Cut } from './deploy-migration';
+export type { Mode, Cut } from './deploy-migration';
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, openSync, realpathSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -10,10 +12,8 @@ import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import { isMachineId } from "./machine-id";
 
-// Structural ports until the approval and migration record are joined.
-export type Mode = "trial" | "apply";
 export type Window = { start:number; end:number };
-export type Cut = {id:"ledger-v15";mode:Mode;attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:Window;environment:"isolated"|"live"};
+
 export type Limits = Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>;
 export type Scope = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated";limits:Limits};
 export type ScopeDocument = {cohort:readonly {id:MachineId;core:string}[];limits:Limits;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:Window};
@@ -56,6 +56,14 @@ function validScope(s:unknown):s is ScopeDocument {
   return ids.every(id=>digest((s.old as Record<string,unknown>)[id]) && shape((s.limits as Record<string,unknown>)[id],["partBytes","planBytes"]) &&
     uint(((s.limits as Record<string,Record<string,unknown>>)[id]).partBytes) && ((s.limits as Record<string,Record<string,number>>)[id]).partBytes > 0 &&
     uint(((s.limits as Record<string,Record<string,unknown>>)[id]).planBytes) && ((s.limits as Record<string,Record<string,number>>)[id]).planBytes > 0);
+}
+export function parseScopeDocument(value:unknown):ScopeDocument {
+  insist(validScope(value));
+  return value;
+}
+export function parseCutContext(value:unknown):Context {
+  insist(validContext(value));
+  return value;
 }
 function makeScope(scope:Scope,window:Window):{scope:ScopeDocument;context:Context} {
   insist(shape(scope,["machines","controller","router","command","helper","successor","policy","release","environment","limits"]) && Array.isArray(scope.machines));

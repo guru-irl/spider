@@ -1,28 +1,28 @@
+import type { Pin, PrepareVerb, DbVerb, Cut, Driver, At, Cold, Inputs } from './deploy-migration';
+export type { Pin, PrepareVerb, DbVerb, Cut, Driver, At, Cold, Inputs } from './deploy-migration';
+import type { Inventory } from './deploy-ledger-sources';
+export type { Inventory } from './deploy-ledger-sources';
+import type { PlanScope } from './deploy-cut-approval';
+export type { PlanScope } from './deploy-cut-approval';
+import type { LedgerPlan, PlanIO } from './deploy-ledger-plan';
+export type { LedgerPlan, PlanIO } from './deploy-ledger-plan';
+import type { BackupPorts } from './deploy-ledger-backup';
+export type { BackupPorts } from './deploy-ledger-backup';
 import { createHash } from "node:crypto";
 import type { MachineId } from "@spider/db-core/roam/types";
-import type { Digest, FleetRun } from "./fleet-record";
-import { canonicalJson, strictFleetJson, type Artifact, type Site, type Stage, type Request, type Provider, type IO } from "./deploy-wire";
+
+import { canonicalJson, strictFleetJson, type Artifact, type Site, type Request, type Provider } from "./deploy-wire";
 import type { Observation } from "./fleet-observe";
-import type { SourceList } from "./ledger-upgrade-inventory";
-import type { Manifest } from "./ledger-upgrade-contracts";
+import { discoverEnrolledSources, inventoryEvidence, type DiscoveryScope } from "./deploy-ledger-sources";
+import { collectPart, makePlan } from "./deploy-ledger-plan";
+import { planScope as retainedPlanScope, type CutPin, type PlanPorts } from "./deploy-cut-approval";
+import type { Approval } from "./deploy-release";
+
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
 
-// These aliases are replaced by B00t's exports at the join.
-export type Pin = {machine:MachineId;ref:InhibitionJournal};
-export type PrepareVerb = "db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";
-export type DbVerb = PrepareVerb|"db:apply"|"db:export"|"db:proof"|"db:committed";
-export type Cut = {id:"ledger-v15";mode:"trial"|"apply";attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:{start:number;end:number};environment:"isolated"|"live"};
-export type Driver = {run:FleetRun;cut:Cut;sites:readonly MachineId[];effect(target:MachineId,verb:DbVerb,input:Artifact,ordinal:number):Promise<Artifact>;read(target:MachineId,ref:Artifact):Promise<Buffer>;transfer(from:MachineId,to:MachineId,ref:Artifact):Promise<Artifact>;check():Promise<void>};
 export type ScopeProjection = {cohort:readonly MachineId[];limits:Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>};
-export type PlanScope = ScopeProjection & {backups:Readonly<Record<MachineId,{a:InhibitionJournal;b:InhibitionJournal}>>};
-export type LedgerPlan = {cohort:string;manifest:Artifact;plan:Artifact;confirm:Digest;parts:readonly Artifact[];release:Digest;limit:number;scopeSha256:Digest;backups:Readonly<Record<MachineId,{a:Digest;b:Digest}>>};
-export type At = Stage["manifest"]["from"];
-export type Inventory = {sources:SourceList;stores:readonly string[];state:readonly string[];replyBytes:number;digest:Digest};
-export type Cold = (site:Site,at:At)=>Promise<{census:CensusResult;restarters:RestarterCheck}>;
-export type Inputs = <T>(site:Site,q:Request,parse:(v:unknown)=>T)=>T;
-export type BackupPorts = {cold:Cold;pin(site:Site,generation:"A"|"B",digest:Digest):Promise<Digest>};
-export type PlanIO = {materialize(pin:Pin):Promise<string>;verifyB(machine:MachineId,backups:{a:InhibitionJournal;b:InhibitionJournal}):Promise<void>;plan(argv:readonly string[],io:IO):number;confirm(manifest:string,plan:string):Manifest};
+
 export type TrialVerb = Exclude<PrepareVerb,"db:distribute"|"db:repeat"|"db:preflight">;
 export type PreparationInput =
   | {version:1;verb:"db:inventory";pass:"before"}
@@ -51,6 +51,61 @@ export type PrepPorts = {
   writePlan(site:Site,plan:LedgerPlan,at:At):Promise<Artifact>;
   observe(site:Site,q:Request,nonce:string,input:PreparationInput):Promise<Observation>;
 };
+export type PreparationJoinPorts = Omit<PrepPorts,"discover"|"inventoryEvidence"|"collect"|"plan"|"planScope"> & {
+  approvedScope(site:Site):Promise<DiscoveryScope>;
+  planBinding(site:Site,q:Request):Promise<{approval:Approval;pin:CutPin;cut:Cut;ports:PlanPorts}>;
+};
+
+export function bindColdCollector(cold:Cold):PrepPorts["collect"] {
+  return async (site,inventory,cohort,pass,at,scope) => {
+    const original = canonicalJson({site,inventory,cohort,pass,at,scope});
+    const proof = await cold(site,at);
+    requireMigrationQuiet(proof.census); requireMigrationRestarters(proof.restarters);
+    if (canonicalJson({site,inventory,cohort,pass,at,scope}) !== original) return hold();
+    return collectPart(site,inventory,cohort,pass,at,scope);
+  };
+}
+
+export function bindColdPlanner(cold:Cold):PrepPorts["plan"] {
+  return async (site,parts,limit,io,at,scope) => {
+    const original = canonicalJson({site,parts,limit,at,scope});
+    const methods = [io.materialize,io.verifyB,io.plan,io.confirm];
+    const proof = await cold(site,at);
+    requireMigrationQuiet(proof.census); requireMigrationRestarters(proof.restarters);
+    if (canonicalJson({site,parts,limit,at,scope}) !== original ||
+        methods.some((method,index) => method !== [io.materialize,io.verifyB,io.plan,io.confirm][index])) return hold();
+    return makePlan(site,parts,limit,io,at,scope);
+  };
+}
+
+export function bindRetainedPlanScope(planBinding:PreparationJoinPorts["planBinding"]):PrepPorts["planScope"] {
+  return async (site,q) => {
+    const original = canonicalJson({site,q});
+    if (site.machine !== q.target) return hold();
+    const binding = await planBinding(site,q);
+    if (canonicalJson({site,q}) !== original) return hold();
+    const scope = await retainedPlanScope(site.root,binding.approval,binding.pin,q.run,binding.cut,binding.ports);
+    if (canonicalJson({site,q}) !== original) return hold();
+    return scope;
+  };
+}
+
+// The caller obtains both bindings from the authenticated run and enrollment.
+export function bindPreparationPorts(input:PreparationJoinPorts):PrepPorts {
+  const {approvedScope,planBinding,...ports} = input;
+  return {...ports,
+    async discover(site) {
+      const original = canonicalJson(site), scope = await approvedScope(site);
+      if (canonicalJson(site) !== original) return hold();
+      return discoverEnrolledSources(site,scope);
+    },
+    inventoryEvidence,
+    collect:bindColdCollector(ports.cold),
+    plan:bindColdPlanner(ports.cold),
+    planScope:bindRetainedPlanScope(planBinding),
+  };
+}
+
 export type BackupProof = {candidate:Pin;publication:Pin;observation:Pin};
 export type SyncIntent = {target:MachineId;input:Artifact;ordinal:number};
 export type BackupPair = {a:Pin;b:Pin};

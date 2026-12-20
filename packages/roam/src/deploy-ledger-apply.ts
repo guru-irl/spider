@@ -4,25 +4,20 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import type { CheckedFile, HomeProof } from "@spider/db-core/roam/upgrade-contracts";
 import { requireMigrationRestarters, type InhibitionJournal as Ref, type RestarterCheck } from "./deploy-inhibit";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
-import { canonicalJson, type Artifact, type Provider, type Request, type Site, type Stage } from "./deploy-wire";
+import { canonicalJson, type Artifact, type Provider, type Request, type Site } from "./deploy-wire";
 import type { Digest, FleetRun } from "./fleet-record";
 import { createCommitApply, ForwardOnly, type ApplyIntent, type ApplyRecord } from "./deploy-ledger-intent";
-
-type Cut = {id:"ledger-v15"; mode:"trial"|"apply"; attempt:string; approval:Digest; scope:Digest; release:Digest;
-  old:Readonly<Record<MachineId,Digest>>; helper:Digest; policy:Digest; window:{start:number;end:number}; environment:"isolated"|"live"};
-type WriteVerb = "db:apply"|"db:export"|"db:proof"|"db:committed";
-type DbVerb = WriteVerb | "db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";
-export type Driver = {run:FleetRun; cut:Cut; sites:readonly MachineId[];
-  effect(target:MachineId,verb:DbVerb,input:Artifact,ordinal:number):Promise<Artifact>;
-  read(target:MachineId,ref:Artifact):Promise<Buffer>; transfer(from:MachineId,to:MachineId,ref:Artifact):Promise<Artifact>; check():Promise<void>};
-type Unit = {id:string; machine:MachineId; pass:"base"|"repo"; files:readonly string[]; requires:readonly string[]; exports:readonly string[]};
-type LedgerPlan = {cohort:string; manifest:Artifact; plan:Artifact; confirm:Digest; parts:readonly Artifact[]; release:Digest; limit:number};
+import { homeProofKey } from "./deploy-ledger-order";
+import type { At, Cut, Driver, Inputs, WriteVerb } from "./deploy-migration";
+import type { LedgerPlan } from "./deploy-ledger-plan";
+import { createOrderedLocal, type LocalCut, type LocalPorts, type Unit } from "./deploy-ledger-local";
+export type { Driver } from "./deploy-migration";
 type Repeat = {plan:LedgerPlan; units:readonly Unit[]};
 type ColdResult = {census:CensusResult; restarters:RestarterCheck};
 type FileState = {file:string; machine:MachineId} & ({state:"untouched"|"unknown"}|{state:"committed"; schema:number; backup:Artifact});
 type Job = {unit:Unit} & (
   {verb:"db:apply"; proof?:Artifact} | {verb:"db:export"; key:string} |
-  {verb:"db:proof"; proofs:readonly Artifact[]} | {verb:"db:committed"}
+  {verb:"db:proof"; proofs:readonly Artifact[]; completed:readonly {unit:string;machine:MachineId;artifact:Artifact}[]} | {verb:"db:committed"}
 );
 export type ApplyPorts = {
   record:ApplyRecord;
@@ -47,7 +42,6 @@ export type ApplyPorts = {
   prepare(d:Driver,plan:LedgerPlan,job:Job):Promise<{input:Artifact; ordinal:number; parent:Digest}>;
   dispatchRecorded(run:FleetRun,intent:ApplyIntent):Promise<void>;
   proof(bytes:Buffer):HomeProof;
-  exportKey(proof:HomeProof):string;
   verifyCommitted(unit:Unit,artifact:Artifact):Promise<void>;
 };
 
@@ -55,19 +49,29 @@ function requireCut(ok:unknown):asserts ok {
   if (!ok) throw Error("ledger-apply-held");
 }
 
+const fileKey = (machine:MachineId,file:string) => canonicalJson([machine,file]);
+
 function coverage(d:Driver, {plan,units}:Repeat, files:readonly CheckedFile[]) {
   requireCut(plan.release===d.cut.release && units.length && files.length);
-  const owners = new Map(files.map(f=>[f.inventory.file.instance,f.machine]));
+  const owners = new Set(files.map(f=>fileKey(f.machine,f.inventory.file.path)));
+  const instances = new Set(files.map(f=>f.inventory.file.instance));
   const ids = new Set<string>(), producers = new Map<string,Unit>();
-  requireCut(owners.size===files.length);
+  requireCut(owners.size===files.length && instances.size===files.length && files.every(file=>file.manifest===plan.confirm && file.release===plan.release));
   for (const unit of units) {
-    requireCut(unit.id && !ids.has(unit.id) && d.sites.includes(unit.machine) && unit.files.length);
-    ids.add(unit.id);
+    requireCut(unit.id && !ids.has(unit.id) && d.sites.includes(unit.machine) && Array.isArray(unit.files) && unit.files.length &&
+      Array.isArray(unit.requires) && Array.isArray(unit.proofs) && Array.isArray(unit.exports) &&
+      new Set(unit.requires).size===unit.requires.length && new Set(unit.proofs).size===unit.proofs.length && new Set(unit.exports).size===unit.exports.length);
     for (const file of unit.files) {
-      requireCut(owners.get(file)===unit.machine);
-      owners.delete(file);
+      const key = fileKey(unit.machine,file);
+      requireCut(owners.has(key));
+      owners.delete(key);
     }
-    for (const key of unit.requires) requireCut(producers.has(key));
+    for (const id of unit.requires) requireCut(ids.has(id));
+    for (const key of unit.proofs) {
+      const producer = producers.get(key);
+      requireCut(producer && unit.requires.includes(producer.id));
+    }
+    ids.add(unit.id);
     for (const key of unit.exports) {
       requireCut(key && !producers.has(key));
       producers.set(key,unit);
@@ -90,17 +94,17 @@ async function quiet(p:ApplyPorts,d:Driver) {
 async function scan(p:ApplyPorts,d:Driver,r:Repeat) {
   await quiet(p,d);
   const rows = await p.observe(d,r);
-  const byFile = new Map(rows.map(row=>[row.file,row]));
+  const byFile = new Map(rows.map(row=>[fileKey(row.machine,row.file),row]));
   if (rows.length!==byFile.size || rows.some(row=>row.state==="unknown")) throw new ForwardOnly();
   const pending = new Set<string>();
   for (const unit of r.units) {
     // Units run serially. A partial unit is valid; a later commit beyond it isn't.
     const earlierPending = pending.size>0;
     for (const file of unit.files) {
-      const row = byFile.get(file);
+      const key = fileKey(unit.machine,file), row = byFile.get(key);
       if (!row || row.machine!==unit.machine) throw new ForwardOnly();
-      byFile.delete(file);
-      if (row.state==="untouched") pending.add(file);
+      byFile.delete(key);
+      if (row.state==="untouched") pending.add(key);
       else if (earlierPending || row.state!=="committed" || row.schema!==15 ||
           !Number.isSafeInteger(row.backup?.bytes) || row.backup.bytes<=0 || !/^[a-f0-9]{64}$/.test(row.backup.sha256)) {
         throw new ForwardOnly();
@@ -109,7 +113,7 @@ async function scan(p:ApplyPorts,d:Driver,r:Repeat) {
   }
   if (byFile.size) throw new ForwardOnly();
   for (const site of d.sites) {
-    const untouched = r.units.filter(u=>u.machine===site).flatMap(u=>u.files.filter(f=>pending.has(f)));
+    const untouched = r.units.filter(u=>u.machine===site).flatMap(u=>u.files.filter(f=>pending.has(fileKey(site,f))));
     await p.verifyBackupSet(site,untouched);
   }
   await p.verifyRetired(r.plan);
@@ -120,8 +124,7 @@ async function verifiedProof(p:ApplyPorts,d:Driver,files:readonly CheckedFile[],
   const bytes = await d.read(d.run.spec.hub,a);
   requireCut(bytes.length===a.bytes && createHash("sha256").update(bytes).digest("hex")===a.sha256);
   const proof = p.proof(bytes);
-  verifyHomeEvidence(files,[proof]);
-  requireCut(p.exportKey(proof)===key);
+  requireCut(homeProofKey(files,proof)===key);
   return proof;
 }
 
@@ -187,12 +190,19 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
         requireCut(result.sha256===a.sha256 && result.bytes===a.bytes);
         return result;
       }
-      const exports = new Map<string,Artifact>();
+      const exports = new Map<string,Artifact>(), committed = new Map<string,Artifact>();
+      const byId = new Map(units.map(unit=>[unit.id,unit]));
       async function dependencies(unit:Unit) {
         const proofs:Artifact[] = [], homes:HomeProof[] = [];
-        for (const key of new Set(unit.requires)) {
+        const completed:{unit:string;machine:MachineId;artifact:Artifact}[] = [];
+        for (const id of unit.requires) {
+          const source = byId.get(id), receipt = committed.get(id);
+          requireCut(source && receipt && source.files.every(f=>!pending.has(fileKey(source.machine,f))));
+          completed.push({unit:id,machine:source.machine,artifact:await copy(source.machine,unit.machine,receipt)});
+        }
+        for (const key of unit.proofs) {
           const source = producers.get(key);
-          requireCut(source && source.files.every(f=>!pending.has(f)));
+          requireCut(source && source.files.every(f=>!pending.has(fileKey(source.machine,f))));
           let ref = exports.get(key);
           if (!ref) {
             const produced = await effect({unit:source,verb:"db:export",key});
@@ -203,10 +213,10 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
           proofs.push(await copy(hub,unit.machine,ref));
         }
         verifyHomeEvidence(files,homes);
-        return proofs.length ? effect({unit,verb:"db:proof",proofs}) : undefined;
+        return completed.length ? effect({unit,verb:"db:proof",proofs,completed}) : undefined;
       }
       for (const unit of units) {
-        if (unit.files.some(f=>pending.has(f))) {
+        if (unit.files.some(f=>pending.has(fileKey(unit.machine,f)))) {
           const proof = await dependencies(unit);
           await guard();
           const {input,ordinal,parent} = await p.prepare(d,plan,{unit,verb:"db:apply",proof});
@@ -224,10 +234,12 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
             await p.dispatchRecorded(saved,intent);
           } else await d.effect(unit.machine,"db:apply",input,ordinal);
           await settledRun();
-          for (const f of unit.files) pending.delete(f);
+          for (const f of unit.files) pending.delete(fileKey(unit.machine,f));
           await unchanged();
         }
-        await p.verifyCommitted(unit,await effect({unit,verb:"db:committed"}));
+        const receipt = await effect({unit,verb:"db:committed"});
+        await p.verifyCommitted(unit,receipt);
+        committed.set(unit.id,receipt);
       }
       await settledRun();
       requireCut(latch && !(await scan(p,d,r)).size);
@@ -239,10 +251,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
   };
 }
 
-type At = Stage["manifest"]["from"];
-type Inputs = <T>(site:Site,q:Request,parse:(v:unknown)=>T)=>T;
-type LocalCut = {site:Site;plan:LedgerPlan;proof?:Ref;at:At};
-type WriteInputs = {unit:string;plan:Ref;key:string|null;proof:Ref|null;exports:readonly Ref[]};
+type WriteInputs = {unit:string;plan:Ref;key:string|null;proof:Ref|null;exports:readonly Ref[];completed:readonly Ref[]};
 export type WritePorts = {
   // Resolve the saved child and its exact inputs from the record, not the request body.
   bind(site:Site,q:Request):Promise<{cut:Cut;plan:LedgerPlan;unit:Unit;inputs:WriteInputs;intent:ApplyIntent}>;
@@ -253,10 +262,17 @@ export type WritePorts = {
   observeUnit(c:LocalCut,u:Unit):Promise<Artifact>;
   exportHome(c:LocalCut,u:Unit,key:string):Promise<Artifact>;
   readHomes(c:LocalCut,refs:readonly Ref[]):Promise<readonly HomeProof[]>;
-  writeProof(c:LocalCut,homes:readonly HomeProof[]):Promise<Artifact>;
+  // Reopen the exact independently observed db:committed producers in the authenticated run.
+  readCompleted(c:LocalCut,refs:readonly Ref[],required:readonly string[]):Promise<readonly string[]>;
+  writeProof(c:LocalCut,homes:readonly HomeProof[],completed:readonly string[]):Promise<Artifact>;
   checked:ApplyPorts["checked"];
-  exportKey:ApplyPorts["exportKey"];
 };
+export function bindLocalWritePorts(input:Omit<WritePorts,"checkLocal"|"applyUnit"|"observeUnit">,
+  local:Omit<LocalPorts,"order"|"cold">):WritePorts {
+  const operations = createOrderedLocal({...local,cold:input.cold});
+  return {...input,...operations};
+}
+
 export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<WriteVerb,Provider> {
   return function applyProviders(read) {
     function provider(verb:WriteVerb):Provider {
@@ -272,6 +288,8 @@ export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<Wr
         }
         const {cut,plan,unit,inputs,intent} = await p.bind(site,q);
         requireCut(cut.id==="ledger-v15" && cut.mode==="apply" && cut.release===plan.release &&
+          Array.isArray(unit.requires) && Array.isArray(unit.proofs) && new Set(unit.requires).size===unit.requires.length &&
+          new Set(unit.proofs).size===unit.proofs.length &&
           intent.plan===plan.confirm && intent.answer.from.run===q.run && unit.machine===site.machine &&
           inputs.unit===unit.id && inputs.plan.from.run===q.run && inputs.plan.artifact.sha256===plan.plan.sha256);
         read(site,q,value=>{
@@ -287,7 +305,7 @@ export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<Wr
           c.proof = inputs.proof;
         }
         if (verb!=="db:export") requireCut(inputs.key===null);
-        if (verb!=="db:proof") requireCut(!inputs.exports.length);
+        if (verb!=="db:proof") requireCut(!inputs.exports.length && !inputs.completed.length);
         await fence();
         switch (verb) {
           case "db:apply":
@@ -301,11 +319,15 @@ export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<Wr
             requireCut(inputs.key && unit.exports.includes(inputs.key));
             return p.exportHome(c,unit,inputs.key);
           case "db:proof": {
-            requireCut(keys.length && inputs.exports.length===keys.length && inputs.exports.every(ref=>ref.from.run===q.run));
-            const homes = await p.readHomes(c,inputs.exports);
-            verifyHomeEvidence(await p.checked(plan),homes);
-            requireCut(homes.length===keys.length && homes.every((home,i)=>p.exportKey(home)===keys[i]));
-            return p.writeProof(c,homes);
+            requireCut(keys.length && inputs.completed.length===keys.length && inputs.completed.every(ref=>ref.from.run===q.run) &&
+              new Set(inputs.completed.map(ref=>ref.from.action)).size===inputs.completed.length &&
+              inputs.exports.length===unit.proofs.length && inputs.exports.every(ref=>ref.from.run===q.run));
+            const completed = await p.readCompleted(c,inputs.completed,keys), homes = await p.readHomes(c,inputs.exports);
+            requireCut(completed.length===keys.length && new Set(completed).size===keys.length && keys.every(id=>completed.includes(id)));
+            const files = await p.checked(plan);
+            verifyHomeEvidence(files,homes);
+            requireCut(homes.length===unit.proofs.length && homes.every((home,i)=>homeProofKey(files,home)===unit.proofs[i]));
+            return p.writeProof(c,homes,completed);
           }
         }
       }

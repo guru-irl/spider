@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { canonicalJson, type Artifact, type Provider, type Request, type Site } from "../deploy-wire";
-import { prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
+import { bindPreparationPorts, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
 import type { FleetRun } from "../fleet-record";
 
 const hash = (value:string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -327,8 +327,26 @@ function providerFixture(verb:string,role:"act"|"observe" = "act") {
     async writePlan() { throw Error("unused"); },
     async observe(_site:Site,q:Request,nonce:string) { log.push("observe"); return {action:q.action,target:q.target,at:11,job:nonce,digest:hash("observed"),facts:{}}; },
   };
-  return {site,request,ports,ref,log,setInput:(v:unknown)=>{input=v;},stale:()=>{isQuiet=false;},failRestarters:()=>{restartersSafe=false;}};
+  return {site,request,ports,inventory,ref,log,setInput:(v:unknown)=>{input=v;},stale:()=>{isQuiet=false;},failRestarters:()=>{restartersSafe=false;}};
 }
+
+describe("joined preparation ports", () => {
+  it("refuses collection without fresh quiet and restarter proof",async () => {
+    const f = providerFixture("db:collect"), b = {...f.ref,from:{...f.ref.from,action:hash("backup-b")}};
+    const scope:PlanScope = {cohort:[f.site.machine],limits:{[f.site.machine]:{partBytes:100,planBytes:100}},backups:{[f.site.machine]:{a:f.ref,b}}};
+    const joined = bindPreparationPorts({...f.ports,approvedScope:async()=>{throw Error("unbound enrollment");},planBinding:async()=>{throw Error("unbound record");}});
+    f.stale();
+    await expect(joined.collect(f.site,f.inventory,`ledger-${run}`,"first",{run,action:hash("collect"),slot:"act"},scope)).rejects.toThrow("migration-quiet-required");
+    await expect(joined.plan(f.site,[],100,f.ports.planIO,{run,action:hash("plan"),slot:"act"},scope)).rejects.toThrow("migration-quiet-required");
+    expect(f.log).not.toContain("collect");
+    await expect(joined.discover(f.site)).rejects.toThrow("unbound enrollment");
+    await expect(joined.planScope(f.site,f.request)).rejects.toThrow("unbound record");
+    expect(f.log).not.toContain("discover");
+    const other = providerFixture("db:collect"); other.failRestarters();
+    const blocked = bindPreparationPorts({...other.ports,approvedScope:async()=>{throw Error("unbound enrollment");},planBinding:async()=>{throw Error("unbound record");}});
+    await expect(blocked.collect(other.site,other.inventory,`ledger-${run}`,"first",{run,action:hash("collect"),slot:"act"},scope)).rejects.toThrow("migration-restarters-required");
+  });
+});
 
 describe("first-plan providers", () => {
   it("registers exactly the seven trial verbs and no conversion provider", () => {

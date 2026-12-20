@@ -4,7 +4,9 @@ import { dirname } from "node:path";
 import { captureLegacyShim, installLegacyFence, saveLegacyFence, type ShimSnapshot } from "./deploy-legacy-shim";
 import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Check, type Request, type Session, type Site, type Stage } from "./deploy-wire";
 import type { Release } from "./deploy-release";
-import { parseSourceList, type SourceList } from "./ledger-upgrade-inventory";
+import { parseSourceList } from "./ledger-upgrade-inventory";
+import type { Cut } from "./deploy-migration";
+import type { Inventory } from "./deploy-ledger-sources";
 import { readSelection } from "./deploy-roster";
 import { formatBuildId, parseBuildId } from "../../../scripts/build-id.mjs";
 
@@ -33,13 +35,11 @@ export function calculateLegacySpace(volumes:readonly SpaceVolume[]):readonly {d
   return result.sort((a,b) => a.device < b.device ? -1 : a.device > b.device ? 1 : 0);
 }
 type At = Stage["manifest"]["from"];
-export type LegacyCut = {id:"ledger-v15";mode:"trial"|"apply";attempt:string;approval:string;scope:string;release:string;old:Readonly<Record<string,string>>;helper:string;policy:string;window:{start:number;end:number};environment:"isolated"|"live"};
-export type LegacyInventory = {sources:SourceList;stores:readonly string[];state:readonly string[];replyBytes:number;digest:string};
 export type LegacyProbe = {scope:string;policy:string;build:LegacyBuildEvidence;loaders:LoaderEvidence;space:readonly SpaceVolume[];
   reservations:readonly {device:string;bytes:number;verified:boolean}[];oldSchema:number;newSchema:number;stageRequest:Request;stage:Artifact;
   readiness:{fixture:string;observedFixture:string;inspection:string;observedInspection:string;format:number};
   wrapper:{approved:string;observed:string};newShim:{approved:string;observed:string}};
-export type LegacyPorts = {cut:LegacyCut;inventory(site:Site):Promise<LegacyInventory>;
+export type LegacyPorts = {cut:Cut;inventory(site:Site):Promise<Inventory>;
   active(site:Site):Promise<{revision:string;build:string;tree:string;loaders:readonly string[]}>;
   blocked(site:Site):Promise<Check>;verifyStage(site:Site,q:Request):Promise<Artifact>;
   probe?(site:Site,release:Release,at:At):Promise<LegacyProbe>;

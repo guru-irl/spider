@@ -51,7 +51,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const inputs = { roster: ref('roster.json'), external: ref('external.json'), writers: ref('writers.json'),
       stage: ref('stage.json'), proof: ref('legacy-capability.json'), pauseAction };
     const q: Request = { action: pauseAction, target: machine, run, parent: run, version: 1, role: 'act', nonce: id(101),
-      ordinal: 0, revision: 1, specSha256: digest('spec'), workerSha256: digest('worker'), input: artifact('spec.json'),
+      ordinal: 0, revision: 1, specSha256: digest('spec'), workerSha256: digest('worker'), input: artifact('spec.json'), inputsSha256: digest('inputs'),
       step: 'pause', verb: 'pause', intentAt: clock.now() };
     const stop: Request = { ...q, action: digest('stop'+machine), step: 'stop', verb: 'stop' };
     const state = { transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,

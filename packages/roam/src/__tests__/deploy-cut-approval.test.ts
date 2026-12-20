@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 vi.mock("../../../subagents/src/process-identity.js",()=>({processStartTime:()=>"synthetic:1"}));
-import { canonicalJson } from "../deploy-wire";
+import { canonicalJson, type Site, type Request } from "../deploy-wire";
+import { bindRetainedPlanScope } from "../deploy-ledger-prepare";
 import { bindCut, readCut, retainCut, readRetainedCut, planScope, checkCutForLaunch, describeCutScope, type ApprovalBinding, type BackupProducer, type Context, type Cut, type CutPorts, type Scope, type ScopeDocument, type TrialEvidence, type Window } from "../deploy-cut-approval";
 import type { Approval } from "../deploy-release";
 
@@ -174,6 +175,14 @@ test("the run plan scope comes from the approved static scope and verified produ
   expect(result.limits[machines[0].id]).toEqual({partBytes:1234,planBytes:5678});
   expect(result.backups[machines[0].id]).toEqual({a:rows[0].ref,b:rows[1].ref});
   expect(verified).toHaveLength(16);
+  const site:Site = {root,agentDir:root,machine:machines[0].id,role:"hub",runDir:join(root,"roam/deploy/runs")};
+  const q:Request = {version:1,run,target:site.machine,action:h("a"),parent:id(92),ordinal:0,revision:0,intentAt:100,step:"preflight",verb:"preflight",role:"act",nonce:id(93),specSha256:h("b"),workerSha256:h("c"),inputsSha256:null,input:{name:"input.json",sha256:h("d"),bytes:1}};
+  const joinedVerified:string[]=[];
+  const joined=bindRetainedPlanScope(async()=>({approval:f.a,pin,cut,ports:{producers:async()=>rows,verify:async(m,v,ref)=>{joinedVerified.push(`${m}/${v}/${ref.from.action}`);}}}));
+  expect(await joined(site,q)).toEqual(result);
+  expect(joinedVerified).toHaveLength(16);
+  await expect(joined(site,{...q,run:id(91)})).rejects.toThrow();
+  await expect(joined(site,{...q,target:machines[1].id})).rejects.toThrow();
   await expect(planScope(root,f.a,pin,run,cut,{producers:async()=>rows.slice(1),verify:async()=>{}})).rejects.toThrow();
   await expect(planScope(root,f.a,pin,run,cut,{producers:async()=>[...rows,rows[0]],verify:async()=>{}})).rejects.toThrow();
   const foreign=structuredClone(rows);foreign[0].ref.from.run=id(91);

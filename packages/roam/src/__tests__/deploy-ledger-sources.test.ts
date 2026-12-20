@@ -1,17 +1,17 @@
 import { createHash } from "node:crypto";
-import nodeFs, { copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import nodeFs, { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { openSqliteRaw } from "@spider/db-core";
 import { deployFakes } from "./deploy-fakes";
 import { canonicalJson } from "../deploy-wire";
-import { discoverSources, inventoryEvidence, type DiscoveryScope } from "../deploy-ledger-sources";
+import { discoverEnrolledSources, discoverSources, inventoryEvidence, type DiscoveryScope } from "../deploy-ledger-sources";
 
 const MACHINE = "00000000-0000-4000-8000-000000000002";
-function fixture() {
+function fixture(registerCleanup:(close:()=>void)=>void = onTestFinished) {
   const base = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "ledger-sources-"));
-  onTestFinished(() => rmSync(base, {recursive:true, force:true}));
+  registerCleanup(() => rmSync(base, {recursive:true, force:true}));
   const root = join(base,"global"), agentDir = join(base,"agent"), runDir = join(base,"runs");
   mkdirSync(join(root,"roam"),{recursive:true,mode:0o700});
   mkdirSync(join(agentDir,"sessions"),{recursive:true,mode:0o700});
@@ -42,34 +42,61 @@ it("missing former writer blocks planning", async () => {
   expect(valid.stores).toEqual([f.catalog]);
 });
 
-it("registered stub survives checkout removal", async () => {
-  const f = fixture(), template = join(f.base,"template.bin");
-  const db = openSqliteRaw(template);
-  db.pragma("page_size = 512");
-  db.exec("CREATE TABLE run_events(type TEXT,run_id TEXT,payload TEXT,summary TEXT)"); db.close();
-  const common = join(f.base,"common"), repoDir = join(common,"spider"); mkdirSync(repoDir,{recursive:true});
-  const repo = join(repoDir,"repo.db"), repoDb = openSqliteRaw(repo);
+it("requires independent former-writer coverage before returning an enrolled inventory", async () => {
+  const f = fixture(), project = join(f.base,"former"), dir = join(project,".spider"), store = join(dir,"project.db");
+  mkdirSync(dir,{recursive:true});
+  const db = openSqliteRaw(store);
+  db.exec("CREATE TABLE run_events(type TEXT,run_id TEXT,payload TEXT)"); db.close();
+  const repo = join(dir,"repo.db"), repoDb = openSqliteRaw(repo);
   repoDb.exec("CREATE TABLE fixture(id INTEGER)"); repoDb.close();
   const catalog = openSqliteRaw(f.catalog);
-  const insert = catalog.prepare("INSERT INTO projects VALUES (?,?,?,?,?)");
-  const paths:string[] = [];
-  catalog.transaction(() => {
-    for (let i=0;i<504;i++) {
-      const project = join(f.base,"retained",String(i));
-      const dir = join(project,".spider"); mkdirSync(dir,{recursive:true});
-      const path = join(dir,"project.db"); copyFileSync(template,path); paths.push(path);
-      insert.run(project,project,common,"shared",path);
-    }
-  })();
-  catalog.close(); unlinkSync(template);
-  const firstRoot = join(f.base,"retained","0"), inode = statSync(firstRoot).ino;
-  const inventory = await discoverSources(f.site,f.scope);
-  expect(inventory.sources.projects).toHaveLength(504);
-  expect(inventory.sources.projects).toContainEqual({project:firstRoot,path:paths[0]});
-  expect(inventory.sources.repos).toContainEqual({project:firstRoot,path:repo});
-  expect(inventory.stores).toHaveLength(506);
-  expect(inventory.stores).toEqual(expect.arrayContaining(paths));
-  expect(statSync(firstRoot).ino).toBe(inode);
+  catalog.prepare("INSERT INTO projects VALUES (?,?,NULL,NULL,?)").run(project,project,store); catalog.close();
+  const journalPath = join(f.root,"roam","journal.db"), journal = openSqliteRaw(journalPath);
+  journal.exec("CREATE TABLE roam_operations(result_json TEXT); CREATE TABLE roam_operation_actions(result_json TEXT)"); journal.close();
+  for (const file of [f.catalog,journalPath,store,repo]) chmodSync(file,0o600);
+  const catalogued = await discoverEnrolledSources(f.site,f.scope);
+  expect(catalogued.stores).toEqual([f.catalog,store,repo].sort());
+  const scope:DiscoveryScope = {...f.scope,formerWriters:[{path:store,scope:"worktree",project}]};
+  const result = await discoverEnrolledSources(f.site,scope);
+  expect(result.stores).toEqual([f.catalog,store,repo].sort());
+  expect(result.sources.projects).toContainEqual({path:store,project});
+  const unknown = join(f.base,"unknown.db"), extra = openSqliteRaw(unknown);
+  extra.exec("CREATE TABLE fixture(id INTEGER)"); extra.close(); chmodSync(unknown,0o600);
+  await expect(discoverEnrolledSources(f.site,scope)).rejects.toThrow();
+});
+
+describe("registered stubs", () => {
+  let f:ReturnType<typeof fixture>, repo = "", firstRoot = "", inode:number|bigint = 0, cleanup = () => {};
+  const paths:string[] = [], count = 504;
+  beforeAll(() => {
+    f = fixture(close => {cleanup = close;});
+    const template = join(f.base,"template.bin"), db = openSqliteRaw(template);
+    db.pragma("page_size = 512");
+    db.exec("CREATE TABLE run_events(type TEXT,run_id TEXT,payload TEXT,summary TEXT)"); db.close();
+    const common = join(f.base,"common"), repoDir = join(common,"spider"); mkdirSync(repoDir,{recursive:true});
+    repo = join(repoDir,"repo.db");
+    const repoDb = openSqliteRaw(repo); repoDb.exec("CREATE TABLE fixture(id INTEGER)"); repoDb.close();
+    const catalog = openSqliteRaw(f.catalog), insert = catalog.prepare("INSERT INTO projects VALUES (?,?,?,?,?)");
+    catalog.transaction(() => {
+      for (let i=0;i<count;i++) {
+        const project = join(f.base,"retained",String(i));
+        const dir = join(project,".spider"); mkdirSync(dir,{recursive:true});
+        const path = join(dir,"project.db"); copyFileSync(template,path); paths.push(path);
+        insert.run(project,project,common,"shared",path);
+      }
+    })();
+    catalog.close(); unlinkSync(template);
+    firstRoot = join(f.base,"retained","0"); inode = statSync(firstRoot).ino;
+  });
+  afterAll(() => cleanup());
+  it("survives checkout removal", async () => {
+    const inventory = await discoverSources(f.site,f.scope);
+    expect(inventory.sources.projects).toHaveLength(count);
+    expect(inventory.sources.projects).toContainEqual({project:firstRoot,path:paths[0]});
+    expect(inventory.sources.repos).toContainEqual({project:firstRoot,path:repo});
+    expect(inventory.stores).toEqual([f.catalog,repo,...paths].sort());
+    expect(statSync(firstRoot).ino).toBe(inode);
+  });
 });
 
 it("finds former native files, child transcripts and state beyond the roster", async () => {

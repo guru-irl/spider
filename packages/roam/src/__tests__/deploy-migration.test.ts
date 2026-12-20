@@ -2,8 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, test, vi } from "vitest";
-import { openRun } from "../fleet-record";
-import { deployFakes } from "./deploy-fakes";
+import { openRun, workerPins } from "../fleet-record";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import type { Entry, FleetRun, FleetSpec, TargetState } from "../fleet-record";
 import { allowChild, allowTrialChild, allowTrialStop, parseTrial, replayTrial, trialBarrier, type Child, type TrialBinding, type TrialJournal, type TrialProof, type TrialRun, type TrialState } from "../deploy-migration-record";
 
@@ -18,7 +18,7 @@ const cut:TrialState["cut"] = {id:"ledger-v15",mode:"trial",attempt:id(101),appr
 const state = ():TrialState => ({cut,firstApply:null,permits:[],plan:null,restored:[]});
 
 function baseRun():TrialRun {
-  const spec:FleetSpec = {version:2,run:runId,hub:machines[0]!,readyAt:0,archiveSha256:hash(40),releaseSha256:hash(3),schema:14,runtime:"node",runtimeSha256:worker,build:"v14",drainBudgetMs:120000,machines,homes:machines.map((machine,i) => ({sessionId:id(200+i),machine,epoch:1,owner:{pid:100+i,birth:"birth"},role:"ordinary",build:"v14"})),rosterSha256:hash(41),scopeSha256:hash(42),authoritySha256:hash(43),settings:Object.fromEntries(machines.map(m => [m,hash(44)]))};
+  const spec:FleetSpec = {version:2,run:runId,hub:machines[0]!,readyAt:0,archiveSha256:hash(40),releaseSha256:hash(3),schema:14,runtime:"node",...workerPins(runId,Object.fromEntries(machines.map(machine => [machine,worker]))),build:fixtureBuild,drainBudgetMs:120000,machines,homes:machines.map((machine,i) => ({sessionId:id(200+i),machine,epoch:1,owner:{pid:100+i,birth:"birth"},role:"ordinary",build:"v14"})),rosterSha256:hash(41),scopeSha256:hash(42),authoritySha256:hash(43),settings:Object.fromEntries(machines.map(m => [m,hash(44)]))};
   const targets:TargetState[] = machines.map(target => ({target,history:[],next:"preflight"}));
   const trial:TrialJournal = {events:[],version:3,run:runId,cut,workers:Object.fromEntries(machines.map(m => [m,worker])),generations:Object.fromEntries(machines.map(m => [m,7])),bindings:[],proofs:[],planned:[],children:[]};
   const run:FleetRun = {directory:"/synthetic/run",spec,specSha256:hash(45),revision:0,deadline:50000,lastAt:0,targets,next:targets.map(t => t.next),outcome:"active",sleepMs:0,unknownMs:0};

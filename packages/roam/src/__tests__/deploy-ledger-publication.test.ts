@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
-import { actionId, type Artifact, type Check, type Request, type Site } from "../deploy-wire";
-import { deployFakes } from "./deploy-fakes";
+import { actionId, canonicalJson, type Artifact, type Check, type Request, type Site } from "../deploy-wire";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
+import { workerPins } from "../fleet-record";
 import { createLedgerPublication, type ColdRead, type Cut, type Driver, type LegacyEvidence, type Pin, type PublicationPorts, type Ref } from "../deploy-ledger-publication";
 
 const run = "00000000-0000-4000-8000-000000000001";
@@ -21,7 +22,7 @@ function replace(path:string,bytes:string|Buffer):void {
 }
 const ref = (q:Request,name:string,bytes:string|Buffer):Ref => ({artifact:artifact(name,bytes),from:{run,action:q.action,slot:"act"}});
 
-type FixtureSite = {site:Site;q:Request;pin:Pin;proof:LegacyEvidence|null;unknown:number;manager:Check;shim:string;priorPath:string;release:string;record:string;pointer:string;pointerBytes:string};
+type FixtureSite = {site:Site;q:Request;pin:Pin;proof:LegacyEvidence|null;unknown:number;manager:Check;shim:string;priorPath:string;release:string;record:string;recordBytes:Buffer;manifestSha256:string;pointer:string;pointerBytes:string};
 function fixture() {
   const root = mkdtempSync(join(process.env.TMPDIR!,"ledger-publication-")), sealed:string[] = [];
   onTestFinished(() => {for (const dir of sealed) chmodSync(dir,0o700); rmSync(root,{recursive:true,force:true});});
@@ -31,16 +32,21 @@ function fixture() {
     const dir = join(root,String(index)); mkdirSync(dir,{mode:0o700});
     const site:Site = {...base,machine,role:index === ids.length-1 ? "hub" : "box",root:dir,agentDir:join(dir,"agent"),runDir:join(dir,"roam/deploy/runs")};
     const action = actionId(run,machine,"install",input.sha256,0);
-    const q:Request = {version:1,run,target:machine,action,parent:run,ordinal:0,revision:0,intentAt:10,step:"install",verb:"install",role:"act",nonce:"00000000-0000-4000-8000-000000000005",specSha256:hash("spec"),workerSha256:hash("worker"),input};
-    const shim = join(dir,"shim.js"), priorPath = join(dir,"prior-tree");
+    const q:Request = {version:1,run,target:machine,action,parent:run,ordinal:0,revision:0,intentAt:10,step:"install",verb:"install",role:"act",nonce:"00000000-0000-4000-8000-000000000005",specSha256:hash("spec"),workerSha256:hash("worker"),input,inputsSha256:input.sha256};
+    const shim = site.role === "hub" ? join(site.agentDir,"extensions/spider.ts") : join(dir,"shim.js"), priorPath = join(dir,"prior-tree");
+    if (site.role === "hub") mkdirSync(join(site.agentDir,"extensions"),{recursive:true,mode:0o700});
     const releaseRoot = site.role === "box" ? join(dir,"runtime/spider-releases",cut.release) : join(dir,"spider");
     const release = site.role === "box" ? join(releaseRoot,"node_modules/@guru-irl/spider") : releaseRoot;
     mkdirSync(release,{recursive:true,mode:0o700}); writeFileSync(shim,inert,{mode:0o600}); writeFileSync(priorPath,"old tree",{mode:0o600});
     const meta = join(releaseRoot,".spider-deploy"), record = join(meta,"published.json");
-    mkdirSync(meta,{mode:0o700}); writeFileSync(record,"published",{mode:0o400}); chmodSync(meta,0o500); sealed.push(meta);
+    const manifest = canonicalJson({version:1,archiveSha256:cut.release,entries:[]}), manifestSha256 = hash(manifest);
+    const platforms = canonicalJson({version:1,archiveSha256:cut.release,manifestSha256,platforms:[]});
+    const recordBytes = Buffer.from(canonicalJson({version:1,run,archiveSha256:cut.release,manifestSha256,manifest,
+      platformsSha256:hash(platforms),platforms,approvalSha256:hash("approval")}));
+    mkdirSync(meta,{mode:0o700}); writeFileSync(record,recordBytes,{mode:0o400}); chmodSync(meta,0o500); sealed.push(meta);
     const pointer = site.role === "box" ? join(dir,"roam/active-release.json") : join(dir,"roam/deploy",`published-${machine.slice(0,8)}.json`);
     mkdirSync(join(dir,"roam/deploy"),{recursive:true,mode:0o700});
-    const pointerBytes = site.role === "box" ? JSON.stringify(release) : JSON.stringify({version:1,machine,packageDir:release,archiveSha256:cut.release,manifestSha256:hash("manifest"),recordSha256:hash("published")});
+    const pointerBytes = site.role === "box" ? JSON.stringify(release) : canonicalJson({version:1,machine,packageDir:release,archiveSha256:cut.release,manifestSha256,recordSha256:hash(recordBytes)});
     writeFileSync(pointer,pointerBytes,{mode:0o600});
     const node = join(release,"node"); writeFileSync(node,"node",{mode:0o700}); chmodSync(node,0o700);
     writeFileSync(join(release,"native"),"native",{mode:0o600});
@@ -48,13 +54,13 @@ function fixture() {
     writeFileSync(join(release,"binding"),"binding",{mode:0o600});
     writeFileSync(join(release,"replacements.json"),JSON.stringify({version:1,run,action,replacements:[]}),{mode:0o600});
     const proof:LegacyEvidence = {run,machine,attempt:cut.attempt,schema:14,build:cut.old[machine],prior:{tree:ref(q,"tree.json","old tree"),sha:hash("old tree"),path:priorPath},inert:{bytes:Buffer.from(inert),sha256:hash(inert),successor:ref(q,"successor.json","successor")}};
-    return {site,q,pin:{machine,ref:ref(q,"install.json","install")},proof,unknown:0,manager:good,shim,priorPath,release,record,pointer,pointerBytes};
+    return {site,q,pin:{machine,ref:ref(q,"install.json","install")},proof,unknown:0,manager:good,shim,priorPath,release,record,recordBytes,manifestSha256,pointer,pointerBytes};
   });
   const find = (machine:string) => {const found = sites.find(row => row.site.machine === machine); if (!found) throw Error("unknown-site"); return found;};
   const cold = (row:FixtureSite):ColdRead => ({census:{homes:[],writers:artifact("writers.json","writers"),unknown:row.unknown,turns:[],busy:[],strictness:"migration",valid:true},restarters:{...row.manager,strictness:"migration"}});
   const pins = sites.map(row => row.pin), history:{completed:Pin[];unresolved:string[]} = {completed:[...pins],unresolved:[]};
   const authorization = {committed:true,ready:true};
-  const spec:Driver["run"]["spec"] = {version:2,run,hub:ids[2],runtime:"/synthetic/node",runtimeSha256:hash("worker"),drainBudgetMs:120000,machines:ids,homes:[],rosterSha256:hash("roster"),scopeSha256:hash("scope"),authoritySha256:hash("authority"),settings:Object.fromEntries(ids.map(id => [id,hash("settings")])),readyAt:1,archiveSha256:hash("archive"),releaseSha256:hash("release"),schema:15,build:"synthetic"};
+  const spec:Driver["run"]["spec"] = {version:2,run,hub:ids[2],runtime:"/synthetic/node",...workerPins(run,Object.fromEntries(ids.map(id => [id,hash("worker")]))),drainBudgetMs:120000,machines:ids,homes:[],rosterSha256:hash("roster"),scopeSha256:hash("scope"),authoritySha256:hash("authority"),settings:Object.fromEntries(ids.map(id => [id,hash("settings")])),readyAt:1,archiveSha256:hash("archive"),releaseSha256:hash("release"),schema:15,build:fixtureBuild};
   const d:Driver = {run:{directory:root,spec,specSha256:hash("spec"),revision:0,deadline:100,lastAt:10,targets:[],next:[],outcome:"active",sleepMs:0,unknownMs:0},cut,sites:ids,
     async effect() {throw Error("not-used");},async read() {throw Error("not-used");},async transfer() {throw Error("not-used");},async check() {}};
   const p:PublicationPorts = {
@@ -68,16 +74,34 @@ function fixture() {
     async siteRole(_d,machine) {return find(machine).site.role;},
     async installContext(_d,pin) {const row = find(pin.machine); return {site:row.site,q:row.q};},
     async installCold(_d,pin) {return cold(find(pin.machine));},
+    async publicationBinding(_d,pin) {const row = find(pin.machine);
+      return {packageDir:row.release,archiveSha256:cut.release,manifestSha256:row.manifestSha256};},
     async installed(_d,pin) {
       const row = find(pin.machine), file = (name:string) => join(row.release,name);
       const matches = (name:string,value:string):Check => {try {return readFileSync(file(name),"utf8") === value ? good : bad;} catch {return bad;}};
       const pointer = readFileSync(row.pointer,"utf8") === row.pointerBytes ? good : bad;
-      const record = readFileSync(row.record,"utf8") === "published" && (statSync(row.record).mode & 0o777) === 0o400 ? good : bad;
+      const record = readFileSync(row.record).equals(row.recordBytes) && (statSync(row.record).mode & 0o777) === 0o400 ? good : bad;
       return {machine:pin.machine,shimSha256:hash(readFileSync(row.shim)),checks:{modes:(statSync(file("node")).mode & 0o777) === 0o700 ? good : bad,node:matches("node","node"),native:matches("native","native"),settings:matches("settings","settings"),pointer,binding:matches("binding","binding"),replacements:matches("replacements.json",JSON.stringify({version:1,run,action:row.q.action,replacements:[]})),publishedRecord:record}};
     },
   };
   return {sites,pins,d,p,cut,authorization,history};
 }
+
+test("an injected installed success cannot hide a bad hub publication record",async () => {
+  const f = fixture();
+  f.p.installed = async (_driver,pin) => ({machine:pin.machine,shimSha256:hash(inert),checks:{modes:good,node:good,native:good,
+    settings:good,pointer:good,binding:good,replacements:good,publishedRecord:good}});
+  chmodSync(f.sites[2].record,0o600);
+  await expect(createLedgerPublication(f.p).verifyCohortInstall(f.d,f.pins)).rejects.toThrow();
+});
+
+test("an injected installed success cannot hide a bad box publication record",async () => {
+  const f = fixture();
+  f.p.installed = async (_driver,pin) => ({machine:pin.machine,shimSha256:hash(inert),checks:{modes:good,node:good,native:good,
+    settings:good,pointer:good,binding:good,replacements:good,publishedRecord:good}});
+  chmodSync(f.sites[0].record,0o600);
+  await expect(createLedgerPublication(f.p).verifyCohortInstall(f.d,f.pins)).rejects.toThrow();
+});
 
 test("one unknown box keeps every restart closed",async () => {
   const f = fixture(), publication = createLedgerPublication(f.p);

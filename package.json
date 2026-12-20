@@ -42,6 +42,8 @@
     "scripts/extension-shim.mjs",
     "scripts/package-extension.ts",
     "scripts/pi-agent-dir.mjs",
+    "scripts/release/legacy-selection-probe.mjs",
+    "scripts/release/ledger-readiness.mjs",
     "packages/superpowers/skills",
     "packages/superpowers/spider-skills",
     "packages/pstack/skills",

@@ -1,3 +1,4 @@
+import type { Inventory } from './deploy-ledger-sources';
 import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -15,12 +16,11 @@ import type { Digest } from './fleet-record';
 import type { Session, Site } from './deploy-wire';
 import { observeProcesses, parseProcessCandidates, readFeedWriterRecords, readScratchRoots, type ProcessSnapshot, type UnknownWriter } from './deploy-processes';
 import { ledgerPlatform, type Descriptor, type Listener } from './deploy-ledger-descriptors';
-import { parseSourceList, type SourceList } from './ledger-upgrade-inventory';
+import { parseSourceList } from './ledger-upgrade-inventory';
 import { openDiagnosticSnapshot } from './diagnostic-snapshot';
 import { scanBackgroundScratch, runWriterFields } from './relocate/local-writers';
 import type { SessionId } from './relocate/types';
 
-type Inventory = { sources: SourceList; stores: readonly string[]; state: readonly string[]; replyBytes: number; digest: Digest };
 type Identity = { uid: number; boot: string; birth: string; executable: Digest; path?: string };
 type Pin = Identity & { pid: number; role: 'owner' | 'broker' | 'excluded' | 'service' };
 type Resident = { session: string; machine: string; root: string; file: string };

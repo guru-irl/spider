@@ -11,6 +11,7 @@ import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { parsePlacement } from "./relocate/journal";
 import { artifactPath, canonicalJson, type Artifact, type Site, type Stage } from "./deploy-wire";
 import type { Digest } from "./fleet-record";
+import { formerWriters, requireWriterCoverage } from "./deploy-ledger-writers";
 
 // The caller binds this to the approved, independently obtained site scope.
 export type DiscoveryScope = {
@@ -132,6 +133,18 @@ function rejectUnknownSqlite(files:readonly string[]):void {
   if (result.error || result.status !== 0 || result.signal) fail();
 }
 function digestInventory(input:Omit<Inventory,"digest">):Digest {return hash(canonicalJson(input));}
+
+export async function discoverEnrolledSources(site:Site, scope:DiscoveryScope):Promise<Inventory> {
+  if (!scope) return fail();
+  const target = structuredClone(site), approved = structuredClone(scope);
+  const unchanged = () => canonicalJson(site) === canonicalJson(target) && canonicalJson(scope) === canonicalJson(approved);
+  const former = await formerWriters(target,approved.roots);
+  if (!unchanged() || former.machine !== target.machine) return fail();
+  const inventory = await discoverSources(target,{...approved,state:[...new Set([...approved.state,...former.state])]});
+  if (!unchanged()) return fail();
+  requireWriterCoverage(target,inventory,former);
+  return inventory;
+}
 
 export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<Inventory> {
   try {

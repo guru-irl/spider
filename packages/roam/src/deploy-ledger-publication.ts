@@ -1,18 +1,15 @@
+import type { At, Ref, Pin, Cut, DbVerb, Driver } from './deploy-migration';
+export type { At, Ref, Pin, Cut, DbVerb, Driver } from './deploy-migration';
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { MachineId } from "@spider/db-core/roam/types";
-import type { Digest, FleetRun } from "./fleet-record";
-import type { Artifact, Check, Request, Site, Stage } from "./deploy-wire";
-import { requireMigrationRestarters, type InhibitionJournal, type PinnedCoreRoute, type RestarterCheck } from "./deploy-inhibit";
+import type { Digest } from "./fleet-record";
+import type { Artifact, Check, Request, Site } from "./deploy-wire";
+import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from "./deploy-inhibit";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
+import { publishedBoxRecord, publishedInertRecord, type PublicationRecordBinding } from "./deploy-publication-record";
 
-export type At = Stage["manifest"]["from"];
-export type Ref = InhibitionJournal;
-export type Pin = {machine:MachineId;ref:Ref};
-export type Cut = {id:"ledger-v15";mode:"trial"|"apply";attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:{start:number;end:number};environment:"isolated"|"live"};
-export type DbVerb = "db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight"|"db:apply"|"db:export"|"db:proof"|"db:committed";
-export type Driver = {run:FleetRun;cut:Cut;sites:readonly MachineId[];effect(target:MachineId,verb:DbVerb,input:Artifact,ordinal:number):Promise<Artifact>;read(target:MachineId,ref:Artifact):Promise<Buffer>;transfer(from:MachineId,to:MachineId,ref:Artifact):Promise<Artifact>;check():Promise<void>};
 export type BeforePublish = (site:Site,prior:Artifact,from:At,journal:Ref,route:PinnedCoreRoute,at:At)=>Promise<void>;
 export type LegacyPublication = {prior(site:Site,q:Request):Promise<{tree:Ref;sha:Digest;path:string}>;inert(site:Site,q:Request):Promise<{bytes:Buffer;sha256:Digest;successor:Ref}>;beforePublish:BeforePublish};
 export type LegacyEvidence = {run:string;machine:MachineId;attempt:string;schema:14;build:Digest;prior:{tree:Ref;sha:Digest;path:string};inert:{bytes:Buffer;sha256:Digest;successor:Ref}};
@@ -27,6 +24,7 @@ export type InstallHistory = {completed:readonly Pin[];unresolved:readonly Machi
 // switchCold binds the supplied journal and route to fresh stopped and inactive evidence.
 // installHistory includes every unresolved action and every independently observed install.
 // siteRole and installContext bind the enrolled cohort and the saved request.
+// publicationBinding authenticates the exact saved install path and release pins.
 // installed combines a fresh independent installed-path observation with verified
 // publication-record and replacements artifacts, including their origin and hashes.
 export type PublicationPorts = {
@@ -40,6 +38,7 @@ export type PublicationPorts = {
   siteRole(d:Driver,machine:MachineId):Promise<Site["role"]>;
   installContext(d:Driver,pin:Pin):Promise<{site:Site;q:Request}>;
   installCold(d:Driver,pin:Pin):Promise<ColdRead>;
+  publicationBinding(d:Driver,pin:Pin):Promise<PublicationRecordBinding>;
   installed(d:Driver,pin:Pin,inertSha256:Digest):Promise<InstalledReadback>;
 };
 export type BeforePublishCold = (site:Site,prior:Artifact,from:At,journal:Ref,route:PinnedCoreRoute,at:At)=>Promise<ColdRead>;
@@ -125,6 +124,9 @@ export function createLedgerPublication(p:PublicationPorts):{ledgerPublication(s
         await d.check();
         const legacy = await ledgerPublication(site,q,d.cut), shim = await legacy.inert(site,q);
         requireCold(await p.installCold(d,pin));
+        const binding = await p.publicationBinding(d,pin);
+        if (site.role === "hub") await publishedInertRecord(site,q,legacy,binding);
+        else await publishedBoxRecord(site,q.run,binding);
         const readback = await p.installed(d,pin,shim.sha256);
         requireValid(readback && readback.machine === pin.machine && readback.shimSha256 === shim.sha256 && readback.checks &&
           [readback.checks.modes,readback.checks.node,readback.checks.native,readback.checks.settings,readback.checks.pointer,

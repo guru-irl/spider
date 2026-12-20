@@ -1,3 +1,5 @@
+import type { Pin } from './deploy-migration';
+export type { Pin } from './deploy-migration';
 import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
@@ -10,7 +12,6 @@ import type { Digest } from "./fleet-record";
 import type { MigrationRequest } from "./deploy-ledger-driver";
 import { privateBytes, privateDirectory } from "./fleet-observe";
 
-export type Pin = {machine:MachineId;ref:InhibitionJournal};
 export type TransferPorts = {
   hub:Site;
   sites:ReadonlyMap<MachineId,Site>;

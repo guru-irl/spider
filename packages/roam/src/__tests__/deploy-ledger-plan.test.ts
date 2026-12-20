@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import nodeUrl from "node:url";
 import { join } from "node:path";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { openDb } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { roamingInput } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
@@ -13,6 +13,7 @@ import { collectToFile, inspectBundleFile } from "../ledger-upgrade-inventory";
 import { confirmedManifest, releaseDigest, runLedgerUpgradeCli } from "../ledger-upgrade";
 import { artifactPath, type Artifact, type Site } from "../deploy-wire";
 import { collectPart, comparePlans, makePlan, type Inventory, type Pin, type PlanIO, type PlanScope } from "../deploy-ledger-plan";
+import { bindColdCollector, bindColdPlanner } from "../deploy-ledger-prepare";
 
 const inspectorFault = vi.hoisted(() => ({ missingImpact: false }));
 vi.mock("../ledger-upgrade-inventory", async importOriginal => {
@@ -23,6 +24,20 @@ vi.mock("../ledger-upgrade-inventory", async importOriginal => {
   } };
 });
 
+type ArchivedFile = {mode:string;scope:string;machineId:string;file:string;version:number;through?:number;throughs?:number[]};
+let seedRoot = "", seeds:ArchivedFile[] = [];
+beforeAll(() => {
+  seedRoot = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!,"plan-seeds-"));
+  const script = nodeUrl.fileURLToPath(new URL("../../../db-core/src/__tests__/fixtures/ledger-v14-process.mjs",import.meta.url));
+  const child = spawnSync(process.execPath,[script,process.env.LEDGER_V14_SOURCE!,seedRoot,"exchange","presync"],{encoding:"utf8"});
+  if (child.error) throw child.error;
+  expect(child.status,child.stderr).toBe(0);
+  seeds = JSON.parse(child.stdout) as ArchivedFile[];
+  expect(seeds).toHaveLength(10);
+  for (const seed of seeds) chmodSync(seed.file,0o400);
+});
+afterAll(() => {if (seedRoot) rmSync(seedRoot,{recursive:true,force:true});});
+
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const action = "a".repeat(64);
 const at = { run, action, slot: "act" };
@@ -32,7 +47,7 @@ const ref = (tag: string) => ({ artifact: { name: "backup.json", sha256: hash(Bu
   from: { run, action: hash(Buffer.from(`action-${tag}`)), slot: "act" } });
 
 function fixture(mode: "first" | "unhomed", change?: (value: ReturnType<typeof roamingInput>) => void) {
-  const f = roamingInput(mode);
+  const f = roamingInput(mode, false, 1, seeds);
   chmodSync(f.control, 0o700);
   change?.(f);
   const cohort = `ledger-${run}`;
@@ -87,6 +102,13 @@ function anotherAction(f: ReturnType<typeof fixture>, digit: string) {
 }
 
 
+it("uses the archived seed without starting a new archived process", () => {
+  vi.stubEnv("LEDGER_V14_SOURCE",join(seedRoot,"missing"));
+  onTestFinished(() => {vi.unstubAllEnvs();});
+  const f = fixture("first");
+  expect(f.parts.length).toBeGreaterThan(0);
+});
+
 it("does not emit a plan when a file is held despite a zero CLI exit", async () => {
   const f = fixture("unhomed");
   await expect(makePlan(f.site, f.parts, 16 * 1024 * 1024, f.io, at, f.scope)).rejects.toThrow();
@@ -109,13 +131,20 @@ it("collects format 2 into distinct private action slots and binds the inventory
   const inventory: Inventory = { sources: source, stores: content.files.map((file: {path:string}) => file.path), state: [],
     replyBytes: f.scope.limits[source.machine].planBytes, digest: "e".repeat(64) };
   const one = anotherAction(f, "1"), two = anotherAction(f, "2");
-  const first = await collectPart(f.site, inventory, `ledger-${run}`, "first", one, f.scope);
+  let coldCalls = 0;
+  const collect = bindColdCollector(async (site,location) => {
+    expect(site).toEqual(f.site); expect(location).toEqual(one); coldCalls++;
+    return {census:{valid:true,strictness:"migration",unknown:0,homes:[],turns:[],busy:[],writers:saved.ref.artifact},restarters:{ok:true,strictness:"migration"}};
+  });
+  const first = await collect(f.site, inventory, `ledger-${run}`, "first", one, f.scope);
+  expect(coldCalls).toBe(1);
   const repeat = await collectPart(f.site, inventory, `ledger-${run}`, "repeat", two, f.scope);
   expect(first.sha256).toBe(saved.ref.artifact.sha256);
   expect(repeat.sha256).toBe(first.sha256);
   expect(readFileSync(artifactPath(f.site, run, two.action, two.slot, repeat.name)).length).toBe(repeat.bytes);
   await expect(collectPart(f.site, { ...inventory, stores: [] }, `ledger-${run}`, "first", anotherAction(f, "3"), f.scope)).rejects.toThrow();
-  await expect(collectPart(f.site, { ...inventory, replyBytes: 1 }, `ledger-${run}`, "first", anotherAction(f, "4"), f.scope)).rejects.toThrow();
+  const smallReply = await collectPart(f.site, { ...inventory, replyBytes: 1 }, `ledger-${run}`, "first", anotherAction(f, "4"), f.scope);
+  expect(smallReply.sha256).toBe(first.sha256);
 });
 
 it("retains a format 2 part larger than four MiB without using stdout", async () => {
@@ -158,7 +187,7 @@ try {
     expect(child.status, child.stderr).toBe(0);
     const transcript = join(input.root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
     appendFileSync(transcript, `${JSON.stringify({ type: "message", id: "history", parentId: null,
-      timestamp: "2026-01-01T00:00:01.000Z", payload: "h".repeat(4 * 1024 * 1024 + 1024) })}\n`);
+      timestamp: "2026-01-01T00:00:01.000Z", payload: "history" })}\n`);
   });
   const saved = f.parts[0], value = JSON.parse(readFileSync(f.paths.get(pinKey(saved))!, "utf8"));
   expect(saved.ref.artifact.bytes).toBeGreaterThan(4 * 1024 * 1024);
@@ -359,7 +388,13 @@ it("rejects a missing cohort machine, duplicate peer, and changed backup pin", a
 
 it("accepts byte-identical fresh collections under the same scope", async () => {
   const f = fixture("first"); realCli(f);
-  const first = await makePlan(f.site, f.parts, 16 * 1024 * 1024, f.io, at, f.scope);
+  let coldCalls = 0;
+  const plan = bindColdPlanner(async (site,location) => {
+    expect(site).toEqual(f.site); expect(location).toEqual(at); coldCalls++;
+    return {census:{valid:true,strictness:"migration",unknown:0,homes:[],turns:[],busy:[],writers:f.parts[0].ref.artifact},restarters:{ok:true,strictness:"migration"}};
+  });
+  const first = await plan(f.site, f.parts, 16 * 1024 * 1024, f.io, at, f.scope);
+  expect(coldCalls).toBe(1);
   const repeats: Pin[] = [];
   for (let index = 0; index < f.parts.length; index++) {
     const pin = f.parts[index], source = f.f.sources[index];

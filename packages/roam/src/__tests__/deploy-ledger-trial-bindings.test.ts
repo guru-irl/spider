@@ -6,8 +6,8 @@ import { expect, test } from "vitest";
 import { trialHost } from "../../../host/src/roam/deploy-ledger-trial";
 import { trialBindings, type Cut, type Pin, type TrialPorts } from "../deploy-ledger-trial-bindings";
 import { canonicalJson, type Artifact } from "../deploy-wire";
-import type { FleetRun } from "../fleet-record";
-import { deployFakes } from "./deploy-fakes";
+import { workerPins, type FleetRun } from "../fleet-record";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 
 const machine = deployFakes().site.machine;
 const cohort = Array.from({ length: 8 }, (_, i) => `00000000-0000-4000-8000-00000000000${i + 2}`);
@@ -36,8 +36,8 @@ function fixture(cleanup: (fn: () => void) => void) {
   const run: FleetRun = {
     directory: root, specSha256: digest, revision: 1, deadline: 600000, lastAt: 1000, sleepMs: 0, unknownMs: 0, outcome: "active",
     targets: cohort.map(target => ({ target, history: [], next: "install" })), next: cohort.map(() => "install"),
-    spec: { version: 2, run: runId, hub: machine, machines: cohort, homes: [], runtime: "node", schema: 14, build: "old",
-      readyAt: 0, drainBudgetMs: 120000, runtimeSha256: digest, rosterSha256: digest, releaseSha256: digest,
+    spec: { version: 2, run: runId, hub: machine, machines: cohort, homes: [], runtime: "node", schema: 14, build: fixtureBuild,
+      readyAt: 0, drainBudgetMs: 120000, ...workerPins(runId, Object.fromEntries(cohort.map(id => [id, digest]))), rosterSha256: digest, releaseSha256: digest,
       archiveSha256: digest, scopeSha256: digest, authoritySha256: digest, settings: cut.old },
   };
   Object.assign(run, { trial: { version: 3, run: runId, cut } });

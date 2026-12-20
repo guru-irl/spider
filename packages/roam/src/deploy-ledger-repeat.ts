@@ -1,19 +1,19 @@
 import type { MachineId } from "@spider/db-core/roam/types";
-import type { Digest, FleetRun } from "./fleet-record";
+import type { Digest } from "./fleet-record";
 import type { Artifact, Request, Site, Stage } from "./deploy-wire";
 import type { Observation } from "./fleet-observe";
 import type { CensusResult } from "./deploy-roster";
 import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
 import { requireMigrationQuiet } from "./deploy-roster";
+import type { Cut, DbVerb, Driver } from "./deploy-migration";
+import { comparePlans, type LedgerPlan } from "./deploy-ledger-plan";
+import type { PlanScope } from "./deploy-cut-approval";
+import type { Unit } from "./deploy-ledger-local";
+export type { Cut, DbVerb, Driver } from "./deploy-migration";
+export type { LedgerPlan } from "./deploy-ledger-plan";
+export type { Unit } from "./deploy-ledger-local";
 
-export type Cut = {id:"ledger-v15"; mode:"trial"|"apply"; attempt:string; approval:Digest; scope:Digest; release:Digest;
-  old:Readonly<Record<MachineId,Digest>>; helper:Digest; policy:Digest; window:{start:number;end:number}; environment:"isolated"|"live"};
-export type DbVerb = "db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight"|"db:apply"|"db:export"|"db:proof"|"db:committed";
-export type Driver = {run:FleetRun;cut:Cut;sites:readonly MachineId[];effect(target:MachineId,verb:DbVerb,input:Artifact,ordinal:number):Promise<Artifact>;
-  read(target:MachineId,ref:Artifact):Promise<Buffer>;transfer(from:MachineId,to:MachineId,ref:Artifact):Promise<Artifact>;check():Promise<void>};
-export type LedgerPlan = {cohort:string;manifest:Artifact;plan:Artifact;confirm:Digest;parts:readonly Artifact[];release:Digest;limit:number};
-export type Unit = {id:string;machine:MachineId;pass:"base"|"repo";files:readonly string[];requires:readonly string[];exports:readonly string[]};
-export type Baseline = {plan:LedgerPlan;units:readonly Unit[];parts:readonly {machine:MachineId;artifact:Artifact}[]};
+export type Baseline = {plan:LedgerPlan;scope:PlanScope;units:readonly Unit[];parts:readonly {machine:MachineId;artifact:Artifact}[]};
 export type RepeatKind = "distribute"|"inventory"|"collect"|"plan"|"preflight";
 export type RepeatContext = {pin:Artifact;baseline:Baseline;scans:ReadonlyMap<MachineId,Artifact>;parts:ReadonlyMap<MachineId,Artifact>;repeated?:LedgerPlan};
 export type MigrationPhase = Request["step"]|"prepare"|"seal"|"convert"|"ready";
@@ -95,7 +95,6 @@ export type RepeatPorts = {
   part(d:Driver,site:MachineId,ref:Artifact):Promise<Artifact>;
   repeatedPlan(d:Driver,site:MachineId,ref:Artifact):Promise<LedgerPlan>;
   preflight(d:Driver,site:MachineId,ref:Artifact):Promise<{machine:MachineId;partDigest:Digest;planDigest:Digest;releaseDigest:Digest}>;
-  comparePlans(first:LedgerPlan,repeat:LedgerPlan):void;
 };
 const sameArtifact = (a:Artifact,b:Artifact) => a.sha256 === b.sha256 && a.bytes === b.bytes;
 function assertBaseline(d:Driver,b:Baseline):void {
@@ -114,6 +113,7 @@ function assertBaseline(d:Driver,b:Baseline):void {
     if (index < 0) throw Error("invalid-baseline");
     unmatched.splice(index,1);
   }
+  comparePlans(b.plan,b.plan,b.scope);
 }
 function samePlan(first:LedgerPlan,repeat:LedgerPlan):boolean {
   return first.cohort === repeat.cohort && first.confirm === repeat.confirm && first.release === repeat.release &&
@@ -169,7 +169,7 @@ export function createRepeatLedger(p:RepeatPorts):{
       const receipt = await d.effect(hub,"db:repeat",await p.input(d,hub,"plan",progress),d.sites.length);
       const repeated = await p.repeatedPlan(d,hub,receipt);
       if (!samePlan(c.baseline.plan,repeated)) throw Error("plan-drift");
-      p.comparePlans(c.baseline.plan,repeated);
+      comparePlans(c.baseline.plan,repeated,c.baseline.scope);
       const prepared = {...progress,repeated};
       for (const [ordinal,site] of d.sites.entries()) {
         await d.check();

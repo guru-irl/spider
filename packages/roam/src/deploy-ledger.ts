@@ -1,27 +1,20 @@
+import type { At, Pin, Cut, PrepareVerb, WriteVerb, DbVerb, Driver, Hook, Migration } from './deploy-migration';
+export type { At, Pin, Cut, PrepareVerb, WriteVerb, DbVerb, Driver, Hook, Migration } from './deploy-migration';
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@spider/db-core";
 import { readAck, readBinding } from "@spider/db-core/roam/upgrade-state";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import type { Plan, Release as LedgerRelease, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
-import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
+import { requireMigrationRestarters, type RestarterCheck } from "./deploy-inhibit";
 import { assertReleased, upgradePlan } from "./ledger-upgrade-sync";
 import { verifyLocalUpgrade } from "./ledger-upgrade";
 import type { Manifest } from "./ledger-upgrade-contracts";
 import type { Digest, FleetRun, Home } from "./fleet-record";
-import type { Artifact, Provider, Request, Session, Site, Stage } from "./deploy-wire";
+import type { Provider, Session } from "./deploy-wire";
 import type { Release } from "./deploy-release";
 import type { Diagnostic } from "./contracts";
-
-export type At = Stage["manifest"]["from"];
-export type Pin = {machine:MachineId;ref:InhibitionJournal};
-export type Cut = {id:"ledger-v15";mode:"trial"|"apply";attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:{start:number;end:number};environment:"isolated"|"live"};
-export type PrepareVerb = "db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";
-export type WriteVerb = "db:apply"|"db:export"|"db:proof"|"db:committed";
-export type DbVerb = PrepareVerb|WriteVerb;
-export type Driver = {run:FleetRun;cut:Cut;sites:readonly MachineId[];effect(target:MachineId,verb:DbVerb,input:Artifact,ordinal:number):Promise<Artifact>;read(target:MachineId,ref:Artifact):Promise<Buffer>;transfer(from:MachineId,to:MachineId,ref:Artifact):Promise<Artifact>;check():Promise<void>};
-export type Hook = (site:Site,q:Request)=>Promise<Artifact>;
-export type Migration = {id:"ledger-v15";preflight:(site:Site,release:Release,at:At)=>Promise<Artifact>;fence:Hook;restoreShim:Hook;prepare:(d:Driver)=>Promise<Artifact>;convert:(d:Driver,plan:Artifact)=>Promise<void>;ready:(d:Driver)=>Promise<void>;providers:ReadonlyMap<DbVerb,Provider>};
+import { createLedgerPublication, type PublicationPorts } from "./deploy-ledger-publication";
 
 /** Roots and results come from authenticated committed-unit evidence, not from receipts. */
 export type ExpectedStore = {key:StoreKey;roots:readonly {root:string;result:Sha}[]};
@@ -45,6 +38,10 @@ export type ReadyPorts = {
   withHub(d:Driver,expected:LedgerExpectations,verify:(readers:LedgerReaders)=>void):Promise<void>;
   verifyDelivery(d:Driver,store:ExpectedStore):Promise<void>;
 };
+export function bindReadyPublication(input:Omit<ReadyPorts,"verifyCohortInstall">,publication:PublicationPorts):ReadyPorts {
+  return {...input,verifyCohortInstall:createLedgerPublication(publication).verifyCohortInstall};
+}
+
 export type VerifiedSuccessor = {session:string;owner:NonNullable<Home["owner"]>;boot:string};
 export type RestartCheck = {run:FleetRun;machine:MachineId;target:string;sessions:readonly Session[];census:CensusResult;restarters:RestarterCheck;successors:readonly VerifiedSuccessor[];verifySuccessor(session:Session,successor:VerifiedSuccessor):Promise<void>;verifyControllerLast():Promise<void>};
 export type FinalAdoptionCheck = Omit<RestartCheck,"target"|"verifyControllerLast"> & {verifyFinalSite():Promise<void>};

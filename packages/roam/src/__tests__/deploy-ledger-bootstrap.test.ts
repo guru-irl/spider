@@ -20,6 +20,10 @@ const run = "00000000-0000-4000-8000-000000000001";
 const action = "a".repeat(64);
 const at = { run, action, slot:"act" };
 const oldBytes = Buffer.from('export default function(pi) { globalThis.openSpider(); pi.on("session_start", () => {}); }\n');
+const compareRefs = (a:unknown,b:unknown) => {
+  const left = canonicalScopedJson(a), right = canonicalScopedJson(b);
+  return left < right ? -1 : left > right ? 1 : 0;
+};
 
 function fixture() {
   const root = mkdtempSync(join(process.env.TMPDIR!, "legacy-loader-"));
@@ -128,6 +132,11 @@ it("stale build or a different live selection refuses before maintenance", () =>
   ]) expect(() => assertLegacyBuildEvidence(bad)).toThrow();
 });
 
+it("orders mixed-case evidence paths as the canonical inspector does", () => {
+  const refs = [{part:"a",file:"/case/a"},{part:"a",file:"/case/B"}];
+  expect(refs.sort(compareRefs).map(ref => ref.file)).toEqual(["/case/B","/case/a"]);
+});
+
 it("readiness exercises the real format-2 collector and inspector on a disposable v14 fixture", async () => {
   const f = nativeInput(true);
   chmodSync(f.control,0o700);
@@ -137,7 +146,7 @@ it("readiness exercises the real format-2 collector and inspector on a disposabl
   const partBytes = readFileSync(partFile), part = JSON.parse(partBytes.toString()) as {version:number;files:{path:string}[]};
   expect(part.version).toBe(2);
   const partSha = createHash("sha256").update(partBytes).digest("hex");
-  const refs = part.files.map(file => ({part:partSha,file:file.path})).sort((a,b) => canonicalScopedJson(a).localeCompare(canonicalScopedJson(b)));
+  const refs = part.files.map(file => ({part:partSha,file:file.path})).sort(compareRefs);
   const bundle = {version:1,cohort:"fixture",parts:[{sha256:partSha,content:part}],writers:refs,stores:refs,holders:[],resolutions:[]};
   writeFileSync(manifest,JSON.stringify(bundle),{mode:0o600});
   const sha256 = createHash("sha256").update(readFileSync(manifest)).digest("hex");
@@ -155,7 +164,7 @@ it("readiness exercises the real format-2 collector and inspector on a disposabl
   collectToFile("fixture",badSource,badPart,2);
   const badBytes = readFileSync(badPart), badContent = JSON.parse(badBytes.toString()) as {files:{path:string}[]};
   const badPartSha = createHash("sha256").update(badBytes).digest("hex");
-  const badRefs = badContent.files.map(file => ({part:badPartSha,file:file.path})).sort((a,b) => canonicalScopedJson(a).localeCompare(canonicalScopedJson(b)));
+  const badRefs = badContent.files.map(file => ({part:badPartSha,file:file.path})).sort(compareRefs);
   const badBundle = {version:1,cohort:"fixture",parts:[{sha256:badPartSha,content:badContent}],writers:badRefs,stores:badRefs,holders:[],resolutions:[]};
   writeFileSync(badManifest,JSON.stringify(badBundle),{mode:0o600});
   const badOut:string[] = [];

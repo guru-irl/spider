@@ -7,10 +7,10 @@ import { expect, it, onTestFinished } from "vitest";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Site, Artifact } from "../deploy-wire";
 import { artifactPath, canonicalJson } from "../deploy-wire";
-import type { FleetRun, FleetSpec } from "../fleet-record";
+import { workerPins, type FleetRun, type FleetSpec } from "../fleet-record";
 import { createEvidenceTransfer, inspectEvidenceIndex, materializeEvidence, type Pin, type TransferPorts } from "../deploy-ledger-transfer";
 import { createDriver, type Cut, type Child, type DriverPorts, type MigrationRequest } from "../deploy-ledger-driver";
-import { deployFakes } from "./deploy-fakes";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 
 const run = "00000000-0000-4000-8000-000000000001";
 const hub = "00000000-0000-4000-8000-000000000002";
@@ -143,7 +143,7 @@ it("substituted slot and partial chunk hold",async () => {
 
 async function childFixture() {
   const f=await fixture(), fake=deployFakes(), input=await f.produce(box1,Buffer.from("input"));
-  const spec:FleetSpec={version:2,run,hub,runtime:"runtime",runtimeSha256:id(33),drainBudgetMs:120000,machines:[hub,box1,box2],homes:[],rosterSha256:id(34),scopeSha256:id(35),authoritySha256:id(36),settings:{[hub]:id(37),[box1]:id(38),[box2]:id(39)},readyAt:0,archiveSha256:id(40),releaseSha256:id(41),schema:14,build:"build"};
+  const spec:FleetSpec={version:2,run,hub,runtime:"runtime",...workerPins(run,{[hub]:id(33),[box1]:id(33),[box2]:id(33)}),drainBudgetMs:120000,machines:[hub,box1,box2],homes:[],rosterSha256:id(34),scopeSha256:id(35),authoritySha256:id(36),settings:{[hub]:id(37),[box1]:id(38),[box2]:id(39)},readyAt:0,archiveSha256:id(40),releaseSha256:id(41),schema:14,build:fixtureBuild};
   const specBytes=Buffer.from(canonicalJson(spec)), specSha256=sha(specBytes);
   const fleet:FleetRun={directory:f.sites.get(hub)!.root,spec,specSha256,revision:7,deadline:600000,lastAt:fake.clock.now(),targets:[],next:[],outcome:"active",sleepMs:0,unknownMs:0};
   const cut:Cut={id:"ledger-v15",mode:"trial",attempt:run,approval:id(41),scope:id(35),release:id(42),old:{[hub]:id(43),[box1]:id(44),[box2]:id(45)},helper:id(46),policy:id(47),window:{start:0,end:5000},environment:"isolated"};

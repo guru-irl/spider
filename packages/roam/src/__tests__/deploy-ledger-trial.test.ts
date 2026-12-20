@@ -3,10 +3,12 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, onTestFinished, test } from 'vitest';
-import { deployFakes } from './deploy-fakes';
+import { deployFakes, fixtureBuild } from './deploy-fakes';
+import { workerPins } from '../fleet-record';
 import { canonicalJson, type Artifact, type Session } from '../deploy-wire';
-import { requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
+import { readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
 import type { Approval } from '../deploy-release';
+import type { Context, ScopeDocument } from '../deploy-cut-approval';
 
 type Driver = Parameters<typeof restoreTrial>[0];
 type Pin = Awaited<ReturnType<RestorePorts['restart']>>;
@@ -36,7 +38,11 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
   }));
   const approval:Approval = {version:1,attempt:id(51),archiveSha256:hash('tgz'),manifestSha256:hash('manifest'),
     platformsSha256:hash('platforms'),hub,controller:roster[0].home.sessionId,peers:sites.slice(1).map((uuid,i)=>({uuid,core:roster[i+1].core}))};
-  const scope = {command:hash('cli'),machines:sites.map((id,i)=>({id,core:roster[i].core,build:old[id]})),window:{start:1,end:2000}};
+  const scope:ScopeDocument = {cohort:sites.map((id,i)=>({id,core:roster[i].core})),
+    limits:Object.fromEntries(sites.map(id=>[id,{partBytes:1048576,planBytes:1048576}])),release:hash('candidate'),old,
+    helper:hash('helper'),policy:hash('policy'),window:{start:1,end:2000}};
+  const context:Context = {controller:approval.controller,router:roster[0].home.sessionId,command:hash('cli'),successor:null};
+  const requestedContext = {...context};
   const cut:Driver['cut'] = {id:'ledger-v15',mode:'trial',attempt:approval.attempt,approval:digest(approval),old,
     scope:digest(scope),release:hash('candidate'),helper:hash('helper'),policy:hash('policy'),environment,window:{start:1,end:2000}};
   const next = {...approval,attempt:id(52)};
@@ -69,7 +75,7 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
   const plan = pin(0,'plan',{holds:[],release:cut.release,edit:'edit'});
   const driver:Driver = {
     cut,sites,run:{directory,specSha256:hash('spec'),revision:1,deadline:2000,lastAt:1000,sleepMs:0,unknownMs:0,outcome:'active',next:[],
-      spec:{version:2,run,hub,readyAt:1,archiveSha256:approval.archiveSha256,releaseSha256:cut.release,schema:15,build:'new',runtime:'node',runtimeSha256:hash('node'),
+      spec:{version:2,run,hub,readyAt:1,archiveSha256:approval.archiveSha256,releaseSha256:cut.release,schema:15,build:fixtureBuild,runtime:'node',...workerPins(run,Object.fromEntries(sites.map(machine=>[machine,hash('node')]))),
         drainBudgetMs:120000,machines:sites,homes:roster.map(r=>r.home),rosterSha256:digest(roster),scopeSha256:cut.scope,authoritySha256:cut.approval,settings:old},
       targets:sites.map(target=>({target,next:'restart',history:[]}))},
     async effect(){throw Error('extra work');},async transfer(){throw Error('distribution');},async check(){},
@@ -128,7 +134,12 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
     clean = planned;
     return restoreTrial(driver,planned?plan.ref.artifact:null,roster,ports);
   };
-  return {driver,root,restore,file,select,apply,requested,next,approval,normal,launched,stopped,fault,effects,delivered,ports};
+  const scopeBindings = async () => ({
+    trial:{cut,scope,context,archive:approval.archiveSha256},
+    apply:{cut:apply,scope:requested,context:requestedContext,archive:next.archiveSha256},
+  });
+  const checkTrial = (requestedCut = apply, requestedApproval = next) => requireTrial(root,requestedApproval,requestedCut,scopeBindings);
+  return {driver,root,restore,file,select,apply,requested,requestedContext,next,approval,normal,launched,stopped,fault,effects,delivered,ports,checkTrial,scopeBindings};
 }
 
 test('trial stops at first plan and restores the controller last',async()=>{
@@ -143,7 +154,12 @@ test('trial stops at first plan and restores the controller last',async()=>{
   });
   expect(hash(readFileSync(f.file))).toBe(artifact.sha256);
   f.select(artifact);
-  await expect(requireTrial(f.root,f.next,f.apply)).resolves.toEqual(artifact);
+  await expect(requireTrial(f.root,f.next,f.apply)).rejects.toThrow();
+  await expect(f.checkTrial()).resolves.toEqual(artifact);
+  const evidence = await readTrialEvidence(f.root,f.next,f.apply,f.scopeBindings);
+  expect(evidence.receipt.artifact).toEqual(artifact);
+  expect(evidence.cut.mode).toBe('trial');
+  expect(evidence.scope.window).toEqual({start:1,end:2000});
 });
 
 test('lost launch reply never creates a duplicate',async()=>{
@@ -157,14 +173,14 @@ test('lost launch reply never creates a duplicate',async()=>{
 test('CI or partial restore cannot authorize apply',async()=>{
   const f = fixture('isolated',8);
   f.select(await f.restore());
-  await expect(requireTrial(f.root,f.next,{...f.apply,environment:'live'})).rejects.toThrow();
+  await expect(f.checkTrial({...f.apply,environment:'live'})).rejects.toThrow();
   const partial = fixture('live',3);
   await expect(partial.restore()).rejects.toThrow();
   expect(partial.launched.size).toBe(0);
   const aborted = fixture(); aborted.stopped.clear(); aborted.stopped.add(2);
   aborted.select(await aborted.restore(false));
   expect([...aborted.launched.keys()]).toEqual([2]);
-  await expect(requireTrial(aborted.root,aborted.next,aborted.apply)).rejects.toThrow();
+  await expect(aborted.checkTrial()).rejects.toThrow();
 });
 
 for (const drift of ['selection','terminal','wrapper','mode','late','delivery','identity','argv','clients','service','broker','transcript','intent','build','holds']) {
@@ -172,7 +188,7 @@ for (const drift of ['selection','terminal','wrapper','mode','late','delivery','
     const f = fixture(); f.fault.drift=drift;
     await expect(f.restore()).rejects.toThrow();
     expect(f.normal.size).toBe(drift==='late'||drift==='broker'?8:0);
-    await expect(requireTrial(f.root,f.next,f.apply)).rejects.toThrow();
+    await expect(f.checkTrial()).rejects.toThrow();
   });
 }
 
@@ -181,7 +197,7 @@ for (const effect of ['settled','arm3','launch0','finish3','open3','normal3']) {
     const f = fixture(); f.fault.after=effect;
     await expect(f.restore()).rejects.toThrow('lost reply');
     f.select(await f.restore());
-    await expect(requireTrial(f.root,f.next,f.apply)).resolves.toMatchObject({name:'trial.json'});
+    await expect(f.checkTrial()).resolves.toMatchObject({name:'trial.json'});
     expect(f.launched.size).toBe(8);
   });
 }
@@ -192,22 +208,22 @@ test('requires a separate matching approval, scope and window',async()=>{
   for (const cut of [{...a,mode:'trial' as const},{...a,window:{start:1,end:2000}},
     {...a,scope:hash('changed command')},{...a,helper:hash('changed helper')},{...a,policy:hash('different policy')},
     {...a,release:hash('different release')},{...a,old:{...a.old,[f.next.hub]:hash('different build')}}]) {
-    await expect(requireTrial(f.root,f.next,cut)).rejects.toThrow();
+    await expect(f.checkTrial(cut)).rejects.toThrow();
   }
   for (const next of [{...f.next,archiveSha256:hash('other archive')},
     {...f.next,peers:f.next.peers.map(p=>({...p,core:'other'}))}]) {
-    await expect(requireTrial(f.root,next,{...a,approval:digest(next)})).rejects.toThrow();
+    await expect(f.checkTrial({...a,approval:digest(next)},next)).rejects.toThrow();
   }
   writeFileSync(f.file,bytes({restored:true}));
-  await expect(requireTrial(f.root,f.next,a)).rejects.toThrow();
+  await expect(f.checkTrial(a)).rejects.toThrow();
 });
 
 test('a different pinned command is not a window-only change',async()=>{
   const f = fixture();
   const receipt = await f.restore();
-  f.requested.command = hash('replacement');
+  f.requestedContext.command = hash('replacement');
   f.select(receipt);
-  await expect(requireTrial(f.root,f.next,{...f.apply,scope:digest(f.requested)})).rejects.toThrow();
+  await expect(f.checkTrial()).rejects.toThrow();
 });
 
 test('a settled terminal retry reuses its immutable receipt',async()=>{
@@ -249,7 +265,7 @@ test('retargeting a receipt to a different observation fails even with a new out
   const replacement = bytes(doc);
   writeFileSync(f.file,replacement);
   f.select({...first,bytes:replacement.length,sha256:hash(replacement)});
-  await expect(requireTrial(f.root,f.next,f.apply)).rejects.toThrow();
+  await expect(f.checkTrial()).rejects.toThrow();
 });
 
 test('a successful trial cannot authorize its own attempt',async()=>{
@@ -258,7 +274,7 @@ test('a successful trial cannot authorize its own attempt',async()=>{
   const apply = {...f.apply,attempt:f.approval.attempt,approval:f.driver.cut.approval};
   f.next.attempt = apply.attempt;
   f.select(artifact);
-  await expect(requireTrial(f.root,f.approval,apply)).rejects.toThrow();
+  await expect(f.checkTrial(apply,f.approval)).rejects.toThrow();
 });
 
 test('an approval cannot claim a different core from the pinned scope',async()=>{

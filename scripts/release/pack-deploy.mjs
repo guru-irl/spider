@@ -107,6 +107,13 @@ export function pinnedSource(source) {
   return git(['rev-parse', '--short', 'HEAD']);
 }
 
+export function checkLegacyTools(files) {
+  for (const name of ['scripts/release/legacy-selection-probe.mjs', 'scripts/release/ledger-readiness.mjs']) {
+    const bytes = files.get(name);
+    if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error('release-entry-missing');
+  }
+}
+
 export function checkPackageFiles(source, work, output) {
   for (const dir of ['packages/superpowers/skills', 'packages/pstack/skills', 'packages/intercom/skills', 'skills/setup-spider', 'packages/superpowers/spider-skills']) {
     const target = join(work, dir);
@@ -154,6 +161,7 @@ export async function packDeploy(root) {
     const tgz = join(work, result[0].filename);
     preparePackedFile(tgz);
     const archive = readBounded(tgz, 256 * 1024 * 1024);
+    checkLegacyTools(inspectArchive(archive).files);
     checkPackageFiles(source, work, output);
     symlinkSync(join(source, 'node_modules'), join(work, 'node_modules'), 'dir');
     execFileSync(process.execPath, ['-e', 'process.umask(0o077);import(process.argv[1])',

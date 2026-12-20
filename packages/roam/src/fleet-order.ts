@@ -12,7 +12,7 @@ function ready(run:FleetRun,site:TargetState,home:Home,current:Home,step:Step):b
   if (site.abort && !site.abort.affected.includes(home.sessionId)) return same;
   const started = site.history.some(e => e.intent.step === "restart" && e.intent.session === home.sessionId && e.result?.kind === "success");
   if (!started) return current.owner === null;
-  return current.owner !== null && current.owner.pid !== home.owner.pid && current.owner.birth !== home.owner.birth &&
+  return current.owner !== null && current.owner.birth !== home.owner.birth &&
     current.build === (site.abort ? home.build : run.spec.build);
 }
 

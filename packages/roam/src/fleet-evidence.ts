@@ -107,7 +107,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
         if (current.build !== (site.abort ? home.build : run.spec.build)) return event("hold", "build-mismatch");
         if (home.owner !== null && !validOwner(home.owner) || !validOwner(current.owner)) return event("hold", "owner-drift");
         const retained = facts.retain?.sessionId === home.sessionId && facts.retain?.authoritySha256 === run.spec.authoritySha256 && facts.retain?.pid === current.owner.pid && facts.retain?.birth === current.owner.birth && home.build === run.spec.build && sameOwner(current.owner, home.owner);
-        if (home.owner && (current.owner.pid === home.owner.pid || current.owner.birth === home.owner.birth) && !retained) return event("hold", "owner-drift");
+        if (!retained && (facts.retain?.sessionId === home.sessionId || current.owner.birth === home.owner?.birth)) return event("hold", "owner-drift");
       }
       if (entry.intent.session === home.sessionId && !sameOwner(receipt.owner, current.owner)) return event("hold", "owner-drift");
     }

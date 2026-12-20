@@ -96,7 +96,15 @@ function adoption() {
   return f;
 }
 
-test("a fresh successor succeeds; the old process and partial identity changes do not", () => {
+test("a new birth can reuse the previous PID at adoption", () => {
+  const f = adoption();
+  f.observed.facts.homes[0].owner = {pid:10,birth:"new"};
+  f.receipt.owner = {pid:10,birth:"new"};
+  reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"success"});
+});
+
+test("a fresh successor succeeds but the old birth does not", () => {
   const f = adoption();
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
   f.observed.facts.homes[0].owner = { pid: 10, birth: "old" }; f.receipt.owner = { pid: 10, birth: "old" }; reseal(f);

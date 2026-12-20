@@ -16,7 +16,7 @@ const MACHINE = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
 const SESSION = "local-session";
 
-function localParticipant(origin = MACHINE) {
+function localParticipant(origin = MACHINE, standardPath = false) {
   const global = createReplica("global", MACHINE);
   const work = createReplica("worktree", MACHINE);
   const scratch = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "identity-scratch-"));
@@ -25,13 +25,15 @@ function localParticipant(origin = MACHINE) {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `2026-01-01T00-00-00-000Z_${SESSION}.jsonl`);
   writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id: SESSION, cwd: work.root, timestamp: "2026-01-01T00:00:00.000Z" })}\n`);
+  const originalWorkFile = work.db.raw.name;
+  const workFile = standardPath ? join(work.root, ".spider", "project.db") : originalWorkFile;
   global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?)")
-    .run(work.root, work.root, work.db.raw.name, 1, 1);
+    .run(work.root, work.root, workFile, 1, 1);
   work.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(SESSION, origin);
   work.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(SESSION);
   recordLocation(global.db, { sessionId: SESSION, file, cwd: work.root, home: null, stores: [work.storeKey] });
-  const workFile = work.db.raw.name;
   global.db.close(); work.db.close();
+  if (standardPath) { mkdirSync(join(work.root, ".spider")); renameSync(originalWorkFile, workFile); }
   renameSync(join(global.root, "store.db"), join(global.root, "spider.db"));
   const journal = join(global.root, "roam", "journal.db");
   openFreezeJournal(journal);
@@ -41,12 +43,127 @@ function localParticipant(origin = MACHINE) {
   // Transcript root and scratch must be disjoint for offline evidence.
   mkdirSync(scratch + "-outside");
   onTestFinished(() => rmSync(scratch + "-outside", { recursive: true, force: true }));
-  return { global: join(global.root, "spider.db"), work: workFile, workRoot: work.root, file, journal, collect };
+  return { global: join(global.root, "spider.db"), work: workFile, workRoot: work.root, file, journal, sources, collect };
 }
 
 it("does not hold a locally seeded participant just because it has no managed placement", () => {
   const f = localParticipant();
   expect(f.collect().errors).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: "location-origin-unproved", detail: SESSION })]));
+});
+
+it("accepts a local participant when the journal has been swept", () => {
+  const f = localParticipant();
+  const db = openDb(f.journal, { fileMustExist: true });
+  try { db.prepare("INSERT INTO roam_journal_sweep(id,completed_at,operation_id) VALUES (1,?,?)").run(Date.parse("2026-02-01T00:00:00Z"), "other"); }
+  finally { db.close(); }
+  expect(f.collect().errors).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: "location-origin-unproved", detail: SESSION })]));
+});
+
+it.each(["home", "freeze", "foreign-origin", "intent"] as const)("keeps a swept session held when %s shows a move", kind => {
+  const f = localParticipant(kind === "foreign-origin" ? OTHER : MACHINE);
+  const journal = openDb(f.journal, { fileMustExist: true });
+  try {
+    journal.prepare("INSERT INTO roam_journal_sweep(id,completed_at,operation_id) VALUES (1,?,?)")
+      .run(Date.parse("2026-02-01T00:00:00Z"), "other");
+    if (kind === "freeze") journal.prepare("INSERT INTO freeze_journal(session_id,move_id,epoch,state) VALUES (?,?,1,'complete')").run(SESSION, "move");
+  } finally { journal.close(); }
+  if (kind === "home" || kind === "intent") {
+    const db = openDb(f.global, { fileMustExist: true });
+    try {
+      if (kind === "home") db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at) VALUES (?,?,2,1)").run(SESSION, OTHER);
+      else writeLocal(db, "participant-intent", SESSION, { sessionId: SESSION, epoch: 2 });
+    } finally { db.close(); }
+  }
+  expect(f.collect().errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "location-origin-unproved", detail: SESSION })]));
+});
+
+it.each([
+  ["empty", /empty transcript/i],
+  ["non-session header", /invalid transcript header/i],
+  ["duplicate header fields", /duplicate transcript header field/i],
+  ["truncated final line", /malformed transcript entry/i],
+  ["malformed middle line", /malformed transcript entry/i],
+  ["invalid UTF-8", /invalid transcript utf-8/i],
+  ["missing history", /invalid transcript ancestry/i],
+  ["duplicate identity fields", /duplicate.*(?:field|key)/i],
+] as const)("isolates a %s defect needed by one session", (kind, reason) => {
+  const f = localParticipant(MACHINE, true), time = "2026-01-01T00:00:00.000Z";
+  const header = JSON.stringify({ type: "session", version: 3, id: SESSION, cwd: f.workRoot, timestamp: time });
+  const entry = JSON.stringify({ type: "message", id: "turn", parentId: null, timestamp: time, message: {} });
+  const defective = kind === "empty" ? Buffer.alloc(0) : kind === "non-session header" ? Buffer.from('{"type":"message"}\n') :
+    kind === "duplicate header fields" ? Buffer.from(`{"type":"session","version":3,"id":"one","id":"two","cwd":${JSON.stringify(f.workRoot)},"timestamp":"${time}"}\n`) :
+    kind === "truncated final line" ? Buffer.from(`${header}\n${entry}\n{"type":"mess`) :
+    kind === "malformed middle line" ? Buffer.from(`${header}\nnot json\n${entry}\n`) :
+    kind === "invalid UTF-8" ? Buffer.concat([Buffer.from(`${header}\n{"text":"`), Buffer.from([0xc3, 0x28]), Buffer.from('"}\n')]) :
+    kind === "missing history" ? Buffer.from(`${header}\n${JSON.stringify({ type: "message", id: "turn", parentId: "missing", timestamp: time })}\n`) :
+    Buffer.from(`${header}\n{"type":"message","id":"one","id":"two","parentId":null,"timestamp":"${time}"}\n`);
+  writeFileSync(f.file, defective);
+  const healthy = "healthy", other = f.file.replace(`_${SESSION}.jsonl`, `_${healthy}.jsonl`);
+  writeFileSync(other, `${JSON.stringify({ type: "session", version: 3, id: healthy, cwd: f.workRoot, timestamp: time })}\n`);
+  const db = openDb(f.work, { fileMustExist: true });
+  try {
+    db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(healthy, MACHINE);
+    db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(healthy);
+  } finally { db.close(); }
+  const part = f.collect();
+  expect(part.errors).toEqual([]);
+  const sha256 = createHash("sha256").update(`${canonicalScopedJson(part)}\n`).digest("hex");
+  const refs = part.files.map(file => ({ part: sha256, file: file.path }));
+  const manifest = `${f.file}.bundle.json`;
+  writeFileSync(manifest, JSON.stringify({ version: 1, cohort: "identity", parts: [{ sha256, content: part }],
+    writers: refs, stores: refs, holders: [], resolutions: [] }), { mode: 0o600 });
+  const impact = inspectBundleFile(manifest).impacts.find(item => item.file === f.work)!;
+  expect(impact.status).toBe("hold");
+  expect(impact.unresolvedSessions).toContain(SESSION);
+  expect(impact.unresolvedSessions).not.toContain(healthy);
+  expect(impact.delayedRoots).toContain(healthy);
+  expect(impact.reasons.join(" ")).toMatch(reason);
+});
+
+it("retains defective native evidence when a nested root was listed first", () => {
+  const f = localParticipant();
+  f.sources.transcriptRoots.unshift(join(f.sources.transcriptRoots[0], "project"));
+  writeFileSync(f.file, "");
+  const part = f.collect();
+  expect(part.errors).toEqual([]);
+  expect(part.transcriptDefects).toEqual([expect.objectContaining({ path: f.file, detail: "Empty transcript" })]);
+});
+
+it("ignores a defective scratch copy of a real local session", () => {
+  const f = localParticipant(), scratch = join(f.workRoot, ".spider", "scratch");
+  mkdirSync(scratch, { recursive: true }); f.sources.transcriptRoots.push(scratch);
+  writeFileSync(join(scratch, "export.jsonl"), `${JSON.stringify({ type: "session", version: 3, id: SESSION,
+    cwd: f.workRoot, timestamp: "2026-01-01T00:00:00.000Z" })}\n{"type":"mess`);
+  const part = f.collect();
+  expect(part.errors).toEqual([]);
+});
+
+it("reports a defective child transcript only for the bound child", () => {
+  const f = localParticipant(MACHINE, true), run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", child = "child-session";
+  const root = f.sources.transcriptRoots[0], directory = join(root, "subagent-sessions", run);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, `${run}.jsonl`), `${JSON.stringify({ type: "session", version: 3, id: child,
+    cwd: f.workRoot, timestamp: "2026-01-01T00:00:00.000Z" })}\n{"type":"mess`);
+  const db = openDb(f.work, { fileMustExist: true });
+  try {
+    db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(child, MACHINE);
+    db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES (?,?, 'worker','done',?)").run(run, SESSION, MACHINE);
+    db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,?,?,1,'child_transcript',?)")
+      .run("a".repeat(32), run, SESSION, JSON.stringify({ version: 1, directory }));
+  } finally { db.close(); }
+  const part = f.collect();
+  expect(part.errors).toEqual([]);
+  expect(part.childBindings).toEqual([expect.objectContaining({ child, parent: SESSION, run })]);
+  const sha256 = createHash("sha256").update(`${canonicalScopedJson(part)}\n`).digest("hex");
+  const refs = part.files.map(file => ({ part: sha256, file: file.path }));
+  const manifest = `${f.file}.bundle.json`;
+  writeFileSync(manifest, JSON.stringify({ version: 1, cohort: "identity", parts: [{ sha256, content: part }],
+    writers: refs, stores: refs, holders: [], resolutions: [] }), { mode: 0o600 });
+  const impact = inspectBundleFile(manifest).impacts.find(item => item.file === f.work)!;
+  expect(impact.status).toBe("hold");
+  expect(impact.unresolvedSessions).toContain(child);
+  expect(impact.unresolvedSessions).not.toContain(SESSION);
+  expect(impact.reasons.join(" ")).toMatch(/malformed transcript entry.*child-session/i);
 });
 
 it.each(["home", "foreign-origin", "foreign-global", "advanced-epoch", "missing-header", "journal-history", "swept-journal", "missing-journal", "intent", "invalid-roster"] as const)(
@@ -64,7 +181,7 @@ it.each(["home", "foreign-origin", "foreign-global", "advanced-epoch", "missing-
           .run(JSON.stringify(["worktree:fixture-repo:fixture-workspace", "not-a-store"]), SESSION);
       } finally { db.close(); }
     }
-    if (kind === "advanced-epoch") {
+    if (kind === "advanced-epoch" || kind === "swept-journal") {
       const db = openDb(f.work, { fileMustExist: true });
       try { db.prepare("UPDATE roam_sessions SET epoch=2 WHERE session_id=?").run(SESSION); }
       finally { db.close(); }

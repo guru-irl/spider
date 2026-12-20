@@ -942,7 +942,8 @@ export function resolveRoot(id: string, e: RootEvidence): string {
 export type ReplayPart = StoreEvidence["part"] & {
   cohort: string;
   sources: StoreEvidence["part"]["sources"] & { transcriptRoots: string[] };
-  headers: { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string }[];
+  headers: { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string; defect?: string }[];
+  transcriptDefects?: { path: string; detail: string; contentSha256: string }[];
   childBindings: ChildBinding[];
 };
 export type EvidenceReference = { part: string; file: string };
@@ -969,6 +970,7 @@ export type FileVerdict = {
     affectedCount: number | null;
     missingOrigins: string[];
     unresolvedSessions: string[];
+    sessionIssues: string[];
     delayedRoots: string[];
     dependentFiles: ImpactFile[];
     evidence: { part: string; source: string | null; inventory: string | null };
@@ -1022,15 +1024,37 @@ function replayPlacement(part: ReplayPart, session: string): Record<string, unkn
   return matches[0] ?? null;
 }
 
-function replayNativeFiles(part: ReplayPart, id: string) {
+function replayNativePath(part: ReplayPart, id: string, path: string): boolean {
   const suffix = `_${id}.jsonl`;
-  return part.headers.filter(header => part.sources.transcriptRoots.some(root => {
+  return part.sources.transcriptRoots.some(root => {
     if (!isAbsolute(root) || resolve(root) !== root || basename(root) !== "sessions") return false;
-    if (!header.path.startsWith(root + sep)) return false;
-    const rest = header.path.slice(root.length + 1).split(sep);
+    if (!path.startsWith(root + sep)) return false;
+    const rest = path.slice(root.length + 1).split(sep);
     if (rest.length !== 2 || !rest[1].endsWith(suffix)) return false;
     return /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(rest[1].slice(0, -suffix.length));
-  }));
+  });
+}
+function replayNativeFiles(part: ReplayPart, id: string) {
+  return part.headers.filter(header => replayNativePath(part, id, header.path));
+}
+function transcriptProblem(part: ReplayPart, id: string, placedFile?: unknown): string | undefined {
+  const needed = (path: string) => path === placedFile || replayNativePath(part, id, path);
+  const rootDefect = part.headers.find(header => header.defect && needed(header.path))?.defect ??
+    part.transcriptDefects?.find(defect => needed(defect.path))?.detail;
+  if (rootDefect) return rootDefect;
+  for (const binding of part.childBindings.filter(item => item.child === id)) {
+    const events = part.files.flatMap(file => file.inventory?.tables.run_events?.rows ?? []);
+    for (const event of events) {
+      if (event.uuid !== binding.eventUuid || event.run_id !== binding.run || typeof event.payload !== "string") continue;
+      try {
+        const locator: unknown = parseRoamJson(event.payload);
+        if (!isRecord(locator) || typeof locator.directory !== "string") continue;
+        const header = part.headers.find(item => dirname(item.path) === locator.directory && item.sha256 === binding.headerDigest);
+        if (header?.defect) return header.defect;
+      } catch { /* Replay reports malformed child locators separately. */ }
+    }
+  }
+  return undefined;
 }
 
 /** Replay the collector's folder and both store identities. A box has no native registration. */
@@ -1110,7 +1134,7 @@ function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { ro
     if (matches.length !== 1) throw new Error(matches.length ? "Ambiguous session" : "Missing session");
     return matches[0];
   };
-  const links = new Map<string, ChildBinding[]>();
+  const links = new Map<string, ChildBinding[]>(), childDefects = new Map<string, string>();
   const seenBindings = new Set<ChildBinding>();
   for (const file of worktrees) {
     const events = replayRows(file, "run_events").filter(row => row.type === "child_transcript");
@@ -1141,6 +1165,7 @@ function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { ro
         throw new Error("Unproved child store");
       }
       seenBindings.add(binding);
+      if (header.defect) childDefects.set(binding.child, header.defect);
       const list = links.get(binding.child) ?? []; list.push(binding); links.set(binding.child, list);
     }
     if (events.some(event => !runs.some(run => run.id === event.run_id))) throw new Error("Unaccounted child locator");
@@ -1154,7 +1179,11 @@ function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { ro
       return current;
     },
     links: session => links.get(session) ?? [],
-    verifyChild: session => { if (replayNativeFiles(part, session).length) throw new Error("Child also has a native file"); },
+    verifyChild: session => {
+      const defect = childDefects.get(session);
+      if (defect) throw new Error(`${defect} for session ${session}`);
+      if (replayNativeFiles(part, session).length) throw new Error("Child also has a native file");
+    },
     verifyTop: current => {
       const top = lookup(current.row.id), headers = replayNativeFiles(part, current.row.id);
       if (current.row.origin_machine !== part.machine) {
@@ -1170,6 +1199,8 @@ function replayRoot(part: ReplayPart, id: string, cohort?: CohortEvidence): { ro
         return;
       }
       const placement = replayPlacement(part, current.row.id);
+      const problem = transcriptProblem(part, current.row.id, placement?.file);
+      if (problem) throw new Error(`${problem} for session ${current.row.id}`);
       if (headers.length > 1) throw new Error("Ambiguous root");
       const placedFile = placement?.file;
       const placed = typeof placedFile === "string" ? part.headers.filter(header => header.path === placedFile) : [];
@@ -1583,8 +1614,12 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
     if (row.parent_session_id !== null || bound) {
       try { replayRoot(part, row.id, e); return false; } catch { return true; }
     }
-    if (replayNativeFiles(part, row.id).length === 1) return false;
-    try { return !replayPlacement(part, row.id); } catch { return true; }
+    try {
+      const placement = replayPlacement(part, row.id);
+      if (transcriptProblem(part, row.id, placement?.file)) return true;
+      if (replayNativeFiles(part, row.id).length === 1) return false;
+      return !placement;
+    } catch { return true; }
   }).map(row => String(row.id));
   const repoLayoutUnproved = file.scope === "repo" && !!todos &&
     (!["id", "session_id", "seq", "text", "done", "created_at", "updated_at"].every(column => todos.columns.includes(column)) ||
@@ -1593,6 +1628,15 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
     for (const row of todos.rows) if (validText(row.session_id) && !unresolvedSessions.includes(row.session_id)) unresolvedSessions.push(row.session_id);
   }
   unresolvedSessions.sort();
+  const sessionIssues = observed.flatMap(row => {
+    if (!validText(row.id)) return [];
+    const source = e.parts.find(item => item.content.machine === row.origin_machine)?.content;
+    if (!source) return [];
+    try {
+      const problem = transcriptProblem(source, row.id, replayPlacement(source, row.id)?.file);
+      return problem ? [`${problem} for session ${row.id}`] : [];
+    } catch { return []; }
+  }).sort();
   const runs = inventory?.tables.runs?.rows ?? [];
   // These are delayed diagnostics, not authority. A missing child locator can
   // still make any root in this table ambiguous, so none is cleared by this list.
@@ -1601,7 +1645,7 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
         bindings.some(binding => binding.child === row.id) || runs.some(run => run.session_id === row.id &&
           !bindings.some(binding => binding.run === run.id))) return false;
     const headers = replayNativeFiles(part, row.id);
-    if (headers.length !== 1 || headers[0].version !== 3 || headers[0].id !== row.id) return false;
+    if (headers.length !== 1 || headers[0].version !== 3 || headers[0].id !== row.id || transcriptProblem(part, row.id)) return false;
     const registrations = part.catalog?.tables.projects?.rows ?? [];
     return registrations.filter(registration => registration.db_path === file.path && registration.project_key === file.project &&
       (registration.real_path === headers[0].cwd || registration.project_key === headers[0].cwd)).length === 1;
@@ -1632,7 +1676,7 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
     ? todos.rows.filter(row => row.done === 0).length : null;
   return { fileId: inventory?.file.instance ?? null, kind: file.kind, storeKey: inventory?.storeKey ?? null,
     fileIssues: file.errors.map(issue => issue.code).sort(), repoRows: file.scope === "repo" ? todos?.rows.length ?? 0 : 0,
-    repoLayoutUnproved, affectedCount, missingOrigins, unresolvedSessions, delayedRoots, dependentFiles,
+    repoLayoutUnproved, affectedCount, missingOrigins, unresolvedSessions, sessionIssues, delayedRoots, dependentFiles,
     evidence: { part: origin.sha256, source: inventory?.file.sha256 ?? null, inventory: inventory?.digest ?? null } };
 }
 
@@ -1651,7 +1695,7 @@ export function verifyInputs(e: CohortEvidence, readDeparture?: ReadDeparture, i
     }
     if (retiredNativeCopy(origin.content, file)) {
       verdicts.push({ ...base, impact: { ...base.impact, retired: true, fileIssues: [], repoRows: 0, repoLayoutUnproved: false,
-        affectedCount: null, missingOrigins: [], unresolvedSessions: [], delayedRoots: [], dependentFiles: [] },
+        affectedCount: null, missingOrigins: [], unresolvedSessions: [], sessionIssues: [], delayedRoots: [], dependentFiles: [] },
         reasons: ["Verified retired native cutover source"] });
       continue;
     }
@@ -1743,7 +1787,7 @@ export function fileImpact(verdicts: FileVerdict[]): FileImpact[] {
   const impacts: FileImpact[] = [];
   for (const group of groups.values()) {
     const first = group[0], fact = first.impact;
-    const reasons = [...new Set([...fact.fileIssues.map(issue => `Collector evidence: ${issue}`),
+    const reasons = [...new Set([...fact.fileIssues.map(issue => `Collector evidence: ${issue}`), ...fact.sessionIssues,
       ...group.flatMap(verdict => verdict.unresolved).filter(reason => reason !== "No worktree root in this file")])].sort();
     if (fact.missingOrigins.length) reasons.push(`Missing session origin: ${fact.missingOrigins.join(", ")}`);
     if (fact.unresolvedSessions.length) reasons.push(`Unresolved sessions: ${fact.unresolvedSessions.join(", ")}`);

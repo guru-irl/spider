@@ -169,7 +169,8 @@ it("accepts fractional session metadata but rejects a rounded version literal", 
   writeFileSync(bad, `{${base},"version":3.00000000000000000001}\n`);
   const part = f.collect();
   expect(part.headers).toEqual([expect.objectContaining({ path: good, id: "session" })]);
-  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: bad })]));
+  expect(part.errors.filter(error => error.path === bad)).toEqual([]);
+  expect(part.transcriptDefects?.filter(defect => defect.path === bad)).toEqual([]);
 });
 
 it("discovers roaming sessions and skips old non-session headers", () => {
@@ -401,34 +402,71 @@ it("holds when separate database projections exceed the aggregate part budget", 
     detail: expect.stringMatching(/evidence.*size.*limit/i) })]));
 });
 
-it("holds a session with invalid UTF-8 in a body line", () => {
+it("does not hold for invalid UTF-8 in an unused transcript copy", () => {
   const f = fixture(), file = join(f.root, "invalid-utf8.jsonl");
   writeFileSync(file, Buffer.concat([Buffer.from(`${f.header("session")}\n{"type":"message","id":"turn","parentId":null,"timestamp":"${TIME}","text":"`),
     Buffer.from([0xc3, 0x28]), Buffer.from('"}\n')]));
   const part = f.collect();
   expect(part.headers.some(header => header.path === file)).toBe(false);
-  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
 });
 
-it("holds a session whose entry refers to missing history", () => {
+it("does not hold for missing history in an unused transcript copy", () => {
   const f = fixture(), file = join(f.root, "session.jsonl");
   writeFileSync(file, `${f.header("session")}\n${JSON.stringify({ type: "message", id: "turn", parentId: "missing", timestamp: TIME, message: {} })}\n`);
   const part = f.collect();
-  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
 });
 
-it("holds a session entry with duplicate identity fields", () => {
+it("does not hold for duplicate identity fields in an unused transcript copy", () => {
   const f = fixture(), file = join(f.root, "session.jsonl");
   writeFileSync(file, `${f.header("session")}\n{"type":"message","id":"first","id":"second","parentId":null,"timestamp":"${TIME}"}\n`);
   const part = f.collect();
-  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
 });
 
-it("holds a session whose valid header is followed by corrupt JSONL", () => {
+it("does not hold for corrupt JSONL in an unused transcript copy", () => {
   const f = fixture(), file = join(f.root, "session.jsonl");
   writeFileSync(file, `${f.header("session")}\n{"type":"message"\n`);
   const part = f.collect();
-  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
+});
+
+it.each(["empty", "truncated final line", "malformed middle line"] as const)(
+  "does not hold the machine for an unneeded standard-named %s file", kind => {
+    const f = fixture(), sessions = join(f.global.root, "sessions"), dir = join(sessions, "project");
+    mkdirSync(dir, { recursive: true }); f.source.transcriptRoots = [sessions];
+    const file = join(dir, `2026-01-01T00-00-00-000Z_${RUN}.jsonl`);
+    const entry = JSON.stringify({ type: "message", id: "turn", parentId: null, timestamp: TIME, message: {} });
+    const content = kind === "empty" ? "" : kind === "truncated final line" ? `${f.header(RUN)}\n${entry}\n{"type":"mess` :
+      `${f.header(RUN)}\nnot json\n${entry}\n`;
+    writeFileSync(file, content);
+    expect(f.collect().errors.filter(error => /transcript/.test(error.code))).toEqual([]);
+  },
+);
+
+it("does not hold for a truncated session copy in a scratch transcript root", () => {
+  const f = fixture(), scratch = join(f.global.root, ".spider", "scratch");
+  mkdirSync(scratch, { recursive: true }); f.source.transcriptRoots = [scratch];
+  writeFileSync(join(scratch, "export.jsonl"), `${f.header("copy")}\n{"type":"mess`);
+  expect(f.collect().errors.filter(error => /transcript/.test(error.code))).toEqual([]);
+});
+
+it("accepts a complete header without a final newline, as Pi does", () => {
+  const f = fixture(), file = join(f.root, `2026-01-01T00-00-00-000Z_${RUN}.jsonl`);
+  writeFileSync(file, f.header(RUN));
+  const part = f.collect();
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
+  expect(part.headers).toContainEqual(expect.objectContaining({ path: file, id: RUN }));
+});
+
+it("accepts a complete final entry without a newline, as Pi does", () => {
+  const f = fixture(), file = join(f.root, `2026-01-01T00-00-00-000Z_${RUN}.jsonl`);
+  const entry = JSON.stringify({ type: "message", id: "turn", parentId: null, timestamp: TIME, message: {} });
+  writeFileSync(file, `${f.header(RUN)}\n${entry}`);
+  const part = f.collect();
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
+  expect(part.headers).toContainEqual(expect.objectContaining({ path: file, id: RUN }));
 });
 
 

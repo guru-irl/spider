@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertTestConfigPath, backupBeforeMigration, migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
@@ -569,7 +569,28 @@ export function confirmedManifest(path: string, planPath: string): Manifest {
 }
 
 function compareSources(local: ManifestPart, current: ManifestPart, recovered: ReadonlySet<string> = new Set()): void {
-  const evidence = ({ transcriptDiscovery: _, ...part }: ManifestPart) => part;
+  const relevantHeaders = (part: ManifestPart) => {
+    const placed = new Set<string>(); let unproved = false;
+    for (const row of part.catalog?.tables.roam_cursors?.rows ?? []) {
+      const prefix = "spider-local:relocate-managed:";
+      if (row.peer_machine !== "" || typeof row.peer_stream !== "string" || !row.peer_stream.startsWith(prefix)) continue;
+      try {
+        const value: unknown = parseRoamJson(row.peer_stream.slice(prefix.length));
+        if (!Array.isArray(value) || typeof value[1] !== "object" || !value[1] || typeof value[1].file !== "string") unproved = true;
+        else placed.add(value[1].file);
+      } catch { unproved = true; }
+    }
+    return part.headers.filter(header => unproved || placed.has(header.path) || part.sources.transcriptRoots.some(root => {
+      const parts = relative(root, header.path).split(sep);
+      if (basename(root) === "sessions" && parts.length === 2 &&
+          /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_.+\.jsonl$/.test(parts[1])) return true;
+      if (parts.length !== 3 || parts[0] !== "subagent-sessions" || !isRoamUuid(parts[1])) return false;
+      const suffix = `_${parts[1]}.jsonl`;
+      return parts[2] === `${parts[1]}.jsonl` || parts[2].endsWith(suffix) &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(parts[2].slice(0, -suffix.length));
+    }));
+  };
+  const evidence = ({ transcriptDiscovery: _, ...part }: ManifestPart) => ({ ...part, headers: relevantHeaders(part) });
   if (canonicalScopedJson(evidence(current)) === canonicalScopedJson(evidence(local))) return;
   // An earlier commit replaces a v14 file. Its original inventory, plan and
   // backup are verified separately before making any additional writes.
@@ -585,7 +606,7 @@ function compareSources(local: ManifestPart, current: ManifestPart, recovered: R
     throw new Error("Local sources changed");
   }
   const project = (part: ManifestPart) => ({
-    configuration: part.configuration, journal: part.journal, headers: part.headers,
+    configuration: part.configuration, journal: part.journal, headers: relevantHeaders(part), transcriptDefects: part.transcriptDefects,
     directory: part.machineDirectory.entries?.filter(name => name !== "backups"),
     files: part.files.map(file => completed.has(file.path) && !recovered.has(file.path)
       ? { path: file.path, project: file.project, scope: file.scope } : file),

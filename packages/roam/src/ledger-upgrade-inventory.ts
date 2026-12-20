@@ -55,7 +55,8 @@ type FileEntry = { path: string; scope: Scope | "unknown"; project: string | nul
   kind: "present" | "missing" | "refused"; inventory?: LegacyInventory;
   projectIdentity?: { path: string; dev: string; ino: string }; cutoverDigest?: string;
   changeRefs?: { seq: number; changeId: string; row: number; sha256: string }[]; errors: Issue[] };
-type Header = { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string; contentSha256?: string };
+type Header = { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string; contentSha256?: string; defect?: string };
+type TranscriptDefect = { path: string; detail: string; contentSha256: string };
 type JournalProjection = { kind: "moves-v1"; operations: { total: number; omittedComplete: number };
   actions: { total: number; omitted: number }; locationIds: string[]; mentioned: string[] };
 export type ManifestPart = { version: 1 | 2; cohort: string; machine: string; sources: SourceList; files: FileEntry[];
@@ -64,7 +65,7 @@ export type ManifestPart = { version: 1 | 2; cohort: string; machine: string; so
   machineDirectory: { path: string; kind: "missing" | "present" | "refused"; entries?: string[]; sha256?: string };
   configuration: Array<{ path: string; kind: "missing" | "present" | "refused"; sha256?: string; facts?: unknown }>;
   headers: Header[]; childBindings: ChildBinding[]; errors: Issue[];
-  transcriptDiscovery?: { skippedNonSessions: number } };
+  transcriptDefects?: TranscriptDefect[]; transcriptDiscovery?: { skippedNonSessions: number } };
 type Tables = Record<string, { columns: string[]; rows: Record<string, unknown>[] } | null>;
 
 /** Bound canonical bytes before making another whole-part string. */
@@ -698,40 +699,68 @@ function machineDirectory(path: string): ManifestPart["machineDirectory"] {
 // A JSONL file is not necessarily a Pi transcript. Only apply the strict
 // evidence parser after identifying a session header; terminal captures contain
 // arbitrary numbers and other JSON objects.
-function header(path: string, expected: boolean): Header | null {
+class TranscriptFormatError extends Error {}
+
+function header(path: string, expected: boolean): Header | TranscriptDefect | null {
   let fd: number | undefined, identified = false;
+  let before: ReturnType<typeof fstatSync> | undefined;
   try {
     assertDirectory(dirname(path));
-    const before = lstatSync(path);
+    before = lstatSync(path);
     if (!before.isFile() || before.nlink !== 1 || realpathSync(path) !== path) throw new Error("Unsafe transcript");
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     if (!sameStat(before, fstatSync(fd))) throw new Error("Changed transcript");
     const bytes = Buffer.alloc(Math.min(HEADER_LIMIT, before.size)); let used = 0, end = -1;
     while (used < bytes.length && end < 0) { const n = readSync(fd, bytes, used, bytes.length - used, used); if (!n) break; used += n; end = bytes.indexOf(10); }
-    if (end < 0 || end >= used) {
-      if (expected) throw new Error("Incomplete transcript header");
+    const terminated = end >= 0 && end < used;
+    if (!terminated && (before.size === 0 || used < before.size)) {
+      if (expected) throw new TranscriptFormatError(before.size ? "Incomplete transcript header" : "Empty transcript");
       return null;
     }
-    const line = bytes.subarray(0, end + 1);
+    if (!terminated) end = used;
+    const line = bytes.subarray(0, end + (terminated ? 1 : 0));
     let decoded: string, probe: unknown;
-    try { decoded = new TextDecoder("utf-8", { fatal: true }).decode(line.subarray(0, -1)); probe = JSON.parse(decoded); }
-    catch (error) { if (expected) throw error; return null; }
-    if (!record(probe) || probe.type !== "session") return null;
+    try { decoded = new TextDecoder("utf-8", { fatal: true }).decode(terminated ? line.subarray(0, -1) : line); probe = JSON.parse(decoded); }
+    catch { if (expected) throw new TranscriptFormatError("Malformed transcript header"); return null; }
+    if (!record(probe) || probe.type !== "session") {
+      if (expected) throw new TranscriptFormatError("Invalid transcript header");
+      return null;
+    }
     identified = true;
-    const parsed = parseJournalJson(decoded, ["version"]);
-    if (!record(parsed)) throw new Error("Invalid transcript header");
+    let parsed: unknown;
+    try { parsed = parseJournalJson(decoded, ["version"]); }
+    catch (error) { throw new TranscriptFormatError(error instanceof Error && /duplicate/i.test(error.message) ? "Duplicate transcript header field" : "Invalid transcript header"); }
+    if (!record(parsed)) throw new TranscriptFormatError("Invalid transcript header");
     // Pi's original session format omitted version; its loader treats it as v1.
     const version = parsed.version === undefined ? 1 : parsed.version;
     if (!Number.isSafeInteger(version) || !text(parsed.id) || !absolute(parsed.cwd) ||
-        !text(parsed.timestamp) || !Number.isFinite(Date.parse(parsed.timestamp))) throw new Error("Invalid transcript header");
+        !text(parsed.timestamp) || !Number.isFinite(Date.parse(parsed.timestamp))) throw new TranscriptFormatError("Invalid transcript header");
 
     const digest = createHash("sha256").update(line), decoder = new TextDecoder("utf-8", { fatal: true });
-    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, before.size - end - 1)), ids = new Set<string>();
-    let position = end + 1, pending: Buffer[] = [], length = 0;
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, before.size - line.length)), ids = new Set<string>();
+    let position = line.length, pending: Buffer[] = [], length = 0, defect: string | undefined;
     const append = (bytes: Buffer) => {
+      if (defect) return;
       length += bytes.length;
-      if (length > TRANSCRIPT_LINE_LIMIT) throw new Error("Transcript entry exceeds size limit");
+      if (length > TRANSCRIPT_LINE_LIMIT) { defect = "Transcript entry exceeds size limit"; pending = []; length = 0; return; }
       if (bytes.length) pending.push(Buffer.from(bytes));
+    };
+    const consume = () => {
+      if (defect) return;
+      let body: string;
+      try { body = decoder.decode(pending.length === 1 ? pending[0] : Buffer.concat(pending, length)); }
+      catch { defect = "Invalid transcript UTF-8"; return; }
+      if (!body.trim()) return;
+      let entry: unknown;
+      try { entry = parseJournalJson(body); }
+      catch (error) { defect = error instanceof Error && /duplicate/i.test(error.message) ? "Duplicate transcript entry field" : "Malformed transcript entry"; return; }
+      if (!record(entry)) { defect = "Invalid transcript entry"; return; }
+      if (Number(version) >= 2) {
+        if (!text(entry.type) || entry.type === "session" || !text(entry.id) || !text(entry.timestamp) ||
+            !Number.isFinite(Date.parse(entry.timestamp)) || !(entry.parentId === null || text(entry.parentId)) ||
+            ids.has(entry.id) || entry.parentId !== null && !ids.has(entry.parentId as string)) { defect = "Invalid transcript ancestry"; return; }
+        ids.add(entry.id);
+      }
     };
     while (position < before.size) {
       const count = readSync(fd, chunk, 0, Math.min(chunk.length, before.size - position), position);
@@ -742,43 +771,48 @@ function header(path: string, expected: boolean): Header | null {
         const newline = part.indexOf(10, start);
         if (newline < 0) { append(part.subarray(start)); break; }
         append(part.subarray(start, newline));
-        const body = decoder.decode(pending.length === 1 ? pending[0] : Buffer.concat(pending, length));
+        consume();
         pending = []; length = 0; start = newline + 1;
-        if (!body.trim()) continue;
-        const entry: unknown = parseJournalJson(body);
-        if (!record(entry)) throw new Error("Invalid transcript entry");
-        if (Number(version) >= 2) {
-          if (!text(entry.type) || entry.type === "session" || !text(entry.id) || !text(entry.timestamp) ||
-              !Number.isFinite(Date.parse(entry.timestamp)) || !(entry.parentId === null || text(entry.parentId)) ||
-              ids.has(entry.id) || entry.parentId !== null && !ids.has(entry.parentId as string)) throw new Error("Invalid transcript ancestry");
-          ids.add(entry.id);
-        }
       }
       position += count;
     }
-    if (length) throw new Error("Incomplete transcript entry");
+    // Pi also parses a complete final line without a trailing newline.
+    if (length) consume();
     if (!sameStat(before, fstatSync(fd)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed transcript");
     const contentSha256 = digest.digest("hex");
     return { path, id: parsed.id, cwd: parsed.cwd, version: version as number, timestamp: parsed.timestamp,
-      sha256: hash(line), contentSha256 };
+      sha256: hash(line), contentSha256, ...(defect ? { defect } : {}) };
   } catch (error) {
+    if (error instanceof TranscriptFormatError && before && fd !== undefined) {
+      const digest = createHash("sha256"), chunk = Buffer.allocUnsafe(64 * 1024);
+      let position = 0;
+      while (position < before.size) {
+        const count = readSync(fd, chunk, 0, Math.min(chunk.length, before.size - position), position);
+        if (!count) throw new Error("Changed transcript");
+        digest.update(chunk.subarray(0, count)); position += count;
+      }
+      if (!sameStat(before, fstatSync(fd)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed transcript");
+      return { path, detail: error.message, contentSha256: digest.digest("hex") };
+    }
     if (!expected && !identified) return null;
     throw error;
   } finally { if (fd !== undefined) closeSync(fd); }
 }
 
-function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue[], limit: number): { headers: Header[]; skippedNonSessions: number } {
-  const headers: Header[] = [], seen = new Set<string>(), placed = new Set(placedFiles);
+function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue[], limit: number): { headers: Header[]; defects: TranscriptDefect[]; skippedNonSessions: number } {
+  const headers: Header[] = [], defects: TranscriptDefect[] = [], seen = new Set<string>(), placed = new Set(placedFiles);
   let candidates = 0, skippedNonSessions = 0;
   const plausible = (name: string) => /^(?:\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_.+|[0-9a-f]{8}-[0-9a-f-]{27,})\.jsonl$/i.test(name);
-  function file(path: string, expected: boolean): void {
+  function file(path: string, expected: boolean, replayCandidate: boolean): void {
     if (seen.has(path)) return;
     seen.add(path);
     try {
       const found = header(path, expected);
       if (!found) { skippedNonSessions++; return; }
+      if (!replayCandidate && ("detail" in found || found.defect)) { skippedNonSessions++; return; }
       if (++candidates > limit) throw new Error("Transcript discovery limit exceeded");
-      headers.push(found);
+      if ("detail" in found) { defects.push(found); if (found.detail === "Empty transcript") skippedNonSessions++; }
+      else headers.push(found);
     } catch (error) {
       if (error instanceof Error && error.message === "Transcript discovery limit exceeded") throw error;
       if (++candidates > limit) throw new Error("Transcript discovery limit exceeded");
@@ -802,7 +836,13 @@ function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue
       }
       if (next && entry.isDirectory()) { visit(path, next); continue; }
       if (mode === "children" || !entry.name.endsWith(".jsonl")) continue;
-      if (entry.isFile()) file(path, plausible(entry.name) || placed.has(path));
+      if (entry.isFile()) {
+        const native = mode === "project" && /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_.+\.jsonl$/.test(entry.name);
+        const run = basename(dir), suffix = `_${run}.jsonl`;
+        const child = mode === "child" && (entry.name === `${run}.jsonl` || entry.name.endsWith(suffix) &&
+          /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(entry.name.slice(0, -suffix.length)));
+        file(path, plausible(entry.name) || placed.has(path), native || child || placed.has(path));
+      }
     }
   }
   for (const root of roots) {
@@ -810,10 +850,11 @@ function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue
   }
   for (const path of placedFiles) {
     if (!roots.some(root => inside(root, path)) || seen.has(path)) continue;
-    try { file(path, true); } catch (error) { errors.push({ ...issue(path, error), code: "transcript-unreadable" }); }
+    try { file(path, true, true); } catch (error) { errors.push({ ...issue(path, error), code: "transcript-unreadable" }); }
   }
   headers.sort((a, b) => order(a.path, b.path));
-  return { headers, skippedNonSessions };
+  defects.sort((a, b) => order(a.path, b.path));
+  return { headers, defects, skippedNonSessions };
 }
 function sqliteWrapper(snapshot: DatabaseSnapshot, path: string): Db {
   const raw = openSnapshot(snapshot);
@@ -1322,7 +1363,7 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
       if (placement.historyMachine !== sources.machine) continue;
       if (!sources.transcriptRoots.some(root => inside(root, placement.file))) {
         errors.push({ code: "unlisted-placement", path: placement.file, detail: parsed[0] });
-      } else if (!headers.some(item => item.path === placement.file)) {
+      } else if (!headers.some(item => item.path === placement.file) && !discovery.defects.some(item => item.path === placement.file)) {
         errors.push({ code: "placement-header-unavailable", path: placement.file, detail: parsed[0] });
       }
     } catch { errors.push({ code: "invalid-placement" }); }
@@ -1344,8 +1385,9 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
     const id = row.session_id;
     const requiredCatalog = ["session_homes", "roam_home_actions", "roam_cursors"];
     const requiredJournal = ["roam_operations", "roam_operation_actions", "roam_journal_sweep", "freeze_journal", "freeze_store_rosters"];
-    if (requiredCatalog.some(name => !catalog!.tables[name]) || requiredJournal.some(name => !journal!.tables[name]) ||
-        journal.tables.roam_journal_sweep!.rows.length) return false;
+    if (requiredCatalog.some(name => !catalog!.tables[name]) || requiredJournal.some(name => !journal!.tables[name])) return false;
+    // Pruning removes completed operations, not homes, freeze records or store state.
+    // Those independent checks below must still rule out a move for this session.
     if (catalog.tables.session_homes!.rows.some(home => home.session_id === id) ||
         catalog.tables.roam_home_actions!.rows.some(action => action.session_id === id)) return false;
     const globalFile = fileList.find(file => file.path === global && file.kind === "present");
@@ -1370,14 +1412,17 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
     // record mentioning the session is also a reason not to infer no move.
     if (format === 2 ? !journal.projection || !journal.projection.locationIds.includes(id) || journal.projection.mentioned.includes(id) :
         Object.values(journal.tables).some(table => table?.rows.some(entry => canonicalScopedJson(entry).includes(id))) ) return false;
-    const matches = headers.filter(header => header.id === id);
-    if (matches.length !== 1 || matches[0].path !== row.file || matches[0].cwd !== row.cwd || matches[0].version !== 3 ||
-        !sources.transcriptRoots.some(root => {
-          if (basename(root) !== "sessions" || !inside(root, row.file as string)) return false;
-          const parts = relative(root, row.file as string).split(sep), suffix = `_${id}.jsonl`;
-          return parts.length === 2 && parts[1].endsWith(suffix) &&
-            /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(parts[1].slice(0, -suffix.length));
-        })) return false;
+    const nativePath = (file: string) => sources.transcriptRoots.some(root => {
+      if (basename(root) !== "sessions" || !inside(root, file)) return false;
+      const parts = relative(root, file).split(sep), suffix = `_${id}.jsonl`;
+      return parts.length === 2 && parts[1].endsWith(suffix) &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(parts[1].slice(0, -suffix.length));
+    });
+    const matches = headers.filter(header => nativePath(header.path));
+    // Defective session evidence is deferred to replay, never used to prove a root.
+    const deferred = matches.some(header => header.defect) || discovery.defects.some(item => nativePath(item.path));
+    if (!nativePath(row.file) || !deferred && (matches.length !== 1 || matches[0].id !== id || matches[0].path !== row.file ||
+        matches[0].cwd !== row.cwd || matches[0].version !== 3)) return false;
     let keys: ReturnType<typeof parseLocationStores>;
     try { keys = parseLocationStores(json(Buffer.from(row.stores_json, "utf8"))); } catch { return false; }
     const worktrees = fileList.filter(file => (file.scope === "worktree" || file.scope === "unknown") && !retired(file));
@@ -1473,12 +1518,13 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
   const recheckedHeaderErrors: Issue[] = [];
   const rechecked = transcriptHeaders(sources.transcriptRoots, placedFiles, recheckedHeaderErrors, transcriptLimit);
   if (canonicalScopedJson(headers) !== canonicalScopedJson(rechecked.headers) ||
+      canonicalScopedJson(discovery.defects) !== canonicalScopedJson(rechecked.defects) ||
       canonicalScopedJson(headerErrors) !== canonicalScopedJson(recheckedHeaderErrors)) throw new Error("Transcript tree changed during collection");
   for (const file of fileList) file.errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
   errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
   const part: ManifestPart = { version: format, cohort: options.cohort, machine: sources.machine, sources, files: fileList, catalog, journal,
     machineDirectory: roamingDirectory, configuration, headers, childBindings, errors,
-    transcriptDiscovery: { skippedNonSessions: discovery.skippedNonSessions } };
+    transcriptDefects: discovery.defects, transcriptDiscovery: { skippedNonSessions: discovery.skippedNonSessions } };
   if (format === 2) assertEvidenceBudget(part);
   return part;
   } finally { rmSync(snapshotDir, { recursive: true, force: true }); }
@@ -1675,7 +1721,7 @@ function checkConfigFacts(value: unknown, file: "machine" | "config" | "route"):
 }
 export function checkPart(value: unknown, cohort: string): asserts value is ManifestPart {
   shape(value, ["version", "cohort", "machine", "sources", "files", "catalog", "journal", "headers", "childBindings", "errors"],
-    ["machineDirectory", "configuration", "transcriptDiscovery"]);
+    ["machineDirectory", "configuration", "transcriptDiscovery", "transcriptDefects"]);
   if (value.version !== 1 && value.version !== 2 || value.cohort !== cohort || !isRoamUuid(value.machine)) throw new Error("Invalid part identity");
   if (value.version === 2) assertEvidenceBudget(value);
   if (value.version === 2 && (value.machineDirectory === undefined || !Array.isArray(value.configuration) || value.configuration.length !== 3 ||
@@ -1763,12 +1809,21 @@ export function checkPart(value: unknown, cohort: string): asserts value is Mani
   if (!Array.isArray(value.headers) || value.headers.length > TRANSCRIPT_LIMIT) throw new Error("Invalid transcript evidence list");
   const headerPaths = new Set<string>();
   for (const header of value.headers) {
-    shape(header, ["path", "id", "cwd", "version", "timestamp", "sha256"], ["contentSha256"]);
+    shape(header, ["path", "id", "cwd", "version", "timestamp", "sha256"], ["contentSha256", "defect"]);
     if (!absolute(header.path) || headerPaths.has(header.path) || !text(header.id) || !absolute(header.cwd) ||
         !Number.isSafeInteger(header.version) || !text(header.timestamp) || !Number.isFinite(Date.parse(header.timestamp)) || !digestText(header.sha256) ||
-        header.contentSha256 !== undefined && !digestText(header.contentSha256) ||
+        header.contentSha256 !== undefined && !digestText(header.contentSha256) || header.defect !== undefined && !text(header.defect) ||
         !sources.transcriptRoots.some(root => inside(root, header.path as string))) throw new Error("Invalid transcript evidence");
     headerPaths.add(header.path);
+  }
+  if (value.transcriptDefects !== undefined) {
+    if (!Array.isArray(value.transcriptDefects) || value.transcriptDefects.length > TRANSCRIPT_LIMIT) throw new Error("Invalid transcript defect list");
+    for (const defect of value.transcriptDefects) {
+      shape(defect, ["path", "detail", "contentSha256"]);
+      if (!absolute(defect.path) || headerPaths.has(defect.path) || !text(defect.detail) || !digestText(defect.contentSha256) ||
+          !sources.transcriptRoots.some(root => inside(root, defect.path as string))) throw new Error("Invalid transcript defect");
+      headerPaths.add(defect.path);
+    }
   }
   list(value.childBindings);
   const bindingIds = new Set<string>();
@@ -1818,6 +1873,7 @@ export function inspectBundleFile(file: string, options: { compactBytes?: number
     for (const snapshot of [entry.content.catalog, entry.content.journal]) if (snapshot) observe(machine, snapshot.path, snapshot.sha256);
     for (const config of entry.content.configuration ?? []) if (config.sha256) observe(machine, config.path, config.sha256);
     for (const header of entry.content.headers) observe(machine, header.path, header.sha256);
+    for (const defect of entry.content.transcriptDefects ?? []) observe(machine, defect.path, defect.contentSha256);
     rawParts.push({ sha256: entry.sha256, content: entry.content });
     // Older parts are retained but cannot prove a native or roaming candidate.
     const missingDirectory = { path: join(entry.content.sources.globalRoot, "roam"), kind: "refused" as const };

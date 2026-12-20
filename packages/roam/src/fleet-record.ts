@@ -1,0 +1,160 @@
+import { createHash } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import type { MachineId } from "@spider/db-core/roam/types";
+import { readPrivateJson, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
+import { isMachineId } from "./machine-id";
+
+export type RunId = string;
+export type Digest = string;
+export type Ms = number;
+export type Owner = {pid:number;birth:string};
+export type Step = "preflight"|"backup"|"delivery"|"pause"|"stop"|"install"|"verify"|"resume"|"adoption";
+export type Reason = "missing-reply"|"unknown-effect"|"explicit-failure"|"receipt-invalid"|"evidence-conflict"|"observation-missing"|"stale"|"owner-drift"|"build-mismatch"|"settings-mismatch"|"health-failed"|"deadline"|"clock-uncertain"|"reservation-lost"|"incompatible"|"not-authorized"|"unavailable";
+export type Home = {sessionId:string;machine:MachineId;epoch:number;owner:Owner|null;role:"ordinary"|"router"|"controller";build:string|null};
+export type FleetSpec = {version:1;run:RunId;readyAt:Ms;releaseSha256:Digest;schema:number;runtime:string;build:string;machines:readonly MachineId[];homes:readonly Home[];scopeSha256:Digest;authoritySha256:Digest;settings:Readonly<Record<MachineId,Digest>>};
+export type Effect = {target:MachineId;action:RunId;step:Step;session?:string};
+export type FleetEvent = Effect & ({kind:"intent"}|{kind:"success";digest:Digest}|{kind:"failed"|"hold"|"observe";reason:Reason});
+export type Entry = {intent:Effect;intentAt:Ms;revision:number;result:Exclude<FleetEvent,{kind:"intent"}>|null};
+export type TargetState = {target:MachineId;history:readonly Entry[];next:Step|"observe"|"hold"|"done"};
+export type FleetRun = {directory:string;spec:FleetSpec;specSha256:Digest;revision:number;deadline:Ms;lastAt:Ms;targets:readonly TargetState[];next:readonly TargetState["next"][]};
+type Stored = Omit<FleetRun,"directory"|"deadline"|"next"|"targets"> & {targets:{target:MachineId;history:Entry[]}[]};
+const steps: Step[] = ["preflight","backup","delivery","pause","stop","install","verify","resume","adoption"];
+const reasons: Reason[] = ["missing-reply","unknown-effect","explicit-failure","receipt-invalid","evidence-conflict","observation-missing","stale","owner-drift","build-mismatch","settings-mismatch","health-failed","deadline","clock-uncertain","reservation-lost","incompatible","not-authorized","unavailable"];
+const uuid = (x:unknown): x is string => typeof x === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x);
+const digest = (x:unknown): x is string => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
+const text = (x:unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 256 && !x.includes("\0");
+const uint = (x:unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+const object = (x:unknown): x is Record<string,unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+const keys = (x:Record<string,unknown>, names:string[]) => Object.keys(x).sort().join(",") === names.sort().join(",");
+const equal = (a:unknown,b:unknown) => canonical(a) === canonical(b);
+function canonical(x:unknown):string {
+  if (Array.isArray(x)) return `[${x.map(canonical).join(",")}]`;
+  if (object(x)) return `{${Object.keys(x).sort().map(k => `${JSON.stringify(k)}:${canonical(x[k])}`).join(",")}}`;
+  return JSON.stringify(x);
+}
+const hash = (x:unknown) => createHash("sha256").update(canonical(x)).digest("hex");
+function validSpec(s:unknown): s is FleetSpec {
+  if (!object(s) || !keys(s,["version","run","readyAt","releaseSha256","schema","runtime","build","machines","homes","scopeSha256","authoritySha256","settings"]) || s.version !== 1 || !uuid(s.run) || !uint(s.readyAt) || !Number.isSafeInteger(s.readyAt + 600000) || !digest(s.releaseSha256) || !uint(s.schema) || !text(s.runtime) || !text(s.build) || !digest(s.scopeSha256) || !digest(s.authoritySha256) || !Array.isArray(s.machines) || !s.machines.length || s.machines.length > 256 || !s.machines.every(isMachineId) || new Set(s.machines).size !== s.machines.length || !Array.isArray(s.homes) || s.homes.length > 4096 || !object(s.settings)) return false;
+  if (!equal(Object.keys(s.settings).sort(),[...s.machines].sort()) || !Object.values(s.settings).every(digest)) return false;
+  const ids = new Set<string>();
+  for (const h of s.homes) {
+    if (!object(h) || !keys(h,["sessionId","machine","epoch","owner","role","build"]) || !uuid(h.sessionId) || ids.has(h.sessionId) || !isMachineId(h.machine) || !s.machines.includes(h.machine) || !uint(h.epoch) || !["ordinary","router","controller"].includes(h.role as string) || !(h.build === null || text(h.build))) return false;
+    if (h.owner !== null && (!object(h.owner) || !keys(h.owner,["pid","birth"]) || !uint(h.owner.pid) || h.owner.pid === 0 || !text(h.owner.birth))) return false;
+    ids.add(h.sessionId);
+  }
+  return true;
+}
+function validEffect(e:unknown): e is Effect {
+  return object(e) && keys(e, ["target","action","step",...(Object.hasOwn(e,"session") ? ["session"] : [])]) && isMachineId(e.target) && uuid(e.action) && steps.includes(e.step as Step) && (!Object.hasOwn(e,"session") || uuid(e.session));
+}
+function validEvent(e:unknown): e is FleetEvent {
+  if (!object(e)) return false;
+  const {kind,digest: d,reason,...effect} = e;
+  return validEffect(effect) && (kind === "intent" ? !Object.hasOwn(e,"digest") && !Object.hasOwn(e,"reason") : kind === "success" ? digest(d) && !Object.hasOwn(e,"reason") : ["failed","hold","observe"].includes(kind as string) && reasons.includes(reason as Reason) && !Object.hasOwn(e,"digest"));
+}
+function next(target:Stored["targets"][number], spec:FleetSpec):TargetState["next"] {
+  const last = target.history.at(-1);
+  if (!last) return "preflight";
+  if (!last.result || last.result.kind === "observe") return "observe";
+  if (last.result.kind !== "success") return "hold";
+  if (last.intent.step !== "adoption") return steps[steps.indexOf(last.intent.step) + 1];
+  const done = new Set(target.history.filter(e => e.intent.step === "adoption" && e.result?.kind === "success").map(e => e.intent.session));
+  return spec.homes.some(h => h.machine === target.target && !done.has(h.sessionId)) ? "adoption" : "done";
+}
+async function directory(path:string):Promise<string> {
+  if (!isAbsolute(path) || resolve(path) !== await realpath(path).catch(() => "")) throw Error("record-invalid");
+  const st = await lstat(path).catch(() => { throw Error("record-invalid"); });
+  if (!st.isDirectory() || st.isSymbolicLink() || (process.platform !== "win32" && (st.mode & 0o7777) !== 0o700) || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
+  return path;
+}
+async function load(dir:string):Promise<Stored> {
+  const raw = await readPrivateJson(join(dir,"fleet.json"), async handle => {
+    const st = await handle.stat();
+    if (st.nlink !== 1 || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw Error("record-invalid");
+  }).catch(error => {
+    if (error instanceof SyntaxError || error instanceof Error && error.message === "record-invalid" || object(error) && ["invalid-state-file","unsafe-state-path"].includes(String(error.code))) throw Error("record-invalid");
+    throw Error("unavailable");
+  });
+  if (!object(raw) || !keys(raw,["spec","specSha256","revision","lastAt","targets"]) || !validSpec(raw.spec) || raw.specSha256 !== hash(raw.spec) || !uint(raw.revision) || !uint(raw.lastAt) || raw.lastAt < raw.spec.readyAt || !Array.isArray(raw.targets) || raw.targets.length !== raw.spec.machines.length) throw Error("record-invalid");
+  const actions = new Set<string>(), revisions = new Set<number>();
+  for (const [i,t] of raw.targets.entries()) {
+    if (!object(t) || !keys(t,["target","history"]) || t.target !== raw.spec.machines[i] || !Array.isArray(t.history) || t.history.length > 10000) throw Error("record-invalid");
+    const prior: Entry[] = [];
+    for (const e of t.history) {
+      if (!object(e) || !keys(e,["intent","intentAt","revision","result"]) || !validEffect(e.intent) || e.intent.target !== t.target || actions.has(e.intent.action) || !uint(e.intentAt) || e.intentAt < raw.spec.readyAt || e.intentAt >= raw.spec.readyAt + 600000 || e.intentAt > raw.lastAt || !uint(e.revision) || e.revision < 1 || e.revision > raw.revision || revisions.has(e.revision)) throw Error("record-invalid");
+      if (e.result !== null && (!validEvent(e.result) || e.result.kind === "intent" || !equal(e.intent, Object.fromEntries(Object.entries(e.result).filter(([k]) => !["kind","digest","reason"].includes(k)))))) throw Error("record-invalid");
+      if (next({target:t.target as string,history:prior},raw.spec) !== e.intent.step || (prior.length && (e.revision <= prior[prior.length-1].revision || e.intentAt < prior[prior.length-1].intentAt))) throw Error("record-invalid");
+      const effect = e.intent, homes = raw.spec.homes.filter(h => h.machine === t.target);
+      if (effect.step === "adoption" ? (homes.length ? !effect.session || !homes.some(h => h.sessionId === effect.session) : effect.session !== undefined) || prior.some(p => p.intent.step === "adoption" && p.intent.session === effect.session) : effect.session !== undefined) throw Error("record-invalid");
+      prior.push(e as Entry); actions.add(e.intent.action); revisions.add(e.revision);
+    }
+  }
+  return raw as Stored;
+}
+function view(dir:string, state:Stored):FleetRun {
+  const uncertain = Date.now() < state.lastAt || Date.now() >= state.spec.readyAt + 600000;
+  const targets = state.targets.map(t => ({...t,next: uncertain && next(t,state.spec) !== "done" && next(t,state.spec) !== "hold" ? "observe" as const : next(t,state.spec)}));
+  return {...state,directory:dir,deadline:state.spec.readyAt + 600000,targets,next:targets.map(t => t.next)};
+}
+async function locked<T>(dir:string,work:()=>Promise<T>):Promise<T> {
+  try {
+    const before = await lstat(dir);
+    return await withProcessLock(dir,"fleet-record",async () => {
+      await directory(dir);
+      const after = await lstat(dir);
+      if (before.dev !== after.dev || before.ino !== after.ino) throw Error("record-invalid");
+      return work();
+    });
+  } catch (error) {
+    if (object(error) && error.code === "lock-occupied") throw Error("writer-busy");
+    if (error instanceof Error && ["record-invalid","spec-changed","revision-conflict","receipt-conflict","transition-invalid","unavailable"].includes(error.message)) throw error;
+    throw Error("unavailable");
+  }
+}
+export async function openRun(path:string,spec?:FleetSpec):Promise<FleetRun> {
+  const dir = await directory(path);
+  if (spec === undefined) return view(dir,await load(dir));
+  if (!validSpec(spec)) throw Error("record-invalid");
+  return locked(dir, async () => {
+    let state:Stored;
+    try { state = await load(dir); }
+    catch (error) {
+      const st = await lstat(join(dir,"fleet.json")).catch(e => { if (e.code === "ENOENT") return null; throw e; });
+      if (st) throw error;
+      if (Date.now() < spec.readyAt || Date.now() >= spec.readyAt + 600000) throw Error("transition-invalid");
+      state = {spec,specSha256:hash(spec),revision:0,lastAt:spec.readyAt,targets:spec.machines.map(target => ({target,history:[]}))};
+      await writePrivateJson(join(dir,"fleet.json"),state);
+    }
+    if (state.specSha256 !== hash(spec)) throw Error("spec-changed");
+    return view(dir,state);
+  });
+}
+export async function transition(path:string,expectedRevision:number,event:FleetEvent):Promise<FleetRun> {
+  const dir = await directory(path);
+  if (!uint(expectedRevision) || !validEvent(event)) throw Error("transition-invalid");
+  return locked(dir,async () => {
+    const state = await load(dir), target = state.targets.find(t => t.target === event.target);
+    if (!target) throw Error("transition-invalid");
+    const entry = target.history.find(e => e.intent.action === event.action);
+    if (event.kind !== "intent" && entry?.result && equal(entry.result,event)) return view(dir,state);
+    if (state.revision !== expectedRevision) throw Error("revision-conflict");
+    const now = Date.now();
+    if (event.kind === "intent") {
+      if (now < state.lastAt || now >= state.spec.readyAt + 600000 || state.targets.some(t => t.history.some(e => e.intent.action === event.action)) || next(target,state.spec) !== event.step) throw Error("transition-invalid");
+      const homes = state.spec.homes.filter(h => h.machine === event.target);
+      if (event.step === "adoption" && ((homes.length ? !event.session || !homes.some(h => h.sessionId === event.session) : event.session !== undefined) || target.history.some(e => e.intent.step === "adoption" && e.intent.session === event.session && e.result?.kind === "success"))) throw Error("transition-invalid");
+      if (event.step !== "adoption" && event.session !== undefined) throw Error("transition-invalid");
+      const {kind:_,...intent} = event;
+      target.history.push({intent,intentAt:now,revision:state.revision+1,result:null});
+    } else {
+      if (!entry || target.history.at(-1) !== entry || (entry.result && entry.result.kind !== "observe")) throw Error("receipt-conflict");
+      const {kind:_,digest: _digest,reason: _reason,...effect} = event as FleetEvent & {digest?:string;reason?:string};
+      if (!equal(entry.intent,effect)) throw Error("receipt-conflict");
+      entry.result = event;
+    }
+    state.revision++; state.lastAt = Math.max(state.lastAt,now);
+    await writePrivateJson(join(dir,"fleet.json"),state);
+    return view(dir,state);
+  });
+}

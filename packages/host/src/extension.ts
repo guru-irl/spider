@@ -136,7 +136,9 @@ import { memoryReviewerSettings, modelReviewer } from "./memory-reviewer";
 import { executeLedger } from "./ledger/action";
 import { completedWorkReader } from "./ledger/completed-work";
 import { createParentLedger, type ParentLedgerPorts } from "./ledger/parent";
-import { createAdmissionPorts, protectAdmissionApi, registerAdmission } from "./roam/admission.js";
+import { createAdmissionPorts, hostTurnAllowed, hostWorkAllowed, protectAdmissionApi, registerAdmission } from "./roam/admission.js";
+import { admitDeploy, deployEnrolled, withDeployAdmission as withMaintenanceLock } from "@spider/roam/deploy-admission";
+import { prepareMaintenanceSync } from "@spider/roam/maintenance";
 import { registerSelfMove } from "./roam/self-move.js";
 import { createStopIntent } from "./shutdown-intent.js";
 import { ordinaryWorkAllowed as isOrdinaryWorkAllowed } from "./roam/activation.js";
@@ -1314,7 +1316,9 @@ async function dispatchWithDoctorSnapshot(
 
 type LinkIntercomFactory = { hasConfig(root: string): boolean; create: typeof createHostIntercomLink };
 
-export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; linkIntercom?: LinkIntercomFactory; decisions?: DecisionSessionPorts; reports?: Pick<ReportAdapters, "deliver" | "readQueued">; ledger?: ParentLedgerPorts; ledgerCurrent?: SearchHost["current"] } = {}): void {
+export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; linkIntercom?: LinkIntercomFactory; decisions?: DecisionSessionPorts; reports?: Pick<ReportAdapters, "deliver" | "readQueued">; ledger?: ParentLedgerPorts; ledgerCurrent?: SearchHost["current"] } = {}): Promise<void> {
+  const deployLaunch = process.env.SPIDER_DEPLOY_LAUNCH ?? null;
+  delete process.env.SPIDER_DEPLOY_LAUNCH;
   // Admission must be the first session_start registration, before any producer opens a writer.
   const stopIntent = createStopIntent();
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {}, stopIntent.request);
@@ -1323,7 +1327,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   let conversations: ReturnType<typeof registerConversations> = false;
   const setAdmissionContext = admissionPorts.setContext.bind(admissionPorts), lockAdmission = admissionPorts.lock.bind(admissionPorts), readyAdmission = admissionPorts.ready?.bind(admissionPorts);
   admissionPorts.setContext = ctx => { activationContext = ctx; setAdmissionContext(ctx); };
-  const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request);
+  const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request, deployLaunch);
   const accounting = new UsageAccounting();
   const ledger = process.env.PI_SUBAGENT_CHILD === "1" ? undefined
     : createParentLedger(() => activationContext, admission,
@@ -1342,10 +1346,9 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     return async () => { try { await mounted?.close(); } finally { if (moveActivation === mounted) moveActivation = null; } };
   };
   admissionPorts.ready = async (id, file, epoch, home) => { await readyAdmission?.(id, file, epoch, home); await moveActivation?.ready(file, epoch, home); };
-  // Pi reads context files after extension factories but before session_start.
-  // This machine-level configuration is independent of the session admission gate.
-  prepareManagedGuidance({ skipAgentsMd: process.env.VITEST === "true" });
-  const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission.inspect());
+  const ordinaryWorkAllowed = () => hostWorkAllowed(admission);
+  const activeTurnAllowed = () => hostTurnAllowed(admission);
+  const sessionPresenceAllowed = () => isOrdinaryWorkAllowed(admission.inspect()) && admitDeploy(paths.globalRoot, 'session', activationContext?.sessionManager?.getSessionId());
   const activity = trackReloadActivity(hostPi as unknown as ExtensionAPI);
   const delivery = installCompactionDelivery(activity.pi, () => !!activationContext && ordinaryWorkAllowed(),
     () => decisionDelivery.steered(), () => intercom?.observeDelivery());
@@ -1360,10 +1363,19 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   });
   admissionPorts.onOrdinary = delivery.ready;
   if (ledger) {
-    hostPi.on("session_start", event => ledger.resume((event as { reason?: string })?.reason));
+    let ledgerReason: string | undefined;
+    const resumeLedger = async () => {
+      await ledger.pause();
+      try {
+        await withMaintenanceLock(paths.globalRoot, async () => {
+          if (hostWorkAllowed(admission)) await ledger.resume(ledgerReason);
+        });
+      } catch { /* An unverifiable fence never authorizes a ledger open. */ }
+    };
+    hostPi.on("session_start", event => { ledgerReason = (event as { reason?: string })?.reason; return resumeLedger(); });
     hostPi.on("session_shutdown", () => ledger.dispose());
     // A restored store or late admission may first be available on the next turn.
-    hostPi.on("before_agent_start", () => { if (!ledger.current()) return ledger.refresh(); });
+    hostPi.on("before_agent_start", () => { if (hostWorkAllowed(admission) && !ledger.current()) return resumeLedger(); });
   }
   const pi = protectAdmissionApi(delivery.pi, admission) as unknown as PiToolAPI;
   const compactionStatus: CompactionStatusState = {};
@@ -1418,14 +1430,18 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
           Number.isSafeInteger(home.epoch) && home.epoch > 0 ? home.epoch : undefined;
       },
     } : undefined;
-    if (!v0Configured) registerRoamIntercom(activity.pi, createHostIntercomPorts(admission));
-    intercom = registerIntercomOnce(withIntercomCards(delivery.pi, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
+    if (!v0Configured) registerRoamIntercom(pi as unknown as ExtensionAPI, createHostIntercomPorts(admission));
+    const broker: IntercomBrokerPort = connect => withMaintenanceLock(paths.globalRoot, async () => {
+      if (!hostWorkAllowed(admission)) throw Error('maintenance-paused');
+      await (ports.intercomBroker ?? (start => start()))(connect);
+    });
+    intercom = registerIntercomOnce(withIntercomCards(pi as unknown as ExtensionAPI, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
       if (remote === true) return undefined;
       const own = ownSession;
       // List rows marked [self] supply a disambiguated prefix rather than a full ID.
       if (own && id && (id === own.id || (remote === false && id.length >= 8 && own.id.startsWith(id)))) return own.accent;
       return intercomSessionNames?.accent(id ?? name ?? "");
-    }), ports.intercomBroker, link,
+    }), broker, link,
       (ctx, text) => backgroundWarning(ctx, text, "intercom"), {
         compacting: delivery.blocked, expireDeferred: delivery.expireIntercom,
         accent: ctx => sessionAccent(ctx.sessionManager)?.hex,
@@ -1473,7 +1489,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     // Context packages reuse module-level functions. Wrap even those handlers so
     // registry identity always identifies one activation, not a shared function.
     const invoke: ActionHandler = (args, ctx) => {
-      if (!ordinaryWorkAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
+      if (!activeTurnAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
       if (args.on !== undefined && !herdr?.enabled()) throw Object.assign(new Error(herdr?.execution().remoteUnavailableReason ?? HERDR_NOTICES.remoteDisabled.text), { code: 'herdr-unavailable' });
       return handler(args, { ...ctx, ...herdr?.execution() });
     };
@@ -1971,7 +1987,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       (pi as unknown as ExtensionAPI).sendMessage?.({ customType: "spider.command", content, display: true, details: { args: { command: "herdr-setup" }, result: { text: content } } });
     },
   });
-  registerHooks(pi, event => isFileTool(event.toolName) ? Promise.resolve(undefined) : herdr?.guard(event) ?? Promise.resolve(undefined), ordinaryWorkAllowed);
+  registerHooks(pi, event => isFileTool(event.toolName) ? Promise.resolve(undefined) : herdr?.guard(event) ?? Promise.resolve(undefined), activeTurnAllowed);
   pi.on("session_start", (_event: unknown, ctx: unknown) => {
     if (!ordinaryWorkAllowed() || structuredToolsRegistered || controlConfig("get", cwdOf(ctx) ?? process.cwd(), "tools.structured") !== true) return;
     registerStructuredTools(pi, spiderTool as AdapterTool, (args, callCtx) =>
@@ -2134,7 +2150,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     herdr = mountHerdr(pi as unknown as ExtensionAPI, {
       ...(process.env.PI_SUBAGENT_CHILD === '1' ? { reportError: (error: unknown, notice?: string) => { process.stderr.write((notice ?? herdrErrorNotice(error)) + '\n'); } } : {}),
       packageRoot: herdrPackageRoot,
-      admitted: ordinaryWorkAllowed,
+      admitted: sessionPresenceAllowed,
       stopRequested: stopIntent.requested,
       notificationScreens: {
         openStatus() {
@@ -2236,4 +2252,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       } else await admission.close();
     }
   });
+  // Pi awaits extension factories before reading context files.
+  if (process.env.VITEST === "true") return Promise.resolve();
+  const root = paths.globalRoot;
+  try { if (deployEnrolled(root)) prepareMaintenanceSync(root); }
+  catch { return Promise.resolve(); }
+  return withMaintenanceLock(root, async () => {
+    if (admitDeploy(root, 'work')) prepareManagedGuidance();
+  }).catch(() => { /* An unverifiable fence never authorizes a guidance write. */ });
 }

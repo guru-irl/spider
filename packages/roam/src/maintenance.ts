@@ -1,7 +1,7 @@
 /** Machine-local maintenance fence. A missing roam directory stays closed; create it before admission. */
-import { lstatSync, realpathSync } from "node:fs";
+import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
 import { rename, unlink } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { readPrivateProvisionJson } from "./provision-input";
@@ -23,6 +23,35 @@ function directoryInfo(globalRoot: string): { path: string; dev: bigint; ino: bi
   return { path: root, dev: info.dev, ino: info.ino, globalDev: global.dev, globalIno: global.ino };
 }
 function directory(globalRoot: string): string { return directoryInfo(globalRoot).path; }
+
+export function prepareMaintenanceSync(globalRoot: string): void {
+  assertTestConfigPath(join(globalRoot, 'roam'));
+  if (!isAbsolute(globalRoot) || resolve(globalRoot) !== globalRoot) throw Error('Unsafe roaming root');
+  try { lstatSync(globalRoot); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const parent = dirname(globalRoot), owner = lstatSync(parent);
+    if (realpathSync(parent) !== parent || !owner.isDirectory() || owner.isSymbolicLink() || owner.uid !== process.getuid?.() || (owner.mode & 0o022) !== 0) throw Error('Unsafe roaming root');
+    assertNotPlantable([{ path: parent, kind: 'source-dir' }]);
+    try { mkdirSync(globalRoot, { mode: 0o700 }); }
+    catch (failure) { if ((failure as NodeJS.ErrnoException).code !== 'EEXIST') throw failure; }
+    const fd = openSync(parent, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  }
+  if (resolve(globalRoot) !== realpathSync(globalRoot)) throw Error('Unsafe roaming root');
+  assertNotPlantable([{ path: globalRoot, kind: 'source-dir' }]);
+  const before = lstatSync(globalRoot, { bigint: true });
+  if (!before.isDirectory() || before.isSymbolicLink() || before.uid !== BigInt(process.getuid?.() ?? -1) || (before.mode & 0o022n) !== 0n) throw Error('Unsafe roaming root');
+  try {
+    mkdirSync(join(globalRoot, 'roam'), { mode: 0o700 });
+    const fd = openSync(globalRoot, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  const after = directoryInfo(globalRoot);
+  if (after.globalDev !== before.dev || after.globalIno !== before.ino) throw Error('Roaming root changed during initialization');
+}
+
+export async function prepareMaintenance(globalRoot: string): Promise<void> { prepareMaintenanceSync(globalRoot); }
 
 function validateRun(run: string): void {
   if (typeof run !== "string" || !runId.test(run)) throw new Error("Invalid maintenance run");
@@ -65,7 +94,7 @@ function readablePause(root: string): Pause | null {
   return pause;
 }
 
-function locked<T>(root: string, work: () => Promise<T>): Promise<T> {
+export function withMaintenanceLock<T>(root: string, work: () => Promise<T>): Promise<T> {
   const before = directoryInfo(root);
   return withProcessLock(before.path, key, async () => {
     const after = directoryInfo(root);
@@ -73,6 +102,18 @@ function locked<T>(root: string, work: () => Promise<T>): Promise<T> {
       throw new Error("Roaming root changed during lock acquisition");
     return work();
   }, { timeoutMs: 5000 });
+}
+
+const locked = withMaintenanceLock;
+
+/** The caller holds withMaintenanceLock through the publication callback. */
+export async function publishNextMaintenanceGeneration(root: string, publish: (generation: number) => Promise<void>): Promise<void> {
+  const previous = generationState(root);
+  if (previous.generation === Number.MAX_SAFE_INTEGER) throw Error('Maintenance generation exhausted');
+  const generation = previous.generation + 1, file = join(directory(root), 'maintenance-generation.json');
+  await writePrivateJson(file, { version: 1, generation, pending: true });
+  await publish(generation);
+  await writePrivateJson(file, { version: 1, generation });
 }
 
 /** Re-read and retry an unconfirmed pause before stopping agents. */

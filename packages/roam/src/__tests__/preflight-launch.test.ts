@@ -345,7 +345,22 @@ it("refuses an extra JavaScript dependency loaded only during readback", async (
   expect(existsSync(loaded)).toBe(false);
   writeFileSync(activate, "go");
   const result = await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps });
-  expect.soft(existsSync(loaded)).toBe(true);
+  expect.soft(existsSync(loaded)).toBe(false);
+  expect(result).toEqual({ ok: false, reason: "deps-digest" });
+});
+
+it("blocks an unrecorded dynamic import before it executes", async () => {
+  const { root, input, deps } = fixture();
+  bypassHelpChildren();
+  const activate = join(root, "activate"), loaded = join(root, "loaded");
+  const wrapper = join(deps, "better-sqlite3", "lib", "index.js");
+  writeFileSync(join(deps, "better-sqlite3", "lib", "readback-only.mjs"),
+    `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(loaded)}, 'loaded')`);
+  writeFileSync(wrapper, `if (require('node:fs').existsSync(${JSON.stringify(activate)})) import('./readback-only.mjs').catch(()=>{});\n` + readFileSync(wrapper, "utf8"));
+  const staged = await stageForReadback(input);
+  writeFileSync(activate, "go");
+  const result = await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps });
+  expect.soft(existsSync(loaded)).toBe(false);
   expect(result).toEqual({ ok: false, reason: "deps-digest" });
 });
 

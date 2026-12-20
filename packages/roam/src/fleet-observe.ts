@@ -116,7 +116,7 @@ function validHome(x: unknown, machines: readonly MachineId[]): boolean {
 function validJob(x: unknown): boolean {
   if (!shape(x, ["mode", "label", "definitionSha256", "node", "path", "active", "pid", "birth"])) return false;
   return ["hub", "hub-v0", "supervisor", "supervisor-v0"].includes(x.mode as string) && text(x.label) &&
-    digest(x.definitionSha256) && text(x.node) && text(x.path) &&
+    digest(x.definitionSha256) && text(x.node) && (text(x.path) || x.active === false && x.path === "") &&
     (x.active === false ? x.pid === null && x.birth === null : x.active === true && integer(x.pid) && x.pid > 0 && text(x.birth));
 }
 function facts(input: unknown, spec: {sha256: string; roster: readonly MachineId[]}): Record<string, unknown> {

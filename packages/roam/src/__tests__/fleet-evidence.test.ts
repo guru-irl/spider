@@ -138,6 +138,28 @@ test("verify needs a fresh matching census and clean structured health", () => {
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "health-failed" });
 });
 
+test("verify requires absent owners, including for a session receipt", () => {
+  const f = fixture("verify");
+  const home = { sessionId: "s1", machine: target, epoch: 5, owner: { pid: 10, birth: "old" }, role: "ordinary", build: "old" };
+  f.run.spec.homes = [home];
+  f.run.targets[0].history[0].intent.session = "s1";
+  f.receipt.session = "s1"; f.receipt.owner = null;
+  f.observed.facts.censusAt = f.observed.at;
+  f.observed.facts.homes = [{ ...home, owner: null }];
+  f.observed.facts.health = { doctor: "ok", status: "ok", sync: "ok" }; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  f.observed.facts.homes[0].owner = home.owner; f.receipt.owner = home.owner; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold" });
+});
+
+test("adoption accepts a new owner for a previously absent home", () => {
+  const f = adoption();
+  f.run.spec.homes[0].owner = null;
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  f.observed.facts.homes[0].owner = null; f.receipt.owner = null; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
+});
+
 test("a nonzero receipt from the wrong owner is not a bound failure", () => {
   const f = fixture("install"); f.receipt.owner = { pid: 7, birth: "unbound" }; f.receipt.exit = 1; f.write();
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });

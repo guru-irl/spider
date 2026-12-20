@@ -107,6 +107,15 @@ describe("independent observation", () => {
     f.file(path, JSON.stringify({ run, step: "verify", revision: 1, homes: [{ ...home, extra: true }] }));
     await expect(observeAction(target, action, 1, managedReadback(f.root))).rejects.toThrow("evidence-conflict");
   });
+  it("accepts an empty PATH only for inactive jobs", async () => {
+    const f = fixture();
+    const path = `observations/${action}.capture`;
+    const job = { mode: "hub", label: "test", definitionSha256: digest, node: "/node", path: "", active: false, pid: null, birth: null };
+    f.file(path, JSON.stringify({ run, step: "pause", revision: 1, jobs: [job] }));
+    expect((await observeAction(target, action, 1, managedReadback(f.root))).facts.jobs).toEqual([job]);
+    f.file(path, JSON.stringify({ run, step: "pause", revision: 1, jobs: [{ ...job, active: true, pid: 3, birth: "b" }] }));
+    await expect(observeAction(target, action, 1, managedReadback(f.root))).rejects.toThrow("evidence-conflict");
+  });
   it("requires the target to be in the sealed roster", async () => {
     const f = fixture();
     await expect(observeAction(other, action, 1, managedReadback(f.root))).rejects.toThrow("evidence-conflict");

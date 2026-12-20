@@ -31,13 +31,13 @@ function watchLock(waiting: ReturnType<typeof deferred>) {
   }) as typeof globalThis.setTimeout);
 }
 
-function fixture(isBox = false) {
+function fixture(isBox = false, standalone = false) {
   const base = join(realpathSync(process.cwd()), ".spider", "scratch");
   mkdirSync(base, { recursive: true });
   const root = mkdtempSync(join(base, "maintenance-reload-"));
   const prior = paths.globalRoot;
   paths.globalRoot = root;
-  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  if (!standalone) mkdirSync(join(root, "roam"), { mode: 0o700 });
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
   vi.spyOn(process, "kill").mockImplementation(() => true);
@@ -75,6 +75,21 @@ function fixture(isBox = false) {
   });
   return { root: paths.globalRoot, box, file, install, sent, reload, notify, ctx, emit, command, queued, activation };
 }
+it("reloads manually and automatically on a standalone install without a roam directory", async () => {
+  const f = fixture(false, true);
+  await f.command();
+  expect(f.reload).toHaveBeenCalledOnce();
+  await beginPause(f.root, run);
+  await f.command();
+  expect(f.reload).toHaveBeenCalledOnce();
+  await endPause(f.root, run);
+  await f.emit("session_start", { reason: "startup" });
+  f.install(updated); await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.sent).toHaveLength(1);
+  await f.queued(0);
+  expect(f.reload).toHaveBeenCalledTimes(2);
+});
+
 it("invalidates an already queued update across pause and requires fresh observations", async () => {
   const f = fixture();
   await f.emit("session_start", { reason: "startup" });

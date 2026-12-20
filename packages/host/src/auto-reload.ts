@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -276,6 +276,22 @@ export function registerAutoReload(
     bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false, true), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
   } };
   if (process.env.PI_SUBAGENT_CHILD === "1") return activation;
+  // An absent roaming directory proves there is no roaming config. Create the
+  // shared fence before reload so a concurrent enrollment or pause uses the
+  // same admission lock. Never repair an existing or unreadable directory.
+  try {
+    const root = paths.globalRoot, roam = join(root, "roam");
+    const stat = lstatSync(root);
+    if (!isAbsolute(root) || resolve(root) !== realpathSync(root) || !stat.isDirectory() || stat.isSymbolicLink() ||
+        typeof process.getuid === "function" && stat.uid !== process.getuid() ||
+        process.platform !== "win32" && (stat.mode & 0o022) !== 0) throw Error("Unsafe root");
+    try { lstatSync(roam); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      try { mkdirSync(roam, { mode: 0o700 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    }
+  } catch { /* Maintenance reads remain closed if initialization was unsafe. */ }
   // Rebuilt bundles have separate module instances, but the process survives reload.
   // Keep attempts in a versioned process-wide slot so an old build cannot loop.
   const key = Symbol.for("spider.auto-reload.v1");

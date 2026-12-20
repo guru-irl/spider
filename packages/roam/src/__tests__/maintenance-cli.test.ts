@@ -202,6 +202,16 @@ it("status only reads the snapshot and reports revoked inhibition", async () => 
   expect(readFileSync(join(dir, name))).toEqual(bytes);
 });
 
+it("does not permit stop when the drain can no longer be verified", async () => {
+  const f = fixture();
+  expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(0);
+  const before = readdirSync(join(f.root, "roam")).sort();
+  const ports = { ...f.ports, verifyDrained: async () => ({ ok: false as const, reason: "observe" }) };
+  expect(await runMaintenanceWithPorts(f.root, ["status", "--run", run], f.io, ports)).toBe(3);
+  expect(JSON.parse(f.output.at(-1)!)).toMatchObject({ outcome: "pending", reason: "observe" });
+  expect(readdirSync(join(f.root, "roam")).sort()).toEqual(before);
+});
+
 it("reports drained status and rejects a stale phase update", async () => {
   const f = fixture();
   expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, f.ports)).toBe(0);

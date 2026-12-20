@@ -180,7 +180,11 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
       if (marker && "closed" in marker) throw Error("pause-closed");
       if (marker && marker.run !== run) throw Error("pause-owner");
       if (op === "status") {
-        const ready = marker && stored.attempted && !stored.failed && state.phase === "drained" && current.every(j => !j.active) &&
+        const candidate = marker && stored.attempted && !stored.failed && state.phase === "drained" && current.every(j => !j.active);
+        const drained = candidate ? await ports.verifyDrained(root, state.jobs).catch(() => ({ ok: false as const, reason: "observe" })) : null;
+        pinned();
+        if (drained && !drained.ok && (drained.reason === "job-drift" || drained.reason === "job-unverified")) throw Error(drained.reason);
+        const ready = candidate && drained?.ok === true &&
           JSON.stringify(load(dir, run)) === JSON.stringify(stored) && JSON.stringify(readPause(root)) === JSON.stringify(marker);
         output(io, run, machine, phase, ready ? "stop-permitted" : "pending", ready ? "none" : "observe", checks, count);
         return ready ? 0 : 3;

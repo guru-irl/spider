@@ -43,7 +43,8 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
   }
   if (!receipt || receipt.version !== 1 || receipt.run !== run.spec.run || receipt.target !== entry.intent.target || receipt.action !== entry.intent.action || receipt.step !== entry.intent.step || receipt.session !== entry.intent.session || receipt.reference !== name || receipt.revision !== entry.revision || !Number.isSafeInteger(receipt.at) || receipt.at < entry.intentAt || !Number.isSafeInteger(receipt.exit) || !sha.test(receipt.digest)) return event("hold", "receipt-invalid");
   if (!entry.intent.session && receipt.owner !== null) return event("hold", "receipt-invalid");
-  if (entry.intent.session && entry.intent.step !== "adoption") {
+  if (entry.intent.session && entry.intent.step === "verify" && receipt.owner !== null) return event("hold", "receipt-invalid");
+  if (entry.intent.session && entry.intent.step !== "adoption" && entry.intent.step !== "verify") {
     const home = run.spec.homes.find(h => h.machine === entry.intent.target && h.sessionId === entry.intent.session);
     if (!home || !sameOwner(receipt.owner, home.owner)) return event("hold", "receipt-invalid");
   }
@@ -74,12 +75,12 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
       const current = facts.homes.find(h => h?.sessionId === home.sessionId);
       if (!current || current.machine !== home.machine || current.epoch !== home.epoch || current.role !== home.role) return event("hold", "owner-drift");
       if (step === "verify") {
-        if (current.build !== home.build || !sameOwner(current.owner, home.owner)) return event("hold", "evidence-conflict");
+        if (current.build !== home.build || current.owner !== null) return event("hold", "evidence-conflict");
       } else {
         if (current.build !== run.spec.build) return event("hold", "build-mismatch");
-        if (!validOwner(home.owner) || !validOwner(current.owner)) return event("hold", "owner-drift");
+        if (home.owner !== null && !validOwner(home.owner) || !validOwner(current.owner)) return event("hold", "owner-drift");
         const retained = facts.retain?.sessionId === home.sessionId && facts.retain?.authoritySha256 === run.spec.authoritySha256 && facts.retain?.pid === current.owner.pid && facts.retain?.birth === current.owner.birth && home.build === run.spec.build && sameOwner(current.owner, home.owner);
-        if ((current.owner.pid === home.owner.pid || current.owner.birth === home.owner.birth) && !retained) return event("hold", "owner-drift");
+        if (home.owner && (current.owner.pid === home.owner.pid || current.owner.birth === home.owner.birth) && !retained) return event("hold", "owner-drift");
       }
       if (entry.intent.session === home.sessionId && !sameOwner(receipt.owner, current.owner)) return event("hold", "owner-drift");
     }

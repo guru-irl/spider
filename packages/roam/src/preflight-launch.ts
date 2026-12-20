@@ -200,6 +200,35 @@ function verifyRecorded(p) {
   if (expected && !expected.some(file=>path.join(root,file.path)===fs.realpathSync(p))) throw mismatch;
 }
 const loaded=[], jsLoaded=new Map(), moduleLoader=require('node:module'), loadNative=moduleLoader._extensions['.node'], loadJs=moduleLoader._extensions['.js'];
+const loadModule=moduleLoader._load, {fileURLToPath}=require('node:url');
+let refused=false;
+function verifyLoad(resolved) {
+  if (!expected) return;
+  try {
+    verifyRecorded(resolved);
+    const record=expected.find(file=>path.join(root,file.path)===fs.realpathSync(resolved));
+    const bytes=read(resolved);
+    if (!record || bytes.length!==record.size || createHash('sha256').update(bytes).digest('hex')!==record.sha256) throw mismatch;
+  } catch { refused=true; throw mismatch; }
+}
+moduleLoader._load=function(request,parent,isMain) {
+  const resolved=moduleLoader._resolveFilename(request,parent,isMain);
+  if (!moduleLoader.isBuiltin(resolved)) verifyLoad(resolved);
+  return loadModule.apply(this,arguments);
+};
+if (expected) moduleLoader.registerHooks({
+  resolve(specifier,context,next) {
+    const result=next(specifier,context);
+    if (result.url.startsWith('file:')) verifyLoad(fileURLToPath(result.url));
+    else if (!result.url.startsWith('node:')) { refused=true; throw mismatch; }
+    return result;
+  },
+  load(url,context,next) {
+    if (url.startsWith('file:')) verifyLoad(fileURLToPath(url));
+    else if (!url.startsWith('node:')) { refused=true; throw mismatch; }
+    return next(url,context);
+  },
+});
 moduleLoader._extensions['.js']=(mod,file)=>{
   const before=evidence(file), previous=jsLoaded.get(before.path);
   if (previous && JSON.stringify(previous)!==JSON.stringify(before)) throw expected?mismatch:0;
@@ -239,7 +268,9 @@ try {
     if (row.size!==current.size || row.sha256!==current.sha256 || prior && (prior.size!==row.size || prior.sha256!==row.sha256)) throw expected?mismatch:0;
     if (!prior) byPath.set(row.path,row);
   }
-  process.stdout.write(JSON.stringify([...byPath.values()]));
+  const result=JSON.stringify([...byPath.values()]);
+  // Publish only after queued imports and timers have drained.
+  process.once('beforeExit',()=>{ if (refused) { process.stdout.write('deps-digest'); process.exitCode=1; } else process.stdout.write(result); });
 } catch (error) { process.stdout.write(error===mismatch?'deps-digest':'vector'); process.exitCode=1; }
 finally { db.close(); }
 `;

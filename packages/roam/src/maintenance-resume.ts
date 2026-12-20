@@ -62,7 +62,7 @@ function recordFrom(file: string, authority: Authority, saved: SavedPause): Resu
   return value;
 }
 type Intent = { version: 1; run: string; jobs: readonly Job[]; recordSha256: string; time: number; done: boolean };
-function sameJobs(expected: readonly Job[], observed: readonly Job[]): { pending: Job[]; drift: boolean } {
+export function sameJobs(expected: readonly Job[], observed: readonly Job[]): { pending: Job[]; drift: boolean } {
   const keys = ["mode", "label", "definitionSha256", "node"] as const, pending: Job[] = [];
   if (observed.length !== expected.length) return { pending, drift: true };
   const seen = new Set<string>();

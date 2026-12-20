@@ -736,6 +736,44 @@ it("does not restore a timer that starts after the initial observation", async (
   expect(effects).toBe(0);
 });
 
+it("split restore keeps recurring jobs and terminal recovery off until normal admission",async()=>{
+  const f=restarterFixture(),manager=f.inventory.entries[0];
+  const idle={...manager,id:"idle",label:"idle.service",active:false,pid:null,birth:null};
+  const timer={...idle,kind:"timer" as const,active:true};
+  const deferred=[idle,{...timer,id:"daily",label:"daily.timer"},{...timer,id:"hourly",label:"hourly.timer"},
+    {...idle,kind:"cron" as const,id:"schedule",label:"schedule"},
+    {...manager,kind:"terminal" as const,id:"terminal-1",label:"t1"},
+    {...manager,kind:"terminal" as const,id:"terminal-2",label:"t2"}];
+  f.inventory.entries=[manager,...deferred];
+  const prior=await f.apiControl.restarters(f.site,captureAt,"migration");
+  await setAdmission(f.site.root,run,"closed");
+  const journal=await inhibitFixture(f,prior,f.slotFor("b"));
+  const restore=(slot:string,phase:"services"|"deferred",verified=phase==="deferred")=>
+    f.apiControl.restoreExternal(f.site,prior,captureAt,journal,verified,f.slotFor(slot),"migration",{},null,phase);
+  const original=f.ports.restore,effects:string[]=[];
+  f.ports.restore=async(site,row)=>{ effects.push(row.id);await original(site,row); };
+  await setAdmission(f.site.root,run,"services");
+  expect((await restore("c","services")).ok).toBe(false);
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:f.saved.mode,label:f.saved.label,definitionSha256:f.saved.definitionSha256});
+  expect(await restore("d","deferred")).toMatchObject({ok:false,reason:"not-authorized"});
+  expect(effects).toEqual([]);
+  expect((await restore("e","services")).ok).toBe(true);
+  expect(effects).toEqual([manager.id]);
+  expect(deferred.every(row=>!row.enabled && !row.recovery)).toBe(true);
+  await setAdmission(f.site.root,run,"roster");
+  expect((await restore("f","deferred")).ok).toBe(false);
+  await revokePermits(f.site.root,run);await setAdmission(f.site.root,run,"normal");
+  expect((await restore("1","services")).ok).toBe(false);
+  expect((await restore("2","deferred",false)).ok).toBe(false);
+  expect(effects).toEqual([manager.id]);
+  expect((await restore("3","deferred")).ok).toBe(true);
+  expect(effects).toEqual([manager.id,...deferred.map(row=>row.id).sort()]);
+  expect(deferred.every(row=>row.enabled && row.recovery)).toBe(true);
+  expect(idle.active).toBe(false);
+  await setAdmission(f.site.root,run,"closed");await setAdmission(f.site.root,run,"normal");
+  expect((await restore("4","deferred")).ok).toBe(false);
+});
+
 it("login and core recovery cannot reopen a writer", async () => {
   const f = restarterFixture();
   const base = f.inventory.entries[0];
@@ -1241,6 +1279,19 @@ function compatible(platform:"darwin"|"linux" = "linux", present = true) {
   }
   return {...f,site,config,file,state,hooks,definition,effects,active,failed,masks,label,extra,api,capture,close,sha:createHash("sha256").update(definition(label)).digest("hex")};
 }
+
+it.each(["darwin","linux"] as const)("split restore never launches a vanished %s manager in the deferred phase",async platform=>{
+  const f=compatible(platform),{prior,result}=await f.close();
+  const journal={artifact:result.journal!,from:{run,action:"b".repeat(64),slot:"act"}};
+  await setAdmission(f.site.root,run,"services");
+  await grantService(f.site.root,{run,generation:readPauseGeneration(f.site.root)!,mode:platform==="linux"?"supervisor-v0":"hub-v0",label:f.label,definitionSha256:f.sha});
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"),"compatible",{},null,"services")).ok).toBe(true);
+  expect([...f.active]).toEqual([f.label]);expect(f.state.keep).toBe(false);
+  await revokePermits(f.site.root,run);await setAdmission(f.site.root,run,"normal");
+  f.active.delete(f.label);
+  expect((await f.api.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("d"),"compatible",{},null,"deferred")).ok).toBe(false);
+  expect([...f.active]).toEqual([]);expect(f.state.keep).toBe(false);
+});
 
 it.each(["darwin","linux"] as const)("compatible %s journals before effects and restores by admission",async platform=>{
   const f = compatible(platform), {prior,result,observe,restore} = await f.close();

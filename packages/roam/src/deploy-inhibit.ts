@@ -1,3 +1,4 @@
+import { serviceMode, type Managed } from "./deploy-inhibit-managers";
 import { compatibleControl, registryId, type CompatibleSources, type TerminalPorts } from "./deploy-inhibit-compatible";
 import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import { createProcessPresence } from "@spider/herdr/sessions/presence";
@@ -6,7 +7,7 @@ import { probeLocalProcess } from "./relocate/local";
 import { localProcessTree } from "./relocate/local-process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createConnection } from "node:net";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage } from "./deploy-wire";
 import { hasServicePermit, readAdmission, readServicePermit, withDeployAdmission } from "./deploy-admission";
@@ -645,10 +646,17 @@ export function createPlatformRestarterPorts(site:Site, route:{socket:string;cor
   if (!isMachineId(site.machine) || !isAbsolute(site.root) || resolve(site.root) !== site.root || !isAbsolute(route.socket) || resolve(route.socket) !== route.socket || !shortText(route.coreId)) throw Error("restarter-unverified");
   const bound = canonicalJson(site), manager = sources.manager;
   return {
-    compatible(target) {
+    compatible(target,protectedJobs) {
       if (canonicalJson(target)!==bound) throw Error("restarter-unverified");
       return compatibleControl(site,route,{
-        ...sources,terminals:sources.terminals ?? pinnedPanes(site,route,()=>sources.boot(),pinnedKeepClient(route,manager),createCoreProbe(route,manager)),
+        ...sources,
+        // Deferred recovery may reload idle jobs, never a missing manager.
+        manager:protectedJobs ? {...manager,run(argv,input,timeout) {
+          const start = manager.platform==="linux" ? argv[2]==="start" : argv[1]==="bootstrap";
+          if (start && protectedJobs.has(basename(argv[3],".plist"))) throw Error("restarter-drift");
+          return manager.run(argv,input,timeout);
+        }} : manager,
+        terminals:sources.terminals ?? pinnedPanes(site,route,()=>sources.boot(),pinnedKeepClient(route,manager),createCoreProbe(route,manager)),
         owner:sources.owner ?? (async run=>{
           const proof = await proveDeployOwner(site,run,{uid:manager.uid,run:argv=>manager.run(argv),birth:pid=>createCoreProbe(route,manager).birth(pid)});
           if (proof.route.socket!==route.socket || proof.route.coreId!==route.coreId) throw Error("owner-unverified");
@@ -704,6 +712,7 @@ function localRestarterControl(site:Site, route:PinnedCoreRoute) {
   return createRestarterControl(createPlatformRestarterPorts(site,route,{manager,boot}));
 }
 type Location = Stage["manifest"]["from"];
+export type RestorePhase = "services"|"deferred";
 export type RestarterStrictness = "compatible"|"migration";
 export type InhibitionJournal = {artifact:Artifact;from:Location};
 export type InhibitResult = {check:Check;journal:Artifact|null;strictness:RestarterStrictness};
@@ -727,15 +736,15 @@ export async function inhibited(site:Site,prior:Artifact,from:Location,journal:I
   try { return await localRestarterControl(site,route).inhibited(site,prior,from,journal,at,strict); }
   catch { return {strictness:strictMode(strict),ok:false,reason:"observe"}; }
 }
-export async function restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,route:PinnedCoreRoute,at:Location,strict:RestarterStrictness,terminals?:Record<string,string>,replacements?:ReplacementsRef|null):Promise<RestarterCheck> {
-  try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,journal,verified,at,strict,terminals,replacements); }
+export async function restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,route:PinnedCoreRoute,at:Location,strict:RestarterStrictness,terminals?:Record<string,string>,replacements?:ReplacementsRef|null,phase?:RestorePhase):Promise<RestarterCheck> {
+  try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,journal,verified,at,strict,terminals,replacements,phase); }
   catch { return {strictness:strictMode(strict),ok:false,reason:"observe"}; }
 }
 export function createRestarterControl(ports:RestarterPorts) {
   const migration = migrationControl(ports);
-  function compatible(site:Site) {
+  function compatible(site:Site,protectedJobs?:ReadonlySet<string>) {
     if (!ports.compatible) throw Error("restarter-unknown");
-    return ports.compatible(site);
+    return ports.compatible(site,protectedJobs);
   }
   // The wire Artifact stays a three-field reference; the producer grade is bound by its bytes.
   const reference = ({name,sha256,bytes}:Artifact):Artifact => ({name,sha256,bytes});
@@ -759,18 +768,30 @@ export function createRestarterControl(ports:RestarterPorts) {
         return {...result,strictness};
       } catch { return {strictness,ok:false,reason:"observe"}; }
     },
-    async restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,strict:RestarterStrictness,terminals:Record<string,string>={},replacements?:ReplacementsRef|null):Promise<RestarterCheck> {
+    async restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,strict:RestarterStrictness,terminals:Record<string,string>={},replacements?:ReplacementsRef|null,phase?:RestorePhase):Promise<RestarterCheck> {
       const strictness = strictMode(strict);
       try {
         if (strict === "migration" && replacements != null) throw Error("restarter-unverified");
-        const result = strict==="migration" ? await migration.restoreExternal(site,reference(prior),from,journal,verified,at) : await compatible(site).restoreExternal(reference(prior),from,journal,verified,at,terminals,replacements);
+        let protectedJobs:ReadonlySet<string>|undefined;
+        if (phase!==undefined) {
+          const state=await readAdmission(site.root);
+          if (state.state!=="valid" || state.run!==from.run || !journal ||
+              !(phase==="services" && state.mode==="services" && verified===false || phase==="deferred" && state.mode==="normal" && verified===true))
+            return {strictness,ok:false,reason:"not-authorized"};
+          if (strict==="compatible" && phase==="deferred") {
+            const saved=strictFleetJson(readArtifactBytes(site,from,prior)) as {inventory:{entries:Managed[]}};
+            protectedJobs=new Set(saved.inventory.entries.filter(row=>row.active && serviceMode(row.id)).map(row=>row.id));
+          }
+        }
+        const result = strict==="migration" ? await migration.restoreExternal(site,reference(prior),from,journal,verified,at,phase) :
+          await compatible(site,protectedJobs).restoreExternal(reference(prior),from,journal,verified,at,terminals,replacements);
         return {...result,strictness};
       } catch { return {strictness,ok:false,reason:"observe"}; }
     },
   };
 }
 export interface RestarterPorts {
-  compatible?(site:Site):ReturnType<typeof compatibleControl>;
+  compatible?(site:Site,protectedJobs?:ReadonlySet<string>):ReturnType<typeof compatibleControl>;
   inventory(site:Site, run:string):Promise<RestarterInventory>;
   inhibit(site:Site, prior:RestarterRecord):Promise<void>;
   restore(site:Site, prior:RestarterRecord):Promise<void>;
@@ -894,7 +915,7 @@ function migrationControl(ports:RestarterPorts): {
   restarters(site:Site, at:Stage["manifest"]["from"]):Promise<Artifact>;
   inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], at:Stage["manifest"]["from"]):Promise<Omit<InhibitResult,"strictness">>;
   inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, at:Stage["manifest"]["from"]):Promise<Check>;
-  restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, verified:boolean, at:Stage["manifest"]["from"]):Promise<Check>;
+  restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, verified:boolean, at:Stage["manifest"]["from"],phase?:RestorePhase):Promise<Check>;
 } {
   return {
     async restarters(site,at) {
@@ -967,7 +988,7 @@ function migrationControl(ports:RestarterPorts): {
         return {ok:true};
       } catch { return {ok:false,reason:"observe"}; }
     },
-    async restoreExternal(site,ref,from,journal,verified,at) {
+    async restoreExternal(site,ref,from,journal,verified,at,phase) {
       try {
         if (from.run !== at.run) return {ok:false,reason:"restarter-unverified"};
         const saved = readArtifact(site,from,ref), savedGeneration = readJournal(site,ref,from,journal,saved.entries.length>0);
@@ -992,10 +1013,20 @@ function migrationControl(ports:RestarterPorts): {
         };
         let current = validateInventory(site,from.run,await ports.inventory(site,from.run));
         if (!sameScope(saved,current) || saved.entries.some(row => row.queued) || current.entries.some(row => row.queued)) return {ok:false,reason:"restarter-drift"};
+        if (phase && initial.mode!==(phase==="services"?"services":"normal")) return {ok:false,reason:"not-authorized"};
         const ordered = saved.entries.map((row,index) => ({row,index})).sort((a,b) => Number(b.row.kind === "service" && b.row.active) - Number(a.row.kind === "service" && a.row.active));
         for (const {row,index} of ordered) {
           const before = current.entries[index];
           const deferred = row.kind === "terminal" || row.kind === "timer" || row.kind === "cron" || row.kind === "service" && !row.active;
+          if (phase==="services" && deferred) {
+            if (!safeInhibited(before)) return {ok:false,reason:"restarter-drift"};
+            continue;
+          }
+          if (phase==="deferred" && !deferred) {
+            if (!sameRestored(row,before)) return {ok:false,reason:"restarter-drift"};
+            continue;
+          }
+          if (phase==="services" && !ownerEntry(saved,row) && !await mayRestore(row)) return {ok:false,reason:"not-authorized"};
           if (deferred && (initial.mode !== "normal" || verified !== true)) return {ok:false,reason:"not-authorized"};
           if (sameRestored(row,before)) continue;
           const outcome = await withDeployAdmission(site.root,async () => {

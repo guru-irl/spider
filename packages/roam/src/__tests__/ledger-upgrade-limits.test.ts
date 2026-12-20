@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import fs, { closeSync, constants, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import fs, { chmodSync, closeSync, constants, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -7,8 +7,9 @@ import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { openDb } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { writeLocal } from "@spider/db-core/roam/local-state";
-import { collectOffline, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
-import { confirmedManifest } from "../ledger-upgrade";
+import { assertEvidenceBudget, assertPreservedCutover, collectOffline, copyCommittedDatabase, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
+import { confirmedManifest, verifyCollectedSources } from "../ledger-upgrade";
+import { main } from "../cli";
 
 const MACHINE = "11111111-1111-4111-8111-111111111111";
 const RUN = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -427,4 +428,322 @@ it("holds a session whose valid header is followed by corrupt JSONL", () => {
   writeFileSync(file, `${f.header("session")}\n{"type":"message"\n`);
   const part = f.collect();
   expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
+});
+
+
+it("projects completed non-moves while retaining moves, pending and invalid omitted actions", () => {
+  const f = fixture(), roam = join(f.global.root, "roam"), path = join(roam, "journal.db");
+  mkdirSync(roam);
+  const db = openDb(path);
+  db.exec(`CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT);
+    CREATE TABLE roam_operation_actions(operation_id TEXT, seq INTEGER, action TEXT, result_json TEXT);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
+    INSERT INTO roam_operations SELECT 'complete-' || i, '{"ok":true}' FROM n;
+    INSERT INTO roam_operation_actions VALUES ('complete-1', 1, 'other', '{bad');
+    INSERT INTO roam_operation_actions VALUES ('v0-cccccccc-cccc-4ccc-8ccc-cccccccccccc', 1, 'orphan', '{}');
+    INSERT INTO roam_operations VALUES ('pending', NULL), ('json-null', 'null');`);
+  const op = db.prepare("INSERT INTO roam_operations VALUES (?, ?)");
+  const action = db.prepare("INSERT INTO roam_operation_actions VALUES (?, 1, 'done', ?)");
+  for (let i = 1; i <= 100; i++) {
+    const id = `v0-00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+    op.run(id, '{"ok":true}'); action.run(id, '{"ok":true}');
+  }
+  db.close();
+  let samples = 0, peakHeap = process.memoryUsage().heapUsed, first = 0, last = 0;
+  const byteLength = Buffer.byteLength;
+  const spy = vi.spyOn(Buffer, "byteLength").mockImplementation((input, encoding) => {
+    if (typeof input === "string" && input.startsWith('{"operation_id":"complete-')) {
+      if (!samples) first = performance.now();
+      samples++;
+      if (samples % 64 === 0) { peakHeap = Math.max(peakHeap, process.memoryUsage().heapUsed); last = performance.now(); }
+    }
+    return byteLength(input, encoding);
+  });
+  onTestFinished(() => spy.mockRestore());
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  spy.mockRestore();
+  const journalBytes = Buffer.byteLength(JSON.stringify(part.journal));
+  if (process.env.SLIM_MEASURE_FILE) writeFileSync(process.env.SLIM_MEASURE_FILE,
+    JSON.stringify({ rows: samples, journalBytes, sampledPeakHeapBytes: peakHeap, scanMs: last - first }));
+  expect(samples).toBe(100000);
+  expect(part.version).toBe(2);
+  expect(journalBytes).toBeLessThan(2 * 1024 * 1024);
+  expect(part.journal?.tables.roam_operations?.rows).toHaveLength(102);
+  expect(part.journal?.tables.roam_operation_actions?.rows).toHaveLength(101);
+  expect(part.journal?.tables.roam_operation_actions?.rows).toContainEqual(expect.objectContaining({ action: "orphan" }));
+  expect(part.errors).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: "pending-operation", detail: "pending" }),
+    expect.objectContaining({ code: "pending-operation", detail: "json-null" }),
+    expect.objectContaining({ code: "journal-invalid-json", detail: "roam_operation_actions.result_json" }),
+  ]));
+});
+
+
+it("validates compact summaries and event projections at the bundle boundary", () => {
+  const f = fixture(), work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  work.db.close();
+  f.source.projects.push({ path, project: work.root });
+  mkdirSync(join(f.global.root, "roam"));
+  const journal = openDb(join(f.global.root, "roam", "journal.db"));
+  journal.exec("CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT); CREATE TABLE roam_operation_actions(operation_id TEXT, seq INTEGER, action TEXT, result_json TEXT)");
+  journal.close();
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  // Hand-build the worker-1 table shape from the full fixture until the join.
+  const full = f.collect();
+  part.files = full.files;
+  const inventory = part.files.find(file => file.path === path)!.inventory!;
+  const events = inventory.tables.run_events!;
+  expect(events.rows).toHaveLength(0);
+  (events as typeof events & { projection: unknown }).projection = {
+    kind: "locators-v1", total: 0, allRowsSha256: "a".repeat(64), owners: [],
+  };
+  const publish = () => {
+    const { digest: _, ...body } = inventory;
+    inventory.digest = createHash("sha256").update(canonicalScopedJson(body)).digest("hex");
+    const digest = createHash("sha256").update(`${canonicalScopedJson(part)}\n`).digest("hex");
+    const bundle = { version: 1, cohort: "fixture", parts: [{ sha256: digest, content: part }], writers: [], stores: [], holders: [], resolutions: [] };
+    const file = join(f.outside, "bundle.json");
+    writeFileSync(file, JSON.stringify(bundle), { mode: 0o600 });
+    return () => inspectBundleFile(file);
+  };
+  expect(publish()).not.toThrow();
+  const directory = part.machineDirectory;
+  delete (part as Partial<typeof part>).machineDirectory;
+  expect(publish()).toThrow();
+  part.machineDirectory = directory;
+  const projection = (events as typeof events & { projection: Record<string, unknown> }).projection;
+  projection.total = 1;
+  expect(publish()).toThrow();
+  projection.total = 0;
+  projection.allRowsSha256 = "invalid";
+  expect(publish()).toThrow();
+  projection.allRowsSha256 = "a".repeat(64);
+  delete projection.owners;
+  expect(publish()).toThrow();
+  projection.owners = [];
+  const locator = Object.fromEntries(events.columns.map(column => [column, null]));
+  Object.assign(locator, { id: 7, type: "child_transcript", uuid: "event", run_id: RUN, session_id: "parent", payload: "{}" });
+  events.rows.push(locator); projection.total = 1;
+  expect(publish()).not.toThrow();
+  events.rows.push({ ...locator }); projection.total = 2; projection.owners = null;
+  expect(publish()).toThrow();
+  events.rows.pop(); projection.total = 1;
+  expect(publish()).not.toThrow(); // A missing owner index is a conservative hold, not a prefix.
+  events.rows.length = 0; projection.total = 0; projection.owners = [];
+  const journalProjection = part.journal!.projection!;
+  journalProjection.operations.total = 1;
+  expect(publish()).toThrow();
+  journalProjection.operations.total = 0;
+  const savedActions = part.journal!.tables.roam_operation_actions;
+  delete part.journal!.tables.roam_operation_actions;
+  journalProjection.actions.total = 1; journalProjection.actions.omitted = 1;
+  expect(publish()).toThrow();
+  part.journal!.tables.roam_operation_actions = savedActions;
+  journalProjection.actions.total = 0; journalProjection.actions.omitted = 0;
+  part.journal!.tables.roam_operations!.rows.push(
+    { operation_id: "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", result_json: "{}" },
+    { operation_id: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", result_json: "{}" });
+  journalProjection.operations.total = 2;
+  expect(publish()).toThrow();
+  part.journal!.tables.roam_operations!.rows.length = 0;
+  journalProjection.operations.total = 0;
+  journalProjection.mentioned = ["not-in-scope"];
+  expect(publish()).toThrow();
+  journalProjection.mentioned = [];
+  part.journal!.tables.roam_operations!.rows.push({ operation_id: "not-a-move", result_json: "null" });
+  journalProjection.operations.total = 1;
+  part.errors.push({ code: "pending-operation", path: part.journal!.path, detail: "not-a-move" });
+  expect(publish()).not.toThrow();
+  part.errors = part.errors.filter(issue => issue.code !== "pending-operation");
+  expect(publish()).toThrow();
+  part.journal!.tables.roam_operations!.rows.length = 0;
+  journalProjection.operations.total = 0;
+  part.journal!.tables.freeze_journal = { columns: ["session_id", "state"], rows: [{ session_id: "stuck", state: "freezing" }] };
+  part.errors.push({ code: "pending-freeze", path: part.journal!.path, detail: "stuck" });
+  expect(publish()).not.toThrow();
+  part.errors = part.errors.filter(issue => issue.code !== "pending-freeze");
+  expect(publish()).toThrow();
+  delete part.journal!.tables.freeze_journal;
+  delete (part.journal as { projection?: unknown }).projection;
+  expect(publish()).toThrow();
+});
+
+
+it("detects a changed omitted operation on local source recheck before writing", () => {
+  const f = fixture(), roam = join(f.global.root, "roam"), path = join(roam, "journal.db");
+  mkdirSync(roam);
+  let db = openDb(path);
+  db.exec(`CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT);
+    CREATE TABLE roam_operation_actions(operation_id TEXT, seq INTEGER, action TEXT, result_json TEXT);
+    INSERT INTO roam_operations VALUES ('omitted', '{"ok":true}');
+    INSERT INTO roam_operation_actions VALUES ('omitted', 1, 'done', '{"ok":true}');`);
+  db.close();
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  expect(part.journal?.tables.roam_operations?.rows).toHaveLength(0);
+  expect(() => verifyCollectedSources(part, f.outside)).not.toThrow();
+  const global = readFileSync(join(f.global.root, "spider.db"));
+  db = openDb(path, { fileMustExist: true });
+  db.exec(`UPDATE roam_operations SET result_json = '{"ok":false}' WHERE operation_id = 'omitted'`);
+  db.close();
+  expect(() => verifyCollectedSources(part, f.outside)).toThrow(/sources changed/i);
+  db = openDb(path, { fileMustExist: true });
+  db.exec(`UPDATE roam_operations SET result_json = '{"ok":true}' WHERE operation_id = 'omitted'`);
+  db.close();
+  const actionBaseline = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 });
+  expect(() => verifyCollectedSources(actionBaseline, f.outside)).not.toThrow();
+  db = openDb(path, { fileMustExist: true });
+  db.exec(`UPDATE roam_operation_actions SET result_json = '{"ok":false}' WHERE operation_id = 'omitted'`);
+  db.close();
+  expect(() => verifyCollectedSources(actionBaseline, f.outside)).toThrow(/sources changed/i);
+  expect(readFileSync(join(f.global.root, "spider.db"))).toEqual(global);
+});
+
+
+it("compares retained cutover history through the already fenced database without serializing it", () => {
+  const work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  work.db.close();
+  const backup = readFileSync(path), db = openDb(path, { fileMustExist: true });
+  try {
+    db.exec("DROP TABLE IF EXISTS todos_fts; DROP TABLE todos");
+    expect(() => assertPreservedCutover(backup, db.raw as never, [], "generation")).not.toThrow();
+    expect(db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(0);
+  } finally { db.close(); }
+});
+
+
+it("preflights every compact journal table before loading the first journal row", () => {
+  const f = fixture(), roam = join(f.global.root, "roam"), path = join(roam, "journal.db");
+  mkdirSync(roam);
+  const db = openDb(path);
+  db.exec(`CREATE TABLE aaa(body TEXT); INSERT INTO aaa VALUES ('small');
+    CREATE TABLE zzz(body TEXT); INSERT INTO zzz VALUES (printf('%.*c', 9437184, 'x'))`);
+  const proto = Object.getPrototypeOf(db.raw.prepare("SELECT 1")) as { iterate: (...args: unknown[]) => unknown };
+  const original = proto.iterate; let loaded = 0;
+  const spy = vi.spyOn(proto, "iterate").mockImplementation(function (this: { source: string }, ...args) {
+    if (/SELECT \* FROM "aaa"/i.test(this.source)) loaded++;
+    return original.apply(this, args);
+  });
+  onTestFinished(() => spy.mockRestore());
+  db.close();
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  expect(part.journal).toBeNull();
+  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "journal-unavailable", detail: expect.stringMatching(/row.*size.*limit/i) })]));
+  expect(loaded).toBe(0);
+});
+
+
+it("scans omitted and unrelated journal fields for all location mentions and holds", () => {
+  const f = fixture(), roam = join(f.global.root, "roam"); mkdirSync(roam);
+  const global = openDb(join(f.global.root, "spider.db"), { fileMustExist: true });
+  global.prepare("INSERT INTO roam_locations(session_id, stores_json, home_json, file, cwd) VALUES (?, '[]', NULL, ?, ?)")
+    .run("session-alpha", join(f.root, "alpha.jsonl"), f.global.root);
+  global.prepare("INSERT INTO roam_locations(session_id, stores_json, home_json, file, cwd) VALUES (?, '[]', NULL, ?, ?)")
+    .run("session-beta", join(f.root, "beta.jsonl"), f.global.root);
+  global.prepare("INSERT INTO roam_locations(session_id, stores_json, home_json, file, cwd) VALUES (?, '[]', NULL, NULL, NULL)")
+    .run("no-file");
+  global.close();
+  const db = openDb(join(roam, "journal.db"));
+  db.exec(`CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT, note TEXT);
+    INSERT INTO roam_operations VALUES ('non-move', '{"ok":true}', 'prefix-session-alpha-suffix');
+    CREATE TABLE roam_operation_actions(operation_id TEXT, seq INTEGER, action TEXT, result_json TEXT);
+    INSERT INTO roam_operation_actions VALUES ('non-move', 1, 'other', '{"value":"session-beta"}');
+    CREATE TABLE roam_peer_reservations(alias_key TEXT, machine_id TEXT);
+    INSERT INTO roam_peer_reservations VALUES ('bad alias', 'bad-machine');
+    CREATE TABLE roam_journal_sweep(id INTEGER); INSERT INTO roam_journal_sweep VALUES (1);
+    CREATE TABLE freeze_journal(session_id TEXT, state TEXT); INSERT INTO freeze_journal VALUES ('other', 'frozen');`);
+  db.close();
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 } as never);
+  expect(part.journal?.projection).toMatchObject({ locationIds: ["session-alpha", "session-beta"],
+    mentioned: ["session-alpha", "session-beta"], operations: { total: 1, omittedComplete: 1 }, actions: { total: 1, omitted: 1 } });
+  expect(part.journal?.tables.roam_journal_sweep?.rows).toHaveLength(1);
+  expect(part.errors).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: "pending-freeze" }), expect.objectContaining({ code: "invalid-peer" }),
+    expect.objectContaining({ code: "location-origin-unproved", detail: "session-alpha" }),
+  ]));
+});
+
+
+it("charges UTF-8 escaping, nested metadata, separators and the final newline to the part budget", () => {
+  const evidence = { a: ["\n", "é"], b: null };
+  // {"a":["\\n","é"],"b":null} plus newline is 27 UTF-8 bytes.
+  expect(() => assertEvidenceBudget(evidence, 27)).not.toThrow();
+  expect(() => assertEvidenceBudget(evidence, 26)).toThrow(/evidence.*limit/i);
+});
+
+
+it("selects compact offline collection explicitly without changing the format-one default", async () => {
+  const f = fixture(), roam = join(f.global.root, "roam"); mkdirSync(roam);
+  const db = openDb(join(roam, "journal.db"));
+  db.exec(`CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT); INSERT INTO roam_operations VALUES ('done', '{"ok":true}');
+    CREATE TABLE roam_operation_actions(operation_id TEXT, seq INTEGER, action TEXT, result_json TEXT)`);
+  db.close();
+  const sources = join(f.outside, "sources.json"), output = join(f.outside, "part.json");
+  writeFileSync(sources, JSON.stringify(f.source), { mode: 0o600 });
+  const lines: string[] = [], io = { out: (s: string) => lines.push(s), err: (s: string) => lines.push(s) };
+  const command = ["control", "migrate", "collect", "--cohort", "fixture", "--sources", sources, "--out", output];
+  expect(await main([...command, "--format", "2"], io), lines.join("")).toBe(0);
+  const part = JSON.parse(readFileSync(output, "utf8"));
+  expect(part.version).toBe(2);
+  expect(part.journal.projection.operations).toEqual({ total: 1, omittedComplete: 1 });
+  expect(part.journal.tables.roam_operations.rows).toEqual([]);
+  for (const file of part.files) if (file.kind === "present" && file.inventory.tables.run_events) {
+    expect(file.inventory.tables.run_events.projection).toMatchObject({ kind: "locators-v1" });
+  }
+  const bundle = join(f.outside, "bundle.json"), digest = createHash("sha256").update(readFileSync(output)).digest("hex");
+  writeFileSync(bundle, JSON.stringify({ version: 1, cohort: "fixture", parts: [{ sha256: digest, content: part }],
+    writers: [], stores: [], holders: [], resolutions: [] }), { mode: 0o600 });
+  expect(inspectBundleFile(bundle).verdicts).toEqual(expect.arrayContaining([
+    expect.objectContaining({ file: join(f.global.root, "spider.db"), candidate: false }),
+  ]));
+  expect(() => inspectBundleFile(bundle, { compactBytes: statSync(bundle).size - 1 })).toThrow(/bundle.*limit/i);
+  expect(() => inspectBundleFile(bundle, { compactBytes: statSync(bundle).size })).not.toThrow();
+  expect(await main([...command.slice(0, -1), join(f.outside, "bad.json"), "--format", "3"], io)).toBe(2);
+});
+
+
+it("applies independent scaled committed-file and scratch budgets before copying", () => {
+  const f = fixture(), source = join(f.outside, "source.db"), copy = join(f.outside, "copy.db");
+  const bytes = Buffer.alloc(128 * 1024, 17); writeFileSync(source, bytes, { mode: 0o600 });
+  expect(() => copyCommittedDatabase(source, copy, { database: 64 * 1024, scratch: 256 * 1024 })).toThrow(/oversized/i);
+  expect(() => copyCommittedDatabase(source, copy, { database: 256 * 1024, scratch: 64 * 1024 })).toThrow(/oversized/i);
+  expect(() => statSync(copy)).toThrow();
+  const result = copyCommittedDatabase(source, copy, { database: 256 * 1024, scratch: 256 * 1024 });
+  expect(result).toEqual({ size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+  expect(readFileSync(copy)).toEqual(bytes);
+  expect(statSync(copy).mode & 0o777).toBe(0o600);
+  expect(() => copyCommittedDatabase(source, copy)).toThrow();
+});
+
+
+it("refuses unsafe committed sources and SQLite sidecars before copying", () => {
+  const f = fixture(), source = join(f.outside, "committed.db"), copy = join(f.outside, "copy.db");
+  writeFileSync(source, "bytes", { mode: 0o600 });
+  chmodSync(source, 0o666);
+  expect(() => copyCommittedDatabase(source, copy)).toThrow(/unsafe/i);
+  chmodSync(source, 0o600);
+  const alias = join(f.outside, "alias.db"); linkSync(source, alias);
+  expect(() => copyCommittedDatabase(source, copy)).toThrow(/unsafe/i);
+  unlinkSync(alias);
+  const link = join(f.outside, "link.db"); symlinkSync(source, link);
+  expect(() => copyCommittedDatabase(link, copy)).toThrow(/unsafe/i);
+  const wal = `${source}-wal`; writeFileSync(wal, "unaccounted");
+  expect(() => copyCommittedDatabase(source, copy)).toThrow(/sidecar/i);
+  expect(() => statSync(copy)).toThrow();
+});
+
+
+it("rejects nanosecond-only identity changes during a committed copy", () => {
+  const f = fixture(), source = join(f.outside, "source.db"), copy = join(f.outside, "copy.db");
+  writeFileSync(source, "bytes", { mode: 0o600 });
+  const original = fs.fstatSync; let bigintCalls = 0;
+  const spy = vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: { bigint?: boolean }) => {
+    const result = original(fd, options as { bigint: true });
+    if (options?.bigint && ++bigintCalls === 2) return new Proxy(result, {
+      get(target, key, receiver) { return key === "ctimeNs" ? target.ctimeNs + 1n : Reflect.get(target, key, receiver); },
+    });
+    return result;
+  }) as typeof fs.fstatSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  expect(() => copyCommittedDatabase(source, copy)).toThrow(/changed/i);
 });

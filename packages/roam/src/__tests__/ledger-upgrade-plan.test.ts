@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import nodeFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
@@ -18,7 +18,7 @@ import type { StoreKey } from "@spider/db-core/roam/types";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
-import { readDepartures } from "../ledger-upgrade-moves";
+import { pendingMoveHolds, readDepartures } from "../ledger-upgrade-moves";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
 import { checkedPlan } from "../ledger-upgrade-replay";
@@ -2461,4 +2461,134 @@ it("replays its own native global stamp when an unroamed v14 global already has 
   const reopened = openDb(path, { fileMustExist: true });
   try { expect(readUpgrade(reopened)).toMatchObject({ kind: "native", key: "global", cut: null }); }
   finally { reopened.close(); }
+});
+
+
+it("exports a committed home without concatenating the database image", () => {
+  const { plan, apply, manifest, output, f, run } = fixture();
+  const result = plan();
+  expect(result.code, result.err).toBe(0);
+  expect(apply(result.out).code).toBe(0);
+  const target = f.workFiles[0];
+  // Sparse growth models a database above the old capture cap at small scale.
+  truncateSync(target, Math.ceil(Math.max(statSync(target).size, 2 * 1024 * 1024) / 4096) * 4096);
+  const original = Buffer.concat; let oversizedCapture = false;
+  const spy = vi.spyOn(Buffer, "concat").mockImplementation((buffers, length) => {
+    const bytes = buffers.reduce((sum, buffer) => sum + buffer.byteLength, 0);
+    if (bytes > 256 * 1024) { oversizedCapture = true; throw new Error("Scaled database capture limit"); }
+    return original(buffers, length);
+  });
+  onTestFinished(() => spy.mockRestore());
+  const homeProof = join(f.control, "streamed-home.json");
+  const inspected = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", target, "--out", homeProof);
+  expect(oversizedCapture).toBe(false);
+  expect(inspected.code, inspected.err).toBe(0);
+  expect(JSON.parse(readFileSync(homeProof, "utf8"))[0]).toMatchObject({ kind: "roaming", manifest: result.out });
+});
+
+
+it("rejects an unsupported departure ID before looking up journal rows", () => {
+  const departure = readDepartures([], new Set());
+  expect(() => departure(HUB, "parent", WORK_KEY, "legacy-id")).toThrow(/unsupported.*move/i);
+});
+
+it("refuses an incomplete compact part when constructing a confirmed plan", () => {
+  const { parts } = fixture();
+  const compact = structuredClone(parts[0].content) as typeof parts[0]["content"] & { version: number };
+  compact.version = 2;
+  const bundle = { version: 1, cohort: "joined", parts: [{ content: compact, sha256: "a".repeat(64) }],
+    writers: [], stores: [], holders: [], resolutions: [] } as unknown as InventoryBundle;
+  expect(() => checkedPlan(bundle, "b".repeat(64) as ReturnType<typeof evidenceDigest>, 65536, [])).toThrow();
+  bundle.parts.push({ content: parts[0].content, sha256: "c".repeat(64) });
+  expect(() => checkedPlan(bundle, "b".repeat(64) as ReturnType<typeof evidenceDigest>, 65536, [])).toThrow(/mixed evidence formats/i);
+});
+
+
+it("runs a read-only local preflight bound to the confirmed plan and source part", () => {
+  const { plan, global, local, parts, run, manifest, output } = fixture();
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global);
+  const preflight = () => run("preflight", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", planned.out);
+  const ready = preflight();
+  expect(ready.code, ready.err).toBe(0);
+  expect(JSON.parse(ready.out)).toMatchObject({ machine: HUB, planDigest: planned.out,
+    partDigest: parts.find(part => part.content.machine === HUB)!.sha256, releaseDigest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(readFileSync(global)).toEqual(before);
+  expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+  appendFileSync(join(local.globalRoot, "roam", "journal.db"), "changed");
+  expect(preflight().code).not.toBe(0);
+  expect(readFileSync(global)).toEqual(before);
+  expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+});
+
+
+it("refuses store commits when the cold journal changes during backup", () => {
+  const { plan, apply, global, local, f } = fixture();
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global), journal = join(local.globalRoot, "roam", "journal.db");
+  let changed = false;
+  atBackupPublication(() => { if (!changed) { changed = true; appendFileSync(journal, "changed"); } });
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(changed).toBe(true);
+  expect(readFileSync(global)).toEqual(before);
+  const store = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(store.pragma("user_version")).toBe(14); } finally { store.close(); }
+});
+
+
+it.each(["returned", "undo-return"] as const)("replays %s move journals identically after projection", async mode => {
+  const f = await movedInput(mode), { parts } = fixture("first", f);
+  const full = parts.map(part => part.content);
+  const compact = full.map(part => ({ ...part, journal: collectOffline(part.sources,
+    { cohort: part.cohort, scratchRoot: f.control, format: 2 }).journal }));
+  const ids = ["v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"];
+  const pendingFor = (input: typeof full) => new Set(input.flatMap(part =>
+    (part.journal?.tables.roam_operations?.rows ?? []).filter(row => row.result_json === null)
+      .map(row => canonicalScopedJson([part.machine, row.operation_id]))));
+  const leftPending = pendingFor(full), rightPending = pendingFor(compact);
+  for (const id of ids) {
+    const left = readDepartures(full, leftPending)(HUB, "parent", WORK_KEY, id);
+    const right = readDepartures(compact, rightPending)(HUB, "parent", WORK_KEY, id);
+    expect(right).toEqual(left);
+    expect([...rightPending].sort()).toEqual([...leftPending].sort());
+  }
+  expect(leftPending.size).toBe(0);
+  for (const problem of ["wrong kind", "duplicate sequence", "missing done", "changed encoding", "missing receipt"] as const) {
+    const breakProof = (input: typeof full) => {
+      const hub = input.find(part => part.machine === HUB)!.journal!.tables;
+      const box = input.find(part => part.machine === BOX)!.journal!.tables;
+      const op = hub.roam_operations!.rows.find(row => row.operation_id === ids[0])!;
+      const hubActions = hub.roam_operation_actions!.rows;
+      const done = hubActions.find(row => row.operation_id === ids[0] && row.action === "done")!;
+      if (problem === "wrong kind") op.kind = "other";
+      if (problem === "duplicate sequence") hubActions.push({ ...done });
+      if (problem === "missing done") hubActions.splice(hubActions.indexOf(done), 1);
+      if (problem === "changed encoding") op.result_json = ` ${op.result_json}`;
+      if (problem === "missing receipt") {
+        const actions = box.roam_operation_actions!.rows;
+        const index = actions.findIndex(row => row.operation_id === ids[0] && row.action === "relocate-arrival-finalized");
+        expect(index).toBeGreaterThanOrEqual(0); actions.splice(index, 1);
+      }
+    };
+    const left = structuredClone(full), right = structuredClone(compact);
+    breakProof(left); breakProof(right);
+    const outcome = (input: typeof full) => {
+      try { readDepartures(input, new Set())(HUB, "parent", WORK_KEY, ids[0]); return "accepted"; }
+      catch (error) { return error instanceof Error ? error.message : "unknown"; }
+    };
+    expect(outcome(left)).not.toBe("accepted");
+    expect(outcome(right)).toBe(outcome(left));
+  }
+  // Pruned and unmatched participants remain diagnostic holds in both formats.
+  for (const removeHub of [false, true]) {
+    const left = structuredClone(full), right = structuredClone(compact);
+    for (const input of [left, right]) if (removeHub) {
+      input.find(part => part.machine === HUB)!.journal!.tables.roam_operations!.rows = [];
+    }
+    const pending = new Set([canonicalScopedJson([BOX, ids[0]])]);
+    const a = pendingMoveHolds(left, pending), b = pendingMoveHolds(right, pending);
+    expect({ unknown: b.unknown, roots: [...b.roots] }).toEqual({ unknown: a.unknown, roots: [...a.roots] });
+  }
 });

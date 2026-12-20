@@ -14,12 +14,22 @@ import { confirmedManifest, releaseDigest, runLedgerUpgradeCli } from "../ledger
 import { artifactPath, type Artifact, type Site } from "../deploy-wire";
 import { collectPart, comparePlans, makePlan, type Inventory, type Pin, type PlanIO, type PlanScope } from "../deploy-ledger-plan";
 
+const inspectorFault = vi.hoisted(() => ({ missingImpact: false }));
+vi.mock("../ledger-upgrade-inventory", async importOriginal => {
+  const actual = await importOriginal<typeof import("../ledger-upgrade-inventory")>();
+  return { ...actual, inspectBundleFile: (...args: Parameters<typeof actual.inspectBundleFile>) => {
+    const result = actual.inspectBundleFile(...args);
+    return inspectorFault.missingImpact ? { ...result, impacts: result.impacts.slice(1) } : result;
+  } };
+});
+
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const action = "a".repeat(64);
 const at = { run, action, slot: "act" };
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const pinKey = (pin: Pin) => canonicalScopedJson(pin);
-const ref = (digit: string) => ({ artifact: { name: "backup.json", sha256: digit.repeat(64), bytes: 1 }, from: { run, action: digit.repeat(64), slot: "act" } });
+const ref = (tag: string) => ({ artifact: { name: "backup.json", sha256: hash(Buffer.from(`backup-${tag}`)), bytes: 1 },
+  from: { run, action: hash(Buffer.from(`action-${tag}`)), slot: "act" } });
 
 function fixture(mode: "first" | "unhomed", change?: (value: ReturnType<typeof roamingInput>) => void) {
   const f = roamingInput(mode);
@@ -46,7 +56,7 @@ function fixture(mode: "first" | "unhomed", change?: (value: ReturnType<typeof r
     return pin;
   });
   const limits = Object.fromEntries(f.sources.map(source => [source.machine, { partBytes: 16 * 1024 * 1024, planBytes: 16 * 1024 * 1024 }]));
-  const backups = Object.fromEntries(f.sources.map(source => [source.machine, { a: ref("b"), b: ref("c") }]));
+  const backups = Object.fromEntries(f.sources.map(source => [source.machine, { a: ref(`${source.machine}-a`), b: ref(`${source.machine}-b`) }]));
   const scope: PlanScope = { cohort: f.sources.map(source => source.machine), limits, backups };
   let calls = 0;
   const io: PlanIO = { materialize: async pin => { const path = paths.get(pinKey(pin)); if (!path) throw Error("unbound part"); return path; }, verifyB: async () => {},
@@ -79,6 +89,15 @@ function anotherAction(f: ReturnType<typeof fixture>, digit: string) {
 
 it("does not emit a plan when a file is held despite a zero CLI exit", async () => {
   const f = fixture("unhomed");
+  await expect(makePlan(f.site, f.parts, 16 * 1024 * 1024, f.io, at, f.scope)).rejects.toThrow();
+  expect(f.calls()).toBe(0);
+  expect(existsSync(artifactPath(f.site, run, action, "act", "plan.json"))).toBe(false);
+});
+
+it("does not plan when inspection omits a file impact", async () => {
+  const f = fixture("first");
+  inspectorFault.missingImpact = true;
+  onTestFinished(() => { inspectorFault.missingImpact = false; });
   await expect(makePlan(f.site, f.parts, 16 * 1024 * 1024, f.io, at, f.scope)).rejects.toThrow();
   expect(f.calls()).toBe(0);
   expect(existsSync(artifactPath(f.site, run, action, "act", "plan.json"))).toBe(false);
@@ -160,6 +179,12 @@ it("retains registered stale worktree rows and holds unproved placement", async 
     let number = 0;
     const workTemplate = createReplica("worktree", source.machine), repoTemplate = createReplica("repo", source.machine);
     workTemplate.db.close(); repoTemplate.db.close();
+    const common = join(input.root, "stubs-common", ".git"), repoDir = join(common, "spider"), repoFile = join(repoDir, "repo.db");
+    mkdirSync(repoDir, { recursive: true, mode: 0o700 });
+    copyFileSync(join(repoTemplate.root, "store.db"), repoFile);
+    const repo = openDb(repoFile, { fileMustExist: true });
+    try { repo.exec("PRAGMA synchronous=OFF"); repo.prepare("UPDATE roam_meta SET store_key='repo:fixture-stubs' WHERE id=1").run(); }
+    finally { repo.close(); }
     try {
       for (let tree = 0; tree < 12; tree++) {
         const project = join(input.root, "stubs", String(tree)), directory = join(project, ".spider"), file = join(directory, "project.db");
@@ -169,7 +194,7 @@ it("retains registered stale worktree rows and holds unproved placement", async 
         try {
           db.exec("PRAGMA synchronous=OFF");
           db.transaction(() => {
-            db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(`worktree:fixture-stub-${tree}:workspace`);
+            db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(`worktree:fixture-stubs:workspace-${tree}`);
             db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(session, source.machine);
             const todo = db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,?,'retained item',1,?)");
             for (let i = 0; i < (tree === 11 ? 15 : 14); i++) {
@@ -179,14 +204,9 @@ it("retains registered stale worktree rows and holds unproved placement", async 
             db.prepare("INSERT INTO run_events(uuid,session_id,ts,type) VALUES (?,?,1,'progress')").run(`event-${tree}`, session);
           })();
         } finally { db.close(); }
-        const repoFile = join(directory, "repo.db");
-        copyFileSync(join(repoTemplate.root, "store.db"), repoFile);
-        const repo = openDb(repoFile, { fileMustExist: true });
-        try { repo.exec("PRAGMA synchronous=OFF"); repo.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(`repo:fixture-stub-${tree}`); }
-        finally { repo.close(); }
         source.repos.push({ path: repoFile, project });
-        global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,NULL,?,1,1)")
-          .run(project, project, file);
+        global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?,1,1)")
+          .run(project, project, common, "fixture-stubs", file);
         source.projects.push({ path: file, project });
       }
       expect(number).toBe(169);
@@ -222,6 +242,9 @@ it("refuses a part with a substituted digest or an absent limit", async () => {
   await expect(makePlan(f.site, [substituted, ...f.parts.slice(1)], 16 * 1024 * 1024, f.io, anotherAction(f, "9"), f.scope)).rejects.toThrow("unbound part");
   const limits = { ...f.scope.limits }; delete limits[first.machine];
   await expect(makePlan(f.site, f.parts, 16 * 1024 * 1024, f.io, anotherAction(f, "4"), { ...f.scope, limits })).rejects.toThrow();
+  const partial = structuredClone(f.scope);
+  delete (partial.limits[first.machine] as Partial<{partBytes: number;planBytes: number}>).planBytes;
+  await expect(makePlan(f.site, f.parts, 16 * 1024 * 1024, f.io, anotherAction(f, "0"), partial)).rejects.toThrow();
   const backups = { ...f.scope.backups }; delete backups[first.machine];
   await expect(makePlan(f.site, f.parts, 16 * 1024 * 1024, f.io, anotherAction(f, "5"), { ...f.scope, backups })).rejects.toThrow();
   const malformed = structuredClone(f.scope);
@@ -285,7 +308,7 @@ it("checks backup pins independently and refuses an oversized plan", async () =>
 
 it("uses independent part and plan limits from the scope", async () => {
   const f = fixture("first"); realCli(f);
-  const limits = Object.fromEntries(f.scope.cohort.map(machine => [machine, { partBytes: 16 * 1024 * 1024, planBytes: 1024 * 1024 }]));
+  const limits = Object.fromEntries(f.scope.cohort.map((machine, index) => [machine, { partBytes: 16 * 1024 * 1024, planBytes: (index ? 1 : 2) * 1024 * 1024 }]));
   const scope: PlanScope = { ...f.scope, limits };
   const result = await makePlan(f.site, f.parts, 1024 * 1024, f.io, at, scope);
   expect(result.limit).toBe(1024 * 1024);

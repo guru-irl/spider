@@ -3,7 +3,7 @@ import { effectDigest } from "./fleet-evidence";
 import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statfsSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { SCHEMA_VERSION } from "@spider/db-core";
 import type { MachineId } from "@spider/db-core/roam/types";
@@ -299,7 +299,7 @@ function piVersion(executable:string):string {
     const file = join(dir,"package.json");
     if (!lstatSync(file,{throwIfNoEntry:false})) continue;
     const pkg = strictFleetJson(installed(file,MB)) as {name:string;version:string;bin:{pi:string}};
-    requireProof(["@earendil-works/pi-coding-agent","@mariozechner/pi-coding-agent"].includes(pkg.name) &&
+    requireProof([posix.join("@earendil-works","pi-coding-agent"),posix.join("@mariozechner","pi-coding-agent")].includes(pkg.name) &&
       resolve(dir,pkg.bin.pi) === path,"pi-unavailable");
     return pkg.version;
   }

@@ -11,7 +11,7 @@ import * as roster from "../deploy-roster";
 import * as actions from "../deploy-action";
 import { parseConfig } from "../config";
 import { SCHEMA_VERSION } from "@spider/db-core";
-import { chmodSync, readFileSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { vi, onTestFinished } from "vitest";
@@ -280,6 +280,25 @@ test("the spec action and bootstrap have separate inputs and independently verif
   writeFileSync(join(pkg,"dist/roam/cli.mjs"),"changed");
   await expect(verifyStage(site,read)).rejects.toThrow();
   expect(launchProbe).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  ["@earendil-works/pi-coding-agent",true],
+  ["@mariozechner/pi-coding-agent",true],
+  ["@earendil-works/pi-coding-agent\n",false],
+  ["@earendil-works/pi-coding-agent/extra",false],
+  ["@other/pi-coding-agent",false],
+  [{toString:"@earendil-works/pi-coding-agent"},false],
+])("preflight checks the exact installed Pi identity %s",async(name,accepted)=>{
+  const {site,q,launchProbe} = stageFixture();
+  const manifest = join(site.root,"pi/package.json"), replacement = `${manifest}.new`;
+  writeFileSync(replacement,canonicalJson({name,version:"1.0.0",bin:{pi:"dist/cli.js"}}),{mode:0o600});
+  renameSync(replacement,manifest);
+  if (accepted) expect((await actions.execute(site,q,preflightProvider)).name).toBe("claim.json");
+  else {
+    await expect(actions.execute(site,q,preflightProvider)).rejects.toThrow("pi-unavailable");
+    expect(launchProbe).not.toHaveBeenCalled();
+  }
 });
 
 test("a pause intent without a result cannot bypass an expired sibling",async()=>{

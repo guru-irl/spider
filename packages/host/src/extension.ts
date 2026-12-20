@@ -79,7 +79,7 @@ import { HostEmbeddingRuntime } from "./embedding-runtime";
 import { UsageAccounting } from "./usage-accounting";
 import { cwdOf, parentModelOf, sessionIdOf } from "./session-context";
 export { cwdOf, sessionIdOf } from "./session-context";
-import { callerRunScope, registerContextActions, runSessionSearch, type LedgerSearchPort } from "@spider/context";
+import { callerRunScope, registerContextActions, runSessionSearch, type ExecCtx, type LedgerSearchPort } from "@spider/context";
 import { executeLedgerSearch, type SearchHost } from "./ledger/search";
 import { toToolResult, rethrowWithMessage, repairBlankToolResults } from "./result";
 import { registerStructuredTools, type AdapterTool } from "./structured-results";
@@ -1486,14 +1486,16 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   let herdr: HerdrMount | undefined;
   setForHost(usageRuntimes, accounting);
   const ownedActions = new Map<string, ActionHandler>();
+  const commands = new Map<string, (args: SpiderArgs, ctx: ExecCtx) => unknown>();
+  const executionFor = (args: SpiderArgs) => {
+    if (!activeTurnAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
+    if (args.on !== undefined && !herdr?.enabled()) throw Object.assign(new Error(herdr?.execution().remoteUnavailableReason ?? HERDR_NOTICES.remoteDisabled.text), { code: 'herdr-unavailable' });
+    return herdr?.execution();
+  };
   const registerAction = (name: string, handler: ActionHandler) => {
     // Context packages reuse module-level functions. Wrap even those handlers so
     // registry identity always identifies one activation, not a shared function.
-    const invoke: ActionHandler = (args, ctx) => {
-      if (!activeTurnAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
-      if (args.on !== undefined && !herdr?.enabled()) throw Object.assign(new Error(herdr?.execution().remoteUnavailableReason ?? HERDR_NOTICES.remoteDisabled.text), { code: 'herdr-unavailable' });
-      return handler(args, { ...ctx, ...herdr?.execution() });
-    };
+    const invoke: ActionHandler = (args, ctx) => handler(args, { ...ctx, ...executionFor(args) });
     const ownedHandler = name === 'kill' ? routeKillAction(() => herdr, invoke) : invoke;
     ownedActions.set(name, ownedHandler);
     registerGlobalAction(name, ownedHandler, true);
@@ -1539,11 +1541,14 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
 
   // in-process exec/exec_file/batch handlers (Phase 2 Task 4).
   // Strangler: spider owns exec/exec_file/batch/index/fetch/search/import in-process; legacy context-mode ctx_* MCP tools are deprecated (spider does not register them).
-  registerContextActions((name, handler) => registerAction(name, name !== "import" ? handler : async (args, ctx) => {
-    const result = await handler(args, ctx);
-    await ledger?.recover();
-    return result;
-  }));
+  registerContextActions((name, handler) => {
+    if (name === "exec" || name === "exec_file" || name === "batch") commands.set(name, handler);
+    registerAction(name, name !== "import" ? handler : async (args, ctx) => {
+      const result = await handler(args, ctx);
+      await ledger?.recover();
+      return result;
+    });
+  });
   // End owner streams before child cancellation can look like ordinary run completion.
   // Quit keeps its final feed publication after cancellation; reload keeps its handoff.
   (pi as unknown as ExtensionAPI).on('session_shutdown', async event => {
@@ -1869,9 +1874,9 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // immediately, so a long command shows a live (and ctrl+o-expandable) result instead
       // of nothing until exit. Subsequent calls carry cumulative, capped snapshots.
       const emit = typeof onUpdate === "function" ? (onUpdate as (u: unknown) => void) : undefined;
-      const streams = action === "exec" || action === "exec_file" || action === "batch";
-      if (emit && streams) emit({ content: [], details: undefined });
-      const onPartial = emit && streams
+      const command = commands.get(rawAction);
+      if (emit && command) emit({ content: [], details: undefined });
+      const onPartial = emit && command
         ? (text: string) => {
             try {
               const config = readRoutingConfig(String(args.cwd ?? cwdOf(ctx) ?? process.cwd()));
@@ -1913,7 +1918,16 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // Reuse only this call's non-explicit resolution, never a prior binding or cwd.
       let sessionProject: ProjectInfo | undefined;
       try {
-        r = await dispatchWithDoctorSnapshot(pi, args as SpiderArgs, ctx, ownedActions, "agent", onPartial, abortSignal, project => { sessionProject = project; }, toolCallId, decisions, queueDecisionNotice);
+        if (command && args.cwd) {
+          // A command target selects the working and scratch directories, not a
+          // new session. Leave post-command accounting with the caller below.
+          const cwd = String(args.cwd);
+          const project = resolveProject(cwd, { explicitCwd: true, mode: "read-only" });
+          if (project.catalogUnavailable) throw new Error("Cannot verify the command target while the project catalog is unavailable.");
+          r = await command(args, { cwd, project, sessionId: sessionIdOf(ctx), onPartial, signal: abortSignal, ...executionFor(args) });
+        } else {
+          r = await dispatchWithDoctorSnapshot(pi, args as SpiderArgs, ctx, ownedActions, "agent", onPartial, abortSignal, project => { sessionProject = project; }, toolCallId, decisions, queueDecisionNotice);
+        }
       } catch (error) {
         if (args.on !== undefined && (error instanceof HerdrError || error instanceof RemoteRuntimeError)) {
           const detail = error instanceof HerdrError ? error : new HerdrError(error.code, error.message);
@@ -2232,6 +2246,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // references only after the earlier organism shutdown handler has drained.
       clearActions(ownedActions);
       ownedActions.clear();
+      commands.clear();
       clearForHost(organismRuntimes, organism);
       clearForHost(usageRuntimes, accounting);
       clearForHost(usageServices, usageService);

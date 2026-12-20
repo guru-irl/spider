@@ -568,21 +568,46 @@ it.each(["recall", "run"])("records an explicit-cwd run in the newly bound proje
   expect(new RunStore(old).get(result.details.run.id)).toBeUndefined();
 });
 
-// Break H2: explicit-cwd dispatch hands the target project to session post-result accounting.
-it("attaches session usage on an explicit-cwd fallback exec without recreating target state", async () => {
+// Neither dispatch nor fallback accounting should open stores for a command's target folder.
+it.each(["exec", "exec_file", "batch"])("runs %s in the requested folder but accounts only in the session", async action => {
   const cwd = root(), target = join(cwd, "target"); mkdirSync(target);
+  writeFileSync(join(target, "marker.txt"), "target fixture", { flag: "wx" });
   const f = setup(cwd, true); await f.emit("session_start");
   const db = openDbAt(join(cwd, ".spider", "project.db"), "project"); dbs.push(db);
   const store = new RunStore(db), { id } = store.create({ sessionId: f.session.getSessionId(), agent: "worker" });
   recordRunUsage(db, id, { provider: "fixture", model: "actual", usage }); store.finish(id, { status: "done" });
-  // Dispatch opens the target DB before exec. Remove that fixture state to isolate
-  // whether the post-result scan incorrectly opens it again rather than the session DB.
-  const result = await f.execute({ action: "exec", cwd: target, language: "shell", code: `rm -rf '${join(target, ".spider")}'; echo fixture` });
-  expect(result.content[0].text).toContain("fixture");
+  const command = { language: "javascript", code: 'console.log(require("node:fs").readFileSync("marker.txt", "utf8"))' };
+  const input = action === "exec_file" ? { language: "javascript", path: "marker.txt", code: "console.log(FILE_CONTENT)" }
+    : action === "batch" ? { commands: [command] } : command;
+  const result = await f.execute({ action, cwd: target, ...input });
+  expect(result.content[0].text).toContain("target fixture");
   expect(result.usage).toEqual(usage);
-  expect(existsSync(join(target, ".spider"))).toBe(false);
+  expect.soft(existsSync(join(target, ".spider", "project.db"))).toBe(false);
+  expect.soft(existsSync(join(target, ".spider", "repo.db"))).toBe(false);
+  const global = openGlobal();
+  try { expect(global.prepare("SELECT project_key FROM projects WHERE project_key=?").all(target)).toEqual([]); }
+  finally { global.close(); }
   expect(db.prepare("SELECT run_id FROM run_events WHERE type='spider_usage_reported'").all()).toEqual([{ run_id: id }]);
   expect((await f.execute({ action: "recall" })).usage).toBeUndefined();
+});
+
+it("refuses an unavailable remote command without registering its folder, then indexes there on request", async () => {
+  const cwd = root(), target = join(cwd, "target"); mkdirSync(target);
+  const f = setup(cwd); await f.emit("session_start");
+  await expect(f.execute({ action: "exec", cwd: target, on: "unavailable.invalid", language: "javascript", code: "process.exit(1)" }))
+    .rejects.toMatchObject({ code: "herdr-unavailable" });
+  const file = join(target, ".spider", "project.db");
+  expect(existsSync(file)).toBe(false);
+  const global = openGlobal();
+  try {
+    const registration = global.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck();
+    expect(registration.get(target)).toBeUndefined();
+    await f.execute({ action: "index", cwd: target, source: "fixture", content: "stored on request" });
+    expect(registration.get(target)).toBe(file);
+  } finally { global.close(); }
+  expect(existsSync(file)).toBe(true);
+  const db = openDbAt(file, "project"); dbs.push(db);
+  expect(db.prepare("SELECT chunk FROM content WHERE source='fixture'").pluck().all()).toEqual(["stored on request"]);
 });
 
 // Break H5/H5b: session_start uses an earlier call's project instead of a fresh binding.

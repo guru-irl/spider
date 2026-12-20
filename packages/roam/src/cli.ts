@@ -71,7 +71,13 @@ const HELP = `Usage: spider <command>
   spider roam preflight --request <file>
   spider roam maintenance pause|resume --run <uuid> --record <file>
   spider roam maintenance status --run <uuid>
-  spider roam fleet start|status|resume --run-dir <dir> [--spec <file> | --receipt <file>]
+  spider roam deploy --approve <tarball> [--decision D<number>]
+    [--migration ledger-v15 --mode trial|apply <migration scope flags>]
+  spider roam deploy --release <tarball> [--migration ledger-v15 [--trial] <migration scope flags>]
+  spider roam deploy --status <uuid> | --resume <uuid>
+    Migration scope flags: --scope-sha256 <digest> --context-sha256 <digest>
+      --environment isolated|live --window-start <epoch-ms> --window-end <epoch-ms>
+  spider roam fleet status --run-dir <dir>
   spider roam enable|disable
   spider roam doctor [machine]
   spider roam enroll <alias> --node <path> --hc <path> --box-root <path>
@@ -256,9 +262,14 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     io.out(HELP);
     return 0;
   }
+  if (argv[0] === "roam" && argv[1] === "deploy-job") return (await import("./deploy-job")).runDeployJobEntry(argv.slice(2), io, options?.stdin);
+  if (argv[0] === "roam" && argv[1] === "deploy") return (await import("./deploy-cli")).runDeploy(root, argv.slice(2), io);
   if (argv[0] === "roam" && argv[1] === "preflight") return (await import("./preflight")).runPreflight(argv.slice(2), io);
   if (argv[0] === "roam" && argv[1] === "maintenance") return (await import("./maintenance-cli")).runMaintenance(root, argv.slice(2), io);
-  if (argv[0] === "roam" && argv[1] === "fleet") return (await import("./fleet-cli")).runFleet(argv.slice(2), io);
+  if (argv[0] === "roam" && argv[1] === "fleet") {
+    if (argv[2] !== "status") { io.err("Use spider roam fleet status --run-dir <dir>.\n"); return 2; }
+    return (await import("./fleet-cli")).runFleet(argv.slice(2), io);
+  }
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
     const use = "Use spider roam setup [--hc <absolute path>] [--json].\n";

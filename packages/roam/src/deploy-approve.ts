@@ -1,0 +1,318 @@
+import { openProjectReadOnly, type Db } from "@spider/db-core";
+import { execFileSync } from "node:child_process";
+import { createInterface } from "node:readline/promises";
+import { dirname } from "node:path";
+import { resolveDecisionProject } from "../../host/src/decisions/session";
+import type { EnrolledScope } from "./deploy-cli";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { withProcessLock } from "@spider/herdr/sessions/registry";
+import { inspectArchive, readBounded } from "../../../scripts/release/deploy-manifest.mjs";
+import { readPlatforms } from "./deploy-stage";
+import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
+import { readApproval, type Approval, type Release } from "./deploy-release";
+import { readRoute } from "./deploy-owner";
+import { openRun } from "./fleet-record";
+import { canonicalJson, strictFleetJson, type IO } from "./deploy-wire";
+import { isMachineId } from "./machine-id";
+
+export type DeployOperation = "trial"|"compatible"|"migration";
+export type MigrationApproval = {scopeSha256:string;contextSha256:string;environment:"isolated"|"live";
+  window:{start:number;end:number};mode:"trial"|"apply"};
+export type DecisionScope = {archivePrefix:string;releaseSha256:string;operation:DeployOperation;cohort:readonly string[];migration?:MigrationApproval};
+export type DecisionUse = {session:string;number:number;revision:number;answerSeq:number};
+
+function migrationScope(operation:DeployOperation,value:MigrationApproval|undefined):MigrationApproval|null {
+  if (operation === "compatible") {if (value !== undefined) throw Error("migration-scope-invalid");return null;}
+  if (!value || Object.keys(value).sort().join() !== "contextSha256,environment,mode,scopeSha256,window" ||
+      !/^[0-9a-f]{64}$/.test(value.scopeSha256) || !/^[0-9a-f]{64}$/.test(value.contextSha256) ||
+      !["isolated","live"].includes(value.environment) || value.mode !== (operation === "trial" ? "trial" : "apply") ||
+      !value.window || Object.keys(value.window).sort().join() !== "end,start" || !Number.isSafeInteger(value.window.start) ||
+      !Number.isSafeInteger(value.window.end) || value.window.start < 0 || value.window.start >= value.window.end) throw Error("migration-scope-invalid");
+  return structuredClone(value);
+}
+export function decisionApprovalText(scope:DecisionScope):string {
+  const aliases = [...scope.cohort];
+  if (!/^[a-f0-9]{12}$/.test(scope.archivePrefix) || !/^[a-f0-9]{64}$/.test(scope.releaseSha256) ||
+      !["trial","compatible","migration"].includes(scope.operation) || aliases.length !== 8 ||
+      aliases.some(alias => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(alias)) ||
+      new Set(aliases.map(alias => alias.toLowerCase())).size !== aliases.length) throw Error("decision-scope-invalid");
+  aliases.sort();
+  const migration = migrationScope(scope.operation,scope.migration);
+  const base = `Approve ${scope.operation} release ${scope.releaseSha256} archive ${scope.archivePrefix} cohort ${aliases.join(",")}`;
+  return migration ? `${base} ledger-v15 mode ${migration.mode} scope ${migration.scopeSha256} context ${migration.contextSha256} environment ${migration.environment} window ${migration.window.start}-${migration.window.end}.` : `${base}.`;
+}
+
+/** Read only the chosen option from the named session; other options cannot grant authority. */
+export function readDeployDecision(db:Pick<Db,"prepare">,session:string,id:string,scope:DecisionScope):DecisionUse {
+  if (!isMachineId(session) || !/^D[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id.slice(1)))) throw Error("decision-invalid");
+  const number = Number(id.slice(1));
+  const row = db.prepare("SELECT state, revision, answer_seq, answered_at, options_json, answer_json FROM decisions WHERE session_id=? AND number=?")
+    .get(session,number) as {state:unknown;revision:unknown;answer_seq:unknown;answered_at:unknown;options_json:unknown;answer_json:unknown}|undefined;
+  if (!row || row.state !== "answered" || !Number.isSafeInteger(row.revision) || (row.revision as number) < 1 ||
+      !Number.isSafeInteger(row.answer_seq) || (row.answer_seq as number) < 1 || !Number.isSafeInteger(row.answered_at) ||
+      typeof row.options_json !== "string" || typeof row.answer_json !== "string" || Buffer.byteLength(row.options_json) > 65536 || Buffer.byteLength(row.answer_json) > 4096) throw Error("decision-invalid");
+  let options:unknown, answer:unknown;
+  try { options = strictFleetJson(Buffer.from(row.options_json)); answer = strictFleetJson(Buffer.from(row.answer_json)); }
+  catch { throw Error("decision-invalid"); }
+  if (!answer || typeof answer !== "object" || Array.isArray(answer) || Object.keys(answer).sort().join() !== "kind,labels" ||
+      (answer as {kind:unknown}).kind !== "options" || !Array.isArray((answer as {labels:unknown}).labels) ||
+      (answer as {labels:unknown[]}).labels.length !== 1 || (answer as {labels:unknown[]}).labels[0] !== "Approve" || !Array.isArray(options)) throw Error("decision-invalid");
+  const selected = options.filter(option => option && typeof option === "object" && !Array.isArray(option) && option.label === "Approve");
+  if (selected.length !== 1 || selected[0].effect !== decisionApprovalText(scope)) throw Error("decision-scope-mismatch");
+  return {session,number,revision:row.revision as number,answerSeq:row.answer_seq as number};
+}
+
+export type ApprovalInput = {archiveSha256:string;releaseSha256:string;manifestSha256:string;platformsSha256:string;
+  hub:string;peers:readonly {uuid:string;core:string}[];controller:string;cohort:readonly string[];operation:DeployOperation;
+  migration?:MigrationApproval;decision?:DecisionUse & {project:string}};
+export async function saveDeployApproval(root:string,input:ApprovalInput,attempt:()=>string = randomUUID):Promise<Approval> {
+  if (!isAbsolute(root) || resolve(root) !== root || ![input.archiveSha256,input.releaseSha256,input.manifestSha256,input.platformsSha256].every(x=>/^[a-f0-9]{64}$/.test(x)) ||
+      !isMachineId(input.hub) || !isMachineId(input.controller) || !Array.isArray(input.peers) || input.peers.length + 1 !== input.cohort.length ||
+      input.peers.some(p=>!isMachineId(p.uuid) || p.uuid === input.hub || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(p.core)) ||
+      new Set(input.peers.map(p=>p.uuid)).size !== input.peers.length) throw Error("approval-invalid");
+  const migration = migrationScope(input.operation,input.migration);
+  decisionApprovalText({archivePrefix:input.archiveSha256.slice(0,12),releaseSha256:input.releaseSha256,operation:input.operation,cohort:input.cohort,migration:input.migration});
+  if (input.decision && (!isMachineId(input.decision.session) || !Number.isSafeInteger(input.decision.number) || input.decision.number < 1 ||
+      !Number.isSafeInteger(input.decision.revision) || input.decision.revision < 1 || !Number.isSafeInteger(input.decision.answerSeq) || input.decision.answerSeq < 1 ||
+      typeof input.decision.project !== "string" || !input.decision.project || input.decision.project.length > 4096 || /[\u0000-\u001f\u007f]/.test(input.decision.project))) throw Error("decision-invalid");
+  for (const dir of [join(root,"roam"),join(root,"roam","deploy")]) privateDirectory(dir);
+  const base = join(root,"roam","deploy");
+  return withProcessLock(base,"approval",async () => {
+    for (const name of ["approvals","approval-bindings","approval-decisions","approval-attempts","approval-archive"]) privateDirectory(join(base,name));
+    const id = attempt(); if (!isMachineId(id)) throw Error("approval-attempt-invalid");
+    const binding = join(base,"approval-bindings",`${id}.json`), approvalPath = join(base,"approvals",`${input.archiveSha256}.json`);
+    if (lstatSync(binding,{throwIfNoEntry:false}) || lstatSync(join(base,"approval-attempts",`${id}.json`),{throwIfNoEntry:false})) throw Error("approval-attempt-used");
+    const decisionPath = input.decision ? join(base,"approval-decisions",`${createHash("sha256").update(canonicalJson({project:input.decision.project,session:input.decision.session,number:input.decision.number})).digest("hex")}.json`) : null;
+    if (decisionPath && lstatSync(decisionPath,{throwIfNoEntry:false})) throw Error("decision-used");
+    if (lstatSync(approvalPath,{throwIfNoEntry:false})) {
+      await withProcessLock(base,"claim",async () => retireApproval(root,input.archiveSha256));
+    }
+    const approval:Approval = {version:1,attempt:id,archiveSha256:input.archiveSha256,manifestSha256:input.manifestSha256,
+      platformsSha256:input.platformsSha256,hub:input.hub,peers:input.peers.map(p=>({...p})),controller:input.controller};
+    const scope = {version:1,approval,releaseSha256:input.releaseSha256,operation:input.operation,cohort:[...input.cohort].sort(),migration,decision:input.decision ?? null};
+    publishEvidence(binding,Buffer.from(canonicalJson(scope)));
+    if (decisionPath) publishEvidence(decisionPath,Buffer.from(canonicalJson({version:1,attempt:id})));
+    publishEvidence(approvalPath,Buffer.from(canonicalJson(approval)));
+    return readApproval(root,input.archiveSha256);
+  });
+}
+function repairApprovalLink(base:string,sha:string):void {
+  const file = join(base,"approvals",`${sha}.json`), before = lstatSync(file);
+  if (before.nlink === 1) return;
+  if (!before.isFile() || before.nlink !== 2 || before.uid !== process.getuid?.() || (before.mode & 0o7777) !== 0o600 || before.size > 1048576) throw Error("approval-invalid");
+  const fd = openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  let attempt:string;
+  try {
+    const opened = fstatSync(fd), bytes = readFileSync(fd), after = fstatSync(fd), current = lstatSync(file);
+    if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 2 || bytes.length !== before.size ||
+        after.dev !== before.dev || after.ino !== before.ino || after.ctimeMs !== before.ctimeMs || current.dev !== before.dev || current.ino !== before.ino) throw Error("approval-invalid");
+    const value = strictFleetJson(bytes) as {attempt?:unknown;archiveSha256?:unknown};
+    if (!value || !isMachineId(value.attempt) || value.archiveSha256 !== sha) throw Error("approval-invalid");
+    attempt = value.attempt;
+  } finally {closeSync(fd);}
+  const duplicate = join(base,"approval-archive",`${attempt}.json`), linked = lstatSync(duplicate);
+  if (!linked.isFile() || linked.dev !== before.dev || linked.ino !== before.ino || linked.nlink !== 2) throw Error("approval-invalid");
+  unlinkSync(duplicate);
+  const directory = openSync(join(base,"approval-archive"),constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
+  try {fsyncSync(directory);} finally {closeSync(directory);}
+  const final = lstatSync(file);
+  if (final.dev !== before.dev || final.ino !== before.ino || final.nlink !== 1) throw Error("approval-invalid");
+}
+async function retireApproval(root:string,sha:string):Promise<void> {
+  const base = join(root,"roam","deploy");
+  repairApprovalLink(base,sha);
+  const approval = await readApproval(root,sha);
+  const used = strictFleetJson(privateBytes(join(base,"approval-attempts",`${approval.attempt}.json`),4096)) as Record<string,unknown>;
+  if (!used || used.version !== 1 || used.attempt !== approval.attempt || used.archiveSha256 !== sha) throw Error("approval-active");
+  const active = strictFleetJson(privateBytes(join(base,"active.json"),1048576)) as {run:string;input:{release:Release;approval:Approval}};
+  if (!active || !isMachineId(active.run)) throw Error("approval-active");
+  await readRoute(root,active.run);
+  if (canonicalJson(active.input.approval) !== canonicalJson(approval)) throw Error("approval-active");
+  const run = await openRun(join(base,"runs",active.run)), release = active.input.release;
+  const machines = new Set([approval.hub,...approval.peers.map(peer=>peer.uuid)]);
+  if (!["completed","restored","cancelled"].includes(run.outcome) || run.spec.run !== active.run || run.spec.hub !== approval.hub ||
+      run.spec.archiveSha256 !== sha || run.spec.releaseSha256 !== release.releaseSha256 || run.spec.readyAt !== release.readyAt ||
+      run.spec.schema !== release.schema || run.spec.build.join("\n") !== release.build || run.spec.machines.length !== machines.size ||
+      run.spec.machines.some(machine=>!machines.has(machine))) throw Error("approval-active");
+  const source = join(base,"approvals",`${sha}.json`), target = join(base,"approval-archive",`${approval.attempt}.json`);
+  linkSync(source,target);
+  unlinkSync(source);
+  for (const dir of [join(base,"approval-archive"),join(base,"approvals")]) {
+    const fd = openSync(dir,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
+    try {fsyncSync(fd);} finally {closeSync(fd);}
+  }
+}
+
+export function requireMigrationWindow(value:MigrationApproval|undefined,now:number = Date.now()):void {
+  if (value && (!Number.isSafeInteger(now) || now < value.window.start || now >= value.window.end)) throw Error("approval-window");
+}
+export async function useDeployApproval<T>(root:string,approval:Approval,release:Release,
+  operation:DeployOperation,cohort:readonly string[],launch:()=>Promise<T>,migration?:MigrationApproval):Promise<T> {
+  const allowed = migrationScope(operation,migration);
+  requireMigrationWindow(migration);
+  const base = join(root,"roam","deploy");
+  if (!isMachineId(approval.attempt)) throw Error("approval-invalid");
+  return withProcessLock(base,"approval",async () => {
+    const saved = await readApproval(root,approval.archiveSha256);
+    if (canonicalJson(saved) !== canonicalJson(approval)) throw Error("approval-changed");
+    const bytes = privateBytes(join(base,"approval-bindings",`${approval.attempt}.json`),1048576);
+    const binding = strictFleetJson(bytes) as {version:unknown;approval:unknown;releaseSha256:unknown;operation:unknown;cohort:unknown;migration:unknown;decision:unknown};
+    if (!binding || Object.keys(binding).sort().join() !== "approval,cohort,decision,migration,operation,releaseSha256,version" || binding.version !== 1 ||
+        canonicalJson(binding.approval) !== canonicalJson(approval) || binding.releaseSha256 !== release.releaseSha256 ||
+        release.archiveSha256 !== approval.archiveSha256 || binding.operation !== operation || canonicalJson(binding.migration) !== canonicalJson(allowed) ||
+        canonicalJson(binding.cohort) !== canonicalJson([...cohort].sort())) throw Error("approval-scope-mismatch");
+    decisionApprovalText({archivePrefix:approval.archiveSha256.slice(0,12),releaseSha256:release.releaseSha256,operation,cohort,migration});
+    requireMigrationWindow(migration);
+    const used = join(base,"approval-attempts",`${approval.attempt}.json`);
+    publishEvidence(used,Buffer.from(canonicalJson({version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256})));
+    return launch();
+  });
+}
+export type ReleaseCandidate = {release:Release;manifestSha256:string;platformsSha256:string};
+export async function readReleaseCandidate(tgz:string,root:string,reader:typeof readPlatforms = readPlatforms):Promise<ReleaseCandidate> {
+  const sha = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
+  const manifestBytes = readBounded(`${tgz}.deploy.json`,1048576), platformBytes = readBounded(`${tgz}.deploy.platforms.json`,1048576);
+  const manifest = strictFleetJson(manifestBytes) as Record<string,unknown>;
+  if (!manifest || Object.keys(manifest).sort().join() !== "archiveSha256,build,lockSha256,pi,readyAt,releaseSha256,schema,version" ||
+      manifest.version !== 1 || typeof manifest.archiveSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifest.archiveSha256) ||
+      !Number.isSafeInteger(manifest.readyAt) || (manifest.readyAt as number) < 0 || !Number.isSafeInteger(manifest.schema) || (manifest.schema as number) < 0) throw Error("manifest-invalid");
+  const archive = readBounded(tgz,256*1024*1024), parsed = inspectArchive(archive);
+  for (const key of ["archiveSha256","releaseSha256","build","pi","lockSha256"] as const)
+    if (manifest[key] !== parsed[key]) throw Error("manifest-mismatch");
+  const first = strictFleetJson(readBounded(join(root,"roam","deploy","releases",`${parsed.archiveSha256}.json`),4096)) as Record<string,unknown>;
+  if (!first || Object.keys(first).sort().join() !== "archiveSha256,readyAt,version" || first.version !== 1 ||
+      first.archiveSha256 !== parsed.archiveSha256 || first.readyAt !== manifest.readyAt) throw Error("readiness-conflict");
+  const index = await reader(tgz), manifestSha256 = sha(manifestBytes), platformsSha256 = sha(platformBytes);
+  if (index.archiveSha256 !== parsed.archiveSha256 || index.manifestSha256 !== manifestSha256 || index.lockSha256 !== parsed.lockSha256 ||
+      !readBounded(`${tgz}.deploy.platforms.json`,1048576).equals(platformBytes) ||
+      !readBounded(`${tgz}.deploy.json`,1048576).equals(manifestBytes) || !readBounded(tgz,256*1024*1024).equals(archive)) throw Error("platforms-mismatch");
+  return {release:{archiveSha256:parsed.archiveSha256,releaseSha256:parsed.releaseSha256,build:parsed.build,pi:parsed.pi,
+    lockSha256:parsed.lockSha256,readyAt:manifest.readyAt as number,schema:manifest.schema as number},manifestSha256,platformsSha256};
+}
+export type ApprovalPorts = {
+  candidate?:(tgz:string,root:string)=>Promise<ReleaseCandidate>;
+  enrollment?:(root:string)=>Promise<EnrolledScope>;
+  decision?:(root:string,id:string,scope:DecisionScope)=>Promise<DecisionUse & {project:string}>;
+  interactive?:(candidate:ReleaseCandidate,cohort:EnrolledScope,io:IO,migration?:MigrationApproval)=>Promise<{operation:DeployOperation;controller:string}>;
+};
+
+async function decisionFromStore(_root:string,id:string,scope:DecisionScope):Promise<DecisionUse & {project:string}> {
+  const session = process.env.PI_SPIDER_TOP_SESSION_ID || process.env.PI_SPIDER_SESSION_ID || process.env.PI_SESSION_ID;
+  if (!session || !isMachineId(session)) throw Error("decision-session-unavailable");
+  const project = resolveDecisionProject(process.cwd(),session,"read-only");
+  if (project.catalogUnavailable) throw Error("decision-unavailable");
+  const db = openProjectReadOnly(project);
+  if (!db) throw Error("decision-unavailable");
+  try { return {...readDeployDecision(db,session,id,scope),project:project.projectKey}; }
+  finally { db.close(); }
+}
+
+export function isAgentCommand(command:string):boolean {
+  return /(?:^|[\s/])(?:pi|pi-coding-agent|spider-exec|spider-worker|spider-reviewer)(?=\/|\.m?js(?:\s|$)|\s|$)/i.test(command);
+}
+function controllingTerminal():boolean {
+  if (process.platform !== "darwin" || !process.stdin.isTTY || !process.stdout.isTTY ||
+      Object.entries(process.env).some(([key,value])=>key.startsWith("PI_") && !!value) ||
+      process.env.SPIDER_TOOL_NAME || process.env.SPIDER_EXEC) return false;
+  const visited = new Set<number>(); let pid = process.ppid;
+  try {
+    while (pid > 1) {
+      if (visited.has(pid) || visited.size >= 128) return false;
+      visited.add(pid);
+      const output = execFileSync("/bin/ps",["-p",String(pid),"-o","ppid=","-o","command="],
+        {encoding:"utf8",env:{PATH:"/usr/bin:/bin",LANG:"C"},timeout:2000,maxBuffer:8192}).trim();
+      const match = /^(\d+)\s+(.+)$/.exec(output);
+      if (!match || isAgentCommand(match[2])) return false;
+      pid = Number(match[1]);
+    }
+    return pid === 1;
+  } catch {return false;}
+}
+async function interactiveApproval(candidate:ReleaseCandidate,scope:EnrolledScope,io:IO,migration?:MigrationApproval):Promise<{operation:DeployOperation;controller:string}> {
+  if (!controllingTerminal()) throw Error("terminal-required");
+  const {release,manifestSha256,platformsSha256} = candidate;
+  const prompt = createInterface({input:process.stdin,output:process.stdout});
+  try {
+    io.out(`Release ${release.releaseSha256}\nArchive ${release.archiveSha256}\nManifest ${manifestSha256}\nPlatforms ${platformsSha256}\nCohort ${scope.cohort.join(", ")}\n`);
+    const answer:DeployOperation = migration ? migration.mode === "trial" ? "trial" : "migration" : "compatible";
+    if (migration) io.out(`Migration ledger-v15 mode ${migration.mode}\nScope ${migration.scopeSha256}\nContext ${migration.contextSha256}\nEnvironment ${migration.environment}\nWindow ${migration.window.start}-${migration.window.end}\n`);
+    const controller = (await prompt.question("Controller session UUID: ")).trim();
+    if (!isMachineId(controller)) throw Error("approval-cancelled");
+    io.out(`Operation ${answer}; controller ${controller}; archive code ${release.archiveSha256.slice(0,12)}\n`);
+    const code = (await prompt.question("Type the archive code to approve: ")).trim();
+    if (code !== release.archiveSha256.slice(0,12)) throw Error("approval-cancelled");
+    return {operation:answer,controller};
+  } finally {prompt.close();}
+}
+
+export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>process.stdout.write(text),err:text=>process.stderr.write(text)},
+  options:{decision?:string;migration?:MigrationApproval;ports?:ApprovalPorts} = {}):Promise<Approval> {
+  if (!isAbsolute(tgz) || resolve(tgz) !== tgz || !isAbsolute(root) || resolve(root) !== root) throw Error("approval-invalid");
+  const ports = options.ports ?? {}, candidate = ports.candidate ?? readReleaseCandidate;
+  const enrollment = ports.enrollment ?? (async (path:string)=>(await import("./deploy-cli")).enrolledScope(path));
+  const first = await candidate(tgz,root), scope = await enrollment(root);
+  const operation:DeployOperation = options.migration ? options.migration.mode === "trial" ? "trial" : "migration" : "compatible";
+  migrationScope(operation,options.migration);
+  let controller:string,decision:(DecisionUse & {project:string})|undefined;
+  if (options.decision !== undefined) {
+    const requested:DecisionScope = {archivePrefix:first.release.archiveSha256.slice(0,12),releaseSha256:first.release.releaseSha256,
+      operation,cohort:scope.cohort,migration:options.migration};
+    try {decision = await (ports.decision ?? decisionFromStore)(root,options.decision,requested);}
+    catch (error) {
+      if (error instanceof Error && error.message === "decision-scope-mismatch")
+        io.err(`Select an option named Approve with this exact effect:\n${decisionApprovalText(requested)}\n`);
+      throw error;
+    }
+    controller = decision.session;
+  } else {
+    const chosen = await (ports.interactive ?? interactiveApproval)(first,scope,io,options.migration);
+    if (chosen.operation !== operation) throw Error("approval-scope-mismatch");
+    controller = chosen.controller;
+  }
+  const second = await candidate(tgz,root), current = await enrollment(root);
+  if (canonicalJson(first) !== canonicalJson(second) || canonicalJson(scope) !== canonicalJson(current)) throw Error("approval-scope-changed");
+  const {release,manifestSha256,platformsSha256} = first;
+  return saveDeployApproval(root,{archiveSha256:release.archiveSha256,releaseSha256:release.releaseSha256,manifestSha256,platformsSha256,
+    hub:scope.hub,peers:scope.peers,cohort:scope.cohort,controller,operation,migration:options.migration,decision});
+}
+export async function cacheDeployInputs(tgz:string,root:string,approval:Approval,reader:typeof readPlatforms = readPlatforms):Promise<string> {
+  const sha = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
+  const candidate = await readReleaseCandidate(tgz,root,reader), index = await reader(tgz);
+  if (candidate.release.archiveSha256 !== approval.archiveSha256 || candidate.manifestSha256 !== approval.manifestSha256 ||
+      candidate.platformsSha256 !== approval.platformsSha256) throw Error("approval-scope-mismatch");
+  const base = join(root,"roam","deploy","releases");
+  for (const dir of [join(root,"roam"),join(root,"roam","deploy"),base,join(base,approval.archiveSha256)]) privateDirectory(dir);
+  const target = join(base,approval.archiveSha256,"package.tgz");
+  function save(file:string,bytes:Buffer):void {
+    if (lstatSync(file,{throwIfNoEntry:false})) {
+      if (!readBounded(file,bytes.length).equals(bytes)) throw Error("release-conflict");
+      return;
+    }
+    const temporary = `${file}.${randomUUID()}.new`;
+    const fd = openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
+    try {writeFileSync(fd,bytes);fsyncSync(fd);} finally {closeSync(fd);}
+    try {
+      try {linkSync(temporary,file);} catch (error) {if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;}
+    } finally {unlinkSync(temporary);}
+    const parent = openSync(dirname(file),constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
+    try {fsyncSync(parent);} finally {closeSync(parent);}
+    if (!readBounded(file,bytes.length).equals(bytes)) throw Error("release-conflict");
+  }
+  save(target,readBounded(tgz,256*1024*1024));
+  save(`${target}.deploy.json`,readBounded(`${tgz}.deploy.json`,1048576));
+  save(`${target}.deploy.platforms.json`,readBounded(`${tgz}.deploy.platforms.json`,1048576));
+  const seen = new Set<string>();
+  for (const platform of index.platforms) {
+    const id = `${platform.os}-${platform.arch}-${platform.abi}`;
+    if (!/^(?:darwin|linux)-(?:arm64|x64)-[0-9]{2,3}$/.test(id) || seen.has(id)) throw Error("platforms-mismatch");
+    seen.add(id);
+    const bytes = readBounded(`${tgz}.${id}.deps`,256*1024*1024);
+    if (bytes.length !== platform.bytes || sha(bytes) !== platform.sha256) throw Error("platforms-mismatch");
+    save(`${target}.${id}.deps`,bytes);
+  }
+  if (canonicalJson(index) !== canonicalJson(await reader(target)) ||
+      canonicalJson(candidate) !== canonicalJson(await readReleaseCandidate(tgz,root,reader))) throw Error("release-conflict");
+  return target;
+}

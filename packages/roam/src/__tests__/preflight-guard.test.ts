@@ -35,8 +35,9 @@ function snapshot(dir: string) {
   });
 }
 
-const hasBarrierTool = process.platform === "darwin" ? existsSync("/usr/bin/sandbox-exec") : process.platform === "linux" && existsSync("/usr/bin/bwrap");
-it.skipIf(!hasBarrierTool)("backs up committed WAL rows through the OS barrier (requires sandbox tool)", async () => {
+const hasDarwinBarrier = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
+const hasLinuxBarrier = process.platform === "linux" && existsSync("/usr/bin/bwrap");
+it.skipIf(!hasDarwinBarrier)("backs up committed WAL rows through the OS barrier (requires sandbox tool)", async () => {
   const f = fixture();
   const child = spawn(process.execPath, ["-e", writer, sqlite, f.file], { stdio: ["pipe", "pipe", "pipe"], env: { HOME: f.source, PATH: "", TMPDIR: f.source } });
   const exit = once(child, "exit");
@@ -51,13 +52,13 @@ it.skipIf(!hasBarrierTool)("backs up committed WAL rows through the OS barrier (
 });
 
 // Allowing writes outside OUTPUT must make these real sandbox operations succeed.
-it.skipIf(!hasBarrierTool)("denies source writes and writable mappings (requires sandbox tool)", async () => {
+async function verifySandboxOperations(platform: "darwin" | "linux") {
   const f = fixture();
   const files = [f.file, `${f.file}.rename`, `${f.file}.truncate`];
   for (const file of files) writeFileSync(file, "0123456789");
   writeFileSync(`${f.file}.private`, "private fixture");
   const before = snapshot(f.source);
-  const python = realpathSync(process.platform === "linux" ? "/usr/bin/python3" : "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python");
+  const python = realpathSync(platform === "linux" ? "/usr/bin/python3" : "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python");
   const script = `import os, sys, json, mmap
 source, rename, truncate, output = sys.argv[1:]
 def denied(fn):
@@ -85,8 +86,8 @@ private = source + '.private'
 reads = [denied(lambda: os.stat(private)), denied(lambda: open(private, 'rb').read())]
 print(json.dumps([checks, [denied(symlink_write), denied(hardlink_write)], reads]))`;
   const { params, profile } = backupSandboxPolicy(python, "/Library/Developer/CommandLineTools", f.scratch, files);
-  const command = process.platform === "linux" ? "/usr/bin/bwrap" : "/usr/bin/sandbox-exec";
-  const args = process.platform === "linux"
+  const command = platform === "linux" ? "/usr/bin/bwrap" : "/usr/bin/sandbox-exec";
+  const args = platform === "linux"
     ? ["--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--bind", f.scratch, f.scratch, "--", python, "-S", "-c", script, ...files, f.scratch]
     : [...params, "-p", profile, python, "-S", "-c", script, ...files, f.scratch];
   const child = spawn(command, args, {
@@ -96,19 +97,33 @@ print(json.dumps([checks, [denied(symlink_write), denied(hardlink_write)], reads
   child.stdout.on("data", chunk => { stdout += chunk; }); child.stderr.on("data", chunk => { stderr += chunk; });
   const [code] = await once(child, "close");
   expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
-  expect(JSON.parse(stdout)).toEqual([[true, true, true, true], [true, true], process.platform === "linux" ? [false, false] : [true, true]]);
+  expect(JSON.parse(stdout)).toEqual([[true, true, true, true], [true, true], platform === "linux" ? [false, false] : [true, true]]);
   expect(readFileSync(f.file, "utf8")).toBe("0123456789");
   expect(readFileSync(join(f.scratch, "allowed"), "utf8")).toBe("ok");
   expect(snapshot(f.source)).toEqual(before);
-});
+}
+it.skipIf(!hasDarwinBarrier)("Darwin sandbox denies source writes and writable mappings", () => verifySandboxOperations("darwin"));
+it.skipIf(!hasLinuxBarrier)("standalone Linux sandbox denies source writes and writable mappings", () => verifySandboxOperations("linux"));
 
-it.skipIf(!hasBarrierTool)("backs up idle WAL through the real barrier (requires sandbox tool)", async () => {
+it.skipIf(!hasDarwinBarrier)("backs up idle WAL through the real barrier (requires sandbox tool)", async () => {
   const f = fixture(), db = new Database(f.file);
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id); INSERT INTO items VALUES (42)"); db.close();
   const before = snapshot(f.source), copies = await backupStores([f.file], f.scratch, createBackupGuard(process.platform));
   const copy = new Database(copies.get(f.file)!, { readonly: true });
   try { expect(copy.prepare("SELECT id FROM items").all()).toEqual([{ id: 42 }]); } finally { copy.close(); }
   expect(snapshot(f.source)).toEqual(before);
+});
+
+it("refuses production backups on Linux without publishing", async () => {
+  const f = fixture(), db = new Database(f.file); db.close();
+  const before = snapshot(f.source);
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...descriptor, value: "linux" });
+  try {
+    await expect(backupStores([f.file], f.scratch, createBackupGuard("linux"))).rejects.toThrow("guard-unavailable");
+  } finally { Object.defineProperty(process, "platform", descriptor); }
+  expect(snapshot(f.source)).toEqual(before);
+  expect(readdirSync(f.scratch)).toEqual([]);
 });
 
 it("holds an unsupported platform and a writable alias without publishing", async () => {
@@ -130,7 +145,7 @@ it.skipIf(process.platform !== "darwin")("holds if the policy tool cannot start,
   expect(snapshot(f.source)).toEqual(before); expect(readdirSync(f.scratch)).toEqual([]);
 });
 
-it.skipIf(!hasBarrierTool)("reaps an interrupted backup without publication (requires sandbox tool)", async () => {
+it.skipIf(!hasDarwinBarrier)("reaps an interrupted backup without publication (requires sandbox tool)", async () => {
   const f = fixture(), db = new Database(f.file); db.close(); const before = snapshot(f.source);
   vi.useFakeTimers(); onTestFinished(() => { vi.useRealTimers(); });
   const pending = backupStores([f.file], f.scratch, createBackupGuard(process.platform), { budgetMs: 1 });

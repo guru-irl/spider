@@ -112,6 +112,24 @@ it.each(["ExecStartPre=/bin/false", 'Environment="SPIDER_GLOBAL_ROOT=/other"'])(
   expect(f.effects).toHaveLength(0);
 });
 
+it.each([
+  'Environment="PATH=/bin" "NODE_OPTIONS=--require=/evil"',
+  'Environment="PATH=/bin" LD_PRELOAD=/evil',
+  'Environment="PATH=/bin with spaces" "NODE_OPTIONS=--require=/evil"',
+])("rejects extra environment assignments in %s", async extra => {
+  const f = fixture("linux");
+  writeFileSync(f.files[0], readFileSync(f.files[0], "utf8").replace("[Service]\n", `[Service]\n${extra}\n`));
+  await expect(f.api.observeJobs(f.root)).rejects.toThrow("job-unverified");
+  expect(f.effects).toHaveLength(0);
+});
+
+it("accepts multiple allowlisted environment assignments with quoted spaces", async () => {
+  const f = fixture("linux");
+  const extra = 'Environment="PATH=/bin with spaces" "HC_SESSION=session with spaces"';
+  writeFileSync(f.files[0], readFileSync(f.files[0], "utf8").replace("[Service]\n", `[Service]\n${extra}\n`));
+  await expect(f.api.observeJobs(f.root)).resolves.toHaveLength(2);
+});
+
 it("does not report drain while an idle launchd restarter is still loaded", async () => {
   const f = fixture("darwin"), jobs = await f.api.observeJobs(f.root);
   f.keepLoaded();

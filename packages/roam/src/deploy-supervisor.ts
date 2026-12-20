@@ -1,3 +1,4 @@
+import {parseActionSpec} from "./deploy-ledger-grant";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -240,8 +241,8 @@ function verifySpec(site:Site,q:Request,inputs:RestartInputs,ports:RestartPorts)
       inputs.census.from.run !== q.run || q.input.name !== 'spec.json' || q.input.sha256 !== q.specSha256) throw Error('restart-input-invalid');
   const bytes = privateBytes(artifactPath(site,q.run,q.action,'in','spec.json'),1048576);
   if (bytes.length !== q.input.bytes || createHash('sha256').update(bytes).digest('hex') !== q.specSha256) throw Error('restart-input-invalid');
-  const spec = strictFleetJson(bytes) as {version?:unknown;run?:unknown;hub?:unknown;machines?:unknown;homes?:unknown;settings?:Record<string,unknown>;build?:unknown};
-  if (!spec || spec.version !== 2 || spec.run !== q.run || !Array.isArray(spec.machines) || !spec.machines.includes(site.machine) ||
+  const spec = parseActionSpec(bytes,q);
+  if (spec.run !== q.run || !Array.isArray(spec.machines) || !spec.machines.includes(site.machine) ||
       (spec.hub === site.machine) !== (site.role === 'hub') || !Array.isArray(spec.homes) || !spec.settings ||
       spec.settings[site.machine] !== inputs.settingsSha256 || !Array.isArray(spec.build) || spec.build.length !== 2 ||
       typeof spec.build[0] !== 'string' || typeof spec.build[1] !== 'string') throw Error('restart-input-invalid');

@@ -1,3 +1,4 @@
+import {parseActionSpec,pendingChild,requireChildIntent} from "./deploy-ledger-grant";
 import {createHash,randomUUID} from "node:crypto";
 import {spawn} from "node:child_process";
 import {open} from "node:fs/promises";
@@ -10,7 +11,7 @@ import {permitsContinuation,type ContinuationVerdict,type ContinuationVerifier} 
 import {readAdmission} from "./deploy-admission";
 import {isArtifact,jobArgv,type Check,artifactPath,canonicalJson,encodeRequest,parseRequest,encodeReceipt,parseReceipt,strictFleetJson,jobExit,type WireReceipt,type JobState} from "./deploy-wire";
 import {privateBytes,privateDirectory,publishEvidence,pinReadback,pendingReadback,captureReadback} from "./fleet-observe";
-import {verifyReceipt,effectDigest,type Receipt} from "./fleet-evidence";
+import {verifyReceipt,effectDigest,expectedEffect,type Receipt} from "./fleet-evidence";
 import type {DeployRoute} from "./deploy-route";
 import type {Site,Stage,VerifyStage,Request,Artifact,Provider} from "./deploy-wire";
 import {workerFor,type FleetRun,type FleetEvent} from "./fleet-record";
@@ -102,8 +103,9 @@ export async function resolveContinuation(site:Site,q:Request,verify?:Continuati
 function instruction(site:Site,q:Request) {
   if (site.machine !== q.target || q.input.name !== "spec.json" || q.specSha256 !== q.input.sha256 ||
       !privateBytes(path(site,q,"request.json"),65536).equals(encodeRequest(q))) throw Error("invalid-input");
-  const spec = strictFleetJson(checked(artifactPath(site,q.run,q.action,"in",q.input.name),q.input)) as FleetRun["spec"];
-  if (spec.version !== 2 || spec.run !== q.run || !spec.machines.includes(q.target) || workerFor({spec},q.target) !== q.workerSha256 ||
+  const spec = parseActionSpec(checked(artifactPath(site,q.run,q.action,"in",q.input.name),q.input),q);
+  if (q.parent!==q.run) requireChildIntent(q);
+  if (spec.run !== q.run || !spec.machines.includes(q.target) || workerFor({spec},q.target) !== q.workerSha256 ||
       (spec.hub === q.target) !== (site.role === "hub")) throw Error("invalid-input");
 }
 async function fence(site:Site,q:Request,verdict?:ContinuationVerdict) {
@@ -205,15 +207,20 @@ async function captureArtifacts(dir:string,route:DeployRoute|null,site:Site,q:Re
   if (!privateBytes(receiptFile,65536).equals(envelope)) throw Error("evidence-conflict");
   return captured;
 }
-function checkGrant(run:FleetRun,q:Request,ctx:SettleContext) {
-  const entry = run.targets.find(t=>t.target === q.target)?.history.at(-1);
-  if (!entry || entry.result && entry.result.kind !== "observe" || entry.intent.action !== q.action || entry.intent.step !== q.step ||
-      entry.intent.session !== q.session || entry.revision !== q.revision || entry.ordinal !== q.ordinal || entry.intentAt !== q.intentAt ||
-      (entry.inputsSha256 ?? null) !== q.inputsSha256 || entry.nonce !== q.nonce || q.role !== "act" || q.parent !== run.spec.run || q.run !== run.spec.run || q.specSha256 !== run.specSha256 ||
+function checkGrant(run:FleetRun,q:Request,ctx:SettleContext,child:true):ReturnType<typeof pendingChild>;
+function checkGrant(run:FleetRun,q:Request,ctx:SettleContext,child?:false):import('./fleet-record').Entry;
+function checkGrant(run:FleetRun,q:Request,ctx:SettleContext,child=false) {
+  if (q.role !== "act" || q.run !== run.spec.run || q.specSha256 !== run.specSha256 ||
       q.workerSha256 !== workerFor(run,q.target) || q.input.name !== "spec.json" || q.input.sha256 !== run.specSha256 || q.input.bytes !== json(run.spec).length ||
       ctx.site.machine !== q.target || (ctx.site.role === "hub") !== (q.target === run.spec.hub) || ctx.stage.workerSha256 !== q.workerSha256 ||
       ctx.stage.archiveSha256 !== run.spec.archiveSha256 || ctx.stage.manifest.artifact.sha256 !== q.workerSha256 || ctx.stage.manifest.artifact.name !== "tree.json" ||
       canonicalJson(ctx.stage.manifest.from) !== canonicalJson(run.spec.bootstrap[q.target]) || !checked(join(run.directory,"spec.json"),q.input).equals(json(run.spec))) throw Error("invalid-input");
+  if (child) return pendingChild(run,q);
+  if (q.parent !== run.spec.run) throw Error('invalid-input');
+  const entry = run.targets.find(t=>t.target === q.target)?.history.at(-1);
+  if (!entry || entry.result && entry.result.kind !== "observe" || entry.intent.action !== q.action || entry.intent.step !== q.step ||
+      entry.intent.session !== q.session || entry.revision !== q.revision || entry.ordinal !== q.ordinal || entry.intentAt !== q.intentAt ||
+      (entry.inputsSha256 ?? null) !== q.inputsSha256 || entry.nonce !== q.nonce) throw Error('invalid-input');
   return entry;
 }
 
@@ -267,7 +274,8 @@ export async function settle(run:FleetRun,q:Request,route:DeployRoute|null,ctx:S
     if (!lstatSync(file,{throwIfNoEntry:false})) save(file,receipt);
     if (!privateBytes(file,65536).equals(json(receipt))) throw Error("receipt-invalid");
     save(join(inbox,`${nonce}.proof`),{claim:digest,read:hash(encodeReceipt(reply)),capture:hash(bytes),effect:claim.effectSha256,observation:observation.digest});
-    return verifyReceipt(run,{target:q.target,action:q.action,reference},observation);
+    const jobsBefore=run.spec.version===3 && q.step==='pause'?expectedEffect(run.directory,q).jobs:undefined;
+    return verifyReceipt(run,{target:q.target,action:q.action,reference},observation,jobsBefore);
   } catch (e) {
     if (e instanceof Error && ["receipt-invalid","evidence-conflict"].includes(e.message)) return {...entry.intent,kind:"hold",reason:"evidence-conflict"};
     return pending;
@@ -466,4 +474,69 @@ export async function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext):P
     }});
     return event.kind === "observe" && !waiting ? {...intent,kind:"hold",reason:"observation-missing"} : event;
   } catch { return invalid; }
+}
+
+/** A child is not a phase receipt. Keep its act and independent readback under the child action. */
+export async function settleMigrationChild(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext):Promise<Extract<import('./fleet-migration').MigrationEvent,{kind:'result'}>> {
+  q=parseRequest(encodeRequest(q));
+  checkGrant(run,q,ctx,true);
+  const {site}=ctx, jobs=route??ctx.local;
+  const unknown={kind:'result',action:q.action,outcome:'unknown',pin:null,observation:null} as const;
+  if (!jobs || (route===null)!==(site.role==='hub')) return unknown;
+  const act=await jobs.readReceipt(site,q,'act');
+  if (act.state!=='receipt') return unknown;
+  if (lstatSync(join(run.directory,`${q.action}.revoked`),{throwIfNoEntry:false}) ||
+      !privateBytes(join(run.directory,'outbox',`${q.action}.json`),65536).equals(encodeRequest(q))) throw Error('evidence-conflict');
+  const claim=bound(q,act.receipt);
+  if (claim.outcome!=='success' || !claim.effectSha256) return unknown;
+  const artifacts=await captureArtifacts(run.directory,route,site,q,claim);
+  const bytes=artifacts.get('claim.json')!;
+  if (hash(bytes)!==claim.effectSha256) throw Error('evidence-conflict');
+  const prior=pendingReadback(run.directory,q), nonce=prior??await pinReadback(run.directory,q);
+  const read:Request={...q,role:'observe',nonce};
+  if (!prior) await jobs.startJob(site,read,ctx.stage,ctx.verify);
+  const response=await jobs.readReceipt(site,read,slot(read));
+  if (response.state!=='receipt') return unknown;
+  const reply=bound(read,response.receipt);
+  if (reply.outcome!=='success' || reply.boot!==claim.boot || reply.effectSha256!==claim.effectSha256) throw Error('evidence-conflict');
+  const observed=await captureArtifacts(run.directory,route,site,read,reply);
+  const capture=strictFleetJson(observed.get('observation.json')!) as {request:Request;boot:string;facts:Record<string,unknown>};
+  const facts=capture.facts;
+  if (pendingReadback(run.directory,q)!==nonce || !encodeRequest(capture.request).equals(encodeRequest(read)) || capture.boot!==claim.boot || facts.run!==q.run ||
+      facts.step!==q.step || facts.revision!==q.revision || effectDigest({...facts,specSha256:q.specSha256})!==claim.effectSha256)
+    throw Error('evidence-conflict');
+  const from={run:q.run,action:q.action};
+  const outputs=claim.artifacts.filter(a=>a.name!=='claim.json');
+  if (outputs.length!==1 || outputs[0].sha256!==facts.outputSha256 || facts.verb!==q.verb || facts.parent!==q.parent ||
+      facts.inputsSha256!==q.inputsSha256 || facts.ordinal!==q.ordinal) throw Error('evidence-conflict');
+  const ref={from:{...from,slot:'act'},artifact:outputs[0]};
+  const observation={from:{...from,slot:slot(read)},artifact:reply.artifacts.find(a=>a.name==='observation.json')!};
+  return {kind:'result',action:q.action,outcome:'success',pin:{machine:q.target,ref},observation};
+}
+
+/** The journal references the domain output. A08 also requires a stable claim about that output. */
+export function childProvider(p:Provider):Provider {
+  function facts(q:Request,outputSha256:string) {
+    if (q.parent===q.run || (q.step!=='prepare' && q.step!=='convert') || !/^[0-9a-f]{64}$/.test(outputSha256))
+      throw Error('invalid-input');
+    return {run:q.run,parent:q.parent,step:q.step,verb:q.verb,revision:q.revision,ordinal:q.ordinal,inputsSha256:q.inputsSha256,outputSha256};
+  }
+  return {
+    async act(site,q){
+      if (q.role!=='act' || q.parent===q.run || (q.step!=='prepare' && q.step!=='convert')) throw Error('invalid-input');
+      const output=await p.act(site,q);
+      if (!isArtifact(output) || output.name==='claim.json') throw Error('evidence-conflict');
+      checked(path(site,q,output.name),output);
+      const data=Buffer.from(canonicalJson({...facts(q,output.sha256),specSha256:q.specSha256})+'\n');
+      publishEvidence(path(site,q,'claim.json'),data);
+      return {name:'claim.json',bytes:data.length,sha256:hash(data),artifacts:[output]};
+    },
+    async observe(site,q,nonce){
+      const sample=await p.observe(site,q,nonce);
+      const actual=sample.facts.outputSha256;
+      if (typeof actual!=='string') throw Error('child-readback-missing');
+      const body=facts(q,actual);
+      return {...sample,facts:body,digest:effectDigest({...body,specSha256:q.specSha256})};
+    },
+  };
 }

@@ -61,6 +61,8 @@ type Evidence = Permit | { kind: 'live'; binding: Digest; reading: Reading } |
 
 // Only trusted local bindings can supply effects. No capability or callback comes from the wire.
 type Bound = {
+  /** Successful earlier stops, authenticated by the current journal. */
+  stopped: readonly string[];
   proof: Ref; roster: Roster; route: PinnedCoreRoute; inventory: Inventory; io: WriterIO; legacyRequest: Request;
   owners: ReadonlyMap<string, { terminalPid: number; terminalBirth: string; executable: string }>;
   close(): Promise<Fence>;
@@ -115,10 +117,12 @@ export async function checkStopSet(d: StopDriver, permits: readonly Pin[]): Prom
       requireProof(from.run === run && from.slot === 'act' && digest(from.action) &&
         artifact.name === 'ledger-permit.json' && digest(artifact.sha256) && integer(artifact.bytes) && artifact.bytes > 0);
     }
-    await Promise.all(permits.map(async pin => {
+    const refreshed = await Promise.allSettled(permits.map(async pin => {
       const expected = hash(pin);
       requireProof(hash(await authority.refresh(pin)) === expected);
     }));
+    const failed = refreshed.find(row => row.status === 'rejected');
+    if (failed) throw failed.reason;
     await d.check();
   } catch (error) {
     await authority.revoke();
@@ -232,7 +236,7 @@ function readPermit(site: Site, ref: Ref | undefined, at: At): Permit {
 
 async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop', nonce?: string) {
   const local = p.local;
-  requireProof(local && q.target === site.machine && q.session === undefined && q.verb === step && q.step === step &&
+  requireProof(local && q.target === site.machine && (step === 'stop' || q.session === undefined) && q.verb === step && q.step === step &&
     q.role === (nonce === undefined ? 'act' : 'observe') && (nonce === undefined || q.nonce === nonce));
   const inputs = p.readInputs(site, q, local.parsePauseInputs);
   const { pauseAction, external, proof } = inputs;
@@ -253,11 +257,16 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
   const binding = hash({ run: q.run, machine: site.machine, spec: q.specSha256, worker: q.workerSha256, inputs,
     inventory: b.inventory.digest, route: b.route, shimAction: legacy.action });
   const at = { run: q.run, action: q.action, slot: nonce === undefined ? 'act' : `observe-${nonce.replaceAll('-', '')}` };
+  let latest: {evidence:Evidence;artifact:Artifact}|undefined;
+  let sampledGeneration:number|undefined;
+  let jobs:StrictSnapshot['jobs']|undefined;
   function publish(name: string, data: Evidence): Artifact {
     const bytes = Buffer.from(canonicalJson(data));
     requireProof(bytes.length <= 1024 * 1024);
     publishEvidence(artifactPath(site, at.run, at.action, at.slot, name), bytes);
-    return { name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+    const artifact={ name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+    latest={artifact,evidence:data};
+    return artifact;
   }
   const guard = async (fence: Fence, shim: Ref) => {
     requireProof(same(await b.guard(shim), fence));
@@ -272,6 +281,8 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     used.add(checkAt.slot);
     const snapshot = await p.snapshot(site, roster.sessions, b.inventory, b.io);
     const reading = readOwners(snapshot, b, stopped, fence, io.now());
+    sampledGeneration=fence.generation;
+    jobs=structuredClone(snapshot.jobs);
     requireMigrationRestarters(await p.check(site, external, journal, b.route, checkAt));
     await guard(fence, shim);
     return reading;
@@ -325,8 +336,18 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     const artifact = publish('ledger-cold.json', { kind: 'cold', binding, reading, census, restarters });
     return { artifact, fence };
   };
+  const previous = new Set(b.stopped);
+  requireProof(Array.isArray(b.stopped) && previous.size === b.stopped.length &&
+    b.stopped.every(id => roster.sessions.some(row => row.home.sessionId === id)));
+  const selected = roster.sessions.filter(row => row.home.sessionId === q.session);
+  if (step === 'stop') requireProof(roster.sessions.length ? selected.length === 1 && !previous.has(q.session!) : !q.session);
+  const after = async (stopped: ReadonlySet<string>) => {
+    if (stopped.size === roster.sessions.length) return cold();
+    const { fence, reading } = await refresh(stopped);
+    return { fence, artifact: publish('ledger-live.json', { kind: 'live', binding, reading }) };
+  };
   const halt = async () => {
-    const stopped = new Set<string>();
+    const stopped = new Set(previous);
     let active: Session | undefined;
     const verify = async (row: Session) => {
       await b.cohort();
@@ -337,16 +358,16 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     };
     await b.cohort();
     await refresh(stopped);
-    await b.drain(site, roster, {
+    await b.drain(site, { ...roster, sessions: selected }, {
       now: () => io.now(), wait: ms => io.wait(ms), tree: pid => io.tree(pid),
       probe: (pid, started) => io.probe(pid, started), released: row => io.released(row),
       async permit(row, exited) {
-        requireProof(exited.size === stopped.size && [...exited].every(id => stopped.has(id)));
+        requireProof(same(row, selected[0]) && exited.size + previous.size === stopped.size && [...exited].every(id => id === q.session && stopped.has(id)));
         await refresh(stopped);
-        await io.permit(row, exited);
+        await io.permit(row, stopped);
       },
       async intent(row, work) {
-        requireProof(!active && !stopped.has(row.home.sessionId) && roster.sessions.some(item => same(item, row)));
+        requireProof(!active && !stopped.has(row.home.sessionId) && same(selected[0], row));
         await verify(row);
         await io.intent(row, async () => {
           active = row;
@@ -368,21 +389,52 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         await io.signal(pid, 'SIGTERM');
       },
     });
-    requireProof(stopped.size === roster.sessions.length);
-    return (await cold()).artifact;
+    requireProof(stopped.size === previous.size + selected.length);
+    return (await after(stopped)).artifact;
   };
   const live = async () => {
-    const { fence, reading } = await refresh(new Set());
+    const { fence, reading } = await refresh(previous);
     return { fence, artifact: publish('ledger-live.json', { kind: 'live', binding, reading }) };
   };
   const observe = async (job: string) => {
-    const { fence, artifact } = await (step === 'stop' ? cold() : live());
-    const facts = { run: q.run, step, revision: q.revision, generation: fence.generation, quiet: step === 'stop',
+    const { fence, artifact } = await (step === 'stop' ? after(new Set([...previous, ...selected.map(row => row.home.sessionId)])) : live());
+    const facts = { run: q.run, step, revision: q.revision, generation: fence.generation, quiet: artifact.name === 'ledger-cold.json',
       filesSha256: artifact.sha256, workerSha256: q.workerSha256, rosterSha256: inputs.roster.artifact.sha256 };
     return { target: site.machine, action: q.action, job, at: io.now(), facts,
       digest: createHash('sha256').update(canonicalJson(facts) + '\n').digest('hex') };
   };
-  return { issue, halt, observe };
+  async function renew(pin:Pin):Promise<Pin> {
+    const ref=await b.permit();
+    requireProof(ref && same(ref,pin.ref) && pin.machine===site.machine);
+    const {fence,shim}=await refresh(previous);
+    if (previous.size===roster.sessions.length) {
+      const fresh=await b.readback(at);
+      requireProof(fresh.run===at.run && fresh.action===at.action && /^observe-[a-f0-9]{32}$/.test(fresh.slot) && !used.has(fresh.slot));
+      const result=await p.cold(site,fresh);
+      requireMigrationQuiet(result.census);
+      requireMigrationRestarters(result.restarters);
+      await guard(fence,shim);
+    }
+    const actual=readPermit(site,ref,{run:q.run,action:pauseAction,slot:'act'});
+    requireProof(actual.binding===binding && same(actual.fence,fence));
+    return {machine:site.machine,ref};
+  }
+  function receipt(settingsSha256:string) {
+    const generation=sampledGeneration;
+    requireProof(integer(generation) && latest && jobs && digest(settingsSha256));
+    const {artifact,evidence}=latest, artifacts=[artifact];
+    const common={run:q.run,step,revision:q.revision,specSha256:q.specSha256,settingsSha256,generation};
+    if (step==='pause') {
+      if (evidence.kind==='permit') artifacts.push(evidence.journal.artifact);
+      return {facts:{...common,jobs},artifacts};
+    }
+    requireProof(evidence.kind!=='permit');
+    if (evidence.kind==='cold') artifacts.push(evidence.census.writers);
+    const live=new Set(evidence.reading.owners.map(o=>o.session));
+    const homes=roster.sessions.map(({home})=>live.has(home.sessionId)?home:{...home,owner:null});
+    return {facts:{...common,quiet:evidence.kind==='cold',homes,censusAt:evidence.reading.at},artifacts};
+  }
+  return { issue, halt, observe, renew, receipt };
 }
 
 export function migrationPause(p: FencePorts): { pause: Provider; stop: Provider } {
@@ -403,4 +455,37 @@ export function migrationPause(p: FencePorts): { pause: Provider; stop: Provider
     };
   }
   return { pause: provider('pause'), stop: provider('stop') };
+}
+
+export async function refreshStopPermit(p:FencePorts,site:Site,pause:Request,pin:Pin):Promise<Pin> {
+  requireProof(pause.role==='act' && pin.ref.from.action===pause.action);
+  return (await open(p,site,pause,'pause')).renew(pin);
+}
+
+/** Separate immutable phase facts from the fresh evidence artifacts in each slot. */
+export function journalFenceProviders(p:FencePorts,settings:string):ReturnType<typeof migrationPause> {
+  function provider(step:'pause'|'stop'):Provider {
+    return {
+      async act(site,q){
+        try {
+          const action=await open(p,site,q,step);
+          if (step==='pause') await action.issue(); else await action.halt();
+          const {facts,artifacts}=action.receipt(settings);
+          const {censusAt,...stable}:Record<string,unknown>=facts;
+          const bytes=Buffer.from(canonicalJson(stable)+'\n');
+          publishEvidence(artifactPath(site,q.run,q.action,'act','claim.json'),bytes);
+          return {name:'claim.json',bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),artifacts};
+        } catch(error){await p.local?.revoke();throw error;}
+      },
+      async observe(site,q,nonce){
+        try {
+          const action=await open(p,site,q,step,nonce);
+          const result=await action.observe(nonce);
+          const {facts,artifacts}=action.receipt(settings);
+          return {...result,facts,artifacts,digest:createHash('sha256').update(canonicalJson(facts)+'\n').digest('hex')};
+        } catch(error){await p.local?.revoke();throw error;}
+      },
+    };
+  }
+  return {pause:provider('pause'),stop:provider('stop')};
 }

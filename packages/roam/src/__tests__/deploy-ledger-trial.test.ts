@@ -7,6 +7,11 @@ import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { workerPins } from '../fleet-record';
 import { canonicalJson, type Artifact, type Session } from '../deploy-wire';
 import { readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
+import { trialJournal } from './deploy-ledger-journal-fixture';
+import type { TrialPolicyIO } from '../deploy-ledger-policy';
+import { productionJournalBindings } from '../deploy-ledger-production';
+import { replayMigration, type MigrationSpec, type MigrationPorts } from '../fleet-migration';
+import { attestTrialRoot } from '../deploy-ledger-restore';
 import { bindTrialRestore } from '../deploy-ledger-journal-bindings';
 import type { Approval } from '../deploy-release';
 import type { Context, ScopeDocument } from '../deploy-cut-approval';
@@ -142,7 +147,7 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
     apply:{cut:apply,scope:requested,context:requestedContext,archive:next.archiveSha256},
   });
   const checkTrial = (requestedCut = apply, requestedApproval = next) => requireTrial(root,requestedApproval,requestedCut,scopeBindings);
-  return {driver,root,restore,file,select,apply,requested,requestedContext,next,approval,normal,launched,stopped,fault,effects,delivered,ports,checkTrial,scopeBindings,plan,roster};
+  return {driver,root,restore,file,at,records,pin,select,apply,requested,requestedContext,next,approval,normal,launched,stopped,fault,effects,delivered,ports,checkTrial,scopeBindings,plan,roster};
 }
 
 test('journal restoration certifies each missing site after the verified trial receipt',async()=>{
@@ -301,4 +306,99 @@ test('an approval cannot claim a different core from the pinned scope',async()=>
   f.driver.cut.approval = digest(f.approval);
   await expect(f.restore()).rejects.toThrow();
   expect(f.launched.size).toBe(0);
+});
+
+test('site attestation requires an independent final readback and binds the local restore root',async()=>{
+  const f=fixture(), receipt=await f.restore(), machine=f.driver.sites[2], action=hash('restore:'+machine);
+  const {run}=f.driver.run.spec;
+  const site={root:f.root,agentDir:f.root,runDir:join(f.root,'roam/deploy/runs'),machine,role:'box' as const};
+  const data=readFileSync(f.file);
+  const final=JSON.parse(data.toString()).restored[2].observation as Pin;
+  const read=()=>f.driver.read(machine,final.ref);
+  const args={site,action,receipt,data,run,specSha256:f.driver.run.specSha256,cut:f.driver.cut,generation:2,expiresAt:2000};
+  await expect(attestTrialRoot(args,async()=>null)).rejects.toThrow('trial-attestation-missing');
+  const first=await attestTrialRoot(args,read), second=await attestTrialRoot(args,read);
+  expect(first.pin.ref.from).toEqual({action,run,slot:'act'});
+  expect(second.pin).toEqual(first.pin);
+  expect(second.observation.from.slot).not.toEqual(first.observation.from.slot);
+  await expect(attestTrialRoot(args,async()=>Buffer.from('{}'))).rejects.toThrow();
+});
+
+test('eight-site journal replays stops, settlement, backup and lost restore replies before completion',async()=>{
+  const f=fixture(), {sites,cut}=f.driver, {spec:initial,directory}=f.driver.run;
+  const spec:MigrationSpec={...initial,version:3,cut,cutPin:{attempt:cut.attempt,sha256:digest(cut),bytes:bytes(cut).length},
+    generations:Object.fromEntries(sites.map(m=>[m,2]))};
+  const base:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>digest({parent,machine,verb,inputSha256,ordinal}),
+    verify:()=>true,beforeIntent:async()=>false};
+  const s=trialJournal(spec,base),{log}=s;
+  const replay=()=>replayMigration(structuredClone(log),spec,base,directory);
+  const policyIO:TrialPolicyIO={
+    async current(state){return {revision:state.revision,specSha256:state.specSha256,revoked:state.events.some(e=>e.kind==='revoke-permits')};},
+    async now(){return 1000+log.revision;},async refresh(_state,pin){return structuredClone(pin);},
+    async revoke(){throw Error('unexpected revoke');},async revokeJournal(){throw Error('unexpected revoke');},
+  };
+  s.stop();
+  const parent=s.begin('prepare');
+  for (const verb of ['db:settle','db:inventory','db:backup-a'] as const) for (const m of sites) s.child(parent,m,verb);
+  s.child(parent,spec.hub,'pin:backup-a');s.child(parent,spec.hub,'db:sync');
+  for (const sample of [0,1]) for (const m of sites) s.child(parent,m,'db:streams',sample);
+  for (const m of sites) s.child(parent,m,'db:inventory',1);
+  for (const m of sites) s.child(parent,m,'db:backup-b');
+  s.child(parent,spec.hub,'pin:backup-b');
+  for (const m of sites) s.child(parent,m,'db:collect');
+  const plan=s.proof('plan',spec.hub,s.child(parent,spec.hub,'db:plan'));
+  const planBytes=await f.driver.read(spec.hub,f.plan.ref);
+  plan.ref.artifact=f.plan.ref.artifact;
+  const planResult=log.journal.at(-2)!.event;
+  if (planResult.kind!=='result' || !planResult.pin) throw Error('plan fixture');
+  planResult.pin=plan; f.plan.ref=plan.ref;f.records.set(canonicalJson(plan),planBytes);
+  s.add({kind:'finish',action:parent,pin:plan});s.add({kind:'revoke-permits'});
+  for (const m of sites) {const action=s.begin('restore',m);if (m===spec.hub) f.at.action=action;}
+  const site=(machine:string)=>({machine,role:machine===spec.hub?'hub' as const:'box' as const,root:f.root,agentDir:f.root,runDir:join(f.root,'roam/deploy/runs')});
+  const {restore,ports:policy}=productionJournalBindings(base,policyIO,{
+    driver:async state=>({...f.driver,run:{...state,outcome:'active' as const},cold:async()=>{throw Error();},inputs:async()=>{throw Error();},
+      hubAct:async()=>{throw Error();},observe:async()=>{throw Error();}}),
+    roster:async()=>f.roster,
+    async settle(){return {pending:0,launchesRevoked:true,syncRevoked:true};},
+    async dispatch(_state,root,op){
+      const m=root.intent.target;
+      switch(op.step){
+        case 'resume':return f.ports.restore(m);
+        case 'restart':return f.ports.restart(m,op.row);
+        case 'verify':return f.ports.verify(m,op.launches);
+        case 'finish':await f.ports.normal(m,op.proof);return op.proof;
+      }
+    },
+    async attest(st,root,receipt){
+      const m=root.intent.target;
+      return attestTrialRoot({site:site(m),action:root.intent.action,receipt,data:readFileSync(join(directory,f.at.action,'act','trial.json')),
+        run:spec.run,specSha256:st.specSha256,cut,generation:2,expiresAt:2000},pin=>f.driver.read(m,pin.ref));
+    },
+    async read(m,ref){return ref.artifact.name==='trial.json' || ref.artifact.name.startsWith('restored')?readFileSync(join(directory,ref.from.action,ref.from.slot,ref.artifact.name)):f.driver.read(m,ref);},
+  });
+  const rows=log.journal.splice(0);log.revision=0;
+  for (const row of rows) {
+    const e=row.event;
+    if (e.kind==='intent' || e.kind==='child' || e.kind==='begin') {
+      const state=replay();
+      expect(await policy.beforeIntent(state,e,state.lastAt),`intent ${log.revision}`).toBe(true);
+    }
+    log.journal.push(row);log.revision++;
+    if (e.kind==='intent' || e.kind==='child' || e.kind==='begin') {
+      const recovered=replay();
+      expect(recovered.revision).toBe(log.revision);
+      if (e.kind==='child') expect(recovered.children.at(-1)?.result).toBeNull();
+    }
+  }
+  for (const lost of ['arm3','launch2','finish5','open6','normal7']) {
+    f.fault.after=lost;
+    await expect(restore(replay(),plan,f.at.action)).rejects.toThrow('lost reply');
+  }
+  const proofs=await restore(replay(),plan,f.at.action);
+  expect(proofs).toHaveLength(8);
+  for (const proof of proofs) s.add(proof);
+  for (const proof of proofs) s.add({kind:'finish',action:proof.pin.ref.from.action,pin:proof.pin});
+  s.add({kind:'close',outcome:'trial-complete'});
+  expect(replay().outcome).toBe('trial-complete');
+  expect(f.effects.filter(e=>e.startsWith('launch'))).toEqual([1,2,3,4,5,6,7,0].map(i=>`launch${i}`));
 });

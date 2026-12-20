@@ -1,3 +1,4 @@
+import { childProvider } from './deploy-action';
 import { canonicalJson } from './deploy-wire';
 import type { Driver, Migration } from './deploy-driver';
 import type { DbVerb, Provider } from './deploy-wire';
@@ -66,8 +67,14 @@ export function bindTrialPolicy(base:Omit<MigrationPorts,'beforeIntent'>,p:Trial
       const view=trialView(state), trial=replayTrial(view.trial.cut,view.trial.events);
       if (event.kind==='intent' && event.step==='stop') {
         if (!event.session) return false;
-        await checkStopSet(await p.stopDriver(state),trial.permits);
-        allowTrialStop(trial,view,at,event.target,event.session);
+        const driver=await p.stopDriver(state);
+        await checkStopSet(driver,trial.permits);
+        try {
+          allowTrialStop(trial,view,at,event.target,event.session);
+          if (await p.authorize(state,event,at)===true) return true;
+        } catch { /* Revoke the entire set before refusing the intent. */ }
+        await driver.stopSet!.revoke();
+        return false;
       }
       if (event.kind==='child') {
         const child=state.planned.find(row=>row.action===event.action);
@@ -124,7 +131,7 @@ export function bindJournalTrial(ports:JournalTrialPorts):Migration {
   const required:readonly DbVerb[]=['db:settle','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'];
   if (!ports || !ports.legacy || required.some(verb=>typeof ports.providers.get(verb)?.act!=='function' || typeof ports.providers.get(verb)?.observe!=='function'))
     throw Error('trial-bindings-unavailable');
-  return {...ports.legacy,id:'ledger-v15',providers:ports.providers,
+  return {...ports.legacy,id:'ledger-v15',providers:new Map(required.map(verb=>[verb,childProvider(ports.providers.get(verb)!)])),
     async prepare(d) {
       if (d.cut.mode!=='trial') throw Error('trial-only');
       const bindings=bindJournalPreparation(d,{...ports.preparation,

@@ -1,3 +1,4 @@
+import {parseActionSpec} from "./deploy-ledger-grant";
 import { effectDigest } from "./fleet-evidence";
 import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statfsSync, statSync } from "node:fs";
@@ -243,8 +244,8 @@ function context(site:Site,q:Request) {
   requireProof(q.target === site.machine && (q.step === "preflight" || q.step === "stage") && q.input.name === "spec.json");
   const bytes = privateBytes(artifactPath(site,q.run,q.action,"in","spec.json"),MB);
   requireProof(hash(bytes) === q.specSha256 && q.input.sha256 === q.specSha256 && bytes.length === q.input.bytes);
-  const spec = strictFleetJson(bytes) as FleetSpec, machine = site.machine;
-  requireProof(spec.version === 2 && spec.run === q.run && workerFor({spec},machine) === q.workerSha256 && (site.role === "hub") === (machine === spec.hub));
+  const spec = parseActionSpec(bytes,q), machine = site.machine;
+  requireProof(spec.run === q.run && workerFor({spec},machine) === q.workerSha256 && (site.role === "hub") === (machine === spec.hub));
   const from = spec.bootstrap[machine];
   requireProof(from.run === q.run && from.slot === "in" && from.action === actionId(q.run,machine,"stage",q.workerSha256,0) && from.action !== q.action);
   const manifest = privateBytes(artifactPath(site,from.run,from.action,from.slot,"tree.json"),4*MB);

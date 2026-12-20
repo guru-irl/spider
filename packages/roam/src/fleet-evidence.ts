@@ -59,9 +59,11 @@ export function verifyReceipt(run: Pick<FleetRun,"directory"|"spec"|"specSha256"
   let worker: string;
   try { worker = workerFor(run,entry.intent.target); } catch { return event("hold","evidence-conflict"); }
   if (receipt.nonce !== entry.nonce || receipt.workerSha256 !== worker || typeof receipt.boot !== "string" || !receipt.boot || receipt.at > checkedAt) return event("hold","receipt-invalid");
+  const migrationStop = run.spec.version===3 && entry.intent.step==='stop';
+  if (migrationStop && (!entry.intent.session || receipt.owner!==null)) return event('hold','receipt-invalid');
   if (!entry.intent.session && receipt.owner !== null) return event("hold", "receipt-invalid");
   if (entry.intent.session && entry.intent.step === "verify" && receipt.owner !== null) return event("hold", "receipt-invalid");
-  if (entry.intent.session && entry.intent.step !== "adoption" && entry.intent.step !== "restart" && entry.intent.step !== "verify") {
+  if (!migrationStop && entry.intent.session && entry.intent.step !== "adoption" && entry.intent.step !== "restart" && entry.intent.step !== "verify") {
     const home = run.spec.homes.find(h => h.machine === entry.intent.target && h.sessionId === entry.intent.session);
     if (!home || !sameOwner(receipt.owner, home.owner)) return event("hold", "receipt-invalid");
   }
@@ -93,7 +95,7 @@ export function verifyReceipt(run: Pick<FleetRun,"directory"|"spec"|"specSha256"
   if (step !== "preflight" && step !== "stage" && facts.generation !== expected.generation) return event("hold","stale");
   if (step === "preflight" && (facts.compatible !== true || facts.rosterSha256 !== run.spec.rosterSha256)) return event("hold","incompatible");
   if (step === "stage" && (facts.archiveSha256 !== run.spec.archiveSha256 || facts.workerSha256 !== worker)) return event("hold","evidence-conflict");
-  if (step === "stop" && facts.quiet !== true || step === "finish" && facts.restored !== true) return event("hold","evidence-conflict");
+  if (step === "stop" && !migrationStop && facts.quiet !== true || step === "finish" && facts.restored !== true) return event("hold","evidence-conflict");
   if (step === "health" && (facts.health?.doctor !== "ok" || facts.health.status !== "ok" || facts.health.sync !== "ok")) return event("hold","health-failed");
   if ((step === "restart" || step === "adoption") && (!facts.selectionSha256 || facts.selectionSha256 !== expected.selectionSha256)) return event("hold","owner-drift");
   if (step === "install" || step === "verify") {
@@ -123,11 +125,14 @@ export function verifyReceipt(run: Pick<FleetRun,"directory"|"spec"|"specSha256"
     const site = run.targets.find(t => t.target === entry.intent.target)!;
     const expected = run.spec.homes.filter(h => h.machine === entry.intent.target);
     if (facts.homes.length !== expected.length || new Set(facts.homes.map(h => h?.sessionId)).size !== expected.length) return event("hold", "evidence-conflict");
+    if (migrationStop && facts.quiet!==facts.homes.every(h=>h?.owner===null)) return event('hold','evidence-conflict');
     for (const home of expected) {
       const current = facts.homes.find(h => h?.sessionId === home.sessionId);
       if (!current || current.machine !== home.machine || current.epoch !== home.epoch || current.role !== home.role) return event("hold", "owner-drift");
       if (step === "verify" || step === "stop") {
-        if (current.build !== home.build || current.owner !== null) return event("hold", "evidence-conflict");
+        const remaining=migrationStop && home.sessionId!==entry.intent.session && !site.history.some(e=>e.revision<entry.revision &&
+          e.intent.step==='stop' && e.intent.session===home.sessionId && e.result?.kind==='success');
+        if (current.build!==home.build || !sameOwner(current.owner,remaining?home.owner:null)) return event('hold','evidence-conflict');
       } else {
         if (site.abort && !site.abort.affected.includes(home.sessionId)) {
           if (!sameOwner(current.owner,home.owner) || current.build !== home.build) return event("hold","owner-drift");

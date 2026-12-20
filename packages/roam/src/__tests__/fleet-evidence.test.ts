@@ -341,3 +341,21 @@ test.each(["archiveSha256", "workerSha256"])("requires stage %s to match the spe
   reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
 });
+
+
+test('a migration stop proves only the named exit and preserves every remaining owner',()=>{
+  const f=fixture('stop'), session='00000000-0000-4000-8000-000000000003';
+  const home={sessionId:session,machine:target,epoch:1,owner:{pid:11,birth:'old'},role:'ordinary',build:'saved'};
+  const otherHome={...home,sessionId:'00000000-0000-4000-8000-000000000004',owner:{pid:12,birth:'other'}};
+  f.run.spec.version=3; f.run.spec.homes=[home,otherHome];
+  f.receipt.session=f.run.targets[0].history[0].intent.session=session;
+  Object.assign(f.observed.facts,{quiet:false,censusAt:f.observed.at,homes:[{...home,owner:null},otherHome]});
+  reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).toBe('success');
+  f.observed.facts.homes[1]={...otherHome,owner:null};reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).toBe('hold');
+  f.observed.facts.homes[1]=otherHome;f.observed.facts.quiet=true;reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).toBe('hold');
+  f.run.spec.version=2;reseal(f);
+  expect(verifyReceipt(f.run,f.input,f.observed).kind).toBe('hold');
+});

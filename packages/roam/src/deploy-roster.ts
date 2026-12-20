@@ -331,11 +331,27 @@ export async function assertQuiet(site:Site, saved:Roster, from:RosterSources, a
   }
 }
 
+type WriterObservation=()=>Promise<import('./deploy-ledger-writers').StrictSnapshot>;
+async function strictWriters(observe:WriterObservation) {
+  const snapshot=await observe();
+  if (!/^[0-9a-f]{64}$/.test(snapshot.coverage) || snapshot.unknownWriters?.length || snapshot.rosterProblems?.length) invalid();
+  return snapshot;
+}
+export async function captureLedgerRoster(site:Site,external:Artifact,at:ActionLocation,id:string|null,observe:WriterObservation):Promise<CapturedRoster> {
+  if (site.role==='hub' ? !id : id!==null) invalid();
+  return collect(site,external,at,at,'migration',undefined,await strictWriters(observe),id);
+}
+export async function ledgerCensus(site:Site,saved:Roster,from:RosterSources,at:ActionLocation,observe:WriterObservation):Promise<CensusResult> {
+  return sampleCensus(site,saved,from,at,'migration',()=>strictWriters(observe));
+}
 export async function census(site:Site, saved:Roster, from:RosterSources, at:ActionLocation, strict:CensusStrictness):Promise<CensusResult> {
+  return sampleCensus(site,saved,from,at,strict,observeProcesses);
+}
+async function sampleCensus(site:Site,saved:Roster,from:RosterSources,at:ActionLocation,strict:CensusStrictness,observe:typeof observeProcesses):Promise<CensusResult> {
   checkStrictness(strict);
   const sessions = saved.sessions.map(parseSession);
   try {
-    const prior = pins(site,saved,from.writers,strict), snapshot = await observeProcesses(site,sessions);
+    const prior = pins(site,saved,from.writers,strict), snapshot = await observe(site,sessions);
     if (snapshot.boot !== prior.boot || !Number.isSafeInteger(snapshot.unknown) || snapshot.unknown < 0 || !Array.isArray(snapshot.absent) || !Array.isArray(snapshot.busy) || !Array.isArray(snapshot.details) || !Array.isArray(snapshot.auxiliaries) || !Array.isArray(snapshot.holders)) invalid();
     const wanted = new Map(sessions.map(session => [session.home.sessionId,session]));
     if (wanted.size !== sessions.length || snapshot.rosterProblems?.some(problem => problem.session && wanted.has(problem.session))) invalid();

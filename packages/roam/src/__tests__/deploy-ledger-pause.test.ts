@@ -6,7 +6,7 @@ import type { SessionId, TerminalAddress } from '@spider/herdr/contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { deployFakes } from './deploy-fakes';
 import { type Artifact, type Request, type Session } from '../deploy-wire';
-import { migrationPause, checkStopSet, type FencePorts, type StopDriver } from '../deploy-ledger-pause';
+import { journalFenceProviders, refreshStopPermit, migrationPause, checkStopSet, type FencePorts, type StopDriver } from '../deploy-ledger-pause';
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -53,7 +53,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const q: Request = { action: pauseAction, target: machine, run, parent: run, version: 1, role: 'act', nonce: id(101),
       ordinal: 0, revision: 1, specSha256: digest('spec'), workerSha256: digest('worker'), input: artifact('spec.json'), inputsSha256: digest('inputs'),
       step: 'pause', verb: 'pause', intentAt: clock.now() };
-    const stop: Request = { ...q, action: digest('stop'+machine), step: 'stop', verb: 'stop' };
+    const stop: Request = { ...q, ...(empty ? {} : {session}), action: digest('stop'+machine), step: 'stop', verb: 'stop' };
     const state = { transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
       alive: true, replace: false, lateChild: false, newShell: false, shell: false, guarded: true, markerCrash: false, coldUnknown: false,
       seq: 1, generation: 1, closes: 0, refreshes: 0, coldReads: 0, journal: false, legacy: false, compatible: false };
@@ -110,7 +110,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
       local: {
         parsePauseInputs: () => inputs, revoke,
         authorize: async () => ({
-          proof: inputs.proof, roster: { sessions: empty ? [] : [row], jobs: [], busy: [], external: inputs.external.artifact, writers: inputs.writers.artifact },
+          stopped: [], proof: inputs.proof, roster: { sessions: empty ? [] : [row], jobs: [], busy: [], external: inputs.external.artifact, writers: inputs.writers.artifact },
           owners: new Map(empty ? [] : [[session, { terminalPid: 12, terminalBirth: 'sh', executable: '/pi' }]]),
           route: { socket: '/socket', coreId: 'core' },
           inventory: { sources: { version: 1, machine, globalRoot: site.root, projects: [], repos: [], transcriptRoots: [], additional: [] },
@@ -153,9 +153,9 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     };
     const observe = () => observeAction(q);
     const pause = async () => { pin = await api.pause.act(site, q); return pin; };
-    const halt = () => api.stop.act(site, stop);
+    const halt = (target=stop.session) => api.stop.act(site, target ? {...stop,session:target} : stop);
     const verify = () => observeAction(stop);
-    return { machine, q, clock, state, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
+    return { machine, q, site, ports, stop, slot, clock, state, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
   });
   function pins() {
     return nodes.flatMap(n => {
@@ -331,4 +331,33 @@ it('waits out the original budget without forcing a transaction', async () => {
   expect(n.clock.now() - n.state.startedAt).toBe(120000);
   expect(f.intents).toEqual([]);
   expect(f.signals).toEqual([]);
+});
+
+it('a stop for another session never reaches the signal port', async () => {
+  const f=fleet(), n=f.nodes[0];
+  await n.pause();
+  await expect(n.halt(id(987))).rejects.toThrow();
+  expect(f.signals).toEqual([]);
+});
+
+it('permit refresh reads the saved permit and samples the current owners again',async()=>{
+  const f=fleet(), n=f.nodes[0];
+  await n.pause();
+  const pin=f.pins()[0];
+  await expect(refreshStopPermit(n.ports,n.site,n.q,pin)).resolves.toEqual(pin);
+  n.state.busy=true;
+  await expect(refreshStopPermit(n.ports,n.site,n.q,pin)).rejects.toThrow();
+});
+
+it('the action claim and fresh stop readback agree without reusing the cold observation',async()=>{
+  const f=fleet(), n=f.nodes[0];
+  await n.pause();
+  const p=journalFenceProviders(n.ports,digest('settings')).stop;
+  const act=await p.act(n.site,n.stop);
+  expect(act.name).toBe('claim.json');
+  expect(act.artifacts?.map(a=>a.name)).toContain('ledger-cold.json');
+  const nonce=id(990);n.slot(n.stop,`observe-${nonce.replaceAll('-','')}`);
+  const observed=await p.observe(n.site,{...n.stop,role:'observe',nonce},nonce);
+  expect(observed.facts).toMatchObject({quiet:true,homes:[{owner:null}]});
+  expect(observed.artifacts?.map(a=>a.name)).toContain('ledger-cold.json');
 });

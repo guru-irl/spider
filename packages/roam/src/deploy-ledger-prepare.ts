@@ -113,7 +113,8 @@ export function bindLedgerWriterExclusion(ports:{saved(site:Site):Promise<readon
     const seal=canonicalJson({site,inventory}), [saved,io]=await Promise.all([ports.saved(site),ports.io(site)]);
     const snapshot=await observeLedgerWriters(site,saved,inventory,io);
     if (canonicalJson({site,inventory})!==seal || snapshot.unknown!==0 || snapshot.unknownWriters?.length || snapshot.rosterProblems?.length ||
-        snapshot.rows.length || snapshot.busy.length || snapshot.jobs.some(job=>job.active) || !digest(snapshot.coverage)) return hold();
+        snapshot.rows.length || snapshot.busy.length || snapshot.brokers.length || snapshot.holders.length || snapshot.auxiliaries.length ||
+        snapshot.jobs.some(job=>job.active) || !digest(snapshot.coverage)) return hold();
   };
 }
 

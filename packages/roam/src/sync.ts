@@ -81,6 +81,27 @@ function object(value: unknown): value is JsonObject { return !!value && typeof 
 function outcome(code: 0 | 1 | 2 | 3, reason: string, operationId: string, value: ApplyReceipt | null = null): Outcome<ApplyReceipt> {
   return { code, reason, operationId, home: null, epoch: null, repairCommand: null, value };
 }
+function failure(error: unknown, id: string, phase: SyncPhase = "gather", key?: StoreKey): Outcome<ApplyReceipt> {
+  if (error instanceof AttributedFailure) { phase = error.phase; key = error.key; error = error.error; }
+  if (error instanceof HistoryRequired) return outcome(1, error.message, id);
+  const peerFailure = peerFailureReason(error);
+  if (peerFailure) return outcome(1, peerFailure, id);
+  if (isPeerConnectivityError(error) || error instanceof Error && error.name === "HerdrError")
+    return outcome(3, "Peer operation is pending reconciliation", id);
+  if (error instanceof RecoveryArtifactError) return outcome(error.code, error.message, id);
+  if (error instanceof RecoveryResponseError) return { ...outcome(error.code, error.reason, error.operationId), operationKind: error.operationKind,
+    ...(error.causeCode ? { causeCode: error.causeCode } : {}) };
+  const cause = error instanceof SyncFailure ? error.causeCode : syncCauseCode(error);
+  return { ...outcome(error instanceof SyncFailure ? error.code : error && typeof error === "object" && "retryable" in error && error.retryable ? 3 : 1,
+    error instanceof SyncFailure ? error.message : syncReason(error, phase, key), error instanceof SyncFailure ? error.operationId ?? id : id),
+    ...(cause ? { causeCode: cause } : {}),
+    ...(error instanceof SyncFailure && error.operationKind ? { operationKind: error.operationKind } : {}) };
+}
+
+/** Convert only sync work failures; control transport failures remain visible to callers. */
+export async function syncOutcomes(work: () => Promise<readonly Outcome<ApplyReceipt>[]>): Promise<readonly Outcome<ApplyReceipt>[]> {
+  try { return await work(); } catch (error) { return [failure(error, "")]; }
+}
 function discard(file: string): void { if (existsSync(file)) unlinkSync(file); }
 function lostBulkOffer(pending: PendingBatch, offer: number | undefined): boolean {
   return pending.bulkBytes !== undefined && (offer === undefined || offer < pending.bulkBytes);
@@ -791,22 +812,6 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     });
     return results;
   }
-  function failure(error: unknown, id: string, phase: SyncPhase = "gather", key?: StoreKey): Outcome<ApplyReceipt> {
-    if (error instanceof AttributedFailure) { phase = error.phase; key = error.key; error = error.error; }
-    if (error instanceof HistoryRequired) return outcome(1, error.message, id);
-    const peerFailure = peerFailureReason(error);
-    if (peerFailure) return outcome(1, peerFailure, id);
-    if (isPeerConnectivityError(error) || error instanceof Error && error.name === "HerdrError")
-      return outcome(3, "Peer operation is pending reconciliation", id);
-    if (error instanceof RecoveryArtifactError) return outcome(error.code, error.message, id);
-    if (error instanceof RecoveryResponseError) return { ...outcome(error.code, error.reason, error.operationId), operationKind: error.operationKind,
-      ...(error.causeCode ? { causeCode: error.causeCode } : {}) };
-    const cause = error instanceof SyncFailure ? error.causeCode : syncCauseCode(error);
-    return { ...outcome(error instanceof SyncFailure ? error.code : error && typeof error === "object" && "retryable" in error && error.retryable ? 3 : 1,
-      error instanceof SyncFailure ? error.message : syncReason(error, phase, key), error instanceof SyncFailure ? error.operationId ?? id : id),
-      ...(cause ? { causeCode: cause } : {}),
-      ...(error instanceof SyncFailure && error.operationKind ? { operationKind: error.operationKind } : {}) };
-  }
   function schedule(peer: Peer, ms: number) {
     if (!admitted(peer)) return;
     timers.get(peer.machineId)?.();
@@ -943,21 +948,28 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       else if (!round.required || head.through > round.required.through) round.required = head;
       return existing;
     }
-    const inventories = gatherInventories();
     let moreBulk = false;
-    const plan = upgradePlan(globalDb);
-    // A shared planned exchange can have pushed this peer before its own run starts.
-    const round: PeerRound = { required: plan ? stores.head("global") : undefined,
-      changedStream: false, globalPushed: false, globalFailed: false,
-      holder: plan?.holders.find(holder => holder.machine === peer.machineId && holder.key === "global") };
-    const ready = plan ? (plannedRound ??= inventories.then(inventory => syncPlanned(plan, inventory))) : inventories.then(() => undefined);
-    const work = ready.then(planned => queueSync(globalDb, async () => {
-      if (!admitted(peer) || planned && !planned.peers.has(peer.machineId)) {
-        round.globalFailed = true;
-        return [outcome(1, peerNotAdmitted, peer.machineId)];
-      }
-      return peerSync(peer, inventories, round, planned?.peers.get(peer.machineId));
-    }, { background: backgroundSlots, machineId: peer.machineId }));
+    // Capture synchronous discovery and shared-round rejections before notifying
+    // the peer observer, including when periodic work has no manual caller.
+    let work: Promise<readonly Outcome<ApplyReceipt>[]>;
+    let round: PeerRound = { changedStream: false, globalPushed: false, globalFailed: false };
+    try {
+      const inventories = gatherInventories();
+      const plan = upgradePlan(globalDb);
+      // A shared planned exchange can have pushed this peer before its own run starts.
+      round = { required: plan ? stores.head("global") : undefined,
+        changedStream: false, globalPushed: false, globalFailed: false,
+        holder: plan?.holders.find(holder => holder.machine === peer.machineId && holder.key === "global") };
+      const ready = plan ? (plannedRound ??= inventories.then(inventory => syncPlanned(plan, inventory))) : inventories.then(() => undefined);
+      work = ready.then(planned => queueSync(globalDb, async () => {
+        if (!admitted(peer) || planned && !planned.peers.has(peer.machineId)) {
+          round.globalFailed = true;
+          return [outcome(1, peerNotAdmitted, peer.machineId)];
+        }
+        return peerSync(peer, inventories, round, planned?.peers.get(peer.machineId));
+      }, { background: backgroundSlots, machineId: peer.machineId }));
+    } catch (error) { work = Promise.reject(error); }
+    work = work.catch(error => { round.globalFailed = true; return [failure(error, peer.machineId)]; });
     let task: Promise<readonly Outcome<ApplyReceipt>[]>;
     const finish = () => {
       if (inFlight.get(peer.machineId) !== task) return;
@@ -1058,7 +1070,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     },
     async syncBackground(machine) {
       queueHubCycle();
-      const results = await service.sync(machine);
+      const results = await syncOutcomes(() => service.sync(machine));
       if (config.enabled && config.role === "hub") for (const peer of dispatchPeers(config)) {
         if (machine === undefined || machine === peer.machineId) queueFeed(peer);
       }

@@ -15,7 +15,7 @@ import { startHubControl, type HubControlReply, type HubControlRequest } from ".
 import type { AgentPorts, Clock, HubPorts, IntercomLifecycle, Journal, Outcome, Peer, PlacementPort, RoamConfig, SyncService, Transport } from "./contracts";
 import { defaultStagingRoot, privateDirectory } from "./staging";
 import { createStorePort, type StoreAdapter } from "./stores";
-import { createSync, type SyncAdapter, type SyncPorts } from "./sync";
+import { createSync, syncOutcomes, type SyncAdapter, type SyncPorts } from "./sync";
 import { isRevoked } from "./revocation";
 import { recoverWorkspaceRestores } from "./move-recovery";
 import type { WorkspaceRestore } from "./contracts";
@@ -322,7 +322,7 @@ export async function runHub(ports: HubRuntimePorts): Promise<{ stop(): Promise<
       } finally { disabling = false; }
     }
     if (disabled || disabling || stopping) return { code: 1, reason: "Hub synchronization is disabled", value: null };
-    const results = await ports.sync.sync(request.machine);
+    const results = await syncOutcomes(() => ports.sync.sync(request.machine));
     const code = results.some(row => row.code === 3) ? 3 : results.some(row => row.code === 1) ? 1 : results.some(row => row.code === 2) ? 2 : 0;
     return { code, reason: code === 0 ? "Synchronization complete" : "Synchronization needs attention", value: json({ outcomes: results }) };
   }

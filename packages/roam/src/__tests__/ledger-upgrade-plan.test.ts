@@ -2323,6 +2323,57 @@ it.each(["row ID", "extra column"] as const)("does not map a peer repo todo with
   } finally { repo.close(); }
 });
 
+function peerRepoMissingHomeRow(done: 0 | 1) {
+  const input = roamingInput("first");
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER)`);
+      repo.prepare("INSERT INTO todos VALUES (7,'parent',7,?,'Repo original',0,10,NULL)").run("c".repeat(32));
+      if (!index) repo.prepare("INSERT INTO todos VALUES (8,'parent',8,?,'Home only',?,11,NULL)").run("d".repeat(32), done);
+    } finally { repo.close(); }
+  }
+  return input;
+}
+
+it.each([0, 1] as const)("refuses to plan when a locally owned peer repo lacks a home row with done=%s", done => {
+  const input = peerRepoMissingHomeRow(done), { plan, output } = fixture("first", input);
+  const result = plan();
+  expect(result.code).not.toBe(0);
+  expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+  expect(existsSync(output)).toBe(false);
+});
+
+it.each([0, 1] as const)("refuses to apply when a locally owned peer repo lacks a home row with done=%s", done => {
+  const input = peerRepoMissingHomeRow(done), state = fixture("first", input), { f, apply, manifest, output } = state;
+  const digest = priorPlan(state);
+  const results = input.sources.map(source => {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    return apply(digest);
+  });
+  const paths = [...f.workFiles, ...input.sources.flatMap(source => [join(source.globalRoot, "spider.db"), source.repos[0].path])];
+  for (const path of paths) {
+    const db = openDb(path, { fileMustExist: true });
+    try { expect(db.pragma("user_version"), path).toBe(14); } finally { db.close(); }
+  }
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      expect(repo.prepare("SELECT id,text,done FROM todos ORDER BY id").all()).toEqual([
+        { id: 7, text: "Repo original", done: 0 },
+        ...(!index ? [{ id: 8, text: "Home only", done }] : []),
+      ]);
+    } finally { repo.close(); }
+    expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
+  }
+  for (const result of results) {
+    expect(result.code).not.toBe(0);
+    expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+  }
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, [])).toThrow(/repo.*(match|original|contribution)/i);
+});
+
 it("confirms the separate plan, never a bundle digest, and refuses stale fields before backups", () => {
   const { plan, apply, pkg, output, global, local, inspection, run, manifest } = fixture();
   const before = readFileSync(global), result = plan();

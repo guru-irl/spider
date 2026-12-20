@@ -9,6 +9,8 @@ const skills = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..
 const sdd = process.env.SDD_SCRIPTS_ROOT ?? path.join(skills, "subagent-driven-development/scripts");
 const inline = process.env.INLINE_SCRIPTS_ROOT ?? path.join(skills, "executing-plans/scripts");
 const roots: string[] = [];
+const aclToolsAvailable = process.platform === "darwin" || (process.platform === "linux" &&
+  spawnSync("setfacl", ["--version"]).status === 0 && spawnSync("getfacl", ["--version"]).status === 0);
 
 function run(cwd: string, command: string, ...args: string[]) {
   return spawnSync(command, args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
@@ -623,6 +625,35 @@ exec /usr/bin/awk "$@"
     expect(result.status, result.stderr).toBe(0);
     expect(Number(fs.readFileSync(capture, "utf8"))).toBe(0o600);
     expect(fs.statSync(out).mode & 0o777).toBe(0o640);
+  });
+
+  it.skipIf(!aclToolsAvailable)("keeps an existing stage private with an inherited ACL (requires ACL tools)", () => {
+    const root = fixture();
+    const bin = path.join(root, "bin");
+    const capture = path.join(root, "stage-acl");
+    const out = path.join(root, "brief.md");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(out, "previous");
+    fs.chmodSync(out, 0o640);
+    fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh
+if [ "$ACL_PLATFORM" = darwin ]; then
+  /bin/ls -le brief.md.* > "$ACL_CAPTURE" || exit 1
+else
+  getfacl -c brief.md.* > "$ACL_CAPTURE" || exit 1
+fi
+exec /usr/bin/awk "$@"
+`, { mode: 0o755 });
+    const acl = process.platform === "darwin"
+      ? run(root, "/bin/chmod", "+a", "everyone allow read,file_inherit", root)
+      : run(root, "setfacl", "-m", "d:u::rwx,d:g::rwx,d:o::rwx,d:u:65534:r--", root);
+    expect(acl.status, acl.stderr).toBe(0);
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `ACL_PLATFORM=${process.platform}`, `ACL_CAPTURE=${capture}`, "bash", "-c", 'umask 0000; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    expect(result.status, result.stderr).toBe(0);
+    const observed = fs.readFileSync(capture, "utf8");
+    if (process.platform === "darwin") expect(observed).not.toMatch(/group:everyone.*allow.*read/);
+    else expect(observed).not.toMatch(/^user:[^:]+:/m);
+    expect(fs.statSync(out).mode & 0o777).toBe(0o640);
+    expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
   });
 
   it("keeps the previous brief when a broken fence hides another task", () => {

@@ -166,6 +166,41 @@ it.each([["group", 0o770], ["other", 0o777]] as const)("closes the fence when th
   expect(starts).toBe(0);
 });
 
+it("refuses admission under a group-writable non-sticky ancestor", async () => {
+  const parent = fixture(), ancestor = join(parent, "ancestor"), root = join(ancestor, "global");
+  mkdirSync(ancestor, { mode: 0o700 }); mkdirSync(root, { mode: 0o700 }); mkdirSync(join(root, "roam"), { mode: 0o700 });
+  chmodSync(ancestor, 0o770);
+  let starts = 0;
+  expect(readPause(root)).toEqual({ closed: true });
+  await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
+  expect(starts).toBe(0);
+  expect(existsSync(join(root, "roam", "locks"))).toBe(false);
+});
+
+it("admits under a sticky ancestor with a self-owned next entry", async () => {
+  const parent = fixture(), ancestor = join(parent, "sticky"), root = join(ancestor, "global");
+  mkdirSync(ancestor, { mode: 0o700 }); mkdirSync(root, { mode: 0o700 }); mkdirSync(join(root, "roam"), { mode: 0o700 });
+  chmodSync(ancestor, 0o1777);
+  expect(await withAdmission(root, async () => "ready")).toEqual({ admitted: true, value: "ready" });
+});
+
+it("refuses admission if the global root changes while the roam inode survives", async () => {
+  const parent = fixture(), root = join(parent, "global"), moved = join(parent, "old-global"), roam = join(root, "roam");
+  mkdirSync(root, { mode: 0o700 }); mkdirSync(roam, { mode: 0o700 });
+  const lstat = fsPromises.lstat; let swapped = false, starts = 0;
+  const spy = vi.spyOn(fsPromises, "lstat").mockImplementation((async (path, ...args) => {
+    if (path === roam && !swapped) {
+      swapped = true; renameSync(root, moved); mkdirSync(root, { mode: 0o700 }); renameSync(join(moved, "roam"), roam);
+    }
+    return lstat(path, ...args);
+  }) as typeof fsPromises.lstat);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
+  expect(swapped).toBe(true);
+  expect(starts).toBe(0);
+});
+
 it("refuses admission if a paused roam directory is swapped during lock acquisition", async () => {
   const root = fixture(), roam = join(root, "roam"), moved = join(root, "removed-roam");
   await beginPause(root, runA);

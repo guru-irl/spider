@@ -144,6 +144,40 @@ it.each([
   expect(readdirSync(f.scratch)).toEqual([]);
 });
 
+it("refuses a group-writable scratch ancestor before creating output", async () => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  const ancestor = join(f.root, "ancestor"), scratch = join(ancestor, "scratch");
+  mkdirSync(ancestor, { mode: 0o700 }); mkdirSync(scratch, { mode: 0o700 }); chmodSync(ancestor, 0o770);
+  let calls = 0;
+  await expect(backupStores([f.file], scratch, { async run() { calls++; return []; } })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(readdirSync(scratch)).toEqual([]);
+});
+
+it("does not write into a replacement output directory", async () => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  let replacement = "";
+  await expect(backupStores([f.file], f.scratch, { async run(request) {
+    replacement = request.output;
+    renameSync(request.output, `${request.output}-old`); mkdirSync(request.output, { mode: 0o700 });
+    return guard().run(request);
+  } })).rejects.toThrow();
+  expect(replacement).not.toBe("");
+  expect(readdirSync(replacement)).toEqual([]);
+});
+
+it.each(["dev", "ino"] as const)("refuses a mismatched output %s before the worker writes", async field => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  let entries: string[] | undefined;
+  await expect(backupStores([f.file], f.scratch, { async run(request) {
+    const outputIdentity = { ...request.outputIdentity, [field]: String(BigInt(request.outputIdentity[field]) + 1n) };
+    try { return await guard().run({ ...request, outputIdentity }); }
+    catch (error) { entries = readdirSync(request.output); throw error; }
+  } })).rejects.toThrow();
+  expect(entries).toEqual([]);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
 it("allows self-owned entries in sticky writable directories", async () => {
   const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
   chmodSync(f.root, 0o1777); chmodSync(f.source, 0o1777);

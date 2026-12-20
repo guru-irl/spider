@@ -393,3 +393,45 @@ export async function journalStep<T>(site:Site,q:Request,ordinal:number,expected
   save(path(site,q,`done-${ordinal}.json`),{step:hash(intent)});
   return result;
 }
+
+export async function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext):Promise<FleetEvent> {
+  q = parseRequest(encodeRequest(q));
+  const {intent} = checkGrant(run,q,ctx), {site,local} = ctx;
+  const invalid = {...intent,kind:"hold",reason:"receipt-invalid"} as const;
+  if (!local || site.role !== "hub") return invalid;
+  let waiting = false, launched = false;
+  // A missing exit can be replaced by independent evidence, never a conflicting exit.
+  async function orphan(request:Request):Promise<JobState> {
+    const owner = started(site,request);
+    if (processStartIdentity(owner.pid) === owner.birth) return {state:"in-flight",started:owner};
+    instruction(site,request);
+    if (lstatSync(path(site,request,"exit.json"),{throwIfNoEntry:false})) throw Error("receipt-invalid");
+    const receipt = bound(request,parseReceipt(privateBytes(path(site,request,"receipt.json"),65536)));
+    if (receipt.boot !== await localBootId()) throw Error("receipt-invalid");
+    return {state:"receipt",receipt};
+  }
+  try {
+    const owner = started(site,q);
+    if (processStartIdentity(owner.pid) === owner.birth) return {...intent,kind:"observe",reason:"unknown-effect"};
+    let act = await local.readReceipt(site,q,"act");
+    if (act.state === "unknown") act = await orphan(q);
+    if (act.state === "in-flight") return {...intent,kind:"observe",reason:"unknown-effect"};
+    if (act.state !== "receipt" || !privateBytes(join(run.directory,"outbox",`${q.action}.json`),65536).equals(encodeRequest(q))) return invalid;
+    if (act.receipt.outcome === "unknown") return {...intent,kind:"hold",reason:"unknown-effect"};
+    const event = await settle(run,q,null,{...ctx,local:{
+      startJob(s,r,stage,verify) {
+        if (r.role !== "observe") throw Error("invalid-input");
+        launched = true;
+        return local.startJob(s,r,stage,verify);
+      },
+      async readReceipt(s,r,key) {
+        if (r.role === "act") return act;
+        let read = await local.readReceipt(s,r,key);
+        if (read.state === "unknown" && lstatSync(path(s,r,"started.json"),{throwIfNoEntry:false})) read = await orphan(r);
+        waiting = read.state === "in-flight" || launched && (read.state === "absent" || read.state === "unknown");
+        return read;
+      },
+    }});
+    return event.kind === "observe" && !waiting ? {...intent,kind:"hold",reason:"observation-missing"} : event;
+  } catch { return invalid; }
+}

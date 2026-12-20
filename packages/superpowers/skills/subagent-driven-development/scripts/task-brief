@@ -12,10 +12,24 @@ n=$2
 case "$n" in *[!0-9]*|'') echo "invalid task number: $n" >&2; exit 2 ;; esac
 workspace_script="$(cd "$(dirname "$0")" && pwd)/sdd-workspace"
 candidate=${3:-}
+existing_defaults=()
 # Look up an existing workspace without creating or changing it.
 if [ -z "$candidate" ]; then
   dir=$(bash "$workspace_script" --lookup-only "$plan" 2>/dev/null) || dir=
   [ -z "$dir" ] || candidate="$dir/task-${n}-brief.md"
+  # Lookup excludes markerless scoped ledgers that normal resolution can adopt.
+  # Remember existing targets, but let normal resolution choose the owner.
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
+  base="$root/.superpowers/sdd"
+  if [ -n "$root" ] && [ ! -L "$root/.superpowers" ] && [ ! -L "$base" ]; then
+    for scoped in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+      [ -d "$scoped" ] || continue
+      physical=$(CDPATH= cd -- "$scoped" && pwd -P) || continue
+      case "$physical" in "$base"/*) ;; *) continue ;; esac
+      target="$physical/task-${n}-brief.md"
+      [ ! -e "$target" ] || existing_defaults+=("$target")
+    done
+  fi
 fi
 if [ -d "$candidate" ]; then echo "task-brief: output path is a directory: $candidate" >&2; exit 2; fi
 if [ -L "$candidate" ]; then echo "task-brief: output path is a symlink: $candidate" >&2; exit 2; fi
@@ -96,6 +110,11 @@ lines=$(printf '%s' "$content" | wc -l | tr -d ' ')
 dir=$(bash "$workspace_script" "$plan")
 out=${3:-"$dir/task-${n}-brief.md"}
 [ "$out" = "$candidate" ] || existing=0
+if [ -z "${3:-}" ]; then
+  for target in ${existing_defaults[@]+"${existing_defaults[@]}"}; do
+    [ "$out" != "$target" ] || existing=1
+  done
+fi
 if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
 # Refuse a symlink that appeared during extraction, including a dangling one.
 if [ -L "$out" ]; then echo "task-brief: output path is a symlink: $out" >&2; exit 2; fi

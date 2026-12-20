@@ -591,6 +591,25 @@ it.each(["exec", "exec_file", "batch"])("runs %s in the requested folder but acc
   expect((await f.execute({ action: "recall" })).usage).toBeUndefined();
 });
 
+it("refuses an unavailable remote command without registering its folder, then indexes there on request", async () => {
+  const cwd = root(), target = join(cwd, "target"); mkdirSync(target);
+  const f = setup(cwd); await f.emit("session_start");
+  await expect(f.execute({ action: "exec", cwd: target, on: "unavailable.invalid", language: "javascript", code: "process.exit(1)" }))
+    .rejects.toMatchObject({ code: "herdr-unavailable" });
+  const file = join(target, ".spider", "project.db");
+  expect(existsSync(file)).toBe(false);
+  const global = openGlobal();
+  try {
+    const registration = global.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck();
+    expect(registration.get(target)).toBeUndefined();
+    await f.execute({ action: "index", cwd: target, source: "fixture", content: "stored on request" });
+    expect(registration.get(target)).toBe(file);
+  } finally { global.close(); }
+  expect(existsSync(file)).toBe(true);
+  const db = openDbAt(file, "project"); dbs.push(db);
+  expect(db.prepare("SELECT chunk FROM content WHERE source='fixture'").pluck().all()).toEqual(["stored on request"]);
+});
+
 // Break H5/H5b: session_start uses an earlier call's project instead of a fresh binding.
 it("restores from the bound DB on session_start after a non-explicit call", async () => {
   const cwd = root(), bound = join(cwd, "bound"); mkdirSync(bound);

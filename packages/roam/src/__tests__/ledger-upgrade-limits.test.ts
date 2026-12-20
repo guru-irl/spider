@@ -483,6 +483,12 @@ it("projects completed non-moves while retaining moves, pending and invalid omit
     expect.objectContaining({ code: "pending-operation", detail: "json-null" }),
     expect.objectContaining({ code: "journal-invalid-json", detail: "roam_operation_actions.result_json" }),
   ]));
+  const global = readFileSync(join(f.global.root, "spider.db"));
+  const changed = openDb(path, { fileMustExist: true });
+  changed.exec(`UPDATE roam_operations SET result_json = '{"ok":false}' WHERE operation_id = 'complete-1'`);
+  changed.close();
+  expect(() => verifyCollectedSources(part, f.outside)).toThrow(/sources changed/i);
+  expect(readFileSync(join(f.global.root, "spider.db"))).toEqual(global);
 });
 
 

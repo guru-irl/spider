@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, readdirSync, realpathSync, rmdirSync, statfsSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { assertNotPlantable } from "./preflight-launch.js";
 
 const DEFAULT_BUDGET_MS = 10 * 60 * 1000;
 const SPACE_MARGIN = 16n * 1024n * 1024n;
@@ -31,7 +32,8 @@ function checkSpace(bytes) {
   for (const [i, source] of request.sources.entries()) {
     const copy = path.join(request.output, i + '.db');
     const before = fs.lstatSync(source, { bigint: true });
-    if (!before.isFile() || before.nlink !== 1n || fs.realpathSync(source) !== source) throw Error();
+    if (!before.isFile() || before.nlink !== 1n || typeof process.getuid !== 'function' ||
+        before.uid !== BigInt(process.getuid()) || fs.realpathSync(source) !== source) throw Error();
     fs.closeSync(fs.openSync(copy, 'wx', 0o600));
     const db = new Database(source, { readonly: true, fileMustExist: true, timeout: 1000, nativeBinding: binding });
     try {
@@ -46,7 +48,7 @@ function checkSpace(bytes) {
     } finally { db.close(); }
     const after = fs.lstatSync(source, { bigint: true });
     if (!after.isFile() || after.nlink !== 1n || before.dev !== after.dev || before.ino !== after.ino ||
-        fs.realpathSync(source) !== source) throw Error();
+        before.uid !== after.uid || fs.realpathSync(source) !== source) throw Error();
     const dest = new Database(copy, { fileMustExist: true, timeout: 1000, nativeBinding: binding });
     try {
       if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete' ||
@@ -66,7 +68,7 @@ function checkSpace(bytes) {
 
 const MAX_SOURCES = 64;
 const SIDECARS = ["", "-wal", "-shm", "-journal"] as const;
-type Identity = { dev: bigint; ino: bigint; size: bigint };
+type Identity = { dev: bigint; ino: bigint; uid: bigint; size: bigint };
 function canonical(path: string): void {
   if (!isAbsolute(path) || resolve(path) !== path || realpathSync(path) !== path) throw new Error("Unsafe backup path");
 }
@@ -87,7 +89,7 @@ function inside(root: string, path: string): boolean {
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
 }
 function same(a: Identity | null, b: Identity | null): boolean {
-  return a === null ? b === null : b !== null && a.dev === b.dev && a.ino === b.ino;
+  return a === null ? b === null : b !== null && a.dev === b.dev && a.ino === b.ino && a.uid === b.uid;
 }
 function outputFile(path: string): void {
   const st = file(path);
@@ -110,7 +112,8 @@ export async function backupStores(sources: readonly string[], scratch: string, 
   if ((lstatSync(scratch).mode & 0o7777) !== 0o700) throw new Error("Unsafe backup scratch");
   const identities = new Set<string>(); let bytes = 0n;
   const observed = sources.map(source => {
-    canonical(source); const parent = dirname(source), parentStat = directory(parent);
+    canonical(source); assertNotPlantable([{ path: source, kind: "source-file" }]);
+    const parent = dirname(source), parentStat = directory(parent);
     if (inside(scratch, source) || inside(parent, scratch)) throw new Error("Backup paths overlap");
     const parts = SIDECARS.map((suffix, index) => file(source + suffix, index !== 0));
     for (const part of parts) if (part) {
@@ -143,7 +146,7 @@ export async function backupStores(sources: readonly string[], scratch: string, 
         !Array.isArray(rows) || rows.length !== sources.length) throw new Error("Invalid backup result");
     const result = new Map<string, string>();
     for (const [i, source] of sources.entries()) {
-      canonical(source);
+      canonical(source); assertNotPlantable([{ path: source, kind: "source-file" }]);
       if (!same(observed[i].parentStat, directory(dirname(source))) ||
           SIDECARS.some((suffix, n) => !same(observed[i].parts[n], file(source + suffix, n !== 0)))) throw new Error("Backup source changed");
       const copy = join(output, names[i]);

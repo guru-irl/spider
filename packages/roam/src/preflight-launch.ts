@@ -119,16 +119,23 @@ function diskFiles(root: string): FileDigest[] {
   walk(root); return manifest(files);
 }
 // Node does not expose ACLs. An ACL may grant access despite these mode checks.
-function assertNotPlantable(paths: readonly { path: string; kind: "tree" | "node-dir" | "node-file" }[]): void {
+export function assertNotPlantable(paths: readonly { path: string; kind: "tree" | "node-dir" | "node-file" | "source-file" }[]): void {
   if (typeof process.getuid !== "function") throw new Error();
   const uid = process.getuid();
   for (const { path: root, kind } of paths) {
     if (!isAbsolute(root)) throw new Error();
+    const rootStat = lstatSync(root);
+    let child = rootStat;
     for (let dir = dirname(root);;) {
       const stat = lstatSync(dir);
-      if (!stat.isDirectory() || stat.uid !== 0 && stat.uid !== uid || (stat.mode & 0o022) !== 0) throw new Error();
+      const stickyOwnedEntry = kind === "source-file" && (stat.mode & 0o1000) !== 0 && child.uid === uid;
+      if (!stat.isDirectory() || stat.uid !== 0 && stat.uid !== uid || (stat.mode & 0o022) !== 0 && !stickyOwnedEntry) throw new Error();
       const parent = dirname(dir); if (parent === dir) break;
-      dir = parent;
+      child = stat; dir = parent;
+    }
+    if (kind === "source-file") {
+      if (!rootStat.isFile() || rootStat.uid !== uid) throw new Error();
+      continue;
     }
     let entries = 0;
     function walk(path: string, depth: number): void {

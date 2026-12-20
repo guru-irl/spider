@@ -15,13 +15,13 @@ const aclToolsAvailable = process.platform === "darwin" || (process.platform ===
 function run(cwd: string, command: string, ...args: string[]) {
   return spawnSync(command, args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
 }
-function fixture() {
+function fixture(withCommit = true) {
   const root = fs.mkdtempSync(testScratchPath("plan-scripts-"));
   roots.push(root);
   expect(run(root, "git", "init", "-q", "-b", "main").status).toBe(0);
   fs.writeFileSync(path.join(root, "plan-a.md"), "# Plan A\n\n## Task 1: First\n\nA-only requirement.\n\n## Task 2: Second\n\nSecond requirement.\n");
   fs.writeFileSync(path.join(root, "plan-b.md"), "# Plan B\n\n## Task 1: First\n\nB-only requirement.\n");
-  commit(root, "initial");
+  if (withCommit) commit(root, "initial");
   return root;
 }
 function commit(root: string, message: string) {
@@ -463,7 +463,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
   });
 
   it("preserves an existing 0640 brief's group", () => {
-    const root = fixture();
+    const root = fixture(false);
     const out = path.join(root, "brief.md");
     fs.writeFileSync(out, "previous");
     const alternate = process.getgroups?.().find((gid) => gid !== fs.statSync(out).gid);
@@ -480,7 +480,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
   });
 
   it("removes group permissions if the existing group cannot be copied", () => {
-    const root = fixture();
+    const root = fixture(false);
     const bin = path.join(root, "bin");
     const out = path.join(root, "brief.md");
     fs.mkdirSync(bin);
@@ -495,7 +495,9 @@ describe("plan-scoped SDD workspace and artifacts", () => {
 
   it("reports the line count for a write-only existing brief", () => {
     const root = fixture();
-    const dir = workspace(root, "plan-a.md");
+    const dir = path.join(root, ".superpowers/sdd/plan-a");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "plan-path"), "plan-a.md\n");
     const out = path.join(dir, "task-1-brief.md");
     fs.writeFileSync(out, "previous");
     fs.chmodSync(out, 0o200);
@@ -509,7 +511,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
   });
 
   it("reports the line count when a new brief is write-only", () => {
-    const root = fixture();
+    const root = fixture(false);
     const dir = workspace(root, "plan-a.md");
     const out = path.join(dir, "task-1-brief.md");
     const result = run(root, "bash", "-c", 'umask 0477; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1");
@@ -519,7 +521,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
   });
 
   it("does not overwrite a colliding stage or the previous brief", () => {
-    const root = fixture();
+    const root = fixture(false);
     const out = path.join(root, "brief.md");
     fs.writeFileSync(out, "previous");
     const result = run(root, "bash", "-c", 'printf sentinel > "$2.$$.new"; exec bash "$1" plan-a.md 1 "$2"', "brief-test", path.join(sdd, "task-brief"), out);
@@ -531,7 +533,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
   });
 
   it("creates a new brief like a normal file in the same directory", () => {
-    const root = fixture();
+    const root = fixture(false);
     const dir = path.join(root, "output");
     fs.mkdirSync(dir);
     if (process.platform === "darwin") {
@@ -586,7 +588,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
   });
 
   it.each(["failure", "filesystem output"])("preserves the mode with GNU-style stat and BSD-style %s", (bsdResult) => {
-    const root = fixture();
+    const root = fixture(false);
     const bin = path.join(root, "bin");
     const out = path.join(root, "brief.md");
     fs.mkdirSync(bin);
@@ -598,19 +600,23 @@ if [ "$1" = -f ]; then
   if [ "$STAT_RESULT" = "filesystem output" ]; then printf 'File: filesystem data\\n'; exit 0; fi
   exit 1
 fi
-[ "$1" = -c ] && [ "$2" = %a ] || exit 1
+[ "$1" = -c ] && { [ "$2" = %a ] || [ "$2" = %g ]; } || exit 1
+field=$2
 shift 2
 [ "$1" = -- ] && shift
-exec "$MODE_NODE" -e 'console.log((require("node:fs").statSync(process.argv[1]).mode & 0o7777).toString(8))' "$1"
+[ "$1" = "$STAT_OUT" ] && [ -f "$1" ] || exit 1
+if [ "$field" = %a ]; then printf '600\\n'; else printf '%s\\n' "$STAT_GID"; fi
 `, { mode: 0o755 });
-    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `MODE_NODE=${process.execPath}`, `STAT_RESULT=${bsdResult}`, "bash", "-c", 'umask 0022; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    const group = fs.statSync(out).gid;
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `STAT_OUT=${out}`, `STAT_GID=${group}`, `STAT_RESULT=${bsdResult}`, "bash", "-c", 'umask 0022; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
     expect(result.status, result.stderr).toBe(0);
     expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
     expect(fs.statSync(out).mode & 0o7777).toBe(0o600);
+    expect(fs.statSync(out).gid).toBe(group);
   });
 
   it("keeps the staged brief private while extracting under a permissive umask", () => {
-    const root = fixture();
+    const root = fixture(false);
     const bin = path.join(root, "bin");
     const capture = path.join(root, "stage-mode");
     fs.mkdirSync(bin);
@@ -628,7 +634,7 @@ exec /usr/bin/awk "$@"
   });
 
   it.skipIf(!aclToolsAvailable)("keeps an existing stage private with an inherited ACL (requires ACL tools)", () => {
-    const root = fixture();
+    const root = fixture(false);
     const bin = path.join(root, "bin");
     const capture = path.join(root, "stage-acl");
     const out = path.join(root, "brief.md");

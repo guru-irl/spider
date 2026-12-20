@@ -16,9 +16,31 @@ dir=$(bash "$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
 out=${3:-"$dir/task-${n}-brief.md"}
 if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
 # Publish only a complete brief. On failure leave the previous one intact.
-stage=$(umask 077; mktemp -- "${out}.$$.XXXXXX")
+existing=0
+[ ! -e "$out" ] || existing=1
+stage="${out}.$$.new"
+if [ "$existing" -eq 1 ]; then
+  saved_umask=$(umask)
+  umask 077
+fi
+set -C
+exec 3> "$stage"
+set +C
 trap 'rm -f -- "$stage"' EXIT
-awk -v n="$n" '
+if [ "$existing" -eq 1 ]; then
+  umask "$saved_umask"
+  # Inherited ACLs can grant access despite umask; remove them before writing.
+  case "$(uname -s)" in
+    Darwin)
+      acl_stage=$stage
+      case "$acl_stage" in -*) acl_stage="./$acl_stage" ;; esac
+      chmod -N "$acl_stage" ;;
+    Linux)
+      if command -v setfacl >/dev/null 2>&1; then setfacl -b -- "$stage"; fi ;;
+  esac
+  chmod -- 600 "$stage"
+fi
+lines=$(awk -v n="$n" '
   function task_id(line, id) {
     if (line !~ /^#+[ \t]+Task[ \t]/) return ""
     id = line
@@ -72,7 +94,7 @@ awk -v n="$n" '
     if (fence && hidden) exit 4
     if (!found) exit 3
   }
-' "$plan" "$plan" > "$stage" || {
+' "$plan" "$plan" | tee >(wc -l | tr -d ' ') >&3) || {
   rc=$?
   case "$rc" in
     3) echo "task ${n} not found in ${plan} (expected Task ${n}: heading)" >&2 ;;
@@ -80,16 +102,20 @@ awk -v n="$n" '
   esac
   exit "$rc"
 }
-if [ -e "$out" ]; then
+exec 3>&-
+[[ $lines =~ ^[0-9]+$ ]] || { echo "task-brief: could not count lines" >&2; exit 1; }
+if [ "$existing" -eq 1 ]; then
   if ! mode=$(stat -L -f %p -- "$out" 2>/dev/null) || [[ ! $mode =~ ^[0-7]+$ ]]; then
     mode=$(stat -L -c %a -- "$out")
   fi
+  if ! group=$(stat -L -f %g -- "$out" 2>/dev/null) || [[ ! $group =~ ^[0-9]+$ ]]; then
+    group=$(stat -L -c %g -- "$out")
+  fi
   # BSD stat includes the file type; keep only the mode bits.
-  printf -v mode '%o' "$((8#$mode & 07777))"
-else
-  mask=$(umask)
-  printf -v mode '%o' "$((0666 & ~mask))"
+  mode=$((8#$mode & 07777))
+  if ! chgrp -- "$group" "$stage" 2>/dev/null; then mode=$((mode & ~070)); fi
+  printf -v mode '%o' "$mode"
+  chmod -- "$mode" "$stage"
 fi
-chmod -- "$mode" "$stage"
 mv -- "$stage" "$out"
-echo "wrote ${out}: $(wc -l < "$out" | tr -d ' ') lines"
+echo "wrote ${out}: ${lines} lines"

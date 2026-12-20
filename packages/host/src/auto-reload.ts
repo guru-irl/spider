@@ -2,8 +2,9 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { paths, preflightNativeReload } from "@spider/db-core";
+import { readPause, withAdmission } from "@spider/roam/maintenance";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
 import { AUTO_RELOAD_ARG } from "./auto-reload-arg.js";
 import type { LoadedBundle } from "./build-id.js";
@@ -184,6 +185,10 @@ export function registerAutoReload(
 ): { isAutomaticReload: () => boolean; activity: ReloadActivity; pendingBoxUpdate: () => PendingBoxUpdate | undefined } {
   let automaticReload = false;
   let pendingBox: PendingBoxUpdate | undefined;
+  let previous: string | undefined;
+  let pending: ReloadTarget & { token: string } | undefined;
+  let nativeRefusal: { key: string; unchanged: () => boolean } | undefined;
+  const invalidateForPause = () => { previous = undefined; pendingBox = undefined; pending = undefined; nativeRefusal = undefined; };
   let promptDepth = 0;
   let pendingBash: PendingBash[] = [], movePendingBash: PendingBash[] = [];
   const consumedBashResults = new Set<string>(), consumedMoveBashResults = new Set<string>();
@@ -261,7 +266,10 @@ export function registerAutoReload(
     return inspectBash(ctx, true);
   };
   // The idle restart workflow will read this target and revalidate it before acting.
-  const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => pendingBox, activity: {
+  const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => {
+    if (readPause(paths.globalRoot) !== null) invalidateForPause();
+    return pendingBox;
+  }, activity: {
     busy: () => interactive.busy(), commandActive: () => interactive.commandActive(), overlayActive: () => interactive.overlayActive(),
     bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false, true), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
   } };
@@ -291,9 +299,7 @@ export function registerAutoReload(
   };
   let timer: ReturnType<typeof setInterval> | undefined;
   let stopInput: (() => void) | undefined;
-  let previous: string | undefined;
-  let pending: ReloadTarget & { token: string } | undefined;
-  let nativeRefusal: { key: string; unchanged: () => boolean } | undefined;
+  let generation = 0;
   let lastActivity = Date.now();
   const activity = () => { lastActivity = Date.now(); };
   const eligible = (ctx: ExtensionContext) =>
@@ -337,6 +343,7 @@ export function registerAutoReload(
     return false;
   };
   const stop = () => {
+    generation++;
     clearInterval(timer); timer = undefined;
     stopInput?.(); stopInput = undefined;
     clearBoxObservation();
@@ -348,9 +355,7 @@ export function registerAutoReload(
     if (shared.active === owner) shared.active = undefined;
   };
   const owner = { stop };
-  pi.registerCommand("spider-reload", {
-    description: "Reload spider when the session is idle",
-    handler: async (args, ctx) => {
+  const executeReload = async (args: string, ctx: ExtensionCommandContext) => {
       const internal = args.trim().startsWith(AUTO_RELOAD_ARG);
       if (box) {
         if (internal) return;
@@ -416,6 +421,24 @@ export function registerAutoReload(
         // Reload invalidates ctx; only the process-wide marker is safe to touch here.
         if (target && shared.notice === target) shared.notice = undefined;
       }
+  };
+  pi.registerCommand("spider-reload", {
+    description: "Reload spider when the session is idle",
+    handler: async (args, ctx) => {
+      if (readPause(paths.globalRoot) !== null) { invalidateForPause(); return; }
+      const issued = generation;
+      let executing = false;
+      try {
+        const result = await withAdmission(paths.globalRoot, async () => {
+          if (issued !== generation) return;
+          executing = true;
+          await executeReload(args, ctx);
+        });
+        if (!result.admitted && issued === generation) invalidateForPause();
+      } catch (error) {
+        if (executing) throw error;
+        if (issued === generation) invalidateForPause();
+      }
     },
   });
   // Pi reports extension prompts, but not built-in selectors such as /model or /tree.
@@ -461,7 +484,7 @@ export function registerAutoReload(
     if (!box && event.reason === "reload" && shared.notice) {
       const notice = shared.notice;
       shared.notice = undefined;
-      if (eligible(ctx) && loadedKey === notice.key) {
+      if (readPause(paths.globalRoot) === null && eligible(ctx) && loadedKey === notice.key) {
         ctx.ui.notify(`Spider updated to ${notice.identity.sha.slice(0, 7)}.`, "info");
       }
     }
@@ -471,6 +494,7 @@ export function registerAutoReload(
     if (!box) stopInput = ctx.ui.onTerminalInput?.(() => { activity(); return undefined; });
     timer = setInterval(() => {
       try {
+        if (readPause(paths.globalRoot) !== null) { invalidateForPause(); return; }
         if (!eligibleAdmission() || !enabled(ctx.cwd)) { clearBoxObservation(); return; }
         if (box) {
           const observation = readBoxObservation(box, loadedKey);

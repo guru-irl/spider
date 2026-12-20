@@ -379,6 +379,19 @@ describe('runner boundary and report', () => {
     expect(selectScenarios(definitions, options).map(({ id, tiers }: { id: string; tiers: string[] }) => ({ id, tiers })))
       .toEqual([{ id: 'R22', tiers: ['headless'] }]);
   });
+  it('discovers the held Ledger trial without selecting it in default CI', async () => {
+    // @ts-ignore Vite provides import.meta.glob during test transformation.
+    const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
+    const config = JSON.parse(readFileSync(resolve('packages/herdr/e2e/controls/ci-stories.json'), 'utf8')) as { stories: string[] };
+    const defaults = selectScenarios(definitions, parseOptions(['--tier', 'headless', '--story', config.stories.join(',')], {}));
+    expect(defaults.map((definition: { id: string }) => definition.id)).not.toContain('R26-hold');
+    expect(Object.values(profileIds).flat()).not.toContain('R26-hold');
+    const options = parseOptions(['--tier', 'headless', '--story', 'R26-hold'], {});
+    expect(storyWorkers(options)).toBe(1);
+    expect(selectScenarios(definitions, options).map((definition: { id: string }) => definition.id)).toEqual(['R26-hold']);
+    const blocked = buildMatrix('headless', ['R26-hold'], [{ id: 'R26-hold', tier: 'headless', result: 'blocked', evidence: 'invocation.json' }]);
+    expect(complete(blocked, ['R26-hold'])).toBe(false);
+  });
   it('discovers and selects R23 explicitly as one serial headless story', async () => {
     const options = parseOptions(['--tier', 'headless', '--story', 'R23'], {});
     expect(options.ids).toEqual(['R23']);
@@ -608,7 +621,7 @@ describe('runner boundary and report', () => {
     ]);
     const linkStories = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub',
       'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
-    expect(matrix).toHaveLength(77 + linkStories.length);
+    expect(matrix).toHaveLength(78 + linkStories.length);
     for (const id of linkStories) {
       expect(matrix.find((row: { id: string }) => row.id === id)).toMatchObject({ result: 'not exercised' });
     }
@@ -618,6 +631,7 @@ describe('runner boundary and report', () => {
     expect(matrix.find((x: { id: string }) => x.id === 'R20').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R22').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R23').result).toBe('not exercised');
+    expect(matrix.find((x: { id: string }) => x.id === 'R26-hold').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'S01').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'S56').result).toBe('failed');
     expect(complete(matrix, ['S52'])).toBe(true);

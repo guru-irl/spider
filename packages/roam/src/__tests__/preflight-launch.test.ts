@@ -150,6 +150,64 @@ it("uses a private runtime while rejecting a group-writable runtime ancestor", a
   expect(spy).toHaveBeenCalledTimes(1);
 });
 
+it("accepts a separate installed CLI and its sibling module closure", async () => {
+  const { input } = fixture();
+  const dir = join(dirname(input.activeCli), "dist", "roam");
+  mkdirSync(dir, { recursive: true });
+  input.activeCli = join(dir, "cli.mjs");
+  writeFileSync(input.activeCli, 'await import("./cli-main.mjs");');
+  writeFileSync(join(dir, "cli-main.mjs"), 'import "./helper.mjs";\n' + help);
+  writeFileSync(join(dir, "helper.mjs"), "export const value = 1;");
+  const staged = await probeLaunch(input);
+  expect(staged.ok).toBe(true);
+  if (!staged.ok) throw new Error("staging failed");
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps })).toMatchObject({ ok: true });
+});
+
+it.each(["changed", "unsealed"] as const)("refuses an installed CLI sibling when %s before execution", async kind => {
+  const { root, input } = fixture();
+  const dir = join(dirname(input.activeCli), "dist", "roam"), marker = join(root, "loaded");
+  mkdirSync(dir, { recursive: true });
+  input.activeCli = join(dir, "cli.mjs");
+  const sibling = join(dir, "cli-main.mjs");
+  writeFileSync(input.activeCli, 'await import("./cli-main.mjs");');
+  if (kind === "changed") writeFileSync(sibling, help);
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  let attempted = false;
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (args[0] === input.activeCli) {
+      attempted = true;
+      writeFileSync(sibling, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'loaded');` + help);
+    }
+    return spawn(command, args, options);
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-digest" });
+  expect(attempted).toBe(true);
+  expect(existsSync(marker)).toBe(false);
+});
+
+it("refuses an installed CLI sibling changed while its help runs", async () => {
+  const { input } = fixture();
+  const dir = join(dirname(input.activeCli), "dist", "roam");
+  mkdirSync(dir, { recursive: true });
+  input.activeCli = join(dir, "cli.mjs");
+  const sibling = join(dir, "cli-main.mjs");
+  writeFileSync(input.activeCli, 'await import("./cli-main.mjs");');
+  writeFileSync(sibling, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(sibling)}, 'changed');` + help);
+  expect(await probeLaunch(input)).toEqual({ ok: false, reason: "deps-digest" });
+});
+
+it("does not allow a staged CLI to load a separately sealed installed sibling", async () => {
+  const { root, input } = fixture(), marker = join(root, "loaded");
+  const sibling = join(dirname(input.activeCli), "sibling.mjs");
+  writeFileSync(sibling, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'loaded');`);
+  writeFileSync(join(input.stageDir, "dist", "roam", "cli.mjs"), `await import(${JSON.stringify(sibling)});` + help);
+  expect(await probeLaunch(repack(input))).toEqual({ ok: false, reason: "deps-digest" });
+  expect(existsSync(marker)).toBe(false);
+});
+
 it("rejects a service PATH that cannot find node even when the parent can", async () => {
   const { root, input } = fixture();
   expect(await probeLaunch({ ...input, path: join(root, "missing") })).toEqual({ ok: false, reason: "service-path" });

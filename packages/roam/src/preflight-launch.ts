@@ -118,6 +118,26 @@ function diskFiles(root: string): FileDigest[] {
   }
   walk(root); return manifest(files);
 }
+// Seal the installed package independently from the staged archive. Dependencies
+// remain governed by the staged dependency root, not this package snapshot.
+function installedFiles(root: string): FileDigest[] {
+  const files: FileDigest[] = []; let total = 0, entries = 0;
+  function walk(dir: string, depth: number): void {
+    if (depth > 128) throw new Error();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (++entries > MAX_FILES) throw new Error();
+      if (entry.name === "node_modules") continue;
+      const file = join(dir, entry.name), stat = lstatSync(file);
+      if (stat.isDirectory()) walk(file, depth + 1);
+      else if (stat.isFile()) {
+        total += stat.size; if (total > MAX_BYTES || files.length >= MAX_FILES) throw new Error();
+        const bytes = readBounded(file, stat.size); if (bytes.length !== stat.size) throw new Error();
+        files.push({ path: relative(root, file).split(sep).join("/"), sha256: hash(bytes) });
+      } else if (!stat.isSymbolicLink()) throw new Error();
+    }
+  }
+  walk(root, 0); return manifest(files);
+}
 // Node does not expose ACLs. An ACL may grant access despite these mode checks.
 export function assertNotPlantable(paths: readonly { path: string; kind: "tree" | "node-dir" | "node-file" | "source-file" | "source-dir" }[]): void {
   if (typeof process.getuid !== "function") throw new Error();
@@ -387,7 +407,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     } catch { return false; }
   };
   if (!dependenciesUnchanged()) return fail("deps-digest");
-  let active: string, activePackage: string, activeHash: string;
+  let active: string, activePackage: string, activeHash: string, activeFiles: FileDigest[];
   try {
     if (!isAbsolute(input.activeCli)) throw new Error();
     active = realpathSync(input.activeCli);
@@ -400,8 +420,11 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       dir = parent;
     }
     activePackage = dir;
+    activeFiles = installedFiles(activePackage);
+    if (!activeFiles.some(file => join(activePackage, file.path) === active && file.sha256 === activeHash)) throw new Error();
   } catch { return fail("cli"); }
   const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(stage)); } catch { return false; } };
+  const installedUnchanged = () => { try { return JSON.stringify(activeFiles) === JSON.stringify(installedFiles(activePackage)); } catch { return false; } };
   const beforeChild = (): LaunchCheck | undefined => {
     try {
       const paths: { path: string; kind: "tree" | "node-dir" | "node-file" }[] = [
@@ -426,6 +449,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     if (!unchanged()) return fail("stage-digest");
     try { if (hash(readBounded(active, MAX_BYTES)) !== activeHash) return fail("cli"); }
     catch { return fail("cli"); }
+    if (!installedUnchanged()) return fail("deps-digest");
     return undefined;
   };
   // Node's permission model can add flags back to NODE_OPTIONS during spawn.
@@ -436,14 +460,17 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
     const preload = join(home, "guard.cjs");
     writeFileSync(preload, loadGuard, { mode: 0o600, flag: "wx" });
-    const fixed = [...files.map(file => ({ path: join(stage, file.path), sha256: file.sha256 })), { path: active, sha256: activeHash }];
+    const fixed = [{ path: active, sha256: activeHash }, ...files.map(file => ({ path: join(stage, file.path), sha256: file.sha256 }))];
+    const installed = activeFiles.map(file => ({ path: join(activePackage, file.path), sha256: file.sha256 }));
     const discovered = new Map<string, DependencyDigest>();
     let childNumber = 0;
     const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
     const run = (args: string[], stdin?: string, silent = false) => {
       const refusal = beforeChild(); if (refusal) return { refusal };
       const id = childNumber++, config = join(home, `guard-${id}.json`), output = join(home, `guard-${id}.result`);
-      writeFileSync(config, JSON.stringify({ deps, fixed, expected: expectedDeps ?? null, result: output }), { mode: 0o600, flag: "wx" });
+      // Staged records take precedence if the installed and staged trees overlap.
+      const allowed = args[0] === active ? [...installed, ...fixed] : fixed;
+      writeFileSync(config, JSON.stringify({ deps, fixed: allowed, expected: expectedDeps ?? null, result: output }), { mode: 0o600, flag: "wx" });
       // This is our fixed preload, not an inherited Node startup hook. It removes
       // these two variables before the requested program starts.
       const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1", NODE_V8_COVERAGE: undefined,
@@ -477,6 +504,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       if (helpRun.refusal) return helpRun.refusal;
       if (failed(helpRun.result!)) return fail("cli");
       if (!unchanged()) return fail("stage-digest");
+      if (!installedUnchanged()) return fail("deps-digest");
     }
     const nativeRun = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null));
     if (nativeRun.refusal) return nativeRun.refusal;
@@ -494,6 +522,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     } catch { return fail("native"); }
     if (expectedDeps && JSON.stringify(expectedDeps) !== JSON.stringify(evidence)) return fail("deps-digest");
     if (!unchanged()) return fail("stage-digest");
+    if (!installedUnchanged()) return fail("deps-digest");
     return { ok: true, files, deps: evidence };
   } catch { return fail("runtime"); }
   finally { rmSync(home, { recursive: true, force: true }); }

@@ -233,11 +233,14 @@ it("directly applies a retired target missing all v14 session tables", () => {
   expect(apply(planned.out).code).toBe(0);
 });
 
-it.each(["view", "key-index", "answer-index"] as const)(
+it.each(["view", "key-index", "answer-index", "partial-triggers"] as const)(
   "refuses a conflicting %s before planning a retired target with a missing table", conflict => {
     const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
     const table = conflict === "answer-index" ? "decisions" : "status_pull_requests";
     try {
+      if (conflict === "partial-triggers") for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) {
+        db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`); db.exec(trigger.sql);
+      }
       for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) if (trigger.name.includes(table)) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
       db.exec(`DROP TABLE "${table}"`);
       if (conflict === "view") db.exec("CREATE VIEW status_pull_requests AS SELECT name FROM sessions");

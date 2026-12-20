@@ -1,4 +1,5 @@
 import childProcess, { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fsPromises from "node:fs/promises";
 import { existsSync, mkdtempSync, realpathSync } from "node:fs";
@@ -71,7 +72,6 @@ test("test manager overrides stay inside the isolated site", async ({ onTestFini
   expect(deployEnv(site)).toEqual({ HOME: userInfo().homedir, PATH: [...new Set(path)].join(":"), LANG: process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8",
     SPIDER_TEST_FIXTURE_CHECKOUT: checkout, SPIDER_TEST_ROAM_LAUNCHCTL: launchctl, SPIDER_TEST_ROAM_SYSTEMCTL: systemctl });
   expect(() => deployEnv({ ...site, machine:hub })).toThrow();
-  expect(() => deployEnv({ ...site, root: base })).toThrow();
   const executable = Object.getOwnPropertyDescriptor(process,"execPath")!;
   onTestFinished(() => {Object.defineProperty(process,"execPath",executable);});
   try {
@@ -80,6 +80,10 @@ test("test manager overrides stay inside the isolated site", async ({ onTestFini
   } finally {Object.defineProperty(process,"execPath",executable);}
   vi.stubEnv("SPIDER_TEST_ROAM_LAUNCHCTL", join(base, "external"));
   expect(() => deployEnv(site)).toThrow();
+  vi.stubEnv("SPIDER_TEST_ROAM_LAUNCHCTL", launchctl);
+  await rename(join(isolated, "roam"), join(base, "roam"));
+  vi.stubEnv("VITEST", "");
+  expect(() => deployEnv({ ...site, root: base })).toThrow("unsafe-deploy-environment");
 });
 
 // The manager holds the actual child handle so cleanup waits for its exit.
@@ -135,6 +139,7 @@ async function launchFixture(onTestFinished:(fn:() => void|Promise<void>) => voi
   const socket = join(base,"m.sock"), launchctl = join(bin,"launchctl"), systemctl = join(bin,"systemctl");
   const manager = `#!${process.execPath}\nimport {connect} from 'node:net';\nconst s=connect(${JSON.stringify(socket)});s.on('connect',()=>s.write(JSON.stringify(process.argv.slice(2))+'\\n'));s.on('data',d=>{if(d.toString()==='FIXTURE_ERROR')process.exitCode=1;else process.stdout.write(d)});s.on('end',()=>{});s.on('error',()=>process.exit(1));\n`;
   await writeFile(launchctl,manager,{mode:0o700}); await writeFile(systemctl,manager,{mode:0o700});
+  let otherJob: string | undefined;
   let label = "", workDir = "", loaded = false, freeze = false, failBootstrap = false, badDomain = false, onPrint:(() => void)|undefined, onBootstrap:(() => void)|undefined;
   let afterAck:(() => void)|undefined, afterAckGate:Promise<void>|undefined, releaseAck:(() => void)|undefined;
   server.on("connection", client => {
@@ -168,6 +173,9 @@ async function launchFixture(onTestFinished:(fn:() => void|Promise<void>) => voi
         }
         if (args[0] === "print" && args[1] === `gui/${process.getuid!()}`) {
           client.end(badDomain ? "unavailable" : `${args[1]} = {\n services = {\n${loaded ? ` ${label} = {}\n` : ""} }\n}\n`); return;
+        }
+        if (otherJob && args[0] === "print" && args[1] === `gui/${process.getuid!()}/com.spider.deploy.${otherJob}`) {
+          client.end(`${args[1]} = {\n state = running\n pid = ${process.pid}\n}\n`); return;
         }
         if (args[1] === `gui/${process.getuid!()}/${label}` && loaded && child) {
           if (args[0] === "print") {
@@ -211,6 +219,7 @@ async function launchFixture(onTestFinished:(fn:() => void|Promise<void>) => voi
   return {root,source,modules,bin,pinnedSocket,otherSocket,map,calls,sha,hub,release,approval,coreOne,startFromParent,killStarter,getChild,
     waitReady:() => ready, getLabel:() => label, signalPrint:(fn:() => void) => {onPrint = fn;},
     freezeNext:(fn:() => void) => {freeze = true; onBootstrap = fn;},
+    reportOtherJob:(id:string) => {otherJob = id;},
     failNextBootstrap:() => {failBootstrap = true;}, setBadDomain:(value:boolean) => {badDomain = value;},
     freezeAfterAck:(fn:() => void) => {afterAck = fn; afterAckGate = new Promise<void>(ok => {releaseAck = ok;});},
     releaseAck:() => {releaseAck?.(); afterAckGate = undefined;}};
@@ -518,4 +527,27 @@ test("a missing pinned core holds the run without driving", async ({onTestFinish
   await expect(launchDeploy(f.root,{resume:first.run})).rejects.toThrow("route-unavailable");
   expect(JSON.parse(await readFile(join(dir,"route-hold.json"),"utf8"))).toMatchObject({run:first.run,reason:"route-unavailable"});
   expect(await readFile(join(dir,"observed-env.json"))).toEqual(before);
+});
+
+for (const reason of ["owner-unverified", "node-changed"]) test(`a manual owner cannot acknowledge a run: ${reason}`, async ({onTestFinished}) => {
+  const f = await launchFixture(onTestFinished);
+  f.failNextBootstrap();
+  await expect(launchDeploy(f.root,{release:f.release,approval:f.approval})).rejects.toThrow();
+  const {run,phase} = JSON.parse(await readFile(join(f.root,"roam","deploy","active.json"),"utf8"));
+  expect(phase).toBe("starting");
+  const dir = join(f.root,"roam","deploy","runs",run);
+  f.reportOtherJob(run);
+  // If the identity check regresses, stop at the independent route check.
+  await new Promise<void>(done => f.coreOne.close(() => done()));
+  if (reason === "node-changed") {
+    const file = join(dir,"operator-pin.json"), node = join(f.bin,"hc");
+    const pin = JSON.parse(await readFile(file,"utf8"));
+    const nodeSha256 = createHash("sha256").update(await readFile(node)).digest("hex");
+    await writeFile(`${file}.new`,JSON.stringify({...pin,node,nodeSha256}),{flag:"wx",mode:0o600});
+    await rename(`${file}.new`,file);
+  }
+  const owner = promisify(execFile)(process.execPath,[join(dir,"operator","dist","roam","cli.mjs"),
+    "roam","deploy","--own",run,"--root",f.root],{cwd:dir,env:{}});
+  await expect(owner).rejects.toMatchObject({stderr:expect.stringContaining(`Error: ${reason}`)});
+  expect(existsSync(join(dir,"owner.json"))).toBe(false);
 });

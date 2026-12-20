@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import fs, { closeSync, constants, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import fs, { closeSync, constants, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -41,6 +41,39 @@ it("skips terminal capture JSONL while retaining a real child transcript", () =>
   expect(part.headers).toEqual([expect.objectContaining({ path: child, id: "child" })]);
   expect(part.errors.filter(error => error.code.startsWith("transcript"))).toEqual([]);
   expect(part.transcriptDiscovery?.skippedNonSessions).toBe(2);
+});
+
+it.each([
+  { name: "unproved.jsonl", kind: "file" },
+  { name: "notes.txt", kind: "file" },
+  { name: "subagent-sessions", kind: "directory" },
+  { name: "worker", kind: "child" },
+] as const)("holds an unproved $kind symlink named $name without following it", ({ name, kind }) => {
+  const f = fixture(), target = join(f.outside, "target");
+  if (kind === "file") writeFileSync(target, `${f.header("target")}\n`);
+  else { mkdirSync(target); writeFileSync(join(target, `${RUN}.jsonl`), `${f.header(RUN)}\n`); }
+  const parent = kind === "child" ? join(f.root, "subagent-sessions") : f.root;
+  if (kind === "child") mkdirSync(parent);
+  const link = join(parent, name); symlinkSync(target, link);
+  let followed = false;
+  const originalOpen = fs.openSync, originalReadDir = fs.readdirSync;
+  const accessed = (path: unknown) => typeof path === "string" && (path === link || path.startsWith(`${link}/`));
+  const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((path: Parameters<typeof fs.openSync>[0], ...args: unknown[]) => {
+    if (accessed(path)) { followed = true; throw new Error("Followed transcript link"); }
+    return (originalOpen as (...values: unknown[]) => unknown)(path, ...args);
+  }) as typeof fs.openSync);
+  const readdirSpy = vi.spyOn(fs, "readdirSync").mockImplementation(((path: Parameters<typeof fs.readdirSync>[0], ...args: unknown[]) => {
+    if (accessed(path)) { followed = true; throw new Error("Followed transcript link"); }
+    return (originalReadDir as (...values: unknown[]) => unknown)(path, ...args);
+  }) as typeof fs.readdirSync);
+  onTestFinished(() => { openSpy.mockRestore(); readdirSpy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  const part = f.collect();
+  expect(part.errors).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: "unsafe-transcript", path: link, detail: "Unproved transcript symlink" }),
+  ]));
+  expect(part.headers).toEqual([]);
+  expect(followed).toBe(false);
 });
 
 it("skips a standard-named JSONL whose first line is not a session", () => {

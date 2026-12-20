@@ -428,6 +428,53 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     }
   });
 
+  it.each([
+    { slot: "plan-a", ledger: "Task 1: complete\n", shadow: false },
+    { slot: "plan-a", ledger: "# SDD ledger — plan: plan-a.md\n", shadow: false },
+    { slot: "plan-a-docs-2", ledger: "# SDD ledger — plan: docs/plan-a.md\n", shadow: false },
+    { slot: "plan-a", ledger: "Task 1: complete\n", shadow: true },
+  ])("refreshes an existing default brief in a markerless workspace ($slot, later marker: $shadow)", ({ slot, ledger, shadow }) => {
+    const root = fixture(false);
+    const plan = slot.endsWith("-2") ? "docs/plan-a.md" : "plan-a.md";
+    if (plan.startsWith("docs/")) {
+      fs.mkdirSync(path.join(root, "docs"));
+      fs.copyFileSync(path.join(root, "plan-a.md"), path.join(root, plan));
+      for (const foreign of ["plan-a", "plan-a-docs"]) {
+        const dir = path.join(root, ".superpowers/sdd", foreign);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "plan-path"), "foreign.md\n");
+      }
+    }
+    if (shadow) {
+      const later = path.join(root, ".superpowers/sdd", `plan-a-${path.basename(root)}`);
+      fs.mkdirSync(later, { recursive: true });
+      fs.writeFileSync(path.join(later, "plan-path"), "plan-a.md\n");
+    }
+    const dir = path.join(root, ".superpowers/sdd", slot);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "progress.md"), ledger);
+    const out = path.join(dir, "task-1-brief.md");
+    fs.writeFileSync(out, "previous\n");
+    const result = script(root, sdd, "task-brief", plan, "1");
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(out, "utf8")).toBe("## Task 1: First\n\nA-only requirement.\n\n");
+    expect(fs.readFileSync(path.join(dir, "plan-path"), "utf8")).toBe(`${plan}\n`);
+  });
+
+  it("refuses a brief created during extraction in a markerless workspace", () => {
+    const root = fixture(false);
+    const dir = path.join(root, ".superpowers/sdd/plan-a");
+    const out = path.join(dir, "task-1-brief.md");
+    const bin = path.join(root, "bin");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "progress.md"), "Task 1: complete\n");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "awk"), '#!/bin/sh\nprintf rival > "$BRIEF_OUT"\nexec /usr/bin/awk "$@"\n', { mode: 0o755 });
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `BRIEF_OUT=${out}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1");
+    expect(result.status).not.toBe(0);
+    expect(fs.readFileSync(out, "utf8")).toBe("rival");
+  });
+
   it.each([false, true])("refuses an output directory (symlink: %s) without writing", (symlink) => {
     const root = fixture();
     const dir = path.join(root, "outdir");

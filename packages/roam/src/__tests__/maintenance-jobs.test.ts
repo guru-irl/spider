@@ -1,6 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import nodeFs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { join } from "node:path";
@@ -12,15 +13,17 @@ import * as processIdentity from "../../../subagents/src/process-identity";
 import { hubServiceFile, hubServiceLabel } from "../launchd";
 
 type State = { active: boolean; loaded: boolean; pid: number | null; birth: string | null; node: string; path: string; program: string };
-function fixture(platform: "linux" | "darwin") {
+function fixture(platform: "linux" | "darwin", nested = false) {
   const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-jobs")), "maintenance-jobs-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   vi.stubEnv("HOME", root); onTestFinished(() => { vi.unstubAllEnvs(); });
+  const directory = nested ? join(root, "parent", "LaunchAgents") : root;
+  if (nested) mkdirSync(directory, { recursive: true, mode: 0o700 });
   const labels = platform === "linux" ? ["spider-roam-supervisor.service", "spider-roam-supervisor-v0.service"]
     : [hubServiceLabel(root), hubServiceLabel(root, "v0")];
   const node = join(root, "node"), program = join(root, platform === "linux" ? "supervisor.mjs" : "cli.mjs");
   writeFileSync(node, "", { mode: 0o700 });
-  const files = labels.map((label, i) => platform === "linux" ? join(root, label) : hubServiceFile(root, root, i ? "v0" : undefined));
+  const files = labels.map((label, i) => platform === "linux" ? join(directory, label) : hubServiceFile(root, directory, i ? "v0" : undefined));
   for (const [i, label] of labels.entries()) {
     const definition = platform === "linux" ? renderSupervisorUnit({ node, supervisor: program, coreUnit: "core.service", globalRoot: root, mode: i ? "v0" : undefined })
       : `<key>Label</key><string>${label}</string><key>ProgramArguments</key><array><string>${node}</string><string>${program}</string><string>roam</string><string>${i ? "hub-v0" : "hub"}</string></array><key>SPIDER_GLOBAL_ROOT</key><string>${root}</string>`;
@@ -31,10 +34,11 @@ function fixture(platform: "linux" | "darwin") {
   const states: Record<string, State> = { [labels[0]]: { ...original }, [labels[1]]: { ...original, active: false, pid: null, birth: null } };
   const effects: string[][] = [];
   let oldAlive = false, loseReply = false, failEffect = false, keepAlive = false, keepLoaded = false, mutateDefinition = false, afterStart: Partial<State> = {};
+  let changeParentAfterExit = false, changeParentOnLegacyPrint = false;
   const mutate = () => { if (mutateDefinition) { mutateDefinition = false; writeFileSync(files[0], readFileSync(files[0], "utf8") + "\n# changed\n"); } };
   const response = (value: string | Buffer, code = 0, error = "") => ({ code, stdout: Buffer.from(value), stderr: Buffer.from(error) });
   const processFor = (pid: number) => Object.values(states).find(s => s.active && s.pid === pid) ?? (pid === 123 && oldAlive ? original : undefined);
-  const api = createManagerJobs({ platform, directory: root, uid: process.getuid!(), async run(argv) {
+  const api = createManagerJobs({ platform, directory, uid: process.getuid!(), async run(argv) {
     if (argv[0] === "/usr/bin/systemctl" && argv[2] === "show") {
       mutate();
       const label = argv[3], state = states[label], index = labels.indexOf(label);
@@ -44,6 +48,9 @@ function fixture(platform: "linux" | "darwin") {
     if (argv[0] === "/bin/launchctl" && argv[1] === "print") {
       mutate();
       const label = argv[2].slice(argv[2].lastIndexOf("/") + 1), state = states[label], index = labels.indexOf(label);
+      if (changeParentOnLegacyPrint && label === "com.spider.roam.hub") {
+        changeParentOnLegacyPrint = false; chmodSync(dirname(directory), 0o770);
+      }
       if (!state?.loaded) return response("", 113, "Could not find service");
       return response(`gui/${process.getuid!()}/${label} = {
 	path = ${files[index]}
@@ -68,7 +75,10 @@ ${state.pid ? `\tpid = ${state.pid}\n` : ""}	resource coalition = {
       if (loseReply) { loseReply = false; return response("", -1); }
       return response("");
     }
-    if (argv[0] === "/bin/ps" && argv.includes("-A")) return response(`0\n1\n${Object.values(states).filter(s => s.active).map(s => s.pid).join("\n")}\n${oldAlive ? "123\n" : ""}`);
+    if (argv[0] === "/bin/ps" && argv.includes("-A")) {
+      if (changeParentAfterExit) { changeParentAfterExit = false; changeParentOnLegacyPrint = true; }
+      return response(`0\n1\n${Object.values(states).filter(s => s.active).map(s => s.pid).join("\n")}\n${oldAlive ? "123\n" : ""}`);
+    }
     if (argv[0] === "/bin/ps") {
       const pid = Number(argv[argv.indexOf("-p") + 1]), state = processFor(pid);
       if (!state) return response("", 1);
@@ -85,18 +95,47 @@ ${state.pid ? `\tpid = ${state.pid}\n` : ""}	resource coalition = {
     if (argv[1].endsWith("/environ")) return response(`PATH=${state.path}\0SPIDER_GLOBAL_ROOT=${root}\0`);
     throw new Error("unexpected command");
   }});
-  return { root, labels, files, states, effects, api, original,
+  return { root, directory, labels, files, states, effects, api, original,
+    changeParentBeforeBootstrap() { changeParentAfterExit = true; },
     keepAlive() { keepAlive = true; }, keepLoaded() { keepLoaded = true; }, loseReply() { loseReply = true; }, failEffect() { failEffect = true; }, changeDefinition() { mutateDefinition = true; },
     activateV0() { Object.assign(states[labels[1]], { active: true, loaded: true, pid: 789, birth: birth(333) }); },
     holdLock() { const dir = join(root, "roam", "locks", createHash("sha256").update("roam-hub").digest("hex")); mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(join(dir, "ticket.json"), "{}"); },
     startWith(binding: Partial<State>) { afterStart = binding; },
     addLegacy() {
-      const label = "com.spider.roam.hub", file = join(root, `${label}.plist`);
+      const label = "com.spider.roam.hub", file = join(directory, `${label}.plist`);
       labels.push(label); files.push(file);
       states[label] = { ...original, pid: 789, birth: birth(333) };
       writeFileSync(file, `<key>Label</key><string>${label}</string><key>ProgramArguments</key><array><string>${node}</string><string>${program}</string><string>roam</string><string>hub</string></array><key>SPIDER_GLOBAL_ROOT</key><string>${root}</string>`, { mode: 0o600 });
     } };
 }
+
+it.each([0o770, 0o702, 0o1777])("rejects a launchd definition under a writable ancestor (%s)", async mode => {
+  const f = fixture("darwin", true);
+  chmodSync(dirname(f.directory), mode);
+  await expect(f.api.observeJobs(f.root)).rejects.toThrow("job-unverified");
+  expect(f.effects).toHaveLength(0);
+});
+
+it("rejects a launchd definition under a foreign-owned ancestor", async () => {
+  const f = fixture("darwin", true), target = dirname(f.directory);
+  const lstat = nodeFs.lstatSync, spy = vi.spyOn(nodeFs, "lstatSync");
+  spy.mockImplementation(((path: Parameters<typeof lstat>[0], ...args: unknown[]) => {
+    const stat = lstat(path, ...(args as []));
+    return path === target ? new Proxy(stat, { get: (object, key) => key === "uid" ? process.getuid!() + 1 : Reflect.get(object, key) }) : stat;
+  }) as typeof lstat);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  await expect(f.api.observeJobs(f.root)).rejects.toThrow("job-unverified");
+  expect(f.effects).toHaveLength(0);
+});
+
+it("does not bootstrap when a definition ancestor becomes writable after observation begins", async () => {
+  const f = fixture("darwin", true), jobs = await f.api.observeJobs(f.root);
+  expect(await f.api.drainJobs(f.root, jobs)).toEqual({ ok: true });
+  f.changeParentBeforeBootstrap();
+  expect(await f.api.restoreJobs(f.root, jobs)).toEqual({ ok: false, reason: "job-unverified" });
+  expect(f.effects.some(args => args[1] === "bootstrap")).toBe(false);
+});
 
 it("rejects a launchd executable override hidden in an owned-looking plist", async () => {
   const f = fixture("darwin");

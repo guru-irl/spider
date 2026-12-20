@@ -180,6 +180,12 @@ async function readActive(root:string):Promise<Active|null> {
   try { return activeValue(await pointer(join(root,"roam","deploy","active.json"),ACTIVE_BYTES)); }
   catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
 }
+export async function readRoute(root:string,run:string):Promise<{socket:string;coreId:string}> {
+  if (!isAbsolute(root) || resolve(root) !== root || !uuid(run) || await realpath(root) !== root) throw Error("route-unavailable");
+  const active = await readActive(root);
+  if (!active || active.run !== run) throw Error("route-unavailable");
+  return {...active.route};
+}
 function localSite(root:string):Site {
   const local = readLocalRoamIdentity(root,assertTestConfigPath);
   return {root,agentDir:loadHerdrConfig(root).agentDirectory,machine:local.machineId as Site["machine"],role:local.role,runDir:join(root,"roam","deploy","runs")};

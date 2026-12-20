@@ -7,7 +7,7 @@ export type DeployFakes = {
   route:{
     start(q:Request):Promise<{exit:number;stdout:Buffer}>;
     inspect(q:Request):Promise<{exit:number;stdout:Buffer}>;
-    transfer(direction:"put"|"get",run:string,action:string,ref:Artifact,file:string,limit:number):Promise<void>;
+    transfer(direction:"put"|"get",run:string,action:string,slot:string,ref:Artifact,file:string,limit:number):Promise<void>;
     probe():Promise<ProbeFileRoute>;
   };
   processes:Map<number,{birth:string;running:boolean}>;
@@ -64,8 +64,8 @@ export function deployFakes():DeployFakes {
   const local = new Map<string,Buffer>(), remote = new Map<string,Buffer>();
   const route = {
     start:(q:Request) => send(q,"act"), inspect:(q:Request) => send(q,"observe"),
-    async transfer(direction:"put"|"get",run:string,action:string,ref:Artifact,file:string,limit:number) {
-      const key = artifactPath(site,run,action,ref.name);
+    async transfer(direction:"put"|"get",run:string,action:string,slot:string,ref:Artifact,file:string,limit:number) {
+      const key = artifactPath(site,run,action,slot,ref.name);
       const bytes = direction === "put" ? local.get(file) : remote.get(key);
       if (!bytes || bytes.length !== ref.bytes || bytes.length > limit || createHash("sha256").update(bytes).digest("hex") !== ref.sha256) throw Error("transfer-mismatch");
       if (direction === "put") remote.set(key,Buffer.from(bytes)); else local.set(file,Buffer.from(bytes));

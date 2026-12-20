@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readSessionHeader } from "@spider/herdr/sessions/launcher";
 import { DEFAULT_LIMITS } from "./contracts";
@@ -157,7 +157,8 @@ export function readSelection(file:string):Selection { return transcript(file).s
 
 export type TurnObservation = {session:string;state:"idle"|"busy"|"unknown"|"stopped";ageMs:number|null;seq:number|null;since:number|null;renewedAt:number|null;observedAt:number;boot:string;owner:{pid:number;birth:string}};
 export type CapturedRoster = Roster & {turns:readonly TurnObservation[]};
-type ActionLocation = {run:string;action:Digest};
+type ActionLocation = {run:string;action:Digest;slot:string};
+type RosterSources = {external:ActionLocation;writers:ActionLocation};
 function turnReading(session:Session, turn:import("@spider/herdr/sessions/presence").PresenceMetadata["turn"], now:number):TurnObservation {
   const owner = session.home.owner;
   if (!owner) invalid();
@@ -165,37 +166,24 @@ function turnReading(session:Session, turn:import("@spider/herdr/sessions/presen
   return {session:session.home.sessionId,state:valid ? turn.active ? "busy" : "idle" : "unknown",ageMs:valid ? now-turn.since : null,
     seq:valid ? turn.seq : null,since:valid ? turn.since : null,renewedAt:valid ? turn.renewedAt : null,observedAt:now,boot:session.boot,owner};
 }
-function readArtifact(site:Site, at:ActionLocation, ref:Artifact):Buffer {
-  const candidate = (action:Digest):Buffer|null => {
-    const file = artifactPath(site,at.run,action,ref.name);
-    let fd:number;
-    try { fd = openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
-    try {
-      const before = fstatSync(fd);
-      if (!before.isFile() || before.nlink !== 1 || before.size > 1024*1024 ||
-        process.getuid && before.uid !== process.getuid() || (before.mode & 0o7777) !== 0o600) invalid();
-      const bytes = readFileSync(fd), after = fstatSync(fd), named = lstatSync(file);
-      if (before.dev !== named.dev || before.ino !== named.ino || after.size !== before.size ||
-        before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) invalid();
-      return before.size === ref.bytes && createHash("sha256").update(bytes).digest("hex") === ref.sha256 ? bytes : null;
-    } finally { closeSync(fd); }
-  };
-  const local = candidate(at.action);
-  if (local) return local;
-  // Saved references carry content identity, not their producing action.
-  const entries = readdirSync(join(site.runDir,at.run));
-  if (entries.length > 65536) invalid();
-  for (const action of entries.sort()) if (action !== at.action && /^[a-f0-9]{64}$/.test(action)) {
-    const bytes = candidate(action);
-    if (bytes) return bytes;
-  }
-  return invalid();
+function readArtifact(site:Site, from:ActionLocation, ref:Artifact):Buffer {
+  const file = artifactPath(site,from.run,from.action,from.slot,ref.name);
+  const fd = openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd);
+    if (!before.isFile() || before.nlink !== 1 || before.size > 1024*1024 ||
+      process.getuid && before.uid !== process.getuid() || (before.mode & 0o7777) !== 0o600) invalid();
+    const bytes = readFileSync(fd), after = fstatSync(fd), named = lstatSync(file);
+    if (before.dev !== named.dev || before.ino !== named.ino || after.size !== before.size ||
+      before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || before.size !== ref.bytes ||
+      createHash("sha256").update(bytes).digest("hex") !== ref.sha256) invalid();
+    return bytes;
+  } finally { closeSync(fd); }
 }
 function writeArtifact(site:Site, at:ActionLocation, prefix:string, value:unknown):Artifact {
   const bytes = Buffer.from(canonicalJson(value));
   if (bytes.length > 1024*1024) invalid();
-  const name = `${prefix}-${randomBytes(8).toString("hex")}.json`, file = artifactPath(site,at.run,at.action,name);
+  const name = `${prefix}-${randomBytes(8).toString("hex")}.json`, file = artifactPath(site,at.run,at.action,at.slot,name);
   const fd = openSync(file,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
   try { writeFileSync(fd,bytes); fsyncSync(fd); } finally { closeSync(fd); }
   const dir = openSync(dirname(file),constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
@@ -230,8 +218,8 @@ function validDetail(detail:ActivityDetail,snapshot:ProcessSnapshot,known:(sessi
     (detail.kind === "child" ? Number.isSafeInteger(detail.pid) && detail.pid > 0 && !!detail.birth : detail.kind === "write" && /^[A-Za-z0-9_-]{1,128}$/.test(detail.id)) &&
     snapshot.busy.some(activity => activity.session === detail.session && activity.kind === detail.kind && activity.ageMs === detail.ageMs);
 }
-async function collect(site:Site, external:Artifact, at:ActionLocation, previous?:{roster:Roster;pins:PinnedRoster}, observed?:ProcessSnapshot, controller?:string|null):Promise<CapturedRoster> {
-  readArtifact(site,at,external);
+async function collect(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, previous?:{roster:Roster;pins:PinnedRoster}, observed?:ProcessSnapshot, controller?:string|null):Promise<CapturedRoster> {
+  readArtifact(site,from,external);
   const snapshot = observed ?? await observeProcesses(site);
   if (!snapshot.boot || previous && snapshot.boot !== previous.pins.boot || !Number.isSafeInteger(snapshot.uid) || snapshot.uid < 0 || snapshot.unknown !== 0 || !snapshot.jobs.every(validJob)) invalid();
   const sessions:Session[] = [], busy:Roster["busy"][number][] = [], turns:TurnObservation[] = [], evidence:Record<string,unknown>[] = [], seen = new Set<string>();
@@ -279,15 +267,15 @@ async function collect(site:Site, external:Artifact, at:ActionLocation, previous
   return {sessions,jobs:snapshot.jobs,external,writers,busy,turns};
 }
 
-export async function captureRoster(site:Site, external:Artifact, at:ActionLocation, controller:string|null):Promise<CapturedRoster> {
+export async function captureRoster(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, controller:string|null):Promise<CapturedRoster> {
   if (site.role === "hub" ? typeof controller !== "string" || !controller : controller !== null) invalid();
-  return collect(site,external,at,undefined,undefined,controller);
+  return collect(site,external,from,at,undefined,undefined,controller);
 }
 
-export async function assertQuiet(site:Site, saved:Roster, at:ActionLocation):Promise<void> {
+export async function assertQuiet(site:Site, saved:Roster, from:RosterSources, at:ActionLocation):Promise<void> {
   try {
     for (const session of saved.sessions) parseSession(session);
-    const current = await collect(site,saved.external,at,{roster:saved,pins:pins(site,saved,at)});
+    const current = await collect(site,saved.external,from.external,at,{roster:saved,pins:pins(site,saved,from.writers)});
     if (current.busy.length || current.turns.some(turn => turn.state !== "idle" || !turn.renewedAt)) throw Error("busy");
     writeArtifact(site,at,"quiet",{version:1,quiet:true,writers:current.writers.sha256});
   } catch {
@@ -296,10 +284,10 @@ export async function assertQuiet(site:Site, saved:Roster, at:ActionLocation):Pr
   }
 }
 
-export async function census(site:Site, saved:Roster, at:ActionLocation):Promise<{homes:Home[];writers:Artifact;unknown:number;turns:readonly TurnObservation[];busy:Roster["busy"]}> {
+export async function census(site:Site, saved:Roster, from:RosterSources, at:ActionLocation):Promise<{homes:Home[];writers:Artifact;unknown:number;turns:readonly TurnObservation[];busy:Roster["busy"]}> {
   const sessions = saved.sessions.map(parseSession);
   try {
-    const prior = pins(site,saved,at), snapshot = await observeProcesses(site,sessions);
+    const prior = pins(site,saved,from.writers), snapshot = await observeProcesses(site,sessions);
     if (snapshot.boot !== prior.boot || !Number.isSafeInteger(snapshot.unknown) || snapshot.unknown < 0 || !Array.isArray(snapshot.absent) || !Array.isArray(snapshot.busy) || !Array.isArray(snapshot.details) || !Array.isArray(snapshot.auxiliaries) || !Array.isArray(snapshot.holders)) invalid();
     const wanted = new Map(sessions.map(session => [session.home.sessionId,session]));
     if (wanted.size !== sessions.length) invalid();
@@ -329,7 +317,7 @@ export async function census(site:Site, saved:Roster, at:ActionLocation):Promise
     for (const activity of snapshot.busy) if (!wanted.has(activity.session) || !["child","write"].includes(activity.kind) || !Number.isSafeInteger(activity.ageMs) || activity.ageMs < 0) invalid();
     for (const detail of snapshot.details) if (!validDetail(detail,snapshot,session => wanted.has(session))) invalid();
     const filtered = {...snapshot,rows:live.map(session => found.get(session.home.sessionId)!),busy:snapshot.busy.filter(activity => found.has(activity.session)),details:snapshot.details.filter(detail => found.has(detail.session)),unknown:0};
-    const current = await collect(site,saved.external,at,{roster:{...saved,sessions:live},pins:prior},filtered);
+    const current = await collect(site,saved.external,from.external,at,{roster:{...saved,sessions:live},pins:prior},filtered);
     const turns = sessions.map(session => {
       const currentTurn = current.turns.find(turn => turn.session === session.home.sessionId);
       if (currentTurn) return currentTurn;

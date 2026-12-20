@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,9 +20,12 @@ test("pins both generations, arguments, streams and exits", () => {
   expect(actionId(action,machine,"stage",zero,1)).toBe("9a0d26d38b5458f140b295b1ae6c6508101fed9e04d9cee1218b5e9a3609f319");
   const requestDigests = {act:"a9a2e21b3aaade4c479c2c65bbd0120d6f709b54d839b794bee488e739c17024",observe:"30cf567ec9275bda36adfa26ab92749caacdfd57d43ee5e169fed889bdfa4eb7"};
   for (const role of ["act","observe"] as const) {
-    expect(jobArgv("/node","/entry",{...q,role},"/box/root")).toEqual(["/node","/entry","roam","deploy-job","--role",role,"--run",parent,"--action",action,"--root","/box/root","--request",requestDigests[role]]);
+    const slot = role === "act" ? "act" : `observe-${nonce.replaceAll("-","")}`;
+    expect(jobArgv("/node","/entry",{...q,role},"/box/root",slot)).toEqual(["/node","/entry","roam","deploy-job","--role",role,"--run",parent,"--action",action,"--root","/box/root","--request",requestDigests[role],"--slot",slot]);
   }
-  expect(() => jobArgv("/node","/entry",q,"/box/../root")).toThrow();
+  expect(() => jobArgv("/node","/entry",q,"/box/../root","act")).toThrow();
+  expect(() => jobArgv("/node","/entry",q,"/box/root","in")).toThrow();
+  expect(() => jobArgv("/node","/entry",{...q,role:"observe"},"/box/root",`observe-${"f".repeat(32)}`)).toThrow();
   expect(encodeRequest(q)).toEqual(Buffer.from(requestFile)); expect(parseRequest(Buffer.from(requestFile))).toEqual(q);
   expect(encodeReceipt(r)).toEqual(Buffer.from(stdout)); expect(parseReceipt(Buffer.from(stdout))).toEqual(r);
   expect(jobExit).toEqual({success:0,failed:10,unknown:11,invalid:12});
@@ -50,8 +54,12 @@ test("accepts only a pinned restart row", () => {
 
 test("the shared route exercises real wire bytes and distinguishes loss from failure", async () => {
   const f = deployFakes();
-  expect(artifactPath(f.site,parent,action,"a.json")).toBe(`${f.site.runDir}/${parent}/${action}/a.json`);
-  for (const bad of ["../a","a/b","x..json","a\n"]) expect(() => artifactPath(f.site,parent,action,bad)).toThrow();
+  expect(artifactPath(f.site,parent,action,"act","a.json")).toBe(`${f.site.runDir}/${parent}/${action}/act/a.json`);
+  for (const bad of ["../a","a/b","x..json","a\n"]) expect(() => artifactPath(f.site,parent,action,"act",bad)).toThrow();
+  const observation = `observe-${nonce.replaceAll("-","")}`;
+  expect(artifactPath(f.site,parent,action,"in","a.json")).not.toBe(artifactPath(f.site,parent,action,observation,"a.json"));
+  for (const bad of ["", "../act", "observe-", "observe-"+"f".repeat(31), "observe-"+"F".repeat(32)])
+    expect(() => artifactPath(f.site,parent,action,bad,"a.json")).toThrow();
   f.failure.drop = true;
   await expect(f.route.start(q)).rejects.toThrow();
   expect(f.effects).toEqual([action]);
@@ -61,18 +69,39 @@ test("the shared route exercises real wire bytes and distinguishes loss from fai
   expect(f.effects).toEqual([action]);
 });
 
+test("the shared transfer fake keeps input and action slots distinct", async () => {
+  const f = deployFakes(), bytes = Buffer.from("fixture");
+  const ref = {name:"a.json",bytes:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")};
+  f.local.set("local",bytes);
+  await f.route.transfer("put",parent,action,"in",ref,"local",bytes.length);
+  expect(f.remote.get(artifactPath(f.site,parent,action,"in",ref.name))).toEqual(bytes);
+  expect(f.remote.has(artifactPath(f.site,parent,action,"act",ref.name))).toBe(false);
+});
+
 test("artifact paths refuse links, including through an absent run root", ({onTestFinished}) => {
   const root = mkdtempSync(join(tmpdir(),"deploy-artifacts-"));
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   const site = {...deployFakes().site,runDir:root};
-  const file = artifactPath(site,parent,action,"a.json");
-  mkdirSync(join(root,parent,action),{recursive:true,mode:0o700});
+  const file = artifactPath(site,parent,action,"act","a.json");
+  mkdirSync(join(root,parent,action,"act"),{recursive:true,mode:0o700});
   writeFileSync(file,"a",{flag:"wx",mode:0o600});
-  expect(artifactPath(site,parent,action,"a.json")).toBe(file);
+  expect(artifactPath(site,parent,action,"act","a.json")).toBe(file);
   linkSync(file,join(root,"copy"));
-  expect(() => artifactPath(site,parent,action,"a.json")).toThrow();
+  expect(() => artifactPath(site,parent,action,"act","a.json")).toThrow();
+  symlinkSync(root,join(root,parent,action,"in"));
+  expect(() => artifactPath(site,parent,action,"in","a.json")).toThrow();
   symlinkSync(root,join(root,"redirect"));
-  expect(() => artifactPath({...site,runDir:join(root,"redirect","new")},parent,action,"a.json")).toThrow();
+  expect(() => artifactPath({...site,runDir:join(root,"redirect","new")},parent,action,"act","a.json")).toThrow();
+});
+
+test("allows an artifact file with the same name as its slot", ({onTestFinished}) => {
+  const root = mkdtempSync(join(tmpdir(),"deploy-slot-"));
+  onTestFinished(() => rmSync(root,{recursive:true,force:true}));
+  const site = {...deployFakes().site,runDir:root};
+  mkdirSync(join(root,parent,action,"act"),{recursive:true,mode:0o700});
+  const file = join(root,parent,action,"act","act");
+  writeFileSync(file,"a",{flag:"wx",mode:0o600});
+  expect(artifactPath(site,parent,action,"act","act")).toBe(file);
 });
 
 test("pins the complete child request with a digest parent", () => {
@@ -112,8 +141,8 @@ test("requires private artifact files and directories owned by the caller", ({on
   const root = mkdtempSync(join(tmpdir(),"deploy-modes-"));
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   const site = {...deployFakes().site,runDir:root};
-  const resolve = () => artifactPath(site,parent,action,"a.json");
-  const dir = join(root,parent,action);
+  const resolve = () => artifactPath(site,parent,action,"act","a.json");
+  const dir = join(root,parent,action,"act");
   mkdirSync(dir,{recursive:true,mode:0o700});
   const file = resolve();
   writeFileSync(file,"a",{flag:"wx",mode:0o600});

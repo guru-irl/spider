@@ -40,6 +40,7 @@ const uint = (v:unknown):v is number => Number.isSafeInteger(v) && !Object.is(v,
 const text = (v:unknown,max=256):v is string => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(v);
 const path = (v:unknown):v is string => text(v,4096) && isAbsolute(v) && resolve(v) === v;
 const filename = (v:unknown):v is string => typeof v === "string" && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(v);
+const slotName = (v:unknown):v is string => typeof v === "string" && (v === "in" || v === "act" || /^observe-[a-f0-9]{32}$/.test(v));
 export const isPhase = (v:unknown):v is Phase => deployPhases.some(p => p === v);
 function shape(v:unknown,fields:string,optional?:string):v is Record<string,unknown> {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
@@ -109,13 +110,14 @@ export function encodeRequest(q:Request):Buffer {return encode(request(q),"");}
 export function parseRequest(bytes:Buffer):Request {return decode(bytes,request,"");}
 export function encodeReceipt(r:WireReceipt):Buffer {return encode(receipt(r),"\n");}
 export function parseReceipt(bytes:Buffer):WireReceipt {return decode(bytes,receipt,"\n");}
-export function jobArgv(node:string,entry:string,q:Request,root:string):readonly string[] {
+export function jobArgv(node:string,entry:string,q:Request,root:string,slot:string):readonly string[] {
   check(path(node) && path(entry) && path(root));
   const requestSha256 = createHash("sha256").update(encodeRequest(q)).digest("hex");
-  return [node,entry,"roam","deploy-job","--role",q.role,"--run",q.run,"--action",q.action,"--root",root,"--request",requestSha256];
+  check(slot === (q.role === "act" ? "act" : `observe-${q.nonce.replaceAll("-","")}`));
+  return [node,entry,"roam","deploy-job","--role",q.role,"--run",q.run,"--action",q.action,"--root",root,"--request",requestSha256,"--slot",slot];
 }
-export function artifactPath(site:Site,run:string,action:Digest,name:string):string {
-  check(path(site.runDir) && uuid(run) && digest(action) && filename(name));
+export function artifactPath(site:Site,run:string,action:Digest,slot:string,name:string):string {
+  check(path(site.runDir) && uuid(run) && digest(action) && slotName(slot) && filename(name));
   let ancestor = site.runDir;
   while (!lstatSync(ancestor,{throwIfNoEntry:false})) {
     const up = dirname(ancestor);
@@ -124,12 +126,13 @@ export function artifactPath(site:Site,run:string,action:Digest,name:string):str
   }
   check(realpathSync(ancestor) === ancestor);
   let current = site.runDir;
-  for (const part of ["",run,action,name]) {
-    current = join(current,part);
+  const parts = ["",run,action,slot,name];
+  for (let i=0;i<parts.length;i++) {
+    current = join(current,parts[i]);
     const st = lstatSync(current,{throwIfNoEntry:false});
     if (!st) continue;
     check(realpathSync(current) === current && (!process.getuid || st.uid === process.getuid()));
-    check(part === name ? st.isFile() && st.nlink === 1 && (st.mode & 0o7777) === 0o600 : st.isDirectory() && (st.mode & 0o7777) === 0o700);
+    check(i === parts.length-1 ? st.isFile() && st.nlink === 1 && (st.mode & 0o7777) === 0o600 : st.isDirectory() && (st.mode & 0o7777) === 0o700);
   }
   return current;
 }

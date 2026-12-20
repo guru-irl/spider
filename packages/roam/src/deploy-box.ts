@@ -124,6 +124,7 @@ export async function generatePinnedShim(site: Site, stage: Stage, bundle: strin
   const pkg = join(pinnedSite.root, "roam/deploy/staged", worker.archiveSha256, "package");
   let bytes: Buffer;
   try {
+    assertNotPlantable([{ path: worker.node.path, kind: "node-file" }]);
     // The child rechecks and imports a bounded snapshot, not a mutable staged path.
     bytes = execFileSync("/usr/bin/env", ["-i", worker.node.path, "--input-type=module", "--eval", shimGenerator, pkg, bundle, sha(source), String(source.length)], {
       env: { NODE_V8_COVERAGE: undefined }, stdio: ["ignore", "pipe", "pipe"], timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,

@@ -14,6 +14,7 @@ function fixture(): string {
   mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, "maintenance-hub-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
   vi.spyOn(process, "kill").mockImplementation(() => true);

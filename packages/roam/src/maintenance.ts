@@ -11,6 +11,16 @@ export type Pause = { version: 1; run: string };
 const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const key = "roam-maintenance";
 
+/** Missing enrollment is native; inaccessible or unsafe enrollment stays fenced. */
+export function maintenanceEnrolled(globalRoot: string): boolean {
+  try { lstatSync(join(globalRoot, "roam", "config.json")); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+}
+
+function requireEnrollment(root: string): void {
+  if (!maintenanceEnrolled(root)) throw new Error("Maintenance pause requires an enrolled roaming install");
+}
+
 function directoryInfo(globalRoot: string): { path: string; dev: bigint; ino: bigint; globalDev: bigint; globalIno: bigint } {
   const root = join(globalRoot, "roam");
   assertTestConfigPath(root);
@@ -108,6 +118,7 @@ const locked = withMaintenanceLock;
 
 /** The caller holds withMaintenanceLock through the publication callback. */
 export async function publishNextMaintenanceGeneration(root: string, publish: (generation: number) => Promise<void>): Promise<void> {
+  requireEnrollment(root);
   const previous = generationState(root);
   if (previous.generation === Number.MAX_SAFE_INTEGER) throw Error('Maintenance generation exhausted');
   const generation = previous.generation + 1, file = join(directory(root), 'maintenance-generation.json');
@@ -119,7 +130,9 @@ export async function publishNextMaintenanceGeneration(root: string, publish: (g
 /** Re-read and retry an unconfirmed pause before stopping agents. */
 export async function beginPause(root: string, run: string): Promise<Pause & { status: "paused" | "paused-unconfirmed" }> {
   validateRun(run);
+  requireEnrollment(root);
   return locked(root, async () => {
+    requireEnrollment(root);
     const current = readablePause(root);
     if (current && current.run !== run) throw new Error("Maintenance owned by another run");
     const previous = generationState(root);

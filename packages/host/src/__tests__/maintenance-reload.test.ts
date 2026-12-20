@@ -37,7 +37,10 @@ function fixture(isBox = false, standalone = false) {
   const root = mkdtempSync(join(base, "maintenance-reload-"));
   const prior = paths.globalRoot;
   paths.globalRoot = root;
-  if (!standalone) mkdirSync(join(root, "roam"), { mode: 0o700 });
+  if (!standalone) {
+    mkdirSync(join(root, "roam"), { mode: 0o700 });
+    writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
+  }
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
   vi.spyOn(process, "kill").mockImplementation(() => true);
@@ -45,6 +48,7 @@ function fixture(isBox = false, standalone = false) {
   const key = Symbol.for("spider.auto-reload.v1");
   delete (globalThis as Record<symbol, unknown>)[key];
   const box = isBox ? boxReloadFiles(root) : undefined;
+  if (box) writeFileSync(join(box.globalRoot, "roam", "config.json"), "{}", { mode: 0o600 });
   if (box) { box.install("a", banner(initial)); box.install("b", banner(updated)); box.activate("a"); }
   const file = box?.bundle("a") ?? join(root, "extension.js");
   const install = (identity: typeof initial) => { publishFile(file, banner(identity)); publishFile(`${file}.ready`, banner(identity)); };
@@ -79,6 +83,8 @@ it("reloads manually and automatically on a standalone install without a roam di
   const f = fixture(false, true);
   await f.command();
   expect(f.reload).toHaveBeenCalledOnce();
+  mkdirSync(join(f.root, "roam"), { mode: 0o700 });
+  writeFileSync(join(f.root, "roam", "config.json"), "{}", { mode: 0o600 });
   await beginPause(f.root, run);
   await f.command();
   expect(f.reload).toHaveBeenCalledOnce();

@@ -71,6 +71,7 @@ it.each(["idle", "launching"] as const)("skips a %s launch when pause arrives du
 it("does not launch if pause and resume cross a legacy owner check", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-supervisor")), "supervisor-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   const f = legacy({ kind: "idle", nextAttemptAt: null });
   const inspect = f.ports.inspect;
   let enter!: () => void, release!: () => void, count = 0;
@@ -134,6 +135,7 @@ it("v0 skips a start if pause arrives during activation, then starts after resum
 it("does not start if pause and resume cross a v0 owner check", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-supervisor")), "supervisor-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   const id = "s" as SessionId;
   const home: RunningHome = { sessionId: id, machineId: machine, epoch: 1, moveId: null, updatedAt: 1, state: "running", destination: null };
   const placement: SessionPlacement = { sessionId: id, machineId: machine, repoKey: "repo", workspaceId: "ws", repository: "/repo", cwd: "/repo", file: "/session", stores: [], historyMachine: machine };
@@ -183,6 +185,7 @@ it.each(["legacy", "v0"] as const)("%s entry rejects an unsafe marker and a genu
 it.each(["legacy", "v0"] as const)("%s entry exits cleanly while paused and starts after release", async mode => {
   const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-supervisor")), "supervisor-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); vi.restoreAllMocks(); });
   await beginPause(root, run);

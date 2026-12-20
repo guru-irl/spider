@@ -5,7 +5,8 @@ import { link, mkdir, readdir, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { syncStateDirectory, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { strictFleetJson } from './deploy-wire';
-import { publishNextMaintenanceGeneration, readPause, readPauseGeneration, withMaintenanceLock } from './maintenance';
+import { maintenanceEnrolled as deployEnrolled, publishNextMaintenanceGeneration, readPause, readPauseGeneration, withMaintenanceLock } from './maintenance';
+export { maintenanceEnrolled as deployEnrolled } from './maintenance';
 import type { Job } from './maintenance-jobs';
 import { processStartTime } from '../../subagents/src/process-identity';
 
@@ -18,11 +19,6 @@ type Mode = 'closed' | 'services' | 'roster' | 'normal';
 type State = { version: 1; run: string; generation: number; mode: Mode };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const stateFile = (root: string) => join(root, 'roam', 'deploy-admission.json');
-/** Missing enrollment is native; inaccessible or unsafe enrollment stays fenced. */
-export function deployEnrolled(root: string): boolean {
-  try { lstatSync(join(root, 'roam', 'config.json')); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
-}
 export function deployGeneration(root: string): number | null { return deployEnrolled(root) ? readPauseGeneration(root) : 0; }
 export function deployPause(root: string): ReturnType<typeof readPause> { return deployEnrolled(root) ? readPause(root) : null; }
 export function withDeployAdmission<T>(root: string, work: () => Promise<T>): Promise<T> {

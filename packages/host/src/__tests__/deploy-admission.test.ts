@@ -1,4 +1,4 @@
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -54,6 +54,16 @@ function fixture(options: { realFlush?: boolean } = {}): string {
   writeFileSync(join(root, 'roam', 'config.json'), '{}', { mode: 0o600 });
   return root;
 }
+it.each([false, true])('refuses to pause an unenrolled install without creating state (roam directory=%s)', async hasRoam => {
+  const scratch = join(realpathSync(process.cwd()), '.spider', 'scratch');
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, 'deploy-unenrolled-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  if (hasRoam) mkdirSync(join(root, 'roam'), { mode: 0o700 });
+  await expect(beginPause(root, run)).rejects.toThrow('Maintenance pause requires an enrolled roaming install');
+  expect(readdirSync(root)).toEqual(hasRoam ? ['roam'] : []);
+  if (hasRoam) expect(readdirSync(join(root, 'roam'))).toEqual([]);
+});
 it('closes work and invalidates a prior resume offer across generations', async () => {
   const root = fixture();
   expect(admitDeploy(root, 'work')).toBe(true);

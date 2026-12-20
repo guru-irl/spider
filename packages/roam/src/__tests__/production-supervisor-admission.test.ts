@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished } from "vitest";
@@ -13,6 +13,7 @@ const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 it.each([false, true])("refuses a legacy spawn after a pause while waiting (resume=%s)", async resume => {
   const root = mkdtempSync(join(dirname(scratchDbPath("legacy-admission")), "supervisor-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const generation = readPauseGeneration(root);
   expect(generation).toBe(0);
@@ -35,6 +36,7 @@ it.each([false, true])("refuses a legacy spawn after a pause while waiting (resu
 it.each([false, true])("carries the generation through legacy authorization (pause=%s)", async pause => {
   const root = mkdtempSync(join(dirname(scratchDbPath("legacy-admission")), "supervisor-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const intent: HostIntent = { sessionId: "s", epoch: 1, desired: "running", suspended: null, file: "/session", cwd: "/checkout", moveId: null };
   let row: VersionedIntent = { version: 1, value: { intent, failures: [], supervision: { kind: "idle", nextAttemptAt: null } } };

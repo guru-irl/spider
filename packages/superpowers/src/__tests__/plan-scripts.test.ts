@@ -460,6 +460,47 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     else expect(fs.readFileSync(target, "utf8")).toBe("do not change");
   });
 
+  it.each([
+    { kind: "file", explicit: true },
+    { kind: "symlink", explicit: true },
+    { kind: "file", explicit: false },
+    { kind: "symlink", explicit: false },
+  ])("refuses a $kind appearing while extracting a new brief (explicit: $explicit)", ({ kind, explicit }) => {
+    const root = fixture(false);
+    const bin = path.join(root, "bin");
+    const out = explicit ? path.join(root, "brief.md") : path.join(workspace(root, "plan-a.md"), "task-1-brief.md");
+    const victim = path.join(root, "target.md");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(victim, "do not change");
+    const create = kind === "file" ? 'printf rival > "$BRIEF_OUT"' : 'ln -s "$BRIEF_VICTIM" "$BRIEF_OUT"';
+    fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh\n${create}\nexec /usr/bin/awk "$@"\n`, { mode: 0o755 });
+    const args = explicit ? [out] : [];
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `BRIEF_OUT=${out}`, `BRIEF_VICTIM=${victim}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1", ...args);
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe("");
+    expect(fs.readFileSync(victim, "utf8")).toBe("do not change");
+    if (kind === "file") expect(fs.readFileSync(out, "utf8")).toBe("rival");
+    else expect(fs.lstatSync(out).isSymbolicLink()).toBe(true);
+  });
+
+  it("refuses a new default brief created with its workspace during extraction", () => {
+    const root = fixture(false);
+    const bin = path.join(root, "bin");
+    const dir = path.join(root, ".superpowers/sdd/plan-a");
+    const out = path.join(dir, "task-1-brief.md");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh
+mkdir -p "$BRIEF_DIR"
+printf 'plan-a.md\\n' > "$BRIEF_DIR/plan-path"
+printf rival > "$BRIEF_OUT"
+exec /usr/bin/awk "$@"
+`, { mode: 0o755 });
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `BRIEF_DIR=${dir}`, `BRIEF_OUT=${out}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1");
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe("");
+    expect(fs.readFileSync(out, "utf8")).toBe("rival");
+  });
+
   it.each([false, true])("creates no extra output file during extraction (existing: %s)", (existing) => {
     const root = fixture(false);
     const dir = path.join(root, "output");
@@ -570,6 +611,7 @@ exec /usr/bin/awk "$@"
     expect(fs.statSync(out).mode & 0o7777).toBe(0o200);
     if (result.status !== 0) {
       expect(result.status).not.toBeNull();
+      expect(result.stderr).toMatch(/Permission denied|Operation not permitted|Read-only file system/);
       expect(result.stdout).not.toContain("wrote ");
       fs.chmodSync(out, 0o600);
       expect(fs.readFileSync(out, "utf8")).toBe("previous");
@@ -646,16 +688,33 @@ exec /usr/bin/awk "$@"
     expect(fs.statSync(out).mode & 0o7777).toBe(0o600);
   });
 
-  it("keeps the previous brief when a broken fence hides another task", () => {
-    const root = fixture();
-    const out = path.join(root, "brief.md");
+  it.each([
+    { name: "a broken fence hides another task", plan: "## Task 1: Start\n~~~text\n## Task 2: Finish\n", task: "1", status: 4 },
+    { name: "the requested task is missing", plan: "## Task 1: Start\nWork.\n", task: "2", status: 3 },
+  ])("keeps the previous brief when $name", ({ plan, task, status }) => {
+    const root = fixture(false);
+    const dir = path.join(root, "output");
+    fs.mkdirSync(dir);
+    const out = path.join(dir, "brief.md");
     const previous = Buffer.from([0, 1, 2, 10, 255]);
     fs.writeFileSync(out, previous);
     const inode = fs.statSync(out).ino;
-    fs.writeFileSync(path.join(root, "plan-a.md"), "## Task 1: Start\n~~~text\n## Task 2: Finish\n");
-    expect(script(root, sdd, "task-brief", "plan-a.md", "1", out).status).toBe(4);
+    fs.writeFileSync(path.join(root, "plan-a.md"), plan);
+    const result = script(root, sdd, "task-brief", "plan-a.md", task, out);
+    expect(result.status).toBe(status);
+    expect(result.stdout).toBe("");
     expect(fs.readFileSync(out)).toEqual(previous);
     expect(fs.statSync(out).ino).toBe(inode);
+    expect(fs.readdirSync(dir)).toEqual(["brief.md"]);
+  });
+
+  it.each([false, true])("does not create a workspace when extraction fails (explicit output: %s)", (explicit) => {
+    const root = fixture(false);
+    const args = explicit ? [path.join(root, "brief.md")] : [];
+    const result = script(root, sdd, "task-brief", "plan-a.md", "99", ...args);
+    expect(result.status).toBe(3);
+    expect(fs.existsSync(path.join(root, ".superpowers"))).toBe(false);
+    expect(fs.existsSync(path.join(root, "brief.md"))).toBe(false);
   });
 
   it("ignores fenced task headings and writes an explicit brief destination", () => {

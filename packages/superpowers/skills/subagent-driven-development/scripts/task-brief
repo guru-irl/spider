@@ -10,37 +10,20 @@ plan=$1
 n=$2
 [ -f "$plan" ] || { echo "no such plan file: $plan" >&2; exit 2; }
 case "$n" in *[!0-9]*|'') echo "invalid task number: $n" >&2; exit 2 ;; esac
-if [ -d "${3:-}" ]; then echo "task-brief: output path is a directory: $3" >&2; exit 2; fi
-# Validate ownership even if the caller supplies OUTFILE.
-dir=$(bash "$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
-out=${3:-"$dir/task-${n}-brief.md"}
-if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
-# Publish only a complete brief. On failure leave the previous one intact.
+workspace_script="$(cd "$(dirname "$0")" && pwd)/sdd-workspace"
+candidate=${3:-}
+# Look up an existing workspace without creating or changing it.
+if [ -z "$candidate" ]; then
+  dir=$(bash "$workspace_script" --lookup-only "$plan" 2>/dev/null) || dir=
+  [ -z "$dir" ] || candidate="$dir/task-${n}-brief.md"
+fi
+if [ -d "$candidate" ]; then echo "task-brief: output path is a directory: $candidate" >&2; exit 2; fi
+if [ -L "$candidate" ]; then echo "task-brief: output path is a symlink: $candidate" >&2; exit 2; fi
 existing=0
-[ ! -e "$out" ] || existing=1
-stage="${out}.$$.new"
-if [ "$existing" -eq 1 ]; then
-  saved_umask=$(umask)
-  umask 077
-fi
-set -C
-exec 3> "$stage"
-set +C
-trap 'rm -f -- "$stage"' EXIT
-if [ "$existing" -eq 1 ]; then
-  umask "$saved_umask"
-  # Inherited ACLs can grant access despite umask; remove them before writing.
-  case "$(uname -s)" in
-    Darwin)
-      acl_stage=$stage
-      case "$acl_stage" in -*) acl_stage="./$acl_stage" ;; esac
-      chmod -N "$acl_stage" ;;
-    Linux)
-      if command -v setfacl >/dev/null 2>&1; then setfacl -b -- "$stage"; fi ;;
-  esac
-  chmod -- 600 "$stage"
-fi
-lines=$(awk -v n="$n" '
+[ ! -e "$candidate" ] || existing=1
+# Keep the entire extraction in memory until it succeeds. The sentinel prevents
+# command substitution from stripping the brief's trailing newlines.
+content=$(awk -v n="$n" '
   function task_id(line, id) {
     if (line !~ /^#+[ \t]+Task[ \t]/) return ""
     id = line
@@ -94,7 +77,11 @@ lines=$(awk -v n="$n" '
     if (fence && hidden) exit 4
     if (!found) exit 3
   }
-' "$plan" "$plan" | tee >(wc -l | tr -d ' ') >&3) || {
+' "$plan" "$plan"
+  rc=$?
+  printf x
+  exit "$rc"
+) || {
   rc=$?
   case "$rc" in
     3) echo "task ${n} not found in ${plan} (expected Task ${n}: heading)" >&2 ;;
@@ -102,20 +89,21 @@ lines=$(awk -v n="$n" '
   esac
   exit "$rc"
 }
-exec 3>&-
+content=${content%x}
+lines=$(printf '%s' "$content" | wc -l | tr -d ' ')
 [[ $lines =~ ^[0-9]+$ ]] || { echo "task-brief: could not count lines" >&2; exit 1; }
+# Validate ownership even if the caller supplies OUTFILE, but only after extraction.
+dir=$(bash "$workspace_script" "$plan")
+out=${3:-"$dir/task-${n}-brief.md"}
+[ "$out" = "$candidate" ] || existing=0
+if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
+# Refuse a symlink that appeared during extraction, including a dangling one.
+if [ -L "$out" ]; then echo "task-brief: output path is a symlink: $out" >&2; exit 2; fi
 if [ "$existing" -eq 1 ]; then
-  if ! mode=$(stat -L -f %p -- "$out" 2>/dev/null) || [[ ! $mode =~ ^[0-7]+$ ]]; then
-    mode=$(stat -L -c %a -- "$out")
-  fi
-  if ! group=$(stat -L -f %g -- "$out" 2>/dev/null) || [[ ! $group =~ ^[0-9]+$ ]]; then
-    group=$(stat -L -c %g -- "$out")
-  fi
-  # BSD stat includes the file type; keep only the mode bits.
-  mode=$((8#$mode & 07777))
-  if ! chgrp -- "$group" "$stage" 2>/dev/null; then mode=$((mode & ~070)); fi
-  printf -v mode '%o' "$mode"
-  chmod -- "$mode" "$stage"
+  [ -e "$out" ] || { echo "task-brief: output disappeared: $out" >&2; exit 1; }
+  printf '%s' "$content" > "$out"
+else
+  # A single exclusive open both creates and writes, even for umask 0377.
+  (set -C; printf '%s' "$content" > "$out")
 fi
-mv -- "$stage" "$out"
 echo "wrote ${out}: ${lines} lines"

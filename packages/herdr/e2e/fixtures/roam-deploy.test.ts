@@ -64,17 +64,18 @@ it('the fixture detects the wrong box', async () => {
   };
   expect(await readAfterSwap()).not.toEqual(before);
 
-  const literal = '$(touch x);';
+  const sentinel = `deploy-argv-${randomUUID()}`;
+  const literal = `$(touch ${sentinel});`;
+  const paths = [...fixture.sites.map(site => site.home), suite.root, process.cwd()].map(dir => join(dir, sentinel));
+  for (const path of paths) expect(existsSync(path)).toBe(false);
   for (const box of fixture.sites.slice(1)) {
     const result = await suite.hc(['exec', '--on', box.alias, '--timeout', '15', '--', process.execPath,
       '-e', 'process.stdout.write(JSON.stringify(process.argv.slice(1)))', literal]);
     expect(result.exitCode).toBe(0);
     expect(result.stdout.trim()).toBe(JSON.stringify([literal]));
-    expect(existsSync(join(box.home, 'x'))).toBe(false);
   }
-  expect(existsSync(join(suite.root, 'x'))).toBe(false);
-  expect(existsSync(join(fixture.sites[0].home, 'x'))).toBe(false);
   expect(await fixture.approvalEcho(literal)).toBe(literal);
+  for (const path of paths) expect(existsSync(path)).toBe(false);
 });
 
 it('reaps a detached worker even after a manager request fails', async () => {

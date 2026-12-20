@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import nodeFs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import nodeUrl from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -17,7 +17,7 @@ import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
-import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
+import { assertPreservedCutover, collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
 import { pendingMoveHolds, readDepartures } from "../ledger-upgrade-moves";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, prepareConfirmedBackups, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
@@ -145,6 +145,121 @@ function retiredWorktree(f: ReturnType<typeof roamingInput>, association = true)
   for (const pair of pairs) openDb(pair.target, { fileMustExist: true }).close();
   return { ...pairs[0], repo: pairs[1] };
 }
+
+it("plans retired copies containing vector tables", () => {
+  const f = roamingInput("first");
+  const db = openDb(f.workFiles[1], { fileMustExist: true });
+  try {
+    db.loadVec();
+    db.prepare("INSERT INTO vectors (rowid, embedding) VALUES (?, ?)")
+      .run(1n, Buffer.from(new Float32Array(384).fill(0.5).buffer));
+  } finally { db.close(); }
+  const pair = retiredWorktree(f), before = [readFileSync(pair.source), readFileSync(pair.repo.source)];
+  const { inspection, plan } = fixture("first", f), planned = plan();
+  expect(inspection.impacts.find(item => item.file === pair.source)).toMatchObject({ status: "context" });
+  expect(inspection.impacts.find(item => item.file === pair.repo.source)).toMatchObject({ status: "context" });
+  expect(planned.code, planned.err).toBe(0);
+  for (const [index, path] of [pair.source, pair.repo.source].entries()) expect(readFileSync(path).equals(before[index])).toBe(true);
+});
+
+it("verifies retained vector history on read-only snapshots and detects changes", () => {
+  const work = legacyReplica("worktree", HUB), path = work.db.raw.name;
+  work.db.loadVec();
+  work.db.prepare("INSERT INTO vectors (rowid, embedding) VALUES (?, ?)")
+    .run(1n, Buffer.from(new Float32Array(384).fill(0.5).buffer));
+  work.db.close();
+  const backup = readFileSync(path), backupPath = join(work.root, "backup.db"), currentPath = join(work.root, "current.db");
+  const coldSnapshot = (bytes: Buffer) => { const copy = Buffer.from(bytes); copy[18] = 1; copy[19] = 1; return copy; };
+  const backupSnapshot = coldSnapshot(backup); writeFileSync(backupPath, backupSnapshot);
+  const db = openDb(path, { fileMustExist: true });
+  try { db.exec("DROP TABLE IF EXISTS todos_fts; DROP TABLE todos"); } finally { db.close(); }
+  const current = readFileSync(path), currentSnapshot = coldSnapshot(current); writeFileSync(currentPath, currentSnapshot);
+  const filesBefore = readdirSync(work.root).sort();
+  expect(() => assertPreservedCutover(backup, current, [], "generation", "worktree")).not.toThrow();
+  expect(() => assertPreservedCutover(backupPath, currentPath, [], "generation", "worktree")).not.toThrow();
+  const readonly = openSqliteRaw(currentPath, { readonly: true, fileMustExist: true });
+  try {
+    expect(() => assertPreservedCutover(backup, readonly, [], "generation", "worktree")).not.toThrow();
+    expect(readonly.readonly).toBe(true);
+  } finally { readonly.close(); }
+  expect(readdirSync(work.root).sort()).toEqual(filesBefore);
+  expect(readFileSync(backupPath).equals(backupSnapshot)).toBe(true);
+  expect(readFileSync(currentPath).equals(currentSnapshot)).toBe(true);
+  expect(readFileSync(path).equals(current)).toBe(true);
+  const changed = openDb(path, { fileMustExist: true });
+  try {
+    changed.loadVec();
+    changed.prepare("UPDATE vectors SET embedding=? WHERE rowid=?")
+      .run(Buffer.from(new Float32Array(384).fill(0.25).buffer), 1n);
+  } finally { changed.close(); }
+  expect(() => assertPreservedCutover(backup, readFileSync(path), [], "generation", "worktree"))
+    .toThrow(/retained table history changed/i);
+});
+
+it("reports a failed vector extension load as a cutover hold", () => {
+  const f = roamingInput("first"), pair = retiredWorktree(f);
+  const sqliteVec = createRequire(import.meta.url)("sqlite-vec") as { getLoadablePath(): string };
+  const spy = vi.spyOn(sqliteVec, "getLoadablePath").mockImplementation(() => { throw new Error("fixture extension failure"); });
+  onTestFinished(() => spy.mockRestore());
+  const part = collectOffline(f.sources[1], { cohort: "joined", scratchRoot: f.control });
+  for (const path of [pair.source, pair.target]) {
+    expect(part.files.find(file => file.path === path)?.errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "cutover-digest-unavailable", detail: expect.stringMatching(/extension/i) }),
+    ]));
+  }
+});
+
+it("reports a vector extension load failure during apply without writing", () => {
+  const f = roamingInput("first"), pair = retiredWorktree(f), { plan, apply } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const before = readFileSync(pair.target);
+  const sqliteVec = createRequire(import.meta.url)("sqlite-vec") as { getLoadablePath(): string };
+  const spy = vi.spyOn(sqliteVec, "getLoadablePath").mockImplementation(() => { throw new Error("fixture extension failure"); });
+  onTestFinished(() => spy.mockRestore());
+  const result = apply(planned.out);
+  expect(result.code).not.toBe(0);
+  expect(result.err).toBe("Unable to load sqlite-vec extension.");
+  expect(readFileSync(pair.target).equals(before)).toBe(true);
+  expect(existsSync(join(f.sources[1].globalRoot, "roam", "backups"))).toBe(false);
+});
+
+it.each([1, 2] as const)("rejects extra conversation metadata columns before planning a retired copy: format %s", format => {
+  const f = roamingInput("first"), repo = openDb(f.sources[1].repos[0].path, { fileMustExist: true });
+  try {
+    repo.exec(`${CONVERSATIONS_SCHEMA} DELETE FROM conversation_meta;
+      ALTER TABLE conversation_meta ADD COLUMN extra TEXT DEFAULT 'default'`);
+  } finally { repo.close(); }
+  const pair = retiredWorktree(f);
+  temporaryRelease(f.control);
+  const parts = f.sources.map(source => {
+    chmodSync(join(source.globalRoot, "roam"), 0o700);
+    if (source.repos.length) {
+      const db = openDb(source.repos[0].path, { fileMustExist: true });
+      try { db.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1"); } finally { db.close(); }
+    }
+    const content = collectOffline(source, { cohort: "joined", scratchRoot: f.control, format });
+    return { content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") };
+  });
+  const refs = parts.flatMap(part => part.content.files.map(file => ({ part: part.sha256, file: file.path })));
+  const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key,
+    parts: parts.filter(part => part.content.files.some(file => file.inventory?.storeKey === key)).map(part => part.sha256) }));
+  const manifest = join(f.control, "unsupported-meta.json"), output = join(f.control, "unsupported-meta-plan.json");
+  writeFileSync(manifest, canonicalScopedJson({ version: 1, cohort: "joined", parts, writers: refs, stores: refs, holders, resolutions: [] }), { mode: 0o600 });
+  const paths = [join(f.sources[1].globalRoot, "spider.db"), pair.target, pair.repo.target];
+  const before = paths.map(path => readFileSync(path));
+  let err = "";
+  const code = runLedgerUpgradeCli(["plan", "--manifest", manifest, "--limit", "65536", "--out", output],
+    { out: () => {}, err: text => { err += text; } });
+  expect(code).not.toBe(0);
+  expect(err).toBe("Unsupported conversation metadata layout.\n");
+  expect(existsSync(output)).toBe(false);
+  expect(existsSync(join(f.sources[1].globalRoot, "roam", "backups"))).toBe(false);
+  for (const [index, path] of paths.entries()) {
+    expect(readFileSync(path).equals(before[index])).toBe(true);
+    expect(before[index].readUInt32BE(60)).toBe(14);
+  }
+});
 
 it.each(["first", "compact"] as const)("retains a proved retired copy as context while confirming and applying its active copy: %s", mode => {
   const f = roamingInput("first"), { source, target } = retiredWorktree(f);
@@ -708,7 +823,7 @@ it("upgrades a cutover copy with gaps in unprojected row identities", () => {
   finally { db.close(); }
 });
 
-it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty", "repo-empty-counter", "repo-empty-generation", "repo-empty-extra", "repo-conversation", "repo-counter", "repo-generation", "repo-schema"] as const)("resumes after the %s retired-copy targets commit first", completed => {
+it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty", "repo-empty-counter", "repo-empty-generation", "repo-conversation", "repo-counter", "repo-generation", "repo-schema"] as const)("resumes after the %s retired-copy targets commit first", completed => {
   const f = roamingInput("first");
   if (completed.startsWith("repo-")) {
     const db = openDb(f.sources[1].repos[0].path, { fileMustExist: true });
@@ -716,7 +831,6 @@ it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty",
       DROP TABLE IF EXISTS conversation_lease; DROP TABLE IF EXISTS conversation_messages;
       DROP TABLE IF EXISTS conversation_sessions; DROP TABLE IF EXISTS conversation_meta`);
       if (completed.startsWith("repo-empty")) db.exec(`${CONVERSATIONS_SCHEMA} DELETE FROM conversation_meta`);
-      if (completed === "repo-empty-extra") db.exec("ALTER TABLE conversation_meta ADD COLUMN extra TEXT DEFAULT 'default'");
       if (completed === "repo-old-content") db.exec(`${CONVERSATIONS_SCHEMA}
         INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('old',3,'now');
         INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,text)
@@ -733,13 +847,12 @@ it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty",
     : completed.startsWith("repo") ? [pair.repo.target] : [pair.target, pair.repo.target];
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
   upgradeLocal(files.filter(file => paths.includes(file.inventory.file.path)), HUB);
-  if (completed === "repo-conversation" || completed === "repo-counter" || completed === "repo-generation" || completed === "repo-schema" || completed === "repo-empty-counter" || completed === "repo-empty-generation" || completed === "repo-empty-extra") {
+  if (completed === "repo-conversation" || completed === "repo-counter" || completed === "repo-generation" || completed === "repo-schema" || completed === "repo-empty-counter" || completed === "repo-empty-generation") {
     const db = openDb(pair.repo.target, { fileMustExist: true });
     try {
       if (completed === "repo-conversation") db.exec("INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('unproved',1,'now')");
       else if (completed === "repo-counter" || completed === "repo-empty-counter") db.exec("UPDATE conversation_meta SET next_seq=next_seq+1");
       else if (completed === "repo-generation" || completed === "repo-empty-generation") db.exec("UPDATE conversation_meta SET generation='00000000000000000000000000000000'");
-      else if (completed === "repo-empty-extra") db.exec("UPDATE conversation_meta SET extra='unproved'");
       else db.exec("ALTER TABLE conversation_sessions ADD COLUMN unrelated TEXT");
     } finally { db.close(); }
     expect(apply(planned.out).code).not.toBe(0);

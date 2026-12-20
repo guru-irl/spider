@@ -15,7 +15,7 @@ import type { CheckedFile, Completion, HomeProof, Sha } from "@spider/db-core/ro
 import type { MachineId, Scope, StoreKey } from "@spider/db-core/roam/types";
 import type { FileImpact, InventoryBundle, Manifest, ManifestPart, Resolution, UpgradePlan } from "./ledger-upgrade-contracts";
 import { confirmedFiles, confirmUpgrade, verifyHomeEvidence } from "./ledger-upgrade-check";
-import { assertPreservedCutover, coldDatabaseDigest, collectOffline, copyCommittedDatabase, cutoverDigest, cutoverFileDigest, EVIDENCE_BUNDLE_LIMIT, EVIDENCE_COMPACT_BUNDLE_LIMIT, inspectBundleFile, type RecoverySource } from "./ledger-upgrade-inventory";
+import { assertPreservedCutover, coldDatabaseDigest, collectOffline, copyCommittedDatabase, cutoverDigest, cutoverFileDigest, EVIDENCE_BUNDLE_LIMIT, EVIDENCE_COMPACT_BUNDLE_LIMIT, inspectBundleFile, UnsupportedConversationMetadataError, VectorExtensionError, type RecoverySource } from "./ledger-upgrade-inventory";
 import { checkedPlan, UnsupportedResolutions, type RetiredCopy } from "./ledger-upgrade-replay";
 import { readLocalRoamIdentity } from "./local-identity";
 
@@ -625,6 +625,8 @@ function compareSources(local: ManifestPart, current: ManifestPart, recovered: R
 export function verifyCollectedSources(local: ManifestPart, scratchRoot: string,
   recovery: ReadonlyMap<string, RecoverySource> = new Map()): void {
   const current = collectOffline(local.sources, { cohort: local.cohort, scratchRoot, recovery, format: local.version });
+  if (current.files.some(file => file.errors.some(error => error.code === "cutover-digest-unavailable" &&
+      error.detail === "Unable to load sqlite-vec extension"))) throw new VectorExtensionError(undefined);
   compareSources(local, current, new Set(recovery.keys()));
 }
 
@@ -778,8 +780,10 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
     }
     return 0;
   } catch (error) {
-    io.err(error instanceof UnsupportedResolutions || error instanceof UnmatchedRepoRowError || error instanceof MissingJournalError
-      ? `${error.message}\n` : "Ledger migration request refused.\n");
+    io.err(error instanceof UnsupportedConversationMetadataError ? "Unsupported conversation metadata layout.\n" :
+      error instanceof VectorExtensionError ? "Unable to load sqlite-vec extension.\n" :
+      error instanceof UnsupportedResolutions || error instanceof UnmatchedRepoRowError || error instanceof MissingJournalError
+        ? `${error.message}\n` : "Ledger migration request refused.\n");
     return 1;
   }
 }

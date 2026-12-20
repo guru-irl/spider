@@ -1,5 +1,6 @@
 import { isBoxParticipant, pendingMoveHolds, readDepartures } from "./ledger-upgrade-moves";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -36,6 +37,17 @@ const TRANSCRIPT_LINE_LIMIT = 128 * 1024 * 1024;
 const ENTRY_LIMIT = 10000;
 const TRANSCRIPT_LIMIT = 250000;
 const ROW_LIMIT = 2000000;
+const require = createRequire(import.meta.url);
+export class VectorExtensionError extends Error {
+  constructor(cause: unknown) { super("Unable to load sqlite-vec extension", { cause }); }
+}
+function loadVecExtension(db: Database.Database): void {
+  try {
+    const sqliteVec = require("sqlite-vec") as { getLoadablePath(): string };
+    db.loadExtension(sqliteVec.getLoadablePath());
+  } catch (error) { throw new VectorExtensionError(error); }
+}
+
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const inside = (root: string, path: string) => { const rel = relative(root, path); return rel === "" || !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
@@ -387,6 +399,7 @@ export function cutoverDigest(snapshot: Buffer | DatabaseSnapshot | Database.Dat
   else db = openSnapshot(snapshot);
   const digest = createHash("sha256").update("spider-cutover-content-v1\n");
   try {
+    loadVecExtension(db);
     const schema = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Record<string, unknown>[];
     digest.update(canonicalScopedJson(schema));
     const tableList = db.prepare("PRAGMA table_list").all() as { schema: string; name: string; wr: number }[];
@@ -500,6 +513,8 @@ export function assertPreservedCutover(backup: Buffer | string, current: Buffer 
     Buffer.isBuffer(current) ? openMemorySnapshot(current) : current; }
   catch (error) { old.close(); throw error; }
   try {
+    loadVecExtension(old);
+    loadVecExtension(live);
     const schema = (db: Database.Database) => db.prepare("SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")
       .all() as { name: string; sql: string | null }[];
     const before = schema(old), after = schema(live), prior = new Map(before.map(table => [table.name, table.sql]));
@@ -1154,7 +1169,11 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
     for (const file of [target, ...candidates]) {
       const snapshot = snapshots.get(file.path);
       if (!snapshot) continue;
-      try { file.cutoverDigest = cutoverDigest(snapshot, link.store_key); } catch { /* Incomplete comparison remains a hold. */ }
+      try { file.cutoverDigest = cutoverDigest(snapshot, link.store_key); }
+      catch (error) {
+        file.errors.push({ code: "cutover-digest-unavailable", detail: error instanceof VectorExtensionError
+          ? "Unable to load sqlite-vec extension" : "Unable to compute cutover digest" });
+      }
     }
   }
   const proofPart = { version: format, machine: sources.machine, sources, files: fileList, catalog };
@@ -1608,6 +1627,21 @@ function checkTables(value: unknown, compactEvents = false): void {
     }
   }
 }
+export class UnsupportedConversationMetadataError extends Error {
+  constructor() { super("Unsupported conversation metadata layout"); }
+}
+let conversationMetaSchema: string | undefined;
+function expectedConversationMetaSchema(): string {
+  if (conversationMetaSchema === undefined) {
+    const template = openSqliteRaw(":memory:");
+    try {
+      template.exec(CONVERSATIONS_SCHEMA);
+      conversationMetaSchema = (template.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='conversation_meta'")
+        .get() as { sql: string }).sql;
+    } finally { template.close(); }
+  }
+  return conversationMetaSchema;
+}
 function checkInventory(value: unknown, path: string, scope: string, format: 1 | 2): asserts value is LegacyInventory {
   shape(value, ["version", "scope", "file", "machine", "stream", "storeKey", "nativeProject", "head", "digest", "schema", "tables"]);
   if (!Number.isSafeInteger(value.version) || Number(value.version) < 0 || Number(value.version) > 14 || value.scope !== scope ||
@@ -1628,6 +1662,12 @@ function checkInventory(value: unknown, path: string, scope: string, format: 1 |
   for (const row of value.schema) {
     shape(row, ["type", "name", "tbl_name", "sql"]);
     if (!text(row.type) || !text(row.name) || !text(row.tbl_name) || !(row.sql === null || typeof row.sql === "string")) throw new Error("Invalid schema evidence");
+  }
+  if (scope === "repo") {
+    const metadata = value.schema.filter(record).filter(row => row.type === "table" && typeof row.name === "string" && row.name.toLowerCase() === "conversation_meta");
+    if (metadata.length && (metadata.length !== 1 || metadata[0].sql !== expectedConversationMetaSchema())) {
+      throw new UnsupportedConversationMetadataError();
+    }
   }
   checkTables(value.tables, format === 2 && scope === "worktree" && value.version === 14);
   const { digest, ...body } = value;

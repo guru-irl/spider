@@ -7,6 +7,8 @@ import nodeFs, {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+// @ts-expect-error The shim is an executable JavaScript build helper.
+import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 import { inspectArchive, sourceInventory } from "../../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error Source packaging utility.
 import { decodePack, encodePack, describePack } from "../../../../scripts/release/deploy-platforms.mjs";
@@ -358,7 +360,7 @@ function local(options: { shimSource?: string; runnableNode?: boolean; swapShim?
   const replacement = join(root, "replacement.mjs");
   if (options.swapShim !== undefined) writeFileSync(replacement, options.swapShim, { mode: 0o600 });
   const swap = options.swapShim === undefined ? "" :
-    `for arg do if [ -f "$arg/scripts/extension-shim.mjs" ]; then /bin/cp '${replacement}' "$arg/scripts/extension-shim.mjs"; fi; done\n`;
+    `for arg do if [ -f "$arg/scripts/extension-shim.mjs" ]; then /bin/cp '${replacement}' "$arg/scripts/.replacement.mjs" && /bin/mv "$arg/scripts/.replacement.mjs" "$arg/scripts/extension-shim.mjs"; fi; done\n`;
   const wrapper = `#!/bin/sh\nprintf invoked > '${join(root, "node-invoked")}'\n${swap}exec '${process.execPath}' "$@"\n`;
   writeFileSync(node, options.runnableNode ? wrapper : "synthetic", { mode: 0o700 });
   const action = "e".repeat(64); mkdirSync(join(site.runDir, run, action, "in"), { recursive: true, mode: 0o700 });
@@ -412,21 +414,24 @@ it("generates only the approved shim from the verified staged module", async () 
   const { site, prepare } = local({ runnableNode: true }), staged = await prepare(), bundle = join(site.root, "release/dist/extension.js");
   const expected = Buffer.from(`shim:${bundle}\n`);
   expect(await generatePinnedShim(site, staged.worker, bundle, hash(expected))).toEqual(expected);
-  await expect(generatePinnedShim(site, staged.worker, bundle, "f".repeat(64))).rejects.toThrow();
+  await expect(generatePinnedShim(site, staged.worker, bundle, "f".repeat(64))).rejects.toThrow("evidence-conflict");
+  await expect(generatePinnedShim(site, staged.worker, "relative/dist/extension.js", hash(expected))).rejects.toThrow("install-input-invalid");
+  await expect(generatePinnedShim(site, staged.worker, bundle, "bad")).rejects.toThrow("install-input-invalid");
   writeFileSync(join(staged.packageDir, "scripts/extension-shim.mjs"), "changed");
-  await expect(generatePinnedShim(site, staged.worker, bundle, hash(expected))).rejects.toThrow();
+  await expect(generatePinnedShim(site, staged.worker, bundle, hash(expected))).rejects.toThrow("stage-unverified");
 });
 
 it("generates with the pinned node, an empty environment and no stdin", async () => {
   const shimSource = `import { readFileSync } from "node:fs";
 export function extensionShim(bundle) {
-  if (process.pid === ${process.pid} || process.env.NODE_OPTIONS || process.env.SPIDER_SHIM_SECRET || readFileSync(0).length) throw Error("unsafe process");
+  if (process.pid === ${process.pid} || process.env.NODE_OPTIONS || process.env.NODE_V8_COVERAGE || process.env.SPIDER_SHIM_SECRET || readFileSync(0).length) throw Error("unsafe process");
   return "shim:" + bundle + "\\n";
 }\n`;
   const { site, prepare } = local({ shimSource, runnableNode: true });
-  onTestFinished(() => vi.unstubAllEnvs());
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   const staged = await prepare(), bundle = join(site.root, "release $HOME 'quotes'/dist/extension.js");
   vi.stubEnv("NODE_OPTIONS", "--require=/nonexistent-shim-preload.cjs");
+  vi.stubEnv("NODE_V8_COVERAGE", join(site.root, "coverage"));
   vi.stubEnv("SPIDER_SHIM_SECRET", "not for the generator");
   const expected = Buffer.from(`shim:${bundle}\n`);
   expect(await generatePinnedShim(site, staged.worker, bundle, hash(expected))).toEqual(expected);
@@ -443,6 +448,31 @@ export function extensionShim(bundle) { return "shim:" + bundle + "\\n"; }
   await expect(generatePinnedShim(site, staged.worker, bundle, hash(Buffer.from(`shim:${bundle}\n`)))).rejects.toThrow("stage-unverified");
   expect(existsSync(join(staged.packageDir, "executed"))).toBe(false);
 });
+
+it("reproduces the shipped generator's exact shim bytes", async () => {
+  const shimSource = readFileSync(join(process.cwd(), "scripts/extension-shim.mjs"), "utf8");
+  const { site, prepare } = local({ shimSource, runnableNode: true });
+  const staged = await prepare(), bundle = join(site.root, "release with spaces/dist/extension.js");
+  const expected = Buffer.from(extensionShim(bundle));
+  expect(await generatePinnedShim(site, staged.worker, bundle, hash(expected))).toEqual(expected);
+});
+
+it.each([1024 * 1024, 1024 * 1024 + 1])("enforces the shim output limit at %s bytes", async size => {
+  const shimSource = `export function extensionShim() { return "x".repeat(${size}); }\n`;
+  const { site, prepare } = local({ shimSource, runnableNode: true });
+  const staged = await prepare(), bundle = join(site.root, "release/dist/extension.js");
+  const expected = Buffer.alloc(size, "x");
+  if (size === 1024 * 1024) expect(await generatePinnedShim(site, staged.worker, bundle, hash(expected))).toEqual(expected);
+  else await expect(generatePinnedShim(site, staged.worker, bundle, hash(expected))).rejects.toThrow("evidence-conflict");
+});
+
+it.each(["export const extensionShim = 1;", "export function extensionShim() { return null; }"])(
+  "rejects an invalid staged generator: %s", async shimSource => {
+    const { site, prepare } = local({ shimSource, runnableNode: true });
+    const staged = await prepare(), bundle = join(site.root, "release/dist/extension.js");
+    await expect(generatePinnedShim(site, staged.worker, bundle, "f".repeat(64))).rejects.toThrow("stage-unverified");
+  },
+);
 
 it("verifies a Mac release copy containing exactly its approved read-only record", async () => {
   const { site, prepare, manifest, tgz } = local(), staged = await prepare(), copy = join(site.root, "with-record");

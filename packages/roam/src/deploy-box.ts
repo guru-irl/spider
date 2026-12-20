@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -88,16 +89,48 @@ export function parseInstallInputs(value: unknown): InstallInputs {
   return value as InstallInputs;
 }
 
+const shimGenerator = `
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+const size = Number(process.argv[4]);
+const fd = openSync(join(process.argv[1], "scripts/extension-shim.mjs"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+let source;
+try {
+  const stat = fstatSync(fd);
+  if (!stat.isFile() || stat.size !== size) throw Error("stage-unverified");
+  const buffer = Buffer.alloc(size + 1);
+  let used = 0;
+  while (used < buffer.length) {
+    const count = readSync(fd, buffer, used, buffer.length - used, null);
+    if (!count) break;
+    used += count;
+  }
+  source = buffer.subarray(0, used);
+} finally { closeSync(fd); }
+if (source.length !== size || createHash("sha256").update(source).digest("hex") !== process.argv[3]) throw Error("stage-unverified");
+const module = await import("data:text/javascript;base64," + source.toString("base64"));
+if (typeof module.extensionShim !== "function") throw Error("stage-unverified");
+const value = module.extensionShim(process.argv[2]);
+if (typeof value !== "string") throw Error("stage-unverified");
+process.stdout.write(value);
+`;
+
 export async function generatePinnedShim(site: Site, stage: Stage, bundle: string, expectedSha256: string): Promise<Buffer> {
   if (!isAbsolute(bundle) || resolve(bundle) !== bundle || !bundle.endsWith("/dist/extension.js") ||
       /[\x00-\x1f\x7f]/.test(bundle) || !digest(expectedSha256)) throw Error("install-input-invalid");
-  const source = await readLocalStageFile(site, stage, "scripts/extension-shim.mjs");
-  const moduleUrl = `data:text/javascript;base64,${source.toString("base64")}`;
-  const module = await import(/* @vite-ignore */ moduleUrl) as { extensionShim?: (file: string) => unknown };
-  if (typeof module.extensionShim !== "function") throw Error("stage-unverified");
-  const value = module.extensionShim(bundle);
-  if (typeof value !== "string") throw Error("stage-unverified");
-  const bytes = Buffer.from(value);
+  const pinnedSite = structuredClone(site), worker = structuredClone(stage);
+  const source = await readLocalStageFile(pinnedSite, worker, "scripts/extension-shim.mjs");
+  const pkg = join(pinnedSite.root, "roam/deploy/staged", worker.archiveSha256, "package");
+  let bytes: Buffer;
+  try {
+    // The child rechecks and imports a bounded snapshot, not a mutable staged path.
+    bytes = execFileSync("/usr/bin/env", ["-i", worker.node.path, "--input-type=module", "--eval", shimGenerator, pkg, bundle, sha(source), String(source.length)], {
+      env: { NODE_V8_COVERAGE: undefined }, stdio: ["ignore", "pipe", "pipe"], timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
+    });
+  } catch (error) {
+    throw Error((error as NodeJS.ErrnoException).code === "ENOBUFS" ? "evidence-conflict" : "stage-unverified");
+  }
   if (bytes.length > 1024 * 1024 || sha(bytes) !== expectedSha256) throw Error("evidence-conflict");
   return bytes;
 }

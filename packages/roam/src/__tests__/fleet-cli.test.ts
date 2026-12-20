@@ -1,9 +1,10 @@
+import { workerPins, type FleetSpec } from "../fleet-record";
+import { fixtureBuild } from "./deploy-fakes";
 import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runFleet } from "../fleet-cli";
-import type { FleetSpec } from "../fleet-record";
 
 vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 
@@ -18,7 +19,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "fleet-cli-")); roots.push(root);
   const directory = join(root, "run"); mkdirSync(directory, { mode: 0o700 });
   const spec = join(root, "input.json");
-  const value: FleetSpec = { version: 2, hub: target, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run: runId, readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "v1", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
+  const value: FleetSpec = { version: 2, hub: target, archiveSha256: digest, ...workerPins(runId,{[target]:digest}), rosterSha256: digest, drainBudgetMs: 120000, run: runId, readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: fixtureBuild, machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
   writeFileSync(spec, JSON.stringify(value, null, 2), { mode: 0o600 });
   const out: string[] = [], err: string[] = [];
   const io = { out: (s: string) => out.push(s), err: (s: string) => err.push(s) };

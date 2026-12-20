@@ -1,10 +1,11 @@
+import { buildLines, presenceBuild, workerFor, workerPins, closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
+import { fixtureBuild } from "./deploy-fakes";
 import { actionId, canonicalJson } from "../deploy-wire";
 import { createHash } from "node:crypto";
 import { chmod, link, lstat, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
-import { closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
 
 vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 
@@ -15,9 +16,9 @@ async function replace(file:string,data:string) {
 const machine = "00000000-0000-4000-8000-000000000001";
 
 const digest = "a".repeat(64);
-const spec: FleetSpec = { version: 2, hub: machine, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run: "00000000-0000-4000-8000-000000000003", readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "build", machines: [machine], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [machine]: digest } };
+const spec: FleetSpec = { version: 2, hub: machine, archiveSha256: digest, ...workerPins("00000000-0000-4000-8000-000000000003",{[machine]:digest}), rosterSha256: digest, drainBudgetMs: 120000, run: "00000000-0000-4000-8000-000000000003", readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: fixtureBuild, machines: [machine], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [machine]: digest } };
 
-const specHash = createHash("sha256").update(JSON.stringify(spec,Object.keys(spec).concat(machine).sort())).digest("hex");
+const specHash = createHash("sha256").update(canonicalJson(spec)).digest("hex");
 const action = actionId(spec.run,machine,"preflight",specHash,0);
 
 test("racing writers persist one intent and reopening observes it", async ({ onTestFinished }) => {
@@ -135,7 +136,7 @@ test("an observed unknown effect cannot be reclassified as unpublished", async (
 
 const sibling = "00000000-0000-4000-8000-000000000006";
 const hub = "00000000-0000-4000-8000-000000000007";
-const fleet = {...spec,hub,machines:[machine,sibling,hub],settings:{[machine]:digest,[sibling]:digest,[hub]:digest}};
+const fleet = {...spec,hub,machines:[machine,sibling,hub],...workerPins(spec.run,{[machine]:digest,[sibling]:digest,[hub]:digest}),settings:{[machine]:digest,[sibling]:digest,[hub]:digest}};
 type Run = Awaited<ReturnType<typeof openRun>>;
 function planned(run:Run,target:string,step:import("../fleet-record").Step,session?:string) {
   const ordinal = run.targets.find(t => t.target === target)!.history.length;
@@ -271,7 +272,7 @@ test("unknown replies remain observable, never become a known abort", async ({on
 
 for (const step of ["pause","stop"] as const) test(`hub waits for recovery after a failed ${step}`, async ({onTestFinished}) => {
   const {dir} = await fixture(onTestFinished);
-  let run = await openRun(dir,{...spec,hub,machines:[machine,hub],settings:{[machine]:digest,[hub]:digest}});
+  let run = await openRun(dir,{...spec,hub,machines:[machine,hub],...workerPins(spec.run,{[machine]:digest,[hub]:digest}),settings:{[machine]:digest,[hub]:digest}});
   for (const phase of ["preflight","stage"] as const) for (const site of [machine,hub]) run = await succeed(run,site,phase);
   if (step === "stop") run = await succeed(run,machine,"pause");
   const effect = planned(run,machine,step);
@@ -315,7 +316,7 @@ for (const fault of ["clock reversal","nonce reuse","changed seal","v1 spec","fi
 
 test("rejects direction overrides in the pinned build", async ({onTestFinished}) => {
   const {dir} = await fixture(onTestFinished);
-  await expect(openRun(dir,{...spec,build:"build\u20661"})).rejects.toThrow("record-invalid");
+  await expect(openRun(dir,{...spec,build:["build\u20661",fixtureBuild[1]]})).rejects.toThrow("record-invalid");
 });
 
 test("a writer recovers a linked seal before the first journal write", async ({onTestFinished}) => {
@@ -329,4 +330,31 @@ test("a writer recovers a linked seal before the first journal write", async ({o
   expect((await lstat(seal)).nlink).toBe(1);
   expect(await readdir(dir)).not.toContain(`.spec-${hub}`);
   expect(await readFile(join(dir,`.spec-${machine}`),"utf8")).toBe("other");
+});
+
+test("reopen binds each worker and its bootstrap to the original machine", async ({onTestFinished}) => {
+  const dir = await mkdtemp(join(tmpdir(), "fleet-workers-"));
+  onTestFinished(() => rm(dir, {recursive:true,force:true}));
+  const pins = workerPins(spec.run,{[machine]:digest,[hub]:"b".repeat(64)});
+  const pair = {...spec,...pins,hub,machines:[machine,hub],settings:{[machine]:digest,[hub]:digest}};
+  await expect(openRun(dir,{...pair,workers:spec.workers})).rejects.toThrow("record-invalid");
+  await expect(openRun(dir,{...pair,bootstrap:{...pair.bootstrap,[machine]:pair.bootstrap[hub]}})).rejects.toThrow("record-invalid");
+  await openRun(dir,pair);
+  const resumed = await openRun(dir);
+  expect(workerFor(resumed,machine)).toBe(digest);
+  expect(workerFor(resumed,hub)).toBe("b".repeat(64));
+  expect(() => workerFor(resumed,sibling)).toThrow("record-invalid");
+  expect(resumed.spec.bootstrap[machine]).toEqual({run:spec.run,action:actionId(spec.run,machine,"stage",digest,0),slot:"in"});
+});
+
+test("the two-line release pin survives replay with the inputs digest",async ({onTestFinished})=>{
+  const dir = await mkdtemp(join(tmpdir(),"fleet-release-"));
+  onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  const build = `SPIDER_BUILD_ID=abcdef0@2026-04-01T01:02:03.000Z v1.0.0\nSPIDER_BUILD_COMMIT=abcdef0${"1".repeat(33)}`;
+  const run = await openRun(dir,{...spec,build:buildLines(build)});
+  await transition(dir,0,{kind:"intent",target:machine,step:"preflight",inputsSha256:digest,action:actionId(spec.run,machine,"preflight",run.specSha256,0)});
+  const saved = await openRun(dir);
+  expect(saved.spec.build).toEqual(build.split("\n"));
+  expect(presenceBuild(saved.spec.build)).toBe("abcdef0@2026-04-01T01:02:03.000Z v1.0.0");
+  expect(saved.targets[0].history[0].inputsSha256).toBe(digest);
 });

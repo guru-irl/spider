@@ -1,9 +1,10 @@
+import { workerPins } from "../fleet-record";
 import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi, expect, onTestFinished, test } from "vitest";
-import { deployFakes } from "./deploy-fakes";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { verifyReceipt } from "../fleet-evidence.js";
 
 // These tests isolate comparison against an authenticated read. The action
@@ -30,7 +31,7 @@ function fixture(step = "install") {
   mkdirSync(join(directory, "inbox"), { mode: 0o700 });
   const now = Date.now();
   const intent = { target, action, step };
-  const run: any = { directory, specSha256: other, spec: { version: 2, hub: target, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run: runId, readyAt: now - 2000, releaseSha256: digest, schema: 1, runtime: "node", build: "new", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } }, revision: 1, deadline: now + 598000, lastAt: now, targets: [{ target, history: [{ intent, intentAt: now - 1000, nonce:runId, ordinal:0, revision: 1, result: null }], next: "observe" }], next: ["observe"] };
+  const run: any = { directory, specSha256: other, spec: { version: 2, hub: target, archiveSha256: digest, ...workerPins(runId,{[target]:digest}), rosterSha256: digest, drainBudgetMs: 120000, run: runId, readyAt: now - 2000, releaseSha256: digest, schema: 1, runtime: "node", build: fixtureBuild, machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } }, revision: 1, deadline: now + 598000, lastAt: now, targets: [{ target, history: [{ intent, intentAt: now - 1000, nonce:runId, ordinal:0, revision: 1, result: null }], next: "observe" }], next: ["observe"] };
   const reference = `${target}.${action}.json`;
   const input = { target, action, reference };
   const receipt: any = { version: 1, boot:"boot-1",workerSha256:digest,nonce:runId,run: runId, ...intent, revision: 1, at: now - 100, digest, owner: null, reference, exit: 0 };
@@ -39,7 +40,7 @@ function fixture(step = "install") {
   const write = () => {
     const e = run.targets[0].history[0];
     const q = {version:1,...e.intent,run:runId,parent:runId,ordinal:0,role:"act",verb:step,nonce:e.nonce,revision:1,intentAt:e.intentAt,
-      specSha256:other,workerSha256:digest,input:{name:"spec.json",sha256:other,bytes:Buffer.byteLength(canonical(run.spec))}};
+      specSha256:other,inputsSha256:null, workerSha256:digest,input:{name:"spec.json",sha256:other,bytes:Buffer.byteLength(canonical(run.spec))}};
     const expected = {generation:1,selectionSha256:digest,filesSha256:digest,pointerSha256:digest,shimSha256:digest,launchSha256:digest};
     const pin = join(directory,`${action}.expected`);
     writeFileSync(`${pin}.new`,JSON.stringify({q,expected}),{flag:"wx",mode:0o600}); renameSync(`${pin}.new`,pin);
@@ -104,7 +105,7 @@ function adoption() {
   const home = { sessionId: "s1", machine: target, epoch: 5, owner: { pid: 10, birth: "old" }, role: "ordinary", build: "old" };
   f.run.spec.homes = [home]; f.run.targets[0].history[0].intent.session = "s1";
   f.receipt.session = "s1"; f.receipt.owner = { pid: 11, birth: "new" };
-  f.observed.facts.homes = [{ ...home, owner: { pid: 11, birth: "new" }, build: "new" }];
+  f.observed.facts.homes = [{ ...home, owner: { pid: 11, birth: "new" }, build: "dd8901f@2026-01-01T00:00:00.000Z v1.2.3" }];
   f.observed.facts.censusAt = f.observed.at; reseal(f);
   return f;
 }
@@ -137,7 +138,7 @@ test.each([
 });
 
 test("retention is forbidden even with explicit authority and a current build", () => {
-  const f = adoption(); f.run.spec.homes[0].build = "new";
+  const f = adoption(); f.run.spec.homes[0].build = "dd8901f@2026-01-01T00:00:00.000Z v1.2.3";
   f.observed.facts.homes[0].owner = { pid: 10, birth: "old" }; f.receipt.owner = { pid: 10, birth: "old" };
   f.observed.facts.retain = { sessionId: "s1", pid: 10, birth: "old", authoritySha256: digest }; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold" });
@@ -241,7 +242,7 @@ test("does not select a duplicate or already completed intent", () => {
 });
 
 test("refuses an alleged retained process with altered birth or malformed owner", () => {
-  const f = adoption(); f.run.spec.homes[0].build = "new";
+  const f = adoption(); f.run.spec.homes[0].build = "dd8901f@2026-01-01T00:00:00.000Z v1.2.3";
   f.observed.facts.homes[0].owner = { pid: 10, birth: "changed" }; f.receipt.owner = { pid: 10, birth: "changed" };
   f.observed.facts.retain = { sessionId: "s1", pid: 10, birth: "changed", authoritySha256: digest }; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import type { FleetEvent, FleetRun, Reason } from "./fleet-record.js";
+import { presenceBuild, workerFor, type FleetEvent, type FleetRun, type Reason } from "./fleet-record.js";
 import { canonicalJson, encodeRequest, jobExit, type Request, type Phase } from "./deploy-wire.js";
 import { matchesReadback, privateBytes, publishEvidence, strictFleetJson, validJob, type Observation } from "./fleet-observe.js";
 import type { Job } from "./maintenance-jobs.js";
@@ -56,7 +56,9 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
   const keys = ["version","run","revision","at","digest","owner","reference","exit","boot","nonce","workerSha256",...Object.keys(entry.intent)];
   if (!receipt || Object.keys(receipt).length !== keys.length || keys.some(k=>!Object.hasOwn(receipt,k))) return event("hold","receipt-invalid");
   if (receipt.version !== 1 || receipt.run !== run.spec.run || receipt.target !== entry.intent.target || receipt.action !== entry.intent.action || receipt.step !== entry.intent.step || receipt.session !== entry.intent.session || receipt.reference !== name || receipt.revision !== entry.revision || !Number.isSafeInteger(receipt.at) || receipt.at < entry.intentAt || !Number.isSafeInteger(receipt.exit) || !sha.test(receipt.digest)) return event("hold", "receipt-invalid");
-  if (receipt.nonce !== entry.nonce || receipt.workerSha256 !== run.spec.runtimeSha256 || typeof receipt.boot !== "string" || !receipt.boot || receipt.at > Date.now()) return event("hold","receipt-invalid");
+  let worker: string;
+  try { worker = workerFor(run,entry.intent.target); } catch { return event("hold","evidence-conflict"); }
+  if (receipt.nonce !== entry.nonce || receipt.workerSha256 !== worker || typeof receipt.boot !== "string" || !receipt.boot || receipt.at > Date.now()) return event("hold","receipt-invalid");
   if (!entry.intent.session && receipt.owner !== null) return event("hold", "receipt-invalid");
   if (entry.intent.session && entry.intent.step === "verify" && receipt.owner !== null) return event("hold", "receipt-invalid");
   if (entry.intent.session && entry.intent.step !== "adoption" && entry.intent.step !== "restart" && entry.intent.step !== "verify") {
@@ -81,7 +83,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
   if (facts.settingsSha256 === undefined || required[step].some(k=>!Object.hasOwn(facts,k))) return event("observe","observation-missing");
   if (Object.hasOwn(facts,"retain")) return event("hold","owner-drift");
   const q:Request = {version:1,...entry.intent,run:run.spec.run,parent:run.spec.run,ordinal:entry.ordinal,role:"act",verb:step,
-    nonce:entry.nonce,revision:entry.revision,intentAt:entry.intentAt,specSha256:run.specSha256,workerSha256:run.spec.runtimeSha256,
+    nonce:entry.nonce,revision:entry.revision,intentAt:entry.intentAt,specSha256:run.specSha256,workerSha256:worker,inputsSha256:entry.inputsSha256 ?? null,
     input:{name:"spec.json",sha256:run.specSha256,bytes:Buffer.byteLength(canonicalJson(run.spec))}};
   let expected:ExpectedEffect;
   try {
@@ -90,7 +92,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
   } catch { return event("hold","evidence-conflict"); }
   if (step !== "preflight" && step !== "stage" && facts.generation !== expected.generation) return event("hold","stale");
   if (step === "preflight" && (facts.compatible !== true || facts.rosterSha256 !== run.spec.rosterSha256)) return event("hold","incompatible");
-  if (step === "stage" && (facts.archiveSha256 !== run.spec.archiveSha256 || facts.workerSha256 !== run.spec.runtimeSha256)) return event("hold","evidence-conflict");
+  if (step === "stage" && (facts.archiveSha256 !== run.spec.archiveSha256 || facts.workerSha256 !== worker)) return event("hold","evidence-conflict");
   if (step === "stop" && facts.quiet !== true || step === "finish" && facts.restored !== true) return event("hold","evidence-conflict");
   if (step === "health" && (facts.health?.doctor !== "ok" || facts.health.status !== "ok" || facts.health.sync !== "ok")) return event("hold","health-failed");
   if ((step === "restart" || step === "adoption") && (!facts.selectionSha256 || facts.selectionSha256 !== expected.selectionSha256)) return event("hold","owner-drift");
@@ -136,7 +138,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
           if (current.owner !== null || current.build !== home.build) return event("hold","owner-drift");
           continue;
         }
-        if (current.build !== (site.abort ? home.build : run.spec.build)) return event("hold", "build-mismatch");
+        if (current.build !== (site.abort ? home.build : presenceBuild(run.spec.build))) return event("hold", "build-mismatch");
         if (home.owner !== null && !validOwner(home.owner) || !validOwner(current.owner)) return event("hold", "owner-drift");
         if (current.owner.birth === home.owner?.birth) return event("hold", "owner-drift");
       }

@@ -1,3 +1,4 @@
+import { workerPins, closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
 import childProcess, { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -13,13 +14,12 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, vi } from "vitest";
 import { bindOwner, deployEnv, launchDeploy } from "../deploy-owner";
-import { closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
 import { actionId, deployPhases } from "../deploy-wire";
 
 vi.mock("@spider/herdr/sessions/id-lock", () => ({localBootId:async () => "00000000-0000-4000-8000-000000000009"}));
 const paths = vi.hoisted(() => ({ operator: "" }));
 vi.mock("../package-layout", () => ({ roamingCliEntry: () => paths.operator }));
-import { deployFakes } from "./deploy-fakes";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { processStartTime } from "../../../subagents/src/process-identity";
 
 const run = "00000000-0000-4000-8000-000000000003";
@@ -197,7 +197,7 @@ async function launchFixture(onTestFinished:(fn:() => void|Promise<void>) => voi
   vi.stubEnv("SPIDER_TEST_ROAM_SYSTEMCTL",systemctl); vi.stubEnv("HOME",home); vi.stubEnv("PATH","/usr/bin:/bin");
   vi.stubEnv("HC_SOCKET",pinnedSocket); vi.stubEnv("HC_TERMINAL_SOCKET","");
   const sha = "a".repeat(64), hub = "00000000-0000-4000-8000-000000000001";
-  const release = {archiveSha256:sha,releaseSha256:sha,build:"fixture",pi:"fixture",lockSha256:sha,readyAt:1,schema:14};
+  const release = {archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"fixture",lockSha256:sha,readyAt:1,schema:14};
   const approval = {version:1 as const,attempt:"00000000-0000-4000-8000-000000000004",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:"fixture"};
   async function startFromParent():Promise<{run:string;cli:string}> {
     const starterFile = join(base,"starter.mjs");
@@ -230,6 +230,7 @@ test("one owner keeps running with a clean environment after the operator moves"
   const {root,source,modules,pinnedSocket,calls,release,approval} = f;
   await expect(launchDeploy(root,{release:{...release,build:"bad\nvalue"},approval})).rejects.toThrow("input-invalid");
   await expect(readFile(join(root,"roam","deploy","active.json"))).rejects.toMatchObject({code:"ENOENT"});
+  expect(release.build).toBe(fixtureBuild.join("\n"));
   const bootstrapped = new Promise<void>(resolveBootstrap => {f.freezeNext(resolveBootstrap);});
   const starting = f.startFromParent();
   void starting.catch(() => {});
@@ -327,7 +328,7 @@ test("a starter observes a run that completes before its live check", async ({on
     await f.waitReady();
     const active = JSON.parse(await readFile(join(f.root,"roam","deploy","active.json"),"utf8"));
     const dir = join(f.root,"roam","deploy","runs",active.run), {hub,sha} = f;
-    const spec:FleetSpec = {version:2,run:active.run,hub,readyAt:1,archiveSha256:sha,releaseSha256:sha,schema:14,build:"fixture",runtime:"node",runtimeSha256:sha,
+    const spec:FleetSpec = {version:2,run:active.run,hub,readyAt:1,archiveSha256:sha,releaseSha256:sha,schema:14,build:fixtureBuild,runtime:"node",...workerPins(active.run,{[hub]:sha}),
       rosterSha256:sha,scopeSha256:sha,authoritySha256:sha,settings:{[hub]:sha},machines:[hub],homes:[],drainBudgetMs:120000};
     let fleet = await openRun(dir,spec);
     for (const step of deployPhases) {
@@ -349,7 +350,7 @@ for (const schema of [14,15]) test(`terminal replay checks pinned schema ${schem
   await f.waitReady();
   const dir = join(root,"roam","deploy","runs",first.run);
   const owner = f.getChild(), exited = once(owner,"exit"); owner.kill("SIGTERM"); await exited;
-  const spec:FleetSpec = {version:2,run:first.run,hub,readyAt:1,archiveSha256:sha,releaseSha256:sha,schema,build:"fixture",runtime:"node",runtimeSha256:sha,
+  const spec:FleetSpec = {version:2,run:first.run,hub,readyAt:1,archiveSha256:sha,releaseSha256:sha,schema,build:fixtureBuild,runtime:"node",...workerPins(first.run,{[hub]:sha}),
     rosterSha256:sha,scopeSha256:sha,authoritySha256:sha,settings:{[hub]:sha},machines:[hub],homes:[],drainBudgetMs:120000};
   let fleet = await openRun(dir,spec);
   for (const step of deployPhases) {
@@ -369,7 +370,7 @@ test("a cancelled run needs a fresh approval attempt", async ({onTestFinished}) 
   const first = await launchDeploy(root,{release,approval}); await f.waitReady();
   const owner = f.getChild(), exited = once(owner,"exit"); owner.kill("SIGTERM"); await exited;
   const dir = join(root,"roam","deploy","runs",first.run);
-  const spec:FleetSpec = {version:2,run:first.run,hub,readyAt:1,archiveSha256:sha,releaseSha256:sha,schema:14,build:"fixture",runtime:"node",runtimeSha256:sha,
+  const spec:FleetSpec = {version:2,run:first.run,hub,readyAt:1,archiveSha256:sha,releaseSha256:sha,schema:14,build:fixtureBuild,runtime:"node",...workerPins(first.run,{[hub]:sha}),
     rosterSha256:sha,scopeSha256:sha,authoritySha256:sha,settings:{[hub]:sha},machines:[hub],homes:[],drainBudgetMs:120000};
   let fleet = await openRun(dir,spec);
   for (const step of ["preflight","stage"] as const) {

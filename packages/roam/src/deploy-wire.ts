@@ -25,7 +25,7 @@ export type Verb = Phase;
 export type Role = "act"|"observe";
 export type Request = {
   version:1; run:string; target:MachineId; action:Digest; parent:string; ordinal:number; revision:number; intentAt:number;
-  step:Phase; verb:Verb; role:Role; nonce:string; specSha256:Digest; workerSha256:Digest; input:Artifact; session?:string;
+  step:Phase; verb:Verb; role:Role; nonce:string; specSha256:Digest; workerSha256:Digest; inputsSha256:Digest|null; input:Artifact; session?:string;
 };
 export type Provider = { act(site:Site,q:Request):Promise<Artifact>; observe(site:Site,q:Request,nonce:string):Promise<Observation> };
 export type WireReceipt = {
@@ -45,7 +45,7 @@ const uint = (v:unknown):v is number => Number.isSafeInteger(v) && !Object.is(v,
 const text = (v:unknown,max=256):v is string => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(v);
 const path = (v:unknown):v is string => text(v,4096) && isAbsolute(v) && resolve(v) === v;
 const filename = (v:unknown):v is string => typeof v === "string" && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(v);
-const slotName = (v:unknown):v is string => typeof v === "string" && (v === "in" || v === "act" || /^observe-[a-f0-9]{32}$/.test(v));
+const slotName = (v:unknown):v is string => typeof v === "string" && (v === "in" || v === "inputs" || v === "act" || /^observe-[a-f0-9]{32}$/.test(v));
 export const isPhase = (v:unknown):v is Phase => deployPhases.some(p => p === v);
 function shape(v:unknown,fields:string,optional?:string):v is Record<string,unknown> {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
@@ -53,7 +53,7 @@ function shape(v:unknown,fields:string,optional?:string):v is Record<string,unkn
   return required.every(k => Object.hasOwn(v,k)) && Object.keys(v).every(k => required.includes(k) || k === optional);
 }
 function check(ok:unknown):asserts ok { if (!ok) throw Error("invalid-input"); }
-function artifact(v:unknown):v is Artifact {
+export function isArtifact(v:unknown):v is Artifact {
   return shape(v,"name sha256 bytes") && filename(v.name) && digest(v.sha256) && uint(v.bytes);
 }
 export function parseSession(value:unknown):Session {
@@ -85,15 +85,15 @@ function envelope(v:Record<string,unknown>) {
   return v.version === 1 && uuid(v.run) && digest(v.action) && (v.role === "act" || v.role === "observe") && isMachineId(v.nonce) && digest(v.workerSha256);
 }
 function request(v:unknown):Request {
-  check(shape(v,"version run target action parent ordinal revision intentAt step verb role nonce specSha256 workerSha256 input","session") && envelope(v));
+  check(shape(v,"version run target action parent ordinal revision intentAt step verb role nonce specSha256 workerSha256 inputsSha256 input","session") && envelope(v));
   check(isMachineId(v.target) && (v.parent === v.run || digest(v.parent)) && typeof v.parent === "string" && uint(v.ordinal) && uint(v.revision) && uint(v.intentAt));
-  check(isPhase(v.step) && v.verb === v.step && digest(v.specSha256) && artifact(v.input) && (!Object.hasOwn(v,"session") || uuid(v.session)));
+  check(isPhase(v.step) && v.verb === v.step && digest(v.specSha256) && (v.inputsSha256 === null || digest(v.inputsSha256)) && isArtifact(v.input) && (!Object.hasOwn(v,"session") || uuid(v.session)));
   check(v.action === actionId(v.parent,v.target,v.step,v.input.sha256,v.ordinal));
   return v as Request;
 }
 function receipt(v:unknown):WireReceipt {
   check(shape(v,"version run action role nonce machine boot workerSha256 outcome artifacts","effectSha256") && envelope(v));
-  check(isMachineId(v.machine) && text(v.boot) && Array.isArray(v.artifacts) && v.artifacts.length <= 512 && v.artifacts.every(artifact));
+  check(isMachineId(v.machine) && text(v.boot) && Array.isArray(v.artifacts) && v.artifacts.length <= 512 && v.artifacts.every(isArtifact));
   check(new Set(v.artifacts.map(a => a.name)).size === v.artifacts.length);
   check(v.outcome === "success" ? digest(v.effectSha256) : (v.outcome === "failed" || v.outcome === "unknown") && !Object.hasOwn(v,"effectSha256"));
   return v as WireReceipt;
@@ -122,7 +122,7 @@ export function jobArgv(node:string,entry:string,q:Request,root:string,slot:stri
   return [node,entry,"roam","deploy-job","--role",q.role,"--run",q.run,"--action",q.action,"--root",root,"--request",requestSha256,"--slot",slot];
 }
 export function artifactPath(site:Site,run:string,action:Digest,slot:string,name:string):string {
-  check(path(site.runDir) && uuid(run) && digest(action) && slotName(slot) && filename(name));
+  check(path(site.runDir) && uuid(run) && digest(action) && slotName(slot) && filename(name) && (slot !== "inputs" || name === "inputs.json"));
   let ancestor = site.runDir;
   while (!lstatSync(ancestor,{throwIfNoEntry:false})) {
     const up = dirname(ancestor);

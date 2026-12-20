@@ -1,3 +1,4 @@
+import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, open, readdir, realpath, unlink } from "node:fs/promises";
@@ -17,16 +18,18 @@ export type Owner = {pid:number;birth:string};
 export type Step = Phase;
 export type Reason = typeof reasons[number];
 export type Home = {sessionId:string;machine:MachineId;epoch:number|null;owner:Owner|null;role:"ordinary"|"router"|"controller";build:string|null};
-export type FleetSpec = Pick<Release,"readyAt"|"archiveSha256"|"releaseSha256"|"schema"|"build"> & {
-  version:2; run:RunId; hub:MachineId; runtime:string; runtimeSha256:Digest; drainBudgetMs:120000;
+export type FleetSpec = Pick<Release,"readyAt"|"archiveSha256"|"releaseSha256"|"schema"> & {
+  build:readonly [string,string];
+  version:2; run:RunId; hub:MachineId; runtime:string; workers:Readonly<Record<MachineId,Digest>>;
+  bootstrap:Readonly<Record<MachineId,{run:RunId;action:Digest;slot:"in"}>>; drainBudgetMs:120000;
   machines:readonly MachineId[]; homes:readonly Home[]; rosterSha256:Digest; scopeSha256:Digest;
   authoritySha256:Digest; settings:Readonly<Record<MachineId,Digest>>;
 };
 export type Effect = {target:MachineId;action:Digest;step:Step;session?:string};
 type Abort = Effect & {kind:"abort";reason:"busy"|"explicit-failure";affected:readonly string[];digest:Digest};
 type Result = Effect & ({kind:"unpublished"}|{kind:"success";digest:Digest}|{kind:"failed"|"hold"|"observe";reason:Reason});
-export type FleetEvent = (Effect & {kind:"intent"}) | Result | Abort;
-export type Entry = {intent:Effect;intentAt:Ms;revision:number;ordinal:number;nonce:string;result:Result|null;resultAt?:Ms};
+export type FleetEvent = (Effect & {kind:"intent";inputsSha256?:Digest|null}) | Result | Abort;
+export type Entry = {intent:Effect;inputsSha256?:Digest|null;intentAt:Ms;revision:number;ordinal:number;nonce:string;result:Result|null;resultAt?:Ms};
 export type TargetState = {target:MachineId;history:readonly Entry[];abort?:Abort;next:Step|"observe"|"hold"|"done"|"cancelled"|"restored"};
 type Terminal = "completed"|"restored"|"cancelled";
 export type FleetRun = {
@@ -41,7 +44,7 @@ type Stored = {spec:FleetSpec;specSha256:Digest;revision:number;start:Clock;jour
 type Target = Omit<TargetState,"history"> & {history:Entry[]};
 const RECORD_BYTES = 1024 * 1024;
 const MAX_ATTEMPTS = 3;
-export const reasons = ["missing-reply","unknown-effect","explicit-failure","receipt-invalid","evidence-conflict","observation-missing","stale","owner-drift","build-mismatch","settings-mismatch","health-failed","busy","clock-uncertain","reservation-lost","incompatible","not-authorized","unavailable"] as const;
+export const reasons = ["missing-reply","unknown-effect","explicit-failure","receipt-invalid","evidence-conflict","observation-missing","stale","owner-drift","build-mismatch","settings-mismatch","health-failed","busy","clock-uncertain","reservation-lost","node-unavailable","incompatible","not-authorized","unavailable"] as const;
 const uuid = (x:unknown):x is string => typeof x === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
 const digest = (x:unknown):x is Digest => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
 const text = (x:unknown):x is string => typeof x === "string" && x.length > 0 && x.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(x);
@@ -52,12 +55,44 @@ const equal = (a:unknown,b:unknown) => canonicalJson(a) === canonicalJson(b);
 const hash = (x:unknown) => createHash("sha256").update(canonicalJson(x)).digest("hex");
 export function phases(_spec:FleetSpec):readonly Phase[] {return deployPhases;}
 
+/** Bootstrap has its own action before the spec-consuming jobs. */
+export function workerPins(run:RunId,workers:FleetSpec["workers"]):Pick<FleetSpec,"workers"|"bootstrap"> {
+  const bootstrap = Object.fromEntries(Object.entries(workers).map(([machine,sha]) =>
+    [machine,{run,action:actionId(run,machine,"stage",sha,0),slot:"in" as const}]));
+  return {workers,bootstrap};
+}
+export function workerFor(run:Pick<FleetRun,"spec">,machine:MachineId):Digest {
+  const {workers,machines} = run.spec;
+  if (!machines.includes(machine) || !object(workers) || !Object.hasOwn(workers,machine) || !digest(workers[machine])) throw Error("record-invalid");
+  return workers[machine];
+}
+function validBuild(value:unknown):value is FleetSpec["build"] {
+  if (!Array.isArray(value) || value.length !== 2 || !value.every(text)) return false;
+  const [marker,commit] = value, id = parseBuildId(marker);
+  return !!id && !id.dirty && id.sha !== "unknown" && marker === `SPIDER_BUILD_ID=${id.sha}@${id.builtAt} v${id.version}` &&
+    /^SPIDER_BUILD_COMMIT=[a-f0-9]{40}$/.test(commit) && commit.startsWith(`SPIDER_BUILD_COMMIT=${id.sha}`);
+}
+export function buildLines(build:string):FleetSpec["build"] {
+  const lines = build.split("\n");
+  if (!validBuild(lines)) throw Error("record-invalid");
+  return lines;
+}
+export function isReleaseBuild(value:unknown):value is string {
+  return typeof value === "string" && validBuild(value.split("\n"));
+}
+export function presenceBuild(build:FleetSpec["build"]|string):string {
+  const lines = typeof build === "string" ? buildLines(build) : build;
+  if (!validBuild(lines)) throw Error("record-invalid");
+  return lines[0].slice("SPIDER_BUILD_ID=".length);
+}
 function validSpec(s:unknown):s is FleetSpec {
-  if (!object(s) || !keys(s,"version","run","readyAt","hub","archiveSha256","releaseSha256","schema","runtime","runtimeSha256","build","machines","homes","scopeSha256","authoritySha256","settings","rosterSha256","drainBudgetMs") ||
+  if (!object(s) || !keys(s,"version","run","readyAt","hub","archiveSha256","releaseSha256","schema","runtime","workers","bootstrap","build","machines","homes","scopeSha256","authoritySha256","settings","rosterSha256","drainBudgetMs") ||
     s.version !== 2 || !uuid(s.run) || !uint(s.readyAt) || !Number.isSafeInteger(s.readyAt + 600000) || s.drainBudgetMs !== 120000 ||
-    ![s.archiveSha256,s.releaseSha256,s.runtimeSha256,s.rosterSha256,s.scopeSha256,s.authoritySha256].every(digest) ||
-    !uint(s.schema) || !text(s.runtime) || !text(s.build) || !Array.isArray(s.machines) || s.machines.length > 256 || !s.machines.every(isMachineId) ||
+    ![s.archiveSha256,s.releaseSha256,s.rosterSha256,s.scopeSha256,s.authoritySha256].every(digest) ||
+    !uint(s.schema) || !text(s.runtime) || !validBuild(s.build) || !Array.isArray(s.machines) || s.machines.length > 256 || !s.machines.every(isMachineId) ||
     !isMachineId(s.hub) || !s.machines.includes(s.hub) || new Set(s.machines).size !== s.machines.length ||
+    !object(s.workers) || !keys(s.workers,...s.machines) || !Object.values(s.workers).every(digest) ||
+    !object(s.bootstrap) || !equal(s.bootstrap,workerPins(s.run,s.workers as FleetSpec["workers"]).bootstrap) ||
     !Array.isArray(s.homes) || s.homes.length > 4096 || !object(s.settings) || !keys(s.settings,...s.machines) || !Object.values(s.settings).every(digest)) return false;
   const ids = new Set<string>(), owners = new Set<string>();
   let saved = false;
@@ -84,7 +119,8 @@ function validEvent(e:unknown):e is FleetEvent {
   const base = ["kind","target","action","step"];
   if (Object.hasOwn(e,"session")) { if (!uuid(e.session)) return false; base.push("session"); }
   switch (e.kind) {
-    case "intent": case "unpublished": return keys(e,...base);
+    case "intent": return keys(e,...base) || keys(e,...base,"inputsSha256") && (e.inputsSha256 === null || digest(e.inputsSha256));
+    case "unpublished": return keys(e,...base);
     case "success": return keys(e,...base,"digest") && digest(e.digest);
     case "abort": return keys(e,...base,"reason","affected","digest") && (e.reason === "busy" || e.reason === "explicit-failure") &&
       digest(e.digest) && Array.isArray(e.affected) && e.affected.every(uuid) && new Set(e.affected).size === e.affected.length;
@@ -151,8 +187,8 @@ function apply(state:Stored,targets:Target[],row:Row,revision:number):void {
     const unit = eligible(state.spec,targets,t), ordinal = t.history.length;
     if (!unit || e.step !== unit.step || e.session !== unit.session || !row.nonce ||
       e.action !== actionId(state.spec.run,e.target,e.step,state.specSha256,ordinal)) throw Error("transition-invalid");
-    const {kind:_,...intent} = e;
-    t.history.push({intent,ordinal,nonce:row.nonce,intentAt:row.at,revision,result:null});
+    const {kind:_,inputsSha256,...intent} = e;
+    t.history.push({intent,...(inputsSha256 ? {inputsSha256} : {}),ordinal,nonce:row.nonce,intentAt:row.at,revision,result:null});
   } else {
     if (!last || !matches(last.intent,e)) throw Error("receipt-conflict");
     if (e.kind === "abort") {

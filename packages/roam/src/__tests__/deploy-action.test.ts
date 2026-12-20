@@ -1,3 +1,4 @@
+import { workerPins, openRun,transition,type FleetSpec } from "../fleet-record";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { createHash,randomUUID } from "node:crypto";
@@ -5,12 +6,11 @@ import { chmodSync,existsSync,readFileSync,watch,mkdtempSync,mkdirSync,realpathS
 import { tmpdir } from "node:os";
 import { dirname,join } from "node:path";
 import { expect,onTestFinished,test,vi } from "vitest";
-import { deployFakes } from "./deploy-fakes";
-import { journalStep,jobEffect,localJobs,execute,settle,type LocalJobs,type SettleContext } from "../deploy-action";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
+import { readInputs,journalStep,jobEffect,localJobs,execute,settle,type LocalJobs,type SettleContext } from "../deploy-action";
 import { actionId,artifactPath,canonicalJson,encodeRequest,encodeReceipt,parseReceipt,type Request,type Site,type WireReceipt,type JobState } from "../deploy-wire";
 import * as admission from "../deploy-admission";
 import type { DeployRoute } from "../deploy-route";
-import { openRun,transition,type FleetSpec } from "../fleet-record";
 import { expectedEffect,pinExpected } from "../fleet-evidence";
 import { foldReceipt,pinnedRequest } from "../fleet-step";
 
@@ -28,8 +28,8 @@ async function setup(role:Site["role"]) {
   const root = mkdtempSync(join(realpathSync(tmpdir()),"actions-"));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const id = randomUUID(), d = sha("release"), site = {...fake.site,root,role,runDir:join(root,"roam/deploy/runs")};
-  const spec:FleetSpec = {version:2,run:id,hub,archiveSha256:d,runtimeSha256:d,rosterSha256:d,drainBudgetMs:120000,readyAt:Date.now()-200000,
-    releaseSha256:d,schema:1,runtime:"node",build:"new",machines:hub===target?[target]:[hub,target],homes:[],scopeSha256:d,authoritySha256:d,settings:{[hub]:d,[target]:d}};
+  const spec:FleetSpec = {version:2,run:id,hub,archiveSha256:d,...workerPins(id,{[hub]:sha("darwin"),[target]:d}),rosterSha256:d,drainBudgetMs:120000,readyAt:Date.now()-200000,
+    releaseSha256:d,schema:1,runtime:"node",build:fixtureBuild,machines:hub===target?[target]:[hub,target],homes:[],scopeSha256:d,authoritySha256:d,settings:{[hub]:d,[target]:d}};
   const dir = join(site.runDir,id); mkdirSync(dir,{recursive:true,mode:0o700});
   let run = await openRun(dir,spec);
   const action = actionId(id,target,"preflight",run.specSha256,0);
@@ -62,7 +62,7 @@ async function setup(role:Site["role"]) {
       expect([direction,runId,key]).toEqual(["get",id,action]);
       put(file,slot === "act" ? claim : fake.remote.get(slot)!);
     },async runShort(){throw Error();},async probe(){throw Error();},async confirmProbeAbsent(){throw Error();}};
-  const ctx:SettleContext = {site,local:route?null:jobs,verify:async()=>({ok:true}),stage:{archiveSha256:d,workerSha256:d,node:{path:"/node",sha256:d},manifest:{artifact:q.input,from:{run:id,action,slot:"in"}}}};
+  const ctx:SettleContext = {site,local:route?null:jobs,verify:async()=>({ok:true}),stage:{archiveSha256:d,workerSha256:d,node:{path:"/node",sha256:d},manifest:{artifact:{name:"tree.json",sha256:d,bytes:1},from:run.spec.bootstrap[target]}}};
   return {run,q,route,ctx,fake,wire,claim,result,set:(s:JobState)=>{state=s;},check:()=>settle(run,q,route,ctx)};
 }
 
@@ -343,4 +343,37 @@ test("settlement requires the grant nonce and exact outbox request",async()=>{
   f.set({state:"receipt",receipt:f.wire(f.q)});
   expect((await f.check()).kind).toBe("observe");
   expect(f.fake.remote.size).toBe(0);
+});
+
+test("a Linux box holds a receipt from the Darwin worker", async () => {
+  const f = await setup("box");
+  const darwin = f.run.spec.workers[f.run.spec.hub];
+  expect(f.q.workerSha256).not.toBe(darwin);
+  f.set({state:"receipt",receipt:{...f.wire(f.q),workerSha256:darwin}});
+  expect(await f.check()).toMatchObject({kind:"hold",reason:"evidence-conflict"});
+});
+
+test.each(["wrong digest","missing","extra with null","wrong origin","tampered","valid"])("action inputs: %s",async variant=>{
+  const f = await setup("hub"), {site} = f.ctx;
+  const from = {run:f.q.run,action:sha("prior"),slot:"act"};
+  const data = Buffer.from("prior evidence"), artifact = ref("prior.json",data);
+  put(artifactPath(site,from.run,from.action,from.slot,artifact.name),variant === "tampered" ? Buffer.from("prior evidencX") : data);
+  const value = {rows:[{artifact,from:variant === "wrong origin" ? {...from,action:sha("other")} : from}]};
+  const bytes = Buffer.from(canonicalJson(value));
+  const q = {...f.q,inputsSha256:variant === "extra with null" ? null : variant === "wrong digest" ? sha("other") : sha(bytes)};
+  const file = (slot:string,name:string)=>artifactPath(site,q.run,q.action,slot,name);
+  put(file("act","request.json"),encodeRequest(q));
+  put(file("act","started.json"),Buffer.from(canonicalJson({pid:process.pid,birth:"fixture"})));
+  put(file("in","spec.json"),Buffer.from(canonicalJson(f.run.spec)));
+  if (variant !== "missing") put(file("inputs","inputs.json"),bytes);
+  const provider = {...f.fake.provider,async act(){
+    await f.fake.provider.act(site,q);
+    expect(readInputs(site,q,v=>v)).toEqual(value);
+    put(file("act","claim.json"),f.claim);return f.result;
+  }};
+  if (variant === "valid") expect(await execute(site,q,provider)).toEqual(f.result);
+  else {
+    await expect(execute(site,q,provider)).rejects.toThrow();
+    expect(f.fake.effects).toEqual([]);
+  }
 });

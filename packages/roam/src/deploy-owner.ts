@@ -11,7 +11,7 @@ import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/regist
 import { observeCoreIdentity } from "@spider/herdr/client/hc";
 import { selectedSocket } from "@spider/herdr/client/parse";
 import { processStartTime } from "../../subagents/src/process-identity";
-import { openRun } from "./fleet-record";
+import { isReleaseBuild, openRun } from "./fleet-record";
 import { roamingCliEntry } from "./package-layout";
 import { launchctlBinary } from "./service-manager";
 import { loadHerdrConfig } from "./host-config";
@@ -158,7 +158,7 @@ function validInput(input:unknown):input is Start {
       !keys(a,["version","attempt","archiveSha256","manifestSha256","platformsSha256","hub","peers","controller"]) ||
       ![r.archiveSha256,r.releaseSha256,r.lockSha256,a.archiveSha256,a.manifestSha256,a.platformsSha256].every(digest) ||
       a.version !== 1 || !uuid(a.attempt) || !uuid(a.hub) || r.archiveSha256 !== a.archiveSha256 ||
-      !uint(r.readyAt) || !uint(r.schema) || !text(r.build) || !text(r.pi) || !text(a.controller) || !Array.isArray(a.peers) || a.peers.length > 255) return false;
+      !uint(r.readyAt) || !uint(r.schema) || !isReleaseBuild(r.build) || !text(r.pi) || !text(a.controller) || !Array.isArray(a.peers) || a.peers.length > 255) return false;
   const seen = new Set<string>();
   for (const peer of a.peers) {
     if (!object(peer) || !keys(peer,["uuid","core"]) || !uuid(peer.uuid) || peer.uuid === a.hub || seen.has(peer.uuid) ||
@@ -503,7 +503,7 @@ async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   const state = await openRun(runPath(root,a.run)), spec = state.spec, release = a.input.release, approval = a.input.approval;
   const machines = new Set([approval.hub,...approval.peers.map(peer => peer.uuid)]);
   if (spec.run !== a.run || spec.hub !== approval.hub || spec.readyAt !== release.readyAt || spec.archiveSha256 !== release.archiveSha256 ||
-      spec.releaseSha256 !== release.releaseSha256 || spec.schema !== release.schema || spec.build !== release.build ||
+      spec.releaseSha256 !== release.releaseSha256 || spec.schema !== release.schema || spec.build.join("\n") !== release.build ||
       spec.machines.length !== machines.size || spec.machines.some(machine => !machines.has(machine))) throw Error("active-invalid");
   return state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
 }

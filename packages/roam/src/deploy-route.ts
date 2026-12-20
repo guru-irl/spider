@@ -7,14 +7,14 @@ import type { Peer } from "./contracts";
 import { encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, strictFleetJson, type Artifact, type JobState, type Request, type Site, type Stage, type VerifyStage } from "./deploy-wire";
 import type { Digest } from "./fleet-record";
 import type { ProbeFileRoute } from "./preflight-transfer";
-import { openStagingChannel, type StagingChannel, openDeployChannel, type DeployChannel, type TransportOptions } from "./transport";
+import { toolCheck, openStagingChannel, type StagingChannel, openDeployChannel, type DeployChannel, type TransportOptions } from "./transport";
 import type { ExecResult } from "@spider/herdr/client/bytes";
 
 export interface DeployRoute {
   runShort(peer:Peer,argv:readonly string[],stdin?:Buffer):Promise<ExecResult>;
   startJob(site:Site,q:Request,stage:Stage,verify:VerifyStage):Promise<JobState>;
   readReceipt(site:Site,q:Request,slot:string):Promise<JobState>;
-  /** Each action accepts one input artifact, uploaded exclusively to its in slot. */
+  /** The spec and optional provider inputs each have an exclusive slot. */
   transfer(direction:"put"|"get",run:string,action:Digest,slot:string,ref:Artifact,file:string,limit:number):Promise<void>;
   probe():Promise<ProbeFileRoute>;
   confirmProbeAbsent(path:string):Promise<boolean>;
@@ -123,13 +123,13 @@ async function syncLocalDirectory(dir:string):Promise<void> {
 }
 
 export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,inputPin:{local:string;remote:string},
-  inputOwner:{root:string;run:string}):Promise<DeployRoute> {
+  inputOwner:{root:string;run:string;probeRun?:string}):Promise<DeployRoute> {
   const peer = Object.freeze({...inputPeer}), pin = Object.freeze({...inputPin}), owner = Object.freeze({...inputOwner});
   const channel = await openDeployChannel(opts,peer,pin,owner);
   const route:DeployRoute = {
     async runShort(target,argv,stdin) {
       if (!isDeepStrictEqual(target,peer) || stdin !== undefined ||
-          !(argv[0] === "/usr/bin/stat" || argv[0] === "/usr/bin/sha256sum" || argv[0] === "/bin/dd" && argv[1]?.startsWith("if=")))
+          !(toolCheck(argv) || argv[0] === "/usr/bin/stat" || argv[0] === "/usr/bin/sha256sum" || argv[0] === "/bin/dd" && argv[1]?.startsWith("if=")))
         throw Error("route-unavailable");
       return channel.runShort(argv);
     },
@@ -148,6 +148,13 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
         publishing.add(key); held = key;
         const revoked = posix.join(owner.root,"roam","deploy","runs",request.run,`${request.action}.revoked`);
         if (lstatSync(revoked,{throwIfNoEntry:false})) return {state:"unknown",reason:"pending"};
+        if (request.inputsSha256 !== null) {
+          const dir = posix.join(site.runDir,request.run,request.action,"inputs"), file = posix.join(dir,"inputs.json");
+          await requireOwned(channel,dir,"directory");
+          const before = await requireOwned(channel,file,"file",undefined,1048576);
+          await verifyHash(channel,file,request.inputsSha256);
+          if (before !== await requireOwned(channel,file,"file",undefined,1048576)) throw Error("unsafe-path");
+        }
         const rootIdentity = await publishRequest(channel,site,request,slot,bytes);
         if (!(await verify(route,peer,{...site},structuredClone(stage))).ok) return {state:"unknown",reason:"stage-unverified"};
         const nodeBefore = await nodePathIdentity(channel,stage.node.path);
@@ -214,8 +221,8 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
     },
     async transfer(direction,run,action,slot,ref,file,limit) {
       ref = {...ref};
-      if ((direction !== "put" && direction !== "get") || (direction === "put" && slot !== "in") || run !== owner.run || !digest(action) ||
-          !(slot === "in" || slot === "act" || /^observe-[a-f0-9]{32}$/.test(slot)) ||
+      if ((direction !== "put" && direction !== "get") || (direction === "put" && slot !== "in" && slot !== "inputs") || run !== owner.run || !digest(action) ||
+          !(slot === "in" || slot === "inputs" && ref.name === "inputs.json" || slot === "act" || /^observe-[a-f0-9]{32}$/.test(slot)) ||
           !ref || !/^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(ref.name) || !digest(ref.sha256) ||
           !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || !Number.isSafeInteger(limit) || limit < 0 || ref.bytes > limit ||
           limit > 2_147_483_647) throw Error("invalid-input");
@@ -297,13 +304,13 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
       }
     },
     async confirmProbeAbsent(path) {
-      const root = peer.globalRoot, slot = posix.join(root,"roam","preflight",owner.run,peer.machineId);
+      const root = peer.globalRoot, slot = posix.join(root,"roam","preflight",owner.probeRun ?? owner.run,peer.machineId);
       if (path !== posix.join(slot,"nonce") || !absolute(root)) return false;
       try {
         const identity = await nodePathIdentity(channel,root,false);
         await requireOwned(channel,root,"directory");
         let current = root;
-        for (const component of ["roam","preflight",owner.run,peer.machineId]) {
+        for (const component of ["roam","preflight",owner.probeRun ?? owner.run,peer.machineId]) {
           current = posix.join(current,component); await requireOwned(channel,current,"directory");
         }
         const absent = await channel.statAbsent(path);
@@ -312,7 +319,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
     },
     async probe() {
       const root = peer.globalRoot, roam = posix.join(root,"roam"), scratch = posix.join(roam,"preflight"),
-        runDir = posix.join(scratch,owner.run), slotDir = posix.join(runDir,peer.machineId), nonce = posix.join(slotDir,"nonce");
+        runDir = posix.join(scratch,owner.probeRun ?? owner.run), slotDir = posix.join(runDir,peer.machineId), nonce = posix.join(slotDir,"nonce");
       if (!absolute(root)) throw Error("unsafe-path");
       const rootIdentity = await nodePathIdentity(channel,root,false);
       const checkRoot = async () => {if (await nodePathIdentity(channel,root,false) !== rootIdentity) throw Error("unsafe-path");};

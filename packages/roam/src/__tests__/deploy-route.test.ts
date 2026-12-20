@@ -1,3 +1,4 @@
+import { ddFlags, syncVersion } from "../transport";
 import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -8,7 +9,7 @@ import { expect, test, vi } from "vitest";
 import * as owner from "../deploy-owner";
 import { actionId, canonicalJson, encodeReceipt, encodeRequest, jobArgv, type Request, type Stage } from "../deploy-wire";
 import { openDeployRoute } from "../deploy-route";
-import { deployFakes } from "./deploy-fakes";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 
 const run = "00000000-0000-4000-8000-000000000003";
 const other = "00000000-0000-4000-8000-000000000004";
@@ -40,7 +41,7 @@ test("reads only the route bound to the active run", async ({ onTestFinished }) 
   const dir = join(root, "roam", "deploy");
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const input = {
-    release: { archiveSha256: sha, releaseSha256: sha, build: "fixture", pi: "fixture", lockSha256: sha, readyAt: 1, schema: 14 },
+    release: { archiveSha256: sha, releaseSha256: sha, build: fixtureBuild.join("\n"), pi: "fixture", lockSha256: sha, readyAt: 1, schema: 14 },
     approval: { version: 1, attempt: other, archiveSha256: sha, manifestSha256: sha, platformsSha256: sha,
       hub: "00000000-0000-4000-8000-000000000001", peers: [], controller: "fixture" },
   };
@@ -68,7 +69,7 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
   });
   await new Promise<void>((done,reject) => {server.once("error",reject); server.listen(socket,done);});
   await mkdir(join(root,"roam","deploy"),{recursive:true,mode:0o700});
-  const input = {release:{archiveSha256:sha,releaseSha256:sha,build:"fixture",pi:"fixture",lockSha256:sha,readyAt:1,schema:14},
+  const input = {release:{archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"fixture",lockSha256:sha,readyAt:1,schema:14},
     approval:{version:1,attempt:other,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub:"00000000-0000-4000-8000-000000000001",peers:[],controller:"fixture"}};
   const pinned = {socket,coreId:"hub-core"}, active = {version:1,run,inputSha256:createHash("sha256").update(canonicalJson({input,route:pinned})).digest("hex"),
     input,route:pinned,phase:"reserved",startedAt:1};
@@ -112,6 +113,11 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
     commands++;
     const argv = args[1] as string[], options = args[3] as {maxStdout:number;stdin?:Buffer};
     expect(argv.slice(argv.indexOf("--")+1,argv.indexOf("--")+3)).toEqual(["/usr/bin/env","-i"]);
+    if (argv.includes("count=0")) {
+      expect(options.maxStdout).toBe(4096);
+      expect(options.stdin).toBeUndefined();
+      return {exit:0,signal:null,stdout:Buffer.alloc(0)};
+    }
     const ddRead = argv.includes("iflag=skip_bytes,count_bytes"), ddWrite = argv.includes("oflag=append");
     if (ddRead || ddWrite) chunks.push({maxStdout:options.maxStdout,stdin:options.stdin});
     else expect(options.maxStdout).toBe(argv.at(-1) === "/proc/42" ? 4096 : 65_536);
@@ -124,6 +130,11 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
     {local:"hub-core",remote:"box-core"},{root,run});
   const command = ["/usr/bin/stat","-c","%u:%f:%h:%s:%d:%i","--","/proc/self/.",peer.globalRoot];
   await channel.runShort(command);
+  await channel.runShort(syncVersion);
+  await channel.runShort(ddFlags);
+  await channel.runShort(["/usr/bin/stat","-f","-c","%i:%a:%S","--",peer.globalRoot]);
+  await expect(channel.runShort(["/usr/bin/stat","-f","-c","%i:%a:%S","--","/other"])).rejects.toThrow();
+  await expect(channel.runShort([...ddFlags,"of=/other"])).rejects.toThrow();
   expect(await channel.terminal(action,"act")).toEqual({exit:0,signal:null});
   terminalReason = "holder_lost"; expect(await channel.terminal(action,"act")).toBeNull(); terminalReason = "exited";
   expect(await channel.running(42,"linux:123")).toBe(true);
@@ -147,32 +158,32 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
   expect(await channel.statAbsent(nonce)).toBe(true);
   statError = "Permission denied";
   expect(await channel.statAbsent(nonce)).toBe(false);
-  expect(commands).toBe(8);
+  expect(commands).toBe(11);
   truncated = true;
   await expect(channel.runShort(command)).rejects.toThrow();
-  expect(commands).toBe(8);
+  expect(commands).toBe(11);
   truncated = false;
   await writeFile(`${configPath}.new`,JSON.stringify({...config,peers:[]}),{mode:0o600,flag:"wx"}); await rename(`${configPath}.new`,configPath);
   await expect(channel.runShort(command)).rejects.toThrow();
-  expect(commands).toBe(8);
+  expect(commands).toBe(11);
   await writeFile(`${configPath}.new`,JSON.stringify(config),{mode:0o600,flag:"wx"}); await rename(`${configPath}.new`,configPath);
   const policyFile = Buffer.from(JSON.stringify({version:1,hubMachineId:hub,peers:[{peer,coreId:"different-core"}]}));
   await writeFile(join(root,"roam","peer-policy.json"),policyFile,{mode:0o600});
   await writeFile(`${configPath}.new`,JSON.stringify({...config,peerPolicySha256:createHash("sha256").update(policyFile).digest("hex")}),{mode:0o600,flag:"wx"});
   await rename(`${configPath}.new`,configPath);
   await expect(channel.runShort(command)).rejects.toThrow();
-  expect(commands).toBe(8);
+  expect(commands).toBe(11);
   await writeFile(`${configPath}.new`,JSON.stringify(config),{mode:0o600,flag:"wx"}); await rename(`${configPath}.new`,configPath);
   const activeFile = join(root,"roam","deploy","active.json");
   const changed = {...pinned,coreId:"replacement"};
   const inputSha256 = createHash("sha256").update(canonicalJson({input,route:changed})).digest("hex");
   await writeFile(`${activeFile}.new`,canonicalJson({...active,route:changed,inputSha256}),{mode:0o600,flag:"wx"}); await rename(`${activeFile}.new`,activeFile);
   await expect(channel.runShort(command)).rejects.toThrow();
-  expect(commands).toBe(8);
+  expect(commands).toBe(11);
   await writeFile(`${activeFile}.new`,canonicalJson(active),{mode:0o600,flag:"wx"}); await rename(`${activeFile}.new`,activeFile);
   const act = `${peer.globalRoot}/roam/deploy/runs/${run}/${action}/act`;
   const q:Request = {version:1,run,target:peer.machineId,action,parent:run,ordinal:0,revision:1,intentAt:1,step:"preflight",verb:"preflight",
-    role:"act",nonce:other,specSha256:sha,workerSha256:sha,input:{name:"spec.json",sha256:sha,bytes:1}};
+    role:"act",nonce:other,specSha256:sha,inputsSha256:null, workerSha256:sha,input:{name:"spec.json",sha256:sha,bytes:1}};
   const entry = `${peer.globalRoot}/roam/deploy/staged/${sha}/package/dist/roam/cli.mjs`;
   const launch = ["/usr/bin/env","-i",...jobArgv("/bin/node","/entry",q,peer.globalRoot,"act")];
   launch[3] = entry;
@@ -205,7 +216,7 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
   await expect(channel.run(launch,action)).rejects.toThrow();
   expect(launches).toBe(2);
   await expect(channel.runShort(command)).rejects.toThrow();
-  expect(commands).toBe(11);
+  expect(commands).toBe(14);
 });
 
 type Event = { kind:string; argv?:readonly string[]; path?:string; bytes?:number };
@@ -214,7 +225,7 @@ async function harness(onTestFinished:(fn:()=>void)=>void,root="/synthetic") {
   const peer = {machineId:target,alias:"box.invalid",node:"/bin/node",pi:"/bin/pi",cli:"/old/cli",core:"/bin/hc",globalRoot:site.root};
   const input = {name:"spec.json",sha256:sha,bytes:1}, action = actionId(run,target,"preflight",sha,0);
   const q:Request = {version:1,run,target,action,parent:run,ordinal:0,revision:1,intentAt:1,step:"preflight",verb:"preflight",role:"act",
-    nonce:other,specSha256:sha,workerSha256:sha,input};
+    nonce:other,specSha256:sha,inputsSha256:null, workerSha256:sha,input};
   const nodeBytes = Buffer.from("node fixture"), nodeHash = createHash("sha256").update(nodeBytes).digest("hex");
   const stage:Stage = {archiveSha256:sha,workerSha256:sha,node:{path:"/bin/node",sha256:nodeHash},
     manifest:{artifact:input,from:{run,action,slot:"in"}}};
@@ -539,7 +550,7 @@ test("accepts only a durable matching receipt with the matching exit", async ({ 
   expect((await f.route.readReceipt(f.site,f.q,"act")).state).toBe("unknown");
 });
 
-test.for(["act",`observe-${"a".repeat(32)}`])("an upload cannot reserve job slot %s", async (slot,{onTestFinished}) => {
+test.for(["inputs","act",`observe-${"a".repeat(32)}`])("an upload cannot reserve job slot %s", async (slot,{onTestFinished}) => {
   const f = await harness(onTestFinished);
   const dir = mkdtempSync(join(tmpdir(),"deploy-transfer-")), source = join(dir,"source");
   onTestFinished(async () => {await rm(dir,{recursive:true,force:true});});
@@ -583,4 +594,27 @@ test.for(["boot","workerSha256","machine","unknown outcome","saved request","slo
   f.terminalExit = unknown ? 11 : 0;
   f.files.set(`${dir}/receipt.json`,encodeReceipt(unknown ? {...receipt,outcome:"unknown"} : {...receipt,outcome:"success",effectSha256:sha}));
   expect(await f.route.readReceipt(f.site,f.q,slot)).toEqual({state:"unknown",reason:"unavailable"});
+});
+
+test("an inputs upload cannot replace either input slot",async ({onTestFinished})=>{
+  const f = await harness(onTestFinished);
+  const dir = mkdtempSync(join(tmpdir(),"deploy-inputs-")), source = join(dir,"source");
+  onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  await writeFile(source,"{}",{mode:0o600,flag:"wx"});
+  const put = (slot:string,name:string)=>f.route.transfer("put",run,f.q.action,slot,
+    {name,sha256:createHash("sha256").update("{}").digest("hex"),bytes:2},source,2);
+  await put("in","spec.json");
+  await put("inputs","inputs.json");
+  await expect(put("inputs","inputs.json")).rejects.toThrow();
+  const inputsSha256 = createHash("sha256").update("{}").digest("hex");
+  await f.route.startJob(f.site,{...f.q,inputsSha256},f.stage,async()=>({ok:true}));
+  expect(f.launches).toBe(1);
+  for (const file of ["in/spec.json","inputs/inputs.json"]) expect(f.files.get(`${f.site.runDir}/${run}/${f.q.action}/${file}`)).toEqual(Buffer.from("{}"));
+});
+
+test("missing provider inputs leave the request unpublished",async ({onTestFinished})=>{
+  const f = await harness(onTestFinished);
+  await f.route.startJob(f.site,{...f.q,inputsSha256:sha},f.stage,async()=>({ok:true}));
+  expect(f.files.has(`${f.site.runDir}/${run}/${f.q.action}/act/request.json`)).toBe(false);
+  expect(f.launches).toBe(0);
 });

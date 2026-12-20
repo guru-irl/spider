@@ -8,19 +8,22 @@ import { join, resolve } from "node:path";
 import { isMachineId } from "./machine-id";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { canonicalJson, encodeRequest, isPhase, type Request } from "./deploy-wire";
-import { openRun, transition, reasons, type FleetRun, type FleetEvent, type Reason, type Home } from "./fleet-record";
+import { workerFor, openRun, transition, reasons, type FleetRun, type FleetEvent, type Reason, type Home } from "./fleet-record";
 import { nextActions, type Action } from "./fleet-order";
 import { observeAction, managedReadback, type Observation, type ManagedReadback } from "./fleet-observe";
 import { verifyReceipt } from "./fleet-evidence";
+export type SitePreconditions = { at:number; expiresAt?:number; inhibition:Check; routerHandoff:Check; reloadDrain:Check };
 export type Preconditions = {
+  expiresAt?:number;
   census: { homes: readonly Home[] };
   reservation: Check; authority: Check; compatibility: Check;
-  sites: ReadonlyMap<MachineId, { at: number; inhibition: Check; routerHandoff: Check; reloadDrain: Check }>;
+  sites: ReadonlyMap<MachineId, SitePreconditions>;
 };
 export type PreconditionSource = (run: FleetRun, now: number) => Promise<Preconditions>;
 type Selection = { target: string; action: string; reference: string };
 export type AdvanceResult = FleetRun & { refusal?: Reason };
 export type AdvancePorts = {
+  inputsSha256?(run:FleetRun, action:Action):Promise<string|null>;
   openRun: typeof import("./fleet-record").openRun;
   transition: typeof import("./fleet-record").transition;
   nextActions: typeof import("./fleet-order").nextActions;
@@ -49,12 +52,14 @@ function refusal(run: FleetRun, now: number, p: Preconditions): Reason | undefin
   for (const [check, fallback] of checks) {
     if (check?.ok !== true) return check && check.ok === false && reasons.includes(check.reason as Reason) ? check.reason as Reason : fallback;
   }
+  if (p.expiresAt !== undefined && (!Number.isSafeInteger(p.expiresAt) || now >= p.expiresAt)) return "stale";
   if (!p.census || !Array.isArray(p.census.homes)) return "observation-missing";
   return undefined;
 }
 function siteRefusal(run:FleetRun, now:number, p:Preconditions, target:MachineId):Reason|undefined {
   const site = p.sites?.get(target);
   if (!site) return "observation-missing";
+  if (site.expiresAt !== undefined && (!Number.isSafeInteger(site.expiresAt) || now >= site.expiresAt)) return "stale";
   for (const check of [site.inhibition,site.routerHandoff,site.reloadDrain]) {
     if (check?.ok !== true) return check?.ok === false && reasons.includes(check.reason as Reason) ? check.reason as Reason : "observation-missing";
   }
@@ -101,7 +106,7 @@ export function pinnedRequest(run:FleetRun,action:Action):Request {
   if (!entry || entry.result !== null || entry.intent.action !== action.operationId || entry.intent.step !== action.step ||
     entry.intent.session !== action.session) throw Error("transition-invalid");
   return {version:1,run:run.spec.run,parent:run.spec.run,...entry.intent,verb:action.step,role:"act",nonce:entry.nonce,
-    ordinal:entry.ordinal,revision:entry.revision,intentAt:entry.intentAt,specSha256:run.specSha256,workerSha256:run.spec.runtimeSha256,
+    ordinal:entry.ordinal,revision:entry.revision,intentAt:entry.intentAt,specSha256:run.specSha256,workerSha256:workerFor(run,action.target),inputsSha256:entry.inputsSha256 ?? null,
     input:{name:"spec.json",sha256:run.specSha256,bytes:Buffer.byteLength(canonicalJson(run.spec))}};
 }
 async function checkDir(path:string) {
@@ -240,7 +245,8 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
       if (current.revision !== run.revision || current.specSha256 !== run.specSha256) throw new Error("revision-conflict");
       const selectedRun = run;
       const intent = { target:action.target, action:action.operationId, step:action.step, ...(action.session === undefined ? {} : {session:action.session}) };
-      run = await serialized(run.directory, () => ports.transition(run.directory,run.revision,{...intent,kind:"intent"}));
+      const inputsSha256 = await ports.inputsSha256?.(run,action) ?? null;
+      run = await serialized(run.directory, () => ports.transition(run.directory,run.revision,{...intent,kind:"intent",...(inputsSha256 === null ? {} : {inputsSha256})}));
       const granted = run;
       const settle = (unknown = false) => serialized(granted.directory, async () => {
         // The record lock checks the revision at append. A different writer

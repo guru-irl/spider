@@ -10,17 +10,17 @@ const parent = "00000000-0000-4000-8000-000000000001", machine = "00000000-0000-
 const nonce = "00000000-0000-4000-8000-000000000003", zero = "0".repeat(64);
 const action = "317f35a3014f9794de9fa720713c27e3c904fb26436924fd1ccb2f6898e9d316";
 const input = {name:"a.json",sha256:zero,bytes:1};
-const q:Request = {version:1,run:parent,parent,target:machine,action,ordinal:0,revision:1,intentAt:2,step:"stage",verb:"stage",role:"act",nonce,specSha256:zero,workerSha256:zero,input};
+const q:Request = {version:1,run:parent,parent,target:machine,action,ordinal:0,revision:1,intentAt:2,step:"stage",verb:"stage",role:"act",nonce,specSha256:zero,inputsSha256:null, workerSha256:zero,input};
 const stage = {archiveSha256:zero,workerSha256:zero,node:{path:"/node",sha256:zero},manifest:{artifact:input,from:{run:parent,action,slot:"in"}}};
 const verify = async () => ({ok:true as const});
 const r:WireReceipt = {version:1,run:parent,action,role:"act",nonce,machine,boot:"b",workerSha256:zero,outcome:"success",effectSha256:zero,artifacts:[input]};
-const requestFile = `{"action":"${action}","input":{"bytes":1,"name":"a.json","sha256":"${zero}"},"intentAt":2,"nonce":"${nonce}","ordinal":0,"parent":"${parent}","revision":1,"role":"act","run":"${parent}","specSha256":"${zero}","step":"stage","target":"${machine}","verb":"stage","version":1,"workerSha256":"${zero}"}`;
+const requestFile = `{"action":"${action}","input":{"bytes":1,"name":"a.json","sha256":"${zero}"},"inputsSha256":null,"intentAt":2,"nonce":"${nonce}","ordinal":0,"parent":"${parent}","revision":1,"role":"act","run":"${parent}","specSha256":"${zero}","step":"stage","target":"${machine}","verb":"stage","version":1,"workerSha256":"${zero}"}`;
 const stdout = `{"action":"${action}","artifacts":[{"bytes":1,"name":"a.json","sha256":"${zero}"}],"boot":"b","effectSha256":"${zero}","machine":"${machine}","nonce":"${nonce}","outcome":"success","role":"act","run":"${parent}","version":1,"workerSha256":"${zero}"}\n`;
 
 test("pins both generations, arguments, streams and exits", () => {
   expect(actionId(parent,machine,"stage",zero,0)).toBe(action);
   expect(actionId(action,machine,"stage",zero,1)).toBe("9a0d26d38b5458f140b295b1ae6c6508101fed9e04d9cee1218b5e9a3609f319");
-  const requestDigests = {act:"a9a2e21b3aaade4c479c2c65bbd0120d6f709b54d839b794bee488e739c17024",observe:"30cf567ec9275bda36adfa26ab92749caacdfd57d43ee5e169fed889bdfa4eb7"};
+  const requestDigests = {act:"2c01b8dc45a0fd1025beac985523fd8527726c15d12a8142ef1c18e9a0439bda",observe:"71a7edd146e0580033c71908218654432077caef38bcc8e2c6552c74cb6ab315"};
   for (const role of ["act","observe"] as const) {
     const slot = role === "act" ? "act" : `observe-${nonce.replaceAll("-","")}`;
     expect(jobArgv("/node","/entry",{...q,role},"/box/root",slot)).toEqual(["/node","/entry","roam","deploy-job","--role",role,"--run",parent,"--action",action,"--root","/box/root","--request",requestDigests[role],"--slot",slot]);
@@ -40,7 +40,7 @@ test("rejects ambiguous, oversized or misbound bytes in either direction", () =>
   }
   expect(() => parseReceipt(Buffer.from(stdout.trim()))).toThrow();
   expect(() => encodeRequest({...q,session:"invalid"})).toThrow();
-  for (const patch of [{action:zero},{parent:machine},{ordinal:-0},{verb:"stop" as const},{input:{...input,name:"../x"}}]) expect(() => encodeRequest({...q,...patch})).toThrow();
+  for (const patch of [{inputsSha256:"bad"},{action:zero},{parent:machine},{ordinal:-0},{verb:"stop" as const},{input:{...input,name:"../x"}}]) expect(() => encodeRequest({...q,...patch})).toThrow();
   for (const patch of [{outcome:"unknown" as const},{effectSha256:undefined},{artifacts:[input,input]}]) expect(() => encodeReceipt({...r,...patch})).toThrow();
 });
 
@@ -59,6 +59,8 @@ test("the shared route exercises real wire bytes and distinguishes loss from fai
   expect(artifactPath(f.site,parent,action,"act","a.json")).toBe(`${f.site.runDir}/${parent}/${action}/act/a.json`);
   for (const bad of ["../a","a/b","x..json","a\n"]) expect(() => artifactPath(f.site,parent,action,"act",bad)).toThrow();
   const observation = `observe-${nonce.replaceAll("-","")}`;
+  expect(()=>artifactPath(f.site,parent,action,"inputs","a.json")).toThrow();
+  expect(artifactPath(f.site,parent,action,"inputs","inputs.json")).toContain("/inputs/inputs.json");
   expect(artifactPath(f.site,parent,action,"in","a.json")).not.toBe(artifactPath(f.site,parent,action,observation,"a.json"));
   for (const bad of ["", "../act", "observe-", "observe-"+"f".repeat(31), "observe-"+"F".repeat(32)])
     expect(() => artifactPath(f.site,parent,action,bad,"a.json")).toThrow();
@@ -114,7 +116,7 @@ test("allows an artifact file with the same name as its slot", ({onTestFinished}
 test("pins the complete child request with a digest parent", () => {
   const child = "9a0d26d38b5458f140b295b1ae6c6508101fed9e04d9cee1218b5e9a3609f319";
   const request = {...q,action:child,parent:action,ordinal:1};
-  const bytes = Buffer.from(`{"action":"${child}","input":{"bytes":1,"name":"a.json","sha256":"${zero}"},"intentAt":2,"nonce":"${nonce}","ordinal":1,"parent":"${action}","revision":1,"role":"act","run":"${parent}","specSha256":"${zero}","step":"stage","target":"${machine}","verb":"stage","version":1,"workerSha256":"${zero}"}`);
+  const bytes = Buffer.from(`{"action":"${child}","input":{"bytes":1,"name":"a.json","sha256":"${zero}"},"inputsSha256":null,"intentAt":2,"nonce":"${nonce}","ordinal":1,"parent":"${action}","revision":1,"role":"act","run":"${parent}","specSha256":"${zero}","step":"stage","target":"${machine}","verb":"stage","version":1,"workerSha256":"${zero}"}`);
   expect(encodeRequest(request)).toEqual(bytes);
   expect(parseRequest(bytes)).toEqual(request);
 });

@@ -7,12 +7,12 @@ import {localBootId} from "@spider/herdr/sessions/id-lock";
 import {processStartIdentity} from "@spider/herdr/jobs/handoff";
 import {deployEnv} from "./deploy-owner";
 import {readAdmission} from "./deploy-admission";
-import {jobArgv,type Check,artifactPath,canonicalJson,encodeRequest,parseRequest,encodeReceipt,parseReceipt,strictFleetJson,jobExit,type WireReceipt,type JobState} from "./deploy-wire";
+import {isArtifact,jobArgv,type Check,artifactPath,canonicalJson,encodeRequest,parseRequest,encodeReceipt,parseReceipt,strictFleetJson,jobExit,type WireReceipt,type JobState} from "./deploy-wire";
 import {privateBytes,privateDirectory,publishEvidence,pinReadback,pendingReadback,captureReadback} from "./fleet-observe";
 import {verifyReceipt,effectDigest,type Receipt} from "./fleet-evidence";
 import type {DeployRoute} from "./deploy-route";
 import type {Site,Stage,VerifyStage,Request,Artifact,Provider} from "./deploy-wire";
-import type {FleetRun,FleetEvent} from "./fleet-record";
+import {workerFor,type FleetRun,type FleetEvent} from "./fleet-record";
 export type LocalJobs = Pick<DeployRoute,"startJob"|"readReceipt">;
 export type SettleContext = {site:Site; stage:Stage; verify:VerifyStage; local:LocalJobs|null};
 
@@ -37,11 +37,40 @@ function started(site:Site,q:Request) {
       typeof owner.birth !== "string" || !owner.birth) throw Error("owner-drift");
   return owner;
 }
+/** Verify the entire document before giving any part to the provider. */
+export function readInputs<T>(site:Site,q:Request,parse:(v:unknown)=>T):T {
+  if (q.target !== site.machine) throw Error("invalid-input");
+  const file = artifactPath(site,q.run,q.action,"inputs","inputs.json");
+  if (q.inputsSha256 === null) {
+    if (lstatSync(file,{throwIfNoEntry:false})) throw Error("evidence-conflict");
+    return parse(null);
+  }
+  const bytes = privateBytes(file,limit);
+  if (hash(bytes) !== q.inputsSha256) throw Error("evidence-conflict");
+  const value = strictFleetJson(bytes);
+  if (!bytes.equals(json(value))) throw Error("invalid-input");
+  let remaining = 64 * limit;
+  function verify(row:unknown):void {
+    if (!row || typeof row !== "object") return;
+    if (!Object.hasOwn(row,"artifact")) {
+      for (const child of Object.values(row)) verify(child);
+      return;
+    }
+    const {artifact,from} = row as {artifact:unknown;from:Stage["manifest"]["from"]};
+    if (Object.keys(row).length !== 2 || !isArtifact(artifact) || !from || Object.keys(from).sort().join() !== "action,run,slot" ||
+        from.run !== q.run || artifact.bytes > remaining) throw Error("invalid-input");
+    remaining -= artifact.bytes;
+    const data = privateBytes(artifactPath(site,from.run,from.action,from.slot,artifact.name),artifact.bytes);
+    if (data.length !== artifact.bytes || hash(data) !== artifact.sha256) throw Error("evidence-conflict");
+  }
+  verify(value);
+  return parse(value);
+}
 function instruction(site:Site,q:Request) {
   if (site.machine !== q.target || q.input.name !== "spec.json" || q.specSha256 !== q.input.sha256 ||
       !privateBytes(path(site,q,"request.json"),65536).equals(encodeRequest(q))) throw Error("invalid-input");
   const spec = strictFleetJson(checked(artifactPath(site,q.run,q.action,"in",q.input.name),q.input)) as FleetRun["spec"];
-  if (spec.version !== 2 || spec.run !== q.run || !spec.machines.includes(q.target) || spec.runtimeSha256 !== q.workerSha256 ||
+  if (spec.version !== 2 || spec.run !== q.run || !spec.machines.includes(q.target) || workerFor({spec},q.target) !== q.workerSha256 ||
       (spec.hub === q.target) !== (site.role === "hub")) throw Error("invalid-input");
 }
 async function fence(site:Site,q:Request) {
@@ -60,6 +89,7 @@ export async function execute(site:Site,q:Request,p:Provider):Promise<Artifact> 
   const owner = started(site,q), boot = await localBootId();
   if (!boot || owner.pid !== process.pid || owner.birth !== processStartIdentity(process.pid)) throw Error("owner-drift");
   instruction(site,q);
+  readInputs(site,q,()=>undefined);
   if (q.role === "observe") {
     const act = parseRequest(privateBytes(artifactPath(site,q.run,q.action,"act","request.json"),65536));
     if (act.role !== "act" || act.nonce === q.nonce || !encodeRequest({...act,role:"observe",nonce:q.nonce}).equals(encodeRequest(q))) throw Error("invalid-input");
@@ -86,6 +116,7 @@ export async function execute(site:Site,q:Request,p:Provider):Promise<Artifact> 
   save(path(site,q,"prepared.json"),{request:q,owner,boot,admission});
   if (canonicalJson(await fence(site,q)) !== canonicalJson(admission)) throw Error("not-authorized");
   instruction(site,q);
+  readInputs(site,q,()=>undefined);
   const claim = await p.act({...site},structuredClone(q));
   for (const name of readdirSync(dirname(path(site,q,"prepared.json")))) {
     if (/^step-[0-9]+\.json$/.test(name)) {
@@ -119,10 +150,11 @@ function checkGrant(run:FleetRun,q:Request,ctx:SettleContext) {
   const entry = run.targets.find(t=>t.target === q.target)?.history.at(-1);
   if (!entry || entry.result && entry.result.kind !== "observe" || entry.intent.action !== q.action || entry.intent.step !== q.step ||
       entry.intent.session !== q.session || entry.revision !== q.revision || entry.ordinal !== q.ordinal || entry.intentAt !== q.intentAt ||
-      entry.nonce !== q.nonce || q.role !== "act" || q.parent !== run.spec.run || q.run !== run.spec.run || q.specSha256 !== run.specSha256 ||
-      q.workerSha256 !== run.spec.runtimeSha256 || q.input.name !== "spec.json" || q.input.sha256 !== run.specSha256 || q.input.bytes !== json(run.spec).length ||
+      (entry.inputsSha256 ?? null) !== q.inputsSha256 || entry.nonce !== q.nonce || q.role !== "act" || q.parent !== run.spec.run || q.run !== run.spec.run || q.specSha256 !== run.specSha256 ||
+      q.workerSha256 !== workerFor(run,q.target) || q.input.name !== "spec.json" || q.input.sha256 !== run.specSha256 || q.input.bytes !== json(run.spec).length ||
       ctx.site.machine !== q.target || (ctx.site.role === "hub") !== (q.target === run.spec.hub) || ctx.stage.workerSha256 !== q.workerSha256 ||
-      ctx.stage.archiveSha256 !== run.spec.archiveSha256 || ctx.stage.manifest.from.run !== q.run || !checked(join(run.directory,"spec.json"),q.input).equals(json(run.spec))) throw Error("invalid-input");
+      ctx.stage.archiveSha256 !== run.spec.archiveSha256 || ctx.stage.manifest.artifact.sha256 !== q.workerSha256 || ctx.stage.manifest.artifact.name !== "tree.json" ||
+      canonicalJson(ctx.stage.manifest.from) !== canonicalJson(run.spec.bootstrap[q.target]) || !checked(join(run.directory,"spec.json"),q.input).equals(json(run.spec))) throw Error("invalid-input");
   return entry;
 }
 
@@ -238,6 +270,7 @@ export function localJobs(verifyLocal:(site:Site,stage:Stage)=>Promise<Check>):L
         publishing.add(file); held = file;
         const revoked = join(site.runDir,q.run,`${q.action}.revoked`);
         if (lstatSync(revoked,{throwIfNoEntry:false})) return unknown();
+        readInputs(site,q,()=>undefined);
         privateDirectory(dirname(dir)); privateDirectory(dir,true);
         const bytes = encodeRequest(q);
         publishEvidence(file,bytes);
@@ -301,6 +334,7 @@ export async function journalStep<T>(site:Site,q:Request,ordinal:number,expected
   publishEvidence(path(site,q,`step-${ordinal}.json`),intent);
   if (canonicalJson(await fence(site,q)) !== canonicalJson(admission)) throw Error("not-authorized");
   instruction(site,q);
+  readInputs(site,q,()=>undefined);
   const result = await work();
   save(path(site,q,`done-${ordinal}.json`),{step:hash(intent)});
   return result;

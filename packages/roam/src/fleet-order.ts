@@ -1,6 +1,6 @@
 import type { MachineId } from "@spider/db-core/roam/types";
 import { actionId } from "./deploy-wire";
-import { eligible, type Digest, type FleetRun, type Home, type Step, type TargetState } from "./fleet-record";
+import { presenceBuild, eligible, type Digest, type FleetRun, type Home, type Step, type TargetState } from "./fleet-record";
 
 export type HomeObservation = Home;
 export type Action = {target:MachineId;session?:string;operationId:Digest;step:Step};
@@ -13,7 +13,7 @@ function ready(run:FleetRun,site:TargetState,home:Home,current:Home,step:Step):b
   const started = site.history.some(e => e.intent.step === "restart" && e.intent.session === home.sessionId && e.result?.kind === "success");
   if (!started) return current.owner === null;
   return current.owner !== null && current.owner.birth !== home.owner.birth &&
-    current.build === (site.abort ? home.build : run.spec.build);
+    current.build === (site.abort ? home.build : presenceBuild(run.spec.build));
 }
 
 export function nextActions(run:FleetRun,observed:readonly Home[],now:number):readonly Action[] {

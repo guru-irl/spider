@@ -101,6 +101,12 @@ function deadline(value: number): void {
 }
 
 export interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; readonly enrolled: readonly Peer[]; policy?: RoamConfig }
+export const syncVersion = ["/bin/sync","--version"] as const;
+export const ddHelp = ["/bin/dd","--help"] as const;
+export const ddFlags = ["/bin/dd","if=/dev/null","of=/dev/null","count=0","iflag=skip_bytes,count_bytes","oflag=append","conv=notrunc"] as const;
+export function toolCheck(args:readonly string[]):boolean {
+  return [syncVersion,ddFlags,ddHelp].some(expected=>expected.length === args.length && expected.every((arg,i)=>arg === args[i]));
+}
 export interface DeployChannel {
   runShort(argv:readonly string[],stdin?:Buffer):Promise<ExecResult>;
   write(path:string,bytes:Buffer):Promise<void>;
@@ -113,7 +119,8 @@ export interface DeployChannel {
   running(pid:number,birth:string):Promise<boolean>;
 }
 export async function openDeployChannel(options:TransportOptions,peer:Peer,pin:{local:string;remote:string},
-  owner:{root:string;run:string}):Promise<DeployChannel> {
+  owner:{root:string;run:string;probeRun?:string}):Promise<DeployChannel> {
+  if (owner.probeRun !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(owner.probeRun)) throw coreChanged();
   const route = await readRoute(owner.root,owner.run);
   if (route.coreId !== pin.local) throw coreChanged();
   const env = {...options.env,HC_SOCKET:route.socket};
@@ -174,7 +181,7 @@ export async function observeProvisionRoute(options: Pick<TransportOptions, 'bin
 }
 
 interface DeployRouteTransport {
-  openDeploy(peer:Peer,pin:{local:string;remote:string},owner:{root:string;run:string},socket:string,stage?:(channel:StagingChannel)=>void):Promise<DeployChannel>;
+  openDeploy(peer:Peer,pin:{local:string;remote:string},owner:{root:string;run:string;probeRun?:string},socket:string,stage?:(channel:StagingChannel)=>void):Promise<DeployChannel>;
 }
 function transportPorts(options: TransportOptions, journal?: Journal, reservation?: EnrollmentRoute): ProvisionTransport & IntercomRouteTransport & DeployRouteTransport {
   const pinnedEnrollment = reservation && { alias: reservation.alias, core: { ...reservation.core } };
@@ -470,19 +477,20 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       const confined = (path:string) => typeof path === 'string' && posix.isAbsolute(path) && posix.normalize(path) === path &&
         !/[\u0000-\u001f\u007f]/.test(path) && (path === base || path.startsWith(`${base}/`));
       const literal = (value:string) => typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(value);
-      const runBase = posix.join(base,'deploy','runs',owner.run), probeSlot = posix.join(base,'preflight',owner.run,configured.machineId),
+      const runBase = posix.join(base,'deploy','runs',owner.run), probeSlot = posix.join(base,'preflight',owner.probeRun ?? owner.run,configured.machineId),
         probeNonce = posix.join(probeSlot,'nonce'), reserved = new Set<string>(), written = new Set<string>(), launched = new Set<string>();
       const slotPath = (path:string) => {
         if (path === probeSlot) return true;
         if (!path.startsWith(`${runBase}/`)) return false;
         const parts = path.slice(runBase.length+1).split('/');
         return parts.length === 2 && /^[a-f0-9]{64}$/.test(parts[0]) &&
-          (parts[1] === 'in' || parts[1] === 'act' || /^observe-[a-f0-9]{32}$/.test(parts[1]));
+          (parts[1] === 'in' || parts[1] === 'inputs' || parts[1] === 'act' || /^observe-[a-f0-9]{32}$/.test(parts[1]));
       };
       const file = (path:string) => confined(path) && (path === probeNonce ||
-        slotPath(posix.dirname(path)) && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(posix.basename(path)));
+        slotPath(posix.dirname(path)) && (posix.basename(posix.dirname(path)) !== 'inputs' || posix.basename(path) === 'inputs.json') && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(posix.basename(path)));
       function allowed(argv:readonly string[],stdin?:Buffer):boolean {
         if (!argv.length || argv.length > 16 || !argv.every(literal)) return false;
+        if (stdin === undefined && toolCheck(argv)) return true;
         if (argv[0] === '/bin/dd') {
           if (argv.length === 5 && argv[4] === 'bs=1M' && argv[1].startsWith('of=') && argv[2] === 'oflag=append' && argv[3] === 'conv=notrunc') {
             const path = argv[1].slice(3);
@@ -504,6 +512,8 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         if (argv[0] === '/bin/sync') return argv.length >= 2 && argv.slice(1).every(path => path === configured.globalRoot || confined(path));
         if (argv[0] === '/bin/rm') return argv.length === 3 && argv[1] === '--' && argv[2] === probeNonce && reserved.has(probeSlot) && written.has(probeNonce);
         if (argv[0] === '/usr/bin/sha256sum') return argv.length === 4 && argv[1] === '-z' && argv[2] === '--' && posix.isAbsolute(argv[3]) && posix.normalize(argv[3]) === argv[3];
+        if (argv[0] === '/usr/bin/stat' && argv[1] === '-f') return argv.length === 6 && argv[2] === '-c' && argv[3] === '%i:%a:%S' &&
+          argv[4] === '--' && (argv[5] === configured.globalRoot || argv[5] === configured.cli);
         if (argv[0] === '/usr/bin/stat') return argv.length === 6 && argv[1] === '-c' && argv[2] === '%u:%f:%h:%s:%d:%i' && argv[3] === '--' && argv[4] === '/proc/self/.' && posix.isAbsolute(argv[5]);
         return false;
       }
@@ -580,8 +590,8 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         async runShort(argv,stdin) {
           const args = [...argv], input = stdin === undefined ? undefined : Buffer.from(stdin);
           if (!allowed(args,input)) throw new HerdrError('invalid-argv','Invalid deploy command');
-          const ddRead = args[0] === '/bin/dd' && args[1].startsWith('if=');
-          const maxStdout = ddRead ? Number(args[4].slice(6))+1 : args[0] === '/bin/dd' ? 4096 : 65_536;
+          const ddRead = args[0] === '/bin/dd' && !toolCheck(args) && args[1].startsWith('if=');
+          const maxStdout = ddRead ? Number(args[4].slice(6))+1 : args[0] === '/bin/dd' && args[1] !== '--help' ? 4096 : 65_536;
           const result = await execute(args,input,maxStdout);
           if (args[0] === '/bin/mkdir' && result.exit === 0 && result.signal === null && !result.hcError && slotPath(args[3])) reserved.add(args[3]);
           return result;

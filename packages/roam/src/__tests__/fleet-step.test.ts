@@ -1,10 +1,11 @@
+import { workerPins, openRun, type FleetSpec } from "../fleet-record";
+import { fixtureBuild } from "./deploy-fakes";
 import { linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished, test, expect, vi } from "vitest";
 import { actionId, parseRequest, type Phase } from "../deploy-wire";
 import { advance, foldReceipt } from "../fleet-step";
-import { openRun, type FleetSpec } from "../fleet-record";
 
 vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 
@@ -27,7 +28,7 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "fleet-step-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   mkdirSync(join(directory, "outbox"), { mode: 0o700 });
-  let state: any = { directory, outcome:"active", spec: { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), runtimeSha256: "a".repeat(64), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: targets, homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: Object.fromEntries(targets.map(t => [t, "e".repeat(64)])) }, specSha256: "a".repeat(64), revision: 0, deadline: 601000, lastAt: 1000, targets: targets.map(target => ({ target, history: [], next: "preflight" })), next: ["preflight", "preflight"] };
+  let state: any = { directory, outcome:"active", spec: { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), ...workerPins(runId,Object.fromEntries(targets.map(m=>[m,"a".repeat(64)]))), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: fixtureBuild, machines: targets, homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: Object.fromEntries(targets.map(t => [t, "e".repeat(64)])) }, specSha256: "a".repeat(64), revision: 0, deadline: 601000, lastAt: 1000, targets: targets.map(target => ({ target, history: [], next: "preflight" })), next: ["preflight", "preflight"] };
   let crash = false;
   const ports: any = {
     now: () => 2000,
@@ -195,7 +196,7 @@ test("unexpected provider errors do not expose private text", async () => {
 test("a real record and scheduler retry a proven-unpublished intent", async () => {
   const directory = mkdtempSync(join(tmpdir(), "fleet-retry-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
-  const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), runtimeSha256: "a".repeat(64), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: [targets[0]], homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
+  const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), ...workerPins(runId,{[targets[0]]:"a".repeat(64)}), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: fixtureBuild, machines: [targets[0]], homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
   const base = () => proofs(Date.now());
   let calls = 0;
   const preconditions = async () => ({ ...base(), authority: ++calls === 2 ? { ok: false as const, reason: "not-authorized" } : ok });
@@ -214,7 +215,7 @@ test("a real record and scheduler retry a proven-unpublished intent", async () =
 test("real publication failure before linking can be retried after repair", async () => {
   const directory = mkdtempSync(join(tmpdir(), "fleet-repair-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
-  const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), runtimeSha256: "a".repeat(64), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: [targets[0]], homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
+  const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), ...workerPins(runId,{[targets[0]]:"a".repeat(64)}), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: fixtureBuild, machines: [targets[0]], homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
   const preconditions = async () => proofs(Date.now());
   writeFileSync(join(directory, "outbox"), "not a directory");
   const failed = await advance(await openRun(directory, spec), undefined, { preconditions });
@@ -242,7 +243,7 @@ test.each(["owner", "build", "epoch", "missing"]) ("does not publish when refres
   const directory = mkdtempSync(join(tmpdir(), "fleet-refresh-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   const home = { sessionId: runId, machine: targets[0], epoch: 1, owner: { pid: 10, birth: "old" }, role: "ordinary" as const, build: "old" };
-  const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), runtimeSha256: "a".repeat(64), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: [targets[0]], homes: [home], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
+  const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), ...workerPins(runId,{[targets[0]]:"a".repeat(64)}), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: fixtureBuild, machines: [targets[0]], homes: [home], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
   let calls = 0;
   const preconditions = async () => {
     calls++;
@@ -393,5 +394,17 @@ test("a sibling settling just before the unpublished write does not strand the i
   };
   const run = await advance(first,undefined,f.ports);
   expect(run.targets.map(t => t.history[0].result?.kind)).toEqual(["success","unpublished"]);
+  expect(readdirSync(join(f.directory,"outbox"))).toEqual([]);
+});
+
+test("a peer's stage proof expires between the last read and the grant",async()=>{
+  const f = fixture(); let now = 2000, calls = 0;
+  f.ports.now = ()=>now;
+  f.ports.preconditions = async()=>{
+    const p = {...proofs(now),expiresAt:2001};
+    if (++calls === 2) now = 2001;
+    return p;
+  };
+  expect((await advance(f.read(),undefined,f.ports)).refusal).toBe("stale");
   expect(readdirSync(join(f.directory,"outbox"))).toEqual([]);
 });

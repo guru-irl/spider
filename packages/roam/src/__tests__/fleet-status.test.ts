@@ -1,17 +1,18 @@
+import { workerPins, closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
+import { fixtureBuild } from "./deploy-fakes";
 import { actionId } from "../deploy-wire";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chmodSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fleetStatus } from "../fleet-status";
-import { closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
 
 vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const machine = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const digest = "a".repeat(64);
-const spec: FleetSpec = { version: 2, hub: machine, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run, readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "v1", machines: [machine], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [machine]: digest } };
+const spec: FleetSpec = { version: 2, hub: machine, archiveSha256: digest, ...workerPins(run,{[machine]:digest}), rosterSha256: digest, drainBudgetMs: 120000, run, readyAt: 1000, releaseSha256: digest, schema: 1, runtime: "node", build: fixtureBuild, machines: [machine], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [machine]: digest } };
 const roots: string[] = [];
 beforeEach(() => { vi.spyOn(Date, "now").mockReturnValue(1200); });
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) { chmodSync(root, 0o700); rmSync(root, { recursive: true, force: true }); } });
@@ -79,7 +80,7 @@ it("reports overtime but only blocks on clock rewind", async () => {
 it("bounds output while counting the whole real fleet", async () => {
   const root = fixture();
   const machines = Array.from({ length: 22 }, (_, i) => `dddddddd-dddd-4ddd-8ddd-${i.toString(16).padStart(12, "0")}`);
-  await openRun(root, { ...spec, hub: machines[0], machines, settings: Object.fromEntries(machines.map(m => [m, digest])) });
+  await openRun(root, { ...spec, hub: machines[0], machines, ...workerPins(spec.run,Object.fromEntries(machines.map(m => [m,digest]))), settings: Object.fromEntries(machines.map(m => [m, digest])) });
   const result = output(); expect(await fleetStatus(root, result.io)).toBe(3);
   const text = result.out.join(""), parsed = JSON.parse(text);
   expect(Buffer.byteLength(text)).toBeLessThanOrEqual(4096);

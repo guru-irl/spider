@@ -98,12 +98,12 @@ export function deployFakes():DeployFakes {
       } catch { return unavailable; }
     },
     async transfer(direction,run,action,slot,ref,file,limit) {
-      if (direction === "put" && slot !== "in") throw Error("invalid-input");
+      if (direction === "put" && slot !== "in" && !(slot === "inputs" && ref.name === "inputs.json")) throw Error("invalid-input");
       const key = artifactPath(site,run,action,slot,ref.name);
       const bytes = direction === "put" ? local.get(file) : remote.get(key);
       if (!bytes || bytes.length !== ref.bytes || bytes.length > limit || createHash("sha256").update(bytes).digest("hex") !== ref.sha256) throw Error("transfer-mismatch");
       if (direction === "put") {
-        const input = `${run}/${action}/in`;
+        const input = `${run}/${action}/${slot}`;
         if (inputs.has(input)) throw Error("slot-exists");
         inputs.add(input);
         remote.set(key,Buffer.from(bytes));
@@ -124,3 +124,7 @@ export function deployFakes():DeployFakes {
   };
   return {site,route,provider,processes,manager,clock,failure,effects,claims,local,remote};
 }
+
+// Same marker and commit layout as the deploy-release archive fixture.
+export const fixtureBuild = ["SPIDER_BUILD_ID=dd8901f@2026-01-01T00:00:00.000Z v1.2.3",
+  "SPIDER_BUILD_COMMIT=dd8901f48264cd6ea30ba07ff1393cb1e6d8b444"] as const;

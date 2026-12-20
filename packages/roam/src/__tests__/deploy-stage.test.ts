@@ -10,6 +10,8 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { inspectArchive } from "../../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error Source packaging utility.
 import { decodePack, encodePack, describePack } from "../../../../scripts/release/deploy-platforms.mjs";
+import { approvedWorkers, stageSite } from "../deploy-preflight";
+import { buildLines } from "../fleet-record";
 import { openStagingRoute, publishStage } from "../deploy-route";
 import { readPlatforms, stage, stageInput, stageProvider, verifyStage, type PlatformIndex } from "../deploy-stage";
 import { actionId, artifactPath, canonicalJson, type JobState, type Request, type Site } from "../deploy-wire";
@@ -396,7 +398,7 @@ it.each(["active", "retired", "retired during verification"])("re-reads the pinn
   await expect(route.transfer("put", run, at.action, "in", artifact, localManifest, 4096 * 1024)).rejects.toThrow("slot-exists");
   const q: Request = {
     version: 1, run, action: at.action, parent: run, ordinal: 0, revision: 1, intentAt: 1, step: "stage", verb: "stage", role: "act", target: site.machine,
-    nonce: "00000000-0000-4000-8000-000000000002", specSha256: "9".repeat(64), workerSha256: input.sha256, input
+    nonce: "00000000-0000-4000-8000-000000000002", specSha256: "9".repeat(64), inputsSha256:null, workerSha256: input.sha256, input
   };
   const initial: JobState = await route.readReceipt(site, q, "act"); expect(initial).toEqual({ state: "absent" });
   if (state !== "active") {
@@ -444,7 +446,7 @@ it("reconciles an interrupted stage from the existing bytes without an install r
   const dir = join(site.runDir, at.run, at.action); renameSync(initial, dir);
   const q: Request = {
     version: 1, run, action: at.action, parent: run, ordinal: 0, revision: 1, intentAt: 1, step: "stage", verb: "stage", role: "act", target: site.machine,
-    nonce: "00000000-0000-4000-8000-000000000002", specSha256: "9".repeat(64), workerSha256: hash(bytes), input: { name: "tree.json", bytes: bytes.length, sha256: hash(bytes) }
+    nonce: "00000000-0000-4000-8000-000000000002", specSha256: "9".repeat(64), inputsSha256:null, workerSha256: hash(bytes), input: { name: "tree.json", bytes: bytes.length, sha256: hash(bytes) }
   };
   mkdirSync(join(dir, "act"), { mode: 0o700 });
   const result = await stageProvider.act(site, q);
@@ -593,4 +595,23 @@ it("assembles both build records on the hub without replacing the base handoff",
   expect(actual.platforms).toEqual(expect.arrayContaining(index.platforms));
   expect(actual.compatibility).toEqual(index.compatibility);
   expect(readFileSync(`${tgz}.deploy.json`)).toEqual(manifest);
+});
+
+it("pins distinct Darwin and Linux trees from the approved sidecars before staging",async()=>{
+  const {tgz,release,index,at,site} = local(), hub = site.machine, box = "00000000-0000-4000-8000-000000000003";
+  const approval = {version:1 as const,attempt:run,archiveSha256:release.archiveSha256,manifestSha256:index.manifestSha256,
+    platformsSha256:at.platformsSha256,hub,peers:[{uuid:box,core:"peer"}],controller:run};
+  const platforms = new Map([[hub,at.platform],[box,"linux-x64-127"]]);
+  const pins = await approvedWorkers(run,release,approval,tgz,platforms);
+  expect(pins.workers[hub]).not.toBe(pins.workers[box]);
+  expect(pins.workers[box]).toBe(stageInput(release,index,tgz,"linux-x64-127",at.platformsSha256).sha256);
+  await expect(approvedWorkers(run,release,approval,tgz,new Map([[hub,"linux-x64-127"],[box,at.platform]]))).rejects.toThrow();
+  await expect(approvedWorkers(run,release,{...approval,platformsSha256:"1".repeat(64)},tgz,platforms)).rejects.toThrow();
+  const spec = {...pins,version:2 as const,run,hub,readyAt:release.readyAt,build:buildLines(release.build),schema:release.schema,
+    releaseSha256:release.releaseSha256,archiveSha256:release.archiveSha256,runtime:"node",drainBudgetMs:120000 as const,
+    machines:[hub,box],homes:[],scopeSha256:hash(Buffer.from("scope")),authoritySha256:approval.manifestSha256,settings:pins.workers,rosterSha256:hash(Buffer.from("roster"))};
+  mkdirSync(join(site.runDir,run,pins.bootstrap[hub].action,"in"),{mode:0o700,recursive:true});
+  const staged = await stageSite(site,spec,release,index,tgz,{...at,...pins.bootstrap[hub]});
+  expect(staged.worker.manifest.from).toEqual(pins.bootstrap[hub]);
+  expect(staged.worker.workerSha256).toBe(pins.workers[hub]);
 });

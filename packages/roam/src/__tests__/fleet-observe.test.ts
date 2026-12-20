@@ -1,4 +1,5 @@
-import { deployFakes } from "./deploy-fakes";
+import { workerPins, openRun, transition, type FleetSpec } from "../fleet-record";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { actionId, type Request, canonicalJson } from "../deploy-wire";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
@@ -6,7 +7,6 @@ import { existsSync, chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pendingReadback, captureReadback, pinReadback, managedReadback, observeAction } from "../fleet-observe";
-import { openRun, transition, type FleetSpec } from "../fleet-record";
 import { pinnedRequest } from "../fleet-step";
 import { verifyReceipt } from "../fleet-evidence";
 
@@ -23,10 +23,10 @@ const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).dige
 async function fixture(step:Request["step"]="install", captured=true) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "fleet-observe-")); roots.push(root);
   mkdirSync(join(root, "inbox"), { mode: 0o700 });
-  const spec = canonicalJson({ version: 2, run, machines: [target], releaseSha256: digest, runtimeSha256:digest });
+  const spec = canonicalJson({ version: 2, run, machines: [target], releaseSha256: digest, ...workerPins(run,{[target]:digest}) });
   const specSha256 = hash(spec), action = actionId(run,target,step,specSha256,0);
   const q:Request = {version:1,run,target,parent:run,ordinal:0,step,verb:step,role:"act",nonce:other,
-    action,intentAt:1,revision:1,specSha256,workerSha256:digest,input:{name:"spec.json",bytes:Buffer.byteLength(spec),sha256:specSha256}};
+    action,intentAt:1,revision:1,specSha256,inputsSha256:null, workerSha256:digest,input:{name:"spec.json",bytes:Buffer.byteLength(spec),sha256:specSha256}};
   let serial = 0;
   const file = (name:string,value:string|Buffer)=>{
     const dest = join(root,name), temp = `${dest}.tmp-${serial++}`;
@@ -139,7 +139,7 @@ describe("independent observation", () => {
 it("binds a real record, observer and receipt to the sealed spec", async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "fleet-binding-")); roots.push(root);
   const now = Date.now();
-  const spec: FleetSpec = { version: 2, hub: target, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run, readyAt: now - 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "build", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
+  const spec: FleetSpec = { version: 2, hub: target, archiveSha256: digest, ...workerPins(run,{[target]:digest}), rosterSha256: digest, drainBudgetMs: 120000, run, readyAt: now - 1000, releaseSha256: digest, schema: 1, runtime: "node", build: fixtureBuild, machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
   let state = await openRun(root, spec);
   const action = actionId(run, target, "preflight", state.specSha256, 0);
   state = await transition(root, state.revision, { kind: "intent", target, action, step: "preflight" });

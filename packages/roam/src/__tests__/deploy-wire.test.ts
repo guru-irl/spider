@@ -11,6 +11,8 @@ const nonce = "00000000-0000-4000-8000-000000000003", zero = "0".repeat(64);
 const action = "317f35a3014f9794de9fa720713c27e3c904fb26436924fd1ccb2f6898e9d316";
 const input = {name:"a.json",sha256:zero,bytes:1};
 const q:Request = {version:1,run:parent,parent,target:machine,action,ordinal:0,revision:1,intentAt:2,step:"stage",verb:"stage",role:"act",nonce,specSha256:zero,workerSha256:zero,input};
+const stage = {archiveSha256:zero,workerSha256:zero,node:{path:"/node",sha256:zero},manifest:{artifact:input,from:{run:parent,action,slot:"in"}}};
+const verify = async () => ({ok:true as const});
 const r:WireReceipt = {version:1,run:parent,action,role:"act",nonce,machine,boot:"b",workerSha256:zero,outcome:"success",effectSha256:zero,artifacts:[input]};
 const requestFile = `{"action":"${action}","input":{"bytes":1,"name":"a.json","sha256":"${zero}"},"intentAt":2,"nonce":"${nonce}","ordinal":0,"parent":"${parent}","revision":1,"role":"act","run":"${parent}","specSha256":"${zero}","step":"stage","target":"${machine}","verb":"stage","version":1,"workerSha256":"${zero}"}`;
 const stdout = `{"action":"${action}","artifacts":[{"bytes":1,"name":"a.json","sha256":"${zero}"}],"boot":"b","effectSha256":"${zero}","machine":"${machine}","nonce":"${nonce}","outcome":"success","role":"act","run":"${parent}","version":1,"workerSha256":"${zero}"}\n`;
@@ -60,12 +62,15 @@ test("the shared route exercises real wire bytes and distinguishes loss from fai
   expect(artifactPath(f.site,parent,action,"in","a.json")).not.toBe(artifactPath(f.site,parent,action,observation,"a.json"));
   for (const bad of ["", "../act", "observe-", "observe-"+"f".repeat(31), "observe-"+"F".repeat(32)])
     expect(() => artifactPath(f.site,parent,action,bad,"a.json")).toThrow();
+  expect(await f.route.readReceipt(f.site,q,"act")).toEqual({state:"absent"});
   f.failure.drop = true;
-  await expect(f.route.start(q)).rejects.toThrow();
+  expect(await f.route.startJob(f.site,q,stage,verify)).toMatchObject({state:"unknown"});
   expect(f.effects).toEqual([action]);
   f.failure.drop = false;
-  const read = await f.route.inspect({...q,role:"observe",nonce:"00000000-0000-4000-8000-000000000004"});
-  expect(parseReceipt(read.stdout).outcome).toBe("success");
+  expect(await f.route.readReceipt(f.site,q,"act")).toEqual({state:"unknown",reason:"pending"});
+  const read = {...q,role:"observe" as const,nonce:"00000000-0000-4000-8000-000000000004"};
+  expect(await f.route.startJob(f.site,read,stage,verify)).toEqual({state:"unknown",reason:"pending"});
+  expect(await f.route.readReceipt(f.site,read,`observe-${read.nonce.replaceAll("-","")}`)).toMatchObject({state:"receipt",receipt:{outcome:"success",nonce:read.nonce}});
   expect(f.effects).toEqual([action]);
 });
 
@@ -74,6 +79,8 @@ test("the shared transfer fake keeps input and action slots distinct", async () 
   const ref = {name:"a.json",bytes:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")};
   f.local.set("local",bytes);
   await f.route.transfer("put",parent,action,"in",ref,"local",bytes.length);
+  await expect(f.route.transfer("put",parent,action,"in",{...ref,name:"b.json"},"local",bytes.length)).rejects.toThrow("slot-exists");
+  await expect(f.route.transfer("put",parent,action,"act",ref,"local",bytes.length)).rejects.toThrow("invalid-input");
   expect(f.remote.get(artifactPath(f.site,parent,action,"in",ref.name))).toEqual(bytes);
   expect(f.remote.has(artifactPath(f.site,parent,action,"act",ref.name))).toBe(false);
 });
@@ -173,10 +180,29 @@ test("rejects direction overrides in receipt text", () => {
 test("the fake requires a fresh read nonce even after a lost act reply", async () => {
   const f = deployFakes();
   f.failure.drop = true;
-  await expect(f.route.start(q)).rejects.toThrow("missing-reply");
+  expect(await f.route.startJob(f.site,q,stage,verify)).toMatchObject({state:"unknown"});
   f.failure.drop = false;
-  await expect(f.route.inspect({...q,role:"observe"})).rejects.toThrow("nonce-reuse");
+  expect(await f.route.startJob(f.site,{...q,role:"observe"},stage,verify)).toEqual({state:"unknown",reason:"unavailable"});
   const read = {...q,role:"observe" as const,nonce:"00000000-0000-4000-8000-000000000004"};
-  await f.route.inspect(read);
-  await expect(f.route.inspect(read)).rejects.toThrow("nonce-reuse");
+  expect(await f.route.startJob(f.site,read,stage,verify)).toEqual({state:"unknown",reason:"pending"});
+  expect(await f.route.startJob(f.site,read,stage,verify)).toEqual({state:"unknown",reason:"unavailable"});
+});
+
+test("a shared route launch stays in flight until the provider finishes", async () => {
+  const f = deployFakes();
+  let release!:()=>void, entered!:()=>void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const act = f.provider.act;
+  f.provider.act = async (...args) => { entered(); await gate; return act(...args); };
+  const launch = f.route.startJob(f.site,q,stage,verify);
+  await started;
+  try {
+    expect(await f.route.readReceipt(f.site,q,"act")).toMatchObject({state:"in-flight"});
+  } finally { release(); await launch; }
+  expect(await f.route.readReceipt(f.site,q,"act")).toMatchObject({state:"receipt",receipt:{outcome:"success"}});
+});
+
+test.each([["/a=b","/entry"],["/node","/a=b"]])("rejects assignment operands %s and %s", (node,entry) => {
+  expect(() => jobArgv(node,entry,q,"/root","act")).toThrow();
 });

@@ -116,7 +116,7 @@ export function parseRequest(bytes:Buffer):Request {return decode(bytes,request,
 export function encodeReceipt(r:WireReceipt):Buffer {return encode(receipt(r),"\n");}
 export function parseReceipt(bytes:Buffer):WireReceipt {return decode(bytes,receipt,"\n");}
 export function jobArgv(node:string,entry:string,q:Request,root:string,slot:string):readonly string[] {
-  check(path(node) && path(entry) && path(root));
+  check(path(node) && !node.includes("=") && path(entry) && !entry.includes("=") && path(root));
   const requestSha256 = createHash("sha256").update(encodeRequest(q)).digest("hex");
   check(slot === (q.role === "act" ? "act" : `observe-${q.nonce.replaceAll("-","")}`));
   return [node,entry,"roam","deploy-job","--role",q.role,"--run",q.run,"--action",q.action,"--root",root,"--request",requestSha256,"--slot",slot];

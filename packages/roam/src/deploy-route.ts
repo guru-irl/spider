@@ -14,6 +14,7 @@ export interface DeployRoute {
   runShort(peer:Peer,argv:readonly string[],stdin?:Buffer):Promise<ExecResult>;
   startJob(site:Site,q:Request,stage:Stage,verify:VerifyStage):Promise<JobState>;
   readReceipt(site:Site,q:Request,slot:string):Promise<JobState>;
+  /** Each action accepts one input artifact, uploaded exclusively to its in slot. */
   transfer(direction:"put"|"get",run:string,action:Digest,slot:string,ref:Artifact,file:string,limit:number):Promise<void>;
   probe():Promise<ProbeFileRoute>;
   confirmProbeAbsent(path:string):Promise<boolean>;
@@ -80,7 +81,7 @@ async function verifyHash(channel:DeployChannel,path:string,expected:string):Pro
   const out = await checked(channel,["/usr/bin/sha256sum","-z","--",path]);
   if (!out.equals(Buffer.from(`${expected}  ${path}\0`))) throw Error("digest-mismatch");
 }
-async function reserveSlot(channel:DeployChannel,site:Site,run:string,action:string,slot:string):Promise<{runDir:string;actionDir:string;slotDir:string;newAction:boolean;rootIdentity:string}> {
+async function reserveSlot(channel:DeployChannel,site:Site,run:string,action:string,slot:string):Promise<{runDir:string;actionDir:string;slotDir:string;rootIdentity:string}> {
   if (!absolute(site.root) || site.runDir !== posix.join(site.root,"roam","deploy","runs")) throw Error("unsafe-path");
   const rootIdentity = await nodePathIdentity(channel,site.root,false);
   await requireOwned(channel,site.root,"directory");
@@ -95,14 +96,14 @@ async function reserveSlot(channel:DeployChannel,site:Site,run:string,action:str
   await mkdir(channel,slotDir,true);
   if (!newAction) await checked(channel,["/bin/sync",actionDir,runDir]);
   if (await nodePathIdentity(channel,site.root,false) !== rootIdentity) throw Error("unsafe-path");
-  return {runDir,actionDir,slotDir,newAction,rootIdentity};
+  return {runDir,actionDir,slotDir,rootIdentity};
 }
 async function publishRequest(channel:DeployChannel,site:Site,q:Request,slot:string,bytes:Buffer):Promise<string> {
-  const {runDir,actionDir,slotDir,newAction,rootIdentity} = await reserveSlot(channel,site,q.run,q.action,slot);
+  const {runDir,actionDir,slotDir,rootIdentity} = await reserveSlot(channel,site,q.run,q.action,slot);
   const file = posix.join(slotDir,"request.json");
   await channel.write(file,bytes);
   await checked(channel,["/bin/chmod","600",file]);
-  await checked(channel,["/bin/sync",file,slotDir,actionDir,...(newAction ? [runDir] : [])]);
+  await checked(channel,["/bin/sync",file,slotDir,actionDir,runDir,site.runDir]);
   const identity = await requireOwned(channel,file,"file",bytes.length);
   await verifyHash(channel,file,createHash("sha256").update(bytes).digest("hex"));
   if (await requireOwned(channel,file,"file",bytes.length) !== identity || await nodePathIdentity(channel,site.root,false) !== rootIdentity) throw Error("unsafe-path");
@@ -210,7 +211,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
     },
     async transfer(direction,run,action,slot,ref,file,limit) {
       ref = {...ref};
-      if ((direction !== "put" && direction !== "get") || run !== owner.run || !digest(action) ||
+      if ((direction !== "put" && direction !== "get") || (direction === "put" && slot !== "in") || run !== owner.run || !digest(action) ||
           !(slot === "in" || slot === "act" || /^observe-[a-f0-9]{32}$/.test(slot)) ||
           !ref || !/^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(ref.name) || !digest(ref.sha256) ||
           !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || !Number.isSafeInteger(limit) || limit < 0 || ref.bytes > limit ||
@@ -225,7 +226,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
           const initial = await source.stat();
           if (!initial.isFile() || initial.nlink !== 1 || (initial.mode & 0o7777) !== 0o600 || initial.size !== ref.bytes ||
               typeof process.getuid === "function" && initial.uid !== process.getuid() || await realpath(file) !== file) throw Error("unsafe-path");
-          const {runDir,actionDir,slotDir,newAction,rootIdentity} = await reserveSlot(channel,site,run,action,slot);
+          const {runDir,actionDir,slotDir,rootIdentity} = await reserveSlot(channel,site,run,action,slot);
           await channel.write(target,Buffer.alloc(0));
           await checked(channel,["/bin/chmod","600",target]);
           const hash = createHash("sha256"), identity = await requireOwned(channel,target,"file",0);
@@ -249,7 +250,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
           if (!now.isFile() || now.isSymbolicLink() || now.dev !== initial.dev || now.ino !== initial.ino ||
               after.dev !== initial.dev || after.ino !== initial.ino || after.size !== initial.size || after.mtimeMs !== initial.mtimeMs ||
               await realpath(file) !== file || await localParent(file) !== parent) throw Error("unsafe-path");
-          await checked(channel,["/bin/sync",target,slotDir,actionDir,...(newAction ? [runDir] : [])]);
+          await checked(channel,["/bin/sync",target,slotDir,actionDir,runDir,site.runDir]);
           if (await requireOwned(channel,target,"file",ref.bytes) !== identity) throw Error("unsafe-path");
           await verifyHash(channel,target,ref.sha256);
           if (await requireOwned(channel,target,"file",ref.bytes) !== identity || await nodePathIdentity(channel,site.root,false) !== rootIdentity) throw Error("unsafe-path");

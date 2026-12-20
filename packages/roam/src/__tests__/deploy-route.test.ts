@@ -59,7 +59,7 @@ test("reads only the route bound to the active run", async ({ onTestFinished }) 
   await expect(readRoute(root, run)).rejects.toThrow();
 });
 
-test("the enrolled channel holds before a changed core can receive a command", async ({ onTestFinished }) => {
+test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces the launch and command rules at %s", async (globalRoot,{ onTestFinished }) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "deploy-core-"))), socket = join(root,"s.sock"), server = createServer();
   onTestFinished(async () => {
     fixture.rpc = undefined; fixture.argvClient = undefined; fixture.result = undefined;
@@ -73,13 +73,13 @@ test("the enrolled channel holds before a changed core can receive a command", a
   const pinned = {socket,coreId:"hub-core"}, active = {version:1,run,inputSha256:createHash("sha256").update(canonicalJson({input,route:pinned})).digest("hex"),
     input,route:pinned,phase:"reserved",startedAt:1};
   await writeFile(join(root,"roam","deploy","active.json"),canonicalJson(active),{mode:0o600});
-  const peer = {machineId:deployFakes().site.machine,alias:"box.invalid",node:"/bin/node",pi:"/bin/pi",cli:"/old/cli",core:"/bin/hc",globalRoot:"/box/$(touch harmless)"};
+  const peer = {machineId:deployFakes().site.machine,alias:"box.invalid",node:"/bin/node",pi:"/bin/pi",cli:"/old/cli",core:"/bin/hc",globalRoot};
   const hub = "00000000-0000-4000-8000-000000000001";
   const config = {enabled:true,role:"hub",machineId:hub,hubMachineId:hub,coreUnit:"fixture.service",peers:[peer]}, configPath = join(root,"roam","config.json");
   await writeFile(configPath,JSON.stringify(config),{mode:0o600});
   await writeFile(join(root,"roam","machine.json"),JSON.stringify({machineId:hub}),{mode:0o600});
   const action = actionId(run,peer.machineId,"preflight",sha,0);
-  let remote = "box-core", commands = 0, launches = 0, driftOnRun = false, truncated = false, terminalReason = "exited", statError = "No such file or directory";
+  let procUid = 1000, remote = "box-core", commands = 0, launches = 0, driftOnRun = false, truncated = false, terminalReason = "exited", statError = "No such file or directory";
   fixture.rpc = async (...args) => {
     const argv = args[1] as string[], env = args[2] as NodeJS.ProcessEnv;
     expect(env.HC_SOCKET).toBe(socket);
@@ -107,14 +107,16 @@ test("the enrolled channel holds before a changed core can receive a command", a
     expect(argv.some(arg => arg.includes("NODE_OPTIONS=") || arg.includes("LD_PRELOAD="))).toBe(false);
     if (driftOnRun) remote = "replacement-core"; return {terminal:"fixture"};
   },exec:async () => {throw Error("unexpected exec");}};
+  const chunks:{maxStdout:number;stdin?:Buffer}[] = [];
   fixture.result = async (...args) => {
     commands++;
     const argv = args[1] as string[], options = args[3] as {maxStdout:number;stdin?:Buffer};
     expect(argv.slice(argv.indexOf("--")+1,argv.indexOf("--")+3)).toEqual(["/usr/bin/env","-i"]);
     const ddRead = argv.includes("iflag=skip_bytes,count_bytes"), ddWrite = argv.includes("oflag=append");
-    expect(options.maxStdout).toBe(ddRead ? 5 : ddWrite || argv.at(-1) === "/proc/42" ? 4096 : 65_536);
-    if (ddWrite) {expect(argv).toContain("--stdin"); expect(options.stdin?.equals(Buffer.from("test"))).toBe(true);}
-    return {exit:0,signal:null,stdout:ddRead ? Buffer.from("test") : argv.at(-1) === "/proc/42" ? Buffer.from("1000:41c0:1:0:1:1\n1000:416d:1:0:1:2\n") : Buffer.alloc(0)};
+    if (ddRead || ddWrite) chunks.push({maxStdout:options.maxStdout,stdin:options.stdin});
+    else expect(options.maxStdout).toBe(argv.at(-1) === "/proc/42" ? 4096 : 65_536);
+    if (ddWrite) expect(argv).toContain("--stdin");
+    return {exit:0,signal:null,stdout:ddRead ? Buffer.from("test") : argv.at(-1) === "/proc/42" ? Buffer.from(`1000:41c0:1:0:1:1\n${procUid}:416d:1:0:1:2\n`) : Buffer.alloc(0)};
   };
   const open = fixture.actualOpen as typeof import("../transport").openDeployChannel;
   const policy = {role:"hub",machineId:"00000000-0000-4000-8000-000000000001",peers:[peer]} as unknown as import("../contracts").RoamConfig;
@@ -132,6 +134,11 @@ test("the enrolled channel holds before a changed core can receive a command", a
   await channel.write(path,Buffer.alloc(0));
   await channel.runShort(["/bin/dd",`of=${path}`,"oflag=append","conv=notrunc"],Buffer.from("test"));
   await expect(channel.runShort(["/bin/chmod","600",`${slot}/other.bin`])).rejects.toThrow();
+  expect(chunks).toEqual([{maxStdout:5},{maxStdout:4096,stdin:Buffer.from("test")}]);
+  const denied = {code:"invalid-argv"};
+  await expect(channel.runShort(["/bin/mkdir","-m","700",`${peer.globalRoot}/other`])).rejects.toMatchObject(denied);
+  await expect(channel.runShort(["/bin/dd",`if=${path}`,"iflag=skip_bytes,count_bytes","skip=0","count=4194305","bs=4194305"])).rejects.toMatchObject(denied);
+  await expect(channel.runShort(["/bin/dd",`of=${path}`,"oflag=append","conv=notrunc"],Buffer.alloc(4*1024*1024+1))).rejects.toMatchObject(denied);
   const probeSlot = `${peer.globalRoot}/roam/preflight/${run}/${peer.machineId}`, nonce = `${probeSlot}/nonce`;
   await channel.runShort(["/bin/mkdir","-m","700",probeSlot]);
   await channel.write(nonce,Buffer.alloc(32,255));
@@ -157,23 +164,48 @@ test("the enrolled channel holds before a changed core can receive a command", a
   expect(commands).toBe(8);
   await writeFile(`${configPath}.new`,JSON.stringify(config),{mode:0o600,flag:"wx"}); await rename(`${configPath}.new`,configPath);
   const activeFile = join(root,"roam","deploy","active.json");
-  await writeFile(`${activeFile}.new`,canonicalJson({...active,route:{...pinned,coreId:"replacement"}}),{mode:0o600,flag:"wx"}); await rename(`${activeFile}.new`,activeFile);
+  const changed = {...pinned,coreId:"replacement"};
+  const inputSha256 = createHash("sha256").update(canonicalJson({input,route:changed})).digest("hex");
+  await writeFile(`${activeFile}.new`,canonicalJson({...active,route:changed,inputSha256}),{mode:0o600,flag:"wx"}); await rename(`${activeFile}.new`,activeFile);
   await expect(channel.runShort(command)).rejects.toThrow();
   expect(commands).toBe(8);
   await writeFile(`${activeFile}.new`,canonicalJson(active),{mode:0o600,flag:"wx"}); await rename(`${activeFile}.new`,activeFile);
   const act = `${peer.globalRoot}/roam/deploy/runs/${run}/${action}/act`;
   const q:Request = {version:1,run,target:peer.machineId,action,parent:run,ordinal:0,revision:1,intentAt:1,step:"preflight",verb:"preflight",
     role:"act",nonce:other,specSha256:sha,workerSha256:sha,input:{name:"spec.json",sha256:sha,bytes:1}};
-  await channel.runShort(["/bin/mkdir","-m","700",act]);
-  await channel.write(`${act}/request.json`,encodeRequest(q));
   const entry = `${peer.globalRoot}/roam/deploy/staged/${sha}/package/dist/roam/cli.mjs`;
-  const launch = ["/usr/bin/env","-i",...jobArgv("/bin/node",entry,q,peer.globalRoot,"act")];
+  const launch = ["/usr/bin/env","-i",...jobArgv("/bin/node","/entry",q,peer.globalRoot,"act")];
+  launch[3] = entry;
+  await expect(channel.run(launch,action)).rejects.toMatchObject(denied);
+  await channel.runShort(["/bin/mkdir","-m","700",act]);
+  await expect(channel.run(launch,action)).rejects.toMatchObject(denied);
+  for (const name of ["request.json","started.json","receipt.json"]) {
+    const file = `${act}/${name}`;
+    await channel.write(file,name === "request.json" ? encodeRequest(q) : Buffer.alloc(0));
+    await expect(channel.runShort(["/bin/dd",`of=${file}`,"oflag=append","conv=notrunc"],Buffer.from("test"))).rejects.toMatchObject(denied);
+  }
+  procUid = 1001;
+  expect(await channel.running(42,"linux:123")).toBe(false);
+  if (globalRoot.includes("=")) {
+    await expect(channel.run(launch,action)).rejects.toMatchObject(denied);
+    expect(launches).toBe(0);
+    return;
+  }
+  await expect(channel.run(launch.map(arg => arg === "/bin/node" ? "/bin/a=b" : arg),action)).rejects.toMatchObject(denied);
+  const observation = {...q,role:"observe" as const,nonce:hub}, readSlot = `observe-${hub.replaceAll("-","")}`;
+  const readDir = `${peer.globalRoot}/roam/deploy/runs/${run}/${action}/${readSlot}`;
+  await channel.runShort(["/bin/mkdir","-m","700",readDir]);
+  await channel.write(`${readDir}/request.json`,encodeRequest(observation));
+  const observe = ["/usr/bin/env","-i",...jobArgv("/bin/node",entry,observation,peer.globalRoot,readSlot)];
+  await channel.run(observe,action);
+  await expect(channel.run(observe,action)).rejects.toMatchObject(denied);
+  expect(launches).toBe(1);
   driftOnRun = true;
   await expect(channel.run(launch,action)).rejects.toThrow();
   await expect(channel.run(launch,action)).rejects.toThrow();
-  expect(launches).toBe(1);
+  expect(launches).toBe(2);
   await expect(channel.runShort(command)).rejects.toThrow();
-  expect(commands).toBe(9);
+  expect(commands).toBe(11);
 });
 
 type Event = { kind:string; argv?:readonly string[]; path?:string; bytes?:number };
@@ -186,6 +218,7 @@ async function harness(onTestFinished:(fn:()=>void)=>void,root="/synthetic") {
   const nodeBytes = Buffer.from("node fixture"), nodeHash = createHash("sha256").update(nodeBytes).digest("hex");
   const stage:Stage = {archiveSha256:sha,workerSha256:sha,node:{path:"/bin/node",sha256:nodeHash},
     manifest:{artifact:input,from:{run,action,slot:"in"}}};
+  const directoryStats = new Map<string,string>();
   const directories = new Set(["/","/bin","/synthetic","/synthetic/link",site.root,`${site.root}/roam`,`${site.root}/roam/deploy`,site.runDir,`${site.runDir}/${run}`]);
   const files = new Map<string,Buffer>([[stage.node.path,nodeBytes]]), inodes = new Map<string,number>(), symlinks = new Set<string>(), events:Event[] = [];
   let failSync = false, failLaunch = false, uncertainWrite = false, swapOnRead = false, overRead = false, absenceProved = true, launches = 0, terminalExit = 0;
@@ -203,7 +236,7 @@ async function harness(onTestFinished:(fn:()=>void)=>void,root="/synthetic") {
       if (argv[0] === "/usr/bin/stat") {
         if (symlinks.has(path)) return ok("1000:41c0:1:0:1:1\n1000:a1ff:1:0:1:3\n");
         if (path === stage.node.path) return ok(`1000:41c0:1:0:1:1\n1000:81ed:1:${nodeBytes.length}:1:3\n`);
-        if (directories.has(path)) return ok("1000:41c0:1:0:1:1\n1000:41c0:1:0:1:2\n");
+        if (directories.has(path)) return ok(`1000:41c0:1:0:1:1\n${directoryStats.get(path) ?? "1000:41c0"}:1:0:1:2\n`);
         const bytes = files.get(path); return bytes ? ok(`1000:41c0:1:0:1:1\n1000:8180:1:${bytes.length}:1:${inodes.get(path) ?? 3}\n`) : failure();
       }
       if (argv[0] === "/bin/chmod") return files.has(path) ? ok() : failure();
@@ -238,7 +271,7 @@ async function harness(onTestFinished:(fn:()=>void)=>void,root="/synthetic") {
   onTestFinished(() => {fixture.channel = undefined;});
   const route = await openDeployRoute({binary:"/bin/hc",env:{HC_SOCKET:"/fixture/socket"},enrolled:[peer]},peer,
     {local:"hub-core",remote:"box-core"},{root:"/fixture/root",run});
-  return {site,peer,q,stage,events,files,directories,symlinks,route,get launches(){return launches;},set failSync(value:boolean){failSync=value;},set failLaunch(value:boolean){failLaunch=value;},set uncertainWrite(value:boolean){uncertainWrite=value;},set swapOnRead(value:boolean){swapOnRead=value;},set overRead(value:boolean){overRead=value;},set absenceProved(value:boolean){absenceProved=value;},set pauseAction(value:{entered:()=>void;wait:Promise<void>}){pauseAction=value;},set terminalExit(value:number){terminalExit=value;}};
+  return {site,peer,q,stage,events,files,directories,directoryStats,symlinks,route,get launches(){return launches;},set failSync(value:boolean){failSync=value;},set failLaunch(value:boolean){failLaunch=value;},set uncertainWrite(value:boolean){uncertainWrite=value;},set swapOnRead(value:boolean){swapOnRead=value;},set overRead(value:boolean){overRead=value;},set absenceProved(value:boolean){absenceProved=value;},set pauseAction(value:{entered:()=>void;wait:Promise<void>}){pauseAction=value;},set terminalExit(value:number){terminalExit=value;}};
 }
 
 test("the public short-command route refuses mutation", async ({ onTestFinished }) => {
@@ -299,7 +332,7 @@ test("syncs the request and its parents before verifying or launching", async ({
   await f.route.startJob(f.site,f.q,f.stage,async () => {f.events.push({kind:"verify"}); return {ok:true};});
   const actionDir = `${f.site.runDir}/${run}/${f.q.action}`, slotDir = `${actionDir}/act`, request = `${slotDir}/request.json`;
   const syncIndex = f.events.findIndex(e => e.argv?.[0] === "/bin/sync");
-  expect(f.events[syncIndex]?.argv).toEqual(["/bin/sync",request,slotDir,actionDir,`${f.site.runDir}/${run}`]);
+  expect(f.events[syncIndex]?.argv).toEqual(["/bin/sync",request,slotDir,actionDir,`${f.site.runDir}/${run}`,f.site.runDir]);
   const verifyIndex = f.events.findIndex(e => e.kind === "verify"), launchIndex = f.events.findIndex(e => e.kind === "launch");
   expect(syncIndex).toBeGreaterThanOrEqual(0);
   expect(verifyIndex).toBeGreaterThan(syncIndex);
@@ -313,7 +346,7 @@ test("an existing action directory is synced before its new slot is published", 
   await f.route.startJob(f.site,f.q,f.stage,async () => ({ok:true}));
   const syncs = f.events.filter(e => e.argv?.[0] === "/bin/sync").map(e => e.argv);
   expect(syncs).toEqual([["/bin/sync",actionDir,runDir],
-    ["/bin/sync",`${actionDir}/act/request.json`,`${actionDir}/act`,actionDir]]);
+    ["/bin/sync",`${actionDir}/act/request.json`,`${actionDir}/act`,actionDir,runDir,f.site.runDir]]);
   expect(f.launches).toBe(1);
 });
 
@@ -328,6 +361,8 @@ test("transfers and reads back binary data in bounded ordered chunks", async ({ 
   await f.route.transfer("get",run,f.q.action,"in",ref,output,data.length);
   expect((await readFile(output)).equals(data)).toBe(true);
   const target = `${f.site.runDir}/${run}/${f.q.action}/in/${ref.name}`;
+  expect(f.events).toContainEqual({kind:"command",argv:["/bin/sync",target,`${f.site.runDir}/${run}/${f.q.action}/in`,
+    `${f.site.runDir}/${run}/${f.q.action}`,`${f.site.runDir}/${run}`,f.site.runDir]});
   const writes = f.events.filter(e => e.argv?.[0] === "/bin/dd" && e.argv[1]?.startsWith("of="));
   expect(writes.map(e => e.bytes)).toEqual([4*1024*1024,113]);
   expect(writes.map(e => e.argv)).toEqual(Array(2).fill(["/bin/dd",`of=${target}`,"oflag=append","conv=notrunc"]));
@@ -502,4 +537,50 @@ test("accepts only a durable matching receipt with the matching exit", async ({ 
   expect((await f.route.readReceipt(f.site,f.q,"act")).state).toBe("unknown");
   f.files.set(`${slot}/receipt.json`,bytes); f.terminalExit = 10;
   expect((await f.route.readReceipt(f.site,f.q,"act")).state).toBe("unknown");
+});
+
+test.for(["act",`observe-${"a".repeat(32)}`])("an upload cannot reserve job slot %s", async (slot,{onTestFinished}) => {
+  const f = await harness(onTestFinished);
+  const dir = mkdtempSync(join(tmpdir(),"deploy-transfer-")), source = join(dir,"source");
+  onTestFinished(async () => {await rm(dir,{recursive:true,force:true});});
+  await writeFile(source,"x",{mode:0o600,flag:"wx"});
+  const ref = {name:"receipt.json",sha256:createHash("sha256").update("x").digest("hex"),bytes:1};
+  await expect(f.route.transfer("put",run,f.q.action,slot,ref,source,1)).rejects.toThrow("invalid-input");
+  expect(f.events).toEqual([]);
+});
+
+test.for([
+  ["foreign deploy directory","/synthetic/roam","1001:41c0"],
+  ["non-private deploy directory","/synthetic/roam","1000:41ed"],
+  ["group-writable node parent","/bin","1000:41d0"],
+  ["world-writable node parent","/bin","1000:41c2"],
+])("holds launch for a %s", async ([_case,path,stat],{onTestFinished}) => {
+  const f = await harness(onTestFinished);
+  f.directoryStats.set(path,stat);
+  expect(await f.route.startJob(f.site,f.q,f.stage,async () => ({ok:true}))).toEqual({state:"unknown",reason:"unavailable"});
+  expect(f.launches).toBe(0);
+});
+
+test("a published request without started.json is pending, not absent", async ({onTestFinished}) => {
+  const f = await harness(onTestFinished);
+  await f.route.startJob(f.site,f.q,f.stage,async () => ({ok:true}));
+  expect(f.launches).toBe(1);
+  expect(await f.route.readReceipt(f.site,f.q,"act")).toEqual({state:"unknown",reason:"pending"});
+});
+
+test.for(["boot","workerSha256","machine","unknown outcome","saved request","slot"])("holds a completed job on mismatched %s", async (field,{onTestFinished}) => {
+  const f = await harness(onTestFinished);
+  await f.route.startJob(f.site,f.q,f.stage,async () => ({ok:true}));
+  const slot = field === "slot" ? "in" : "act", dir = `${f.site.runDir}/${run}/${f.q.action}/${slot}`;
+  f.directories.add(dir);
+  if (field === "slot") f.files.set(`${dir}/request.json`,encodeRequest(f.q));
+  if (field === "saved request") f.files.set(`${dir}/request.json`,encodeRequest({...f.q,revision:2}));
+  f.files.set(`${dir}/started.json`,Buffer.from(canonicalJson({pid:42,birth:"linux:123"})));
+  const receipt = {version:1 as const,run,action:f.q.action,role:f.q.role,nonce:f.q.nonce,artifacts:[],
+    machine:field === "machine" ? run : f.q.target, boot:field === "boot" ? run : other,
+    workerSha256:field === "workerSha256" ? "b".repeat(64) : f.q.workerSha256};
+  const unknown = field === "unknown outcome";
+  f.terminalExit = unknown ? 11 : 0;
+  f.files.set(`${dir}/receipt.json`,encodeReceipt(unknown ? {...receipt,outcome:"unknown"} : {...receipt,outcome:"success",effectSha256:sha}));
+  expect(await f.route.readReceipt(f.site,f.q,slot)).toEqual({state:"unknown",reason:"unavailable"});
 });

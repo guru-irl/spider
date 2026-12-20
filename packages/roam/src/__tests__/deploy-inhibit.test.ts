@@ -8,7 +8,7 @@ import * as admission from "../deploy-admission";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { deployFakes } from "./deploy-fakes";
 import { grantService, hasServicePermit, readAdmission, setAdmission } from "../deploy-admission";
-import { beginPause, readPauseGeneration } from "../maintenance";
+import { beginPause, endPause, readPauseGeneration } from "../maintenance";
 import { createDeployManagerPorts, createManagerJobs, type Job } from "../maintenance-jobs";
 import { renderSupervisorUnit } from "../systemd";
 import { canonicalJson, type Stage } from "../deploy-wire";
@@ -666,5 +666,18 @@ it("starts the saved service when its restricted permit matches", async () => {
   if (generation === null) throw Error("missing generation");
   await grantService(f.site.root, {run, generation, mode:f.saved.mode, label:f.saved.label, definitionSha256:f.saved.definitionSha256});
   expect(await f.api.restoreJobs(f.site.root, [f.saved])).toEqual({ok:true});
+  expect(f.isStarted()).toBe(true);
+});
+
+it("restores a saved service after ordinary maintenance follows a finished deploy", async () => {
+  const f = fixture(), root = f.site.root, other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  await setAdmission(root, run, "closed");
+  await setAdmission(root, run, "normal");
+  expect(await readAdmission(root)).toEqual({state:"valid", mode:"normal", run, generation:1});
+  await beginPause(root, other);
+  expect((await readAdmission(root)).state).toBe("invalid");
+  await endPause(root, other);
+  expect.soft(await readAdmission(root)).toEqual({state:"valid", mode:"normal", run, generation:2});
+  expect.soft(await f.api.restoreJobs(root, [f.saved])).toEqual({ok:true});
   expect(f.isStarted()).toBe(true);
 });

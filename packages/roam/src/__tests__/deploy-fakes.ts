@@ -1,15 +1,10 @@
 import { createHash } from "node:crypto";
-import type { ProbeFileRoute } from "../preflight-transfer";
-import { artifactPath, canonicalJson, encodeRequest, parseRequest, encodeReceipt, jobExit, type Artifact, type Provider, type Request, type Site, type WireReceipt } from "../deploy-wire";
+import type { DeployRoute } from "../deploy-route";
+import { artifactPath, canonicalJson, encodeRequest, parseRequest, encodeReceipt, parseReceipt, type Artifact, type Provider, type Request, type Site, type WireReceipt } from "../deploy-wire";
 
 export type DeployFakes = {
   site:Site; provider:Provider;
-  route:{
-    start(q:Request):Promise<{exit:number;stdout:Buffer}>;
-    inspect(q:Request):Promise<{exit:number;stdout:Buffer}>;
-    transfer(direction:"put"|"get",run:string,action:string,slot:string,ref:Artifact,file:string,limit:number):Promise<void>;
-    probe():Promise<ProbeFileRoute>;
-  };
+  route:DeployRoute;
   processes:Map<number,{birth:string;running:boolean}>;
   manager:{active:boolean;inhibited:boolean};
   clock:{now():number;advance(ms:number):void;boot:string};
@@ -39,12 +34,14 @@ export function deployFakes():DeployFakes {
       return {target:q.target,action:q.action,job:nonce,at:clock.now(),facts,digest:createHash("sha256").update(canonicalJson(facts)+"\n").digest("hex")};
     },
   };
-  const nonces = new Set<string>();
-  async function send(input:Request,role:Request["role"]) {
-    const q = parseRequest(encodeRequest(input));
-    if (failure.offline || q.role !== role || site.machine !== q.target) throw Error("unavailable");
-    if (role === "observe" && nonces.has(q.nonce)) throw Error("nonce-reuse");
-    nonces.add(q.nonce);
+  const local = new Map<string,Buffer>(), remote = new Map<string,Buffer>();
+  const nonces = new Set<string>(), running = new Set<string>(), inputs = new Set<string>();
+  const slotFor = (q:Request) => q.role === "act" ? "act" : `observe-${q.nonce.replaceAll("-","")}`;
+  const unavailable = {state:"unknown",reason:"unavailable"} as const;
+  const pending = {state:"unknown",reason:"pending"} as const;
+  const peer = {machineId:site.machine,globalRoot:site.root,alias:"box.invalid",node:"/node",pi:"/pi",cli:"/cli",core:"/core"};
+  async function execute(q:Request) {
+    const role = q.role;
     const artifacts:Artifact[] = [];
     let outcome = failure.outcome, effectSha256:string|undefined;
     if (outcome === "success") {
@@ -57,20 +54,60 @@ export function deployFakes():DeployFakes {
         else outcome = "unknown";
       }
     }
-    if (failure.drop) throw Error("missing-reply");
-    return {exit:jobExit[outcome],stdout:encodeReceipt({version:1,run:q.run,action:q.action,role,nonce:q.nonce,machine:site.machine,boot:clock.boot,
-      workerSha256:q.workerSha256,outcome,artifacts,...(effectSha256 ? {effectSha256} : {})})};
+    return encodeReceipt({version:1,run:q.run,action:q.action,role,nonce:q.nonce,machine:site.machine,boot:clock.boot,
+      workerSha256:q.workerSha256,outcome,artifacts,...(effectSha256 ? {effectSha256} : {})});
   }
-  const local = new Map<string,Buffer>(), remote = new Map<string,Buffer>();
-  const route = {
-    start:(q:Request) => send(q,"act"), inspect:(q:Request) => send(q,"observe"),
-    async transfer(direction:"put"|"get",run:string,action:string,slot:string,ref:Artifact,file:string,limit:number) {
+  const route:DeployRoute = {
+    async runShort() { throw Error("unsupported-command"); },
+    async confirmProbeAbsent(path) { return !failure.offline && !remote.has(path); },
+    async startJob(target,input,stage,verify) {
+      try {
+        const bytes = encodeRequest(input), q = parseRequest(bytes), slot = slotFor(q);
+        const key = artifactPath(site,q.run,q.action,slot,"request.json");
+        if (failure.offline || target.machine !== site.machine || q.target !== site.machine || remote.has(key) ||
+            q.role === "observe" && nonces.has(q.nonce)) return unavailable;
+        if (stage.workerSha256 !== q.workerSha256) return {state:"unknown",reason:"stage-unverified"};
+        remote.set(key,bytes);
+        nonces.add(q.nonce);
+        if (!(await verify(route,peer,target,stage)).ok) return {state:"unknown",reason:"stage-unverified"};
+        running.add(key);
+        try {
+          const receipt = await execute(q);
+          if (failure.drop) return unavailable;
+          remote.set(artifactPath(site,q.run,q.action,slot,"receipt.json"),receipt);
+          return pending;
+        } finally { running.delete(key); }
+      } catch { return unavailable; }
+    },
+    async readReceipt(target,q,slot) {
+      try {
+        if (failure.offline || target.machine !== site.machine || q.target !== site.machine || slot !== slotFor(q)) return unavailable;
+        const key = artifactPath(site,q.run,q.action,slot,"request.json"), saved = remote.get(key);
+        if (!saved) return {state:"absent"};
+        if (!saved.equals(encodeRequest(q))) return unavailable;
+        if (running.has(key)) return {state:"in-flight",started:{pid:42,birth:"linux:123"}};
+        const bytes = remote.get(artifactPath(site,q.run,q.action,slot,"receipt.json"));
+        if (!bytes) return pending;
+        const receipt = parseReceipt(bytes);
+        if (receipt.outcome === "unknown" || receipt.boot !== clock.boot || receipt.machine !== q.target ||
+            receipt.workerSha256 !== q.workerSha256 || receipt.run !== q.run || receipt.action !== q.action ||
+            receipt.role !== q.role || receipt.nonce !== q.nonce) return unavailable;
+        return {state:"receipt",receipt};
+      } catch { return unavailable; }
+    },
+    async transfer(direction,run,action,slot,ref,file,limit) {
+      if (direction === "put" && slot !== "in") throw Error("invalid-input");
       const key = artifactPath(site,run,action,slot,ref.name);
       const bytes = direction === "put" ? local.get(file) : remote.get(key);
       if (!bytes || bytes.length !== ref.bytes || bytes.length > limit || createHash("sha256").update(bytes).digest("hex") !== ref.sha256) throw Error("transfer-mismatch");
-      if (direction === "put") remote.set(key,Buffer.from(bytes)); else local.set(file,Buffer.from(bytes));
+      if (direction === "put") {
+        const input = `${run}/${action}/in`;
+        if (inputs.has(input)) throw Error("slot-exists");
+        inputs.add(input);
+        remote.set(key,Buffer.from(bytes));
+      } else local.set(file,Buffer.from(bytes));
     },
-    async probe():Promise<ProbeFileRoute> {
+    async probe() {
       return {
         async resolve() {return failure.offline ? null : site.machine;},
         async put(path,bytes) {remote.set(path,Buffer.from(bytes));},

@@ -608,6 +608,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         async run(argv,action) {
           const entryPrefix = `${posix.join(base,'deploy','staged')}/`;
           if (argv.length !== 18 || argv[0] !== '/usr/bin/env' || argv[1] !== '-i' || !posix.isAbsolute(argv[2]) ||
+              argv[2].includes('=') || argv[3].includes('=') ||
               !argv[3].startsWith(entryPrefix) || !/^[a-f0-9]{64}\/package\/dist\/roam\/cli\.mjs$/.test(argv[3].slice(entryPrefix.length)) ||
               argv[4] !== 'roam' || argv[5] !== 'deploy-job' || argv[6] !== '--role' || !['act','observe'].includes(argv[7]) ||
               argv[8] !== '--run' || argv[9] !== owner.run || argv[10] !== '--action' || argv[11] !== action || !/^[a-f0-9]{64}$/.test(action) ||

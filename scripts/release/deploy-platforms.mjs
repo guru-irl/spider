@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { inspectArchive, parseStrictJson, readBounded, sha256 } from './deploy-manifest.mjs';
+import { inspectArchive, parseStrictJson, readBounded, sha256, sourceInventory, validateManifestEntries } from './deploy-manifest.mjs';
 import { parseBuildId } from '../build-id.mjs';
 
 const limit = 256 * 1024 * 1024;
@@ -66,7 +66,7 @@ function locked(release, os, arch) {
   for (const name of ['better-sqlite3', 'sqlite-vec', `sqlite-vec-${os}-${arch}`]) requireValid(selected.has(`node_modules/${name}`));
   return selected;
 }
-export function describePack(archive, pack, runtime, includeInventory = false) {
+export function describePack(archive, pack, runtime, _includeInventory = false) {
   const release = inspectArchive(archive), files = decodePack(pack);
   const { os, arch, abi, node, nodeSha256 } = runtime;
   requireValid(['linux','darwin'].includes(os) && ['arm64','x64'].includes(arch) && /^\d+\.\d+\.\d+$/.test(node) &&
@@ -80,13 +80,21 @@ export function describePack(archive, pack, runtime, includeInventory = false) {
     const pkg = parseStrictJson(files.get(`${path}/package.json`));
     requireValid(pkg.version === version && pkg.name === path.split('node_modules/').at(-1));
   }
+  requireValid(Array.isArray(runtime.inventory) && runtime.inventory.length === files.size);
+  const source = new Map();
+  for (const row of runtime.inventory) {
+    requireValid(row && typeof row === 'object' && !Array.isArray(row) && typeof row.path === 'string' && !source.has(row.path) &&
+      Object.keys(row).sort().join(',') === (Object.hasOwn(row, 'version') ? 'exec,path,sha256,size,version' : 'exec,path,sha256,size') &&
+      typeof row.exec === 'boolean' && Number.isSafeInteger(row.size) && row.size >= 0 && /^[a-f0-9]{64}$/.test(row.sha256));
+    source.set(row.path, row);
+  }
   const inventory = [];
   for (const [path, bytes] of files) {
     const parent = path.lastIndexOf('node_modules/') + 13;
     const name = path.slice(parent).split('/').slice(0, path[parent] === '@' ? 2 : 1).join('/');
-    const version = packages.get(path.slice(0, parent) + name);
-    requireValid(version);
-    inventory.push({ path, size: bytes.length, sha256: sha256(bytes), version });
+    const version = packages.get(path.slice(0, parent) + name), row = source.get(path), digest = sha256(bytes);
+    requireValid(version && row && row.size === bytes.length && row.sha256 === digest && (row.version === undefined || row.version === version));
+    inventory.push({ path, size: bytes.length, sha256: digest, version, exec: row.exec });
   }
   const binding = inventory.filter(row => /^node_modules\/better-sqlite3\/.+\/better_sqlite3\.node$/.test(row.path));
   const vec = inventory.find(row => row.path === `node_modules/sqlite-vec-${os}-${arch}/vec0.${os === 'darwin' ? 'dylib' : 'so'}`);
@@ -94,7 +102,7 @@ export function describePack(archive, pack, runtime, includeInventory = false) {
     inventory.some(row => row.path.startsWith(`node_modules/${name}/`) && /\.[cm]?js$/.test(row.path))));
   return { os, arch, abi, node, nodeSha256, archiveSha256: release.archiveSha256, lockSha256: release.lockSha256,
     bytes: pack.length, sha256: sha256(pack), inventorySha256: sha256(Buffer.from(JSON.stringify(inventory))),
-    native: [binding[0], vec], ...(includeInventory && {inventory}) };
+    native: [binding[0], vec], inventory };
 }
 function buildId(value) {
   const id = typeof value === 'string' && parseBuildId(value);
@@ -104,8 +112,9 @@ function buildId(value) {
 }
 export function platformIndex(tgz, platforms, compatibility) {
   const archive = readBounded(tgz, limit), release = inspectArchive(archive);
-  const manifest = readBounded(`${tgz}.deploy.json`, 65536), base = parseStrictJson(manifest);
+  const manifest = readBounded(`${tgz}.deploy.json`, 4 * 1024 * 1024), base = parseStrictJson(manifest);
   for (const key of ['archiveSha256','lockSha256','build','pi','releaseSha256']) requireValid(base[key] === release[key]);
+  validateManifestEntries(release.files, base.entries);
   requireValid(Array.isArray(compatibility) && compatibility.length >= 2 && compatibility.length <= 128);
   const pairs = new Set(), pins = new Map([[release.build, sha256(release.files.get('dist/roam/cli.mjs'))]]);
   for (const proof of compatibility) {
@@ -158,8 +167,8 @@ function buildPack(tgz) {
     }
   }
   for (const path of locked(release, os, arch).keys()) walk(path);
-  const pack = encodePack(files), nodeSha256 = sha256(readFileSync(process.execPath));
-  const row = describePack(archive, pack, { os, arch, abi, node, nodeSha256 }, true);
+  const pack = encodePack(files), nodeSha256 = sha256(readFileSync(process.execPath)), inventory = sourceInventory(source, files);
+  const row = describePack(archive, pack, { os, arch, abi, node, nodeSha256, inventory });
   const copy = mkdtempSync(join(dirname(tgz), '.load-'));
   try {
     for (const [path, data] of decodePack(pack)) {
@@ -179,6 +188,7 @@ function buildPack(tgz) {
     `, ...row.native.map(item => item.path)], { cwd:copy, env:{}, timeout:10000, maxBuffer:65536 });
     requireValid(!result.error && !result.signal && result.status === 0 && sha256(readFileSync(process.execPath)) === nodeSha256);
     for (const [path, data] of files) requireValid(readFileSync(join(copy, path)).equals(data));
+    requireValid(isDeepStrictEqual(sourceInventory(source, files), inventory));
   } finally { rmSync(copy, { recursive:true, force:true }); }
   const path = `${tgz}.${os}-${arch}-${abi}.deps`;
   save(path, pack); save(`${path}.json`, Buffer.from(JSON.stringify(row)));
@@ -188,9 +198,9 @@ function assemble(tgz) {
   const records = readdirSync(dirname(tgz)).map(name => join(dirname(tgz),name))
     .filter(path => path.startsWith(`${tgz}.`) && /^(linux|darwin)-(arm64|x64)-\d{2,3}\.deps\.json$/.test(path.slice(tgz.length+1))).sort();
   const rows = records.map(path => {
-    const { inventory, ...row } = parseStrictJson(readBounded(path,4 * 1024 * 1024));
-    requireValid(path === `${tgz}.${row.os}-${row.arch}-${row.abi}.deps.json` && Array.isArray(inventory) &&
-      sha256(Buffer.from(JSON.stringify(inventory))) === row.inventorySha256);
+    const row = parseStrictJson(readBounded(path,4 * 1024 * 1024));
+    requireValid(path === `${tgz}.${row.os}-${row.arch}-${row.abi}.deps.json` && Array.isArray(row.inventory) &&
+      sha256(Buffer.from(JSON.stringify(row.inventory))) === row.inventorySha256);
     return row;
   });
   const proof = parseStrictJson(readBounded(`${tgz}.compat.json`,131072));

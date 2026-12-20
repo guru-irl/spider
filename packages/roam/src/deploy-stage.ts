@@ -1,19 +1,21 @@
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statfsSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Peer } from "./contracts";
 import type { Release } from "./deploy-release";
 import { publishStage, readStageManifest, stageChannel, type DeployRoute } from "./deploy-route";
-import type { LaunchInput } from "./preflight-launch";
+import { publicationRecordContents, verifyPublicationRecordAt } from "./deploy-publication-record";
+import { assertNotPlantable, type LaunchInput } from "./preflight-launch";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Provider, type Request, type Stage as WireStage, type VerifyStage } from "./deploy-wire";
-import { inspectArchive, readBounded, sha256 } from "../../../scripts/release/deploy-manifest.mjs";
+import { inspectArchive, readBounded, sha256, validateManifestEntries, type ManifestEntry } from "../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error Source packaging utility, shared with the bundled reader.
 import { decodePack, describePack, platformIndex } from "../../../scripts/release/deploy-platforms.mjs";
 
-type FileRow = { path: string; size: number; sha256: string };
+type FileRow = { path: string; size: number; sha256: string; exec: boolean };
 type Platform = {
   os: "darwin" | "linux"; arch: "x64" | "arm64"; abi: string; node: string; nodeSha256: string;
-  archiveSha256: string; lockSha256: string; bytes: number; sha256: string; inventorySha256: string; native: readonly (FileRow & { version: string })[]
+  archiveSha256: string; lockSha256: string; bytes: number; sha256: string; inventorySha256: string;
+  native: readonly (FileRow & { version: string })[]; inventory: readonly (FileRow & { version: string })[]
 };
 export type PlatformIndex = {
   version: 1; archiveSha256: string; manifestSha256: string; lockSha256: string; platforms: readonly Platform[];
@@ -25,7 +27,7 @@ export async function readPlatforms(tgz: string): Promise<PlatformIndex> {
 }
 function loadPlatforms(tgz: string, pin?: string): PlatformIndex {
   try {
-    const bytes = readBounded(`${tgz}.deploy.platforms.json`, 1024 * 1024);
+    const bytes = readBounded(`${tgz}.deploy.platforms.json`, 4 * 1024 * 1024);
     check(pin === undefined || sha256(bytes) === pin);
     const index = strictFleetJson(bytes) as PlatformIndex;
     check(isDeepStrictEqual(index, platformIndex(tgz, index.platforms, index.compatibility)));
@@ -93,34 +95,58 @@ function readTree(bytes: Buffer, workerSha256: string): Tree {
   check(keys(tree, "archiveSha256,files,platform,releaseSha256,version") && tree.version === 1 && digest(tree.releaseSha256) &&
     digest(tree.archiveSha256) && platform.archiveSha256 === tree.archiveSha256 && Array.isArray(tree.files) &&
     tree.files.length <= 20000 && encode(tree).equals(bytes));
-  check(keys(platform, "abi,arch,archiveSha256,bytes,inventorySha256,lockSha256,native,node,nodeSha256,os,sha256") &&
+  check(keys(platform, "abi,arch,archiveSha256,bytes,inventory,inventorySha256,lockSha256,native,node,nodeSha256,os,sha256") &&
     [platform.nodeSha256, platform.lockSha256, platform.inventorySha256, platform.sha256].every(digest) &&
     (platform.os === "darwin" || platform.os === "linux") && (platform.arch === "arm64" || platform.arch === "x64") &&
     typeof platform.abi === "string" && /^\d{2,3}$/.test(platform.abi) && typeof platform.node === "string" && /^\d+\.\d+\.\d+$/.test(platform.node) &&
-    Number.isSafeInteger(platform.bytes) && platform.bytes > 0 && platform.bytes <= limit && Array.isArray(platform.native) && platform.native.length === 2);
+    Number.isSafeInteger(platform.bytes) && platform.bytes > 0 && platform.bytes <= limit && Array.isArray(platform.native) && platform.native.length === 2 &&
+    Array.isArray(platform.inventory) && platform.inventory.length <= 10000);
   let last = "";
   for (const row of tree.files) {
-    check(keys(row, "path,sha256,size") && typeof row.path === "string" && row.path > last && /^[\x20-\x7e]{1,2048}$/.test(row.path) && !row.path.includes("\\") &&
+    check(keys(row, "exec,path,sha256,size") && typeof row.exec === "boolean" && typeof row.path === "string" && row.path > last && /^[\x20-\x7e]{1,2048}$/.test(row.path) && !row.path.includes("\\") &&
       row.path.split("/").every(p => p && p !== "." && p !== "..") && digest(row.sha256) && Number.isSafeInteger(row.size) && row.size >= 0 && row.size <= limit);
     last = row.path;
   }
   check(tree.files.some(row => row.path === "dist/roam/cli.mjs") && tree.files.some(row => row.path === "npm-shrinkwrap.json" && row.sha256 === platform.lockSha256));
+  const dependencies = tree.files.filter(row => row.path.startsWith("node_modules/"));
+  check(platform.inventory.length === dependencies.length);
+  for (const [i, file] of platform.inventory.entries()) {
+    const row = dependencies[i];
+    check(keys(file, "exec,path,sha256,size,version") && typeof file.exec === "boolean" && typeof file.version === "string" && file.version.length &&
+      row.path === file.path && row.size === file.size && row.sha256 === file.sha256 && row.exec === file.exec);
+  }
   for (const file of platform.native) {
-    check(keys(file, "path,sha256,size,version") && typeof file.version === "string" && file.version.length && file.path.startsWith("node_modules/") &&
-      tree.files.some(row => row.path === file.path && row.size === file.size && row.sha256 === file.sha256));
+    check(keys(file, "exec,path,sha256,size,version") && typeof file.version === "string" && file.version.length && file.path.startsWith("node_modules/") &&
+      platform.inventory.some(row => isDeepStrictEqual(row, file)));
   }
   return tree;
 }
-function localTree(pkg: string, tree: Tree) {
+function publishedExecutable(file: string, size: number): Buffer {
+  const parent = directory(dirname(file)), named = lstatSync(file, { bigint: true });
+  check(named.isFile() && named.nlink === 1n && named.uid === BigInt(process.getuid!()) && (named.mode & 0o7777n) === 0o700n && named.size === BigInt(size));
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    check(before.dev === named.dev && before.ino === named.ino);
+    const bytes = readFileSync(fd), after = fstatSync(fd, { bigint: true }), entry = lstatSync(file, { bigint: true }), parentAfter = directory(dirname(file));
+    check(bytes.length === size && before.dev === after.dev && before.ino === after.ino && before.ctimeNs === after.ctimeNs &&
+      before.mtimeNs === after.mtimeNs && after.dev === entry.dev && after.ino === entry.ino && entry.nlink === 1n &&
+      parent.dev === parentAfter.dev && parent.ino === parentAfter.ino && realpathSync(file) === file);
+    return bytes;
+  } finally { closeSync(fd); }
+}
+function localTree(pkg: string, tree: Tree, published = false, record = false) {
   const expected = new Map(tree.files.map(row => [row.path, row]));
   function visit(dir: string, prefix: string) {
     const before = directory(dir), names = readdirSync(dir); check(names.length && prefix.length <= 2048);
     for (const name of names) {
       const file = join(dir, name), relative = prefix + name;
+      if (record && !prefix && name === ".spider-deploy") continue;
       if (lstatSync(file).isDirectory()) visit(file, relative + "/");
       else {
         const row = expected.get(relative); check(row);
-        const bytes = readBounded(file, row.size); check(bytes.length === row.size && sha256(bytes) === row.sha256);
+        const bytes = published && row.exec ? publishedExecutable(file, row.size) : readBounded(file, row.size);
+        check(bytes.length === row.size && sha256(bytes) === row.sha256);
         expected.delete(relative);
       }
     }
@@ -146,11 +172,136 @@ function prepareSibling(pkg: string, tree: Tree, files: Map<string, Buffer>, saf
   localTree(pkg, tree);
 }
 
+function stageTree(bytes: Buffer, site: Site, worker: WireStage): Tree {
+  check(site.runDir === join(site.root, "roam/deploy/runs") && canonical(site.root) &&
+    worker.manifest.artifact.name === "tree.json" && worker.manifest.artifact.sha256 === worker.workerSha256 &&
+    worker.manifest.artifact.bytes === bytes.length && canonical(worker.node.path) && !worker.node.path.includes("="));
+  const tree = readTree(bytes, worker.workerSha256);
+  check(tree.archiveSha256 === worker.archiveSha256 && tree.platform.nodeSha256 === worker.node.sha256 &&
+    tree.platform.os === (site.role === "hub" ? "darwin" : "linux"));
+  return tree;
+}
+
+async function verifyLocalTree(site: Site, input: WireStage, pkg: string, published: boolean): Promise<import("./deploy-wire").Check> {
+  try {
+    const worker = structuredClone(input), { artifact, from } = worker.manifest;
+    check(canonical(pkg));
+    const bytes = readBounded(artifactPath(site, from.run, from.action, from.slot, artifact.name), manifestLimit);
+    const tree = stageTree(bytes, site, worker);
+    check(executable(worker.node.path, true) === worker.node.sha256);
+    localTree(pkg, tree, published);
+    return { ok: true };
+  } catch { return { ok: false, reason: "stage-unverified" }; }
+}
+
+// Release copies use the approved executable flags; staged files remain data.
+export async function verifyLocalStageTree(site: Site, input: WireStage, pkg: string): Promise<import("./deploy-wire").Check> {
+  return verifyLocalTree(site, input, pkg, true);
+}
+function approvedInventory(tree: Tree, record: { manifest: string; platforms: string }) {
+  const manifest = strictFleetJson(Buffer.from(record.manifest)) as { entries: FileRow[] };
+  const platforms = strictFleetJson(Buffer.from(record.platforms)) as PlatformIndex;
+  check(Array.isArray(manifest.entries) && Array.isArray(platforms.platforms));
+  const matching = platforms.platforms.filter(row => isDeepStrictEqual(row, tree.platform));
+  check(matching.length === 1);
+  const rows = [...manifest.entries, ...tree.platform.inventory.map(({ version: _version, ...row }) => row)]
+    .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  check(isDeepStrictEqual(rows, tree.files));
+}
+export async function verifyLocalApprovedCopy(site: Site, input: WireStage, pkg: string, recordBytes: Buffer): Promise<import("./deploy-wire").Check> {
+  try {
+    const worker = structuredClone(input), { artifact, from } = worker.manifest, record = publicationRecordContents(recordBytes);
+    check(canonical(pkg) && record.archiveSha256 === worker.archiveSha256);
+    const bytes = readBounded(artifactPath(site, from.run, from.action, from.slot, artifact.name), manifestLimit);
+    const tree = stageTree(bytes, site, worker);
+    check(executable(worker.node.path, true) === worker.node.sha256);
+    approvedInventory(tree, record); localTree(pkg, tree, true);
+    return { ok: true };
+  } catch { return { ok: false, reason: "stage-unverified" }; }
+}
+export function verifyLocalPublishedStageSync(site: Site, input: WireStage, pkg: string, recordSha256: string): import("./deploy-wire").Check {
+  try {
+    const worker = structuredClone(input), { artifact, from } = worker.manifest;
+    check(site.role === "hub" && canonical(pkg) && digest(recordSha256));
+    const bytes = readBounded(artifactPath(site, from.run, from.action, from.slot, artifact.name), manifestLimit);
+    const tree = stageTree(bytes, site, worker);
+    check(executable(worker.node.path, true) === worker.node.sha256);
+    const record = verifyPublicationRecordAt(pkg, worker.archiveSha256, recordSha256);
+    approvedInventory(tree, record);
+    localTree(pkg, tree, true, true);
+    verifyPublicationRecordAt(pkg, worker.archiveSha256, recordSha256);
+    return { ok: true };
+  } catch { return { ok: false, reason: "stage-unverified" }; }
+}
+export async function verifyLocalPublishedStage(site: Site, input: WireStage, pkg: string, recordSha256: string): Promise<import("./deploy-wire").Check> {
+  return verifyLocalPublishedStageSync(site, input, pkg, recordSha256);
+}
+export async function readLocalStageFile(site: Site, input: WireStage, path: string): Promise<Buffer> {
+  const worker = structuredClone(input); check((await verifyLocalStage(site, worker)).ok);
+  const { artifact, from } = worker.manifest;
+  const manifest = readBounded(artifactPath(site, from.run, from.action, from.slot, artifact.name), manifestLimit);
+  const tree = stageTree(manifest, site, worker), row = tree.files.find(file => file.path === path);
+  check(row && row.size <= manifestLimit);
+  const file = join(site.root, "roam/deploy/staged", worker.archiveSha256, "package", row.path);
+  const bytes = readBounded(file, row.size);
+  check(bytes.length === row.size && sha256(bytes) === row.sha256);
+  return bytes;
+}
+export async function copyLocalStage(site: Site, input: WireStage, pkg: string,
+    options: { scratchParent?: string; afterFile?: (path: string) => void } = {}): Promise<void> {
+  const worker = structuredClone(input), source = join(site.root, "roam/deploy/staged", worker.archiveSha256, "package");
+  check(canonical(pkg) && pkg !== source && !pkg.startsWith(source + "/") && !source.startsWith(pkg + "/"));
+  const parent = dirname(pkg), stat = lstatSync(parent), scratchParent = options.scratchParent ?? parent;
+  check(canonical(scratchParent));
+  const scratch = lstatSync(scratchParent);
+  check(stat.isDirectory() && realpathSync(parent) === parent && stat.uid === process.getuid?.() && !(stat.mode & 0o022) &&
+    scratch.isDirectory() && realpathSync(scratchParent) === scratchParent && scratch.uid === process.getuid?.() && !(scratch.mode & 0o022) && scratch.dev === stat.dev);
+  try { assertNotPlantable([{ path: parent, kind: "node-dir" }, { path: scratchParent, kind: "node-dir" }]); } catch { throw Error("unsafe-path"); }
+  check((await verifyLocalStage(site, worker)).ok);
+  if (lstatSync(pkg, { throwIfNoEntry: false })) {
+    check((await verifyLocalStageTree(site, worker, pkg)).ok);
+    return;
+  }
+  const { artifact, from } = worker.manifest;
+  const manifest = readBounded(artifactPath(site, from.run, from.action, from.slot, artifact.name), manifestLimit);
+  const tree = stageTree(manifest, site, worker);
+  const temporary = mkdtempSync(join(scratchParent, ".spider-copy-")); sync(scratchParent); directory(temporary);
+  const dirs = new Set([temporary]);
+  for (const row of tree.files) {
+    const path = join(temporary, row.path), pending: string[] = [];
+    for (let dir = dirname(path); !dirs.has(dir); dir = dirname(dir)) pending.unshift(dir);
+    for (const dir of pending) { mkdirSync(dir, { mode: 0o700 }); directory(dir); sync(dirname(dir)); dirs.add(dir); }
+    const bytes = readBounded(join(source, row.path), row.size);
+    check(bytes.length === row.size && sha256(bytes) === row.sha256);
+    const before = directory(dirname(path));
+    const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try { writeFileSync(fd, bytes); fchmodSync(fd, row.exec ? 0o700 : 0o600); fsyncSync(fd); } finally { closeSync(fd); }
+    sync(dirname(path));
+    const after = directory(dirname(path));
+    check(before.dev === after.dev && before.ino === after.ino);
+    const copied = row.exec ? publishedExecutable(path, row.size) : readBounded(path, row.size);
+    check(copied.equals(bytes)); options.afterFile?.(row.path);
+  }
+  const after = lstatSync(parent), scratchAfter = lstatSync(scratchParent);
+  check(after.dev === stat.dev && after.ino === stat.ino && scratchAfter.dev === scratch.dev && scratchAfter.ino === scratch.ino &&
+    (await verifyLocalStage(site, worker)).ok && (await verifyLocalStageTree(site, worker, temporary)).ok && !lstatSync(pkg, { throwIfNoEntry: false }));
+  renameSync(temporary, pkg); sync(parent); if (scratchParent !== parent) sync(scratchParent);
+  check((await verifyLocalStageTree(site, worker, pkg)).ok);
+}
+
+export async function verifyLocalStage(site: Site, input: WireStage): Promise<import("./deploy-wire").Check> {
+  try {
+    const worker = structuredClone(input);
+    check(digest(worker.archiveSha256));
+    return await verifyLocalTree(site, worker, join(site.root, "roam/deploy/staged", worker.archiveSha256, "package"), false);
+  } catch { return { ok: false, reason: "stage-unverified" }; }
+}
+
 export const verifyStage: VerifyStage = async (route, peer, site, input) => {
   try {
     const worker = structuredClone(input), channel = stageChannel(route, site);
-    const bytes = await readStageManifest(route, peer, site, worker), tree = readTree(bytes, worker.workerSha256);
-    check(tree.archiveSha256 === worker.archiveSha256 && tree.platform.nodeSha256 === worker.node.sha256 && tree.platform.os === "linux");
+    const bytes = await readStageManifest(route, peer, site, worker), tree = stageTree(bytes, site, worker);
+    check(site.role === "box");
     await channel.verify(`${channel.base}/${tree.archiveSha256}`, tree.files, tree.platform.sha256);
     return { ok: true };
   } catch { return { ok: false, reason: "stage-unverified" }; }
@@ -158,8 +309,10 @@ export const verifyStage: VerifyStage = async (route, peer, site, input) => {
 
 function material(release: Release, index: PlatformIndex, archive: string, id: string, platformsSha256: string) {
   check(digest(platformsSha256) && isDeepStrictEqual(index, loadPlatforms(archive, platformsSha256)), "platforms-mismatch");
-  const data = readBounded(archive, limit), inspected = inspectArchive(data), base = readBounded(`${archive}.deploy.json`, 65536);
-  check(sha256(base) === index.manifestSha256 && isDeepStrictEqual(strictFleetJson(base), { version: 1, ...release }) &&
+  const data = readBounded(archive, limit), inspected = inspectArchive(data), base = readBounded(`${archive}.deploy.json`, manifestLimit);
+  const parsed = strictFleetJson(base) as Record<string, unknown>, { entries, ...identity } = parsed;
+  validateManifestEntries(inspected.files, entries);
+  check(sha256(base) === index.manifestSha256 && isDeepStrictEqual(identity, { version: 1, ...release }) &&
     inspected.archiveSha256 === release.archiveSha256 && release.archiveSha256 === index.archiveSha256);
   const platform = index.platforms.find(row => `${row.os}-${row.arch}-${row.abi}` === id);
   check(platform, "dependency-unavailable");
@@ -168,7 +321,11 @@ function material(release: Release, index: PlatformIndex, archive: string, id: s
   const files = inspected.files;
   check(![...files.keys()].some(path => path.split("/").includes("node_modules")));
   for (const [path, bytes] of decodePack(pack) as Map<string, Buffer>) files.set(path, bytes);
-  const rows = [...files.keys()].sort().map(path => ({ path, size: files.get(path)!.length, sha256: sha256(files.get(path)!) }));
+  const inventory = [...entries as ManifestEntry[], ...platform.inventory.map(({ path, size, sha256, exec }) => ({ path, size, sha256, exec }))]
+    .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  check(inventory.length === files.size && inventory.every((row, i) => (i === 0 || inventory[i - 1].path < row.path) &&
+    files.has(row.path) && files.get(row.path)!.length === row.size && sha256(files.get(row.path)!) === row.sha256));
+  const rows: FileRow[] = inventory;
   const encoded = encode({ version: 1, archiveSha256: release.archiveSha256, releaseSha256: release.releaseSha256, platform, files: rows });
   const workerSha256 = sha256(encoded), tree = readTree(encoded, workerSha256);
   return { data, pack, platform, files, rows, encoded, workerSha256, tree };
@@ -212,7 +369,13 @@ export async function stage(site: Site, release: Release, index: PlatformIndex, 
     check(!at.remote && isDeepStrictEqual(site, at.hub) && executable(at.activeCli) === at.activeSha256 && executable(at.node, true) === node.sha256);
     const active = dirname(dirname(dirname(at.activeCli)));
     check(at.activeCli === join(active, "dist/roam/cli.mjs"));
-    packageDir = join(dirname(active), `.spider-${tree.archiveSha256}`); check(packageDir !== active);
+    const deploy = join(site.root, "roam/deploy"); directory(deploy);
+    const staged = join(deploy, "staged"), releaseDir = join(staged, tree.archiveSha256);
+    for (const dir of [staged, releaseDir]) {
+      if (!lstatSync(dir, { throwIfNoEntry: false })) { mkdirSync(dir, { mode: 0o700 }); sync(dirname(dir)); }
+      directory(dir);
+    }
+    packageDir = join(releaseDir, "package"); check(packageDir !== active);
     prepareSibling(packageDir, tree, files, at.safetyBytes);
     writeArtifact(site, from, "location.json", encode({ packageDir }));
   }
@@ -249,11 +412,7 @@ function stageFacts(site: Site, q: Request) {
   const tree = readTree(bytes, q.workerSha256), { platform } = tree;
   check(platform.os === process.platform && platform.arch === process.arch && platform.node === process.versions.node &&
     platform.abi === process.versions.modules && executable(process.execPath, true) === platform.nodeSha256);
-  let pkg = join(site.root, "roam/deploy/staged", tree.archiveSha256, "package");
-  if (site.role === "hub") {
-    const location = strictFleetJson(readBounded(input("location.json"), 8192)) as { packageDir: string };
-    pkg = location.packageDir; check(canonical(pkg) && pkg.endsWith(`/.spider-${tree.archiveSha256}`));
-  }
+  const pkg = join(site.root, "roam/deploy/staged", tree.archiveSha256, "package");
   localTree(pkg, tree);
   const facts = { run: q.run, step: q.step, revision: q.revision, specSha256: q.specSha256, releaseSha256: tree.releaseSha256, filesSha256: q.workerSha256 };
   return { facts, bytes: Buffer.from(canonicalJson(facts) + "\n"), node: { path: process.execPath, sha256: platform.nodeSha256 } };

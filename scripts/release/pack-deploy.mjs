@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { parseStrictJson, readBounded, sha256, writeDeployManifest } from './deploy-manifest.mjs';
+import { inspectArchive, manifestInventorySha256, parseStrictJson, readBounded, sha256, sourceInventory, writeDeployManifest } from './deploy-manifest.mjs';
 import { assertSameReleaseResolution, releaseShrinkwrap } from './runtime-lock.mjs';
 
 function privateDirectory(path) {
@@ -33,9 +33,9 @@ function privateSubdirectory(root, parts) {
   return dir;
 }
 
-function firstReadiness(root, archiveSha256, verifiedAt) {
+function firstReadiness(root, archiveSha256, verifiedAt, entriesSha256) {
   const directory = privateSubdirectory(root, ['roam', 'deploy', 'releases']), path = join(directory, `${archiveSha256}.json`);
-  const record = Buffer.from(JSON.stringify({ version: 1, archiveSha256, readyAt: verifiedAt }));
+  const record = Buffer.from(JSON.stringify({ version: 1, archiveSha256, readyAt: verifiedAt, entriesSha256 }));
   publishExclusive(path, record);
   const bytes = readBounded(path, 4096);
   let value;
@@ -45,8 +45,10 @@ function firstReadiness(root, archiveSha256, verifiedAt) {
       return item;
     });
   } catch { throw new Error('readiness-invalid'); }
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'archiveSha256,readyAt,version' ||
-      value.version !== 1 || value.archiveSha256 !== archiveSha256 || !Number.isSafeInteger(value.readyAt) || value.readyAt < 0) throw new Error('readiness-invalid');
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'archiveSha256,entriesSha256,readyAt,version' ||
+      value.version !== 1 || value.archiveSha256 !== archiveSha256 || !/^[a-f0-9]{64}$/.test(value.entriesSha256) ||
+      !Number.isSafeInteger(value.readyAt) || value.readyAt < 0) throw new Error('readiness-invalid');
+  if (value.entriesSha256 !== entriesSha256) throw new Error('readiness-conflict');
   return value.readyAt;
 }
 
@@ -57,12 +59,12 @@ export async function sealAssumingVerifiedPackage(tgz, root, verifiedAt, expecte
   try {
     const copy = join(staging, 'package.tgz');
     savePrivate(copy, archive);
-    await writeDeployManifest(copy, verifiedAt);
-    const manifest = JSON.parse(readBounded(`${copy}.deploy.json`, 1024 * 1024).toString('utf8'));
+    await writeDeployManifest(copy, verifiedAt, expected.sourceRoot);
+    const manifest = JSON.parse(readBounded(`${copy}.deploy.json`, 4 * 1024 * 1024).toString('utf8'));
     if (manifest.archiveSha256 !== archiveSha256 || manifest.readyAt !== verifiedAt ||
         !readBounded(tgz, 256 * 1024 * 1024).equals(archive)) throw new Error('input-changed');
     if (expected.lockSha256 !== undefined && manifest.lockSha256 !== expected.lockSha256) throw new Error('lock-mismatch');
-    const readyAt = firstReadiness(root, archiveSha256, verifiedAt);
+    const readyAt = firstReadiness(root, archiveSha256, verifiedAt, manifestInventorySha256(manifest.entries));
     manifest.readyAt = readyAt;
     savePrivate(`${tgz}.deploy.json`, Buffer.from(JSON.stringify(manifest)));
     return { archiveSha256, readyAt };
@@ -160,12 +162,15 @@ export async function packDeploy(root) {
     const verifiedAt = Date.now();
     if (!readBounded(tgz, 256 * 1024 * 1024).equals(archive) || pinnedSource(source) !== commit ||
         sha256(readFileSync(join(source, 'npm-shrinkwrap.json'))) !== lockSha256) throw new Error('input-changed');
-    const sealed = await sealAssumingVerifiedPackage(tgz, root, verifiedAt, { lockSha256 });
+    const sealed = await sealAssumingVerifiedPackage(tgz, root, verifiedAt, { lockSha256, sourceRoot: source });
     if (sha256(archive) !== sealed.archiveSha256) throw new Error('input-changed');
+    const sealedManifest = readBounded(`${tgz}.deploy.json`, 4 * 1024 * 1024);
+    const entries = parseStrictJson(sealedManifest).entries;
+    if (!isDeepStrictEqual(sourceInventory(source, inspectArchive(archive).files), entries) || pinnedSource(source) !== commit) throw new Error('input-changed');
     const directory = privateSubdirectory(root, ['roam', 'deploy', 'packages', sealed.archiveSha256]);
     const target = join(directory, 'package.tgz');
     savePrivate(target, archive);
-    savePrivate(`${target}.deploy.json`, readBounded(`${tgz}.deploy.json`, 1024 * 1024));
+    savePrivate(`${target}.deploy.json`, sealedManifest);
     return { archiveSha256: sealed.archiveSha256, readyAt: sealed.readyAt, tgz: target, manifest: `${target}.deploy.json` };
   } finally { rmSync(work, { recursive: true, force: true }); }
 }

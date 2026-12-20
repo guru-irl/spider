@@ -148,7 +148,8 @@
     "packages/intercom/LICENSE",
     "packages/intercom/ORIGIN.md",
     "packages/intercom/skills",
-    "scripts/intercom-switchover.mjs"
+    "scripts/intercom-switchover.mjs",
+    "packages/roam/src/switchover-files.mjs"
   ],
   "scripts": {
     "build": "vite build && npm run build:dashboard && npm run build:herdr && npm run build:roam && npm run build:intercom && node scripts/assert-bundle.mjs && node scripts/test-bundle-stamps.mjs",

@@ -7,12 +7,15 @@ import nodeFs, {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { inspectArchive } from "../../../../scripts/release/deploy-manifest.mjs";
+import { inspectArchive, sourceInventory } from "../../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error Source packaging utility.
 import { decodePack, encodePack, describePack } from "../../../../scripts/release/deploy-platforms.mjs";
 import { approvedWorkers, stageSite } from "../deploy-preflight";
 import { buildLines } from "../fleet-record";
 import { openStagingRoute, publishStage } from "../deploy-route";
+import { generatePinnedShim } from "../deploy-box";
+import { localPublicationRecord, publicationRecordBytes } from "../deploy-publication-record";
+import * as stageModule from "../deploy-stage";
 import { readPlatforms, stage, stageInput, stageProvider, verifyStage, type PlatformIndex } from "../deploy-stage";
 import { actionId, artifactPath, canonicalJson, type JobState, type Request, type Site } from "../deploy-wire";
 import { probeLaunch, withVerifiedProbe } from "../preflight-launch";
@@ -242,9 +245,15 @@ function inputs(parent = process.env.SPIDER_GLOBAL_ROOT!) {
   files.set("package.json", json(pkg)); files.set("npm-shrinkwrap.json", json({ ...pkg, packages }));
   files.set("dist/extension.js", Buffer.from(`// ${marker}\n// SPIDER_BUILD_COMMIT=${commit}\n`));
   files.set("dist/extension.js.ready", Buffer.from(marker)); files.set("dist/roam/cli-main.mjs", Buffer.from('"spider-box-pi-pin:1.6.0"'));
+  files.set("scripts/extension-shim.mjs", Buffer.from('export function extensionShim(bundle) { return "shim:" + bundle + "\\n"; }\n'));
   const archive = encodePack(files); save(tgz, archive);
   const { files: _, header: __, ...release } = inspectArchive(archive);
-  const manifest = json({ version: 1, ...release, readyAt: 123, schema: 14 }); save(tgz + ".deploy.json", manifest);
+  const src = join(root, "source"); mkdirSync(src, { mode: 0o700 });
+  for (const [path, data] of files) {
+    const file = join(src, path); mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, data, { mode: path === "dist/roam/cli.mjs" ? 0o700 : 0o600 });
+  }
+  const manifest = json({ version: 1, ...release, readyAt: 123, schema: 14, entries: sourceInventory(src, files) }); save(tgz + ".deploy.json", manifest);
   const platforms = ["linux-x64-127", "darwin-arm64-141"].map(id => {
     const [os, arch, abi] = id.split("-"), vec = `sqlite-vec-${os}-${arch}`;
     const deps = new Map<string, Buffer>();
@@ -252,10 +261,17 @@ function inputs(parent = process.env.SPIDER_GLOBAL_ROOT!) {
       deps.set(`node_modules/${name}/package.json`, json({ name, version: "1.0.0" }));
       deps.set(`node_modules/${name}/index.js`, Buffer.from("js"));
     }
+    deps.set("node_modules/better-sqlite3/bin/spawn-helper", Buffer.from("helper"));
     deps.set("node_modules/better-sqlite3/build/Release/better_sqlite3.node", Buffer.from("binding"));
     deps.set(`node_modules/${vec}/vec0.${os === "linux" ? "so" : "dylib"}`, Buffer.from("vector"));
     const pack = encodePack(deps); save(`${tgz}.${id}.deps`, pack);
-    return describePack(archive, pack, { os, arch, abi, node: os === "linux" ? "22.19.0" : "25.0.0", nodeSha256: "b".repeat(64) });
+    const depSource = join(root, `source-${id}`); mkdirSync(depSource, { mode: 0o700 });
+    for (const [path, data] of deps) {
+      const file = join(depSource, path); mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, data, { mode: path.endsWith("/spawn-helper") ? 0o700 : 0o600 });
+    }
+    return describePack(archive, pack, { os, arch, abi, node: os === "linux" ? "22.19.0" : "25.0.0", nodeSha256: "b".repeat(64),
+      inventory: sourceInventory(depSource, deps) });
   });
   const old = release.build.replaceAll("abcdef0", "1234567");
   const oldHash = hash(Buffer.from("active")), newHash = hash(files.get("dist/roam/cli.mjs")!);
@@ -266,6 +282,13 @@ function inputs(parent = process.env.SPIDER_GLOBAL_ROOT!) {
   const seal = () => save(`${tgz}.deploy.platforms.json`, json(index)); seal();
   return { root, tgz, index, seal, manifest, release: { ...release, readyAt: 123, schema: 14 } };
 }
+it("binds the executable flag of each dependency in the approved platform index", () => {
+  const { index } = inputs();
+  const rows = (index.platforms[0] as unknown as { inventory?: { path: string; exec: boolean }[] }).inventory;
+  expect(rows?.find(row => row.path === "node_modules/better-sqlite3/bin/spawn-helper")?.exec).toBe(true);
+  expect(rows?.find(row => row.path === "node_modules/better-sqlite3/index.js")?.exec).toBe(false);
+});
+
 it("binds the native packs and both mixed build directions without resetting readiness", async () => {
   const { tgz, manifest, index, seal } = inputs(); expect(await readPlatforms(tgz)).toEqual(index);
   expect(readFileSync(tgz + ".deploy.json")).toEqual(manifest);
@@ -340,7 +363,114 @@ function local() {
   };
   return { ...f, site, at, prepare: () => stage(site, release, index, f.tgz, at) };
 }
-it("seals the inactive sibling, node and exact tree; never repairs interrupted bytes", async () => {
+it("stages the hub under its root and rechecks the local tree before publication", async () => {
+  const { site, at, prepare } = local();
+  const staged = await prepare();
+  const expected = join(site.root, "roam/deploy/staged", staged.worker.archiveSha256, "package");
+  expect(staged.packageDir).toBe(expected);
+  const verify = (stageModule as typeof stageModule & { verifyLocalStage?: (site: Site, stage: typeof staged.worker) => Promise<{ok: boolean}> }).verifyLocalStage;
+  expect(await verify?.(site, staged.worker)).toEqual({ ok: true });
+  const published = join(site.root, "published"); cpSync(expected, published, { recursive: true });
+  const privateDirs = (dir: string) => {
+    chmodSync(dir, 0o700);
+    for (const name of readdirSync(dir)) { const path = join(dir, name); if (lstatSync(path).isDirectory()) privateDirs(path); }
+  };
+  privateDirs(published);
+  const executable = join(published, "dist/roam/cli.mjs"), helper = join(published, "node_modules/better-sqlite3/bin/spawn-helper");
+  chmodSync(executable, 0o700); chmodSync(helper, 0o700);
+  expect(await stageModule.verifyLocalStageTree(site, staged.worker, published)).toEqual({ ok: true });
+  chmodSync(helper, 0o600);
+  expect((await stageModule.verifyLocalStageTree(site, staged.worker, published)).ok).toBe(false);
+  chmodSync(helper, 0o700); chmodSync(join(published, "dist/extension.js"), 0o700);
+  expect((await stageModule.verifyLocalStageTree(site, staged.worker, published)).ok).toBe(false);
+  chmodSync(join(published, "dist/extension.js"), 0o600); chmodSync(executable, 0o720);
+  expect((await stageModule.verifyLocalStageTree(site, staged.worker, published)).ok).toBe(false);
+  expect(await verify?.(site, { ...staged.worker, archiveSha256: null as unknown as string })).toEqual({ ok: false, reason: "stage-unverified" });
+  const cli = join(expected, "dist/roam/cli.mjs");
+  const bytes = readFileSync(cli); writeFileSync(cli, "tampered");
+  expect((await verify?.(site, staged.worker))?.ok).toBe(false);
+  writeFileSync(cli, bytes);
+  writeFileSync(at.node, "replaced");
+  expect((await verify?.(site, staged.worker))?.ok).toBe(false);
+});
+
+it("opens only manifest-pinned staged bytes for shim generation", async () => {
+  const { site, prepare } = local(), staged = await prepare(), path = "scripts/extension-shim.mjs";
+  expect((await stageModule.readLocalStageFile(site, staged.worker, path)).toString()).toContain("export function extensionShim");
+  await expect(stageModule.readLocalStageFile(site, staged.worker, "../other")).rejects.toThrow();
+  writeFileSync(join(staged.packageDir, path), "changed");
+  await expect(stageModule.readLocalStageFile(site, staged.worker, path)).rejects.toThrow();
+});
+
+it("generates only the approved shim from the verified staged module", async () => {
+  const { site, prepare } = local(), staged = await prepare(), bundle = join(site.root, "release/dist/extension.js");
+  const expected = Buffer.from(`shim:${bundle}\n`);
+  expect(await generatePinnedShim(site, staged.worker, bundle, hash(expected))).toEqual(expected);
+  await expect(generatePinnedShim(site, staged.worker, bundle, "f".repeat(64))).rejects.toThrow();
+  writeFileSync(join(staged.packageDir, "scripts/extension-shim.mjs"), "changed");
+  await expect(generatePinnedShim(site, staged.worker, bundle, hash(expected))).rejects.toThrow();
+});
+
+it("verifies a Mac release copy containing exactly its approved read-only record", async () => {
+  const { site, prepare, manifest, tgz } = local(), staged = await prepare(), copy = join(site.root, "with-record");
+  await stageModule.copyLocalStage(site, staged.worker, copy);
+  const archive = staged.worker.archiveSha256, platforms = readFileSync(tgz + ".deploy.platforms.json");
+  const approval = Buffer.from(canonicalJson({ version: 1, attempt: run, archiveSha256: archive, manifestSha256: hash(manifest),
+    platformsSha256: hash(platforms), hub: site.machine, peers: [], controller: "controller" }));
+  const record = publicationRecordBytes(run, archive, approval, manifest, platforms), meta = localPublicationRecord("record", copy, record);
+  expect(await stageModule.verifyLocalApprovedCopy(site, staged.worker, copy, record)).toEqual({ ok: true });
+  const changedManifest = JSON.parse(manifest.toString()); changedManifest.entries[0].exec = !changedManifest.entries[0].exec;
+  const changed = Buffer.from(JSON.stringify(changedManifest)), changedIndex = JSON.parse(platforms.toString());
+  changedIndex.manifestSha256 = hash(changed); const changedPlatforms = Buffer.from(JSON.stringify(changedIndex));
+  const changedApproval = Buffer.from(canonicalJson({ version: 1, attempt: run, archiveSha256: archive, manifestSha256: hash(changed),
+    platformsSha256: hash(changedPlatforms), hub: site.machine, peers: [], controller: "controller" }));
+  const mismatchedRecord = publicationRecordBytes(run, archive, changedApproval, changed, changedPlatforms);
+  expect(await stageModule.verifyLocalApprovedCopy(site, staged.worker, copy, mismatchedRecord)).toEqual({ ok: false, reason: "stage-unverified" });
+  const op = await meta.prepare("record", null, hash(record)); try { op.commit(); } finally { op.abort(); }
+  const dir = join(copy, ".spider-deploy");
+  try {
+    expect(await stageModule.verifyLocalStageTree(site, staged.worker, copy)).toEqual({ ok: false, reason: "stage-unverified" });
+    expect(await stageModule.verifyLocalPublishedStage(site, staged.worker, copy, hash(record))).toEqual({ ok: true });
+    expect(await stageModule.verifyLocalPublishedStage(site, staged.worker, copy, "f".repeat(64))).toEqual({ ok: false, reason: "stage-unverified" });
+    chmodSync(dir, 0o700); writeFileSync(join(dir, "extra"), "unmanaged", { mode: 0o600 }); chmodSync(dir, 0o500);
+    expect(await stageModule.verifyLocalPublishedStage(site, staged.worker, copy, hash(record))).toEqual({ ok: false, reason: "stage-unverified" });
+  } finally { chmodSync(dir, 0o700); }
+});
+
+it("retries an interrupted copy without repairing or replacing the partial bytes", async () => {
+  const { site, prepare } = local(), staged = await prepare(), dest = join(site.root, "interrupted-copy");
+  await expect(stageModule.copyLocalStage(site, staged.worker, dest, { afterFile() { throw Error("interrupted-copy"); } })).rejects.toThrow("interrupted-copy");
+  expect(existsSync(dest)).toBe(false);
+  const leftovers = readdirSync(site.root).filter(name => name.startsWith(".spider-copy-"));
+  expect(leftovers).toHaveLength(1);
+  await stageModule.copyLocalStage(site, staged.worker, dest);
+  expect(await stageModule.verifyLocalStageTree(site, staged.worker, dest)).toEqual({ ok: true });
+  expect(existsSync(join(site.root, leftovers[0]))).toBe(true);
+});
+
+it("does not replace a destination that appears during a copy", async () => {
+  const { site, prepare } = local(), staged = await prepare(), dest = join(site.root, "appeared"); let made = false;
+  await expect(stageModule.copyLocalStage(site, staged.worker, dest, { afterFile() {
+    if (!made) { mkdirSync(dest, { mode: 0o700 }); writeFileSync(join(dest, "user"), "preserve", { mode: 0o600 }); made = true; }
+  } })).rejects.toThrow();
+  expect(readFileSync(join(dest, "user"), "utf8")).toBe("preserve");
+});
+
+it("copies the verified stage with approved executable modes and refuses drift", async () => {
+  const { site, prepare } = local(), staged = await prepare(), dest = join(site.root, "release-copy");
+  await stageModule.copyLocalStage(site, staged.worker, dest);
+  expect(lstatSync(join(dest, "dist/roam/cli.mjs")).mode & 0o7777).toBe(0o700);
+  expect(lstatSync(join(dest, "node_modules/better-sqlite3/bin/spawn-helper")).mode & 0o7777).toBe(0o700);
+  expect(lstatSync(join(dest, "dist/extension.js")).mode & 0o7777).toBe(0o600);
+  expect(lstatSync(join(staged.packageDir, "dist/roam/cli.mjs")).mode & 0o7777).toBe(0o600);
+  expect(await stageModule.verifyLocalStageTree(site, staged.worker, dest)).toEqual({ ok: true });
+  await stageModule.copyLocalStage(site, staged.worker, dest);
+  const helper = join(dest, "node_modules/better-sqlite3/bin/spawn-helper"); chmodSync(helper, 0o600);
+  await expect(stageModule.copyLocalStage(site, staged.worker, dest)).rejects.toThrow("stage-unverified");
+  expect(lstatSync(helper).mode & 0o7777).toBe(0o600);
+});
+
+it("seals the inactive tree, node and exact tree; never repairs interrupted bytes", async () => {
   const { site, at, prepare } = local(); const staged = await prepare();
   expect(staged.packageDir).not.toContain("/active/");
   expect(staged.depsRoot).toBe(join(staged.packageDir, "node_modules"));
@@ -437,10 +567,7 @@ it("reconciles an interrupted stage from the existing bytes without an install r
   const initial = join(site.runDir, at.run, at.action), manifest = join(initial, "in/tree.json");
   const tree = JSON.parse(readFileSync(manifest, "utf8"));
   Object.assign(tree.platform, { os: process.platform, arch: process.arch, node: process.versions.node, abi: process.versions.modules, nodeSha256: hash(readFileSync(process.execPath)) });
-  if (process.platform !== "darwin") {
-    site.role = "box"; const dest = join(site.root, "roam/deploy/staged", tree.archiveSha256);
-    mkdirSync(dest, { recursive: true, mode: 0o700 }); renameSync(staged.packageDir, join(dest, "package")); staged.packageDir = join(dest, "package");
-  }
+  if (process.platform !== "darwin") site.role = "box";
   const bytes = Buffer.from(canonicalJson(tree)); writeFileSync(manifest, bytes);
   at.action = actionId(run, site.machine, "stage", hash(bytes), 0);
   const dir = join(site.runDir, at.run, at.action); renameSync(initial, dir);

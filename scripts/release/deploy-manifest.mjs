@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { parseBuildId, readEmbeddedBoxPiPin } from '../build-id.mjs';
@@ -147,9 +147,51 @@ export function inspectArchive(bytes) {
     build: `${markers[0][1]}\nSPIDER_BUILD_COMMIT=${commits[0][1]}`, pi, lockSha256: sha256(files.get('npm-shrinkwrap.json')), files, header };
 }
 
-export async function writeDeployManifest(tgz, verifiedAt) {
+// Compare the packed bytes with the same source files whose modes are recorded.
+export function sourceInventory(source, files) {
+  if (!isAbsolute(source) || resolve(source) !== source || realpathSync(source) !== source || !lstatSync(source).isDirectory()) throw new Error('source-invalid');
+  const entries = [];
+  for (const path of [...files.keys()].sort()) {
+    const file = join(source, path), wanted = files.get(path);
+    if (!file.startsWith(source + '/') || realpathSync(file) !== file) throw new Error('source-invalid');
+    const before = lstatSync(file, { bigint: true });
+    if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(wanted.length)) throw new Error('source-invalid');
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (opened.dev !== before.dev || opened.ino !== before.ino) throw new Error('input-changed');
+      const contents = readFileSync(fd), after = fstatSync(fd, { bigint: true }), named = lstatSync(file, { bigint: true });
+      if (!contents.equals(wanted) || before.dev !== after.dev || before.ino !== after.ino || before.mode !== after.mode ||
+          before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
+          after.dev !== named.dev || after.ino !== named.ino || named.nlink !== 1n || realpathSync(file) !== file) throw new Error('input-changed');
+      entries.push({ path, size: contents.length, sha256: sha256(contents), exec: (before.mode & 0o111n) !== 0n });
+    } finally { closeSync(fd); }
+  }
+  return entries;
+}
+
+// The entry list is approval-bound; never infer a missing flag from staged modes.
+export function validateManifestEntries(files, entries) {
+  if (!Array.isArray(entries) || entries.length !== files.size || entries.length > 20000) throw new Error('manifest-invalid');
+  let previous = '';
+  for (const row of entries) {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).sort().join(',') !== 'exec,path,sha256,size' ||
+        typeof row.path !== 'string' || row.path <= previous || !files.has(row.path) || typeof row.exec !== 'boolean' ||
+        !Number.isSafeInteger(row.size) || row.size < 0 || !/^[a-f0-9]{64}$/.test(row.sha256)) throw new Error('manifest-invalid');
+    const content = files.get(row.path);
+    if (content.length !== row.size || sha256(content) !== row.sha256) throw new Error('manifest-mismatch');
+    previous = row.path;
+  }
+}
+
+export function manifestInventorySha256(entries) {
+  if (!Array.isArray(entries)) throw new Error('manifest-invalid');
+  return sha256(Buffer.from(JSON.stringify(entries.map(({ path, size, sha256, exec }) => ({ path, size, sha256, exec })))));
+}
+
+export async function writeDeployManifest(tgz, verifiedAt, sourceRoot) {
   if (!Number.isSafeInteger(verifiedAt) || verifiedAt < 0) throw new Error('invalid-readiness');
-  const { files: _files, header: _header, ...identity } = inspectArchive(readBounded(tgz, MAX_ARCHIVE));
+  const { files, header: _header, ...identity } = inspectArchive(readBounded(tgz, MAX_ARCHIVE));
   const source = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
   const git = args => execFileSync('git', args, { cwd: source, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 }).trim();
   const commit = identity.build.split('\n')[1].slice('SPIDER_BUILD_COMMIT='.length);
@@ -157,7 +199,8 @@ export async function writeDeployManifest(tgz, verifiedAt) {
       git(['show', 'HEAD:packages/db-core/src/schema-version.ts']) !== readFileSync(resolve(source, 'packages/db-core/src/schema-version.ts'), 'utf8').trim()) {
     throw new Error('release-source-mismatch');
   }
-  const bytes = Buffer.from(JSON.stringify({ version: 1, ...identity, readyAt: verifiedAt, schema: SCHEMA_VERSION }));
+  const entries = sourceInventory(sourceRoot ?? source, files);
+  const bytes = Buffer.from(JSON.stringify({ version: 1, ...identity, readyAt: verifiedAt, schema: SCHEMA_VERSION, entries }));
   const handle = await open(`${tgz}.deploy.json`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
   const directory = await open(dirname(tgz), constants.O_RDONLY | constants.O_NOFOLLOW);

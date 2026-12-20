@@ -4,15 +4,18 @@ import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync
 import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, it, onTestFinished } from "vitest";
-import { writeDeployManifest } from "../../../../scripts/release/deploy-manifest.mjs";
+import { inspectArchive, manifestInventorySha256, sourceInventory, writeDeployManifest as writeManifest } from "../../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error The packaging entry is an untyped JavaScript module.
-import { checkPackageFiles, pinnedSource, preparePackedFile, sealAssumingVerifiedPackage } from "../../../../scripts/release/pack-deploy.mjs";
+import { checkPackageFiles, pinnedSource, preparePackedFile, sealAssumingVerifiedPackage as sealPackage } from "../../../../scripts/release/pack-deploy.mjs";
 import { readApproval, readRelease } from "../deploy-release";
 import { recordRelease } from "../release-record";
 import { RELEASE_ENTRIES } from "../release-request";
 import { SCHEMA_VERSION } from "@spider/db-core";
 
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const writeDeployManifest = (tgz: string, time: number, source = join(dirname(tgz), "source/package")) => writeManifest(tgz, time, source);
+const sealAssumingVerifiedPackage = (tgz: string, root: string, time: number, expected: Record<string, unknown> = {}) =>
+  sealPackage(tgz, root, time, { ...expected, sourceRoot: join(root, "source/package") });
 const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
 if (head.status !== 0 || !/^[0-9a-f]{40}$/.test(head.stdout.trim())) throw new Error("Fixture revision unavailable");
 function fixture(options: { builtAt?: string; dirty?: boolean; ready?: string; commit?: string; packageJson?: string; pi?: string } = {}) {
@@ -35,13 +38,14 @@ function fixture(options: { builtAt?: string; dirty?: boolean; ready?: string; c
   const packed = spawnSync("tar", ["--format", "ustar", "-czf", tgz, "-C", join(root, "source"), "package"], { encoding: "utf8", env: { ...process.env, COPYFILE_DISABLE: "1" } });
   expect(packed.status, packed.stderr).toBe(0);
   chmodSync(tgz, 0o600);
-  return { root, tgz };
+  return { root, tgz, pkg };
 }
 function approve(root: string, tgz: string, archiveSha: string) {
   const dir = join(root, "roam", "deploy", "approvals"); mkdirSync(dir, { recursive: true, mode: 0o700 });
   const releases = join(root, "roam", "deploy", "releases"); mkdirSync(releases, { recursive: true, mode: 0o700 });
-  const readyAt = JSON.parse(readFileSync(`${tgz}.deploy.json`, "utf8")).readyAt;
-  try { writeFileSync(join(releases, `${archiveSha}.json`), JSON.stringify({ version: 1, archiveSha256: archiveSha, readyAt }), { mode: 0o600, flag: "wx" }); }
+  const manifest = JSON.parse(readFileSync(`${tgz}.deploy.json`, "utf8")), { readyAt } = manifest;
+  const entriesSha256 = manifestInventorySha256(manifest.entries);
+  try { writeFileSync(join(releases, `${archiveSha}.json`), JSON.stringify({ version: 1, archiveSha256: archiveSha, readyAt, entriesSha256 }), { mode: 0o600, flag: "wx" }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   const platforms = Buffer.from('{"version":1,"platforms":[]}');
   writeFileSync(`${tgz}.deploy.platforms.json`, platforms, { mode: 0o600 });
@@ -55,6 +59,40 @@ async function attempt(tgz: string, root: string): Promise<string> {
   try { await readRelease(tgz, root); return "accepted"; }
   catch (error) { return error instanceof Error ? error.message : "unknown"; }
 }
+
+it("records each packed source file's executable flag in the base manifest", async () => {
+  const { root, tgz, pkg } = fixture();
+  chmodSync(join(pkg, "dist/roam/cli.mjs"), 0o711);
+  chmodSync(join(pkg, "dist/extension.js"), 0o600);
+  const write = writeDeployManifest as (tgz: string, time: number, source: string) => Promise<void>;
+  await write(tgz, 123, pkg);
+  const manifest = JSON.parse(readFileSync(`${tgz}.deploy.json`, "utf8"));
+  const cli = manifest.entries?.find((row: { path: string }) => row.path === "dist/roam/cli.mjs");
+  const extension = manifest.entries?.find((row: { path: string }) => row.path === "dist/extension.js");
+  expect(cli).toEqual({ path: "dist/roam/cli.mjs", size: readFileSync(join(pkg, "dist/roam/cli.mjs")).length,
+    sha256: digest(readFileSync(join(pkg, "dist/roam/cli.mjs"))), exec: true });
+  expect(extension?.exec).toBe(false);
+  approve(root, tgz, digest(readFileSync(tgz)));
+  expect((await readRelease(tgz, root)).archiveSha256).toBe(digest(readFileSync(tgz)));
+});
+
+it("rejects malformed or incomplete mode entries even when the approval is updated", async () => {
+  const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
+  await writeDeployManifest(tgz, 123);
+  const path = `${tgz}.deploy.json`, original = JSON.parse(readFileSync(path, "utf8"));
+  const variants = [
+    (rows: Record<string, unknown>[]) => { delete rows[0].exec; },
+    (rows: Record<string, unknown>[]) => { rows[0].exec = "true"; },
+    (rows: Record<string, unknown>[]) => { rows[0].extra = false; },
+    (rows: Record<string, unknown>[]) => { rows.pop(); },
+    (rows: Record<string, unknown>[]) => { rows[0].sha256 = "f".repeat(64); },
+  ];
+  for (const change of variants) {
+    const manifest = structuredClone(original); change(manifest.entries);
+    writeFileSync(path, JSON.stringify(manifest)); approve(root, tgz, archiveSha);
+    await expect(readRelease(tgz, root)).rejects.toThrow(/^manifest-(invalid|mismatch)$/);
+  }
+});
 
 it("accepts the minimal approval and preserves its pinned scope", async () => {
   const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
@@ -143,6 +181,15 @@ it("reuses first readiness across archive copies before approval", async () => {
   expect((await readRelease(copy, root)).readyAt).toBe(123);
 });
 
+it("does not reuse readiness for different source executable flags on the same archive", async () => {
+  const { root, tgz, pkg } = fixture(), copy = join(root, "copy.tgz");
+  copyFileSync(tgz, copy); chmodSync(copy, 0o600);
+  await sealAssumingVerifiedPackage(tgz, root, 123);
+  chmodSync(join(pkg, "dist/roam/cli.mjs"), 0o700);
+  await expect(sealAssumingVerifiedPackage(copy, root, 456)).rejects.toThrow("readiness-conflict");
+  expect(() => readFileSync(`${copy}.deploy.json`)).toThrow();
+});
+
 it("keeps a sealed sidecar immutable across repeated packaging", async () => {
   const { root, tgz } = fixture();
   await sealAssumingVerifiedPackage(tgz, root, 123);
@@ -168,9 +215,10 @@ it("does not record readiness for a rejected package", async () => {
 });
 
 it("reuses a valid first-readiness record with different JSON formatting", async () => {
-  const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
+  const { root, tgz, pkg } = fixture(), archive = readFileSync(tgz), archiveSha = digest(archive);
   const directory = join(root, "roam", "deploy", "releases"); mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const path = join(directory, `${archiveSha}.json`), record = JSON.stringify({ readyAt: 123, archiveSha256: archiveSha, version: 1 }, null, 2);
+  const entriesSha256 = manifestInventorySha256(sourceInventory(pkg, inspectArchive(archive).files));
+  const path = join(directory, `${archiveSha}.json`), record = JSON.stringify({ readyAt: 123, archiveSha256: archiveSha, entriesSha256, version: 1 }, null, 2);
   writeFileSync(path, record, { mode: 0o600 });
   await sealAssumingVerifiedPackage(tgz, root, 456);
   expect(JSON.parse(readFileSync(`${tgz}.deploy.json`, "utf8")).readyAt).toBe(123);

@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseRoamJson } from "@spider/db-core/roam/codec";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 // The producer is bundled into the deployed entry; Node also runs it from the source tree.
-import { inspectArchive, readBounded, sha256 } from "../../../scripts/release/deploy-manifest.mjs";
+import { inspectArchive, manifestInventorySha256, readBounded, sha256, validateManifestEntries } from "../../../scripts/release/deploy-manifest.mjs";
 import { releaseDigest } from "./ledger-upgrade";
 import { isMachineId } from "./machine-id";
 import { recordParsedRelease } from "./release-record";
@@ -73,7 +73,11 @@ export async function readApproval(root: string, sha: string): Promise<Approval>
     if (error instanceof Error && ["unsafe-input", "unsafe-state-path", "input-changed"].includes(error.message)) throw error;
     throw new Error("approval-invalid");
   }
-  if (!obj(raw) || !keys(raw, ["version", "attempt", "archiveSha256", "manifestSha256", "platformsSha256", "hub", "peers", "controller"]) ||
+  return parseApproval(raw, sha);
+}
+
+export function parseApproval(raw: unknown, sha: string): Approval {
+  if (!digest(sha) || !obj(raw) || !keys(raw, ["version", "attempt", "archiveSha256", "manifestSha256", "platformsSha256", "hub", "peers", "controller"]) ||
       raw.version !== 1 || !isMachineId(raw.attempt) || raw.archiveSha256 !== sha || !digest(raw.manifestSha256) ||
       !digest(raw.platformsSha256) || !isMachineId(raw.hub) || !text(raw.controller) ||
       !Array.isArray(raw.peers) || !raw.peers.every(peer => obj(peer) && keys(peer, ["uuid", "core"]) && isMachineId(peer.uuid) && peer.uuid !== raw.hub && typeof peer.core === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(peer.core)) ||
@@ -95,11 +99,11 @@ export async function readRelease(tgz: string, root: string): Promise<Release> {
 
 async function readApprovedRelease(tgz: string, root: string): Promise<Release> {
   let manifestBytes: Buffer;
-  try { manifestBytes = readBounded(`${tgz}.deploy.json`, 1024 * 1024); }
+  try { manifestBytes = readBounded(`${tgz}.deploy.json`, 4 * 1024 * 1024); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("manifest-missing"); throw error; }
   let manifest: unknown;
   try { manifest = parse(manifestBytes); } catch { throw new Error("manifest-invalid"); }
-  if (!obj(manifest) || !keys(manifest, ["version", "archiveSha256", "releaseSha256", "build", "pi", "lockSha256", "readyAt", "schema"]) ||
+  if (!obj(manifest) || !keys(manifest, ["version", "archiveSha256", "releaseSha256", "build", "pi", "lockSha256", "readyAt", "schema", "entries"]) ||
       manifest.version !== 1 || !digest(manifest.archiveSha256) || !digest(manifest.releaseSha256) || typeof manifest.build !== "string" ||
       !text(manifest.pi) || !digest(manifest.lockSha256) || !integer(manifest.readyAt) || !integer(manifest.schema)) throw new Error("manifest-invalid");
   const archive = readBounded(tgz, 256 * 1024 * 1024);
@@ -107,7 +111,7 @@ async function readApprovedRelease(tgz: string, root: string): Promise<Release> 
   const approval = await readApproval(root, manifest.archiveSha256);
   if (sha256(manifestBytes) !== approval.manifestSha256) throw new Error("manifest-mismatch");
   let platforms: Buffer;
-  try { platforms = readBounded(`${tgz}.deploy.platforms.json`, 1024 * 1024); }
+  try { platforms = readBounded(`${tgz}.deploy.platforms.json`, 4 * 1024 * 1024); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("platforms-missing"); throw error; }
   if (sha256(platforms) !== approval.platformsSha256) throw new Error("platforms-mismatch");
   let first: unknown;
@@ -120,10 +124,11 @@ async function readApprovedRelease(tgz: string, root: string): Promise<Release> 
     if (error instanceof Error && ["unsafe-input", "unsafe-state-path", "input-changed"].includes(error.message)) throw error;
     throw new Error("readiness-invalid");
   }
-  if (!obj(first) || !keys(first, ["version", "archiveSha256", "readyAt"]) || first.version !== 1 ||
-      first.archiveSha256 !== manifest.archiveSha256 || !integer(first.readyAt)) throw new Error("readiness-invalid");
-  if (first.readyAt !== manifest.readyAt) throw new Error("readiness-conflict");
+  if (!obj(first) || !keys(first, ["version", "archiveSha256", "readyAt", "entriesSha256"]) || first.version !== 1 ||
+      first.archiveSha256 !== manifest.archiveSha256 || !integer(first.readyAt) || !digest(first.entriesSha256)) throw new Error("readiness-invalid");
   const parsed = inspectArchive(archive);
+  validateManifestEntries(parsed.files, manifest.entries);
+  if (first.readyAt !== manifest.readyAt || first.entriesSha256 !== manifestInventorySha256(manifest.entries)) throw new Error("readiness-conflict");
   for (const key of ["archiveSha256", "releaseSha256", "build", "pi", "lockSha256"] as const) {
     if (parsed[key] !== manifest[key]) throw new Error("manifest-mismatch");
   }

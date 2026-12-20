@@ -492,6 +492,32 @@ it("projects completed non-moves while retaining moves, pending and invalid omit
 });
 
 
+it("fits 376,000 completed operations and 407,000 actions in the compact journal budget", () => {
+  const f = fixture(), roam = join(f.global.root, "roam"); mkdirSync(roam);
+  const db = openDb(join(roam, "journal.db"));
+  db.exec(`CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT);
+    CREATE TABLE roam_operation_actions(operation_id TEXT, seq INTEGER, action TEXT, result_json TEXT);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<375900)
+    INSERT INTO roam_operations SELECT 'complete-' || i, '{"ok":true}' FROM n;
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<406900)
+    INSERT INTO roam_operation_actions SELECT 'complete-' || ((i-1)%375900+1), i, 'other', '{"ok":true}' FROM n`);
+  const op = db.prepare("INSERT INTO roam_operations VALUES (?, ?)");
+  const action = db.prepare("INSERT INTO roam_operation_actions VALUES (?, 1, 'done', ?)");
+  for (let i = 1; i <= 100; i++) {
+    const id = `v0-00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+    op.run(id, '{"ok":true}'); action.run(id, '{"ok":true}');
+  }
+  db.close();
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 });
+  expect(part.journal?.projection).toMatchObject({ operations: { total: 376000, omittedComplete: 375900 },
+    actions: { total: 407000, omitted: 406900 } });
+  expect(part.journal?.tables.roam_operations?.rows).toHaveLength(100);
+  expect(part.journal?.tables.roam_operation_actions?.rows).toHaveLength(100);
+  expect(Buffer.byteLength(JSON.stringify(part.journal))).toBeLessThan(2 * 1024 * 1024);
+  expect(part.errors.filter(error => error.code.startsWith("journal-") || error.code === "pending-operation")).toEqual([]);
+});
+
+
 it("validates compact summaries and event projections at the bundle boundary", () => {
   const f = fixture(), work = createReplica("worktree", MACHINE), path = work.db.raw.name;
   work.db.close();

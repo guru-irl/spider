@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, onTestFinished, test, vi } from "vitest";
@@ -7,6 +7,7 @@ import { openSqliteRaw } from "@spider/db-core";
 import { deployFakes } from "./deploy-fakes";
 import { assertQuiet, captureRoster, census, readSelection } from "../deploy-roster";
 import * as processEvidence from "../deploy-processes";
+import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 
 const observation = vi.hoisted(() => ({ read: vi.fn<() => Promise<unknown>>() }));
 // Load the real evidence helpers while substituting the OS snapshot at the roster boundary.
@@ -26,12 +27,55 @@ test("owner absence is tied to boot and process birth", async () => {
 test("partial local process observations remain unknown", async () => {
   expect('observeKnownProcesses' in processEvidence).toBe(true);
   const site = deployFakes().site;
-  const saved = [{boot:'boot',home:{owner:{pid:11,birth:'birth'}}}];
+  const saved = [{boot:'boot',home:{sessionId:'session',owner:{pid:11,birth:'birth'}}}];
   const api = processEvidence as unknown as {observeKnownProcesses:(target:typeof site,rows:typeof saved,sources:unknown)=>Promise<unknown>};
   const sources = {identity:async()=>({machineId:site.machine,role:site.role}),boot:async()=> 'boot',uid:()=>123,jobs:async()=>[],probe:async()=>({kind:'absent'}),
-    presence:async()=>[],locks:async()=>[],pending:async()=>[],candidates:async()=>[],inspect:async()=>null,uidOf:async()=>null,terminal:async()=>null,home:async()=>null,holders:async()=>[],activity:async()=>({busy:[],unknown:0,details:[]})};
+    presence:async()=>[],locks:async()=>[],pending:async()=>[],candidates:async()=>[],feed:async()=>0,inspect:async()=>null,uidOf:async()=>null,terminal:async()=>null,home:async()=>null,holders:async()=>[],activity:async()=>({busy:[],unknown:0,details:[]}),detached:async()=>({busy:[],unknown:0,details:[]})};
   expect(await api.observeKnownProcesses(site,saved,sources)).toMatchObject({boot:'boot',uid:123,unknown:1,rows:[],absent:[{pid:11,birth:'birth'}]});
   await expect(api.observeKnownProcesses(site,saved,{...sources,identity:async()=>({machineId:'other',role:site.role})})).rejects.toThrow();
+});
+
+test("live or unverifiable feed writers remain unknown", async () => {
+  const row = {session:'session',pid:42,birth:'birth',generation:'generation'};
+  const ports = {list:async()=>[row],uidOf:async()=>123,probe:async()=>({kind:'live' as const,startIdentity:'birth',pi:true})};
+  expect(await processEvidence.readFeedWriters('/fixture/herdr',123,ports)).toBe(1);
+  expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,list:async()=>[]})).toBe(0);
+  expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,probe:async()=>({kind:'absent' as const})})).toBe(0);
+  expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,probe:async()=>({kind:'live' as const,startIdentity:'reused',pi:true})})).toBe(0);
+  expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,probe:async()=>({kind:'unknown' as const})})).toBe(1);
+  let scans = 0;
+  await expect(processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,list:async()=>++scans === 1 ? [row] : []})).rejects.toThrow();
+  await expect(processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,list:async()=>{throw Error('unreadable');}})).rejects.toThrow();
+});
+
+test("feed records require private single-link files", async () => {
+  const root = mkdtempSync(join(tmpdir(),'roster-feed-'));
+  onTestFinished(() => rmSync(root,{recursive:true,force:true}));
+  const directory = join(root,'feed-writers'), file = join(directory,'session.json');
+  const uid = process.getuid!(), ports = {list:(base:string)=>processEvidence.readFeedWriterRecords(base,uid),uidOf:async()=>uid,probe:async()=>({kind:'live' as const,startIdentity:'birth',pi:true})};
+  expect(await processEvidence.readFeedWriters(root,uid,ports)).toBe(0);
+  mkdirSync(directory,{mode:0o700});
+  writeFileSync(file,JSON.stringify({pid:42,startIdentity:'birth',generation:'generation'}),{mode:0o600});
+  expect(await processEvidence.readFeedWriters(root,uid,ports)).toBe(1);
+  expect(await processEvidence.readFeedWriters(root,uid,{...ports,probe:async()=>({kind:'absent' as const})})).toBe(0);
+  linkSync(file,join(directory,'alias'));
+  await expect(processEvidence.readFeedWriters(root,uid,ports)).rejects.toThrow();
+  unlinkSync(join(directory,'alias')); chmodSync(file,0o644);
+  await expect(processEvidence.readFeedWriters(root,uid,ports)).rejects.toThrow();
+  unlinkSync(file); symlinkSync(join(root,'other'),file);
+  await expect(processEvidence.readFeedWriters(root,uid,ports)).rejects.toThrow();
+});
+
+test("saved owners retain detached activity after their process exits", async () => {
+  const site = deployFakes().site, sessionId = '00000000-0000-4000-8000-000000000001';
+  const saved = [{boot:'boot',home:{sessionId,owner:{pid:11,birth:'birth'}}}];
+  const api = processEvidence as unknown as {observeKnownProcesses:(target:typeof site,rows:typeof saved,sources:unknown)=>Promise<{busy:unknown[];unknown:number}>};
+  const sources = {identity:async()=>({machineId:site.machine,role:site.role}),boot:async()=> 'boot',uid:()=>123,jobs:async()=>[],probe:async()=>({kind:'absent'}),
+    presence:async()=>[],locks:async()=>[],pending:async()=>[],candidates:async()=>[],feed:async()=>0,inspect:async()=>null,uidOf:async()=>null,terminal:async()=>null,home:async()=>null,holders:async()=>[],activity:async()=>({busy:[],unknown:0,details:[]}),
+    detached:async()=>({busy:[{session:sessionId,kind:'write',ageMs:1000}],unknown:0,details:[{session:sessionId,kind:'write',id:'job-1',ageMs:1000}]})};
+  expect(await api.observeKnownProcesses(site,saved,sources)).toMatchObject({unknown:1,busy:[{session:sessionId,kind:'write',ageMs:1000}]});
+  expect(await api.observeKnownProcesses(site,saved,{...sources,detached:async()=>({busy:[],unknown:0,details:[]})})).toMatchObject({unknown:1,busy:[]});
+  expect(await api.observeKnownProcesses(site,saved,{...sources,detached:async()=>{throw Error('unreadable');}})).toMatchObject({unknown:2,busy:[]});
 });
 
 test("home observation distinguishes a managed home from a verified resident", async () => {
@@ -49,13 +93,18 @@ test("home observation distinguishes a managed home from a verified resident", a
   const watch = processEvidence as unknown as {readWatchedPaths:(target:typeof site,rows:readonly unknown[])=>{files:string[];roots:string[]}};
   expect(watch.readWatchedPaths(site,[])).toMatchObject({files:[join(root,'spider.db')],roots:expect.arrayContaining([root,site.agentDir])});
   const catalog = openSqliteRaw(join(root,'spider.db'));
-  catalog.exec('CREATE TABLE roam_store_links(store_key TEXT PRIMARY KEY,file TEXT,storage TEXT,machine_id TEXT,stream_id TEXT,dev TEXT,ino TEXT); CREATE TABLE roam_folder_associations(path TEXT,git_common_dir TEXT)');
+  catalog.exec('CREATE TABLE roam_store_links(store_key TEXT PRIMARY KEY,file TEXT,storage TEXT,machine_id TEXT,stream_id TEXT,dev TEXT,ino TEXT); CREATE TABLE roam_folder_associations(path TEXT,git_common_dir TEXT); CREATE TABLE projects(db_path TEXT)');
   const linked = join(root,'linked','project.db'), folder = join(root,'checkout'), common = join(root,'git-common');
   catalog.prepare('INSERT INTO roam_store_links VALUES(?,?,?,?,?,?,?)').run('worktree:repo:checkout',linked,'private',site.machine,'00000000-0000-4000-8000-000000000002','1','2');
-  catalog.prepare('INSERT INTO roam_folder_associations VALUES(?,?)').run(folder,common); catalog.close();
+  catalog.prepare('INSERT INTO roam_folder_associations VALUES(?,?)').run(folder,common);
+  catalog.prepare('INSERT INTO projects VALUES(?)').run(join(folder,'.spider','project.db')); catalog.close();
   const digest = () => createHash('sha256').update(readFileSync(join(root,'spider.db'))).digest('hex');
   const original = digest();
   expect(watch.readWatchedPaths(site,[])).toMatchObject({files:expect.arrayContaining([linked,join(folder,'.spider','project.db'),join(common,'spider','repo.db')]),roots:expect.arrayContaining([folder])});
+  expect(processEvidence.readScratchRoots(site)).toEqual([
+    join(root,'roam','state','d18d484be183932b23dbdcb11c9b038113231b3ffce028a8dd01b610d09e034a','agent-tmp'),
+    join(root,'scratch'), join(folder,'.spider','scratch'),
+  ].sort());
   expect(await api.readObservedHome(site,record)).toMatchObject({sessionId,machine:site.machine,epoch:null,owner:{pid:11,birth:'birth'},role:'ordinary'});
   const hub = {...site,role:'hub' as const};
   expect(await api.readObservedHome(hub,record)).toMatchObject({sessionId,machine:site.machine,epoch:null,owner:{pid:11,birth:'birth'},role:'ordinary'});
@@ -152,6 +201,8 @@ test("database holder evidence includes sidecars and holds on drift", async () =
   const changed = {...ports,scan:async()=>++calls === 1 ? rows : []};
   await expect(api.readDatabaseHolders(123,['/fixture/state/project.db'],[],changed)).rejects.toThrow();
   await expect(api.readDatabaseHolders(123,['/fixture/state/project.db'],[],{...ports,probe:async()=>({kind:'unknown'})})).rejects.toThrow();
+  expect(await api.readDatabaseHolders(123,['/fixture/state/project.db'],[],{...ports,scan:async()=>[]})).toEqual([]);
+  await expect(api.readDatabaseHolders(123,['/fixture/state/project.db'],[],{...ports,scan:async()=>[{pid:21,path:'/fixture/state/project.db-wal (deleted)'}]})).rejects.toThrow();
 });
 
 test("detached background work is reported by job ID and age", async () => {
@@ -160,6 +211,43 @@ test("detached background work is reported by job ID and age", async () => {
   const ports = {now:()=>10000,scan:async()=>({blockers:[{id:'job-1'}],complete:true}),mtime:async()=>9000};
   expect(await api.readScratchActivity('session','/fixture/scratch',ports)).toMatchObject({busy:[{session:'session',kind:'write',ageMs:1000}],unknown:0,details:[{session:'session',kind:'write',id:'job-1',ageMs:1000}]});
   expect(await api.readScratchActivity('session','/fixture/scratch',{...ports,scan:async()=>({blockers:[],complete:false})})).toMatchObject({unknown:1});
+});
+
+test("project and private scratch activity contributes to the inventory", async () => {
+  const roots = ['/fixture/global/scratch','/fixture/project/.spider/scratch','/fixture/private/agent-tmp'];
+  const ports = {now:()=>10000,scan:async(_id:string,path:string)=>({blockers:path === roots[2] ? [{id:'private-job'}] : [],complete:true}),mtime:async()=>9000};
+  for (const activeRoot of roots) {
+    const active = {...ports,scan:async(_id:string,path:string)=>({blockers:path === activeRoot ? [{id:'private-job'}] : [],complete:true})};
+    expect(await processEvidence.readScratchActivities('session',roots,active)).toEqual({
+      busy:[{session:'session',kind:'write',ageMs:1000}],unknown:0,details:[{session:'session',kind:'write',id:'private-job',ageMs:1000}],
+    });
+  }
+  expect(await processEvidence.readScratchActivities('session',roots,{...ports,scan:async()=>({blockers:[],complete:true})})).toEqual({busy:[],unknown:0,details:[]});
+  expect((await processEvidence.readScratchActivities('session',roots,{...ports,scan:async(_id,path)=>{if (path === roots[1]) throw Error('unreadable'); return {blockers:[],complete:true};}})).unknown).toBe(1);
+});
+
+test("active runs in a private snapshot prevent a quiet inventory", async () => {
+  const dir = mkdtempSync(join(tmpdir(),'roster-runs-'));
+  onTestFinished(() => rmSync(dir,{recursive:true,force:true}));
+  const file = join(dir,'project.db'), db = openSqliteRaw(file);
+  db.exec('CREATE TABLE runs (id TEXT,session_id TEXT,status TEXT,started_at INTEGER,pid INTEGER,pid_start_time TEXT)');
+  db.prepare('INSERT INTO runs VALUES (?,?,?,?,?,?)').run('run-1','session','running',9000,null,null); db.close();
+  const digest = () => createHash('sha256').update(readFileSync(file)).digest('hex');
+  const before = digest(), ports = {now:()=>10000,open:openDiagnosticSnapshot,probe:async()=>({kind:'absent' as const})};
+  expect(await processEvidence.readRunActivity('session',[file],ports)).toEqual({busy:[{session:'session',kind:'write',ageMs:1000}],unknown:0,details:[{session:'session',kind:'write',id:'run-1',ageMs:1000}]});
+  expect(digest()).toBe(before);
+  const writer = openSqliteRaw(file); writer.prepare('UPDATE runs SET status=?,started_at=?').run('queued',null); writer.close();
+  expect(await processEvidence.readRunActivity('session',[file],ports)).toEqual({busy:[],unknown:1,details:[]});
+  const unfamiliar = openSqliteRaw(file); unfamiliar.prepare('UPDATE runs SET status=?').run('unfamiliar'); unfamiliar.close();
+  expect(await processEvidence.readRunActivity('session',[file],ports)).toEqual({busy:[],unknown:1,details:[]});
+  const completed = openSqliteRaw(file); completed.prepare('UPDATE runs SET status=?').run('done'); completed.close();
+  expect(await processEvidence.readRunActivity('session',[file],ports)).toEqual({busy:[],unknown:0,details:[]});
+  const surviving = openSqliteRaw(file); surviving.prepare('UPDATE runs SET pid=?,pid_start_time=?').run(42,'birth'); surviving.close();
+  expect((await processEvidence.readRunActivity('session',[file],{...ports,probe:async()=>({kind:'live' as const,startIdentity:'birth',pi:true})})).unknown).toBe(1);
+  expect((await processEvidence.readRunActivity('session',[file],{...ports,probe:async()=>({kind:'live' as const,startIdentity:'replacement',pi:true})})).unknown).toBe(0);
+  expect((await processEvidence.readRunActivity('session',[file],{...ports,probe:async()=>({kind:'unknown' as const})})).unknown).toBe(1);
+  expect((await processEvidence.readRunActivity('session',[file],ports)).unknown).toBe(0);
+  expect((await processEvidence.readRunActivity('session',[file],{...ports,open:()=>{throw Error('unreadable');}})).unknown).toBe(1);
 });
 
 test("descendant work is identified by birth and reported with age", async () => {
@@ -261,12 +349,15 @@ test("shell PID is not the Pi owner", async () => {
   }]};
   const api = processEvidence as unknown as {observeKnownProcesses:(target:typeof site,rows:readonly unknown[],sources:unknown)=>Promise<{rows:unknown[];unknown:number;busy:unknown[];details:unknown[]}>};
   const sources = {identity:async()=>({machineId:site.machine,role:site.role}),boot:async()=> 'boot',uid:()=>process.getuid!(),jobs:async()=>[],
-    presence:async()=>[snapshot.rows[0].presence],locks:async()=>[{sessionId,identity:{pid:11,startIdentity:'pi-birth'},bootId:'boot'}],pending:async()=>[],candidates:async()=>[],
+    presence:async()=>[snapshot.rows[0].presence],locks:async()=>[{sessionId,identity:{pid:11,startIdentity:'pi-birth'},bootId:'boot'}],pending:async()=>[],candidates:async()=>[],feed:async()=>0,
     inspect:async()=>snapshot.rows[0].lock,probe:async()=>({kind:'live',startIdentity:'pi-birth',pi:true}),uidOf:async()=>process.getuid!(),executable:async()=>'/fixture/node',
     terminal:async()=>snapshot.rows[0].terminal,home:async()=>home,holders:async()=>[],activity:async()=>({busy:[],unknown:0,details:[]})};
   const joined = await api.observeKnownProcesses(site,[],sources);
   expect(joined.rows).toMatchObject([{presence:{sessionId},process:{pid:11,birth:'pi-birth',executable:'/fixture/node'},lock:{bootId:'boot'},home:{sessionId}}]);
   expect(joined.unknown).toBe(1); // Other writer sources are still unproved.
+  const feedPorts = {list:async()=>[{session:sessionId,pid:11,birth:'pi-birth',generation:'generation'}],uidOf:async()=>process.getuid!(),probe:async()=>({kind:'live' as const,startIdentity:'pi-birth',pi:true})};
+  const feedJoin = await api.observeKnownProcesses(site,[],{...sources,feed:(root:string,uid:number)=>processEvidence.readFeedWriters(root,uid,feedPorts)});
+  expect(feedJoin.unknown).toBe(2);
   const pendingJoin = await api.observeKnownProcesses(site,[],{...sources,pending:async()=>[{sessionId,operationId:'launch'}]});
   expect(pendingJoin.unknown).toBe(2);
   const holderJoin = await api.observeKnownProcesses(site,[],{...sources,holders:async()=>[{pid:99,birth:'holder-birth',path:'/fixture/project.db-wal'}]});
@@ -277,6 +368,8 @@ test("shell PID is not the Pi owner", async () => {
   expect(detached.unknown).toBe(2);
   const surviving = await api.observeKnownProcesses(site,[],{...sources,presence:async()=>[],locks:async()=>[],candidates:async()=>[{pid:97,birth:'broker-birth',uid:process.getuid!(),kind:'broker'}]});
   expect(surviving.unknown).toBe(2);
+  const unrelatedBroker = await api.observeKnownProcesses(site,[],{...sources,candidates:async()=>[{pid:97,birth:'broker-birth',uid:process.getuid!(),kind:'broker'}]});
+  expect(unrelatedBroker.unknown).toBe(2);
   const childSources = {...sources,activity:async()=>({busy:[{session:sessionId,kind:'child',ageMs:123}],unknown:0,details:[{session:sessionId,pid:12,birth:'child-birth',kind:'child',ageMs:123}]})};
   const childJoin = await api.observeKnownProcesses(site,[],childSources);
   expect(childJoin.busy).toEqual([{session:sessionId,kind:'child',ageMs:123}]);
@@ -313,6 +406,33 @@ test("shell PID is not the Pi owner", async () => {
   const nextAction = 'b'.repeat(64);
   mkdirSync(join(site.runDir,run,nextAction,"act"),{recursive:true,mode:0o700});
   const wrongFrom = {run,action:nextAction,slot:"act"};
+  const roots = ['/fixture/project/.spider/scratch','/fixture/private/agent-tmp'];
+  const scan = {now:()=>10000,scan:async(_id:string,path:string)=>({blockers:path === roots[1] ? [{id:'private-job'}] : [],complete:true}),mtime:async()=>9000};
+  const withScratch = await api.observeKnownProcesses(site,[],{...sources,activity:async()=>processEvidence.readScratchActivities(sessionId,roots,scan)});
+  observation.read.mockResolvedValue(withScratch);
+  const scratchCensus = await census(site,roster,from,wrongFrom);
+  expect(scratchCensus.unknown).toBe(1);
+  expect(scratchCensus.busy).toEqual([{session:sessionId,kind:'write',ageMs:1000}]);
+  const withoutScratch = await api.observeKnownProcesses(site,[],{...sources,activity:async()=>processEvidence.readScratchActivities(sessionId,roots,{...scan,scan:async()=>({blockers:[],complete:true})})});
+  observation.read.mockResolvedValue(withoutScratch);
+  const cleanScratch = await census(site,roster,from,wrongFrom);
+  expect(cleanScratch.unknown).toBe(1);
+  expect(cleanScratch.busy).toEqual([]);
+  const runFile = join(dir,'runs.db'), runDb = openSqliteRaw(runFile);
+  runDb.exec('CREATE TABLE runs (id TEXT,session_id TEXT,status TEXT,started_at INTEGER)');
+  runDb.prepare('INSERT INTO runs VALUES (?,?,?,?)').run('run-1',sessionId,'running',9000); runDb.close();
+  const runPorts = {now:()=>10000,open:openDiagnosticSnapshot,probe:async()=>({kind:'absent' as const})};
+  const runSources = {...sources,activity:async()=>processEvidence.readRunActivity(sessionId,[runFile],runPorts)};
+  observation.read.mockResolvedValue(await api.observeKnownProcesses(site,[],runSources));
+  const runCensus = await census(site,roster,from,wrongFrom);
+  expect(runCensus.unknown).toBe(1);
+  expect(runCensus.busy).toEqual([{session:sessionId,kind:'write',ageMs:1000}]);
+  const completedRun = openSqliteRaw(runFile); completedRun.prepare('UPDATE runs SET status=?').run('done'); completedRun.close();
+  observation.read.mockResolvedValue(await api.observeKnownProcesses(site,[],runSources));
+  const noRunCensus = await census(site,roster,from,wrongFrom);
+  expect(noRunCensus.unknown).toBe(1);
+  expect(noRunCensus.busy).toEqual([]);
+  observation.read.mockResolvedValue(snapshot);
   await expect(captureRoster(site,external,wrongFrom,rosterAt,null)).rejects.toThrow();
   expect((await census(site,roster,{...from,writers:wrongFrom},wrongFrom)).unknown).toBe(1);
   snapshot.unknown = 1;
@@ -393,7 +513,15 @@ test("shell PID is not the Pi owner", async () => {
   expect(otherBusy.unknown).toBe(0);
   expect(JSON.parse(readFileSync(join(site.runDir,run,nextAction,"act",otherBusy.writers.name),'utf8')).final).toEqual([]);
   snapshot.rows = []; snapshot.busy = []; snapshot.details = []; row.terminal.members = [];
-  appendFileSync(file,JSON.stringify({type:'message',id:'drained',parentId:'b',timestamp:'2026-01-01T00:00:03.000Z',message:{role:'assistant',content:[]}})+'\n');
+  appendFileSync(file,JSON.stringify({type:'message',id:'drained',parentId:'b',timestamp:'2026-01-01T00:00:03.000Z',message:{role:'assistant',provider:'physical',model:'other',stopReason:'stop',content:[]}})+'\n');
+  const detachedSources = {...sources,presence:async()=>[],locks:async()=>[],probe:async()=>({kind:'absent'}),
+    detached:async()=>processEvidence.readScratchActivities(sessionId,roots,scan)};
+  observation.read.mockResolvedValue(await api.observeKnownProcesses(site,roster.sessions,detachedSources));
+  const detachedCensus = await census(site,roster,from,wrongFrom);
+  expect(detachedCensus.unknown).toBe(1);
+  expect(detachedCensus.busy).toEqual([{session:sessionId,kind:'write',ageMs:1000}]);
+  expect(JSON.parse(readFileSync(join(output,detachedCensus.writers.name),'utf8')).final).toEqual([]);
+  observation.read.mockResolvedValue(snapshot);
   snapshot.busy.push({session:sessionId,kind:'child',ageMs:123});
   snapshot.details.push({session:sessionId,pid:12,birth:'child-birth',kind:'child',ageMs:123});
   const stoppedBusy = await census(site,roster,from,{run,action:nextAction,slot:"act"});

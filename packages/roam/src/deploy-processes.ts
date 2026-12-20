@@ -1,11 +1,13 @@
 import type { PresenceRecord } from "@spider/herdr/sessions/presence";
+import type { Db } from "@spider/db-core";
 import type { CoreIdentity, TerminalIdentity } from "@spider/herdr/contracts";
-import { createTerminalRegistry, type TerminalAssociation } from "@spider/herdr/sessions/registry";
+import { createTerminalRegistry, jsonFiles, readPrivateJson, type TerminalAssociation } from "@spider/herdr/sessions/registry";
 import { invokeCli, observeCoreIdentity } from "@spider/herdr/client/hc";
 import { localProcessTree, type SessionProcessTree } from "./relocate/local-process";
 import { localBootId, inspectIdLock, listIdLockOwners, listPendingIdLocks, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
 import { createProcessPresence } from "@spider/herdr/sessions/presence";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, readlink, realpath, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
@@ -126,8 +128,10 @@ export async function readDatabaseHolders(uid:number,files:readonly string[],roo
     const found = new Map<string,{pid:number;path:string}>();
     for (const row of rows) {
       if (!Number.isSafeInteger(row.pid) || row.pid <= 0 || typeof row.path !== "string") throw Error("holder-row-invalid");
-      const path = row.path.replace(/ \(deleted\)$/,"");
+      const deleted = row.path.endsWith(" (deleted)");
+      const path = deleted ? row.path.slice(0,-10) : row.path;
       if (!isAbsolute(path) || !(watched.has(path) || /\.db(?:-wal|-shm)?$/.test(path) && roots.some(root => inside(root,path)))) continue;
+      if (deleted) throw Error("holder-deleted");
       found.set(JSON.stringify([row.pid,path]),{pid:row.pid,path});
     }
     return [...found.values()].sort((a,b) => a.pid-b.pid || a.path.localeCompare(b.path));
@@ -179,6 +183,48 @@ export async function readScratchActivity(session:string,scratch:string,ports:Sc
     }
     return {busy,unknown,details};
   } catch { return {busy,unknown:unknown+1,details}; }
+}
+export async function readScratchActivities(session:string,roots:readonly string[],ports:ScratchSources):Promise<Awaited<ReturnType<typeof readScratchActivity>>> {
+  const result:Awaited<ReturnType<typeof readScratchActivity>> = {busy:[],unknown:0,details:[]};
+  for (const root of new Set(roots)) {
+    const activity = await readScratchActivity(session,root,ports);
+    result.busy.push(...activity.busy); result.unknown += activity.unknown; result.details.push(...activity.details);
+  }
+  return result;
+}
+export async function readRunActivity(session:string,files:readonly string[],ports:{now():number;open(file:string):Db|undefined;probe:OwnerProbe}):Promise<Awaited<ReturnType<typeof readScratchActivity>>> {
+  const result:Awaited<ReturnType<typeof readScratchActivity>> = {busy:[],unknown:0,details:[]}, now = ports.now();
+  if (!Number.isSafeInteger(now) || now < 0) return {...result,unknown:1};
+  for (const file of new Set(files)) {
+    try {
+      if (!isAbsolute(file) || resolve(file) !== file) throw Error("run-path-invalid");
+      const db = ports.open(file);
+      if (!db) throw Error("run-store-unavailable");
+      try {
+        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get()) continue;
+        const columns = new Set((db.prepare("PRAGMA table_info(runs)").all() as {name:string}[]).map(column => column.name));
+        const pid = columns.has("pid") ? "pid" : "NULL", birth = columns.has("pid_start_time") ? "pid_start_time" : "NULL";
+        const rows = db.prepare(`SELECT id,status,started_at,${pid} AS pid,${birth} AS birth FROM runs WHERE session_id=? LIMIT 10001`).all(session) as {id:unknown;status:unknown;started_at:unknown;pid:unknown;birth:unknown}[];
+        if (rows.length > 10000) { result.unknown++; continue; }
+        for (const row of rows) {
+          if (typeof row.status === "string" && ["done","failed","cancelled"].includes(row.status)) {
+            if (row.pid == null) continue;
+            if (typeof row.pid !== "number" || !Number.isSafeInteger(row.pid) || row.pid <= 0) { result.unknown++; continue; }
+            try {
+              const before = await ports.probe(row.pid), after = await ports.probe(row.pid);
+              if (before.kind === "absent" && after.kind === "absent") continue;
+              if (before.kind === "live" && after.kind === "live" && before.startIdentity === after.startIdentity && typeof row.birth === "string" && row.birth && before.startIdentity !== row.birth) continue;
+            } catch { /* Unknown process evidence is a hold. */ }
+            result.unknown++; continue;
+          }
+          if (typeof row.status !== "string" || !["queued","running","paused","waiting"].includes(row.status) || typeof row.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(row.id) || !Number.isSafeInteger(row.started_at) || (row.started_at as number) < 0 || (row.started_at as number) > now) { result.unknown++; continue; }
+          const ageMs = now-(row.started_at as number);
+          result.busy.push({session,kind:"write",ageMs}); result.details.push({session,kind:"write",id:row.id,ageMs});
+        }
+      } finally { db.close(); }
+    } catch { result.unknown++; }
+  }
+  return result;
 }
 type ActivityProbe = (pid:number)=>Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean;startedAt?:number}>;
 export type ActivityDetail = {session:string;pid:number;birth:string;kind:"child";ageMs:number}|{session:string;id:string;kind:"write";ageMs:number};
@@ -237,6 +283,39 @@ export async function readObservedTerminal(site:Site, record:PresenceRecord, por
   if (matching.length !== 1 || !isDeepStrictEqual(mapping,matching[0]) || last.address !== terminal.address || last.state !== "live" || last.pid !== pid || last.created_ms !== createdAt || last.identity !== identity) return null;
   return {id:terminal.terminalId,address:terminal.address,core:terminal.coreId,createdAt,pid,birth:shell.startIdentity,cwd,members};
 }
+export function readScratchRoots(site:Site):string[] {
+  const roots = new Set<string>();
+  const add = (path:unknown) => {
+    if (typeof path !== "string" || !isAbsolute(path) || resolve(path) !== path) throw Error("scratch-path-invalid");
+    roots.add(path);
+  };
+  add(join(site.root,"scratch"));
+  const db = openDiagnosticSnapshot(join(site.root,"spider.db"));
+  if (!db) throw Error("scratch-catalog-unavailable");
+  try {
+    for (const link of listStoreLinks(db)) {
+      const verified = readStoreLink(db,link.key);
+      if (!verified || !isAbsolute(verified.file) || resolve(verified.file) !== verified.file) throw Error("scratch-path-invalid");
+      if (!verified.key.startsWith("worktree:")) continue;
+      if (verified.storage === "private") {
+        const key = createHash("sha256").update(verified.key).digest("hex");
+        add(join(site.root,"roam","state",key,"agent-tmp"));
+      } else add(join(dirname(verified.file),"scratch"));
+    }
+    const has = (table:string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+    if (has("projects")) for (const row of db.prepare("SELECT db_path FROM projects").all() as {db_path:unknown}[]) {
+      if (typeof row.db_path !== "string" || !isAbsolute(row.db_path) || resolve(row.db_path) !== row.db_path) throw Error("scratch-path-invalid");
+      add(join(dirname(row.db_path),"scratch"));
+    }
+    for (const table of ["roam_folder_associations","roam_workspace_maps"]) if (has(table)) {
+      for (const row of db.prepare(`SELECT path FROM ${table}`).all() as {path:unknown}[]) {
+        if (typeof row.path !== "string" || !isAbsolute(row.path) || resolve(row.path) !== row.path) throw Error("scratch-path-invalid");
+        add(join(row.path,".spider","scratch"));
+      }
+    }
+    return [...roots].sort();
+  } finally { db.close(); }
+}
 export function readWatchedPaths(site:Site,rows:readonly RosterProcess[]):{files:string[];roots:string[]} {
   const files = new Set<string>([join(site.root,"spider.db")]), roots = new Set<string>([site.root,site.agentDir]);
   const addRoot = (value:unknown) => {
@@ -253,6 +332,10 @@ export function readWatchedPaths(site:Site,rows:readonly RosterProcess[]):{files
       files.add(verified.file);
     }
     const has = (table:string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+    if (has("projects")) for (const row of db.prepare("SELECT db_path FROM projects").all() as {db_path:unknown}[]) {
+      if (typeof row.db_path !== "string" || !isAbsolute(row.db_path) || resolve(row.db_path) !== row.db_path) throw Error("holder-path-invalid");
+      files.add(row.db_path);
+    }
     if (has("roam_folder_associations")) for (const row of db.prepare("SELECT path,git_common_dir FROM roam_folder_associations").all() as {path:unknown;git_common_dir:unknown}[]) {
       addRoot(row.path);
       if (row.git_common_dir !== null) {
@@ -276,11 +359,51 @@ export async function readObservedHome(site:Site, record:PresenceRecord):Promise
   } finally { db.close(); }
 }
 type OwnerProbe = (pid:number)=>Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean}>;
+export type FeedWriterSources = {list(root:string):Promise<readonly {session:string;pid:number;birth:string;generation:string}[]>;probe:OwnerProbe;uidOf(pid:number):Promise<number|null>};
+export async function readFeedWriterRecords(root:string,uid:number):Promise<Awaited<ReturnType<FeedWriterSources["list"]>>> {
+  const files = await jsonFiles(join(root,"feed-writers"));
+  const rows = [];
+  for (const file of files) {
+    const session = basename(file,".json");
+    const value = await readPrivateJson(file,async handle => {
+      const info = await handle.stat();
+      if (info.nlink !== 1 || info.uid !== uid || (info.mode & 0o7777) !== 0o600) throw Error("feed-writer-invalid");
+    },4096) as {pid?:unknown;startIdentity?:unknown;generation?:unknown}|null;
+    if (!value || typeof value.pid !== "number" || typeof value.startIdentity !== "string" || typeof value.generation !== "string") throw Error("feed-writer-invalid");
+    rows.push({session,pid:value.pid,birth:value.startIdentity,generation:value.generation});
+  }
+  return rows;
+}
+export async function readFeedWriters(root:string,uid:number,ports:FeedWriterSources):Promise<number> {
+  if (!isAbsolute(root) || resolve(root) !== root || !Number.isSafeInteger(uid) || uid < 0) throw Error("feed-path-invalid");
+  const list = async () => {
+    const rows = [...await ports.list(root)].sort((a,b) => a.session.localeCompare(b.session));
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (!/^[A-Za-z0-9_-]{1,160}$/.test(row.session) || seen.has(row.session) || !Number.isSafeInteger(row.pid) || row.pid <= 0 || !row.birth || !row.generation) throw Error("feed-writer-invalid");
+      seen.add(row.session);
+    }
+    return rows;
+  };
+  const first = await list();
+  let unknown = 0;
+  for (const row of first) {
+    try {
+      const before = await ports.probe(row.pid), after = await ports.probe(row.pid);
+      if (before.kind === "absent" && after.kind === "absent") continue;
+      if (before.kind !== "live" || after.kind !== "live" || before.startIdentity !== after.startIdentity || await ports.uidOf(row.pid) !== uid) { unknown++; continue; }
+      if (before.startIdentity === row.birth) unknown++;
+    } catch { unknown++; }
+  }
+  if (!isDeepStrictEqual(first,await list())) throw Error("feed-writer-drift");
+  return unknown;
+}
 type LockOwner = {sessionId:string;identity:{pid:number;startIdentity:string};bootId:string};
 export type KnownProcessSources = {identity(root:string):{machineId:string;role:string}|Promise<{machineId:string;role:string}>;boot():Promise<string>;uid():number|undefined;jobs(root:string):Promise<Job[]>;probe:OwnerProbe;
-  presence(root:string):Promise<PresenceRecord[]>;locks(root:string):Promise<LockOwner[]>;pending(root:string):Promise<{sessionId:string;operationId:string}[]>;candidates(uid:number):Promise<ProcessCandidate[]>;inspect(root:string,id:string):Promise<IdLockObservation|null>;uidOf(pid:number):Promise<number|null>;executable(pid:number):Promise<string|null>;
+  presence(root:string):Promise<PresenceRecord[]>;locks(root:string):Promise<LockOwner[]>;pending(root:string):Promise<{sessionId:string;operationId:string}[]>;candidates(uid:number):Promise<ProcessCandidate[]>;feed(root:string,uid:number):Promise<number>;inspect(root:string,id:string):Promise<IdLockObservation|null>;uidOf(pid:number):Promise<number|null>;executable(pid:number):Promise<string|null>;
   terminal(site:Site,record:PresenceRecord):Promise<RosterProcess["terminal"]>;home(site:Site,record:PresenceRecord):Promise<Home|null>;
-  activity(record:PresenceRecord):Promise<{busy:{session:string;kind:"child"|"write";ageMs:number}[];unknown:number;details:ActivityDetail[]}>;holders(site:Site,rows:readonly RosterProcess[]):Promise<DatabaseHolder[]>};
+  activity(record:PresenceRecord):Promise<{busy:{session:string;kind:"child"|"write";ageMs:number}[];unknown:number;details:ActivityDetail[]}>;
+  detached(session:Session):Promise<{busy:{session:string;kind:"child"|"write";ageMs:number}[];unknown:number;details:ActivityDetail[]}>;holders(site:Site,rows:readonly RosterProcess[]):Promise<DatabaseHolder[]>};
 function sameOwnerPresence(before:PresenceRecord, after:PresenceRecord):boolean {
   const {turn:a,...first} = before, {turn:b,...second} = after;
   return isDeepStrictEqual(first,second) && (a === undefined && b === undefined || !!a && !!b && a.active === b.active && a.seq === b.seq && a.since === b.since);
@@ -290,9 +413,10 @@ export async function observeKnownProcesses(site:Site, saved:readonly Session[],
   const uid = sources.uid();
   if (identity.machineId !== site.machine || identity.role !== site.role || !boot || uid === undefined || !Number.isSafeInteger(uid) || uid < 0) throw Error("unavailable");
   const root = join(site.root,"herdr");
-  const [absent,records,locks,pending,candidates] = await Promise.all([ownerAbsences(saved,boot,sources.probe),sources.presence(root),sources.locks(root),sources.pending(site.root),sources.candidates(uid)]);
+  const [absent,records,locks,pending,candidates,feed] = await Promise.all([ownerAbsences(saved,boot,sources.probe),sources.presence(root),sources.locks(root),sources.pending(site.root),sources.candidates(uid),sources.feed(root,uid)]);
+  if (!Number.isSafeInteger(feed) || feed < 0) throw Error("feed-unavailable");
   const rows:RosterProcess[] = [], busy:ProcessSnapshot["busy"][number][] = [], details:ActivityDetail[] = [], seenSessions = new Set<string>(), seenPids = new Set<number>();
-  let unknown = 1 + new Set(pending.map(item => JSON.stringify([item.sessionId,item.operationId]))).size; // Independent writers are not yet fully inventoried.
+  let unknown = 1 + feed + new Set(pending.map(item => JSON.stringify([item.sessionId,item.operationId]))).size; // Independent writers are not yet fully inventoried.
   for (const presence of records) {
     let state:Awaited<ReturnType<OwnerProbe>>;
     try { state = await sources.probe(presence.pid); } catch { unknown++; continue; }
@@ -313,6 +437,15 @@ export async function observeKnownProcesses(site:Site, saved:readonly Session[],
       rows.push({presence:matching[0],lock,process:{kind:"live",pid:presence.pid,birth:presence.startIdentity,uid,pi:true,executable},terminal,home});
     } catch { unknown++; }
   }
+  for (const session of saved) {
+    const owner = session.home.owner;
+    if (!owner || rows.some(row => row.presence.sessionId === session.home.sessionId) || !absent.some(item => item.pid === owner.pid && item.birth === owner.birth)) continue;
+    try {
+      const activity = await sources.detached(session);
+      if (!Number.isSafeInteger(activity.unknown) || activity.unknown < 0) throw Error("activity-unavailable");
+      unknown += activity.unknown; busy.push(...activity.busy); details.push(...activity.details);
+    } catch { unknown++; }
+  }
   for (const lock of locks) if (!records.some(record => record.sessionId === lock.sessionId && record.pid === lock.identity.pid && record.startIdentity === lock.identity.startIdentity)) {
     try {
       const state = await sources.probe(lock.identity.pid);
@@ -329,7 +462,8 @@ export async function observeKnownProcesses(site:Site, saved:readonly Session[],
       if (!details.some(detail => detail.kind === "child" && detail.pid === candidate.pid && detail.birth === candidate.birth)) unknown++;
       auxiliaries.push(candidate);
     } else if (candidate.kind === "broker") {
-      if (!rows.length) unknown++;
+      // A live Pi does not establish that it owns this broker.
+      unknown++;
       auxiliaries.push(candidate);
     } else unknown++;
   }
@@ -400,25 +534,34 @@ async function localTerminal(site:Site, record:PresenceRecord):Promise<RosterPro
     probe:probeLocalProcess,uidOf:localUid,cwd:localCwd,tree:(pid,target) => localProcessTree(pid,{verifyAncestry:true,targetPid:target}),
   });
 }
+async function localRecordedActivity(site:Site,session:string) {
+  const [scratch,runs] = await Promise.all([
+    readScratchActivities(session,readScratchRoots(site),{now:Date.now,
+      scan:(id,path) => scanBackgroundScratch(id as RoamSessionId,path,{strict:true}),
+      async mtime(file) { try { const stat = await lstat(file); return stat.isFile() && !stat.isSymbolicLink() && (!process.getuid || stat.uid === process.getuid()) ? stat.mtimeMs : null; } catch { return null; } },
+    }),
+    readRunActivity(session,readWatchedPaths(site,[]).files,{now:Date.now,open:openDiagnosticSnapshot,probe:probeLocalProcess}),
+  ]);
+  return {busy:[...scratch.busy,...runs.busy],unknown:scratch.unknown+runs.unknown,details:[...scratch.details,...runs.details]};
+}
 export async function observeProcesses(site:Site, saved:readonly Session[] = []):Promise<ProcessSnapshot> {
   return observeKnownProcesses(site,saved,{identity:readLocalIdentity,boot:localBootId,uid:() => process.getuid?.(),jobs:observeJobs,probe:probeLocalProcess,
     presence:root => createProcessPresence(root).list(),locks:listIdLockOwners,inspect:inspectIdLock,uidOf:localUid,executable:localExecutable,terminal:localTerminal,home:readObservedHome,
+    feed:(root,uid) => readFeedWriters(root,uid,{probe:probeLocalProcess,uidOf:localUid,list:base => readFeedWriterRecords(base,uid)}),
     async pending(root) { const [locks,reservations] = await Promise.all([listPendingIdLocks(join(root,"herdr")),inspectIntentReservations(root)]); return [...locks,...reservations]; },
     candidates:uid => readRelevantProcesses(uid,{probe:probeLocalProcess,uidOf:localUid,async table(owner) {
       const {stdout} = await execute("/bin/ps",["-ww","-U",String(owner),"-o","pid=,comm=,args="],{encoding:"utf8",timeout:5000,maxBuffer:8*1024*1024,env:{PATH:"/usr/bin:/bin",LC_ALL:"C"}});
       return stdout;
     }}),
     holders:localHolders,
+    detached:session => localRecordedActivity(site,session.home.sessionId),
     async activity(record) {
       const session = record.sessionId!;
-      const [tree,scratch] = await Promise.all([
+      const [tree,recorded] = await Promise.all([
         readTreeActivity(session,{pid:record.pid,birth:record.startIdentity},{uid:() => process.getuid?.(),now:Date.now,uidOf:localUid,
           tree:pid => localProcessTree(pid,{verifyAncestry:true}),probe:pid => probeLocalProcess(pid,true)}),
-        readScratchActivity(session,join(site.root,"scratch"),{now:Date.now,
-          scan:(id,path) => scanBackgroundScratch(id as RoamSessionId,path,{strict:true}),
-          async mtime(file) { try { const stat = await lstat(file); return stat.isFile() && !stat.isSymbolicLink() && (!process.getuid || stat.uid === process.getuid()) ? stat.mtimeMs : null; } catch { return null; } },
-        }),
+        localRecordedActivity(site,session),
       ]);
-      return {busy:[...tree.busy,...scratch.busy],unknown:tree.unknown+scratch.unknown,details:[...tree.details,...scratch.details]};
+      return {busy:[...tree.busy,...recorded.busy],unknown:tree.unknown+recorded.unknown,details:[...tree.details,...recorded.details]};
     }});
 }

@@ -5,20 +5,22 @@ import { isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { readPrivateProvisionJson } from "./provision-input";
+import { assertNotPlantable } from "./preflight-launch.js";
 
 export type Pause = { version: 1; run: string };
 const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const key = "roam-maintenance";
 
-function directoryInfo(globalRoot: string): { path: string; dev: bigint; ino: bigint } {
+function directoryInfo(globalRoot: string): { path: string; dev: bigint; ino: bigint; globalDev: bigint; globalIno: bigint } {
   const root = join(globalRoot, "roam");
   assertTestConfigPath(root);
   if (!isAbsolute(globalRoot) || resolve(globalRoot) !== realpathSync(globalRoot) || realpathSync(root) !== root) throw new Error("Unsafe roaming root");
-  const global = lstatSync(globalRoot), info = lstatSync(root, { bigint: true });
+  assertNotPlantable([{ path: globalRoot, kind: "source-dir" }, { path: root, kind: "source-dir" }]);
+  const global = lstatSync(globalRoot, { bigint: true }), info = lstatSync(root, { bigint: true });
   if (!global.isDirectory() || global.isSymbolicLink() || !info.isDirectory() || info.isSymbolicLink() ||
-      typeof process.getuid === "function" && (global.uid !== process.getuid() || info.uid !== BigInt(process.getuid())) ||
-      process.platform !== "win32" && ((global.mode & 0o022) !== 0 || (info.mode & 0o7777n) !== 0o700n)) throw new Error("Unsafe roaming root");
-  return { path: root, dev: info.dev, ino: info.ino };
+      typeof process.getuid === "function" && (global.uid !== BigInt(process.getuid()) || info.uid !== BigInt(process.getuid())) ||
+      process.platform !== "win32" && ((global.mode & 0o022n) !== 0n || (info.mode & 0o7777n) !== 0o700n)) throw new Error("Unsafe roaming root");
+  return { path: root, dev: info.dev, ino: info.ino, globalDev: global.dev, globalIno: global.ino };
 }
 function directory(globalRoot: string): string { return directoryInfo(globalRoot).path; }
 
@@ -48,7 +50,8 @@ function locked<T>(root: string, work: () => Promise<T>): Promise<T> {
   const before = directoryInfo(root);
   return withProcessLock(before.path, key, async () => {
     const after = directoryInfo(root);
-    if (after.dev !== before.dev || after.ino !== before.ino) throw new Error("Roaming root changed during lock acquisition");
+    if (after.dev !== before.dev || after.ino !== before.ino || after.globalDev !== before.globalDev || after.globalIno !== before.globalIno)
+      throw new Error("Roaming root changed during lock acquisition");
     return work();
   }, { timeoutMs: 5000 });
 }

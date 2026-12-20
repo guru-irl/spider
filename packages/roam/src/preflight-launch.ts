@@ -119,7 +119,7 @@ function diskFiles(root: string): FileDigest[] {
   walk(root); return manifest(files);
 }
 // Node does not expose ACLs. An ACL may grant access despite these mode checks.
-export function assertNotPlantable(paths: readonly { path: string; kind: "tree" | "node-dir" | "node-file" | "source-file" }[]): void {
+export function assertNotPlantable(paths: readonly { path: string; kind: "tree" | "node-dir" | "node-file" | "source-file" | "source-dir" }[]): void {
   if (typeof process.getuid !== "function") throw new Error();
   const uid = process.getuid();
   for (const { path: root, kind } of paths) {
@@ -128,7 +128,7 @@ export function assertNotPlantable(paths: readonly { path: string; kind: "tree" 
     let child = rootStat;
     for (let dir = dirname(root);;) {
       const stat = lstatSync(dir);
-      const stickyOwnedEntry = kind === "source-file" && (stat.mode & 0o1000) !== 0 && child.uid === uid;
+      const stickyOwnedEntry = (kind === "source-file" || kind === "source-dir") && (stat.mode & 0o1000) !== 0 && child.uid === uid;
       if (!stat.isDirectory() || stat.uid !== 0 && stat.uid !== uid || (stat.mode & 0o022) !== 0 && !stickyOwnedEntry) throw new Error();
       const parent = dirname(dir); if (parent === dir) break;
       child = stat; dir = parent;
@@ -141,7 +141,7 @@ export function assertNotPlantable(paths: readonly { path: string; kind: "tree" 
     function walk(path: string, depth: number): void {
       if (++entries > MAX_FILES || depth > 128) throw new Error();
       const stat = lstatSync(path);
-      if (kind === "tree" ? stat.uid !== uid : stat.uid !== uid && stat.uid !== 0) throw new Error();
+      if (kind === "tree" || kind === "source-dir" ? stat.uid !== uid : stat.uid !== uid && stat.uid !== 0) throw new Error();
       if (stat.isSymbolicLink() && kind === "tree" && depth > 0) {
         const target = readlinkSync(path), absolute = isAbsolute(target);
         if (absolute && target !== root && !target.startsWith(root + sep)) throw new Error();
@@ -156,7 +156,7 @@ export function assertNotPlantable(paths: readonly { path: string; kind: "tree" 
         if ((stat.mode & 0o022) !== 0) throw new Error();
         if (stat.isDirectory() && kind !== "node-file") {
           if (kind === "tree") for (const name of readdirSync(path)) walk(join(path, name), depth + 1);
-        } else if (!stat.isFile() || kind === "node-dir" || kind === "tree" && depth === 0) throw new Error();
+        } else if (!stat.isFile() || kind === "node-dir" || kind === "source-dir" || kind === "tree" && depth === 0) throw new Error();
       }
     }
     walk(root, 0);

@@ -7,7 +7,7 @@ const SPACE_MARGIN = 16n * 1024n * 1024n;
 
 /** A guard must deny source writes, enforce the request budget, and reap its child before settling. */
 export type BackupGuard = {
-  run(request: { sources: readonly string[]; output: string; budgetMs: number }): Promise<readonly { source: string; copy: string }[]>;
+  run(request: { sources: readonly string[]; output: string; outputIdentity: { dev: string; ino: string }; budgetMs: number }): Promise<readonly { source: string; copy: string }[]>;
 };
 // The guard must pin Node, this source, and the absolute wrapper and addon paths.
 // It passes the latter as argv[1] and argv[2], and the request on private stdin.
@@ -19,10 +19,18 @@ const Database = require(process.argv[1]);
 const binding = process.argv[2];
 const request = JSON.parse(fs.readFileSync(0, 'utf8'));
 if (!Array.isArray(request.sources) || request.sources.length > 64 || !path.isAbsolute(request.output) ||
+    !request.outputIdentity || typeof request.outputIdentity.dev !== 'string' || !/^\\d+$/.test(request.outputIdentity.dev) ||
+    typeof request.outputIdentity.ino !== 'string' || !/^\\d+$/.test(request.outputIdentity.ino) ||
     !Number.isSafeInteger(request.budgetMs) || request.budgetMs < 1 || request.budgetMs > 2147483647) process.exit(1);
 const deadline = process.hrtime.bigint() + BigInt(request.budgetMs) * 1000000n;
 const timer = setTimeout(() => process.exit(1), request.budgetMs);
 function checkBudget() { if (process.hrtime.bigint() >= deadline) throw Error('Backup time budget exhausted'); }
+function checkOutput() {
+  const st = fs.lstatSync(request.output, { bigint: true });
+  if (!st.isDirectory() || typeof process.getuid !== 'function' || st.uid !== BigInt(process.getuid()) ||
+      st.dev !== BigInt(request.outputIdentity.dev) || st.ino !== BigInt(request.outputIdentity.ino) ||
+      (st.mode & 0o7777n) !== 0o700n || fs.realpathSync(request.output) !== request.output) throw Error();
+}
 function checkSpace(bytes) {
   const space = fs.statfsSync(request.output, { bigint: true });
   if (space.bavail * space.bsize < (bytes * 11n + 9n) / 10n + ${SPACE_MARGIN}n) throw Error('Insufficient backup space');
@@ -34,6 +42,7 @@ function checkSpace(bytes) {
     const before = fs.lstatSync(source, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n || typeof process.getuid !== 'function' ||
         before.uid !== BigInt(process.getuid()) || fs.realpathSync(source) !== source) throw Error();
+    checkOutput();
     fs.closeSync(fs.openSync(copy, 'wx', 0o600));
     const db = new Database(source, { readonly: true, fileMustExist: true, timeout: 1000, nativeBinding: binding });
     try {
@@ -109,6 +118,7 @@ export async function backupStores(sources: readonly string[], scratch: string, 
   if (!guard || typeof guard.run !== "function") throw new Error("Backup guard required");
   if (!Array.isArray(sources) || sources.length === 0 || sources.length > MAX_SOURCES) throw new Error("Invalid backup sources"); sources = [...sources];
   const scratchStat = directory(scratch);
+  assertNotPlantable([{ path: scratch, kind: "source-dir" }]);
   if ((lstatSync(scratch).mode & 0o7777) !== 0o700) throw new Error("Unsafe backup scratch");
   const identities = new Set<string>(); let bytes = 0n;
   const observed = sources.map(source => {
@@ -136,11 +146,16 @@ export async function backupStores(sources: readonly string[], scratch: string, 
   });
   const space = statfsSync(scratch, { bigint: true });
   if (space.bavail * space.bsize < (bytes * 11n + 9n) / 10n + SPACE_MARGIN) throw new Error("Insufficient backup space");
+  assertNotPlantable([{ path: scratch, kind: "source-dir" }]);
+  if (!same(scratchStat, directory(scratch))) throw new Error("Unsafe backup scratch");
   const output = mkdtempSync(join(scratch, "backup-"));
   const outputStat = directory(output);
   const names = sources.map((_, i) => `${i}.db`);
   try {
-    const rows = await guard.run({ sources: [...sources], output, budgetMs });
+    assertNotPlantable([{ path: output, kind: "source-dir" }]);
+    if (!same(scratchStat, directory(scratch))) throw new Error("Unsafe backup scratch");
+    const rows = await guard.run({ sources: [...sources], output, outputIdentity: { dev: String(outputStat.dev), ino: String(outputStat.ino) }, budgetMs });
+    assertNotPlantable([{ path: output, kind: "source-dir" }]);
     if (!same(scratchStat, directory(scratch)) || !same(outputStat, directory(output)) ||
         (lstatSync(scratch).mode & 0o7777) !== 0o700 || (lstatSync(output).mode & 0o7777) !== 0o700 ||
         !Array.isArray(rows) || rows.length !== sources.length) throw new Error("Invalid backup result");
@@ -157,7 +172,12 @@ export async function backupStores(sources: readonly string[], scratch: string, 
     return result;
   } catch (error) {
     // Only delete the names in our owned manifest and only under the original directory.
-    if (same(outputStat, directory(output)) && same(scratchStat, directory(scratch))) {
+    let safe = false;
+    try {
+      assertNotPlantable([{ path: output, kind: "source-dir" }]);
+      safe = same(outputStat, directory(output)) && same(scratchStat, directory(scratch));
+    } catch { /* Do not clean through an unsafe path. */ }
+    if (safe) {
       for (const name of names) for (const suffix of SIDECARS) {
         try { unlinkSync(join(output, name + suffix)); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
       }

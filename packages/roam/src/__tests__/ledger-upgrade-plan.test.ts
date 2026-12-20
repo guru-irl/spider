@@ -2591,3 +2591,30 @@ it.each(["returned", "undo-return"] as const)("replays %s move journals identica
     expect({ unknown: b.unknown, roots: [...b.roots] }).toEqual({ unknown: a.unknown, roots: [...a.roots] });
   }
 });
+
+
+it("resumes a large retired cutover without buffering its pinned backup", () => {
+  const f = roamingInput("first"), original = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try { original.exec("CREATE TABLE retained_padding(id INTEGER PRIMARY KEY, body BLOB); INSERT INTO retained_padding VALUES (1, zeroblob(2097152))"); }
+  finally { original.close(); }
+  const { target } = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === target)!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  upgradeLocal([active], HUB);
+  const alloc = Buffer.alloc; let oversized = false, oversizedStack = "";
+  const spy = vi.spyOn(Buffer, "alloc").mockImplementation(((size: number, ...args: unknown[]) => {
+    const stack = size > 256 * 1024 ? new Error().stack ?? "" : "";
+    if (stack && !stack.includes("inspectBundleFile") && !stack.includes("readPrivateJson")) {
+      oversized = true; oversizedStack = stack; throw new Error("Scaled snapshot memory limit");
+    }
+    return (alloc as (...values: unknown[]) => Buffer)(size, ...args);
+  }) as typeof Buffer.alloc);
+  onTestFinished(() => spy.mockRestore());
+  const resumed = apply(planned.out);
+  expect(oversized, oversizedStack).toBe(false);
+  expect(resumed.code, resumed.err).toBe(0);
+  const current = openDb(target, { fileMustExist: true });
+  try { expect(current.pragma("user_version")).toBe(15); } finally { current.close(); }
+});

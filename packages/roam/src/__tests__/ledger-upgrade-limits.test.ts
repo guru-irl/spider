@@ -7,7 +7,8 @@ import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { openDb } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { writeLocal } from "@spider/db-core/roam/local-state";
-import { assertEvidenceBudget, assertPreservedCutover, collectOffline, copyCommittedDatabase, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
+import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
+import { assertEvidenceBudget, assertPreservedCutover, collectOffline, copyCommittedDatabase, cutoverFileDigest, inspectBundleFile, type SourceList } from "../ledger-upgrade-inventory";
 import { confirmedManifest, verifyCollectedSources } from "../ledger-upgrade";
 import { main } from "../cli";
 
@@ -437,8 +438,10 @@ it("projects completed non-moves while retaining moves, pending and invalid omit
   const db = openDb(path);
   db.exec(`CREATE TABLE roam_operations(operation_id TEXT, result_json TEXT);
     CREATE TABLE roam_operation_actions(operation_id TEXT, seq INTEGER, action TEXT, result_json TEXT);
-    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<375898)
     INSERT INTO roam_operations SELECT 'complete-' || i, '{"ok":true}' FROM n;
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<406898)
+    INSERT INTO roam_operation_actions SELECT 'complete-' || ((i-1)%375898+1), i, 'other', '{"ok":true}' FROM n;
     INSERT INTO roam_operation_actions VALUES ('complete-1', 1, 'other', '{bad');
     INSERT INTO roam_operation_actions VALUES ('v0-cccccccc-cccc-4ccc-8ccc-cccccccccccc', 1, 'orphan', '{}');
     INSERT INTO roam_operations VALUES ('pending', NULL), ('json-null', 'null');`);
@@ -449,13 +452,14 @@ it("projects completed non-moves while retaining moves, pending and invalid omit
     op.run(id, '{"ok":true}'); action.run(id, '{"ok":true}');
   }
   db.close();
-  let samples = 0, peakHeap = process.memoryUsage().heapUsed, first = 0, last = 0;
+  let samples = 0, actionsScanned = 0, peakHeap = process.memoryUsage().heapUsed, first = 0, last = 0;
   const byteLength = Buffer.byteLength;
   const spy = vi.spyOn(Buffer, "byteLength").mockImplementation((input, encoding) => {
-    if (typeof input === "string" && input.startsWith('{"operation_id":"complete-')) {
-      if (!samples) first = performance.now();
-      samples++;
-      if (samples % 64 === 0) { peakHeap = Math.max(peakHeap, process.memoryUsage().heapUsed); last = performance.now(); }
+    if (typeof input === "string" && (input.startsWith('{"operation_id":"complete-') ||
+        input.startsWith('{"action":"other","operation_id":"complete-'))) {
+      if (!samples && !actionsScanned) first = performance.now();
+      if (input.startsWith('{"action"')) actionsScanned++; else samples++;
+      if ((samples + actionsScanned) % 64 === 0) { peakHeap = Math.max(peakHeap, process.memoryUsage().heapUsed); last = performance.now(); }
     }
     return byteLength(input, encoding);
   });
@@ -464,9 +468,12 @@ it("projects completed non-moves while retaining moves, pending and invalid omit
   spy.mockRestore();
   const journalBytes = Buffer.byteLength(JSON.stringify(part.journal));
   if (process.env.SLIM_MEASURE_FILE) writeFileSync(process.env.SLIM_MEASURE_FILE,
-    JSON.stringify({ rows: samples, journalBytes, sampledPeakHeapBytes: peakHeap, scanMs: last - first }));
-  expect(samples).toBe(100000);
+    JSON.stringify({ operations: samples, actions: actionsScanned, journalBytes, sampledPeakHeapBytes: peakHeap, scanMs: last - first }));
+  expect(samples).toBe(375898);
+  expect(actionsScanned).toBe(406899);
   expect(part.version).toBe(2);
+  expect(part.journal?.projection).toMatchObject({ operations: { total: 376000, omittedComplete: 375898 },
+    actions: { total: 407000, omitted: 406899 } });
   expect(journalBytes).toBeLessThan(2 * 1024 * 1024);
   expect(part.journal?.tables.roam_operations?.rows).toHaveLength(102);
   expect(part.journal?.tables.roam_operation_actions?.rows).toHaveLength(101);
@@ -746,4 +753,77 @@ it("rejects nanosecond-only identity changes during a committed copy", () => {
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   syncBuiltinESMExports();
   expect(() => copyCommittedDatabase(source, copy)).toThrow(/changed/i);
+});
+
+
+it("checks a large cold cutover backup without materializing its bytes", () => {
+  const work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  work.db.close();
+  truncateSync(path, 2 * 1024 * 1024);
+  const original = Buffer.alloc;
+  const spy = vi.spyOn(Buffer, "alloc").mockImplementation(((size: number, ...args: unknown[]) => {
+    if (size > 256 * 1024) throw new Error("Scaled snapshot memory limit");
+    return (original as (...values: unknown[]) => Buffer)(size, ...args);
+  }) as typeof Buffer.alloc);
+  onTestFinished(() => spy.mockRestore());
+  expect(cutoverFileDigest(path, work.storeKey)).toMatch(/^[a-f0-9]{64}$/);
+});
+
+
+it("compares a private backup file with the fenced target without a backup buffer", () => {
+  const work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  work.db.close();
+  const backupPath = join(work.root, "backup.db");
+  writeFileSync(backupPath, readFileSync(path), { mode: 0o600 });
+  const db = openDb(path, { fileMustExist: true });
+  try {
+    db.exec("DROP TABLE IF EXISTS todos_fts; DROP TABLE todos");
+    expect(() => assertPreservedCutover(backupPath as never, db.raw, [], "generation")).not.toThrow();
+    expect(db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(0);
+  } finally { db.close(); }
+});
+
+
+it("budgets a compact journal independently of conservative project estimates", () => {
+  const f = fixture(), work = createReplica("worktree", MACHINE), path = work.db.raw.name;
+  work.db.exec(`ALTER TABLE sessions ADD COLUMN extra TEXT;
+    INSERT INTO sessions(id,started_at,origin_machine,extra) VALUES ('parent',1,'${MACHINE}',printf('%.*c',12582912,'x'))`);
+  work.db.close();
+  f.source.projects.push({ path, project: work.root });
+  const observed = inspectLegacyFile(path, "worktree", { scratchRoot: f.outside, nativeProject: work.root });
+  if (observed.kind !== "present") throw new Error("Missing fixture inventory");
+  const inventory = observed.inventory, events = inventory.tables.run_events!;
+  (events as typeof events & { projection: unknown }).projection = {
+    kind: "locators-v1", total: 0, allRowsSha256: "a".repeat(64), owners: [],
+  };
+  const { digest: _, ...body } = inventory;
+  inventory.digest = createHash("sha256").update(canonicalScopedJson(body)).digest("hex");
+  // Synthetic recovery stands in for worker 1's compact inventory at the join.
+  const backup = join(f.outside, "fixture-backup.db");
+  fs.copyFileSync(path, backup); chmodSync(backup, 0o600);
+  const recovery = new Map([[path, { inventory, path: backup, sha256: createHash("sha256").update(readFileSync(backup)).digest("hex") }]]);
+  const roam = join(f.global.root, "roam"); mkdirSync(roam);
+  const db = openDb(join(roam, "journal.db"));
+  db.exec(`CREATE TABLE evidence(body TEXT); INSERT INTO evidence VALUES (printf('%.*c',6291456,'x'));
+    INSERT INTO evidence VALUES (printf('%.*c',6291456,'y'))`);
+  db.close();
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2, recovery });
+  expect(part.files.find(file => file.path === path)?.kind).toBe("present");
+  expect(part.journal).not.toBeNull();
+  expect(part.journal?.tables.evidence?.rows).toHaveLength(2);
+  expect(part.errors.some(error => error.code === "journal-unavailable")).toBe(false);
+});
+
+
+it("charges retained journal bytes rather than multiplying unchanged payloads", () => {
+  const f = fixture(), roam = join(f.global.root, "roam"); mkdirSync(roam);
+  const db = openDb(join(roam, "journal.db"));
+  db.exec(`CREATE TABLE evidence(id INTEGER PRIMARY KEY, body TEXT);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<6)
+    INSERT INTO evidence SELECT i, printf('%.*c',4194304,'x') FROM n`);
+  db.close();
+  const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2 });
+  expect(part.journal).not.toBeNull();
+  expect(part.journal?.tables.evidence?.rows).toHaveLength(6);
+  expect(part.errors.some(error => error.code === "journal-unavailable")).toBe(false);
 });

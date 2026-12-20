@@ -222,3 +222,21 @@ test("a receipt cannot reclassify a published intent as unpublished", async () =
   expect(f.read().targets[0].history[0].result).toBeNull();
   expect(readdirSync(join(f.directory, "outbox"))).toEqual([`${actions[0]}.json`]);
 });
+
+
+test.each(["owner", "build", "epoch", "missing"]) ("does not publish when refreshed census changes %s", async changed => {
+  const directory = mkdtempSync(join(tmpdir(), "fleet-refresh-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  const home = { sessionId: actions[0], machine: targets[0], epoch: 1, owner: { pid: 10, birth: "old" }, role: "ordinary" as const, build: "old" };
+  const spec: FleetSpec = { version: 1, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: [targets[0]], homes: [home], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
+  let calls = 0;
+  const preconditions = async () => {
+    calls++;
+    const revised = changed === "owner" ? { ...home, owner: null } : changed === "build" ? { ...home, build: "other" } : { ...home, epoch: 2 };
+    return { census: { at: Date.now(), homes: calls === 1 ? [home] : changed === "missing" ? [] : [revised] }, reservation: ok, authority: ok, compatibility: ok, inhibition: ok, routerHandoff: ok, reloadDrain: ok };
+  };
+  const run = await advance(await openRun(directory, spec), undefined, { preconditions });
+  expect(run.refusal).toBe("owner-drift");
+  expect(run.targets[0].history[0].result).toMatchObject({ kind: "unpublished" });
+  expect(readdirSync(directory)).not.toContain("outbox");
+});

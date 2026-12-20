@@ -437,3 +437,26 @@ it("does not publish the marker when generation directory sync fails", async () 
   await expect(beginPause(root, runA)).resolves.toEqual({ version: 1, run: runA, status: "paused" });
   expect(readPauseGeneration(root)).toBe(2);
 });
+
+
+it.each([
+  ["pending", JSON.stringify({ version: 1, generation: 7, pending: true })],
+  ["unreadable", "not json"],
+])("does not start without a marker when generation is %s", async (_kind, data) => {
+  const root = fixture();
+  writeFileSync(join(root, "roam", "maintenance-generation.json"), data, { mode: 0o600 });
+  let starts = 0;
+  await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
+  expect(starts).toBe(0);
+});
+
+it("repairs a pending generation on a pause retry before admitting again", async () => {
+  const root = fixture();
+  writeFileSync(join(root, "roam", "maintenance-generation.json"), JSON.stringify({ version: 1, generation: 7, pending: true }), { mode: 0o600 });
+  await expect(withAdmission(root, async () => "unsafe")).rejects.toThrow();
+  await expect(beginPause(root, runA)).resolves.toMatchObject({ status: "paused" });
+  expect(readPauseGeneration(root)).toBe(8);
+  expect(await withAdmission(root, async () => "unsafe")).toEqual({ admitted: false, run: runA });
+  await endPause(root, runA);
+  expect(await withAdmission(root, async () => "ready")).toEqual({ admitted: true, value: "ready" });
+});

@@ -125,7 +125,42 @@ test("pause and resume require a jobs observation", () => {
     const f = fixture(step);
     expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "observe", reason: "observation-missing" });
     f.observed.facts.jobs = []; reseal(f);
-    expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+    expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "observe", reason: "observation-missing" });
+    expect(verifyReceipt(f.run, f.input, f.observed, [])).toMatchObject({ kind: "success" });
+  }
+});
+
+test("pause and resume prove the complete snapshot and required job states", () => {
+  const active = { mode: "hub" as const, label: "hub", definitionSha256: digest, node: "/node", path: "/path", active: true as const, pid: 12, birth: "old" };
+  const inactive = { ...active, active: false as const, pid: null, birth: null, path: "" };
+  for (const step of ["pause", "resume"]) {
+    const f = fixture(step);
+    f.observed.facts.jobs = [active]; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "observe", reason: "observation-missing" });
+    expect(verifyReceipt(f.run, f.input, f.observed, [active])).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+    f.observed.facts.jobs = [step === "pause" ? inactive : { ...active, pid: 13, birth: "new" }]; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed, [active])).toMatchObject({ kind: "success" });
+    f.observed.facts.jobs = []; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed, [active])).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+    f.observed.facts.jobs = [inactive, inactive]; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed, [active, active])).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+  }
+});
+
+
+test("receipt comparison rejects missing, extra, changed or unexpectedly active jobs", () => {
+  const active = { mode: "hub" as const, label: "hub", definitionSha256: digest, node: "/node", path: "/path", active: true as const, pid: 12, birth: "old" };
+  const stopped = { ...active, active: false as const, pid: null, birth: null, path: "" };
+  const idle = { ...stopped, mode: "hub-v0" as const, label: "idle" };
+  for (const step of ["pause", "resume"]) {
+    const f = fixture(step), healthy = step === "pause" ? stopped : { ...active, pid: 13, birth: "new" };
+    for (const jobs of [[healthy], [healthy, idle, idle], [{ ...healthy, node: "/other" }, idle],
+      [healthy, { ...idle, active: true, pid: 20, birth: "new", path: "/path" }]]) {
+      f.observed.facts.jobs = jobs; reseal(f);
+      expect(verifyReceipt(f.run, f.input, f.observed, [active, idle])).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+    }
+    f.observed.facts.jobs = [healthy, idle]; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed, [active, idle])).toMatchObject({ kind: "success" });
   }
 });
 

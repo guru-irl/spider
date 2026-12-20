@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { FleetEvent, FleetRun, Reason } from "./fleet-record.js";
-import { strictFleetJson, type Observation } from "./fleet-observe.js";
+import { strictFleetJson, validJob, type Observation } from "./fleet-observe.js";
+import type { Job } from "./maintenance-jobs.js";
 
 export type Receipt = import("./fleet-record.js").Effect & { version: 1; run: string; revision: number; at: number; digest: string; owner: import("./fleet-record.js").Owner | null; reference: string; exit: number };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -26,7 +27,7 @@ function readReceipt(root: string, name: string): unknown {
   } finally { closeSync(fd); }
 }
 
-export function verifyReceipt(run: FleetRun, input: unknown, observed: Observation | null): FleetEvent {
+export function verifyReceipt(run: FleetRun, input: unknown, observed: Observation | null, snapshot?: readonly Job[]): FleetEvent {
   const selection = input as { target?: string; action?: string; reference?: string | null } | null;
   if (!selection || typeof selection.target !== "string" || !machine.test(selection.target) || typeof selection.action !== "string" || !uuid.test(selection.action)) throw Error("receipt-invalid");
   const entries = run.targets.flatMap(t => t.history).filter(e => e.intent.target === selection.target && e.intent.action === selection.action && (e.result === null || e.result.kind === "observe"));
@@ -64,7 +65,22 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
     if (facts.releaseSha256 === undefined || facts.filesSha256 === undefined || facts.native === undefined || facts.launchSha256 === undefined) return event("observe", "observation-missing");
     if (facts.releaseSha256 !== run.spec.releaseSha256 || !sha.test(facts.filesSha256) || !facts.native || facts.native.ok !== true || facts.native.launchSha256 !== facts.launchSha256 || !sha.test(facts.launchSha256)) return event("hold", "evidence-conflict");
   }
-  if ((step === "pause" || step === "resume") && !Array.isArray(facts.jobs)) return event("observe", "observation-missing");
+  if (step === "pause" || step === "resume") {
+    // The caller must supply the independently validated pre-pause snapshot.
+    if (!Array.isArray(facts.jobs) || snapshot === undefined) return event("observe", "observation-missing");
+    if (!Array.isArray(snapshot) || !snapshot.every(validJob) || !facts.jobs.every(validJob) ||
+        new Set(snapshot.map(job => job.label)).size !== snapshot.length ||
+        new Set(facts.jobs.map(job => job.label)).size !== facts.jobs.length || facts.jobs.length !== snapshot.length)
+      return event("hold", "evidence-conflict");
+    for (const before of snapshot) {
+      const current = facts.jobs.find(job => job.label === before.label)!;
+      if (!current || current.mode !== before.mode || current.definitionSha256 !== before.definitionSha256 || current.node !== before.node ||
+          current.active && current.path !== before.path ||
+          (step === "pause" ? current.active : current.active !== before.active ||
+            (before.active && current.active && (current.pid === before.pid || current.birth === before.birth))))
+        return event("hold", "evidence-conflict");
+    }
+  }
   if (step === "verify" || step === "adoption") {
     if (!Array.isArray(facts.homes) || facts.censusAt === undefined || (step === "verify" && !facts.health)) return event("observe", "observation-missing");
     if (!Number.isSafeInteger(facts.censusAt) || facts.censusAt < entry.intentAt || facts.censusAt > Date.now() || Date.now() - facts.censusAt > 120000) return event("hold", "stale");
@@ -93,7 +109,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
 }
 
 type Home = import("./fleet-record.js").Home;
-type Facts = { run?: string; step?: string; revision?: number; specSha256?: string; releaseSha256?: string; settingsSha256?: string; filesSha256?: string; launchSha256?: string; native?: { ok: boolean; launchSha256: string }; health?: { doctor: string; sync: string; status: string }; censusAt?: number; homes?: Home[]; jobs?: unknown[]; retain?: { sessionId: string; pid: number; birth: string; authoritySha256: string } };
+type Facts = { run?: string; step?: string; revision?: number; specSha256?: string; releaseSha256?: string; settingsSha256?: string; filesSha256?: string; launchSha256?: string; native?: { ok: boolean; launchSha256: string }; health?: { doctor: string; sync: string; status: string }; censusAt?: number; homes?: Home[]; jobs?: Job[]; retain?: { sessionId: string; pid: number; birth: string; authoritySha256: string } };
 const factKeys = new Set(["run", "step", "revision", "specSha256", "releaseSha256", "settingsSha256", "filesSha256", "shimSha256", "pointerSha256", "launchSha256", "native", "health", "censusAt", "homes", "jobs", "retain"]);
 function validOwner(owner: Home["owner"]): owner is NonNullable<Home["owner"]> { return !!owner && Number.isSafeInteger(owner.pid) && owner.pid > 0 && typeof owner.birth === "string" && owner.birth.length > 0; }
 function sameOwner(a: Home["owner"], b: Home["owner"]): boolean { return a === null ? b === null : !!a && !!b && a.pid === b.pid && a.birth === b.birth; }

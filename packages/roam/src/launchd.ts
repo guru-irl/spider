@@ -126,7 +126,7 @@ function managedDefinition(file: string, root: string, label: string, ignoreUnre
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024 || typeof process.getuid === "function" && stat.uid !== process.getuid())
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024 || (stat.mode & 0o022) !== 0 || typeof process.getuid === "function" && stat.uid !== process.getuid())
       throw new Error("Unsafe service definition");
     const text = readFileSync(fd, "utf8");
     const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1];

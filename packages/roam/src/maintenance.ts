@@ -118,6 +118,8 @@ export async function endPause(root: string, run: string): Promise<"released" | 
 export async function withAdmission<T>(root: string, start: () => Promise<T>): Promise<{ admitted: true; value: T } | { admitted: false; run: string }> {
   return locked(root, async () => {
     const pause = readablePause(root);
-    return pause ? { admitted: false, run: pause.run } : { admitted: true, value: await start() };
+    if (pause) return { admitted: false, run: pause.run };
+    if (readPauseGeneration(root) === null) throw new Error("Maintenance generation unavailable");
+    return { admitted: true, value: await start() };
   });
 }

@@ -135,6 +135,7 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
       if (!target || !isMachineId(action.target) || !uuid.test(action.operationId) || !steps.has(action.step) || (last && (last.result === null || (last.result.kind !== "success" && last.result.kind !== "unpublished"))) || run.targets.some(t => t.history.some(e => e.intent.action === action.operationId))) throw new Error("transition-invalid");
       const current = await ports.openRun(run.directory);
       if (current.revision !== run.revision || current.specSha256 !== run.specSha256) throw new Error("revision-conflict");
+      const selectedRun = run;
       run = await ports.transition(run.directory, run.revision, { kind: "intent", target: action.target, action: action.operationId, step: action.step, ...(action.session === undefined ? {} : { session: action.session }) });
       const after = await ports.openRun(run.directory), later = ports.now();
       if (after.revision !== run.revision || after.specSha256 !== run.specSha256) throw new Error("revision-conflict");
@@ -144,7 +145,11 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
         run = await ports.transition(after.directory, after.revision, { ...intent, kind: "unpublished" });
         return recordRefusal(run, "observation-missing", ports);
       }
-      const reason = refusal(after, ports.now(), p);
+      const refreshedAt = ports.now();
+      const reason = refusal(after, refreshedAt, p) ??
+        (ports.nextActions(selectedRun, p.census.homes, refreshedAt).some(candidate =>
+          candidate.target === action.target && candidate.step === action.step && candidate.session === action.session && candidate.operationId === action.operationId)
+          ? undefined : "owner-drift");
       if (reason) {
         run = await ports.transition(after.directory, after.revision, { ...intent, kind: "unpublished" });
         return recordRefusal(run, reason, ports);

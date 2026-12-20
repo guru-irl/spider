@@ -23,10 +23,10 @@ function commands(): string[][] {
     .filter(line => line.startsWith("spider control migrate "));
   const result = lines.map(line => {
     const words = line.split(/\s+/);
-    expect(words.every(word => /^(?:[a-z][a-z0-9-]*|--[a-z0-9-]+|<[a-z0-9-]+>)$/.test(word)), line).toBe(true);
+    expect(words.every(word => /^(?:[a-z][a-z0-9-]*|--[a-z0-9-]+|<[a-z0-9-]+>|2)$/.test(word)), line).toBe(true);
     return words.slice(1);
   });
-  expect(result.map(words => words[2])).toEqual(["collect", "inspect", "plan", "apply", "inspect", "apply"]);
+  expect(result.map(words => words[2])).toEqual(["collect", "inspect", "plan", "preflight", "apply", "inspect", "apply"]);
   return result;
 }
 
@@ -150,15 +150,17 @@ it("executes the published two-machine sequence with the confirmed plan and home
   expect(createHash("sha256").update(planBytes.toString().replace(/\n$/, "")).digest("hex")).toBe(digest);
   expect(JSON.parse(planBytes.toString()).bundleSha256).toBe(inspected.sha256);
   const before = readFileSync(f.workFiles[0]);
-  const stale = run(steps[3], { ...values, "<plan-sha256>": "0".repeat(64) }, hub.globalRoot);
+  const stale = run(steps[4], { ...values, "<plan-sha256>": "0".repeat(64) }, hub.globalRoot);
   expect(stale.status).not.toBe(0); expect(readFileSync(f.workFiles[0])).toEqual(before);
   const confirmed = { ...values, "<plan-sha256>": digest };
-  succeeded(run(steps[3], confirmed, hub.globalRoot));
-  const exported = run(steps[4], confirmed, hub.globalRoot); succeeded(exported);
+  for (const source of [hub, box]) succeeded(run(steps[3], confirmed, source.globalRoot));
+  expect(readFileSync(f.workFiles[0])).toEqual(before);
+  succeeded(run(steps[4], confirmed, hub.globalRoot));
+  const exported = run(steps[5], confirmed, hub.globalRoot); succeeded(exported);
   const proofs = JSON.parse(readFileSync(values["<proof>"], "utf8"));
   expect(proofs).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "roaming", manifest: digest,
     pin: expect.objectContaining({ machine: HUB, key: WORK_KEY }) })]));
-  succeeded(run(steps[5], confirmed, box.globalRoot));
+  succeeded(run(steps[6], confirmed, box.globalRoot));
   for (const [index, file] of f.workFiles.entries()) {
     const db = openDbReadOnly(file)!;
     try {

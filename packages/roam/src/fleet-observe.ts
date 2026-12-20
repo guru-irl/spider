@@ -113,7 +113,7 @@ function validHome(x: unknown, machines: readonly MachineId[]): boolean {
     typeof x.machine === "string" && machines.includes(x.machine) && integer(x.epoch) && validOwner(x.owner) &&
     ["ordinary", "router", "controller"].includes(x.role as string) && (x.build === null || text(x.build));
 }
-function validJob(x: unknown): boolean {
+export function validJob(x: unknown): x is import("./maintenance-jobs").Job {
   if (!shape(x, ["mode", "label", "definitionSha256", "node", "path", "active", "pid", "birth"])) return false;
   return ["hub", "hub-v0", "supervisor", "supervisor-v0"].includes(x.mode as string) && text(x.label) &&
     digest(x.definitionSha256) && text(x.node) && (text(x.path) || x.active === false && x.path === "") &&

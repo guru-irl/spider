@@ -393,13 +393,13 @@ function legacyRows(db: Db, sql: string): Record<string, unknown>[] {
   return rows;
 }
 
-function inventorySnapshot(db: Db, scope: Scope, file: LegacyInventory["file"], nativeProject: string | null, format: EvidenceFormat): LegacyInventory {
+function inventorySnapshot(db: Db, scope: Scope, file: LegacyInventory["file"], nativeProject: string | null, format: EvidenceFormat, evidenceBudget: boolean): LegacyInventory {
   if (!db.raw.readonly) throw new Error("Legacy inventory requires a read only snapshot");
   const read = () => {
     const version = Number(db.pragma("user_version"));
     if (!Number.isSafeInteger(version) || version < 0 || version > 14) throw new Error("Not a legacy schema");
     const compactEvents = format === 2 && version === 14 && scope === "worktree";
-    const otherBytes = estimateEvidenceTables(db.raw, compactEvents ? legacyTables.filter(name => name !== "run_events") : legacyTables);
+    const otherBytes = evidenceBudget ? estimateEvidenceTables(db.raw, compactEvents ? legacyTables.filter(name => name !== "run_events") : legacyTables) : 0;
     if (db.pragma("quick_check") !== "ok") throw new Error("Inconsistent SQLite snapshot");
     const schema = legacyRows(db, "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name");
     const names = new Set(schema.filter(row => row.type === "table").map(row => row.name));
@@ -480,7 +480,7 @@ function checkUnchanged(file: string, physical: ReturnType<typeof scopedFileIden
 }
 
 /** Only for a caller-owned, unmodified private snapshot; use inspectLegacyFile for source files. */
-export function inspectLegacy(db: Db, scope: Scope, options: { format?: EvidenceFormat } = {}): LegacyInventory {
+export function inspectLegacy(db: Db, scope: Scope, options: { format?: EvidenceFormat; evidenceBudget?: boolean } = {}): LegacyInventory {
   const format = evidenceFormat(options.format);
   if (!db.raw.readonly || !db.raw.name || db.raw.name === ":memory:") throw new Error("Legacy inventory requires a file snapshot");
   const file = scopedFileIdentity(db.raw.name);
@@ -492,7 +492,7 @@ export function inspectLegacy(db: Db, scope: Scope, options: { format?: Evidence
     if (!link.isFile() || link.nlink !== 1n || link.dev !== before.dev || link.ino !== before.ino ||
         String(before.dev) !== file.dev || String(before.ino) !== file.ino) throw new Error("Changed legacy file");
     const sha256 = fileHash(fd);
-    const inventory = inventorySnapshot(db, scope, { ...file, sha256 }, null, format);
+    const inventory = inventorySnapshot(db, scope, { ...file, sha256 }, null, format, options.evidenceBudget === true);
     checkUnchanged(db.raw.name, file, fd, before, sha256);
     return inventory;
   } finally { closeSync(fd); }
@@ -504,7 +504,7 @@ export function inspectLegacy(db: Db, scope: Scope, options: { format?: Evidence
  * project against the catalog. An absent project is unknown, not a new store.
  */
 export function inspectLegacyFile(
-  file: string, scope: Scope, options: { scratchRoot?: string; nativeProject?: string; format?: EvidenceFormat } = {},
+  file: string, scope: Scope, options: { scratchRoot?: string; nativeProject?: string; format?: EvidenceFormat; evidenceBudget?: boolean } = {},
 ): { kind: "missing"; file: string } | { kind: "present"; inventory: LegacyInventory } {
   const format = evidenceFormat(options.format);
   if (!isAbsolute(file) || resolve(file) !== file) throw new Error("Expected an absolute legacy file path");
@@ -536,7 +536,7 @@ export function inspectLegacyFile(
       const snapshot = openDbReadOnly(copy);
       if (!snapshot) throw new Error("Missing private SQLite snapshot");
       let inventory: LegacyInventory;
-      try { inventory = inventorySnapshot(snapshot, scope, { ...physical, sha256 }, options.nativeProject ?? null, format); }
+      try { inventory = inventorySnapshot(snapshot, scope, { ...physical, sha256 }, options.nativeProject ?? null, format, options.evidenceBudget === true); }
       finally { snapshot.close(); }
       checkUnchanged(file, physical, fd, before, sha256);
       return { kind: "present", inventory };
@@ -692,13 +692,13 @@ function verifyStores(db: Db, origin: OriginFiles): void {
 }
 
 /** Collect only proved links; callers must hold any source for which this throws. */
-export function collectChildBindings(db: Db, origin: OriginFiles, options: { format?: EvidenceFormat } = {}): ChildBinding[] {
+export function collectChildBindings(db: Db, origin: OriginFiles, options: { format?: EvidenceFormat; evidenceBudget?: boolean } = {}): ChildBinding[] {
   const format = evidenceFormat(options.format);
   if (!db.raw.inTransaction) return db.raw.transaction(() => collectChildBindings(db, origin, options))();
   verifyStores(db, origin);
   let runs: Run[], events: Event[];
   try {
-    const runBytes = estimateEvidenceTables(db.raw, format === 2 ? ["runs"] : ["runs", "run_events"]);
+    const runBytes = options.evidenceBudget ? estimateEvidenceTables(db.raw, format === 2 ? ["runs"] : ["runs", "run_events"]) : 0;
     const projected = format === 2 ? projectRunEvents(db, EVIDENCE_PART_LIMIT - runBytes) : null;
     runs = Array.from(db.prepare("SELECT id,session_id,origin_machine FROM runs ORDER BY id").iterate() as Iterable<Run>);
     events = projected ? projected.rows as unknown as Event[] :

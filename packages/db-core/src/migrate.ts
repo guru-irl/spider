@@ -229,7 +229,7 @@ export function migrate(
   db: Db,
   scope: "global" | "repo" | "worktree" | "project",
   options?: { machineId: MachineId; globalRoot: string; projectKey?: string },
-  behavior?: { abortOnIndexBusy?: boolean; upgrade?: CheckedFile; installUpgrade?: (db: Db, backup: string) => void },
+  behavior?: { abortOnIndexBusy?: boolean; upgrade?: CheckedFile; installUpgrade?: (db: Db, backup: string) => void; evidenceBudget?: boolean },
 ): void {
   // "project" is a deprecated alias for "worktree"
   const actualScope = scope === "project" ? "worktree" : scope;
@@ -269,7 +269,7 @@ export function migrate(
       throw new Error("Confirmed input does not match this migration");
     }
     assertConvertibleInput(checked);
-    db.withRetry(() => db.raw.transaction(() => assertCheckedTransaction(db, checked)).immediate());
+    db.withRetry(() => db.raw.transaction(() => assertCheckedTransaction(db, checked, { evidenceBudget: behavior?.evidenceBudget })).immediate());
   } else {
     if (observed === 15) resumeNativeReadback(db, actualScope, options?.machineId);
     assertStartupUpgradeSafe(db, observed, options?.machineId, actualScope);
@@ -329,7 +329,7 @@ export function migrate(
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
       if (checked) {
         if (current !== observed || current >= SCHEMA_VERSION) throw new Error("Confirmed migration needs recovery");
-        assertCheckedTransaction(db, checked);
+        assertCheckedTransaction(db, checked, { evidenceBudget: behavior?.evidenceBudget });
         if (automatic && inspectNativeStart(db, actualScope, globalRoot).manifest !== checked.manifest) {
           throw new Error("Native selection changed before migration");
         }

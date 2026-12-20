@@ -367,7 +367,7 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
   const checkRetained = () => {
     for (const [copy, db] of retained) {
       const inventory = copy.source.inventory!;
-      assertInventoryTransaction(db, inventory, copy.machine);
+      assertInventoryTransaction(db, inventory, copy.machine, { evidenceBudget: true });
       if (backupSha(inventory.file.path) !== inventory.file.sha256 ||
           cutoverDigest(db.raw.serialize(), inventory.storeKey!) !== copy.source.cutoverDigest) {
         throw new Error("Retired source changed under its fence");
@@ -399,7 +399,7 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
       db.raw.transaction(() => {
         if (complete.includes(file)) committedUpgrade(db, file, binding.hub);
         else {
-          assertCheckedTransaction(db, file);
+          assertCheckedTransaction(db, file, { evidenceBudget: true });
           if (backupSha(file.inventory.file.path) !== file.inventory.file.sha256) throw new Error("Confirmed database bytes changed");
         }
       }).immediate();
@@ -424,7 +424,7 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
       checkCompletedBackups();
       const file = backup.file, db = handles.get(file)!;
       migrate(db, file.inventory.scope, { machineId: file.machine, globalRoot: file.globalRoot,
-        projectKey: file.inventory.nativeProject ?? undefined }, { upgrade: file, installUpgrade(target, actualBackup) {
+        projectKey: file.inventory.nativeProject ?? undefined }, { upgrade: file, evidenceBudget: true, installUpgrade(target, actualBackup) {
           if (backupSha(backup.path) !== backup.sha256 || backupSha(actualBackup) !== backup.sha256) {
             throw new Error("Confirmed backup changed before migration");
           }

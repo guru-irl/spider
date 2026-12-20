@@ -877,7 +877,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
         const observed = { ...body, nativeProject: file.project };
         file.inventory = { ...observed, digest: hash(canonicalScopedJson(observed)) };
       } else {
-        const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
+        const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, evidenceBudget: true, ...(file.project ? { nativeProject: file.project } : {}) });
         if (inspected.kind === "missing" || snapshot.sha256 !== inspected.inventory.file.sha256) throw new Error("Changed source");
         file.inventory = inspected.inventory;
       }
@@ -1227,7 +1227,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     for (const file of dispatches) {
       if (incompleteStores) { file.errors.push({ code: "child-evidence", detail: "Origin worktree or project binding is incomplete" }); continue; }
       try { childBindings.push(...collectChildBindings(open.get(file.path)!, { machine: sources.machine,
-        dispatchStore: file.inventory?.storeKey ?? file.path, transcriptRoots: sources.transcriptRoots, stores, remote: [] })); }
+        dispatchStore: file.inventory?.storeKey ?? file.path, transcriptRoots: sources.transcriptRoots, stores, remote: [] }, { evidenceBudget: true })); }
       catch (error) { file.errors.push({ code: "child-evidence", detail: error instanceof Error ? error.message : "Child evidence unavailable" }); }
     }
   } finally { for (const db of open.values()) db.close(); }
@@ -1240,7 +1240,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       if (recovered !== undefined) {
         if (copyDatabase(file.path).sha256 !== recovered) throw new Error("Changed recovered source");
       } else {
-        const again = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, ...(file.project ? { nativeProject: file.project } : {}) });
+        const again = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, evidenceBudget: true, ...(file.project ? { nativeProject: file.project } : {}) });
         if (again.kind !== "present" || canonicalScopedJson(again.inventory) !== canonicalScopedJson(file.inventory)) throw new Error("Changed source");
       }
     } catch { throw new Error(`Source changed during collection: ${file.path}`); }

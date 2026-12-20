@@ -7,6 +7,7 @@ import { openDb, openDbReadOnly, type Db } from "../db";
 import { assessHistory, classifyHistory, collectChildBindings, inspectLegacy, inspectLegacyFile, resolveRoot, retiredNativeCopy, verifyInputs, type CohortEvidence, type OriginFiles, type RootEvidence, type StoreEvidence } from "../roam/upgrade-input";
 import { canonicalScopedJson, readScopedStoreIdentity } from "../roam/scoped-prefix";
 import { projectRunEvents } from "../roam/upgrade-event-evidence";
+import { assertInventoryTransaction } from "../roam/upgrade-state";
 import { createReplica } from "./roam-v14-replica";
 import { collectOffline } from "../../../roam/src/ledger-upgrade-inventory";
 
@@ -212,16 +213,28 @@ it("refuses unsupported explicit evidence formats", () => {
 
 it("applies the SQLite schema budget only when explicitly requested", () => {
   const f = createReplica("worktree", A), path = join(f.root, "schema.db"), db = openDb(path);
-  try { db.exec(`CREATE TABLE unrelated(value TEXT DEFAULT '${"é".repeat(1500000)}'); PRAGMA user_version=14`); }
-  finally { db.close(); }
+  try {
+    db.exec(`CREATE TABLE unrelated(value TEXT DEFAULT '${"é".repeat(1500000)}'); PRAGMA user_version=14`);
+    db.raw.pragma("wal_checkpoint(TRUNCATE)");
+    db.raw.pragma("journal_mode = DELETE");
+  } finally { db.close(); }
   const options = { scratchRoot: process.env.SPIDER_GLOBAL_ROOT! };
-  expect(inspectLegacyFile(path, "worktree", options).kind).toBe("present");
+  const input = inspectLegacyFile(path, "worktree", options);
+  expect(input.kind).toBe("present");
+  if (input.kind !== "present") throw new Error("Expected a snapshot");
   const snapshot = openDbReadOnly(path)!;
   try {
     expect(inspectLegacy(snapshot, "worktree").version).toBe(14);
     expect(() => inspectLegacy(snapshot, "worktree", { evidenceBudget: true })).toThrow(/schema.*budget/i);
   } finally { snapshot.close(); }
   expect(() => inspectLegacyFile(path, "worktree", { ...options, format: 2, evidenceBudget: true })).toThrow(/schema.*budget/i);
+  const writer = openDb(path, { fileMustExist: true });
+  try {
+    const check = (evidenceBudget: boolean) => writer.raw.transaction(() =>
+      assertInventoryTransaction(writer, input.inventory, A, { evidenceBudget }))();
+    expect(() => check(false)).not.toThrow();
+    expect(() => check(true)).toThrow(/schema.*budget/i);
+  } finally { writer.close(); }
 });
 
 it("refuses compact locators that cannot fit the remaining part budget", () => {

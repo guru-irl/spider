@@ -910,7 +910,7 @@ function inventoryRows(db: Db, sql: string): Record<string, unknown>[] {
 }
 
 /** Recheck the recorded cut while the SQLite writer lock is held. */
-export function assertInventoryTransaction(db: Db, inventory: LegacyInventory, machine: string): void {
+export function assertInventoryTransaction(db: Db, inventory: LegacyInventory, machine: string, options: { evidenceBudget?: boolean } = {}): void {
   if (!db.raw.inTransaction) throw new Error("Confirmed recheck requires a transaction");
   const { sha256: _sha256, ...identity } = inventory.file;
   if (Number(db.pragma("user_version")) !== inventory.version || fileInstance(db) !== identity.instance ||
@@ -925,7 +925,7 @@ export function assertInventoryTransaction(db: Db, inventory: LegacyInventory, m
       projected && (inventory.version !== 14 || inventory.scope !== "worktree" || !isEventTable(eventTable))) {
     throw new Error("Invalid confirmed event projection");
   }
-  const otherBytes = estimateEvidenceTables(db.raw, projected ? INVENTORY_TABLES.filter(name => name !== "run_events") : INVENTORY_TABLES);
+  const otherBytes = options.evidenceBudget ? estimateEvidenceTables(db.raw, projected ? INVENTORY_TABLES.filter(name => name !== "run_events") : INVENTORY_TABLES) : 0;
   const schema = inventoryRows(db, "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name");
   if (canonicalScopedJson(schema) !== canonicalScopedJson(inventory.schema)) throw new Error("Confirmed schema changed before migration");
   const names = new Set(schema.filter(row => row.type === "table").map(row => row.name));
@@ -956,8 +956,8 @@ export function assertInventoryTransaction(db: Db, inventory: LegacyInventory, m
   }
 }
 
-export function assertCheckedTransaction(db: Db, checked: CheckedFile): void {
-  assertInventoryTransaction(db, checked.inventory, checked.machine);
+export function assertCheckedTransaction(db: Db, checked: CheckedFile, options: { evidenceBudget?: boolean } = {}): void {
+  assertInventoryTransaction(db, checked.inventory, checked.machine, options);
 }
 
 /** Create storage before the converter pins roots in the version transaction. */

@@ -375,7 +375,7 @@ it.each(["active file", "active dependency", "node directory", "node file"] as c
 
 it.each(["staged file", "active package file"] as const)("refuses a writable %s before starting any child", async kind => {
   const { input } = fixture();
-  const file = kind === "staged file" ? join(input.stageDir, "dist/roam/cli.mjs") : join(dirname(input.activeCli), "dependency.js");
+  const file = kind === "staged file" ? join(input.stageDir, "dist", "roam", "cli.mjs") : join(dirname(input.activeCli), "dependency.js");
   if (kind === "active package file") writeFileSync(file, "");
   chmodSync(file, 0o664);
   const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => { throw new Error("child started"); });
@@ -416,7 +416,7 @@ it("refuses an unsafe staged ancestor dependency before starting any child", asy
 
 it.each(["stage file", "active file", "node file"] as const)("refuses a foreign-owned %s before starting any child", async kind => {
   const { input } = fixture();
-  const target = kind === "stage file" ? join(input.stageDir, "dist/roam/cli.mjs") : kind === "active file" ? input.activeCli : input.node;
+  const target = kind === "stage file" ? join(input.stageDir, "dist", "roam", "cli.mjs") : kind === "active file" ? input.activeCli : input.node;
   const actual = nodeFs.lstatSync, fileSpy = vi.spyOn(nodeFs, "lstatSync");
   fileSpy.mockImplementation(((path: Parameters<typeof actual>[0], ...args: unknown[]) => {
     const stat = actual(path, ...(args as []));
@@ -447,7 +447,7 @@ it.each(["package parent", "outer ancestor"] as const)("refuses an unsafe active
 
 it.each(["active", "stage", "dependency"] as const)("rechecks %s bytes after checking permissions and before starting any child", async kind => {
   const { input, files, evidence } = fixture(false, true);
-  const target = kind === "active" ? input.activeCli : kind === "stage" ? join(input.stageDir, "dist/roam/cli.mjs") : join(input.depsRoot, "better-sqlite3/lib/index.js");
+  const target = kind === "active" ? input.activeCli : kind === "stage" ? join(input.stageDir, "dist", "roam", "cli.mjs") : join(input.depsRoot, "better-sqlite3/lib/index.js");
   const actual = nodeFs.lstatSync, fileSpy = vi.spyOn(nodeFs, "lstatSync");
   let changed = false;
   fileSpy.mockImplementation(((path: Parameters<typeof actual>[0], ...args: unknown[]) => {
@@ -478,7 +478,7 @@ it("does not start a help child when the runtime makes the active CLI directory 
 it("does not start a help child when the runtime changes the staged tree", async () => {
   const { input, files, evidence } = fixture(false, true);
   const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
-    writeFileSync(join(input.stageDir, "dist/roam/cli.mjs"), "changed");
+    writeFileSync(join(input.stageDir, "dist", "roam", "cli.mjs"), "changed");
     return { pid: 0, output: [], stdout: JSON.stringify([process.execPath, process.versions.node]), stderr: "", status: 0, signal: null };
   });
   syncBuiltinESMExports();

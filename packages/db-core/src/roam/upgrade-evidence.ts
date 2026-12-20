@@ -32,9 +32,13 @@ const text = (v: unknown): v is string => typeof v === "string" && !!v.trim() &&
 const integer = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const time = (v: unknown): v is number => integer(v) && v <= 8640000000000000;
 
+export function validOriginalUuid(value: unknown): value is string {
+  return text(value) && /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(value);
+}
+
 function original(instance: string, row: Record<string, unknown>): Original | undefined {
   const { id, session_id: session, uuid, seq, text: body, created_at: created, updated_at: updated, done } = row;
-  if (!integer(id) || !text(session) || !text(uuid) || !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(uuid) ||
+  if (!integer(id) || !text(session) || !validOriginalUuid(uuid) ||
       !integer(seq) || !seq || !text(body) || !time(created) || !(updated === null || time(updated)) || !(done === 0 || done === 1)) return;
   return { instance, id, digest: evidenceDigest(row), session, uuid, seq, text: body, created, updated, done };
 }

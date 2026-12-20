@@ -11,7 +11,7 @@ import { LedgerUpgradeHold } from "./upgrade-state";
 import { GENERATED_TRIGGERS } from "./generated";
 import { canonicalScopedJson, portableEnvelope, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import { checkHomeChain } from "./upgrade-history";
-import { checkDelivery, originalChanges, proveMovedHistory, type ReadDeparture } from "./upgrade-evidence";
+import { checkDelivery, originalChanges, proveMovedHistory, validOriginalUuid, type ReadDeparture } from "./upgrade-evidence";
 import { estimateEvidenceTables } from "./upgrade-budget";
 import type { Entity, JsonObject, Scope, StoredRecord } from "./types";
 
@@ -1516,7 +1516,8 @@ function proveRoaming(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile,
 function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile): FileVerdict["impact"] {
   const part = origin.content, inventory = file.inventory;
   const sessions = inventory?.tables.sessions?.rows, todos = inventory?.tables.todos;
-  const observed = Array.isArray(sessions) ? sessions : [];
+  // Repo session rows do not establish worktree ancestry.
+  const observed = file.scope !== "repo" && Array.isArray(sessions) ? sessions : [];
   const knownMachines = new Set(e.parts.map(item => item.content.machine));
   const missingOrigins = [...new Set(observed.map(row => row.origin_machine).filter((machine): machine is string =>
     isRoamUuid(machine) && !knownMachines.has(machine)))].sort();
@@ -1540,7 +1541,7 @@ function impactFacts(e: CohortEvidence, origin: ReplayOrigin, file: ReplayFile):
   }).map(row => String(row.id));
   const repoLayoutUnproved = file.scope === "repo" && !!todos &&
     (!["id", "session_id", "seq", "text", "done", "created_at", "updated_at"].every(column => todos.columns.includes(column)) ||
-      todos.rows.some(row => !validText(row.uuid) || row.done !== 0 && row.done !== 1));
+      todos.rows.some(row => !validOriginalUuid(row.uuid) || row.done !== 0 && row.done !== 1));
   if (file.scope === "repo" && todos && repoLayoutUnproved) {
     for (const row of todos.rows) if (validText(row.session_id) && !unresolvedSessions.includes(row.session_id)) unresolvedSessions.push(row.session_id);
   }

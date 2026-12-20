@@ -6,7 +6,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "n
 import { gunzipSync } from "node:zlib";
 
 export type FileDigest = { path: string; sha256: string };
-export type DependencyDigest = FileDigest & { version: string };
+export type DependencyDigest = FileDigest & { size: number; version?: string };
 export type LaunchInput = {
   node: string;
   path: string;
@@ -46,12 +46,14 @@ function manifest(files: readonly FileDigest[]): FileDigest[] {
   return result.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
 function dependencyManifest(deps: readonly DependencyDigest[]): DependencyDigest[] {
-  if (!Array.isArray(deps) || deps.length > 16) throw new Error();
-  const versions = new Map(deps.map(item => [item.path, item.version]));
+  if (!Array.isArray(deps)) throw new Error();
+  const byPath = new Map(deps.map(item => [item.path, item]));
+  let total = 0;
   return manifest(deps).map(file => {
-    const version = versions.get(file.path);
-    if (typeof version !== "string" || !/^[A-Za-z0-9._+-]{1,128}$/.test(version)) throw new Error();
-    return { ...file, version };
+    const { size, version } = byPath.get(file.path)!;
+    if (!Number.isSafeInteger(size) || size < 0 || (total += size) > MAX_BYTES ||
+      version !== undefined && (typeof version !== "string" || !/^[A-Za-z0-9._+-]{1,128}$/.test(version))) throw new Error();
+    return { ...file, size, ...(version === undefined ? {} : { version }) };
   });
 }
 function archiveFiles(path: string, digest: string): FileDigest[] {
@@ -142,29 +144,39 @@ function packageInfo(p) {
 }
 function evidence(p,version) {
   p=fs.realpathSync(p); if (!inside(p)) throw 0;
-  return {path:path.relative(root,p).split(path.sep).join('/'),sha256:createHash('sha256').update(read(p)).digest('hex'),version};
+  const bytes=read(p);
+  return {path:path.relative(root,p).split(path.sep).join('/'),sha256:createHash('sha256').update(bytes).digest('hex'),size:bytes.length,...(version===undefined?{}:{version})};
 }
-const expected=JSON.parse(process.env.SPIDER_PREFLIGHT_DEPS), mismatch=Symbol('deps-digest');
+const expected=JSON.parse(fs.readFileSync(0,'utf8')), mismatch=Symbol('deps-digest');
 function verifyExpected() {
   if (!expected) return;
   try {
     for (const file of expected) {
-      const p=fs.realpathSync(path.join(root,file.path));
-      if (!inside(p) || createHash('sha256').update(read(p)).digest('hex')!==file.sha256) throw 0;
+      const named=path.join(root,file.path), p=fs.realpathSync(named);
+      if (p!==named || !inside(p)) throw 0;
+      const bytes=read(p);
+      if (bytes.length!==file.size || createHash('sha256').update(bytes).digest('hex')!==file.sha256) throw 0;
     }
   } catch { throw mismatch; }
 }
 function verifyRecorded(p) {
   if (expected && !expected.some(file=>path.join(root,file.path)===fs.realpathSync(p))) throw mismatch;
 }
-const loaded=[], moduleLoader=require('node:module'), loadNative=moduleLoader._extensions['.node'];
+const loaded=[], jsLoaded=new Map(), moduleLoader=require('node:module'), loadNative=moduleLoader._extensions['.node'], loadJs=moduleLoader._extensions['.js'];
+moduleLoader._extensions['.js']=(mod,file)=>{
+  const before=evidence(file), previous=jsLoaded.get(before.path);
+  if (previous && JSON.stringify(previous)!==JSON.stringify(before)) throw expected?mismatch:0;
+  loadJs(mod,file);
+  if (JSON.stringify(before)!==JSON.stringify(evidence(file))) throw expected?mismatch:0;
+  jsLoaded.set(before.path,before);
+};
 moduleLoader._extensions['.node']=(mod,file)=>{
   verifyExpected();
   if (!inside(file)) throw 0;
   const info=packageInfo(file), before=evidence(file,info.version);
   verifyRecorded(info.file); verifyRecorded(file);
   loadNative(mod,file); if (JSON.stringify(before)!==JSON.stringify(evidence(file,info.version))) throw 0;
-  loaded.push({file:fs.realpathSync(file),before});
+  loaded.push({file:fs.realpathSync(file),before,manifest:evidence(info.file,info.version)});
 };
 let db, sqlite, binding;
 try {
@@ -182,9 +194,15 @@ try {
   const ext=packageInfo(extension), before=evidence(extension,ext.version);
   verifyExpected(); verifyRecorded(ext.file); verifyRecorded(extension); db.loadExtension(extension); db.exec('CREATE VIRTUAL TABLE v USING vec0(embedding float[4])');
   if (JSON.stringify(before)!==JSON.stringify(evidence(extension,ext.version)) || !Object.keys(require.cache).every(inside)) throw 0;
-  const records=[evidence(sqlite.file,sqlite.version),loaded[0].before,evidence(vec.file,vec.version),
+  const records=[evidence(sqlite.file,sqlite.version),...loaded.flatMap(item=>[item.manifest,item.before]),evidence(vec.file,vec.version),
     evidence(ext.file,ext.version),before];
-  process.stdout.write(JSON.stringify([...new Map(records.map(row=>[row.path,row])).values()]));
+  const byPath=new Map(records.map(row=>[row.path,row]));
+  for (const row of [...jsLoaded.values(),...Object.keys(require.cache).map(p=>evidence(p))]) {
+    const current=evidence(path.join(root,row.path)), prior=byPath.get(row.path);
+    if (row.size!==current.size || row.sha256!==current.sha256 || prior && (prior.size!==row.size || prior.sha256!==row.sha256)) throw expected?mismatch:0;
+    if (!prior) byPath.set(row.path,row);
+  }
+  process.stdout.write(JSON.stringify([...byPath.values()]));
 } catch (error) { process.stdout.write(error===mismatch?'deps-digest':'vector'); process.exitCode=1; }
 finally { db.close(); }
 `;
@@ -225,8 +243,10 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
   const dependenciesUnchanged = () => {
     try {
       for (const file of expectedDeps ?? []) {
-        const path = realpathSync(join(deps, file.path));
-        if (!path.startsWith(deps + sep) || hash(readBounded(path, MAX_BYTES)) !== file.sha256) throw new Error();
+        const named = join(deps, file.path), path = realpathSync(named);
+        if (path !== named || !path.startsWith(deps + sep)) throw new Error();
+        const bytes = readBounded(path, file.size);
+        if (bytes.length !== file.size || hash(bytes) !== file.sha256) throw new Error();
       }
       return true;
     } catch { return false; }
@@ -238,7 +258,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
     const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1" };
     const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
-    const run = (args: string[], extraEnv: Record<string, string> = {}) => spawnSync(input.node, args, { cwd: home, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 4096 });
+    const run = (args: string[], stdin?: string) => spawnSync(input.node, args, { cwd: home, env, input: stdin, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
     const runtime = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node]))"]);
     try {
       if (failed(runtime)) throw new Error();
@@ -254,7 +274,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       if (!unchanged()) return fail("stage-digest");
     }
     if (!dependenciesUnchanged()) return fail("deps-digest");
-    const native = run(["-e", nativeProbe, stage, deps], { SPIDER_PREFLIGHT_DEPS: JSON.stringify(expectedDeps ?? null) });
+    const native = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null));
     if (failed(native)) return fail(native.stdout === "deps-digest" ? "deps-digest" : native.stdout === "vector" ? "vector" : "native");
     let evidence: DependencyDigest[];
     try { evidence = dependencyManifest(JSON.parse(native.stdout)); } catch { return fail("native"); }

@@ -53,7 +53,7 @@ test("holds without an inventory provider and publishes nothing", async () => {
 
 test("uses guarded backup providers with an injected inventory", async () => {
   const { request, providers } = fixture();
-  onTestFinished(() => vi.restoreAllMocks());
+  onTestFinished(() => { vi.restoreAllMocks(); });
   vi.spyOn(guard, "createBackupGuard").mockImplementation(providers.createBackupGuard);
   vi.spyOn(backup, "backupStores").mockImplementation(providers.backupStores);
   const inventory = { sealInventory: providers.sealInventory, collectRehearsal: providers.collectRehearsal };

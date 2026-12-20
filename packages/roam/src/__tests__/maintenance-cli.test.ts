@@ -30,7 +30,7 @@ function fixture(failed?: "authority" | "loaderCapability" | "externalInhibition
   vi.spyOn(process, "kill").mockImplementation(() => true);
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   const file = join(root, "roam", "record.json");
-  const record = { version: 1, run, machine, action: run, releaseSha256: digest, rosterSha256: digest,
+  const record = { version: 1 as const, run, machine, action: run, releaseSha256: digest, rosterSha256: digest,
     observedAt: Date.now() - 1000, expiresAt: Date.now() + 60000, preflight: join(root, "roam", "preflight", run, machine, "proof.json"),
     authoritySha256: digest, loadersSha256: digest, inhibitionSha256: digest };
   writeFileSync(file, JSON.stringify(record), { mode: 0o600 });

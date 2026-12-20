@@ -7,7 +7,7 @@ const run = "a1111111-1111-4111-8111-111111111111";
 function fixture() {
   const root = dirname(scratchDbPath("deploy-join-cli"));
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
-  onTestFinished(() => vi.unstubAllEnvs());
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   const output: string[] = [], errors: string[] = [];
   return { root, output, errors, io: { out: (s: string) => output.push(s), err: (s: string) => errors.push(s) } };
 }

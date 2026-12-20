@@ -5,6 +5,7 @@ import { join, posix } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
 import type { Peer, Transport } from "../contracts";
+import type { ProbeFileRoute } from "../preflight-transfer";
 import { withParts } from "../preflight-parts";
 
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -25,8 +26,8 @@ function fixture() {
   const manifest = { run, releaseSha256: release, cohort: "demo", entries };
   const save = () => writeFileSync(join(scratch, "parts.json"), JSON.stringify(manifest), { mode: 0o600 }); save();
   const request = { run, releaseSha256: release, cohort: "demo", machines, sources, metadataSha256: "b".repeat(64), scratch, writers: [], stores: [], holders: [] };
-  const files = new Map(peers.map((peer, i) => [posix.join(peer.globalRoot, "roam", "preflight", run, "part.json"), bytes[i]]));
-  const routeFor = async (peer: Peer) => ({
+  const files = new Map<string, Buffer>(peers.map((peer, i) => [posix.join(peer.globalRoot, "roam", "preflight", run, "part.json"), bytes[i]]));
+  const routeFor = async (peer: Peer): Promise<ProbeFileRoute> => ({
     resolve: async () => peer.machineId,
     put: async (path: string, value: Buffer) => { files.set(path, value); },
     read: async (path: string, max: number) => { const b = files.get(path); if (!b) throw new Error("not-found"); if (b.length > max) throw new Error("too-large"); return b; },

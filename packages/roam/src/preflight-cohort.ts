@@ -115,7 +115,7 @@ export async function runRehearsal(input: unknown, io: IO, ports?: Ports): Promi
     try {
       if (!ports) fail("unavailable");
       validate(value.request, ports.site);
-      if (value.machine !== ports.site.machineId) fail("source-mismatch");
+      if (!("machine" in value) || value.machine !== ports.site.machineId) fail("source-mismatch");
       const makePart = ports.makePart ?? (await import("./preflight-part")).makePart;
       await makePart(value.request, value.machine);
       result = { ok: true };

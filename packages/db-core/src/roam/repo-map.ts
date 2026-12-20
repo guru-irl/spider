@@ -381,6 +381,17 @@ function sameFile(a: Pick<StoreLink, "dev" | "ino">, b: Pick<StoreLink, "dev" | 
   return a.dev === b.dev && a.ino === b.ino;
 }
 
+// Compare two observations of the checkout itself strictly, even when the
+// saved mapping device may have been renumbered by macOS.
+function safeCheckoutIdentity(file: string): Pick<StoreLink, "dev" | "ino"> | undefined {
+  try {
+    const stat = lstatSync(file, { bigint: true });
+    if (!stat.isFile() || stat.isSymbolicLink() || typeof process.getuid !== "function" ||
+        stat.uid !== BigInt(process.getuid()) || realpathSync(file) !== file) return undefined;
+    return { dev: String(stat.dev), ino: String(stat.ino) };
+  } catch { return undefined; }
+}
+
 function catalogMachineId(catalog: Db): MachineId {
   const machine = catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1 AND (store_key='global' OR store_key IS NULL)").pluck().get();
   if (!isRoamUuid(machine)) throw new Error("Invalid roaming catalog machine identity");
@@ -407,6 +418,7 @@ function checkLegacyLocator(catalog: Db, key: StoreKey, file: string, repairing?
   if (file !== privateFile && exists(privateFile)) {
     // Only the old mapping protocol may have left a second file, and only its
     // committed redirect plus durable replica fence makes that file inert.
+    const before = safeCheckoutIdentity(file);
     const replica = openRoamPathReadOnly(privateFile);
     try {
       if (mappingRedirect(catalog, key) !== file || !replica || !replica.prepare(`SELECT 1 FROM roam_meta WHERE id=1 AND store_key=? AND machine_id=?
@@ -414,8 +426,15 @@ function checkLegacyLocator(catalog: Db, key: StoreKey, file: string, repairing?
         throw new Error(`Store link conflict: ${key} already has a different locator`);
       const hint = readLocal<MappingFenceTarget>(replica, FENCE_TARGET, key);
       const target = fileIdentity(file);
-      if (!hint || hint.file !== file || hint.device !== target.dev || hint.inode !== target.ino)
+      if (!hint || hint.file !== file || hint.inode !== target.ino)
         throw new Error("Changed mapping fence target");
+      if (hint.device !== target.dev) {
+        const after = safeCheckoutIdentity(file);
+        if (typeof hint.device !== "string" || !/^(0|[1-9][0-9]*)$/.test(hint.device) ||
+            !before || !after || !sameFile(before, target) || !sameFile(before, after) ||
+            !matchesSavedInodeAtSamePath({ dev: hint.device, ino: hint.inode }, target))
+          throw new Error("Changed mapping fence target");
+      }
     } finally { replica?.close(); }
   }
 }
@@ -609,9 +628,8 @@ function proveOldReplica(file: string, key: StoreKey, source: StoreLink, checkou
       (renumbered ? ": device renumbered but identity unproved" : ""));
     const checkCheckout = () => {
       try {
-        const stat = lstatSync(source.file, { bigint: true });
-        if (!stat.isFile() || stat.isSymbolicLink() || typeof process.getuid !== "function" || stat.uid !== BigInt(process.getuid()) ||
-            String(stat.dev) !== source.dev || String(stat.ino) !== source.ino || realpathSync(source.file) !== source.file) throw ambiguous();
+        const current = safeCheckoutIdentity(source.file);
+        if (!current || !sameFile(current, source)) throw ambiguous();
       } catch { throw ambiguous(); }
     };
     // A reboot may renumber a volume; only relax the saved device at this exact path.
@@ -619,7 +637,8 @@ function proveOldReplica(file: string, key: StoreKey, source: StoreLink, checkou
     const meta = replica.prepare("SELECT machine_id,store_key,stream_id FROM roam_meta WHERE id=1").get() as
       { machine_id: unknown; store_key: unknown; stream_id: string } | undefined;
     if (meta?.machine_id !== source.machineId || meta.store_key !== key || !hint || hint.file !== source.file || hint.inode !== source.ino ||
-        (renumbered && (typeof hint.device !== "string" || !/^(0|[1-9][0-9]*)$/.test(hint.device))) ||
+        (renumbered && (typeof hint.device !== "string" || !/^(0|[1-9][0-9]*)$/.test(hint.device) ||
+          !matchesSavedInodeAtSamePath({ dev: hint.device, ino: hint.inode }, source))) ||
         !replica.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM)) throw ambiguous();
     if (pending) { // A committed redirect already followed the verified merge.
       const cursor = checkout.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(meta.machine_id, meta.stream_id);

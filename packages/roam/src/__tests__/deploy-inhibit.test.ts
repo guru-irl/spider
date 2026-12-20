@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import nodeFs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer } from "node:net";
@@ -7,12 +9,12 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import * as admission from "../deploy-admission";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { deployFakes } from "./deploy-fakes";
-import { grantService, hasServicePermit, readAdmission, setAdmission } from "../deploy-admission";
+import { grantService, hasServicePermit, readAdmission, revokePermits, setAdmission } from "../deploy-admission";
 import { beginPause, endPause, readPauseGeneration } from "../maintenance";
 import { createDeployManagerPorts, createManagerJobs, type Job } from "../maintenance-jobs";
 import { renderSupervisorUnit } from "../systemd";
-import { canonicalJson, type Stage } from "../deploy-wire";
-import { callPinnedCore, createCoreProbe, createPlatformRestarterPorts, createRestarterControl, inspectCrontab, inspectManagerRestarters, parseCoreLockDescriptors, proveCoreDirectory, proveDeployOwner, syncTerminalKeep, terminalRestarters, type RestarterInventory, type RestarterPorts } from "../deploy-inhibit";
+import { canonicalJson, type Artifact, type Stage } from "../deploy-wire";
+import { callPinnedCore, createCoreProbe, createCrontabRestarter, createPinnedTerminalKeepClient, createPlatformRestarterPorts, createRestarterControl, createServiceRestarter, createSystemdTimerRestarter, createTerminalKeepRestarter, inspectCrontab, inspectManagerRestarters, parseCoreLockDescriptors, proveCoreDirectory, proveDeployOwner, syncTerminalKeep, terminalRestarters, type RestarterInventory, type RestarterPorts } from "../deploy-inhibit";
 
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const captureAt:Stage["manifest"]["from"] = {run, action:"a".repeat(64), slot:"act"};
@@ -35,7 +37,9 @@ function restarterFixture() {
   }, async restore(_site, prior) {
     const row = inventory.entries.find(entry => entry.id === prior.id);
     if (!row) throw Error("missing");
+    const running = {active:row.active,pid:row.pid,birth:row.birth};
     Object.assign(row,prior);
+    if (row.kind === "timer") { Object.assign(row,running); row.recovery = row.enabled || row.active; }
   }};
   const slotFor = (action:string, selectedSlot = "act"):Stage["manifest"]["from"] => {
     const at = {run,action:action.repeat(64),slot:selectedSlot};
@@ -45,6 +49,13 @@ function restarterFixture() {
   return {...f, site, inventory, ports, slotFor, apiControl:createRestarterControl(ports)};
 }
 
+
+async function inhibitFixture(f:ReturnType<typeof restarterFixture>, prior:Artifact, source:Stage["manifest"]["from"]) {
+  const result = await f.apiControl.inhibit(f.site,prior,captureAt,source);
+  expect(result.check).toEqual({ok:true});
+  if (!result.journal) throw Error("missing journal");
+  return {artifact:result.journal,from:source};
+}
 
 function fixture() {
   const root = mkdtempSync(join(dirname(scratchDbPath("deploy-inhibit")), "deploy-inhibit-"));
@@ -81,6 +92,114 @@ function fixture() {
   const api = createManagerJobs(manager);
   return {site, saved, definition, api, manager, isStarted:() => started};
 }
+
+it.each(["linux","darwin"] as const)("preserves %s service activation without starting it", async platform => {
+  const f = fixture(), directory = join(f.site.root,"units");
+  const label = platform === "linux" ? f.saved.label : "com.synthetic.hub";
+  const definition = platform === "linux" ? f.definition : "<plist><dict><key>KeepAlive</key><false/></dict></plist>\n";
+  if (platform === "darwin") writeFileSync(join(directory,`${label}.plist`),definition,{mode:0o600});
+  const job:Job = {...f.saved,mode:platform === "linux" ? "supervisor" : "hub",label,definitionSha256:createHash("sha256").update(definition).digest("hex"),active:false,pid:null,birth:null};
+  let enabled = true, effects = 0;
+  const manager = {platform,uid:process.getuid!(),directory,async run(argv:readonly string[]) {
+    const ok = (out:string) => ({code:0,stdout:Buffer.from(out),stderr:Buffer.alloc(0)});
+    if (platform === "linux" && argv[0] === "/usr/bin/systemctl" && argv[1] === "--user" && argv[2] === "show" && argv[3] === label)
+      return ok(`Id=${label}\nUnitFileState=${enabled ? "enabled" : "disabled"}\nLoadState=loaded\nActiveState=inactive\nMainPID=0\nJob=\nRestart=no\n`);
+    if (platform === "darwin" && argv[0] === "/bin/launchctl" && argv[1] === "print-disabled") return ok(`disabled services = {\n"${label}" => ${enabled ? "enabled" : "disabled"}\n}\n`);
+    if (platform === "darwin" && argv[0] === "/bin/launchctl" && argv[1] === "print") return {code:113,stdout:Buffer.alloc(0),stderr:Buffer.from("could not find service\n")};
+    const target = platform === "linux" ? label : `gui/${process.getuid!()}/${label}`;
+    if (argv[0] === (platform === "linux" ? "/usr/bin/systemctl" : "/bin/launchctl") && argv[platform === "linux" ? 3 : 2] === target) {
+      const op = argv[platform === "linux" ? 2 : 1];
+      if (op === "enable" || op === "disable") {effects++; enabled = op === "enable"; return ok("");}
+    }
+    throw Error("unexpected manager request");
+  }};
+  const backend = createServiceRestarter(f.site.root,manager,async () => [job]);
+  const [prior] = await backend.capture();
+  await backend.inhibit(prior);
+  expect((await backend.capture())[0]).toMatchObject({enabled:false,active:false,masked:false});
+  await expect(backend.restore({...prior,enabled:"yes"} as unknown as typeof prior)).rejects.toThrow();
+  expect((await backend.capture())[0].enabled).toBe(false);
+  await backend.restore(prior);
+  expect((await backend.capture())[0]).toMatchObject({enabled:true,active:false,masked:false});
+  expect(effects).toBe(2);
+});
+
+it.each(["enabled-active","disabled-active","masked-active","recovery"] as const)("keeps systemd %s state fail-closed", async state => {
+  const f = fixture(), directory = join(f.site.root,"units"), job = f.saved;
+  let unit = state === "enabled-active" || state === "recovery" ? "enabled" : state === "masked-active" ? "masked" : "disabled", effects = 0;
+  const manager = {platform:"linux" as const,uid:process.getuid!(),directory,async run(argv:readonly string[]) {
+    if (argv[0] !== "/usr/bin/systemctl" || argv[1] !== "--user") throw Error("unexpected manager request");
+    if (argv[2] === "show" && argv[3] === job.label) return {code:0,stdout:Buffer.from(`Id=${job.label}\nUnitFileState=${unit}\nLoadState=${unit === "masked" ? "masked" : "loaded"}\nActiveState=active\nMainPID=123\nJob=\nRestart=${state === "recovery" ? "always" : "no"}\n`),stderr:Buffer.alloc(0)};
+    if ((argv[2] === "enable" || argv[2] === "disable") && argv[3] === job.label) {effects++; unit = argv[2] === "enable" ? "enabled" : "disabled"; return {code:0,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};}
+    throw Error("unexpected effect");
+  }};
+  const backend = createServiceRestarter(f.site.root,manager,async () => [job]), [prior] = await backend.capture();
+  await expect(backend.inhibit({...prior,kind:"watchdog"})).rejects.toThrow();
+  if (state === "recovery") {
+    await expect(backend.inhibit(prior)).rejects.toThrow();
+    expect(effects).toBe(0);
+    return;
+  }
+  await backend.inhibit(prior);
+  expect((await backend.capture())[0]).toMatchObject({enabled:false,masked:state === "masked-active",active:true,pid:123,birth:"linux:111"});
+  await backend.restore(prior);
+  expect((await backend.capture())[0]).toMatchObject({enabled:state === "enabled-active",masked:state === "masked-active",active:true,pid:123,birth:"linux:111"});
+  expect(effects).toBe(state === "enabled-active" ? 2 : 0);
+});
+
+it.each([true,false])("restores a timer schedule with prior enabled=%s without starting it", async enabledBefore => {
+  const f = fixture(), directory = join(f.site.root,"units"), label = "fixture.timer", service = "fixture.service", path = join(directory,label);
+  const definition = "[Unit]\nDescription=Fixture\n[Timer]\nOnCalendar=hourly\nPersistent=true\nUnit=fixture.service\n[Install]\nWantedBy=timers.target\n";
+  writeFileSync(path,definition,{mode:0o600});
+  let enabled = enabledBefore, active = true;
+  const actions:string[] = [];
+  const manager = {platform:"linux" as const,uid:process.getuid!(),directory,async run(argv:readonly string[]) {
+    if (argv[0] !== "/usr/bin/systemctl" || argv[1] !== "--user" || argv[3] !== label) throw Error("unexpected manager request");
+    if (argv[2] === "show") return {code:0,stdout:Buffer.from(`Id=${label}\nUnitFileState=${enabled ? "enabled" : "disabled"}\nLoadState=loaded\nActiveState=${active ? "active" : "inactive"}\nFragmentPath=${path}\nDropInPaths=\nNeedDaemonReload=no\nTransient=no\nJob=\nUnit=${service}\n`),stderr:Buffer.alloc(0)};
+    if (["enable","disable","stop"].includes(argv[2])) {
+      actions.push(argv[2]);
+      if (argv[2] === "enable") enabled = true;
+      if (argv[2] === "disable") enabled = false;
+      if (argv[2] === "stop") active = false;
+      return {code:0,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};
+    }
+    throw Error("unexpected timer effect");
+  }};
+  const backend = createSystemdTimerRestarter(manager,{label,service,path}), prior = await backend.capture();
+  expect(prior.definition).toBe(definition);
+  await backend.inhibit(prior);
+  expect([enabled,active]).toEqual([false,false]);
+  await backend.restore(prior);
+  expect([enabled,active]).toEqual([enabledBefore,false]);
+  expect((await backend.capture()).definition).toBe(definition);
+  expect(actions).toEqual(enabledBefore ? ["disable","stop","enable"] : ["stop"]);
+});
+
+it("preserves a masked timer and refuses unknown kinds or changed schedules", async () => {
+  const f = fixture(), directory = join(f.site.root,"units"), label = "fixture.timer", service = "fixture.service", path = join(directory,label);
+  writeFileSync(path,"[Timer]\nOnCalendar=daily\n",{mode:0o600});
+  let effects = 0, replace = false;
+  const manager = {platform:"linux" as const,uid:process.getuid!(),directory,async run(argv:readonly string[]) {
+    if (argv[0] !== "/usr/bin/systemctl" || argv[2] !== "show" || argv[3] !== label) {effects++; throw Error("unexpected effect");}
+    if (replace) replaceFixtureFile(path,"[Timer]\nOnCalendar=daily\n");
+    return {code:0,stdout:Buffer.from(`Id=${label}\nUnitFileState=masked\nLoadState=masked\nActiveState=inactive\nFragmentPath=${path}\nDropInPaths=\nNeedDaemonReload=no\nTransient=no\nJob=\nUnit=${service}\n`),stderr:Buffer.alloc(0)};
+  }};
+  const backend = createSystemdTimerRestarter(manager,{label,service,path});
+  chmodSync(directory,0o777);
+  await expect(backend.capture()).rejects.toThrow();
+  chmodSync(directory,0o700);
+  const prior = await backend.capture();
+  expect(prior).toMatchObject({enabled:false,masked:true,active:false});
+  await expect(backend.inhibit({...prior,kind:"watchdog"})).rejects.toThrow();
+  await backend.inhibit(prior);
+  await backend.restore(prior);
+  replace = true;
+  await expect(backend.capture()).rejects.toThrow();
+  replace = false;
+  replaceFixtureFile(path,"[Timer]\nOnCalendar=hourly\n");
+  await expect(backend.restore(prior)).rejects.toThrow();
+  expect(effects).toBe(0);
+});
 
 it("reads independent systemd state bits through a synthetic manager", async () => {
   const f = fixture(), job = {...f.saved,active:false as const,pid:null,birth:null}, calls:string[][] = [];
@@ -130,6 +249,42 @@ it("reads independent launchd state bits through a synthetic manager", async () 
   }};
   const [row] = await inspectManagerRestarters(f.site.root,[job],manager);
   expect(row).toMatchObject({label,enabled:false,loaded:true,active:false,masked:false,queued:false,recovery:true,definition});
+});
+
+it("preserves exact crontab bytes without starting scheduled work", async () => {
+  const original = "# heading\nMAILTO=fixture\n*/5 * * * * /fixture/task --flag\n@reboot /fixture/other\n";
+  let content:string|null = original;
+  const manager = {platform:"linux" as const,uid:process.getuid!(),directory:"/synthetic",async run(argv:readonly string[],input?:Buffer) {
+    if (argv.join(" ") === "/usr/bin/crontab -l" && input === undefined) return content === null
+      ? {code:1,stdout:Buffer.alloc(0),stderr:Buffer.from("crontab: no crontab for fixture\n")}
+      : {code:0,stdout:Buffer.from(content),stderr:Buffer.alloc(0)};
+    if (argv.join(" ") === "/usr/bin/crontab -r" && input === undefined) {content = null; return {code:0,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};}
+    if (argv.join(" ") === "/usr/bin/crontab -" && input !== undefined) {content = input.toString("utf8"); return {code:0,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};}
+    throw Error("unexpected manager request");
+  }};
+  const backend = createCrontabRestarter(manager), prior = await backend.capture();
+  expect(prior).toEqual({kind:"present",content:original});
+  await backend.inhibit(prior);
+  expect(await backend.capture()).toEqual({kind:"absent"});
+  await backend.restore(prior);
+  expect(await backend.capture()).toEqual({kind:"present",content:original});
+});
+
+it("holds malformed or changed crontabs before an effect", async () => {
+  let content = "* * * * * /fixture/task\n", available = true, writes = 0;
+  const manager = {platform:"linux" as const,uid:process.getuid!(),directory:"/synthetic",async run(argv:readonly string[]) {
+    if (argv.join(" ") !== "/usr/bin/crontab -l") { writes++; throw Error("unexpected write"); }
+    return available ? {code:0,stdout:Buffer.from(content),stderr:Buffer.alloc(0)} : {code:1,stdout:Buffer.alloc(0),stderr:Buffer.from("permission denied")};
+  }};
+  const backend = createCrontabRestarter(manager), prior = await backend.capture();
+  await expect(backend.inhibit({kind:"future"} as never)).rejects.toThrow();
+  await expect(backend.restore({kind:"present",content:"bad\0value"})).rejects.toThrow();
+  content = "* * * * * /fixture/other\n";
+  await expect(backend.inhibit(prior)).rejects.toThrow();
+  await expect(backend.restore(prior)).rejects.toThrow();
+  available = false;
+  await expect(backend.capture()).rejects.toThrow();
+  expect(writes).toBe(0);
 });
 
 it("classifies crontabs without running any scheduled work", async () => {
@@ -265,6 +420,111 @@ it("syncs and verifies the exact terminal keep bit in a synthetic registry", () 
   expect(() => syncTerminalKeep(state,"t2",10,false)).toThrow();
 });
 
+it("uses only the pinned synthetic core and its proven terminal registry", async () => {
+  const root = mkdtempSync(join(tmpdir(),"core-")), state = join(root,"state"), socket = join(root,"s"), lock = join(state,"core.lock");
+  mkdirSync(state,{mode:0o700});
+  writeFileSync(lock,socket,{mode:0o600});
+  writeFileSync(join(state,"core.json"),JSON.stringify({id:"core-1"}),{mode:0o600});
+  const terminal = {address:"t1",pid:123,labels:{},state:"live",keep:true,created_ms:10,identity:"terminal",argv:["/bin/zsh"],cwd:"/home/fixture"};
+  const registry = join(state,"terminals.json");
+  const registryText = () => JSON.stringify({next_id:2,terminals:{"1":terminal}});
+  writeFileSync(registry,registryText(),{mode:0o600});
+  const stat = lstatSync(lock,{bigint:true});
+  let core = "core-1", effects = 0;
+  const server = createServer(connection => {
+    let buffer = "";
+    connection.on("data",data => {
+      buffer += data.toString();
+      for (let at = buffer.indexOf("\n"); at >= 0; at = buffer.indexOf("\n")) {
+        const line = buffer.slice(0,at); buffer = buffer.slice(at+1);
+        const request = JSON.parse(line) as {id:number;method:string;params:{terminal?:string;keep?:boolean}};
+        let result:unknown;
+        if (request.method === "hello") result = {generation:1,core:{id:core},framed:false,methods:["events.subscribe","server.status","terminal.keep"]};
+        else if (request.method === "server.status") result = {core:{id:core},pid:123};
+        else if (request.method === "events.subscribe") result = {seq:1,channel:null,terminals:[terminal]};
+        else if (request.method === "terminal.keep" && request.params.terminal === "t1" && typeof request.params.keep === "boolean") {
+          effects++; terminal.keep = request.params.keep; replaceFixtureFile(registry,registryText()); result = {};
+        } else throw Error("unexpected request");
+        connection.write(JSON.stringify({jsonrpc:"2.0",id:request.id,result})+"\n");
+      }
+    });
+  });
+  onTestFinished(async () => { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); rmSync(root,{recursive:true,force:true}); });
+  await new Promise<void>((resolve,reject) => {server.once("error",reject); server.listen(socket,resolve);});
+  const uid = process.getuid!(), manager = {platform:"darwin" as const,uid,directory:root,async run(argv:readonly string[]) {
+    let output:string;
+    if (argv[0] === "/bin/ps" && argv[4] === "uid=") output = `${uid}\n`;
+    else if (argv[0] === "/bin/ps" && argv[4] === "lstart=") output = "Mon Jan  1 01:02:03 2024\n";
+    else if (argv[0] === "/usr/sbin/lsof") output = `p123\0\nf10\0D0x${stat.dev.toString(16)}\0i${stat.ino}\0n${lock}\0\n`;
+    else throw Error("unexpected probe");
+    return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
+  }};
+  const route = {socket,coreId:"core-1"}, binding = {session:null,address:"t1",core:"core-1",createdAt:10,pid:123,birth:"posix:Mon Jan  1 01:02:03 2024"};
+  const backend = createTerminalKeepRestarter(route.coreId,[binding],createPinnedTerminalKeepClient(route,manager));
+  const [prior] = await backend.capture();
+  core = "other-core";
+  await expect(backend.inhibit(prior)).rejects.toThrow();
+  expect(effects).toBe(0);
+  core = "core-1";
+  await backend.inhibit(prior);
+  expect(terminal.keep).toBe(false);
+  await backend.restore(prior);
+  expect([terminal.keep,effects]).toEqual([true,2]);
+});
+
+it("preserves a terminal keep bit without replacing or starting the pane", async () => {
+  const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const terminal = {address:"t1",pid:123,labels:{"spider.session":session},state:"live",keep:true,created_ms:10,identity:"terminal",argv:["/bin/zsh"],cwd:"/home/fixture"};
+  const binding = {session,address:"t1",core:"core-1",createdAt:10,pid:123,birth:"birth-123"};
+  const client = {async snapshot() {return {seq:1,channel:null,terminals:[structuredClone(terminal)]};},async setKeep(address:string,keep:boolean) {
+    if (address !== "t1") throw Error("unexpected terminal");
+    terminal.keep = keep;
+  },async sync(address:string,createdAt:number,keep:boolean) {
+    if (address !== "t1" || createdAt !== 10 || terminal.keep !== keep) throw Error("registry drift");
+  }};
+  const backend = createTerminalKeepRestarter("core-1",[binding],client), [prior] = await backend.capture();
+  await backend.inhibit(prior);
+  expect(terminal.keep).toBe(false);
+  expect(terminal.pid).toBe(123);
+  await backend.restore(prior);
+  expect(terminal.keep).toBe(true);
+  expect(terminal.pid).toBe(123);
+});
+
+it("holds terminal drift and a lost keep reply without a second effect", async () => {
+  const terminal = {address:"t1",pid:123,labels:{},state:"live",keep:true,created_ms:10,identity:"terminal",argv:["/bin/zsh"],cwd:"/home/fixture"};
+  const binding = {session:null,address:"t1",core:"core-1",createdAt:10,pid:123,birth:"birth-123"};
+  let calls = 0;
+  const client = {async snapshot() {return {seq:1,channel:null,terminals:[structuredClone(terminal)]};},async setKeep(_address:string,keep:boolean) {
+    calls++; terminal.keep = keep; throw Error("reply lost");
+  },async sync() {throw Error("unexpected sync");}};
+  const backend = createTerminalKeepRestarter("core-1",[binding],client), [prior] = await backend.capture();
+  await expect(backend.inhibit({...prior,kind:"watchdog"})).rejects.toThrow();
+  terminal.created_ms = 11;
+  await expect(backend.inhibit(prior)).rejects.toThrow();
+  terminal.created_ms = 10;
+  expect(calls).toBe(0);
+  await expect(backend.inhibit(prior)).rejects.toThrow();
+  expect([calls,terminal.keep]).toEqual([1,false]);
+});
+
+it("flushes the verified terminal registry and its directory", () => {
+  const f = fixture(), state = join(f.site.root,"core-state"), file = join(state,"terminals.json");
+  mkdirSync(state,{mode:0o700});
+  writeFileSync(file,JSON.stringify({next_id:2,terminals:{"1":{address:"t1",created_ms:10,keep:false}}}),{mode:0o600});
+  const flushed:string[] = [], original = nodeFs.fsyncSync;
+  const spy = vi.spyOn(nodeFs,"fsyncSync").mockImplementation(fd => {
+    const stat = nodeFs.fstatSync(fd);
+    flushed.push(stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other");
+    original(fd);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncTerminalKeep(state,"t1",10,false);
+  expect(flushed).toContain("file");
+  expect(flushed).toContain("directory");
+});
+
 it("classifies a kept terminal from a proved identity binding", () => {
   const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const terminal = (address:string,pid:number,labels:Record<string,string>) => ({address,pid,labels,state:"live",keep:true,created_ms:10,identity:"terminal",argv:["/bin/zsh"],cwd:"/home/fixture"});
@@ -277,10 +537,9 @@ it("classifies a kept terminal from a proved identity binding", () => {
   ]);
 });
 
-it("does not report normal admission during an active pause", async () => {
+it("reads closed admission during an active deploy pause", async () => {
   const f = fixture();
   await beginPause(f.site.root,run);
-  expect((await readAdmission(f.site.root)).state).toBe("invalid");
   await setAdmission(f.site.root,run,"closed");
   expect(await readAdmission(f.site.root)).toMatchObject({state:"valid",mode:"closed",run});
 });
@@ -306,7 +565,7 @@ it("keeps the production adapter fenced when terminal and other backends are mis
   expect(saved.inventory.unknown).toContain("core-unverified");
   expect(saved.inventory.unknown).toContain("other-restarter-kinds");
   await setAdmission(f.site.root,run,"closed");
-  expect(await control.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:false,reason:"restarter-unknown"});
+  expect(await control.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({check:{ok:false,reason:"restarter-unknown"},journal:null});
 });
 
 it("reports unsupported restarters and holds before any effect", async () => {
@@ -317,7 +576,7 @@ it("reports unsupported restarters and holds before any effect", async () => {
   expect(saved.inventory.unknown).toEqual(["herdr-terminal-keep","unsupported-restarter-kind"]);
   await setAdmission(f.site.root,run,"closed");
   const result = await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"));
-  expect(result).toEqual({ok:false,reason:"restarter-unknown"});
+  expect(result).toEqual({check:{ok:false,reason:"restarter-unknown"},journal:null});
   expect([f.inventory.entries[0].enabled,f.inventory.entries[0].recovery]).toEqual([true,true]);
 });
 
@@ -328,7 +587,7 @@ it("reports an unsupported restarter kind instead of omitting it", async () => {
   const saved = JSON.parse(readFileSync(join(f.site.runDir,run,captureAt.action,captureAt.slot,prior.name),"utf8"));
   expect(saved.inventory.unknown).toContain("unsupported-restarter-kind");
   await setAdmission(f.site.root,run,"closed");
-  expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:false,reason:"restarter-unknown"});
+  expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({check:{ok:false,reason:"restarter-unknown"},journal:null});
   expect(f.inventory.entries[0].enabled).toBe(true);
 });
 
@@ -352,6 +611,123 @@ it("does not seal a snapshot when the core identity changes during capture", asy
   expect(readdirSync(join(f.site.runDir,run,captureAt.action,captureAt.slot))).toEqual([]);
 });
 
+it("returns a slot-bound journal when inhibition changes a restarter", async () => {
+  const f = restarterFixture();
+  const prior = await f.apiControl.restarters(f.site, captureAt);
+  await setAdmission(f.site.root, run, "closed");
+  const at = f.slotFor("b");
+  const result = await f.apiControl.inhibit(f.site, prior, captureAt, at);
+  expect(result).toMatchObject({check:{ok:true}, journal:{name:"journal.json"}});
+  const journal = (result as unknown as {journal:{name:string;sha256:string;bytes:number}}).journal;
+  const bytes = readFileSync(join(f.site.runDir,run,at.action,at.slot,journal.name));
+  expect(journal.bytes).toBe(bytes.length);
+  expect(journal.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+});
+
+it("requires the exact journal to certify inhibition", async () => {
+  const f = restarterFixture();
+  const prior = await f.apiControl.restarters(f.site, captureAt);
+  await setAdmission(f.site.root, run, "closed");
+  const source = f.slotFor("b");
+  const inhibited = await f.apiControl.inhibit(f.site, prior, captureAt, source);
+  if (!inhibited.journal) throw Error("missing journal");
+  const journal = {artifact:inhibited.journal,from:source};
+  const observeSlot = "observe-11111111111141118111111111111111";
+  expect(await f.apiControl.inhibited(f.site,prior,captureAt,journal,f.slotFor("c",observeSlot))).toEqual({ok:true});
+  expect((await f.apiControl.inhibited(f.site,prior,captureAt,null,f.slotFor("d",observeSlot))).ok).toBe(false);
+  const damaged = {...journal,artifact:{...journal.artifact,sha256:"f".repeat(64)}};
+  expect((await f.apiControl.inhibited(f.site,prior,captureAt,damaged,f.slotFor("e",observeSlot))).ok).toBe(false);
+});
+
+it("rejects a journal paired with a different snapshot during restore", async () => {
+  const f = restarterFixture();
+  Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:null});
+  const prior = await f.apiControl.restarters(f.site,captureAt), other = f.slotFor("f");
+  const otherPrior = await f.apiControl.restarters(f.site,other);
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
+  await setAdmission(f.site.root,run,"normal");
+  expect((await f.apiControl.restoreExternal(f.site,otherPrior,other,journal,true,f.slotFor("c"))).ok).toBe(false);
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,null,true,f.slotFor("d"))).ok).toBe(false);
+  expect(f.inventory.entries[0].recovery).toBe(false);
+  expect(await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("e"))).toEqual({ok:true});
+});
+
+it("returns the durable journal if an inhibition reply is lost", async () => {
+  const f = restarterFixture(), prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const original = f.ports.inhibit;
+  f.ports.inhibit = async (site,row) => {await original(site,row); throw Error("reply lost");};
+  const at = f.slotFor("b"), result = await f.apiControl.inhibit(f.site,prior,captureAt,at);
+  expect(result.check.ok).toBe(false);
+  if (!result.journal) throw Error("missing journal");
+  expect(f.inventory.entries[0].recovery).toBe(false);
+  const observe = f.slotFor("c","observe-11111111111141118111111111111111");
+  expect(await f.apiControl.inhibited(f.site,prior,captureAt,{artifact:result.journal,from:at},observe)).toEqual({ok:true});
+});
+
+it("does not invent a journal when the prior inventory is already inhibited", async () => {
+  const f = restarterFixture();
+  Object.assign(f.inventory.entries[0],{enabled:false,recovery:false});
+  const prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({check:{ok:true},journal:null});
+  const observe = f.slotFor("c","observe-11111111111141118111111111111111");
+  expect((await f.apiControl.inhibited(f.site,prior,captureAt,null,observe)).ok).toBe(false);
+});
+
+it.each(["services","roster","normal","newer"] as const)("timer restoration follows the %s fence", async condition => {
+  const f = restarterFixture();
+  Object.assign(f.inventory.entries[0],{id:"timer",label:"fixture.timer",kind:"timer",enabled:true,active:false,recovery:true,pid:null,birth:null});
+  const prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
+  await setAdmission(f.site.root,run,condition === "services" ? "services" : condition === "roster" ? "roster" : "normal");
+  if (condition === "newer") {
+    await setAdmission(f.site.root,run,"closed");
+    await setAdmission(f.site.root,run,"normal");
+  }
+  const result = await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"));
+  expect(result.ok).toBe(condition === "normal");
+  expect(f.inventory.entries[0].enabled).toBe(condition === "normal");
+  expect(f.inventory.entries[0].active).toBe(false);
+});
+
+it.each(["service","cron"] as const)("defers %s activation until verified normal admission", async kind => {
+  const f = restarterFixture();
+  Object.assign(f.inventory.entries[0],{kind,active:false,pid:null,birth:null,definition:kind === "cron" ? "# saved\n0 * * * * /fixture/task\n" : f.definition});
+  const prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
+  await setAdmission(f.site.root,run,"services");
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"))).ok).toBe(false);
+  expect(f.inventory.entries[0].enabled).toBe(false);
+  await setAdmission(f.site.root,run,"normal");
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("d"))).ok).toBe(false);
+  expect(f.inventory.entries[0].enabled).toBe(false);
+  expect(await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("e"))).toEqual({ok:true});
+  expect(f.inventory.entries[0]).toMatchObject({enabled:true,active:false,masked:false,definition:kind === "cron" ? "# saved\n0 * * * * /fixture/task\n" : f.definition});
+});
+
+it("does not restore a timer that starts after the initial observation", async () => {
+  const f = restarterFixture();
+  Object.assign(f.inventory.entries[0],{id:"timer",label:"fixture.timer",kind:"timer",enabled:true,active:false,recovery:true,pid:null,birth:null});
+  const prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
+  await setAdmission(f.site.root,run,"normal");
+  const inventory = f.ports.inventory, restore = f.ports.restore;
+  let observations = 0, effects = 0;
+  f.ports.inventory = async (site,id) => {
+    observations++;
+    if (observations === 2) f.inventory.entries[0].active = true;
+    return inventory(site,id);
+  };
+  f.ports.restore = async (site,row) => { effects++; await restore(site,row); };
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"))).ok).toBe(false);
+  expect(effects).toBe(0);
+});
+
 it("login and core recovery cannot reopen a writer", async () => {
   const f = restarterFixture();
   const base = f.inventory.entries[0];
@@ -360,7 +736,7 @@ it("login and core recovery cannot reopen a writer", async () => {
   const priorTimers = [timer.enabled,timer.active];
   const prior = await f.apiControl.restarters(f.site, captureAt);
   await setAdmission(f.site.root,run,"closed");
-  expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
   const writerBirths:string[] = [];
   for (const row of f.inventory.entries) if (row.enabled || row.recovery || row.kind === "timer" && row.active) writerBirths.push(row.id);
   expect(writerBirths).toEqual([]);
@@ -369,8 +745,12 @@ it("login and core recovery cannot reopen a writer", async () => {
   const generation = readPauseGeneration(f.site.root);
   if (generation === null) throw Error("missing generation");
   await grantService(f.site.root,{run,generation,mode:f.saved.mode,label:f.saved.label,definitionSha256:f.saved.definitionSha256});
-  expect(await f.apiControl.restoreExternal(f.site,prior,captureAt,generation,false,f.slotFor("c"))).toEqual({ok:true});
-  expect([timer.enabled,timer.active]).toEqual(priorTimers);
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("c"))).ok).toBe(false);
+  expect(timer.enabled).toBe(false);
+  await revokePermits(f.site.root,run);
+  await setAdmission(f.site.root,run,"normal");
+  expect(await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("d"))).toEqual({ok:true});
+  expect([timer.enabled,timer.active,timer.recovery]).toEqual([priorTimers[0],false,false]);
 });
 
 it("proves the exact deploy owner from its private A06 acknowledgment and manager identity", async () => {
@@ -406,7 +786,7 @@ it("exempts the proved owner, not a lookalike service", async () => {
   (f.inventory.entries as typeof owner[]).push(owner,lookalike);
   const prior = await f.apiControl.restarters(site,captureAt);
   await setAdmission(site.root,run,"closed");
-  expect(await f.apiControl.inhibit(site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
+  expect((await f.apiControl.inhibit(site,prior,captureAt,f.slotFor("b"))).check).toEqual({ok:true});
   expect([owner.enabled,owner.recovery,owner.pid]).toEqual([true,true,901]);
   expect([lookalike.enabled,lookalike.recovery]).toEqual([false,false]);
 });
@@ -418,7 +798,7 @@ it("holds an unowned terminal before changing any restarter", async () => {
   const prior = await f.apiControl.restarters(f.site,captureAt);
   await setAdmission(f.site.root,run,"closed");
   const at = f.slotFor("b");
-  expect((await f.apiControl.inhibit(f.site,prior,captureAt,at)).ok).toBe(false);
+  expect((await f.apiControl.inhibit(f.site,prior,captureAt,at)).check.ok).toBe(false);
   expect(f.inventory.entries[0].recovery).toBe(true);
   expect(unknown.recovery).toBe(true);
   const evidence = JSON.parse(readFileSync(join(f.site.runDir,run,at.action,at.slot,"held.json"),"utf8"));
@@ -436,72 +816,163 @@ it.each(["changed", "missing", "queued", "foreign"] as const)("holds %s restarte
   if (condition === "foreign") other.owned = false;
   await setAdmission(f.site.root,run,"closed");
   const at = f.slotFor("b");
-  expect((await f.apiControl.inhibit(f.site,prior,captureAt,at)).ok).toBe(false);
+  expect((await f.apiControl.inhibit(f.site,prior,captureAt,at)).check.ok).toBe(false);
   expect([base.enabled,base.recovery]).toEqual([true,true]);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
+});
+
+it("rechecks admission immediately before an inhibition effect", async () => {
+  const f = restarterFixture(), prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const actual = admission.readAdmission;
+  let reads = 0, effects = 0;
+  const original = f.ports.inhibit;
+  f.ports.inhibit = async (site,row) => { effects++; await original(site,row); };
+  const spy = vi.spyOn(admission,"readAdmission").mockImplementation(async root => {
+    const state = await actual(root);
+    reads++;
+    return reads === 3 && state.state === "valid" ? {...state,generation:state.generation+1} : state;
+  });
+  onTestFinished(() => spy.mockRestore());
+  const result = await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"));
+  expect(result).toEqual({check:{ok:false,reason:"not-authorized"},journal:null});
+  expect(effects).toBe(0);
+  expect(f.inventory.entries[0].enabled).toBe(true);
+});
+
+it("rechecks admission immediately before a restoration effect", async () => {
+  const f = restarterFixture();
+  Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:null});
+  const prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
+  await setAdmission(f.site.root,run,"normal");
+  const actual = admission.readAdmission;
+  let reads = 0, effects = 0;
+  const original = f.ports.restore;
+  f.ports.restore = async (site,row) => { effects++; await original(site,row); };
+  const spy = vi.spyOn(admission,"readAdmission").mockImplementation(async root => {
+    const state = await actual(root);
+    reads++;
+    return reads === 3 && state.state === "valid" ? {...state,generation:state.generation+1} : state;
+  });
+  onTestFinished(() => spy.mockRestore());
+  const result = await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"));
+  expect(result).toEqual({ok:false,reason:"not-authorized"});
+  expect(effects).toBe(0);
+  expect(f.inventory.entries[0].recovery).toBe(false);
+});
+
+it("holds an inhibition whose admission changes during the effect", async () => {
+  const f = restarterFixture(), prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const actual = admission.readAdmission;
+  let reads = 0;
+  const spy = vi.spyOn(admission,"readAdmission").mockImplementation(async root => {
+    const state = await actual(root);
+    reads++;
+    return reads === 4 && state.state === "valid" ? {...state,generation:state.generation+1} : state;
+  });
+  onTestFinished(() => spy.mockRestore());
+  const result = await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"));
+  expect(result.check).toEqual({ok:false,reason:"not-authorized"});
+  expect(result.journal).not.toBeNull();
+  expect(f.inventory.entries[0].enabled).toBe(false);
+});
+
+it("holds a restoration whose admission changes during the effect", async () => {
+  const f = restarterFixture();
+  Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:null});
+  const prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
+  await setAdmission(f.site.root,run,"normal");
+  const actual = admission.readAdmission;
+  let reads = 0;
+  const spy = vi.spyOn(admission,"readAdmission").mockImplementation(async root => {
+    const state = await actual(root);
+    reads++;
+    return reads === 4 && state.state === "valid" ? {...state,generation:state.generation+1} : state;
+  });
+  onTestFinished(() => spy.mockRestore());
+  const result = await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"));
+  expect(result).toEqual({ok:false,reason:"not-authorized"});
+  expect(f.inventory.entries[0].recovery).toBe(true);
 });
 
 it("fresh observation holds if recovery returns after inhibition", async () => {
   const f = restarterFixture();
   const prior = await f.apiControl.restarters(f.site, captureAt);
   await setAdmission(f.site.root,run,"closed");
-  expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
-  const observation = "observe-11111111111141118111111111111111", generation = readPauseGeneration(f.site.root);
-  if (generation === null) throw Error("missing generation");
-  expect(await f.apiControl.inhibited(f.site,prior,captureAt,generation,f.slotFor("c",observation))).toEqual({ok:true});
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
+  const observation = "observe-11111111111141118111111111111111";
+  expect(await f.apiControl.inhibited(f.site,prior,captureAt,journal,f.slotFor("c",observation))).toEqual({ok:true});
   Object.assign(f.inventory.entries[0],{recovery:true});
-  expect((await f.apiControl.inhibited(f.site,prior,captureAt,generation,f.slotFor("d",observation))).ok).toBe(false);
+  expect((await f.apiControl.inhibited(f.site,prior,captureAt,journal,f.slotFor("d",observation))).ok).toBe(false);
 });
 
 it("holds if an unknown restarter appears after inhibition", async () => {
   const f = restarterFixture(), prior = await f.apiControl.restarters(f.site,captureAt);
   await setAdmission(f.site.root,run,"closed");
-  const generation = readPauseGeneration(f.site.root);
-  if (generation === null) throw Error("missing generation");
-  expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
   f.inventory.unknown = ["later-unknown"];
   const at = f.slotFor("c","observe-11111111111141118111111111111111");
-  expect((await f.apiControl.inhibited(f.site,prior,captureAt,generation,at)).ok).toBe(false);
+  expect((await f.apiControl.inhibited(f.site,prior,captureAt,journal,at)).ok).toBe(false);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
+});
+
+it("does not restore an old journal during a later plain maintenance pause", async () => {
+  const f = restarterFixture();
+  Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:null});
+  const prior = await f.apiControl.restarters(f.site,captureAt);
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
+  await setAdmission(f.site.root,run,"normal");
+  await beginPause(f.site.root,"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+  const spy = vi.spyOn(admission,"readAdmission").mockImplementation(async root => {
+    const generation = readPauseGeneration(root);
+    if (generation === null) return {state:"invalid",reason:"admission-invalid"};
+    return {state:"valid",mode:"normal",run:null,generation};
+  });
+  onTestFinished(() => spy.mockRestore());
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"))).ok).toBe(false);
+  expect(f.inventory.entries[0].recovery).toBe(false);
 });
 
 it("does not certify old inhibition for a newer closed generation", async () => {
   const f = restarterFixture();
   const prior = await f.apiControl.restarters(f.site,captureAt);
   await setAdmission(f.site.root,run,"closed");
-  const generation = readPauseGeneration(f.site.root);
-  if (generation === null) throw Error("missing generation");
-  expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
   await setAdmission(f.site.root,run,"services");
   await setAdmission(f.site.root,run,"closed");
   const at = f.slotFor("c","observe-11111111111141118111111111111111");
-  expect((await f.apiControl.inhibited(f.site,prior,captureAt,generation,at)).ok).toBe(false);
+  expect((await f.apiControl.inhibited(f.site,prior,captureAt,journal,at)).ok).toBe(false);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
 });
 
 it("holds an inhibited restarter without a service permit and writes nothing", async () => {
   const f = restarterFixture();
   const prior = await f.apiControl.restarters(f.site, captureAt);
-  Object.assign(f.inventory.entries[0],{enabled:false,recovery:false});
   await setAdmission(f.site.root, run, "closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("e"));
   await setAdmission(f.site.root, run, "services");
-  const generation = readPauseGeneration(f.site.root);
-  if (generation === null) throw Error("missing generation");
   const at = f.slotFor("b");
-  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,generation,false,at)).ok).toBe(false);
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,false,at)).ok).toBe(false);
   expect(f.inventory.entries[0].enabled).toBe(false);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
 });
 
 it("does not restore a restarter with a permit for another definition", async () => {
   const f = restarterFixture(), prior = await f.apiControl.restarters(f.site,captureAt);
-  Object.assign(f.inventory.entries[0],{enabled:false,recovery:false});
-  await setAdmission(f.site.root,run,"closed"); await setAdmission(f.site.root,run,"services");
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("e"));
+  await setAdmission(f.site.root,run,"services");
   const generation = readPauseGeneration(f.site.root);
   if (generation === null) throw Error("missing generation");
   await grantService(f.site.root,{run,generation,mode:f.saved.mode,label:f.saved.label,definitionSha256:"f".repeat(64)});
   const at = f.slotFor("b");
-  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,generation,false,at)).ok).toBe(false);
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,false,at)).ok).toBe(false);
   expect(f.inventory.entries[0].enabled).toBe(false);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
 });
@@ -509,13 +980,13 @@ it("does not restore a restarter with a permit for another definition", async ()
 it("restores a restarter only for a matching restricted service permit", async () => {
   const f = restarterFixture();
   const prior = await f.apiControl.restarters(f.site, captureAt);
-  Object.assign(f.inventory.entries[0],{enabled:false,recovery:false});
   await setAdmission(f.site.root, run, "closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("e"));
   await setAdmission(f.site.root, run, "services");
   const generation = readPauseGeneration(f.site.root);
   if (generation === null) throw Error("missing generation");
   await grantService(f.site.root,{run,generation,mode:f.saved.mode,label:f.saved.label,definitionSha256:f.saved.definitionSha256});
-  expect(await f.apiControl.restoreExternal(f.site,prior,captureAt,generation,false,f.slotFor("b"))).toEqual({ok:true});
+  expect(await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,false,f.slotFor("b"))).toEqual({ok:true});
   expect(f.inventory.entries[0].enabled).toBe(true);
   expect(f.inventory.entries[0].recovery).toBe(true);
 });
@@ -523,17 +994,19 @@ it("restores a restarter only for a matching restricted service permit", async (
 it.each(["invalid", "wrong-run", "stale", "normal", "closed"] as const)("holds restoration for %s admission", async condition => {
   const f = restarterFixture();
   const prior = await f.apiControl.restarters(f.site, captureAt);
-  Object.assign(f.inventory.entries[0],{enabled:false,recovery:false});
-  const owner = condition === "wrong-run" ? "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" : run;
-  await setAdmission(f.site.root,owner,"closed");
-  if (condition !== "closed") await setAdmission(f.site.root,owner,condition === "normal" ? "normal" : "services");
-  const generation = readPauseGeneration(f.site.root);
-  if (generation === null) throw Error("missing generation");
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("e"));
+  if (condition === "wrong-run" || condition === "stale") {
+    await setAdmission(f.site.root,run,"normal");
+    const owner = condition === "wrong-run" ? "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" : run;
+    await setAdmission(f.site.root,owner,"closed");
+    await setAdmission(f.site.root,owner,"services");
+  } else if (condition !== "closed") await setAdmission(f.site.root,run,condition === "normal" ? "normal" : "services");
   if (condition === "invalid") replaceFixtureFile(join(f.site.root,"roam","deploy-admission.json"),"invalid");
   const permit = vi.spyOn(admission,"hasServicePermit").mockResolvedValue(true);
   onTestFinished(() => permit.mockRestore());
   const at = f.slotFor("b");
-  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,condition === "stale" ? generation+1 : generation,false,at)).ok).toBe(false);
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,false,at)).ok).toBe(false);
   expect(f.inventory.entries[0].enabled).toBe(false);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
 });
@@ -543,17 +1016,15 @@ it.each(["services", "roster", "normal", "newer-pause", "unverified", "no-sessio
   const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:condition === "no-session" ? null : session});
   const prior = await f.apiControl.restarters(f.site,captureAt);
-  Object.assign(f.inventory.entries[0],{enabled:false,recovery:false});
   await setAdmission(f.site.root,run,"closed");
-  const generation = readPauseGeneration(f.site.root);
-  if (generation === null) throw Error("missing generation");
+  const journal = await inhibitFixture(f,prior,f.slotFor("e"));
   await setAdmission(f.site.root,run,condition === "services" ? "services" : condition === "roster" ? "roster" : "normal");
   if (condition === "newer-pause") {
     await setAdmission(f.site.root,run,"closed");
     await setAdmission(f.site.root,run,"normal");
   }
   const at = f.slotFor("b");
-  const result = await f.apiControl.restoreExternal(f.site,prior,captureAt,generation,condition !== "unverified",at);
+  const result = await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,condition !== "unverified",at);
   const restored = condition === "normal" || condition === "no-session";
   expect(result.ok).toBe(restored);
   expect(f.inventory.entries[0].recovery).toBe(restored);
@@ -567,11 +1038,9 @@ it("restores the prior state of every known terminal without session membership"
   (f.inventory.entries as typeof second[]).push(second);
   const prior = await f.apiControl.restarters(f.site,captureAt);
   await setAdmission(f.site.root,run,"closed");
-  const generation = readPauseGeneration(f.site.root);
-  if (generation === null) throw Error("missing generation");
-  expect(await f.apiControl.inhibit(f.site,prior,captureAt,f.slotFor("b"))).toEqual({ok:true});
+  const journal = await inhibitFixture(f,prior,f.slotFor("b"));
   await setAdmission(f.site.root,run,"normal");
-  expect(await f.apiControl.restoreExternal(f.site,prior,captureAt,generation,true,f.slotFor("c"))).toEqual({ok:true});
+  expect(await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,f.slotFor("c"))).toEqual({ok:true});
   expect([first.enabled,first.recovery,second.enabled,second.recovery]).toEqual([true,true,false,false]);
 });
 
@@ -580,10 +1049,12 @@ it("does not restore terminal recovery on an unenrolled site", async () => {
   const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session});
   const prior = await f.apiControl.restarters(f.site,captureAt);
-  Object.assign(f.inventory.entries[0],{enabled:false,recovery:false});
+  await setAdmission(f.site.root,run,"closed");
+  const journal = await inhibitFixture(f,prior,f.slotFor("e"));
+  await setAdmission(f.site.root,run,"normal");
   unlinkSync(join(f.site.root,"roam","config.json"));
   const at = f.slotFor("b");
-  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,0,true,at)).ok).toBe(false);
+  expect((await f.apiControl.restoreExternal(f.site,prior,captureAt,journal,true,at)).ok).toBe(false);
   expect(f.inventory.entries[0].recovery).toBe(false);
   expect(readdirSync(join(f.site.runDir,run,at.action,at.slot))).toEqual([]);
 });

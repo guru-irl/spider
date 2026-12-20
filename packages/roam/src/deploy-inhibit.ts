@@ -6,7 +6,7 @@ import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site,
 import { hasServicePermit, readAdmission, readServicePermit, withDeployAdmission } from "./deploy-admission";
 import { maintenanceEnrolled } from "./maintenance";
 import { isMachineId } from "./machine-id";
-import { createDeployManagerPorts, createManagerJobs, type Check, type ManagerCommandPorts } from "./maintenance-jobs";
+import { createDeployManagerPorts, createManagerJobs, type Check, type Job, type ManagerCommandPorts } from "./maintenance-jobs";
 
 export type RestarterRecord = {
   id:string; label:string; kind:"service"|"timer"|"terminal"|"cron"|"watchdog";
@@ -16,8 +16,14 @@ export type RestarterRecord = {
 };
 export type RestarterInventory = {machine:string; boot:string; core:{id:string;socket:string}; owner:{label:string;pid:number;birth:string}|null; unknown:readonly string[]; entries:readonly RestarterRecord[]};
 export async function callPinnedCore(socket:string, coreId:string, method:"events.subscribe"|"server.status", params:Record<string,unknown>):Promise<unknown> {
+  if ((method !== "events.subscribe" && method !== "server.status") || !params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length !== 0) throw Error("core-unverified");
+  return coreRequest(socket,coreId,method,params);
+}
+async function coreRequest(socket:string, coreId:string, method:"events.subscribe"|"server.status"|"terminal.keep", params:Record<string,unknown>):Promise<unknown> {
+  const terminal = method === "terminal.keep";
   if (!isAbsolute(socket) || resolve(socket) !== socket || realpathSync(socket) !== socket || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(coreId) || !params || typeof params !== "object" || Array.isArray(params) ||
-      (method !== "events.subscribe" && method !== "server.status") || Object.keys(params).length !== 0) throw Error("core-unverified");
+      terminal && (!exactKeys(params,["terminal","keep"]) || typeof params.terminal !== "string" || !/^t(0|[1-9][0-9]*)$/.test(params.terminal) || Number(params.terminal.slice(1)) > 0xffffffff || typeof params.keep !== "boolean") ||
+      !terminal && Object.keys(params).length !== 0) throw Error("core-unverified");
   privateDirectory(dirname(socket));
   const before = lstatSync(socket);
   if (!before.isSocket() || before.isSymbolicLink() || before.uid !== process.getuid?.()) throw Error("core-unverified");
@@ -102,6 +108,51 @@ export function terminalRestarters(core:string, snapshot:unknown, bindings:reado
   }
   if (bindings.some(binding => !seen.has(binding.address))) throw Error("terminal-unverified");
   return rows.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+export function createTerminalKeepRestarter(core:string, bindings:readonly TerminalBinding[], client:{snapshot():Promise<unknown>;setKeep(address:string,keep:boolean):Promise<void>;sync(address:string,createdAt:number,keep:boolean):Promise<void>}):{capture():Promise<RestarterRecord[]>;inhibit(prior:RestarterRecord):Promise<void>;restore(prior:RestarterRecord):Promise<void>} {
+  const bound = structuredClone(bindings);
+  const capture = async () => terminalRestarters(core,await client.snapshot(),bound);
+  const inspect = async (prior:RestarterRecord) => {
+    if (!exactKeys(prior,["id","label","kind","definition","identity","owned","session","enabled","loaded","active","masked","queued","recovery","pid","birth"]) ||
+        prior.kind !== "terminal" || prior.owned !== true || prior.active !== true || prior.loaded !== true || prior.masked !== false || prior.queued !== false ||
+        typeof prior.enabled !== "boolean" || typeof prior.recovery !== "boolean" || prior.enabled !== prior.recovery) throw Error("terminal-unverified");
+    const binding = bound.find(row => row.address === prior.id);
+    if (!binding || binding.core !== core || binding.pid !== prior.pid || binding.birth !== prior.birth || binding.session !== prior.session) throw Error("terminal-unverified");
+    const row = (await capture()).find(value => value.id === prior.id);
+    if (!row || row.enabled !== row.recovery || canonicalJson({...row,enabled:prior.enabled,recovery:prior.recovery}) !== canonicalJson(prior)) throw Error("terminal-drift");
+    return {row,binding};
+  };
+  const set = async (prior:RestarterRecord, keep:boolean, requirePrior:boolean) => {
+    const {row,binding} = await inspect(prior);
+    if (requirePrior && canonicalJson(row) !== canonicalJson(prior)) throw Error("terminal-drift");
+    if (row.enabled !== keep) await client.setKeep(binding.address,keep);
+    const after = await inspect(prior);
+    if (after.row.enabled !== keep) throw Error("terminal-drift");
+    await client.sync(binding.address,binding.createdAt,keep);
+    if ((await inspect(prior)).row.enabled !== keep) throw Error("terminal-drift");
+  };
+  return {capture, inhibit:prior => set(prior,false,true), restore:prior => set(prior,prior.enabled,false)};
+}
+export function createPinnedTerminalKeepClient(route:{socket:string;coreId:string}, manager:ManagerCommandPorts):{snapshot():Promise<unknown>;setKeep(address:string,keep:boolean):Promise<void>;sync(address:string,createdAt:number,keep:boolean):Promise<void>} {
+  const pinned = {...route}, probe = createCoreProbe(pinned,manager);
+  const directory = () => proveCoreDirectory(pinned,probe);
+  return {
+    async snapshot() {
+      const before = await directory(), result = await callPinnedCore(pinned.socket,pinned.coreId,"events.subscribe",{});
+      if (await directory() !== before) throw Error("core-drift");
+      return result;
+    },
+    async setKeep(address,keep) {
+      const before = await directory();
+      await coreRequest(pinned.socket,pinned.coreId,"terminal.keep",{terminal:address,keep});
+      if (await directory() !== before) throw Error("core-drift");
+    },
+    async sync(address,createdAt,keep) {
+      const before = await directory();
+      syncTerminalKeep(before,address,createdAt,keep);
+      if (await directory() !== before) throw Error("core-drift");
+    },
+  };
 }
 export async function proveDeployOwner(site:Site, run:string, ports:{uid:number; run(argv:readonly string[]):Promise<{code:number;stdout:Buffer;stderr:Buffer}>; birth(pid:number):Promise<string|null>}):Promise<{label:string;pid:number;birth:string;route:{socket:string;coreId:string}}> {
   if (site.role !== "hub" || !uuid.test(run) || ports.uid !== process.getuid?.() || !isAbsolute(site.root) || resolve(site.root) !== site.root) throw Error("owner-unverified");
@@ -253,6 +304,16 @@ export function syncTerminalKeep(stateDir:string, address:string, createdAt:numb
       !Object.hasOwn(value.terminals,match[1])) throw Error("terminal-unverified");
   const terminal = (value.terminals as Record<string,unknown>)[match[1]] as {address?:unknown;created_ms?:unknown;keep?:unknown};
   if (!terminal || terminal.address !== address || terminal.created_ms !== createdAt || terminal.keep !== keep) throw Error("terminal-unverified");
+  const registry = openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try {
+    const opened = fstatSync(registry,{bigint:true}), named = lstatSync(file,{bigint:true});
+    if (!opened.isFile() || opened.uid !== BigInt(process.getuid?.() ?? -1) || opened.nlink !== 1n || (opened.mode & 0o7777n) !== 0o600n ||
+        opened.dev !== named.dev || opened.ino !== named.ino || !readFileSync(registry).equals(before)) throw Error("terminal-drift");
+    fsyncSync(registry);
+    const after = fstatSync(registry,{bigint:true}), path = lstatSync(file,{bigint:true});
+    if (opened.dev !== after.dev || opened.ino !== after.ino || opened.size !== after.size || opened.mtimeNs !== after.mtimeNs || opened.ctimeNs !== after.ctimeNs ||
+        path.dev !== opened.dev || path.ino !== opened.ino || path.uid !== opened.uid || path.mode !== opened.mode || path.nlink !== 1n) throw Error("terminal-drift");
+  } finally { closeSync(registry); }
   const directory = openSync(stateDir,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
   try {
     const opened = fstatSync(directory), named = lstatSync(stateDir);
@@ -333,6 +394,152 @@ export async function inspectManagerRestarters(root:string, jobs:readonly import
   }
   return rows.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
+export function createServiceRestarter(root:string, manager:ManagerCommandPorts, jobs:()=>Promise<readonly Job[]>):{capture():Promise<RestarterRecord[]>;inhibit(prior:RestarterRecord):Promise<void>;restore(prior:RestarterRecord):Promise<void>} {
+  const capture = async () => inspectManagerRestarters(root,await jobs(),manager);
+  const identity = (row:RestarterRecord) => ({id:row.id,label:row.label,kind:row.kind,definition:row.definition,identity:row.identity,owned:row.owned,session:row.session,masked:row.masked});
+  const change = async (prior:RestarterRecord, restoring:boolean) => {
+    if (!exactKeys(prior,["id","label","kind","definition","identity","owned","session","enabled","loaded","active","masked","queued","recovery","pid","birth"]) ||
+        prior.kind !== "service" || prior.owned !== true || prior.session !== null || typeof prior.label !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(prior.label) ||
+        prior.id !== `${manager.platform}:${prior.label}` || typeof prior.definition !== "string" || !shortText(prior.identity) ||
+        ![prior.enabled,prior.loaded,prior.active,prior.masked,prior.queued,prior.recovery].every(value => typeof value === "boolean") ||
+        (prior.active ? !Number.isSafeInteger(prior.pid) || (prior.pid ?? 0) < 1 || !shortText(prior.birth) : prior.pid !== null || prior.birth !== null) ||
+        prior.queued || prior.recovery || prior.masked && prior.enabled) throw Error("manager-unverified");
+    const before = (await capture()).find(row => row.id === prior.id);
+    if (!before || canonicalJson(identity(before)) !== canonicalJson(identity(prior)) || before.queued || before.recovery || before.loaded !== prior.loaded ||
+        before.active !== prior.active || manager.platform === "darwin" && before.loaded || !restoring && canonicalJson(before) !== canonicalJson(prior)) throw Error("manager-drift");
+    const enabled = restoring ? prior.enabled : false;
+    if (before.enabled === enabled) return;
+    if (restoring && before.enabled) throw Error("manager-drift");
+    const verb = enabled ? "enable" : "disable";
+    const argv = manager.platform === "linux" ? ["/usr/bin/systemctl","--user",verb,prior.label] : ["/bin/launchctl",verb,`gui/${manager.uid}/${prior.label}`];
+    const result = await manager.run(argv);
+    if (result.code !== 0 || !Buffer.isBuffer(result.stdout) || !Buffer.isBuffer(result.stderr) || result.stdout.length > 128*1024 || result.stderr.length > 128*1024) throw Error("manager-unavailable");
+    const after = (await capture()).find(row => row.id === prior.id);
+    if (!after || canonicalJson(identity(after)) !== canonicalJson(identity(before)) || after.enabled !== enabled || after.loaded !== before.loaded || after.active !== before.active ||
+        after.pid !== before.pid || after.birth !== before.birth || after.queued || after.recovery) throw Error("manager-drift");
+  };
+  return {capture, inhibit:prior => change(prior,false), restore:prior => change(prior,true)};
+}
+export function createSystemdTimerRestarter(manager:ManagerCommandPorts, target:{label:string;service:string;path:string}):{capture():Promise<RestarterRecord>;inhibit(prior:RestarterRecord):Promise<void>;restore(prior:RestarterRecord):Promise<void>} {
+  if (manager.platform !== "linux" || manager.uid !== process.getuid?.() || !isAbsolute(manager.directory) || resolve(manager.directory) !== manager.directory ||
+      realpathSync(manager.directory) !== manager.directory || !/^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,247}\.timer$/.test(target.label) ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,245}\.service$/.test(target.service) || target.path !== join(manager.directory,target.label)) throw Error("timer-unverified");
+  const directory = () => {
+    const info = lstatSync(manager.directory,{bigint:true});
+    if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== BigInt(manager.uid) || (info.mode & 0o022n) !== 0n || realpathSync(manager.directory) !== manager.directory) throw Error("timer-unverified");
+    return info;
+  };
+  const definition = () => {
+    const fd = openSync(target.path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try {
+      const before = fstatSync(fd,{bigint:true});
+      if (!before.isFile() || before.uid !== BigInt(manager.uid) || before.nlink !== 1n || (before.mode & 0o022n) !== 0n || before.size > 65536n) throw Error("timer-unverified");
+      const bytes = readFileSync(fd), after = fstatSync(fd,{bigint:true}), named = lstatSync(target.path,{bigint:true});
+      if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
+          named.dev !== before.dev || named.ino !== before.ino || named.nlink !== 1n || named.mode !== before.mode || named.uid !== before.uid) throw Error("timer-unverified");
+      const text = new TextDecoder("utf-8",{fatal:true}).decode(bytes);
+      if (text.includes("\0") || !Buffer.from(text).equals(bytes)) throw Error("timer-unverified");
+      return {text,dev:before.dev,ino:before.ino,size:before.size,mtime:before.mtimeNs,ctime:before.ctimeNs};
+    } finally { closeSync(fd); }
+  };
+  const capture = async ():Promise<RestarterRecord> => {
+    const first = directory(), original = definition(), text = original.text;
+    const result = await manager.run(["/usr/bin/systemctl","--user","show",target.label,"--property=Id,UnitFileState,LoadState,ActiveState,FragmentPath,DropInPaths,NeedDaemonReload,Transient,Job,Unit","--all"]);
+    if (result.code !== 0 || !Buffer.isBuffer(result.stdout) || !Buffer.isBuffer(result.stderr) || result.stdout.length > 128*1024 || result.stderr.length > 4096) throw Error("timer-unverified");
+    const fields:Record<string,string> = Object.create(null);
+    for (const line of new TextDecoder("utf-8",{fatal:true}).decode(result.stdout).trimEnd().split("\n")) {
+      const pos = line.indexOf("=");
+      if (pos < 1 || Object.hasOwn(fields,line.slice(0,pos))) throw Error("timer-unverified");
+      fields[line.slice(0,pos)] = line.slice(pos+1);
+    }
+    if (!exactKeys(fields,["Id","UnitFileState","LoadState","ActiveState","FragmentPath","DropInPaths","NeedDaemonReload","Transient","Job","Unit"]) ||
+        fields.Id !== target.label || fields.Unit !== target.service || fields.FragmentPath !== target.path || fields.DropInPaths !== "" || fields.NeedDaemonReload !== "no" || fields.Transient !== "no" ||
+        !["enabled","disabled","masked"].includes(fields.UnitFileState) || !["loaded","masked"].includes(fields.LoadState) || !["active","inactive","failed"].includes(fields.ActiveState)) throw Error("timer-unverified");
+    const later = definition();
+    if (original.text !== later.text || original.dev !== later.dev || original.ino !== later.ino || original.size !== later.size || original.mtime !== later.mtime || original.ctime !== later.ctime) throw Error("timer-unverified");
+    const last = directory();
+    if (first.dev !== last.dev || first.ino !== last.ino || first.mode !== last.mode || first.uid !== last.uid) throw Error("timer-unverified");
+    const enabled = fields.UnitFileState === "enabled", active = fields.ActiveState === "active", masked = fields.UnitFileState === "masked";
+    return {id:`linux-timer:${target.label}`,label:target.label,kind:"timer",definition:text,identity:`systemd-timer:${target.service}:${createHash("sha256").update(text).digest("hex")}`,
+      owned:true,session:null,enabled,loaded:fields.LoadState === "loaded",active,masked,queued:fields.Job !== "",recovery:enabled || active,pid:null,birth:null};
+  };
+  const stable = (row:RestarterRecord) => ({id:row.id,label:row.label,kind:row.kind,definition:row.definition,identity:row.identity,owned:row.owned,session:row.session,loaded:row.loaded,masked:row.masked,pid:row.pid,birth:row.birth});
+  const checkPrior = (prior:RestarterRecord) => {
+    if (!exactKeys(prior,["id","label","kind","definition","identity","owned","session","enabled","loaded","active","masked","queued","recovery","pid","birth"]) ||
+        prior.kind !== "timer" || prior.id !== `linux-timer:${target.label}` || prior.label !== target.label || prior.owned !== true || prior.session !== null || prior.pid !== null || prior.birth !== null ||
+        ![prior.enabled,prior.loaded,prior.active,prior.masked,prior.queued,prior.recovery].every(value => typeof value === "boolean") || prior.queued || prior.masked && prior.enabled || prior.recovery !== (prior.enabled || prior.active)) throw Error("timer-unverified");
+  };
+  const command = async (verb:"enable"|"disable"|"stop") => {
+    const result = await manager.run(["/usr/bin/systemctl","--user",verb,target.label]);
+    if (result.code !== 0 || !Buffer.isBuffer(result.stdout) || !Buffer.isBuffer(result.stderr) || result.stdout.length > 128*1024 || result.stderr.length > 128*1024) throw Error("timer-unavailable");
+  };
+  return {
+    capture,
+    async inhibit(prior) {
+      checkPrior(prior);
+      let current = await capture();
+      if (canonicalJson(current) !== canonicalJson(prior)) throw Error("timer-drift");
+      if (current.enabled) {
+        await command("disable");
+        const after = await capture();
+        if (canonicalJson(stable(after)) !== canonicalJson(stable(current)) || after.enabled || after.active !== current.active || after.queued) throw Error("timer-drift");
+        current = after;
+      }
+      if (current.active) {
+        await command("stop");
+        const after = await capture();
+        if (canonicalJson(stable(after)) !== canonicalJson(stable(current)) || after.enabled || after.active || after.queued) throw Error("timer-drift");
+      }
+    },
+    async restore(prior) {
+      checkPrior(prior);
+      const before = await capture();
+      if (canonicalJson(stable(before)) !== canonicalJson(stable(prior)) || before.queued || before.active || before.enabled && !prior.enabled) throw Error("timer-drift");
+      if (before.enabled === prior.enabled) return;
+      await command("enable");
+      const after = await capture();
+      if (canonicalJson(stable(after)) !== canonicalJson(stable(prior)) || after.enabled !== prior.enabled || after.active || after.queued) throw Error("timer-drift");
+    },
+  };
+}
+export type CrontabState = {kind:"absent"}|{kind:"present";content:string};
+export function createCrontabRestarter(manager:ManagerCommandPorts):{capture():Promise<CrontabState>;inhibit(prior:CrontabState):Promise<void>;restore(prior:CrontabState):Promise<void>} {
+  const valid = (value:unknown):value is CrontabState => {
+    if (exactKeys(value,["kind"]) && (value as CrontabState).kind === "absent") return true;
+    if (!exactKeys(value,["kind","content"])) return false;
+    const row = value as {kind:unknown;content:unknown};
+    return row.kind === "present" && typeof row.content === "string" && !row.content.includes("\0") && Buffer.byteLength(row.content) <= 65536 && new TextDecoder("utf-8",{fatal:true}).decode(Buffer.from(row.content)) === row.content;
+  };
+  const capture = async ():Promise<CrontabState> => {
+    const result = await manager.run(["/usr/bin/crontab","-l"]);
+    if (!Number.isSafeInteger(result.code) || !Buffer.isBuffer(result.stdout) || !Buffer.isBuffer(result.stderr) || result.stdout.length > 65536 || result.stderr.length > 4096) throw Error("crontab-unavailable");
+    const decode = new TextDecoder("utf-8",{fatal:true}), out = decode.decode(result.stdout), err = decode.decode(result.stderr).trim();
+    if (result.code === 1 && out === "" && /^(?:crontab:\s*)?no crontab for [^\r\n]+$/i.test(err)) return {kind:"absent"};
+    if (result.code !== 0 || err || out.includes("\0") || !Buffer.from(out).equals(result.stdout)) throw Error("crontab-unavailable");
+    return {kind:"present",content:out};
+  };
+  const effect = async (argv:readonly string[],input?:Buffer) => {
+    const result = await manager.run(argv,input);
+    if (result.code !== 0 || !Buffer.isBuffer(result.stdout) || !Buffer.isBuffer(result.stderr) || result.stdout.length || result.stderr.length) throw Error("crontab-unavailable");
+  };
+  return {
+    capture,
+    async inhibit(prior) {
+      if (!valid(prior) || canonicalJson(await capture()) !== canonicalJson(prior)) throw Error("crontab-drift");
+      if (prior.kind === "absent") return;
+      await effect(["/usr/bin/crontab","-r"]);
+      if ((await capture()).kind !== "absent") throw Error("crontab-drift");
+    },
+    async restore(prior) {
+      if (!valid(prior)) throw Error("crontab-invalid");
+      const current = await capture();
+      if (canonicalJson(current) === canonicalJson(prior)) return;
+      if (prior.kind !== "present" || current.kind !== "absent") throw Error("crontab-drift");
+      await effect(["/usr/bin/crontab","-"],Buffer.from(prior.content));
+      if (canonicalJson(await capture()) !== canonicalJson(prior)) throw Error("crontab-drift");
+    },
+  };
+}
 export async function inspectCrontab(manager:import("./maintenance-jobs").ManagerCommandPorts):Promise<readonly string[]> {
   try {
     const result = await manager.run(["/usr/bin/crontab","-l"]);
@@ -390,14 +597,16 @@ function localRestarterControl(site:Site, route:PinnedCoreRoute) {
 export async function restarters(site:Site, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Artifact> {
   return localRestarterControl(site,route).restarters(site,at);
 }
-export async function inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
-  try { return await localRestarterControl(site,route).inhibit(site,prior,from,at); } catch { return {ok:false,reason:"observe"}; }
+export type InhibitionJournal = {artifact:Artifact;from:Stage["manifest"]["from"]};
+export type InhibitResult = {check:Check;journal:Artifact|null};
+export async function inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<InhibitResult> {
+  try { return await localRestarterControl(site,route).inhibit(site,prior,from,at); } catch { return {check:{ok:false,reason:"observe"},journal:null}; }
 }
-export async function inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], generation:number, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
-  try { return await localRestarterControl(site,route).inhibited(site,prior,from,generation,at); } catch { return {ok:false,reason:"observe"}; }
+export async function inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
+  try { return await localRestarterControl(site,route).inhibited(site,prior,from,journal,at); } catch { return {ok:false,reason:"observe"}; }
 }
-export async function restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], generation:number, verified:boolean, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
-  try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,generation,verified,at); } catch { return {ok:false,reason:"observe"}; }
+export async function restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, verified:boolean, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
+  try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,journal,verified,at); } catch { return {ok:false,reason:"observe"}; }
 }
 export interface RestarterPorts {
   inventory(site:Site, run:string):Promise<RestarterInventory>;
@@ -483,6 +692,22 @@ function readArtifact(site:Site, from:Stage["manifest"]["from"], ref:Artifact):R
     return validateInventory(site,from.run,value.inventory as RestarterInventory);
   } finally { closeSync(fd); }
 }
+function readJournal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, saved:RestarterInventory):number|null {
+  if (journal === null) {
+    if (saved.entries.length) throw Error("journal-missing");
+    return null;
+  }
+  if (!exactKeys(journal,["artifact","from"]) || !exactKeys(journal.artifact,["name","sha256","bytes"]) || journal.artifact.name !== "journal.json" ||
+      !digest.test(journal.artifact.sha256) || !Number.isSafeInteger(journal.artifact.bytes) || journal.artifact.bytes < 0 || journal.artifact.bytes > 1024*1024 ||
+      !exactKeys(journal.from,["run","action","slot"]) || journal.from.run !== from.run) throw Error("journal-invalid");
+  const bytes = privateJsonBytes(artifactPath(site,journal.from.run,journal.from.action,journal.from.slot,journal.artifact.name),1024*1024);
+  if (bytes.length !== journal.artifact.bytes || createHash("sha256").update(bytes).digest("hex") !== journal.artifact.sha256) throw Error("journal-invalid");
+  const value = strictFleetJson(bytes) as {version?:unknown;source?:unknown;prior?:unknown;generation?:unknown};
+  if (!exactKeys(value,["version","source","prior","generation"]) || value.version !== 1 || canonicalJson(value.source) !== canonicalJson(journal.from) ||
+      canonicalJson(value.prior) !== canonicalJson({artifact:prior,from}) || !Number.isSafeInteger(value.generation) || (value.generation as number) < 0 ||
+      canonicalJson(value) !== bytes.toString("utf8")) throw Error("journal-invalid");
+  return value.generation as number;
+}
 function sameScope(prior:RestarterInventory, current:RestarterInventory):boolean {
   if (prior.machine !== current.machine || prior.boot !== current.boot || canonicalJson(prior.core) !== canonicalJson(current.core) || canonicalJson(prior.owner) !== canonicalJson(current.owner) || canonicalJson(prior.unknown) !== canonicalJson(current.unknown) || prior.entries.length !== current.entries.length) return false;
   return prior.entries.every((a,index) => {
@@ -491,7 +716,7 @@ function sameScope(prior:RestarterInventory, current:RestarterInventory):boolean
   });
 }
 function sameRestored(a:RestarterRecord, b:RestarterRecord):boolean {
-  return a.enabled === b.enabled && a.loaded === b.loaded && a.active === b.active && a.masked === b.masked && a.recovery === b.recovery && !a.queued && !b.queued;
+  return a.enabled === b.enabled && a.loaded === b.loaded && (a.kind === "timer" || a.active === b.active && a.recovery === b.recovery) && a.masked === b.masked && !a.queued && !b.queued;
 }
 function ownerEntry(inventory:RestarterInventory, row:RestarterRecord):boolean {
   return !!inventory.owner && row.label === inventory.owner.label && row.kind === "service" && row.pid === inventory.owner.pid && row.birth === inventory.owner.birth;
@@ -501,9 +726,9 @@ function safeInhibited(row:RestarterRecord):boolean {
 }
 export function createRestarterControl(ports:RestarterPorts): {
   restarters(site:Site, at:Stage["manifest"]["from"]):Promise<Artifact>;
-  inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], at:Stage["manifest"]["from"]):Promise<Check>;
-  inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], generation:number, at:Stage["manifest"]["from"]):Promise<Check>;
-  restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], generation:number, verified:boolean, at:Stage["manifest"]["from"]):Promise<Check>;
+  inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], at:Stage["manifest"]["from"]):Promise<InhibitResult>;
+  inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, at:Stage["manifest"]["from"]):Promise<Check>;
+  restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, verified:boolean, at:Stage["manifest"]["from"]):Promise<Check>;
 } {
   return {
     async restarters(site,at) {
@@ -514,54 +739,60 @@ export function createRestarterControl(ports:RestarterPorts): {
       return writeArtifact(site,at,"external.json",{version:1,source:at,inventory});
     },
     async inhibit(site,ref,from,at) {
+      let journal:Artifact|null = null;
+      const result = (check:Check):InhibitResult => ({check,journal});
       try {
-        if (from.run !== at.run) return {ok:false,reason:"restarter-unverified"};
+        if (from.run !== at.run) return result({ok:false,reason:"restarter-unverified"});
         privateDirectory(dirname(artifactPath(site,at.run,at.action,at.slot,"inhibit.json")));
         const saved = readArtifact(site,from,ref);
-        if (saved.unknown.length) return {ok:false,reason:"restarter-unknown"};
+        if (saved.unknown.length) return result({ok:false,reason:"restarter-unknown"});
         let current = validateInventory(site,from.run,await ports.inventory(site,from.run));
-        if (canonicalJson(saved) !== canonicalJson(current) || saved.entries.some(row => row.queued)) return {ok:false,reason:"restarter-drift"};
+        if (canonicalJson(saved) !== canonicalJson(current) || saved.entries.some(row => row.queued)) return result({ok:false,reason:"restarter-drift"});
         const initial = await readAdmission(site.root);
-        if (initial.state !== "valid" || initial.mode !== "closed" || initial.run !== from.run) return {ok:false,reason:"not-authorized"};
+        if (initial.state !== "valid" || initial.mode !== "closed" || initial.run !== from.run) return result({ok:false,reason:"not-authorized"});
         const held = saved.entries.filter(row => row.kind === "terminal" && !row.owned).map(row => row.id);
         if (held.length) {
           writeArtifact(site,at,"held.json",{version:1,run:from.run,terminals:held});
-          return {ok:false,reason:"terminal-unowned"};
+          return result({ok:false,reason:"terminal-unowned"});
         }
         const generation = initial.generation;
+        let intent:Artifact|null = null;
         for (const [index,row] of saved.entries.entries()) {
           const before = current.entries[index];
-          if (ownerEntry(saved,row)) continue;
-          if (safeInhibited(before)) continue;
+          if (ownerEntry(saved,row) || safeInhibited(before)) continue;
           const outcome = await withDeployAdmission(site.root,async () => {
             const fence = await readAdmission(site.root);
             if (fence.state !== "valid" || fence.mode !== "closed" || fence.run !== from.run || fence.generation !== generation) return "not-authorized";
             const fresh = validateInventory(site,from.run,await ports.inventory(site,from.run));
             if (canonicalJson(fresh) !== canonicalJson(current)) return "restarter-drift";
+            if (!intent) intent = writeArtifact(site,at,"journal.json",{version:1,source:at,prior:{artifact:ref,from},generation});
             writeArtifact(site,at,`inhibit-${index}.json`,{version:1,run:from.run,generation,id:row.id,definition:row.definition});
             const finalFence = await readAdmission(site.root);
             if (finalFence.state !== "valid" || finalFence.mode !== "closed" || finalFence.run !== from.run || finalFence.generation !== generation) return "not-authorized";
+            journal = intent;
             await ports.inhibit(site,row);
             const after = validateInventory(site,from.run,await ports.inventory(site,from.run)), actual = after.entries[index];
+            const afterFence = await readAdmission(site.root);
+            if (afterFence.state !== "valid" || afterFence.mode !== "closed" || afterFence.run !== from.run || afterFence.generation !== generation) return "not-authorized";
             if (!sameScope(saved,after) || !safeInhibited(actual) || row.masked && !actual.masked ||
                 row.kind === "service" && (before.active !== actual.active || before.pid !== actual.pid || before.birth !== actual.birth)) return "observe";
             writeArtifact(site,at,`inhibited-${index}.json`,{version:1,run:from.run,generation,id:row.id});
             current = after;
             return "ok";
           });
-          if (outcome !== "ok") return {ok:false,reason:outcome};
+          if (outcome !== "ok") return result({ok:false,reason:outcome});
         }
-        if (current.entries.some(row => !ownerEntry(saved,row) && !safeInhibited(row))) return {ok:false,reason:"restarter-drift"};
+        if (current.entries.some(row => !ownerEntry(saved,row) && !safeInhibited(row))) return result({ok:false,reason:"restarter-drift"});
         writeArtifact(site,at,"inhibit.json",{version:1,run:from.run,generation,prior:ref.sha256});
-        return {ok:true};
-      } catch { return {ok:false,reason:"observe"}; }
+        return result({ok:true});
+      } catch { return result({ok:false,reason:"observe"}); }
     },
-    async inhibited(site,ref,from,generation,at) {
+    async inhibited(site,ref,from,journal,at) {
       try {
-        if (from.run !== at.run || !Number.isSafeInteger(generation) || generation < 0) return {ok:false,reason:"restarter-unverified"};
-        const saved = readArtifact(site,from,ref), fence = await readAdmission(site.root);
+        if (from.run !== at.run) return {ok:false,reason:"restarter-unverified"};
+        const saved = readArtifact(site,from,ref), generation = readJournal(site,ref,from,journal,saved), fence = await readAdmission(site.root);
         if (saved.unknown.length) return {ok:false,reason:"restarter-unknown"};
-        if (fence.state !== "valid" || fence.mode !== "closed" || fence.run !== from.run || fence.generation !== generation) return {ok:false,reason:"not-authorized"};
+        if (fence.state !== "valid" || fence.mode !== "closed" || fence.run !== from.run || generation !== null && fence.generation !== generation) return {ok:false,reason:"not-authorized"};
         const current = validateInventory(site,from.run,await ports.inventory(site,from.run));
         if (!sameScope(saved,current) || current.entries.some(row => !ownerEntry(saved,row) && !safeInhibited(row))) return {ok:false,reason:"restarter-drift"};
         const after = await readAdmission(site.root);
@@ -570,14 +801,15 @@ export function createRestarterControl(ports:RestarterPorts): {
         return {ok:true};
       } catch { return {ok:false,reason:"observe"}; }
     },
-    async restoreExternal(site,ref,from,generation,verified,at) {
+    async restoreExternal(site,ref,from,journal,verified,at) {
       try {
-        if (from.run !== at.run || !Number.isSafeInteger(generation) || generation < 0) return {ok:false,reason:"restarter-unverified"};
-        const saved = readArtifact(site,from,ref);
+        if (from.run !== at.run) return {ok:false,reason:"restarter-unverified"};
+        const saved = readArtifact(site,from,ref), savedGeneration = readJournal(site,ref,from,journal,saved);
         if (saved.unknown.length) return {ok:false,reason:"restarter-unknown"};
         if (!maintenanceEnrolled(site.root)) return {ok:false,reason:"not-authorized"};
         const initial = await readAdmission(site.root);
-        if (initial.state !== "valid" || initial.generation !== generation) return {ok:false,reason:"not-authorized"};
+        if (initial.state !== "valid" || savedGeneration !== null && initial.generation !== savedGeneration) return {ok:false,reason:"not-authorized"};
+        const generation = initial.generation;
         const validFence = async () => {
           if (!maintenanceEnrolled(site.root)) return false;
           const state = await readAdmission(site.root);
@@ -585,27 +817,33 @@ export function createRestarterControl(ports:RestarterPorts): {
         };
         const mayRestore = async (row:RestarterRecord) => {
           if (!await validFence()) return false;
-          if (row.kind === "terminal") return initial.mode === "normal" && verified === true;
-          if ((initial.mode !== "services" && initial.mode !== "roster") || initial.run !== from.run || !await hasServicePermit(site.root,from.run,generation,row.label)) return false;
-          const service = row.kind === "service" ? row : saved.entries.find(entry => entry.kind === "service" && entry.label === row.label);
+          if (row.kind === "terminal" || row.kind === "timer" || row.kind === "cron" || row.kind === "service" && !row.active) return initial.mode === "normal" && verified === true;
+          if (row.kind !== "service" || (initial.mode !== "services" && initial.mode !== "roster") || initial.run !== from.run || !await hasServicePermit(site.root,from.run,generation,row.label)) return false;
           const permit = readServicePermit(site.root,row.label);
-          if (!service || !permit) return false;
-          const definitionSha256 = createHash("sha256").update(service.definition).digest("hex");
-          return permit.definitionSha256 === definitionSha256 && service.identity === `${permit.mode}:${definitionSha256}`;
+          if (!permit) return false;
+          const definitionSha256 = createHash("sha256").update(row.definition).digest("hex");
+          return permit.definitionSha256 === definitionSha256 && row.identity === `${permit.mode}:${definitionSha256}`;
         };
         let current = validateInventory(site,from.run,await ports.inventory(site,from.run));
         if (!sameScope(saved,current) || saved.entries.some(row => row.queued) || current.entries.some(row => row.queued)) return {ok:false,reason:"restarter-drift"};
-        for (const [index,row] of saved.entries.entries()) {
+        const ordered = saved.entries.map((row,index) => ({row,index})).sort((a,b) => Number(b.row.kind === "service" && b.row.active) - Number(a.row.kind === "service" && a.row.active));
+        for (const {row,index} of ordered) {
           const before = current.entries[index];
+          const deferred = row.kind === "terminal" || row.kind === "timer" || row.kind === "cron" || row.kind === "service" && !row.active;
+          if (deferred && (initial.mode !== "normal" || verified !== true)) return {ok:false,reason:"not-authorized"};
           if (sameRestored(row,before)) continue;
           const outcome = await withDeployAdmission(site.root,async () => {
             if (!await mayRestore(row)) return "not-authorized";
             const fresh = validateInventory(site,from.run,await ports.inventory(site,from.run));
-            if (!sameScope(saved,fresh) || !sameRestored(before,fresh.entries[index])) return "restarter-drift";
+            if (!sameScope(saved,fresh) || !sameRestored(before,fresh.entries[index]) || before.active !== fresh.entries[index].active || before.recovery !== fresh.entries[index].recovery ||
+                before.pid !== fresh.entries[index].pid || before.birth !== fresh.entries[index].birth) return "restarter-drift";
             writeArtifact(site,at,`restore-${index}.json`,{version:1,run:from.run,generation,id:row.id,definition:row.definition});
+            if (!await mayRestore(row)) return "not-authorized";
             await ports.restore(site,row);
             const after = validateInventory(site,from.run,await ports.inventory(site,from.run));
-            if (!sameScope(saved,after) || !sameRestored(row,after.entries[index])) return "observe";
+            const actual = after.entries[index];
+            if (!sameScope(saved,after) || !sameRestored(row,actual) ||
+                (row.kind === "timer" || row.kind === "service" && !row.active) && (actual.active !== before.active || actual.pid !== before.pid || actual.birth !== before.birth)) return "observe";
             writeArtifact(site,at,`restored-${index}.json`,{version:1,run:from.run,generation,id:row.id});
             current = after;
             return "ok";

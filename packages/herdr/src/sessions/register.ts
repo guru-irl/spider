@@ -33,6 +33,7 @@ export async function hasLiveMappedAncestor(terminal: TerminalIdentity, ports: P
 export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrationPorts): Disposable {
   const held = new Map<string, SessionLease>(); let disposed = false, stopping = false;
   const pendingActivations = new Set<Promise<void>>();
+  let activationTail: Promise<void> = Promise.resolve();
   let recorded: { terminal: TerminalIdentity; activityId: string } | undefined;
   const isSelf = (p: { pid: number; startIdentity: string | null }) => p.pid === ports.processIdentity.pid && p.startIdentity === ports.processIdentity.startIdentity;
   const ownInventory: ProcessInventoryPorts = {
@@ -68,10 +69,8 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
     if (original) launchModels.set(key, original);
     return { ...launch, ...(original ? { model: original } : {}) };
   }
-  async function activation(ctx: ExtensionContext, started: boolean, startup: boolean): Promise<void> {
-    if (disposed) return;
-    const current = ports.currentSession(ctx);
-    await ports.presence.record({ ...current, ...ports.metadata?.(), sessionId: ctx.sessionManager.getSessionId() as SessionId, mode: ctx.mode, extensionArguments: ports.launchEnvironment.extensionArguments }); // Presence does not depend on HC, enablement, or child status.
+  async function activation(ctx: ExtensionContext, started: boolean, startup: boolean, current: ProcessPresence, metadata: PresenceMetadata, sessionId: SessionId): Promise<void> {
+    await ports.presence.record({ ...current, ...metadata, sessionId, mode: ctx.mode, extensionArguments: ports.launchEnvironment.extensionArguments }); // Presence does not depend on HC, enablement, or child status.
     if (ports.admitted?.() === false) return;
     if (current.sessionFile !== null && current.kind === 'top-level') await reserve(current.sessionFile, ctx.sessionManager.getSessionId() as SessionId);
     const owner = ports.owner(); if (!owner || ctx.mode !== 'tui' || current.kind !== 'top-level') return;
@@ -83,7 +82,12 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
   }
   function startActivation(ctx: ExtensionContext, started: boolean, startup = false): Promise<void> {
     if (disposed || stopping) return Promise.resolve();
-    const pending = activation(ctx, started, startup); pendingActivations.add(pending);
+    const current = ports.currentSession(ctx);
+    const { selection: _selection, ...metadata } = ports.metadata?.() ?? {};
+    const selection = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id, thinking: pi.getThinkingLevel() } : undefined;
+    const sessionId = ctx.sessionManager.getSessionId() as SessionId;
+    const pending = activationTail.then(() => activation(ctx, started, startup, current, { ...metadata, ...(selection ? { selection } : {}) }, sessionId));
+    activationTail = pending.catch(() => {}); pendingActivations.add(pending);
     void pending.then(() => pendingActivations.delete(pending), () => pendingActivations.delete(pending));
     return pending;
   }
@@ -96,6 +100,9 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
   const unsubscribe = [
     pi.on('session_start', async (event, ctx) => startActivation(ctx, true, event.reason === 'startup')),
     pi.on('session_info_changed', async (_event, ctx) => startActivation(ctx, false)),
+    pi.on('model_select', async (_event, ctx) => startActivation(ctx, false)),
+    pi.on('thinking_level_select', async (_event, ctx) => startActivation(ctx, false)),
+    pi.on('session_tree', async (_event, ctx) => startActivation(ctx, false)),
     pi.on('session_before_switch', async event => { if (ports.admitted?.() === false || !event.targetSessionFile) return; try { await reserve(event.targetSessionFile); } catch (error) { if (!active()) return; warn(herdrErrorNotice(error)); return { cancel: true }; } }),
     pi.on('session_shutdown', async (event, ctx) => {
       stopping = true;

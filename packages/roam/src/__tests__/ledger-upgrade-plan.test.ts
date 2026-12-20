@@ -2752,8 +2752,12 @@ it.each(["returned", "undo-return"] as const)("replays %s move journals identica
     const planned = input.plan();
     expect(planned.code, planned.err).toBe(0);
     const files = confirmedFiles(confirmedManifest(input.manifest, input.output), "joined", planned.out, []);
-    const owners = input.inspection.verdicts.map(({ file, root, owner, candidate, unresolved }) => ({ file, root, owner, candidate, unresolved }));
-    const cuts = files.map(({ machine, roots, dispositions, childRoots }) => ({ machine, roots, dispositions, childRoots }));
+    // The bundle orders machines by part digest, which changes with the evidence format.
+    const byFile = (a: { file: string }, b: { file: string }) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0;
+    const owners = input.inspection.verdicts.map(({ file, root, owner, candidate, unresolved }) =>
+      ({ file, root, owner, candidate, unresolved })).sort(byFile);
+    const cuts = files.map(({ inventory, machine, roots, dispositions, childRoots }) =>
+      ({ file: inventory.file.path, machine, roots, dispositions, childRoots })).sort(byFile);
     return { digest: planned.out, owners, cuts };
   };
   const original = fixture("first", f), expected = replay(original);

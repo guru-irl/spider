@@ -180,6 +180,12 @@ async function readActive(root:string):Promise<Active|null> {
   try { return activeValue(await pointer(join(root,"roam","deploy","active.json"),ACTIVE_BYTES)); }
   catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
 }
+export async function readOwnerInput(root:string,run:string):Promise<Start> {
+  await bindOwner(root,run);
+  const active=await readActive(root);
+  if (!active || active.phase!=="starting" || active.run!==run || active.input.approval.attempt!==run) throw Error("owner-binding-invalid");
+  return active.input;
+}
 export async function readRoute(root:string,run:string):Promise<{socket:string;coreId:string}> {
   if (!isAbsolute(root) || resolve(root) !== root || !uuid(run) || await realpath(root) !== root) throw Error("route-unavailable");
   const active = await readActive(root);
@@ -524,6 +530,7 @@ export async function launchDeploy(root:string,input:{release:Release;approval:A
   const selected = await withProcessLock(base,"claim",async () => {
     await repairExclusive(join(base,"active.json"));
     let a = await readActive(root);
+    if (a && a.run !== a.input.approval.attempt) throw Error("approval-run-conflict");
     const outcome = a ? await terminalOutcome(root,a) : null;
     if ("resume" in input) {
       if (!uuid(input.resume) || !a || a.run !== input.resume) throw Error("run-unavailable");
@@ -539,7 +546,7 @@ export async function launchDeploy(root:string,input:{release:Release;approval:A
         a = null;
       }
       if (!a) {
-        a = {version:1,run:randomUUID(),inputSha256,input:structuredClone(input),route,phase:"reserved",startedAt:Date.now()};
+        a = {version:1,run:input.approval.attempt,inputSha256,input:structuredClone(input),route,phase:"reserved",startedAt:Date.now()};
         const file = join(base,"active.json");
         try {await exclusive(file,Buffer.from(canonicalJson(a)));}
         catch (error) {if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; await writePrivateJson(file,a);}

@@ -245,7 +245,7 @@ test("one owner keeps running with a clean environment after the operator moves"
   const [first, same] = await Promise.all([starting,concurrent]);
   expect(same).toEqual(first);
   await f.waitReady();
-  expect(first.run).toMatch(/^[a-f0-9-]{36}$/);
+  expect(first.run).toBe(approval.attempt);
   const active = JSON.parse(await readFile(join(root,"roam","deploy","active.json"),"utf8"));
   expect(active.route).toEqual({socket:pinnedSocket,coreId:"core-one"});
   const checkedSockets = (await readFile(calls,"utf8")).trim().split("\n");

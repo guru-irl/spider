@@ -1,3 +1,6 @@
+import { bindCut, checkCutForLaunch, describeCutScope, readCut, readRetainedCut, retainCut,
+  type CutPin, type Scope, type RetainedCut } from "./deploy-cut-approval";
+
 import { openProjectReadOnly, type Db } from "@spider/db-core";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
@@ -94,7 +97,7 @@ export function readDeployDecision(db:Pick<Db,"prepare">,session:string,id:strin
 
 export type ApprovalInput = {archiveSha256:string;releaseSha256:string;manifestSha256:string;platformsSha256:string;
   hub:string;peers:readonly {uuid:string;core:string}[];controller:string;cohort:readonly string[];operation:DeployOperation;
-  migration?:MigrationApproval;decision?:DecisionUse & {project:string}};
+  enrollment?:EnrolledScope["enrollment"];migration?:MigrationApproval;decision?:DecisionUse & {project:string}};
 export async function saveDeployApproval(root:string,input:ApprovalInput,attempt:()=>string = randomUUID):Promise<Approval> {
   if (!isAbsolute(root) || resolve(root) !== root || ![input.archiveSha256,input.releaseSha256,input.manifestSha256,input.platformsSha256].every(x=>/^[a-f0-9]{64}$/.test(x)) ||
       !isMachineId(input.hub) || !isMachineId(input.controller) || !Array.isArray(input.peers) || input.peers.length + 1 !== input.cohort.length ||
@@ -120,6 +123,10 @@ export async function saveDeployApproval(root:string,input:ApprovalInput,attempt
     const approval:Approval = {version:1,attempt:id,archiveSha256:input.archiveSha256,manifestSha256:input.manifestSha256,
       platformsSha256:input.platformsSha256,hub:input.hub,peers:input.peers.map(p=>({...p})),controller:input.controller};
     const scope = {version:1,approval,releaseSha256:input.releaseSha256,operation:input.operation,cohort:[...input.cohort].sort(),migration,decision:input.decision ?? null};
+    if (input.enrollment) {
+      const file = join(base,"approval-bindings",`${id}.enrollment.json`);
+      publishEvidence(file,Buffer.from(canonicalJson({approval,enrollment:input.enrollment})));
+    }
     publishEvidence(binding,Buffer.from(canonicalJson(scope)));
     if (decisionPath) publishEvidence(decisionPath,Buffer.from(canonicalJson({version:1,attempt:id})));
     publishEvidence(approvalPath,Buffer.from(canonicalJson(approval)));
@@ -176,8 +183,63 @@ async function retireApproval(root:string,sha:string):Promise<void> {
 export function requireMigrationWindow(value:MigrationApproval|undefined,now:number = Date.now()):void {
   if (value && (!Number.isSafeInteger(now) || now < value.window.start || now >= value.window.end)) throw Error("approval-window");
 }
+function scopeFile(root:string,migration:MigrationApproval):string {
+  if (!/^[a-f0-9]{64}$/.test(migration.scopeSha256)) throw Error("approval-invalid");
+  return join(root,"roam/deploy/cut-inputs",`${migration.scopeSha256}.json`);
+}
+function checkedScope(bytes:Buffer,migration:MigrationApproval):Scope {
+  const input = strictFleetJson(bytes) as Scope;
+  const described = describeCutScope(input,migration.window);
+  if (described.scopeSha256 !== migration.scopeSha256 || described.contextSha256 !== migration.contextSha256 ||
+      described.environment !== migration.environment) throw Error("approval-scope-mismatch");
+  return input;
+}
+export function saveCutInput(root:string,file:string,migration:MigrationApproval):void {
+  const bytes = privateBytes(file,1048576);
+  checkedScope(bytes,migration);
+  const dest = scopeFile(root,migration);
+  for (const dir of [join(root,"roam"),join(root,"roam/deploy"),dirname(dest)]) privateDirectory(dir);
+  try { publishEvidence(dest,bytes); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  if (!privateBytes(dest,1048576).equals(bytes)) throw Error("approval-scope-mismatch");
+}
+
+// Called only while holding the approval lock. bindCut takes the claim lock second.
+async function prepareCut(root:string,a:Approval,release:Release,migration:MigrationApproval):Promise<CutPin> {
+  const base = join(root,"roam/deploy"), run = a.attempt, dir = join(base,"runs",run);
+  const input = checkedScope(privateBytes(scopeFile(root,migration),1048576),migration);
+  if (input.release !== release.releaseSha256 || input.successor !== null || migration.mode !== "trial") throw Error("migration-unavailable");
+  const claim = join(base,"cut-claims",`${run}.json`);
+  const pin = lstatSync(claim,{throwIfNoEntry:false}) ? (strictFleetJson(privateBytes(claim,4096)) as {pin:CutPin}).pin :
+    await bindCut(root,a,input,migration.window,migration.mode,{
+      async withApproval(path,approval,work) {
+        if (path !== root || canonicalJson(approval) !== canonicalJson(a) || lstatSync(join(base,"approval-attempts",`${run}.json`),{throwIfNoEntry:false})) throw Error("approval-changed");
+        return work({approval,release:release.releaseSha256,operation:"trial",scope:migration.scopeSha256,
+          context:migration.contextSha256,environment:migration.environment,used:false});
+      },
+      async checkSuccessor(){throw Error("successor-unavailable");},
+    });
+  const cut = await readCut(root,a,pin);
+  privateDirectory(join(base,"runs")); privateDirectory(dir);
+  if (!lstatSync(join(dir,"cut.json"),{throwIfNoEntry:false})) await retainCut(root,a,pin,run);
+  const saved = readRetainedCut(root,a,pin,run,cut);
+  const described = describeCutScope(input,migration.window);
+  if (cut.mode !== migration.mode || cut.environment !== migration.environment || cut.scope !== migration.scopeSha256 ||
+      canonicalJson(saved.context) !== canonicalJson(described.context) || canonicalJson(saved.scope) !== canonicalJson(described.scope)) throw Error("approval-scope-mismatch");
+  const receipt = join(dir,"cut-pin.json"), bytes = Buffer.from(canonicalJson({pin,cut}));
+  if (!lstatSync(receipt,{throwIfNoEntry:false})) publishEvidence(receipt,bytes);
+  if (!privateBytes(receipt,1048576).equals(bytes)) throw Error("approval-changed");
+  return pin;
+}
+
+export function retainedRunCut(root:string,a:Approval):RetainedCut {
+  const bytes = privateBytes(join(root,"roam/deploy/runs",a.attempt,"cut-pin.json"),1048576);
+  const {pin,cut} = strictFleetJson(bytes) as {pin:CutPin;cut:RetainedCut["cut"]};
+  return readRetainedCut(root,a,pin,a.attempt,cut);
+}
+
 export async function useDeployApproval<T>(root:string,approval:Approval,release:Release,
-  operation:DeployOperation,cohort:readonly string[],launch:()=>Promise<T>,migration?:MigrationApproval):Promise<T> {
+  operation:DeployOperation,cohort:readonly string[],launch:()=>Promise<T>,migration?:MigrationApproval,cache?:()=>Promise<void>,enrollment?:EnrolledScope["enrollment"]):Promise<T> {
   const allowed = migrationScope(operation,migration);
   requireMigrationWindow(migration);
   const base = join(root,"roam","deploy");
@@ -194,7 +256,30 @@ export async function useDeployApproval<T>(root:string,approval:Approval,release
     decisionApprovalText({archivePrefix:approval.archiveSha256.slice(0,12),releaseSha256:release.releaseSha256,operation,cohort,migration});
     requireMigrationWindow(migration);
     const used = join(base,"approval-attempts",`${approval.attempt}.json`);
-    publishEvidence(used,Buffer.from(canonicalJson({version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256})));
+    if (lstatSync(used,{throwIfNoEntry:false})) throw Error("approval-consumed");
+    const roster = join(base,"approval-bindings",`${approval.attempt}.enrollment.json`);
+    if (enrollment || lstatSync(roster,{throwIfNoEntry:false})) {
+      if (!enrollment || !privateBytes(roster,1048576).equals(Buffer.from(canonicalJson({approval,enrollment})))) throw Error("approval-scope-mismatch");
+    }
+    const pin = cache && allowed ? await prepareCut(root,approval,release,allowed) : undefined;
+    if (pin && enrollment) {
+      const {scope} = retainedRunCut(root,approval);
+      if (scope.cohort.length!==enrollment.length || !scope.cohort.every(m=>enrollment.some(e=>m.id===e.id && m.core===e.core))) throw Error("approval-scope-mismatch");
+    }
+    await cache?.();
+    requireMigrationWindow(migration);
+    if (canonicalJson(await readApproval(root,release.archiveSha256)) !== canonicalJson(approval) ||
+        !privateBytes(join(base,"approval-bindings",`${approval.attempt}.json`),1048576).equals(bytes)) throw Error("approval-changed");
+    const marker = Buffer.from(canonicalJson({version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256}));
+    publishEvidence(used,marker);
+    if (pin) await checkCutForLaunch(root,approval,pin,{
+      now:Date.now,
+      async assertConsumed(path,a,cut){
+        if (!privateBytes(used,4096).equals(marker) || canonicalJson(retainedRunCut(path,a).cut) !== canonicalJson(cut)) throw Error("approval-changed");
+      },
+      async trial(){throw Error("trial-unavailable");},
+      async checkSuccessor(){throw Error("successor-unavailable");},
+    });
     return launch();
   });
 }
@@ -302,7 +387,7 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
   if (canonicalJson(first) !== canonicalJson(second) || canonicalJson(scope) !== canonicalJson(current)) throw Error("approval-scope-changed");
   const {release,manifestSha256,platformsSha256} = first;
   return saveDeployApproval(root,{archiveSha256:release.archiveSha256,releaseSha256:release.releaseSha256,manifestSha256,platformsSha256,
-    hub:scope.hub,peers:scope.peers,cohort:scope.cohort,controller,operation,migration:options.migration,decision});
+    hub:scope.hub,peers:scope.peers,cohort:scope.cohort,enrollment:scope.enrollment,controller,operation,migration:options.migration,decision});
 }
 export async function cacheDeployInputs(tgz:string,root:string,approval:Approval,reader:typeof readPlatforms = readPlatforms):Promise<string> {
   const sha = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");

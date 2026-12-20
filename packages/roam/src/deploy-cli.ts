@@ -12,14 +12,11 @@ import { privateBytes, privateDirectory } from "./fleet-observe";
 import { settle, type SettleContext } from "./deploy-action";
 import type { DeployRoute } from "./deploy-route";
 import { readApproval, readRelease, type Approval, type Release } from "./deploy-release";
-import { readLocalRoamIdentity } from "./local-identity";
-import { loadHerdrConfig } from "./host-config";
-import { dispatchPeers } from "./peer-policy";
-import { readPeerRevocation } from "./revocation";
-import { approveRelease, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
+import { observedScope, type EnrolledMachine } from "./deploy-compose";
+import { approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
 import { canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, type Request } from "./deploy-wire";
 
-export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]};
+export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]; enrollment?:readonly EnrolledMachine[]};
 export type DeployPorts = {
   bindOwner?:typeof bindOwner;
   ownDeploy?:typeof ownDeploy;
@@ -131,17 +128,7 @@ export async function drive(directory:string,ports?:PreflightDriverPorts):Promis
 }
 
 export async function enrolledScope(root:string):Promise<EnrolledScope> {
-  const config = readLocalRoamIdentity(root);
-  if (!config.enabled || config.role !== "hub" || config.machineId !== config.hubMachineId ||
-      dispatchPeers(config).length !== config.peers.length || config.peers.some(peer => readPeerRevocation(root,peer.machineId))) throw Error("scope-unavailable");
-  const herdr = loadHerdrConfig(root);
-  const local = herdr.machines.filter(machine => machine.globalRoot === root).map(machine => String(machine.name));
-  const hubAlias = config.intercom.machineAlias ?? (local.length === 1 ? local[0] : null);
-  if (!hubAlias) throw Error("scope-unavailable");
-  const peers = config.peers.map(peer=>({uuid:peer.machineId,core:peer.core}));
-  const cohort = [hubAlias,...config.peers.map(peer=>peer.alias)].sort();
-  if (new Set(cohort.map(alias=>alias.toLowerCase())).size !== cohort.length) throw Error("scope-unavailable");
-  return {hub:config.machineId,peers,cohort};
+  return observedScope(root);
 }
 
 const migrationKeys = ["--migration","--scope-sha256","--context-sha256","--environment","--window-start","--window-end"] as const;
@@ -173,17 +160,19 @@ function startArgs(args:readonly string[]):{file:string;operation:DeployOperatio
   const trial = values.has("--trial"), migration = migrationArgs(values,trial ? "trial" : "apply");
   return migration ? {file:args[1],operation:trial ? "trial" : "migration",migration} : null;
 }
-function approvalArgs(args:readonly string[]):{file:string;decision?:string;migration?:MigrationApproval}|null {
+function approvalArgs(args:readonly string[]):{file:string;decision?:string;scope?:string;migration?:MigrationApproval}|null {
   if (args[0] !== "--approve" || !args[1] || !isAbsolute(args[1]) || resolve(args[1]) !== args[1]) return null;
-  const values = flagValues(args.slice(2),[...migrationKeys,"--mode","--decision"],false);
+  const values = flagValues(args.slice(2),[...migrationKeys,"--mode","--scope","--decision"],false);
   if (!values) return null;
   const decision = values.get("--decision");
   if (decision && (!/^D[1-9][0-9]*$/.test(decision) || !Number.isSafeInteger(Number(decision.slice(1))))) return null;
   if (!values.has("--migration")) return [...values.keys()].every(key=>key === "--decision") ? {file:args[1],decision} : null;
+  const scope = values.get("--scope");
+  if (!scope || !isAbsolute(scope) || resolve(scope) !== scope) return null;
   const mode = values.get("--mode");
   if (mode !== "trial" && mode !== "apply") return null;
   const migration = migrationArgs(values,mode);
-  return migration ? {file:args[1],decision,migration} : null;
+  return migration ? {file:args[1],decision,scope,migration} : null;
 }
 function peersEqual(a:EnrolledScope["peers"],b:EnrolledScope["peers"]):boolean {
   const sort = (v:EnrolledScope["peers"]) => [...v].sort((x,y)=>x.uuid.localeCompare(y.uuid));
@@ -236,7 +225,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
   }
   if (args.length === 2 && args[0] === "--resume" && isMachineId(args[1])) {
     try {
-      if (!ports.driverAvailable?.()) throw Error("driver-unavailable");
+      if (!(ports.driverAvailable?.() ?? typeof (ports.launchDeploy ?? launchDeploy) === "function")) throw Error("driver-unavailable");
       const result = await (ports.launchDeploy ?? launchDeploy)(root,{resume:args[1]});
       io.out(`${JSON.stringify({run:result.run,outcome:"pending",recovery:result.cli})}\n`);
       return 3;
@@ -249,6 +238,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     const request = approvalArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
+      if (request.migration && request.scope) saveCutInput(root,request.scope,request.migration);
       const approval = await (ports.approveRelease ?? approveRelease)(request.file,root,io,
         {decision:request.decision,...(request.migration ? {migration:request.migration} : {})});
       io.out(`${JSON.stringify({outcome:"approved",archiveSha256:approval.archiveSha256,attempt:approval.attempt})}\n`);
@@ -259,17 +249,18 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     const request = startArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
-      if (request.operation !== "compatible" && !ports.migrationAvailable?.()) throw Error("migration-unavailable");
-      if (!ports.driverAvailable?.()) throw Error("driver-unavailable");
+      if (request.operation !== "compatible" && !(ports.migrationAvailable?.() ?? request.operation === "trial")) throw Error("migration-unavailable");
+      if (!(ports.driverAvailable?.() ?? typeof (ports.launchDeploy ?? launchDeploy) === "function")) throw Error("driver-unavailable");
       const current = await (ports.enrollment ?? enrolledScope)(root);
       const release = await (ports.readRelease ?? readRelease)(request.file,root);
       const approval = await readApproval(root,release.archiveSha256);
       if (current.hub !== approval.hub || !peersEqual(current.peers,approval.peers)) throw Error("approval-scope-mismatch");
       const result = await useDeployApproval(root,approval,release,request.operation,current.cohort,async () => {
-        await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval);
         requireMigrationWindow(request.migration);
         return (ports.launchDeploy ?? launchDeploy)(root,{release,approval});
-      },request.migration);
+      },request.migration,async () => {
+        await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval);
+      },current.enrollment);
       io.out(`${JSON.stringify({run:result.run,outcome:"pending",recovery:result.cli})}\n`);
       return 3;
     } catch (error) {

@@ -1,3 +1,5 @@
+import { describeCutScope, type Scope } from "../deploy-cut-approval";
+import { existsSync, linkSync, unlinkSync, chmodSync, symlinkSync } from "node:fs";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -75,6 +77,16 @@ test("malformed internal jobs are rejected before roaming configuration is opene
   expect(err).toEqual([]);
 });
 
+function trialInput(root:string, peers:{uuid:string;core:string}[],end=Number.MAX_SAFE_INTEGER) {
+  const machines=[{uuid:hub,core:"local"},...peers].map(({uuid:id,core})=>({id,core,build:sha}));
+  const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helper:sha,policy:sha,release:sha,environment:"isolated",
+    limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}]))};
+  const window={start:0,end}, {scopeSha256,contextSha256,environment}=describeCutScope(scope,window);
+  const dir=join(root,"roam/deploy/cut-inputs");mkdirSync(dir,{recursive:true,mode:0o700});
+  writeFileSync(join(dir,`${scopeSha256}.json`),canonicalJson(scope),{mode:0o600,flag:"wx"});
+  return {scopeSha256,contextSha256,environment,window,mode:"trial" as const};
+}
+
 test("a trial refuses before approval consumption without a migration provider", async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-no-migration-"));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
@@ -92,17 +104,16 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   const cohort = ["alpha","beta","delta","epsilon","eta","gamma","theta","zeta"];
   const peers = Array.from({length:7},(_,i) => ({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
-  const migration={scopeSha256:"1".repeat(64),contextSha256:"2".repeat(64),environment:"isolated" as const,window:{start:0,end:Number.MAX_SAFE_INTEGER},mode:"trial" as const};
+  const migration=trialInput(root,peers);
   const input = {archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:hub,cohort,operation:"trial" as const,migration};
   const approval = await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000005");
   const release = {archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.2.3",lockSha256:sha,readyAt:1,schema:14};
   let starts = 0, cached = 0; const out:string[] = [], err:string[] = [];
   const io = {out:(s:string)=>out.push(s),err:(s:string)=>err.push(s)};
   const ports = {async readRelease(){return release;},async enrollment(){return {hub,peers,cohort};},
-    driverAvailable:()=>true,
     async cacheInputs(){cached++;return join(root,"cached.tgz");},
     async launchDeploy(_root:string,chosen:unknown){expect(cached).toBe(1);expect(chosen).toEqual({release,approval});starts++;return {run,cli:"saved resume"};},
-    migrationAvailable:()=>true};
+    };
   const file = join(root,"release.tgz"),pins=["--scope-sha256",migration.scopeSha256,"--context-sha256",migration.contextSha256,
     "--environment",migration.environment,"--window-start","0","--window-end",String(migration.window.end)];
   const trial=["--release",file,"--migration","ledger-v15","--trial",...pins];
@@ -112,7 +123,27 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   expect(await runDeploy(root,trial,io,{...ports,driverAvailable:()=>false})).toBe(1);
   expect(starts).toBe(0);
   expect(cached).toBe(0);
+  const cut=join(root,"roam/deploy/runs",approval.attempt,"cut.json");
+  const used=join(root,"roam/deploy/approval-attempts",`${approval.attempt}.json`);
+  let interrupted=false;
+  expect(await runDeploy(root,trial,io,{...ports,async cacheInputs(){
+    interrupted=existsSync(cut) && !existsSync(used);throw Error("interrupted");
+  }})).toBe(1);
+  expect(interrupted).toBe(true);
+  expect(existsSync(used)).toBe(false);
+  const retained=readFileSync(cut);
+  const inputPath=join(root,"roam/deploy/cut-inputs",`${migration.scopeSha256}.json`);
+  const saved=readFileSync(inputPath);
+  unlinkSync(inputPath);
+  expect(await runDeploy(root,trial,io,ports)).toBe(1);
+  writeFileSync(inputPath,"{}",{mode:0o600});
+  expect(await runDeploy(root,trial,io,ports)).toBe(1);
+  unlinkSync(inputPath);writeFileSync(inputPath,saved,{mode:0o600});
+  expect(starts).toBe(0);
+  expect(existsSync(used)).toBe(false);
   expect(await runDeploy(root,trial,io,ports)).toBe(3);
+  expect(existsSync(used)).toBe(true);
+  expect(readFileSync(cut)).toEqual(retained);
   expect(JSON.parse(out.at(-1)!)).toMatchObject({run,outcome:"pending"});
   expect(await runDeploy(root,trial,io,ports)).toBe(1);
   expect(starts).toBe(1);
@@ -120,6 +151,8 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   let resumes=0;
   expect(await runDeploy(root,["--resume",run],io,{...ports,driverAvailable:()=>false,async launchDeploy(){resumes++;return {run,cli:"resume"};}})).toBe(1);
   expect(resumes).toBe(0);
+  expect(await runDeploy(root,["--resume",run],io,{async launchDeploy(){resumes++;return {run,cli:"resume"};}})).toBe(3);
+  expect(resumes).toBe(1);
   expect(await runDeploy(root,["--resume",run,"--release",file],io,ports)).toBe(2);
 });
 
@@ -128,7 +161,7 @@ test("a migration window that closes during caching cannot launch", async ({onTe
   onTestFinished(()=>{clock.mockRestore();rmSync(root,{recursive:true,force:true});});
   const cohort=["alpha","beta","delta","epsilon","eta","gamma","theta","zeta"];
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
-  const migration={scopeSha256:"1".repeat(64),contextSha256:"2".repeat(64),environment:"isolated" as const,window:{start:0,end:200},mode:"trial" as const};
+  const migration=trialInput(root,peers,200);
   await saveDeployApproval(root,{archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:hub,cohort,operation:"trial",migration},()=>"00000000-0000-4000-8000-000000000005");
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:sha,readyAt:1,schema:14};
   let starts=0;
@@ -159,8 +192,11 @@ test("the approval entry forwards one decision and refuses extra flags", async (
 test("migration approval requires and forwards the full context", async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-migration-cli-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const file=join(root,"release.tgz"),out:string[]=[];
-  const migration={scopeSha256:"1".repeat(64),contextSha256:"2".repeat(64),environment:"isolated" as const,window:{start:0,end:Number.MAX_SAFE_INTEGER},mode:"trial" as const};
-  const args=["--approve",file,"--decision","D173","--migration","ledger-v15","--mode","trial","--scope-sha256",migration.scopeSha256,
+  const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
+  const migration=trialInput(root,peers);
+  const cached=join(root,"roam/deploy/cut-inputs",`${migration.scopeSha256}.json`),source=join(root,"scope.json");
+  const bytes=readFileSync(cached);unlinkSync(cached);writeFileSync(source,bytes,{mode:0o600});
+  const args=["--approve",file,"--decision","D173","--migration","ledger-v15","--mode","trial","--scope",source,"--scope-sha256",migration.scopeSha256,
     "--context-sha256",migration.contextSha256,"--environment",migration.environment,"--window-start","0","--window-end",String(migration.window.end)];
   const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:hub};
   let calls=0;
@@ -168,7 +204,14 @@ test("migration approval requires and forwards the full context", async ({onTest
     calls++;expect(options).toEqual({decision:"D173",migration});return approval;
   }};
   const io={out:(s:string)=>out.push(s),err:(_s:string)=>{}};
+  expect(await runDeploy(root,args.filter(x=>x!=="--scope" && x!==source),io,ports)).toBe(2);
   expect(await runDeploy(root,args,io,ports)).toBe(0);
+  expect(readFileSync(cached)).toEqual(bytes);
+  chmodSync(cached,0o644);expect(await runDeploy(root,args,io,ports)).toBe(1);
+  unlinkSync(cached);linkSync(source,cached);expect(await runDeploy(root,args,io,ports)).toBe(1);
+  unlinkSync(cached);symlinkSync(source,cached);expect(await runDeploy(root,args,io,ports)).toBe(1);
+  unlinkSync(cached);writeFileSync(cached,Buffer.concat([bytes,Buffer.from(" ")]),{mode:0o600});
+  expect(await runDeploy(root,args,io,ports)).toBe(1);
   expect(await runDeploy(root,args.slice(0,-2),io,ports)).toBe(2);
   expect(calls).toBe(1);
 });

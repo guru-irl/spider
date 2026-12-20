@@ -75,12 +75,18 @@ function fixture(pax = false, installedOnly = false): { root: string; input: Lau
   return { root, deps, files, evidence, input: { node: fixtureNode, path: dirname(fixtureNode),
     activeCli, stageDir, depsRoot: deps, archivePath, archiveSha256, role: "hub" } };
 }
+// The synthetic child loaded no modules, but still publishes the guard report.
+function fakeChild(options: SpawnSyncOptions, stdout: string) {
+  const config = JSON.parse(readFileSync(options.env!.SPIDER_PREFLIGHT_GUARD!, "utf8")) as { result: string };
+  writeFileSync(config.result, JSON.stringify({ refused: false, records: [] }), { mode: 0o600, flag: "wx" });
+  return { pid: 123, output: [], stdout, stderr: "", status: 0, signal: null };
+}
 // These readback cases exercise the real native child, not runtime and help startup.
 function bypassHelpChildren(): void {
   const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
   spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
     if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
-    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+    return fakeChild(options, args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "");
   }) as typeof spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -182,7 +188,9 @@ it("starts every probe without inherited NODE variables", async () => {
   expect.soft(JSON.parse(readFileSync(marker, "utf8"))).toEqual([]);
   expect.soft(seen.some(child => child.args[0] === input.activeCli)).toBe(true);
   expect.soft(seen.some(child => child.args[0] === "-e" && child.args.length === 4)).toBe(true);
-  expect(seen.every(child => child.nodeVariables.length === 0)).toBe(true);
+  // The only Node option is the private verification preload; the child
+  // removes it before running the requested entry.
+  expect(seen.every(child => child.nodeVariables.length === 1 && child.nodeVariables[0] === "NODE_OPTIONS")).toBe(true);
 });
 
 it("refuses to start a child when Node would propagate permission flags", async () => {
@@ -247,7 +255,7 @@ it("does not launch the native probe if a help child changes a verified dependen
 
 async function stageForReadback(input: LaunchInput) {
   const staged = await probeLaunch(input);
-  expect(staged.ok).toBe(true);
+  expect(staged).toMatchObject({ ok: true });
   if (!staged.ok) throw new Error("staging failed");
   return staged;
 }
@@ -313,7 +321,7 @@ it("refuses a modified JavaScript wrapper before starting any readback child", a
   spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
     if (readback) attempts++;
     if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
-    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+    return fakeChild(options, args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "");
   }) as typeof spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -364,6 +372,87 @@ it("blocks an unrecorded dynamic import before it executes", async () => {
   expect(result).toEqual({ ok: false, reason: "deps-digest" });
 });
 
+it.each([
+  ["active", "esm"], ["stage", "esm"], ["supervisor", "esm"], ["stage", "commonjs"],
+] as const)("refuses an unrecorded %s help child %s module before execution", async (entry, format) => {
+  const { root, input, deps, files, evidence } = fixture(false, true);
+  const activate = join(root, "activate"), loaded = join(root, "loaded");
+  const extra = join(deps, "better-sqlite3", "lib", `help-only.${format === "esm" ? "mjs" : "cjs"}`);
+  writeFileSync(extra, format === "esm"
+    ? `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(loaded)}, 'loaded')`
+    : `require('node:fs').writeFileSync(${JSON.stringify(loaded)}, 'loaded')`);
+  const target = entry === "active" ? input.activeCli : join(input.stageDir, "dist", "roam", entry === "stage" ? "cli.mjs" : "supervisor.mjs");
+  const load = format === "esm" ? `await import(${JSON.stringify(extra)}).catch(()=>{})`
+    : `try { createRequire(import.meta.url)(${JSON.stringify(extra)}) } catch {}`;
+  writeFileSync(target, `import {existsSync} from 'node:fs'; import {createRequire} from 'node:module'; if (existsSync(${JSON.stringify(activate)})) { ${load} }\n` + help);
+  const expectedFiles = files.map(file => join(input.stageDir, file.path) === target
+    ? { ...file, sha256: createHash("sha256").update(readFileSync(target)).digest("hex") } : file);
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (args[0] === target) return spawn(command, args, options);
+    return fakeChild(options, args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "");
+  }) as typeof spawn);
+  syncBuiltinESMExports(); onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  writeFileSync(activate, "go");
+  const result = await probeLaunch({ ...input, archivePath: undefined, expectedFiles, expectedDeps: evidence, role: "box" });
+  expect.soft(existsSync(loaded)).toBe(false);
+  expect(result).toEqual({ ok: false, reason: "deps-digest" });
+});
+
+it.each([
+  ["runtime", "esm"], ["runtime", "commonjs"], ["native", "esm"], ["native", "commonjs"],
+] as const)("refuses an unrecorded %s child %s module before execution", async (phase, format) => {
+  const { root, input, deps, files, evidence } = fixture(false, true);
+  const loaded = join(root, "loaded");
+  const extra = join(deps, "better-sqlite3", "lib", `probe-only.${format === "esm" ? "mjs" : "cjs"}`);
+  writeFileSync(extra, format === "esm"
+    ? `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(loaded)}, 'loaded')`
+    : `require('node:fs').writeFileSync(${JSON.stringify(loaded)}, 'loaded')`);
+  const load = format === "esm" ? `import(${JSON.stringify(extra)}).catch(()=>{})`
+    : `try { require(${JSON.stringify(extra)}) } catch {}`;
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    const selected = args[0] === "-e" && args.length === (phase === "runtime" ? 2 : 4);
+    if (selected) return spawn(command, ["-e", load], options);
+    const output = args[0] === "-e" ? args.length === 4 ? JSON.stringify(evidence) : JSON.stringify([command, process.versions.node]) : "";
+    return fakeChild(options, output);
+  }) as typeof spawn);
+  syncBuiltinESMExports(); onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const result = await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence });
+  expect.soft(existsSync(loaded)).toBe(false);
+  expect(result).toEqual({ ok: false, reason: "deps-digest" });
+});
+
+it("records help-only dependencies and accepts them during readback", async () => {
+  const { input, deps, evidence } = fixture();
+  const extra = join(deps, "better-sqlite3", "lib", "help-only.mjs");
+  writeFileSync(extra, "export const value = 1;");
+  const target = join(input.stageDir, "dist", "roam", "cli.mjs");
+  writeFileSync(target, `import ${JSON.stringify(extra)};\n` + help);
+  const stageInput = repack(input);
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (args[0] === target) return spawn(command, args, options);
+    const output = args[0] === "-e" ? args.length === 4 ? JSON.stringify(evidence) : JSON.stringify([command, process.versions.node]) : "";
+    return fakeChild(options, output);
+  }) as typeof spawn);
+  syncBuiltinESMExports(); onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const staged = await stageForReadback(stageInput);
+  expect(staged.deps).toContainEqual({ path: "better-sqlite3/lib/help-only.mjs", size: 23, sha256: createHash("sha256").update("export const value = 1;").digest("hex") });
+  expect(await probeLaunch({ ...stageInput, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps })).toEqual({ ok: true, files: staged.files, deps: staged.deps });
+});
+
+it("refuses a successful child without a verification report", async () => {
+  const { input, files, evidence } = fixture(false, true);
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => ({
+    pid: 123, output: [], stdout: JSON.stringify([input.node, process.versions.node]), stderr: "", status: 0, signal: null,
+  }));
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+  expect(spy).toHaveBeenCalledTimes(1);
+});
+
 it("refuses an incorrect recorded size before starting any readback child", async () => {
   const { input } = fixture();
   const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
@@ -371,7 +460,7 @@ it("refuses an incorrect recorded size before starting any readback child", asyn
   spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
     if (readback) attempts++;
     if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
-    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+    return fakeChild(options, args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "");
   }) as typeof spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -512,10 +601,10 @@ it.each(["active", "stage", "dependency"] as const)("rechecks %s bytes after che
 
 it("does not start a help child when the runtime makes the active CLI directory writable", async () => {
   const { input, files, evidence } = fixture(false, true);
-  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(((_command: string, _args: readonly string[], options: SpawnSyncOptions) => {
     chmodSync(dirname(input.activeCli), 0o777);
-    return { pid: 0, output: [], stdout: JSON.stringify([input.node, process.versions.node]), stderr: "", status: 0, signal: null };
-  });
+    return fakeChild(options, JSON.stringify([input.node, process.versions.node]));
+  }) as unknown as typeof childProcess.spawnSync);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });
@@ -524,10 +613,10 @@ it("does not start a help child when the runtime makes the active CLI directory 
 
 it("does not start a help child when the runtime changes the staged tree", async () => {
   const { input, files, evidence } = fixture(false, true);
-  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(((_command: string, _args: readonly string[], options: SpawnSyncOptions) => {
     writeFileSync(join(input.stageDir, "dist", "roam", "cli.mjs"), "changed");
-    return { pid: 0, output: [], stdout: JSON.stringify([input.node, process.versions.node]), stderr: "", status: 0, signal: null };
-  });
+    return fakeChild(options, JSON.stringify([input.node, process.versions.node]));
+  }) as unknown as typeof childProcess.spawnSync);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "stage-digest" });
@@ -553,7 +642,7 @@ it("refuses a plantable conditional import before it can execute", async () => {
   spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
     if (readback) attempts++;
     if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
-    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+    return fakeChild(options, args[0] === "-e" ? JSON.stringify([command, process.versions.node]) : "");
   }) as typeof spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -650,10 +739,10 @@ it("accepts an owned link whose target stays inside the dependency root", async 
 
 it("does not start a help child when the runtime makes dependencies writable", async () => {
   const { input, deps, files, evidence } = fixture(false, true);
-  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
+  const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(((_command: string, _args: readonly string[], options: SpawnSyncOptions) => {
     chmodSync(join(deps, "better-sqlite3"), 0o777);
-    return { pid: 0, output: [], stdout: JSON.stringify([input.node, process.versions.node]), stderr: "", status: 0, signal: null };
-  });
+    return fakeChild(options, JSON.stringify([input.node, process.versions.node]));
+  }) as unknown as typeof childProcess.spawnSync);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-permissions" });

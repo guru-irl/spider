@@ -238,7 +238,7 @@ function managerPorts(root: string, ports: ManagerCommandPorts): JobPorts {
     async locksClear() { return serviceLocksClear(root, ports.uid); },
   };
 }
-export function createManagerJobs(ports: ManagerCommandPorts) {
+export function createManagerJobs(ports: ManagerCommandPorts): { observeJobs(root: string): Promise<Job[]>; drainJobs(root: string, jobs: readonly Job[]): Promise<Check>; restoreJobs(root: string, jobs: readonly Job[]): Promise<Check> } {
   return {
     observeJobs: (root: string) => createMaintenanceJobs(managerPorts(root, ports)).observeJobs(root),
     drainJobs: (root: string, jobs: readonly Job[]) => createMaintenanceJobs(managerPorts(root, ports)).drainJobs(root, jobs),

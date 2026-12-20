@@ -39,7 +39,7 @@ function definition(file: string, rootLine: string, v0: boolean) {
   } finally { closeSync(fd); }
 }
 
-export function supervisorServiceDefinition(directory: string, root: string, v0: boolean) {
+export function supervisorServiceDefinition(directory: string, root: string, v0: boolean): { dev: number; ino: number; text: string } | null {
   const escaped = `SPIDER_GLOBAL_ROOT=${root}`.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
   const result = definition(join(directory, v0 ? v0Unit : legacyUnit), `Environment="${escaped}"`, v0);
   if (!result) return null;

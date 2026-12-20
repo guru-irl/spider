@@ -77,7 +77,7 @@ function checkSpace(bytes) {
 
 const MAX_SOURCES = 64;
 const SIDECARS = ["", "-wal", "-shm", "-journal"] as const;
-type Identity = { dev: bigint; ino: bigint; uid: bigint; size: bigint };
+type Identity = { dev: bigint; ino: bigint; uid: bigint; size: bigint; mode: bigint };
 function canonical(path: string): void {
   if (!isAbsolute(path) || resolve(path) !== path || realpathSync(path) !== path) throw new Error("Unsafe backup path");
 }
@@ -91,6 +91,11 @@ function file(path: string, optional = false): Identity | null {
   const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (!st && optional) return null;
   if (!st || !st.isFile() || st.nlink !== 1n || (typeof process.getuid === "function" && st.uid !== BigInt(process.getuid()))) throw new Error("Unsafe backup file");
+  return st;
+}
+function sourceFile(path: string, optional = false): Identity | null {
+  const st = file(path, optional);
+  if (st && (st.mode & 0o022n) !== 0n) throw new Error("Unsafe backup file");
   return st;
 }
 function inside(root: string, path: string): boolean {
@@ -125,7 +130,7 @@ export async function backupStores(sources: readonly string[], scratch: string, 
     canonical(source); assertNotPlantable([{ path: source, kind: "source-file" }]);
     const parent = dirname(source), parentStat = directory(parent);
     if (inside(scratch, source) || inside(parent, scratch)) throw new Error("Backup paths overlap");
-    const parts = SIDECARS.map((suffix, index) => file(source + suffix, index !== 0));
+    const parts = SIDECARS.map((suffix, index) => sourceFile(source + suffix, index !== 0));
     for (const part of parts) if (part) {
       const key = `${part.dev}:${part.ino}`;
       if (identities.has(key)) throw new Error("Aliased backup sources");
@@ -136,7 +141,7 @@ export async function backupStores(sources: readonly string[], scratch: string, 
     try {
       const header = Buffer.alloc(100);
       const opened = fstatSync(fd, { bigint: true });
-      if (!same(parts[0], opened)) throw new Error("Backup source changed");
+      if (!same(parts[0], opened) || (opened.mode & 0o022n) !== 0n) throw new Error("Backup source changed");
       const count = readSync(fd, header, 0, 100, 0);
       if (count < 100 && opened.size !== 0n) throw new Error("Invalid backup source header");
       if (count === 100 && header[18] === 2 && header[19] === 2 && (!parts[1] || !parts[2]))
@@ -163,7 +168,7 @@ export async function backupStores(sources: readonly string[], scratch: string, 
     for (const [i, source] of sources.entries()) {
       canonical(source); assertNotPlantable([{ path: source, kind: "source-file" }]);
       if (!same(observed[i].parentStat, directory(dirname(source))) ||
-          SIDECARS.some((suffix, n) => !same(observed[i].parts[n], file(source + suffix, n !== 0)))) throw new Error("Backup source changed");
+          SIDECARS.some((suffix, n) => !same(observed[i].parts[n], sourceFile(source + suffix, n !== 0)))) throw new Error("Backup source changed");
       const copy = join(output, names[i]);
       if (!rows.some(row => row?.source === source && row.copy === copy)) throw new Error("Invalid backup result");
       outputFile(copy); result.set(source, copy);

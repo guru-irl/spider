@@ -24,26 +24,12 @@ import { readLocalRoamIdentity } from "./local-identity";
 import { privateBytes } from "./fleet-observe";
 import { isMachineId } from "./machine-id";
 import type { Home } from "./fleet-record";
-import { artifactPath, snapshotAction, parseSnapshot, parseReceipt, type WireReceipt, canonicalJson, isArtifact, strictFleetJson, type Artifact, type Site, type SnapshotRequest, type Job } from "./deploy-wire";
+import { artifactPath, snapshotAction, parseSnapshot, parseReceipt, type WireReceipt, canonicalJson, strictFleetJson, type Site, type SnapshotRequest, type Job } from "./deploy-wire";
 
-export const snapshotLimit:number = 1024*1024;
-export type SnapshotRef = {artifact:Artifact;from:{run:string;action:"snapshot";slot:string}};
-export type SnapshotMap = Record<MachineId,SnapshotRef>;
+import { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
+export { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
 const hash=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
 const keys=(v:unknown,names:string):v is Record<string,unknown>=>!!v && typeof v==="object" && !Array.isArray(v) && Object.keys(v).sort().join()===names;
-export function validSnapshots(value:unknown,run:string,machines:readonly MachineId[]):value is SnapshotMap {
-  if (!isMachineId(run) || !Array.isArray(machines) || !machines.length || !machines.every(isMachineId) || new Set(machines).size!==machines.length ||
-      !keys(value,[...machines].sort().join())) return false;
-  const slots=new Set<string>();
-  return machines.every(machine=>{
-    const ref=value[machine];
-    if (!keys(ref,"artifact,from") || !isArtifact(ref.artifact) || ref.artifact.name!=="snapshot.json" || ref.artifact.bytes<1 || ref.artifact.bytes>snapshotLimit ||
-        !keys(ref.from,"action,run,slot") || ref.from.run!==run || ref.from.action!=="snapshot" || typeof ref.from.slot!=="string" ||
-        !/^observe-[a-f0-9]{32}$/.test(ref.from.slot) || slots.has(ref.from.slot)) return false;
-    slots.add(ref.from.slot);
-    return true;
-  });
-}
 export function encodeSnapshots(value:unknown,run:string,machines:readonly MachineId[]):Buffer {
   if (!validSnapshots(value,run,machines)) throw Error("snapshot-invalid");
   return Buffer.from(canonicalJson(value));

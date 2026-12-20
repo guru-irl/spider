@@ -1,3 +1,4 @@
+import { validSnapshots, type SnapshotMap } from "./deploy-snapshot-map";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ export type Cut = {
   window:{start:number;end:number}; environment:"isolated"|"live";
 };
 export type MigrationSpec = Omit<CompatibleSpec,"version"> & {
+  snapshots?:SnapshotMap;
   version:3; cut:Cut; cutPin:{attempt:string;sha256:Digest;bytes:number}; generations:Readonly<Record<MachineId,number>>;
 };
 type Ref = Stage["manifest"];
@@ -80,8 +82,9 @@ function requireRow(ok:unknown):asserts ok { if (!ok) throw Error("transition-in
 
 export function validMigrationSpec(value:unknown):value is MigrationSpec {
   if (!obj(value) || value.version!==3) return false;
-  const {cut,cutPin,generations,...fields} = value, base = {...fields,version:2};
+  const {cut,cutPin,generations,snapshots,...fields} = value, base = {...fields,version:2};
   if (!recordIO.validSpec(base) || base.schema!==15 || base.machines.length!==8) return false;
+  if (Object.hasOwn(value,"snapshots") && !validSnapshots(snapshots,base.run,base.machines)) return false;
   return obj(cut) && exact(cut,["id","mode","attempt","approval","scope","release","old","helper","policy","window","environment"]) &&
     cut.id==="ledger-v15" && (cut.mode==="trial" || cut.mode==="apply") && isMachineId(cut.attempt) &&
     (cut.environment==="isolated" || cut.environment==="live") && [cut.approval,cut.scope,cut.policy,cut.helper].every(digest) &&

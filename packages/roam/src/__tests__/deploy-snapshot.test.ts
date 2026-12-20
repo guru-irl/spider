@@ -162,6 +162,8 @@ test("v3 creation requires every approved site, while the existing header stays 
     if (!validMigrationSpec(header)) throw Error("record-invalid");
     return snapshot.withSnapshots(header,snapshots);
   };
+  expect(validMigrationSpec({...spec,snapshots:refs})).toBe(true);
+  expect(validMigrationSpec({...spec,snapshots:{[hub]:ref}})).toBe(false);
   expect(parse(Buffer.from(canonicalJson({...spec,snapshots:refs})))).toEqual({...spec,snapshots:refs});
   expect(()=>parse(Buffer.from(canonicalJson(spec)))).toThrow("snapshot-invalid");
   expect(()=>snapshot.withSnapshots(spec,{[hub]:ref})).toThrow("snapshot-invalid");

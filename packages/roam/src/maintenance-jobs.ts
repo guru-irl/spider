@@ -7,10 +7,32 @@ import { launchctlBinary, systemctlBinary } from "./service-manager";
 import { hubServiceDefinition, hubServiceFile, hubServiceLabel, legacyHubServiceDefinition } from "./launchd";
 import { supervisorServiceDefinition } from "./relocate/service-install";
 import { assertNotPlantable } from "./preflight-launch.js";
+import { admitDeploy, readAdmission, readServicePermit, withDeployAdmission } from "./deploy-admission";
+import { deployEnv } from "./deploy-owner";
+import type { Site } from "./deploy-wire";
 
 export type Job = { mode: "hub" | "hub-v0" | "supervisor" | "supervisor-v0"; label: string; definitionSha256: string; node: string; path: string } &
   ({ active: true; pid: number; birth: string } | { active: false; pid: null; birth: null });
 export type Check = { ok: true } | { ok: false; reason: string };
+export function createDeployManagerPorts(site:Site):ManagerCommandPorts {
+  const base = deployEnv(site), env:NodeJS.ProcessEnv = {...base};
+  let runtimeVerified = true;
+  if (process.platform === "linux" && !base.SPIDER_TEST_FIXTURE_CHECKOUT) {
+    try {
+      const uid = process.getuid?.();
+      if (uid === undefined) throw Error("manager-runtime-unverified");
+      const dir = `/run/user/${uid}`, st = lstatSync(dir);
+      if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== uid || (st.mode & 0o7777) !== 0o700 || realpathSync(dir) !== dir) throw Error("manager-runtime-unverified");
+      env.XDG_RUNTIME_DIR = dir;
+    } catch { runtimeVerified = false; }
+  }
+  const ports = localPorts(env);
+  return {...ports,run(argv) {
+    if (!runtimeVerified && argv[0] === "/usr/bin/systemctl") return Promise.resolve({code:-1,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)});
+    return ports.run(argv);
+  }};
+}
+
 export interface ManagerCommandPorts {
   platform: "darwin" | "linux";
   directory: string;
@@ -157,8 +179,21 @@ function createMaintenanceJobs(ports: JobPorts) {
           if (!current || !sameBinding(current, job)) return fail("job-drift");
           if (!current.active) {
             if (ports.platform === "darwin") assertNotPlantable([{ path: ports.directory, kind: "node-dir" }]);
-            try { await ports.command(command(root, ports, job, "start")); }
-            catch (error) { return fail(error instanceof Error && error.message === "effect-failed" ? "restore-failed" : "observe"); }
+            try {
+              const admitted = await withDeployAdmission(root, async () => {
+                const latest = (await observe(root, ports)).find(row => row.label === job.label);
+                if (!latest || latest.active || !sameBinding(latest, job) || !admitDeploy(root, "service", job.label)) return false;
+                const admission = await readAdmission(root);
+                if (admission.state !== "valid") return false;
+                if (admission.mode !== "normal") {
+                  const permit = readServicePermit(root, job.label);
+                  if (!permit || permit.run !== admission.run || permit.generation !== admission.generation || permit.mode !== job.mode || permit.definitionSha256 !== job.definitionSha256) return false;
+                }
+                await ports.command(command(root, ports, job, "start"));
+                return true;
+              });
+              if (!admitted) return fail("not-authorized");
+            } catch (error) { return fail(error instanceof Error && error.message === "effect-failed" ? "restore-failed" : "observe"); }
           }
         }
         const after = await observe(root, ports);
@@ -317,21 +352,25 @@ async function macInspect(root: string, ports: ManagerCommandPorts, label: strin
   return { active: true, loaded: true, pid, birth, node, program, path: paths[0].slice(5) };
 }
 
-function localManager(): ReturnType<typeof createManagerJobs> {
+function localPorts(cleanEnv?:NodeJS.ProcessEnv):ManagerCommandPorts {
   const platform = process.platform, uid = process.getuid?.();
   if ((platform !== "linux" && platform !== "darwin") || uid === undefined) throw new Error("job-unverified");
-  const config = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
-  const directory = platform === "darwin" ? join(homedir(), "Library", "LaunchAgents") : join(config, "systemd", "user");
-  if (!isAbsolute(directory) || process.env.SPIDER_TEST_FIXTURE_CHECKOUT && !(platform === "darwin" ? process.env.SPIDER_TEST_ROAM_LAUNCHCTL : process.env.SPIDER_TEST_ROAM_SYSTEMCTL)) throw new Error("job-unverified");
-  return createManagerJobs({ platform, directory, uid, run(argv) {
+  const home = cleanEnv?.HOME ?? homedir(), config = cleanEnv ? cleanEnv.XDG_CONFIG_HOME || join(home,".config") : process.env.XDG_CONFIG_HOME || join(home,".config");
+  const directory = platform === "darwin" ? join(home, "Library", "LaunchAgents") : join(config, "systemd", "user");
+  const selected = cleanEnv ?? process.env;
+  if (!isAbsolute(directory) || selected.SPIDER_TEST_FIXTURE_CHECKOUT && !(platform === "darwin" ? selected.SPIDER_TEST_ROAM_LAUNCHCTL : selected.SPIDER_TEST_ROAM_SYSTEMCTL)) throw new Error("job-unverified");
+  const env = cleanEnv ?? { HOME: homedir(), PATH: "/usr/bin:/bin", LC_ALL: "C", TZ: "UTC", XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS };
+  return { platform, directory, uid, run(argv) {
     const binary = argv[0] === "/bin/launchctl" ? launchctlBinary() : argv[0] === "/usr/bin/systemctl" ? systemctlBinary() : argv[0];
-    const env = { HOME: homedir(), PATH: "/usr/bin:/bin", LC_ALL: "C", TZ: "UTC", XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
-      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS };
+    if (cleanEnv && argv[0] === "/bin/launchctl" && binary !== (cleanEnv.SPIDER_TEST_ROAM_LAUNCHCTL ?? "/bin/launchctl") ||
+        cleanEnv && argv[0] === "/usr/bin/systemctl" && binary !== (cleanEnv.SPIDER_TEST_ROAM_SYSTEMCTL ?? "/usr/bin/systemctl")) throw Error("manager-binary-drift");
     return new Promise(done => execFile(binary, [...argv.slice(1)], { encoding: "buffer", timeout: 15_000, maxBuffer: MAX_OUTPUT, env }, (error, stdout, stderr) => {
       done({ code: error ? typeof error.code === "number" ? error.code : -1 : 0, stdout: stdout ?? Buffer.alloc(0), stderr: stderr ?? Buffer.alloc(0) });
     }));
-  }});
+  }};
 }
+function localManager(): ReturnType<typeof createManagerJobs> { return createManagerJobs(localPorts()); }
 export async function observeJobs(root: string): Promise<Job[]> {
   try { return await localManager().observeJobs(root); } catch (error) { throw new Error(reason(error)); }
 }

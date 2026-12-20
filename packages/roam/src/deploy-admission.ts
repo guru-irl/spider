@@ -19,6 +19,17 @@ type Mode = 'closed' | 'services' | 'roster' | 'normal';
 type State = { version: 1; run: string; generation: number; mode: Mode };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const stateFile = (root: string) => join(root, 'roam', 'deploy-admission.json');
+export async function readAdmission(root: string): Promise<{ state: 'valid'; mode: 'closed' | 'services' | 'roster' | 'normal'; run: string | null; generation: number } | { state: 'invalid'; reason: string }> {
+  try {
+    if (!deployEnrolled(root)) return { state: 'valid', mode: 'normal', run: null, generation: 0 };
+    const generation = readPauseGeneration(root), first = state(root), pause = readPause(root);
+    if (generation === null || pause && 'closed' in pause || first && first.generation !== generation ||
+        pause && first && pause.run !== first.run || readPauseGeneration(root) !== generation || JSON.stringify(state(root)) !== JSON.stringify(first)) {
+      return { state: 'invalid', reason: 'admission-invalid' };
+    }
+    return { state: 'valid', mode: first?.mode ?? 'normal', run: first?.run ?? null, generation };
+  } catch { return { state: 'invalid', reason: 'admission-invalid' }; }
+}
 export function deployGeneration(root: string): number | null { return deployEnrolled(root) ? readPauseGeneration(root) : 0; }
 export function deployPause(root: string): ReturnType<typeof readPause> { return deployEnrolled(root) ? readPause(root) : null; }
 export function withDeployAdmission<T>(root: string, work: () => Promise<T>): Promise<T> {
@@ -164,6 +175,10 @@ export function readServicePermit(root: string, label: string): ServicePermit | 
     const p = parseService(value);
     return p.run === s.run && p.generation === generation && p.label === label ? p : null;
   } catch { return null; }
+}
+export async function hasServicePermit(root: string, run: string, generation: number, label: string): Promise<boolean> {
+  const permit = readServicePermit(root, label);
+  return permit !== null && permit.run === run && permit.generation === generation && permit.label === label;
 }
 export async function grantService(root: string, input: ServicePermit): Promise<void> {
   if (!deployEnrolled(root)) throw Error('admission-not-enrolled');

@@ -367,9 +367,11 @@ it.each(["symlink", "unreadable"] as const)(
     vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB);
     if (kind === "symlink") nodeFs.symlinkSync(join(transcripts, "missing"), join(transcripts, "unproved.jsonl"));
     else writeFileSync(join(transcripts, "2026-01-01T00-00-00-000Z_0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a.jsonl"), "not json\n");
-    const before = readFileSync(f.workFiles[1]);
+    expect(readFileSync(global.inventory.file.path).readUInt32BE(60)).toBe(15);
+    const pending = [f.workFiles[1], ...f.sources[1].repos.map(repo => repo.path)];
+    const before = pending.map(path => readFileSync(path));
     expect(apply(planned.out).code).not.toBe(0);
-    expect(readFileSync(f.workFiles[1]).equals(before)).toBe(true);
+    for (const [index, path] of pending.entries()) expect(readFileSync(path).equals(before[index])).toBe(true);
   },
 );
 

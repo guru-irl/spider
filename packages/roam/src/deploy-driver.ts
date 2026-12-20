@@ -1,16 +1,90 @@
 import type { MachineId } from "@spider/db-core/roam/types";
+import { createHash, randomUUID } from "node:crypto";
+import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
+import { requireMigrationRestarters, type RestarterCheck } from "./deploy-inhibit";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { privateBytes } from "./fleet-observe";
 import { settle, recoverOutcome, type SettleContext } from "./deploy-action";
+import type { Release } from "./deploy-release";
+import { migrationPin, readMigrationPin, type Ref } from "./deploy-site";
 import type { DeployRoute } from "./deploy-route";
-import { deployPhases, parseRequest, encodeRequest, type Phase, type Provider, type Request } from "./deploy-wire";
+import { canonicalJson, type Artifact, type Site, deployPhases, parseRequest, encodeRequest, type Phase, type Provider, type Request } from "./deploy-wire";
 import { nextActions, type Action } from "./fleet-order";
-import { advance, foldReceipt, pinnedRequest, type Preconditions, type PreconditionSource } from "./fleet-step";
-import { openRun, transition, closeRun, type Entry, type FleetRun, type FleetEvent } from "./fleet-record";
+import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
+import { openRun, transition, closeRun, type Digest, type Entry, type FleetRun, type FleetEvent } from "./fleet-record";
+
+// Structural ports for the joined migration wire and journal. A v2 run has
+// neither child grants nor an all-site stop itinerary.
+export type Cut = {
+  id: "ledger-v15"; mode: "trial" | "apply"; attempt: string; approval: Digest; scope: Digest; release: Digest;
+  old: Readonly<Record<MachineId, Digest>>; helper: Digest; policy: Digest;
+  window: { start: number; end: number }; environment: "isolated" | "live";
+};
+const trialVerbs = ["db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
+export type DbVerb = typeof trialVerbs[number] | "db:distribute" | "db:repeat" | "db:preflight" |
+  "db:apply" | "db:export" | "db:proof" | "db:committed";
+export type Extra = "prepare" | "seal" | "convert" | "ready";
+export type Driver = {
+  run: FleetRun; cut: Cut; sites: readonly MachineId[];
+  inputs(target: MachineId, verb: DbVerb, doc: unknown): Promise<Artifact>;
+  cold(target: MachineId): Promise<{ census: CensusResult; restarters: RestarterCheck }>;
+  hubAct(verb: "pin:backup-a" | "pin:backup-b", input: Artifact): Promise<Artifact>;
+  observe(target: MachineId, ref: Artifact): Promise<Artifact>;
+  effect(target: MachineId, verb: DbVerb, input: Artifact, ordinal: number): Promise<Artifact>;
+  read(target: MachineId, ref: Artifact): Promise<Buffer>;
+  transfer(from: MachineId, to: MachineId, ref: Artifact): Promise<Artifact>;
+  check(): Promise<void>;
+};
+export type Cold = (site: Site, at: Ref["from"]) => ReturnType<Driver["cold"]>;
+type Hook = (site: Site, q: Request) => Promise<Artifact>;
+export type Migration = {
+  id: "ledger-v15";
+  preflight(site: Site, release: Release, at: Ref["from"]): Promise<Artifact>;
+  fence: Hook; restoreShim: Hook;
+  prepare(d: Driver): Promise<Artifact>;
+  convert(d: Driver, plan: Artifact): Promise<void>;
+  ready(d: Driver): Promise<void>;
+  providers: ReadonlyMap<DbVerb, Provider>;
+};
+export type MigrationPin = { machine: MachineId; ref: Ref };
+export type MigrationProgress = {
+  cut: Cut; plan: MigrationPin | null; converted: boolean; ready: boolean; restored: boolean; complete: boolean;
+};
+type Boundary = Exclude<Extra, "seal"> | "restore";
+type Child = {
+  parent: Digest; step: "prepare" | "convert"; target: MachineId; verb: DbVerb | "pin:backup-a" | "pin:backup-b";
+  inputsSha256: Digest | null; input: MigrationPin; ordinal: number;
+};
+export type MigrationJournal = {
+  fleet: Pick<AdvancePorts, "openRun" | "transition" | "nextActions">;
+  progress(run: FleetRun): MigrationProgress;
+  // Reopen the same parent if interrupted. Finish only after verified results.
+  begin(run: FleetRun, phase: Boundary): Promise<Digest>;
+  finish(parent: Digest, phase: Boundary, plan?: MigrationPin): Promise<void>;
+  close(run: FleetRun, outcome: "trial-complete" | "completed"): Promise<void>;
+  // The old-build launcher verifies the restore pin and saved owners before launch.
+  restore(run: FleetRun, plan: MigrationPin, parent: Digest): Promise<readonly MigrationPin[]>;
+  firstApply(run: FleetRun): Promise<Artifact | null>;
+  check(run: FleetRun, parent: Digest): Promise<void>;
+  // Only authenticated, settled producer rows, including reserved transfers.
+  producers(run: FleetRun): readonly MigrationPin[];
+  read(pin: MigrationPin): Promise<Buffer>;
+  copy(source: MigrationPin, to: MachineId, parent: Digest): Promise<MigrationPin>;
+  inputs(parent: Digest, target: MachineId, verb: DbVerb, bytes: Buffer): Promise<MigrationPin>;
+  pending(parent: Digest, target: MachineId): { verb: DbVerb; pin: MigrationPin } | null;
+  cold(parent: Digest, site: SitePipeline, nonce: string): ReturnType<Driver["cold"]>;
+  observe(parent: Digest, source: MigrationPin, nonce: string, site: SitePipeline): Promise<MigrationPin>;
+  // A first apply grant and its latch are one revision. Reopens are never fresh.
+  intent(child: Child): Promise<{ action: Digest; fresh: boolean }>;
+  dispatch(child: Child, action: Digest, site: SitePipeline): Promise<void>;
+  settle(child: Child, action: Digest, route: DeployRoute | null, ctx: SettleContext): Promise<MigrationPin>;
+};
+export type DriveResult = FleetRun | (Omit<FleetRun, "outcome"> & { outcome: "trial-complete" });
 
 export type SitePipeline = {
+  cut?: Cut;
   ctx: SettleContext;
   route: DeployRoute | null;
   inputsSha256(run: FleetRun, action: Action): Promise<string | null>;
@@ -18,12 +92,13 @@ export type SitePipeline = {
   capture(run: FleetRun, q: Request, event: FleetEvent): Promise<void | "hold">;
   cancelled?(run: FleetRun, q: Request): Promise<boolean>;
 };
-export type DriverPorts = {
+type MigrationBinding = { migration: Migration; cut: Cut; journal: MigrationJournal };
+export type DriverPorts = (MigrationBinding | { migration?: never; cut?: never; journal?: never }) & {
   providers: ReadonlyMap<Phase, Provider>;
   sites: ReadonlyMap<MachineId, SitePipeline>;
   preconditions: PreconditionSource;
   checkIn(run: FleetRun, q: Request): Promise<"changed" | "pending" | "unprovable">;
-  report(run: FleetRun, unavailable?: readonly MachineId[]): Promise<void>;
+  report(run: DriveResult, unavailable?: readonly MachineId[]): Promise<void>;
   // Additional durable barriers can narrow the schedule, never authorize a skipped step.
   phases?: { before(run: FleetRun): Promise<ReadonlySet<MachineId>> };
   restoreBeforePublication?(run: FleetRun, entry: Entry): Promise<Extract<FleetEvent, { kind: "abort" }> | null>;
@@ -79,33 +154,237 @@ async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: Dri
   }
 }
 
+const beforeMigration = ["preflight", "stage", "pause", "stop"] as const;
 function checkRegistry(run: FleetRun, ports: DriverPorts) {
-  for (const phase of deployPhases) {
+  for (const phase of ports.cut?.mode === "trial" ? beforeMigration : deployPhases) {
     const provider = ports.providers.get(phase);
     if (typeof provider?.act !== "function" || typeof provider.observe !== "function") throw Error("unavailable");
   }
   for (const machine of run.spec.machines) {
     const site = ports.sites.get(machine), hub = machine === run.spec.hub;
-    if (!site || site.ctx.site.machine !== machine || (site.ctx.site.role === "hub") !== hub ||
+    if (!site || canonicalJson(site.cut ?? null) !== canonicalJson(ports.cut ?? null) || site.ctx.site.machine !== machine || (site.ctx.site.role === "hub") !== hub ||
       (site.route === null) !== hub || !!site.ctx.local !== hub || site.ctx.stage.archiveSha256 !== run.spec.archiveSha256 ||
       site.ctx.stage.manifest.from.run !== run.spec.run) throw Error("unavailable");
   }
 }
 
+function authorized(ok: unknown): asserts ok { if (!ok) throw Error("not-authorized"); }
+function verified(ok: unknown): asserts ok { if (!ok) throw Error("evidence-conflict"); }
+
+function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phase: Boundary, parent: Digest) {
+  const { journal, cut, migration } = ports;
+  const sites = run.spec.machines, hub = run.spec.hub;
+  let active = true;
+  const check = async () => {
+    authorized(active);
+    await journal.check(run, parent);
+    authorized(active);
+  };
+  const site = (target: MachineId) => {
+    authorized(sites.includes(target));
+    return ports.sites.get(target)!;
+  };
+  const locate = (target: MachineId, artifact: Artifact) => migrationPin(run, journal, target, artifact);
+  function output(pin: MigrationPin, target: MachineId, slot: string, action?: Digest) {
+    const bound = locate(target, pin.ref.artifact);
+    verified(canonicalJson(bound) === canonicalJson(pin) && bound.ref.from.slot === slot &&
+      (action === undefined || bound.ref.from.action === action));
+    return bound.ref.artifact;
+  }
+  function permit(verb: DbVerb) {
+    const allowed = phase === "prepare" ? trialVerbs.some(v => v === verb) || cut.mode === "apply" && verb === "db:distribute" :
+      phase === "convert" && cut.mode === "apply" && ["db:inventory", "db:repeat", "db:preflight", "db:apply", "db:export", "db:proof", "db:committed"].includes(verb);
+    authorized(allowed);
+    const provider = migration.providers.get(verb);
+    authorized(typeof provider?.act === "function" && typeof provider.observe === "function");
+  }
+  async function effect(target: MachineId, verb: Child["verb"], artifact: Artifact, ordinal: number) {
+    authorized(phase === "prepare" || phase === "convert");
+    if (verb === "pin:backup-a" || verb === "pin:backup-b") authorized(target === hub && phase === "prepare");
+    else permit(verb);
+    const pipeline = site(target);
+    verified(Number.isSafeInteger(ordinal) && ordinal >= 0);
+    await check();
+    const input = locate(target, artifact), pending = journal.pending(parent, target);
+    if (pending) {
+      verified(pending.verb === verb);
+      output(pending.pin, target, "inputs");
+    }
+    if (input.ref.from.slot === "inputs") verified(pending && canonicalJson(input) === canonicalJson(pending.pin));
+    if (["db:export", "db:proof", "db:committed"].includes(verb)) authorized(await journal.firstApply(run));
+    const child: Child = { parent, step: phase, target, verb, input, ordinal, inputsSha256: pending?.pin.ref.artifact.sha256 ?? null };
+    const { action, fresh } = await journal.intent(child);
+    verified(/^[a-f0-9]{64}$/.test(action) && (!pending || journal.pending(parent, target) === null));
+    if (fresh) {
+      await check();
+      if (verb === "db:apply") authorized(await journal.firstApply(run));
+      if (!lstatSync(join(run.directory, `${action}.revoked`), { throwIfNoEntry: false })) {
+        try { await journal.dispatch(child, action, pipeline); }
+        catch { /* A lost launch reply still requires settlement of this intent. */ }
+      }
+    }
+    const pin = await journal.settle(child, action, pipeline.route, pipeline.ctx);
+    return output(pin, target, "act", action);
+  }
+  const driver: Driver = {
+    run, cut: structuredClone(cut), sites: [...sites], check, effect,
+    async inputs(target, verb, doc) {
+      permit(verb);
+      site(target);
+      const bytes = Buffer.from(canonicalJson(doc));
+      verified(bytes.length <= 1048576);
+      await check();
+      const expected = createHash("sha256").update(bytes).digest("hex");
+      const prior = journal.pending(parent, target);
+      verified(!prior || prior.verb === verb && prior.pin.ref.artifact.sha256 === expected);
+      const pin = prior?.pin ?? await journal.inputs(parent, target, verb, bytes);
+      const artifact = output(pin, target, "inputs"), pending = journal.pending(parent, target);
+      verified(artifact.name === "inputs.json" && artifact.bytes === bytes.length && artifact.sha256 === expected &&
+        pending?.verb === verb && canonicalJson(pending.pin) === canonicalJson(pin));
+      return artifact;
+    },
+    async cold(target) {
+      await check();
+      const nonce = randomUUID();
+      const evidence = await journal.cold(parent, site(target), nonce);
+      requireMigrationQuiet(evidence.census);
+      requireMigrationRestarters(evidence.restarters);
+      const homes = run.spec.homes.filter(h => h.machine === target);
+      verified(evidence.census.homes.length === homes.length && homes.every(h =>
+        evidence.census.homes.some(row => canonicalJson(row) === canonicalJson({ ...h, owner: null }))));
+      const writers = locate(target, evidence.census.writers);
+      verified(writers.ref.from.slot === `observe-${nonce.replaceAll("-", "")}`);
+      return evidence;
+    },
+    hubAct(verb, input) {
+      authorized(verb === "pin:backup-a" || verb === "pin:backup-b");
+      return effect(hub, verb, input, 0);
+    },
+    async observe(target, ref) {
+      await check();
+      const source = locate(target, ref), nonce = randomUUID();
+      const pin = await journal.observe(parent, source, nonce, site(target));
+      return output(pin, target, `observe-${nonce.replaceAll("-", "")}`, source.ref.from.action);
+    },
+    async read(target, ref) {
+      await check();
+      return readMigrationPin(run, journal, target, ref);
+    },
+    async transfer(from, to, ref) {
+      site(to);
+      await check();
+      const source = locate(from, ref);
+      const pin = await journal.copy(source, to, parent);
+      verified(pin.ref.from.action !== source.ref.from.action && canonicalJson(pin.ref.artifact) === canonicalJson(source.ref.artifact));
+      return output(pin, to, "in");
+    }
+  };
+  return { driver, end() { active = false; } };
+}
+
+// The joined journal replays hooks by parent intent. A hook may be re-entered
+// before finish, but a settled child or transfer must never run twice.
+async function boundary(run: FleetRun, ports: DriverPorts & MigrationBinding, phase: Boundary, plan: MigrationPin | null) {
+  const { journal, migration: plugin } = ports;
+  const parent = await journal.begin(run, phase);
+  verified(/^[a-f0-9]{64}$/.test(parent));
+  const { driver, end } = pluginDriver(run, ports, phase, parent);
+  try {
+    await driver.check();
+    if (phase === "prepare") {
+      const artifact = await plugin.prepare(driver);
+      const saved = migrationPin(run, journal, run.spec.hub, artifact);
+      verified(saved.ref.from.slot === "act");
+      await journal.finish(parent, phase, saved);
+      return;
+    }
+    verified(plan && plan.ref.from.slot === "act" && canonicalJson(migrationPin(run, journal, run.spec.hub, plan.ref.artifact)) === canonicalJson(plan));
+    if (phase === "restore") {
+      authorized(ports.cut.mode === "trial" && await journal.firstApply(run) === null);
+      const restored = await journal.restore(run, plan, parent);
+      verified(restored.length === run.spec.machines.length && run.spec.machines.every(machine => {
+        const pin = restored.find(p => p.machine === machine);
+        return pin && pin.ref.from.slot === "act" && canonicalJson(pin) === canonicalJson(migrationPin(run, journal, machine, pin.ref.artifact));
+      }));
+    } else if (phase === "convert") {
+      await plugin.convert(driver, plan.ref.artifact);
+      authorized(await journal.firstApply(run));
+    } else await plugin.ready(driver);
+    await journal.finish(parent, phase);
+  } finally { end(); }
+}
+
+// Select only the next cohort-wide grant class. In particular, no compatible
+// abort, service resume or install is a substitute for an authorized restore.
+async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBinding): Promise<Phase | "again" | "trial-complete" | null> {
+  const { cut, migration, journal } = ports;
+  authorized(cut.id === "ledger-v15" && cut.id === migration.id && (cut.mode === "trial" || cut.mode === "apply"));
+  const state = journal.progress(run), machines = new Set(run.spec.machines);
+  verified(canonicalJson(state.cut) === canonicalJson(cut) && run.spec.machines.length === 8 && machines.size === 8 && run.targets.length === 8 &&
+    new Set(run.targets.map(t => t.target)).size === 8 && run.targets.every(t => machines.has(t.target) && !t.abort) &&
+    Object.keys(cut.old).length === 8 && run.spec.machines.every(m => Object.hasOwn(cut.old, m)));
+  verified((!state.ready || state.converted) && (!state.converted && !state.restored || state.plan) &&
+    (!state.complete || (cut.mode === "trial" ? state.restored : state.ready)));
+  const trial = cut.mode === "trial", latch = await journal.firstApply(run);
+  verified(!latch || state.plan);
+  if (trial) authorized(!state.converted && !state.ready && latch === null);
+  else authorized(!state.restored);
+  const passed = (step: Phase) => run.targets.every(t => t.next !== step && t.history.some(e => e.intent.step === step &&
+    e.result?.kind === "success" && e.result.target === t.target && e.result.action === e.intent.action && e.result.step === step));
+  const started = (step: Phase) => run.targets.some(t => t.history.some(e => e.intent.step === step));
+  if (!state.converted) authorized(!deployPhases.slice(deployPhases.indexOf("install")).some(started));
+  if (!state.ready) authorized(!deployPhases.slice(deployPhases.indexOf("resume")).some(started));
+  if (run.outcome !== "active" || run.next.includes("hold") || run.next.includes("observe")) return null;
+  for (const step of beforeMigration) if (!passed(step)) return step;
+  if (!state.plan) {
+    await boundary(run, ports, "prepare", null);
+  } else if (trial) {
+    if (!state.restored) await boundary(run, ports, "restore", state.plan);
+    else if (!state.complete) await journal.close(run, "trial-complete");
+    else return "trial-complete";
+  } else if (!state.converted) {
+    await boundary(run, ports, "convert", state.plan);
+  } else {
+    authorized(latch);
+    if (!passed("install") || !passed("verify")) return "install";
+    if (!state.ready) await boundary(run, ports, "ready", state.plan);
+    else if (!passed("resume")) return "resume";
+    else if (!passed("health")) return "health";
+    else return "restart";
+  }
+  return "again";
+}
+
+function allowedStep(run: FleetRun, action: Action, gate?: Phase) {
+  if (!gate) return true;
+  if (gate === "install") {
+    // The hub publishes against verified peers, not restarted peers.
+    if (action.step === "verify") return true;
+    return action.step === "install" && (action.target !== run.spec.hub || run.targets.every(t =>
+      t.target === run.spec.hub || t.history.some(e => e.intent.step === "verify" && e.result?.kind === "success")));
+  }
+  return action.step === gate || gate === "restart" && (action.step === "adoption" || action.step === "finish");
+}
+
 type Completion = { target: MachineId; event: FleetEvent } | { target: MachineId; error: unknown };
 
 /** One writer, independent bounded jobs. Only a new outbox entry may launch an act. */
-export async function drive(directory: string, ports: DriverPorts): Promise<FleetRun> {
-  const initial = await openRun(directory);
+export async function drive(directory: string, ports: DriverPorts): Promise<DriveResult> {
+  const { journal } = ports;
+  authorized(!!journal === !!ports.migration && !!journal === !!ports.cut);
+  const fleet = journal?.fleet ?? { openRun, transition, nextActions };
+  const initial = await fleet.openRun(directory);
   if (initial.outcome !== "active" && initial.outcome !== "blocked") return initial;
   return withProcessLock(initial.directory, "deploy-driver", async () => {
-    let run = await openRun(initial.directory);
+    let run = await fleet.openRun(initial.directory);
     if (run.specSha256 !== initial.specSha256) throw Error("spec-changed");
     if (run.outcome !== "active" && run.outcome !== "blocked") return run;
     checkRegistry(run, ports);
-    await ports.report(run);
+    if (!journal?.progress(run).complete) await ports.report(run);
     // Repair a half-published outbox link before reading any old instructions.
-    if (run.next.includes("observe")) await advance(run);
+    if (run.next.includes("observe")) await advance(run, undefined, journal && {
+      ...fleet, preconditions: async () => { throw Error("unavailable"); }
+    });
     const active = new Map<MachineId, Promise<Completion>>(), checked = new Set<string>();
     function dispatch(since?: number) {
       for (const { target, history } of run.targets) {
@@ -120,39 +399,57 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Flee
     try {
       dispatch();
       for (; ;) {
-        if (ports.restoreBeforePublication) for (const site of run.targets) {
+        if (!journal && ports.restoreBeforePublication) for (const site of run.targets) {
           const last = site.history.at(-1);
           if (site.abort || last?.result?.kind !== "failed" || !["pause", "stop"].includes(last.intent.step) || abortChecked.has(last.intent.action)) continue;
           abortChecked.add(last.intent.action);
           const abort = await ports.restoreBeforePublication(run, last);
           if (abort) run = await transition(directory, run.revision, abort);
         }
-        const allowed = await ports.phases?.before(run);
-        const before = run.revision;
-        // Prepare independently before the intent. Never substitute null for a failed plan.
-        const plans = new Map<string, string | null>();
-        const deps = {
-          async preconditions(state: FleetRun, now: number) {
-            const proof = await ports.preconditions(state, now);
-            if (state.revision === before) {
-              const at = Date.now(), actions = nextActions(state, proof.census.homes, at);
-              await Promise.all(actions.map(async action => {
-                const { target, operationId } = action;
-                if (unavailable.has(target) || allowed && !allowed.has(target) || !current(proof, target, at)) return;
-                try { plans.set(operationId, await ports.sites.get(target)!.inputsSha256(state, action)); }
-                catch { unavailable.add(target); }
-              }));
-            }
-            return proof;
-          },
-          nextActions: (state: FleetRun, homes: FleetRun["spec"]["homes"], now: number) => nextActions(state, homes, now).filter(a => plans.has(a.operationId)),
-          async inputsSha256(_state: FleetRun, action: Action) {
-            if (!plans.has(action.operationId)) throw Error("unavailable");
-            return plans.get(action.operationId)!;
-          },
-        };
-        run = await advance(run, undefined, deps);
-        dispatch(before);
+        if (!journal || !active.size) {
+          const gate = ports.journal ? await migrationGate(run, ports) : undefined;
+          if (gate === "trial-complete") {
+            const targets = run.targets.map(t => ({ ...t, next: "restored" as const }));
+            const done = { ...run, outcome: gate, targets, next: targets.map(t => t.next) } as const;
+            await ports.report(done);
+            return done;
+          }
+          if (gate === "again") {
+            const next = await fleet.openRun(directory);
+            verified(next.specSha256 === run.specSha256 && next.revision > run.revision);
+            run = next;
+            continue;
+          }
+          if (gate === null) break;
+          const allowed = await ports.phases?.before(run);
+          const eligible: typeof nextActions = (state, homes, now) => fleet.nextActions(state, homes, now).filter(a => allowedStep(state, a, gate));
+          const before = run.revision;
+          // Prepare independently before the intent. Never substitute null for a failed plan.
+          const plans = new Map<string, string | null>();
+          const deps = {
+            ...fleet,
+            async preconditions(state: FleetRun, now: number) {
+              const proof = await ports.preconditions(state, now);
+              if (state.revision === before) {
+                const at = Date.now(), actions = eligible(state, proof.census.homes, at);
+                await Promise.all(actions.map(async action => {
+                  const { target, operationId } = action;
+                  if (unavailable.has(target) || allowed && !allowed.has(target) || !current(proof, target, at)) return;
+                  try { plans.set(operationId, await ports.sites.get(target)!.inputsSha256(state, action)); }
+                  catch { unavailable.add(target); }
+                }));
+              }
+              return proof;
+            },
+            nextActions: (state: FleetRun, homes: FleetRun["spec"]["homes"], now: number) => eligible(state, homes, now).filter(a => plans.has(a.operationId)),
+            async inputsSha256(_state: FleetRun, action: Action) {
+              if (!plans.has(action.operationId)) throw Error("unavailable");
+              return plans.get(action.operationId)!;
+            },
+          };
+          run = await advance(run, undefined, deps);
+          dispatch(before);
+        }
         if (!active.size) break;
         const result = await Promise.race(active.values());
         active.delete(result.target);
@@ -160,10 +457,14 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Flee
         const { event } = result;
         const entry = run.targets.find(s => s.target === result.target)!.history.at(-1)!;
         if (event.kind === "observe" && entry.result?.kind === "observe") continue;
-        run = event.kind === "unpublished" ? await transition(directory, run.revision, event) : await foldReceipt(run, event);
+        run = journal || event.kind === "unpublished" ? await fleet.transition(directory, run.revision, event) : await foldReceipt(run, event);
       }
       if (run.targets.every(t => ["done", "cancelled", "restored"].includes(t.next))) {
-        run = await closeRun(run, run.next.includes("cancelled") ? "cancelled" : run.next.includes("restored") ? "restored" : "completed");
+        if (journal) {
+          authorized(ports.cut?.mode === "apply" && journal.progress(run).ready && run.targets.every(t => t.next === "done"));
+          await journal.close(run, "completed");
+          run = await fleet.openRun(directory);
+        } else run = await closeRun(run, run.next.includes("cancelled") ? "cancelled" : run.next.includes("restored") ? "restored" : "completed");
       }
       await ports.report(run, [...unavailable]);
       return run;

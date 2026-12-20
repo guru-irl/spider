@@ -12,7 +12,9 @@ import type { Artifact, Check, Job, Phase, Provider, Request, Session, Site, Sta
 import type { FleetRun, Home } from "./fleet-record";
 import type { Action } from "./fleet-order";
 import type { ExpectedEffect } from "./fleet-evidence";
-import type { SitePipeline } from "./deploy-driver";
+import { requireMigrationQuiet } from "./deploy-roster";
+import { requireMigrationRestarters } from "./deploy-inhibit";
+import type { Cold, Cut, MigrationJournal, MigrationPin, SitePipeline } from "./deploy-driver";
 
 export type Ref = Stage["manifest"];
 type Pin = Stage["node"];
@@ -151,6 +153,7 @@ export type SiteRecord = {
   terminals: Record<string, string>;
 };
 export type SitePorts = {
+  cut?: Cut;
   workerFor(run: Pick<FleetRun, "spec">, machine: MachineId): string;
   presenceBuild(build: FleetRun["spec"]["build"] | string): string;
   sessionDigest(sessions: readonly Session[]): string;
@@ -177,6 +180,25 @@ const json = (value: unknown) => Buffer.from(canonicalJson(value));
 const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
 const digest = /^[a-f0-9]{64}$/;
 function check(value: unknown): asserts value { if (!value) throw Error("evidence-conflict"); }
+// A descriptor alone is not an origin. Match the whole descriptor in the
+// authenticated journal, not a file listing or a digest-to-path cache.
+export function migrationPin(run: FleetRun, journal: MigrationJournal, machine: MachineId, artifact: Artifact): MigrationPin {
+  check(run.spec.machines.includes(machine) && digest.test(artifact.sha256) && Number.isSafeInteger(artifact.bytes) && artifact.bytes >= 0 &&
+    /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(artifact.name));
+  const matches = journal.producers(run).filter(p => p.machine === machine && same(p.ref.artifact, artifact));
+  check(matches.length === 1);
+  const { from } = matches[0].ref;
+  check(from.run === run.spec.run && digest.test(from.action) && (["act", "in", "inputs"].includes(from.slot) || /^observe-[a-f0-9]{32}$/.test(from.slot)));
+  return structuredClone(matches[0]);
+}
+
+export async function readMigrationPin(run: FleetRun, journal: MigrationJournal, machine: MachineId, artifact: Artifact): Promise<Buffer> {
+  const pin = migrationPin(run, journal, machine, artifact);
+  const bytes = await journal.read(pin);
+  check(bytes.length === pin.ref.artifact.bytes && hash(bytes) === pin.ref.artifact.sha256);
+  return bytes;
+}
+
 function releaseBuild(build: string | readonly string[]): string { return typeof build === "string" ? build : build.join("\n"); }
 function selection({ provider, model, thinking }: Session): Selection { return { provider, model, thinking }; }
 function succeeded(run: FleetRun, machine: MachineId, step: Phase, session?: string) {
@@ -225,7 +247,9 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
     const inputs: PauseInputs = { roster, external, writers, proof, stage: record.stage, pauseAction };
     return { inputs, expected: step === "pause" ? { generation: closed, jobs: record.jobs } : { generation: closed } };
   }
+  const strictness = ports.cut ? "migration" : "compatible";
   const abort = run.targets.find(t => t.target === target)?.abort;
+  check(!ports.cut || ports.cut.mode === "apply" && !abort);
   if (abort) {
     const inputs = await ports.serviceInputs(run, action, record);
     check(inputs);
@@ -242,7 +266,7 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
     const expected = { generation: closed, filesSha256: stage.workerSha256, pointerSha256: observe.pointer.sha256, shimSha256: observe.shim.sha256, launchSha256 };
     const act: InstallInputs = {
       version: 1, archiveSha256: spec.archiveSha256, stage: stage.manifest, node: pins.node, priorTree, approval: pins.approval,
-      manifest: pins.manifest, platforms: pins.platforms, roster, inhibition: { prior: external, journal }, strictness: "compatible", route: preflight.route,
+      manifest: pins.manifest, platforms: pins.platforms, roster, inhibition: { prior: external, journal }, strictness, route: preflight.route,
       shimSha256: observe.shim.sha256, before: pins.before
     };
     check(priorTree.artifact.sha256 === pins.before.tree);
@@ -252,6 +276,7 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
       const boxes = run.targets.filter(t => t.target !== target);
       check(bindings.peers.length === boxes.length && boxes.every(box => {
         const rows = bindings.peers.filter(p => p.machine === box.target);
+        if (ports.cut) return rows.length === 1 && rows[0].outcome === "installed" && !!rows[0].proof && succeeded(run, box.target, "verify");
         return rows.length === 1 && (box.next === "done" ? rows[0].outcome === "installed" && !!rows[0].proof : rows[0].outcome === "held");
       }));
       act.peers = bindings.peers;
@@ -272,7 +297,7 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
     const chosen = selection(saved), selectionSha256 = ports.restartSelectionSha256(session, chosen);
     const inputs: RestartInputs = {
       version: 1, generation, sessions, selection: chosen, census, pi: pins.pi, core: preflight.route, expectedBuild: build,
-      settingsSha256: settings.sha256, selectionSha256, strict: "compatible"
+      settingsSha256: settings.sha256, selectionSha256, strict: strictness
     };
     return { inputs, expected: { generation, selectionSha256 } };
   }
@@ -280,7 +305,7 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
   check(session ? launch && sessions.some(s => s.home.sessionId === session) : adopted.length === sessions.length);
   const adoption: AdoptionInputs = {
     version: 1, generation, build, pi: pins.pi.path, roster, writers, launch: launch ?? null, mode: session ? "session" : "final",
-    strictness: "compatible", settings, brokerSha256: pins.brokerSha256, adopted
+    strictness, settings, brokerSha256: pins.brokerSha256, adopted
   };
   if (step === "finish") return { inputs: { adoption, finish: await ports.serviceInputs(run, action, record) }, expected: { generation: pins.normalGeneration } };
   // A roster without sessions has a site-wide readback, not a synthetic session.
@@ -429,12 +454,13 @@ export function readSiteRecord(run: FleetRun, machine: MachineId): SiteRecord | 
 }
 // Stop samples before each signal and twice after drain. Only complete, agreeing
 // transcript pins can be passed on. Random basenames encode no chronology.
-function stoppedCensus(run: FleetRun, q: Request, refs: Ref[]): Ref {
+function stoppedCensus(run: FleetRun, q: Request, refs: Ref[], cut?: Cut): Ref {
   const homes = run.spec.homes.filter(h => h.machine === q.target);
   let selected: Ref | undefined, pins: unknown;
   for (const ref of refs.filter(r => /^census-[a-f0-9]{16}\.json$/.test(r.artifact.name)).sort((a, b) => a.artifact.name.localeCompare(b.artifact.name))) {
-    const data = strictFleetJson(savedBytes(run, ref)) as { version: number; strictness: string; homes: Home[]; tiedBrokers: unknown[]; final: { session: string }[] };
-    if (data.version !== 1 || data.strictness !== "compatible" || data.tiedBrokers.length || data.final.length !== homes.length ||
+    const data = strictFleetJson(savedBytes(run, ref)) as { version: number; strictness: string; unknown: number; busy: unknown[]; homes: Home[]; tiedBrokers: unknown[]; final: { session: string }[] };
+    if (data.version !== 1 || data.strictness !== (cut ? "migration" : "compatible") ||
+      cut && (data.unknown !== 0 || data.busy.length) || data.tiedBrokers.length || data.final.length !== homes.length ||
       data.homes.length !== homes.length || !homes.every(h => data.final.some(p => p.session === h.sessionId) && data.homes.some(row => same(row, { ...h, owner: null })))) continue;
     check(!selected || same(pins, data.final));
     selected ??= ref;
@@ -460,7 +486,7 @@ async function project(run: FleetRun, q: Request, refs: Ref[], ports: SitePorts)
       return { stage, proof, roster, priorTree, external, writers, jobs: value.jobs, sessions: value.sessions.map(parseSession) };
     }
     case "pause": return { journal: find("journal.json") };
-    case "stop": return { census: stoppedCensus(run, q, refs) };
+    case "stop": return { census: stoppedCensus(run, q, refs, ports.cut) };
     case "install": return { replacements: find("replacements.json") };
     case "restart": {
       const record = readSiteRecord(run, q.target);
@@ -483,10 +509,10 @@ async function project(run: FleetRun, q: Request, refs: Ref[], ports: SitePorts)
 /** The join supplies the request codec that includes inputsSha256. Older grants fail closed. */
 export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" | "route">, approved: SitePins, ports: SitePorts): SitePipeline {
   const { ctx, route } = channel, { site } = ctx, pins = structuredClone(approved);
-  const machine = site.machine, spec = json(initial.spec);
+  const machine = site.machine, spec = json(initial.spec), cut = structuredClone(ports.cut);
   check(initial.spec.machines.includes(machine) && initial.specSha256 === hash(spec) && same(pins.stage, ctx.stage));
   function bound(run: FleetRun, target: MachineId) {
-    check(target === machine && run.directory === initial.directory && run.specSha256 === initial.specSha256 && same(pins.stage, ctx.stage));
+    check(same(cut ?? null, ports.cut ?? null) && target === machine && run.directory === initial.directory && run.specSha256 === initial.specSha256 && same(pins.stage, ctx.stage));
     immutable(join(run.directory, `${machine}.pins`), json({ specSha256: run.specSha256, machine, pins }));
   }
   function paths(run: FleetRun, action: string) {
@@ -494,7 +520,7 @@ export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" 
     return { document: join(run.directory, `${action}.inputs`), expected: join(run.directory, `${action}.plan`) };
   }
   return {
-    ...channel,
+    ...channel, cut,
     cancelled: (run, q) => ports.cancelled(run, q),
     async inputsSha256(run, action) {
       bound(run, action.target);
@@ -613,6 +639,7 @@ type PublicationResult = { claim: Artifact; artifacts: readonly Artifact[] };
 type Publish<D> = (site: Site, q: Request, driver: D) => Promise<PublicationResult>;
 type Inspect<D> = (site: Site, q: Request, driver: D) => Promise<{ journal: Ref; observation: Ref }>;
 export type ProviderPorts<D, P, R> = {
+  migrationCold?: Cold;
   withPauseInputs<T>(ports: P, work: () => Promise<T>): Promise<T>;
   pauseBindings(site: Site, q: Request): P;
   restartProvider(ports: R): Provider;
@@ -704,8 +731,15 @@ export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<P
       check(data.length === artifact.bytes && hash(data) === artifact.sha256);
       const saved = strictFleetJson(data) as Roster;
       check(same(saved.external, external.artifact) && same(saved.writers, writers.artifact));
-      const quiet = await ports.assertQuiet(site, saved, { external: external.from, writers: writers.from },
-        { run: q.run, action: q.action, slot: "act" }, "compatible");
+      const at = { run: q.run, action: q.action, slot: "act" };
+      if (ports.migrationCold) {
+        const { census, restarters } = await ports.migrationCold(site, at);
+        requireMigrationQuiet(census);
+        requireMigrationRestarters(restarters);
+        check(census.homes.length === saved.sessions.length && saved.sessions.every(s => census.homes.some(h => same(h, { ...s.home, owner: null }))));
+        return { ...claim, artifacts: [census.writers] };
+      }
+      const quiet = await ports.assertQuiet(site, saved, { external: external.from, writers: writers.from }, at, "compatible");
       check(quiet.strictness === "compatible");
       return { ...claim, artifacts: [quiet.writers] };
     }),

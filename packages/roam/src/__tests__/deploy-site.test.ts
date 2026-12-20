@@ -201,7 +201,7 @@ function boundProviders(f: ReturnType<typeof fixture>, publication = "claim.json
     parseRestartInputs(v) { return v as ReturnType<typeof ports.parseRestartInputs>; },
     restartArtifacts() { return [ref("launch-0.json", bytes({})), ref("terminals.json", bytes({}))]; },
   };
-  return { called, map: providers(ports) };
+  return { called, ports, map: providers(ports) };
 }
 test("one authenticated envelope feeds different strict readers", () => {
   const f = fixture(), q = f.request("install"), document = { act: { publish: 1 }, observe: { verify: 2 } };
@@ -293,4 +293,56 @@ test("validate the settled stage proof against the actual pause grant before any
   await expect(f.pipeline.upload(f.run, q)).rejects.toThrow();
   expect(checked).toEqual([q]);
   expect(existsSync(join(f.run.directory, q.action, "inputs"))).toBe(false);
+});
+
+test("migration plans never downgrade installation or successor evidence to compatible", async () => {
+  const f = fixture();
+  f.ports.cut = {
+    id: "ledger-v15", mode: "apply", attempt: randomUUID(), approval: d, scope: d, release: d, old: { [f.machine]: d },
+    helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
+  };
+  expect((await f.plan("install")).inputs).toMatchObject({ act: { strictness: "migration" } });
+  expect((await f.plan("restart", f.session)).inputs).toMatchObject({ strict: "migration" });
+  f.record.launches[f.session] = { ref: f.record.roster, owner: { pid: 2, birth: "new" } };
+  expect((await f.plan("adoption", f.session)).inputs).toMatchObject({ strictness: "migration" });
+  f.ports.cut.mode = "trial";
+  await expect(f.plan("install")).rejects.toThrow();
+});
+
+test.each([true, false])("a migration stop needs fresh strict evidence, restarters safe: %s", async safe => {
+  const f = fixture(), { ports } = boundProviders(f), q = f.request("stop");
+  const roster = bytes({ sessions: f.record.sessions, jobs: [], external: f.record.external.artifact, writers: f.record.writers.artifact, busy: [] });
+  f.record.roster.artifact = ref("roster.json", roster);
+  put(join(f.run.directory, f.record.roster.from.action, "act/roster.json"), roster);
+  ports.assertQuiet = async () => { throw Error("compatible"); };
+  ports.migrationCold = async (site, at) => {
+    expect(site).toEqual(f.site);
+    expect(at).toEqual({ run: f.id, action: q.action, slot: "act" });
+    return {
+      census: { strictness: "migration", homes: [{ ...f.record.sessions[0].home, owner: null }], writers: f.record.census!.artifact,
+        unknown: 0, valid: true, busy: [], turns: [] },
+      restarters: safe ? { strictness: "migration", ok: true } : { strictness: "migration", ok: false, reason: "unavailable" }
+    };
+  };
+  const result = providers(ports).get("stop")!.act(f.site, q);
+  if (safe) await expect(result).resolves.toMatchObject({ artifacts: [f.record.census!.artifact] });
+  else await expect(result).rejects.toThrow("migration-restarters-required");
+});
+
+test("migration publication recognizes a verified peer before any restart", async () => {
+  const f = fixture(), machine = randomUUID(), action = hash("verify");
+  f.ports.cut = {
+    id: "ledger-v15", mode: "apply", attempt: randomUUID(), approval: d, scope: d, release: d, old: { [f.machine]: d, [machine]: d },
+    helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
+  };
+  const intent = { target: machine, step: "verify" as const, action };
+  const peer = { target: machine, next: "resume" as const, history: [{ intent, revision: 1, nonce: randomUUID(), ordinal: 0, intentAt: 1,
+    result: { ...intent, kind: "success" as const, digest: d } }] };
+  f.run.targets = [...f.run.targets, peer];
+  const bindings = await f.ports.peerBindings(f.run);
+  const proof = { ...f.record.proof, from: { ...f.record.proof.from, action } };
+  f.ports.peerBindings = async () => ({ ...bindings, peers: [{ machine, outcome: "installed", proof, beforeSha256: d }] });
+  await expect(f.plan("install")).resolves.toMatchObject({ inputs: { act: { peers: [{ machine, outcome: "installed", proof }] } } });
+  peer.history = [];
+  await expect(f.plan("install")).rejects.toThrow();
 });

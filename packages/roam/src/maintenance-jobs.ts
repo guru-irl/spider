@@ -367,7 +367,8 @@ function localPorts(cleanEnv?:NodeJS.ProcessEnv):ManagerCommandPorts {
     if (cleanEnv && argv[0] === "/bin/launchctl" && binary !== (cleanEnv.SPIDER_TEST_ROAM_LAUNCHCTL ?? "/bin/launchctl") ||
         cleanEnv && argv[0] === "/usr/bin/systemctl" && binary !== (cleanEnv.SPIDER_TEST_ROAM_SYSTEMCTL ?? "/usr/bin/systemctl")) throw Error("manager-binary-drift");
     return new Promise(done => {
-      const child = execFile(binary, [...argv.slice(1)], { encoding: "buffer", timeout: 15_000, maxBuffer: MAX_OUTPUT, env }, (error, stdout, stderr) => {
+      const args = cleanEnv ? ["-i", ...Object.entries(cleanEnv).map(([k,v]) => `${k}=${v}`), ...(binary === "/bin/ps" ? ["TZ=UTC"] : []), binary, ...argv.slice(1)] : argv.slice(1);
+      const child = execFile(cleanEnv ? "/usr/bin/env" : binary, args, { encoding: "buffer", timeout: 15_000, maxBuffer: MAX_OUTPUT, env: cleanEnv ? {} : env }, (error, stdout, stderr) => {
         done({ code: error ? typeof error.code === "number" ? error.code : -1 : 0, stdout: stdout ?? Buffer.alloc(0), stderr: stderr ?? Buffer.alloc(0) });
       });
       if (input !== undefined) { child.stdin?.on("error",() => {}); child.stdin?.end(input); }

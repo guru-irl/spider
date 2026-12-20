@@ -1,3 +1,9 @@
+import { compatibleControl, registryId, type CompatibleSources, type TerminalPorts } from "./deploy-inhibit-compatible";
+import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
+import { createProcessPresence } from "@spider/herdr/sessions/presence";
+import { createTerminalRegistry } from "@spider/herdr/sessions/registry";
+import { probeLocalProcess } from "./relocate/local";
+import { localProcessTree } from "./relocate/local-process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -19,10 +25,10 @@ export async function callPinnedCore(socket:string, coreId:string, method:"event
   if ((method !== "events.subscribe" && method !== "server.status") || !params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length !== 0) throw Error("core-unverified");
   return coreRequest(socket,coreId,method,params);
 }
-async function coreRequest(socket:string, coreId:string, method:"events.subscribe"|"server.status"|"terminal.keep", params:Record<string,unknown>):Promise<unknown> {
+async function coreRequest(socket:string, coreId:string, method:"events.subscribe"|"server.status"|"terminal.keep", params:Record<string,unknown>, beforeSend?:()=>void):Promise<unknown> {
   const terminal = method === "terminal.keep";
   if (!isAbsolute(socket) || resolve(socket) !== socket || realpathSync(socket) !== socket || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(coreId) || !params || typeof params !== "object" || Array.isArray(params) ||
-      terminal && (!exactKeys(params,["terminal","keep"]) || typeof params.terminal !== "string" || !/^t(0|[1-9][0-9]*)$/.test(params.terminal) || Number(params.terminal.slice(1)) > 0xffffffff || typeof params.keep !== "boolean") ||
+      terminal && (!exactKeys(params,["terminal","keep"]) || typeof params.terminal !== "string" || !registryId(params.terminal) || typeof params.keep !== "boolean") ||
       !terminal && Object.keys(params).length !== 0) throw Error("core-unverified");
   privateDirectory(dirname(socket));
   const before = lstatSync(socket);
@@ -65,6 +71,7 @@ async function coreRequest(socket:string, coreId:string, method:"events.subscrib
             const hello = reply.result as {generation?:unknown;core?:{id?:unknown};methods?:unknown;framed?:unknown};
             if (!hello || hello.generation !== 1 || hello.core?.id !== coreId || !Array.isArray(hello.methods) || !hello.methods.includes(method) || hello.framed !== false || !sameSocket()) return finish(Error("core-drift"));
             stage = 1;
+            beforeSend?.();
             connection.write(JSON.stringify({jsonrpc:"2.0",id:2,method,params})+"\n");
           } else {
             if (!sameSocket()) return finish(Error("core-drift"));
@@ -134,6 +141,9 @@ export function createTerminalKeepRestarter(core:string, bindings:readonly Termi
   return {capture, inhibit:prior => set(prior,false,true), restore:prior => set(prior,prior.enabled,false)};
 }
 export function createPinnedTerminalKeepClient(route:{socket:string;coreId:string}, manager:ManagerCommandPorts):{snapshot():Promise<unknown>;setKeep(address:string,keep:boolean):Promise<void>;sync(address:string,createdAt:number,keep:boolean):Promise<void>} {
+  return pinnedKeepClient(route,manager);
+}
+function pinnedKeepClient(route:PinnedCoreRoute,manager:ManagerCommandPorts) {
   const pinned = {...route}, probe = createCoreProbe(pinned,manager);
   const directory = () => proveCoreDirectory(pinned,probe);
   return {
@@ -142,12 +152,12 @@ export function createPinnedTerminalKeepClient(route:{socket:string;coreId:strin
       if (await directory() !== before) throw Error("core-drift");
       return result;
     },
-    async setKeep(address,keep) {
+    async setKeep(address:string,keep:boolean,guard?:(directory:string)=>void) {
       const before = await directory();
-      await coreRequest(pinned.socket,pinned.coreId,"terminal.keep",{terminal:address,keep});
+      await coreRequest(pinned.socket,pinned.coreId,"terminal.keep",{terminal:address,keep},()=>guard?.(before));
       if (await directory() !== before) throw Error("core-drift");
     },
-    async sync(address,createdAt,keep) {
+    async sync(address:string,createdAt:number,keep:boolean) {
       const before = await directory();
       syncTerminalKeep(before,address,createdAt,keep);
       if (await directory() !== before) throw Error("core-drift");
@@ -295,14 +305,14 @@ export async function proveCoreDirectory(route:{socket:string;coreId:string}, po
   return stateDir;
 }
 export function syncTerminalKeep(stateDir:string, address:string, createdAt:number, keep:boolean):void {
-  const match = /^t(0|[1-9][0-9]*)$/.exec(address);
-  if (!isAbsolute(stateDir) || resolve(stateDir) !== stateDir || !match || Number(match[1]) > 0xffffffff || !Number.isSafeInteger(createdAt) || createdAt < 1 || typeof keep !== "boolean") throw Error("terminal-unverified");
+  const id = registryId(address);
+  if (!isAbsolute(stateDir) || resolve(stateDir) !== stateDir || !Number.isSafeInteger(createdAt) || createdAt < 1 || typeof keep !== "boolean") throw Error("terminal-unverified");
   privateDirectory(stateDir);
   const file = join(stateDir,"terminals.json"), before = privateJsonBytes(file,8*1024*1024);
   const value = strictFleetJson(before) as {next_id?:unknown;terminals?:unknown};
-  if (!value || !Number.isSafeInteger(value.next_id) || (value.next_id as number) <= Number(match[1]) || !value.terminals || typeof value.terminals !== "object" || Array.isArray(value.terminals) ||
-      !Object.hasOwn(value.terminals,match[1])) throw Error("terminal-unverified");
-  const terminal = (value.terminals as Record<string,unknown>)[match[1]] as {address?:unknown;created_ms?:unknown;keep?:unknown};
+  if (!value || !Number.isSafeInteger(value.next_id) || (value.next_id as number) <= id || !value.terminals || typeof value.terminals !== "object" || Array.isArray(value.terminals) ||
+      !Object.hasOwn(value.terminals,id)) throw Error("terminal-unverified");
+  const terminal = (value.terminals as Record<string,unknown>)[id] as {address?:unknown;created_ms?:unknown;keep?:unknown};
   if (!terminal || terminal.address !== address || terminal.created_ms !== createdAt || terminal.keep !== keep) throw Error("terminal-unverified");
   const registry = openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
@@ -550,10 +560,107 @@ export async function inspectCrontab(manager:import("./maintenance-jobs").Manage
     return out.split(/\r?\n/).some(line => line.trim() && !line.trimStart().startsWith("#")) ? ["crontab-active"] : [];
   } catch { return ["crontab-unavailable"]; }
 }
-export function createPlatformRestarterPorts(site:Site, route:{socket:string;coreId:string}, sources:{manager:ManagerCommandPorts;boot():Promise<string>}):RestarterPorts {
+function pinnedPanes(site:Site,route:PinnedCoreRoute,manager:ManagerCommandPorts,boot:()=>Promise<string>):TerminalPorts {
+  const client = pinnedKeepClient(route,manager), probe = createCoreProbe(route,manager);
+  const registryAt = (dir:string) => strictFleetJson(privateJsonBytes(join(dir,"terminals.json"),8*1024*1024)) as {
+    terminals:Record<string,Record<string,unknown>>;holder_pids:Record<string,number>;
+  };
+  const attached = async (instance:string,pid:number) => {
+    const status = await probe.status() as {core:{id:string};holders:{instance:string;pid:number;terminals:number}[]};
+    return status.core.id===route.coreId && Array.isArray(status.holders) && status.holders.length<=4096 &&
+      status.holders.some(h=>h.instance===instance && h.pid===pid && h.terminals>0) && !!await probe.birth(pid);
+  };
+  return {
+    ...client,
+    async roster() {
+      // Use the pinned core only. A full census also queries the service being masked.
+      const root = join(site.root,"herdr"), bindings = [];
+      const records = await createProcessPresence(root).list(), currentBoot = await boot();
+      const associations = await createTerminalRegistry(root).list((_file,error)=>{throw error;});
+      if (records.length>4096 || associations.length>4096) throw Error("terminal-unverified");
+      const current = await this.snapshot();
+      for (const record of records) {
+        if (record.kind!=="top-level") continue;
+        const owner = await probeLocalProcess(record.pid);
+        if (owner.kind==="absent" || owner.kind==="live" && owner.startIdentity!==record.startIdentity) continue;
+        const session = record.sessionId, address = record.hcAddress;
+        if (owner.kind!=="live" || !owner.pi || !session || !address || !record.sessionFile) throw Error("terminal-unverified");
+        const matches = associations.filter(a=>a.owner.sessionId===session && a.owner.terminal.address===address);
+        const association = matches[0], terminal = association?.owner.terminal;
+        if (matches.length!==1 || terminal.coreId!==route.coreId || terminal.socket!==route.socket || association.environment.agentDirectory!==site.agentDir ||
+            association.owner.sessionFile!==record.sessionFile) throw Error("terminal-unverified");
+        const pane = current.find(t=>t.address===address);
+        if (!pane?.live || !pane.holder || !pane.pid) throw Error("terminal-unverified");
+        const birth = await probe.birth(pane.pid);
+        if (!birth || await probe.birth(record.pid)!==owner.startIdentity) throw Error("terminal-unverified");
+        if (pane.pid!==record.pid) {
+          const tree = await localProcessTree(pane.pid,{verifyAncestry:true,targetPid:record.pid});
+          if (!tree.descendants.some(m=>m.pid===record.pid && m.startIdentity===owner.startIdentity && m.ancestryVerified!==false)) throw Error("terminal-unverified");
+        }
+        const lock = await inspectIdLock(root,session);
+        if (!lock || lock.pendingOperationId!==null || lock.bootId!==currentBoot || lock.identity.pid!==record.pid || lock.identity.startIdentity!==owner.startIdentity ||
+            await probe.birth(pane.pid)!==birth || await probe.birth(record.pid)!==owner.startIdentity) throw Error("terminal-unverified");
+        bindings.push({address,createdAt:pane.createdAt,pid:pane.pid,birth,session,ownerPid:record.pid,ownerBirth:owner.startIdentity});
+      }
+      return bindings;
+    },
+    async snapshot() {
+      const dir = await proveCoreDirectory(route,probe);
+      const raw = await client.snapshot() as {seq:number;channel:null;terminals:Record<string,unknown>[]};
+      if (!Number.isSafeInteger(raw.seq) || raw.seq<0 || raw.channel!==null || !Array.isArray(raw.terminals) || raw.terminals.length>4096) throw Error("terminal-unverified");
+      const registry = registryAt(dir);
+      const holders = new Map<string,boolean>(), rows:Awaited<ReturnType<TerminalPorts["snapshot"]>>=[];
+      for (const row of raw.terminals) {
+        const id = row.address;
+        if (typeof id!=="string") throw Error("terminal-unverified");
+        if (id.includes("/")) continue;
+        if (!registryId(id) || (row.state!=="live" && row.state!=="finished") || typeof row.keep!=="boolean" || typeof row.created_ms!=="number" ||
+            row.pid!==null && typeof row.pid!=="number") throw Error("terminal-unverified");
+        const saved = registry.terminals[registryId(id)], key = saved?.holder;
+        if (!saved || saved.address!==id || saved.created_ms!==row.created_ms || saved.pid!==row.pid || saved.state!==row.state || saved.keep!==row.keep) throw Error("terminal-drift");
+        if (typeof key==="string" && !holders.has(key)) holders.set(key,await attached(key,registry.holder_pids[key]));
+        rows.push({address:id,createdAt:row.created_ms,pid:row.pid,live:row.state==="live",keep:row.keep,holder:typeof key==="string" && holders.get(key)===true && !row.reason});
+      }
+      if (Object.values(registry.terminals).some(t=>t.state==="live" && !rows.some(r=>r.address===t.address))) throw Error("terminal-drift");
+      return rows;
+    },
+    async setKeep(address,keep,expected) {
+      const dir = await proveCoreDirectory(route,probe), id = registryId(address);
+      const registry = registryAt(dir), key = registry.terminals[id]?.holder;
+      if (typeof key!=="string" || !key || !await attached(key,registry.holder_pids[key]) ||
+          await probe.birth(expected.pid)!==expected.birth || !keep && await probe.birth(expected.ownerPid)!==expected.ownerBirth) throw Error("terminal-unverified");
+      // The core can finish an orphan on keep-off. Recheck attachment after hello, just before sending.
+      await client.setKeep(address,keep,before=>{
+        if (before!==dir) throw Error("core-drift");
+        const current = registryAt(dir), t = current.terminals[id];
+        if (!t || t.address!==address || t.created_ms!==expected.createdAt || t.pid!==expected.pid || t.state!=="live" || t.reason ||
+            t.keep!==(!keep) || t.holder!==key || current.holder_pids[key]!==registry.holder_pids[key]) throw Error("terminal-drift");
+      });
+    },
+  };
+}
+export function createPlatformRestarterPorts(site:Site, route:{socket:string;coreId:string}, sources:CompatibleSources):RestarterPorts {
   if (!isMachineId(site.machine) || !isAbsolute(site.root) || resolve(site.root) !== site.root || !isAbsolute(route.socket) || resolve(route.socket) !== route.socket || !shortText(route.coreId)) throw Error("restarter-unverified");
   const bound = canonicalJson(site), manager = sources.manager;
   return {
+    compatible(target) {
+      if (canonicalJson(target)!==bound) throw Error("restarter-unverified");
+      return compatibleControl(site,route,{
+        ...sources,terminals:sources.terminals ?? pinnedPanes(site,route,manager,()=>sources.boot()),
+        owner:sources.owner ?? (async run=>{
+          const proof = await proveDeployOwner(site,run,{uid:manager.uid,run:argv=>manager.run(argv),birth:pid=>createCoreProbe(route,manager).birth(pid)});
+          if (proof.route.socket!==route.socket || proof.route.coreId!==route.coreId) throw Error("owner-unverified");
+          return {label:proof.label,pid:proof.pid,birth:proof.birth};
+        }),
+        config() {
+          const file = join(site.root,"roam","deploy","restarters.json");
+          try { lstatSync(file); } catch (error) { if ((error as NodeJS.ErrnoException).code==="ENOENT") return null; throw error; }
+          return privateJsonBytes(file,65536);
+        },
+        write:writeArtifact,bytes:readArtifactBytes,
+        generation:(site,ref,from,journal)=>readJournal(site,ref,from,journal,true),
+      });
+    },
     async inventory(target,run) {
       if (canonicalJson(target) !== bound || !uuid.test(run)) throw Error("restarter-unverified");
       const unknown = ["core-unverified","herdr-terminal-keep","other-restarter-kinds"], entries:RestarterRecord[] = [];
@@ -594,21 +701,73 @@ function localRestarterControl(site:Site, route:PinnedCoreRoute) {
   };
   return createRestarterControl(createPlatformRestarterPorts(site,route,{manager,boot}));
 }
-export async function restarters(site:Site, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Artifact> {
-  return localRestarterControl(site,route).restarters(site,at);
+type Location = Stage["manifest"]["from"];
+export type RestarterStrictness = "compatible"|"migration";
+export type InhibitionJournal = {artifact:Artifact;from:Location};
+export type InhibitResult = {check:Check;journal:Artifact|null;strictness:RestarterStrictness};
+export type RestarterCheck = Check & {strictness:RestarterStrictness;warnings?:readonly string[]};
+export type RestarterSnapshot = Artifact & {strictness:RestarterStrictness};
+export function requireMigrationRestarters(result:RestarterCheck|InhibitResult):void {
+  if (result.strictness!=="migration" || ("check" in result ? result.check : result).ok!==true) throw Error("migration-restarters-required");
 }
-export type InhibitionJournal = {artifact:Artifact;from:Stage["manifest"]["from"]};
-export type InhibitResult = {check:Check;journal:Artifact|null};
-export async function inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<InhibitResult> {
-  try { return await localRestarterControl(site,route).inhibit(site,prior,from,at); } catch { return {check:{ok:false,reason:"observe"},journal:null}; }
+function strictMode(strict:RestarterStrictness) {
+  if (strict!=="compatible" && strict!=="migration") throw Error("invalid-strictness");
+  return strict;
 }
-export async function inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
-  try { return await localRestarterControl(site,route).inhibited(site,prior,from,journal,at); } catch { return {ok:false,reason:"observe"}; }
+export async function restarters(site:Site,route:PinnedCoreRoute,at:Location,strict:RestarterStrictness):Promise<RestarterSnapshot> {
+  return localRestarterControl(site,route).restarters(site,at,strict);
 }
-export async function restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, verified:boolean, route:PinnedCoreRoute, at:Stage["manifest"]["from"]):Promise<Check> {
-  try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,journal,verified,at); } catch { return {ok:false,reason:"observe"}; }
+export async function inhibit(site:Site,prior:Artifact,from:Location,route:PinnedCoreRoute,at:Location,strict:RestarterStrictness):Promise<InhibitResult> {
+  try { return await localRestarterControl(site,route).inhibit(site,prior,from,at,strict); }
+  catch { return {strictness:strictMode(strict),check:{ok:false,reason:"observe"},journal:null}; }
+}
+export async function inhibited(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,route:PinnedCoreRoute,at:Location,strict:RestarterStrictness):Promise<RestarterCheck> {
+  try { return await localRestarterControl(site,route).inhibited(site,prior,from,journal,at,strict); }
+  catch { return {strictness:strictMode(strict),ok:false,reason:"observe"}; }
+}
+export async function restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,route:PinnedCoreRoute,at:Location,strict:RestarterStrictness,terminals?:Record<string,string>):Promise<RestarterCheck> {
+  try { return await localRestarterControl(site,route).restoreExternal(site,prior,from,journal,verified,at,strict,terminals); }
+  catch { return {strictness:strictMode(strict),ok:false,reason:"observe"}; }
+}
+export function createRestarterControl(ports:RestarterPorts) {
+  const migration = migrationControl(ports);
+  function compatible(site:Site) {
+    if (!ports.compatible) throw Error("restarter-unknown");
+    return ports.compatible(site);
+  }
+  // The wire Artifact stays a three-field reference; the producer grade is bound by its bytes.
+  const reference = ({name,sha256,bytes}:Artifact):Artifact => ({name,sha256,bytes});
+  return {
+    async restarters(site:Site,at:Location,strict:RestarterStrictness):Promise<RestarterSnapshot> {
+      const strictness = strictMode(strict);
+      const ref = strict==="migration" ? await migration.restarters(site,at) : await compatible(site).restarters(at);
+      return {...ref,strictness};
+    },
+    async inhibit(site:Site,prior:Artifact,from:Location,at:Location,strict:RestarterStrictness):Promise<InhibitResult> {
+      const strictness = strictMode(strict);
+      try {
+        const result = strict==="migration" ? await migration.inhibit(site,reference(prior),from,at) : await compatible(site).inhibit(reference(prior),from,at);
+        return {...result,strictness};
+      } catch { return {strictness,check:{ok:false,reason:"observe"},journal:null}; }
+    },
+    async inhibited(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,at:Location,strict:RestarterStrictness):Promise<RestarterCheck> {
+      const strictness = strictMode(strict);
+      try {
+        const result = strict==="migration" ? await migration.inhibited(site,reference(prior),from,journal,at) : await compatible(site).inhibited(reference(prior),from,journal,at);
+        return {...result,strictness};
+      } catch { return {strictness,ok:false,reason:"observe"}; }
+    },
+    async restoreExternal(site:Site,prior:Artifact,from:Location,journal:InhibitionJournal|null,verified:boolean,at:Location,strict:RestarterStrictness,terminals:Record<string,string>={}):Promise<RestarterCheck> {
+      const strictness = strictMode(strict);
+      try {
+        const result = strict==="migration" ? await migration.restoreExternal(site,reference(prior),from,journal,verified,at) : await compatible(site).restoreExternal(reference(prior),from,journal,verified,at,terminals);
+        return {...result,strictness};
+      } catch { return {strictness,ok:false,reason:"observe"}; }
+    },
+  };
 }
 export interface RestarterPorts {
+  compatible?(site:Site):ReturnType<typeof compatibleControl>;
   inventory(site:Site, run:string):Promise<RestarterInventory>;
   inhibit(site:Site, prior:RestarterRecord):Promise<void>;
   restore(site:Site, prior:RestarterRecord):Promise<void>;
@@ -675,7 +834,7 @@ function validateInventory(site:Site, run:string, value:RestarterInventory):Rest
   }
   return {...value,unknown:[...unknown].sort(),entries:entries.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)};
 }
-function readArtifact(site:Site, from:Stage["manifest"]["from"], ref:Artifact):RestarterInventory {
+function readArtifactBytes(site:Site, from:Location, ref:Artifact):Buffer {
   if (!ref || !filename.test(ref.name) || !digest.test(ref.sha256) || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || ref.bytes > 1024*1024) throw Error("artifact-invalid");
   const path = artifactPath(site,from.run,from.action,from.slot,ref.name);
   privateDirectory(dirname(path));
@@ -687,14 +846,18 @@ function readArtifact(site:Site, from:Stage["manifest"]["from"], ref:Artifact):R
     if (bytes.length !== ref.bytes || createHash("sha256").update(bytes).digest("hex") !== ref.sha256 || before.dev !== after.dev || before.ino !== after.ino ||
         before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || named.dev !== before.dev || named.ino !== before.ino || named.nlink !== 1n || named.mode !== before.mode || named.uid !== before.uid) throw Error("artifact-changed");
     privateDirectory(dirname(path));
-    const value = strictFleetJson(bytes) as {version?:unknown;source?:unknown;inventory?:unknown};
-    if (!value || Object.keys(value).sort().join(",") !== "inventory,source,version" || value.version !== 1 || canonicalJson(value.source) !== canonicalJson(from) || canonicalJson(value) !== bytes.toString("utf8")) throw Error("artifact-invalid");
-    return validateInventory(site,from.run,value.inventory as RestarterInventory);
+    return bytes;
   } finally { closeSync(fd); }
 }
-function readJournal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, saved:RestarterInventory):number|null {
+function readArtifact(site:Site,from:Location,ref:Artifact):RestarterInventory {
+  const bytes = readArtifactBytes(site,from,ref);
+  const value = strictFleetJson(bytes) as {version?:unknown;source?:unknown;inventory?:unknown};
+  if (!value || Object.keys(value).sort().join(",") !== "inventory,source,version" || value.version !== 1 || canonicalJson(value.source) !== canonicalJson(from) || canonicalJson(value) !== bytes.toString("utf8")) throw Error("artifact-invalid");
+  return validateInventory(site,from.run,value.inventory as RestarterInventory);
+}
+function readJournal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, required:boolean):number|null {
   if (journal === null) {
-    if (saved.entries.length) throw Error("journal-missing");
+    if (required) throw Error("journal-missing");
     return null;
   }
   if (!exactKeys(journal,["artifact","from"]) || !exactKeys(journal.artifact,["name","sha256","bytes"]) || journal.artifact.name !== "journal.json" ||
@@ -724,9 +887,9 @@ function ownerEntry(inventory:RestarterInventory, row:RestarterRecord):boolean {
 function safeInhibited(row:RestarterRecord):boolean {
   return !row.enabled && !row.recovery && !row.queued && (row.kind !== "timer" || !row.active);
 }
-export function createRestarterControl(ports:RestarterPorts): {
+function migrationControl(ports:RestarterPorts): {
   restarters(site:Site, at:Stage["manifest"]["from"]):Promise<Artifact>;
-  inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], at:Stage["manifest"]["from"]):Promise<InhibitResult>;
+  inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], at:Stage["manifest"]["from"]):Promise<Omit<InhibitResult,"strictness">>;
   inhibited(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, at:Stage["manifest"]["from"]):Promise<Check>;
   restoreExternal(site:Site, prior:Artifact, from:Stage["manifest"]["from"], journal:InhibitionJournal|null, verified:boolean, at:Stage["manifest"]["from"]):Promise<Check>;
 } {
@@ -740,7 +903,7 @@ export function createRestarterControl(ports:RestarterPorts): {
     },
     async inhibit(site,ref,from,at) {
       let journal:Artifact|null = null;
-      const result = (check:Check):InhibitResult => ({check,journal});
+      const result = (check:Check):Omit<InhibitResult,"strictness"> => ({check,journal});
       try {
         if (from.run !== at.run) return result({ok:false,reason:"restarter-unverified"});
         privateDirectory(dirname(artifactPath(site,at.run,at.action,at.slot,"inhibit.json")));
@@ -790,7 +953,7 @@ export function createRestarterControl(ports:RestarterPorts): {
     async inhibited(site,ref,from,journal,at) {
       try {
         if (from.run !== at.run) return {ok:false,reason:"restarter-unverified"};
-        const saved = readArtifact(site,from,ref), generation = readJournal(site,ref,from,journal,saved), fence = await readAdmission(site.root);
+        const saved = readArtifact(site,from,ref), generation = readJournal(site,ref,from,journal,saved.entries.length>0), fence = await readAdmission(site.root);
         if (saved.unknown.length) return {ok:false,reason:"restarter-unknown"};
         if (fence.state !== "valid" || fence.mode !== "closed" || fence.run !== from.run || generation !== null && fence.generation !== generation) return {ok:false,reason:"not-authorized"};
         const current = validateInventory(site,from.run,await ports.inventory(site,from.run));
@@ -804,7 +967,7 @@ export function createRestarterControl(ports:RestarterPorts): {
     async restoreExternal(site,ref,from,journal,verified,at) {
       try {
         if (from.run !== at.run) return {ok:false,reason:"restarter-unverified"};
-        const saved = readArtifact(site,from,ref), savedGeneration = readJournal(site,ref,from,journal,saved);
+        const saved = readArtifact(site,from,ref), savedGeneration = readJournal(site,ref,from,journal,saved.entries.length>0);
         if (saved.unknown.length) return {ok:false,reason:"restarter-unknown"};
         if (!maintenanceEnrolled(site.root)) return {ok:false,reason:"not-authorized"};
         const initial = await readAdmission(site.root);

@@ -50,7 +50,7 @@ function firstReadiness(root, archiveSha256, verifiedAt) {
   return value.readyAt;
 }
 
-export async function sealVerifiedPackage(tgz, root, verifiedAt, expected = {}) {
+export async function sealAssumingVerifiedPackage(tgz, root, verifiedAt, expected = {}) {
   if (!Number.isSafeInteger(verifiedAt) || verifiedAt < 0) throw new Error('invalid-readiness');
   const archive = readBounded(tgz, 256 * 1024 * 1024), archiveSha256 = sha256(archive);
   const staging = mkdtempSync(join(dirname(tgz), '.verify-'));
@@ -160,7 +160,8 @@ export async function packDeploy(root) {
     const verifiedAt = Date.now();
     if (!readBounded(tgz, 256 * 1024 * 1024).equals(archive) || pinnedSource(source) !== commit ||
         sha256(readFileSync(join(source, 'npm-shrinkwrap.json'))) !== lockSha256) throw new Error('input-changed');
-    const sealed = await sealVerifiedPackage(tgz, root, verifiedAt, { lockSha256 });
+    const sealed = await sealAssumingVerifiedPackage(tgz, root, verifiedAt, { lockSha256 });
+    if (sha256(archive) !== sealed.archiveSha256) throw new Error('input-changed');
     const directory = privateSubdirectory(root, ['roam', 'deploy', 'packages', sealed.archiveSha256]);
     const target = join(directory, 'package.tgz');
     savePrivate(target, archive);
@@ -177,8 +178,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (!isAbsolute(root) || resolve(root) !== root) throw new Error('unsafe-state-path');
     const result = await packDeploy(root);
     console.log(JSON.stringify({ archiveSha256: result.archiveSha256, readyAt: result.readyAt }));
-  } catch {
-    console.error('pack-deploy: refused');
+  } catch (error) {
+    const reason = error instanceof Error && /^[a-z-]{1,64}$/.test(error.message) ? error.message : 'refused';
+    console.error(`pack-deploy: ${reason}`);
     process.exitCode = 1;
   }
 }

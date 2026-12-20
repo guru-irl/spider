@@ -85,7 +85,7 @@ export async function readRelease(tgz: string, root: string): Promise<Release> {
   try { return await readApprovedRelease(tgz, root); }
   catch (error) {
     const reasons = ["unsafe-input", "unsafe-state-path", "input-changed", "manifest-invalid", "manifest-mismatch",
-      "archive-mismatch", "archive-too-large", "invalid-archive", "release-entry-missing", "release-json-invalid",
+      "archive-mismatch", "archive-too-large", "invalid-archive", "manifest-missing", "release-entry-missing", "release-json-invalid",
       "release-package-invalid", "release-build-identity-unavailable", "release-ready-mismatch", "release-pi-unavailable",
       "approval-invalid", "approval-missing", "platforms-missing", "platforms-mismatch", "archive-conflict", "release-conflict", "release-digest-mismatch", "readiness-conflict", "readiness-missing", "readiness-invalid"];
     if (error instanceof Error && reasons.includes(error.message)) throw error;
@@ -94,7 +94,9 @@ export async function readRelease(tgz: string, root: string): Promise<Release> {
 }
 
 async function readApprovedRelease(tgz: string, root: string): Promise<Release> {
-  const manifestBytes = readBounded(`${tgz}.deploy.json`, 1024 * 1024);
+  let manifestBytes: Buffer;
+  try { manifestBytes = readBounded(`${tgz}.deploy.json`, 1024 * 1024); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("manifest-missing"); throw error; }
   let manifest: unknown;
   try { manifest = parse(manifestBytes); } catch { throw new Error("manifest-invalid"); }
   if (!obj(manifest) || !keys(manifest, ["version", "archiveSha256", "releaseSha256", "build", "pi", "lockSha256", "readyAt", "schema"]) ||

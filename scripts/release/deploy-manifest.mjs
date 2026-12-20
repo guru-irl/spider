@@ -55,7 +55,10 @@ function entries(bytes) {
       if (tar.length - offset < 1024 || (tar.length - offset) % 512 !== 0 || !tar.subarray(offset).every(byte => byte === 0)) throw new Error('invalid-archive');
       ended = true; break;
     }
-    const text = (start, length) => decode(header.subarray(start, start + length)).split('\0')[0];
+    const text = (start, length) => {
+      const field = header.subarray(start, start + length), end = field.indexOf(0);
+      return decode(end < 0 ? field : field.subarray(0, end));
+    };
     const number = (start, length) => {
       const raw = text(start, length).trim();
       if (!/^[0-7]*$/.test(raw)) throw new Error('invalid-archive');

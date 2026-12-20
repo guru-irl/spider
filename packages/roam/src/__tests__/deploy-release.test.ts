@@ -6,7 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, it, onTestFinished } from "vitest";
 import { writeDeployManifest } from "../../../../scripts/release/deploy-manifest.mjs";
 // @ts-expect-error The packaging entry is an untyped JavaScript module.
-import { checkPackageFiles, pinnedSource, preparePackedFile, sealVerifiedPackage } from "../../../../scripts/release/pack-deploy.mjs";
+import { checkPackageFiles, pinnedSource, preparePackedFile, sealAssumingVerifiedPackage } from "../../../../scripts/release/pack-deploy.mjs";
 import { readApproval, readRelease } from "../deploy-release";
 import { recordRelease } from "../release-record";
 import { RELEASE_ENTRIES } from "../release-request";
@@ -15,7 +15,7 @@ import { SCHEMA_VERSION } from "@spider/db-core";
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
 if (head.status !== 0 || !/^[0-9a-f]{40}$/.test(head.stdout.trim())) throw new Error("Fixture revision unavailable");
-function fixture(options: { builtAt?: string; dirty?: boolean; ready?: string; commit?: string; packageJson?: string } = {}) {
+function fixture(options: { builtAt?: string; dirty?: boolean; ready?: string; commit?: string; packageJson?: string; pi?: string } = {}) {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "deploy-release-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const pkg = join(root, "source", "package"), tgz = join(root, "release.tgz");
@@ -26,7 +26,7 @@ function fixture(options: { builtAt?: string; dirty?: boolean; ready?: string; c
     "npm-shrinkwrap.json": JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3", lockfileVersion: 3, packages: {} }),
     "dist/extension.js": `// ${marker}\n// SPIDER_BUILD_COMMIT=${commit}\n`,
     "dist/extension.js.ready": `${options.ready ?? marker}\n`,
-    "dist/roam/cli-main.mjs": 'const pin = "spider-box-pi-pin:1.6.0";\n',
+    "dist/roam/cli-main.mjs": options.pi ?? 'const pin = "spider-box-pi-pin:1.6.0";\n',
   };
   for (const entry of RELEASE_ENTRIES) files[entry] ??= `fixture ${entry}\n`;
   for (const [path, content] of Object.entries(files)) {
@@ -126,14 +126,15 @@ it("refuses a relative state root at the packaging command boundary", () => {
   const result = spawnSync(process.execPath, ["scripts/release/pack-deploy.mjs", "--state-root", "relative"],
     { cwd: process.cwd(), encoding: "utf8", env: { ...process.env, NODE_OPTIONS: "" } });
   expect(result.status).not.toBe(0);
+  expect(result.stderr.trim()).toBe("pack-deploy: unsafe-state-path");
 });
 
 it("reuses first readiness across archive copies before approval", async () => {
   const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
   const copyDir = join(root, "copy"); mkdirSync(copyDir, { mode: 0o700 });
   const copy = join(copyDir, "package.tgz"); copyFileSync(tgz, copy); chmodSync(copy, 0o600);
-  await sealVerifiedPackage(tgz, root, 123);
-  await sealVerifiedPackage(copy, root, 456);
+  await sealAssumingVerifiedPackage(tgz, root, 123);
+  await sealAssumingVerifiedPackage(copy, root, 456);
   expect(JSON.parse(readFileSync(`${tgz}.deploy.json`, "utf8")).readyAt).toBe(123);
   expect(JSON.parse(readFileSync(`${copy}.deploy.json`, "utf8")).readyAt).toBe(123);
   expect(readFileSync(copy).equals(readFileSync(tgz))).toBe(true);
@@ -144,25 +145,25 @@ it("reuses first readiness across archive copies before approval", async () => {
 
 it("keeps a sealed sidecar immutable across repeated packaging", async () => {
   const { root, tgz } = fixture();
-  await sealVerifiedPackage(tgz, root, 123);
+  await sealAssumingVerifiedPackage(tgz, root, 123);
   const path = `${tgz}.deploy.json`, original = readFileSync(path);
-  await sealVerifiedPackage(tgz, root, 456);
+  await sealAssumingVerifiedPackage(tgz, root, 456);
   expect(readFileSync(path).equals(original)).toBe(true);
   const changed = JSON.parse(original.toString("utf8")); changed.readyAt = 456;
   writeFileSync(path, JSON.stringify(changed));
-  await expect(sealVerifiedPackage(tgz, root, 789)).rejects.toThrow("package-conflict");
+  await expect(sealAssumingVerifiedPackage(tgz, root, 789)).rejects.toThrow("package-conflict");
   expect(JSON.parse(readFileSync(path, "utf8")).readyAt).toBe(456);
 });
 
 it("rejects a package with a different shrinkwrap from the pinned input", async () => {
   const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
-  await expect(sealVerifiedPackage(tgz, root, 123, { lockSha256: "b".repeat(64) })).rejects.toThrow("lock-mismatch");
+  await expect(sealAssumingVerifiedPackage(tgz, root, 123, { lockSha256: "b".repeat(64) })).rejects.toThrow("lock-mismatch");
   expect(() => readFileSync(join(root, "roam", "deploy", "releases", `${archiveSha}.json`))).toThrow();
 });
 
 it("does not record readiness for a rejected package", async () => {
   const { root, tgz } = fixture({ dirty: true }), archiveSha = digest(readFileSync(tgz));
-  await expect(sealVerifiedPackage(tgz, root, 123)).rejects.toThrow("release-build-identity-unavailable");
+  await expect(sealAssumingVerifiedPackage(tgz, root, 123)).rejects.toThrow("release-build-identity-unavailable");
   expect(() => readFileSync(join(root, "roam", "deploy", "releases", `${archiveSha}.json`))).toThrow();
 });
 
@@ -171,7 +172,7 @@ it("reuses a valid first-readiness record with different JSON formatting", async
   const directory = join(root, "roam", "deploy", "releases"); mkdirSync(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, `${archiveSha}.json`), record = JSON.stringify({ readyAt: 123, archiveSha256: archiveSha, version: 1 }, null, 2);
   writeFileSync(path, record, { mode: 0o600 });
-  await sealVerifiedPackage(tgz, root, 456);
+  await sealAssumingVerifiedPackage(tgz, root, 456);
   expect(JSON.parse(readFileSync(`${tgz}.deploy.json`, "utf8")).readyAt).toBe(123);
   expect(readFileSync(path, "utf8")).toBe(record);
 });
@@ -184,20 +185,20 @@ it("refuses an invalid or mismatched first-readiness record", async () => {
     `{"version":1,"archiveSha256":"${archiveSha}","readyAt":123,"readyAt":456}`,
     `{"version":1,"archiveSha256":"${archiveSha}","readyAt":9007199254740991.1}`]) {
     writeFileSync(path, record, { mode: 0o600 });
-    await expect(sealVerifiedPackage(tgz, root, 456)).rejects.toThrow("readiness-invalid");
+    await expect(sealAssumingVerifiedPackage(tgz, root, 456)).rejects.toThrow("readiness-invalid");
     expect(readFileSync(path, "utf8")).toBe(record);
   }
 });
 
 it("rejects first-readiness records that are exposed or multiply linked", async () => {
   const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
-  await sealVerifiedPackage(tgz, root, 123);
+  await sealAssumingVerifiedPackage(tgz, root, 123);
   const record = join(root, "roam", "deploy", "releases", `${archiveSha}.json`);
   const copy = join(root, "copy.tgz"); copyFileSync(tgz, copy); chmodSync(copy, 0o600);
   chmodSync(record, 0o644);
-  await expect(sealVerifiedPackage(copy, root, 456)).rejects.toThrow("unsafe-input");
+  await expect(sealAssumingVerifiedPackage(copy, root, 456)).rejects.toThrow("unsafe-input");
   chmodSync(record, 0o600); linkSync(record, join(root, "linked.json"));
-  await expect(sealVerifiedPackage(copy, root, 456)).rejects.toThrow("unsafe-input");
+  await expect(sealAssumingVerifiedPackage(copy, root, 456)).rejects.toThrow("unsafe-input");
 });
 
 it("refuses an approved archive with no first-readiness record", async () => {
@@ -209,7 +210,7 @@ it("refuses an approved archive with no first-readiness record", async () => {
 
 it("rejects a later handoff before the first approved read", async () => {
   const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
-  await sealVerifiedPackage(tgz, root, 123);
+  await sealAssumingVerifiedPackage(tgz, root, 123);
   const path = `${tgz}.deploy.json`, manifest = JSON.parse(readFileSync(path, "utf8"));
   manifest.readyAt = 456; writeFileSync(path, JSON.stringify(manifest));
   approve(root, tgz, archiveSha);
@@ -349,4 +350,87 @@ it("records the source schema and distinguishes builds of the same commit", asyn
   expect(two.schema).toBe(SCHEMA_VERSION);
   expect(one.build).not.toBe(two.build);
   expect(one.build).toContain("v1.2.3");
+});
+
+it("approved sidecar with a different pi is refused", async () => {
+  const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
+  await writeDeployManifest(tgz, 123);
+  const path = `${tgz}.deploy.json`, manifest = JSON.parse(readFileSync(path, "utf8"));
+  for (const change of [{ pi: "9.9.9" }, { build: `${manifest.build}-other` }, { lockSha256: "f".repeat(64) }]) {
+    writeFileSync(path, JSON.stringify({ ...manifest, ...change }));
+    approve(root, tgz, archiveSha);
+    expect(await attempt(tgz, root)).toBe("manifest-mismatch");
+  }
+});
+it("an existing different cached archive conflicts", async () => {
+  const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
+  await writeDeployManifest(tgz, 123); approve(root, tgz, archiveSha);
+  const directory = join(root, "roam", "deploy", "releases", archiveSha);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  writeFileSync(join(directory, "package.tgz"), "other bytes", { mode: 0o600 });
+  expect(await attempt(tgz, root)).toBe("archive-conflict");
+});
+it("writeDeployManifest never rewrites an existing sidecar", async () => {
+  const { tgz } = fixture();
+  await writeDeployManifest(tgz, 123);
+  const before = readFileSync(`${tgz}.deploy.json`);
+  await expect(writeDeployManifest(tgz, 456)).rejects.toThrow();
+  expect(readFileSync(`${tgz}.deploy.json`).equals(before)).toBe(true);
+});
+it("oversized approval is refused", async () => {
+  const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
+  await writeDeployManifest(tgz, 123); approve(root, tgz, archiveSha);
+  const path = join(root, "roam", "deploy", "approvals", `${archiveSha}.json`);
+  const a = JSON.parse(readFileSync(path, "utf8")); a.controller = "x".repeat(200); writeFileSync(path, JSON.stringify(a) + " ".repeat(1024 * 1024));
+  expect(await attempt(tgz, root)).toBe("unsafe-input");
+});
+it("approval naming another archive is refused", async () => {
+  const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
+  await writeDeployManifest(tgz, 123); approve(root, tgz, archiveSha);
+  const path = join(root, "roam", "deploy", "approvals", `${archiveSha}.json`);
+  const a = JSON.parse(readFileSync(path, "utf8")); a.archiveSha256 = "c".repeat(64); writeFileSync(path, JSON.stringify(a));
+  await expect(readApproval(root, archiveSha)).rejects.toThrow("approval-invalid");
+});
+it("symlink tar entry is refused", async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "probe-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const { tgz } = fixture();
+  const src = join(root, "s"); mkdirSync(join(src, "package"), { recursive: true });
+  spawnSync("tar", ["-xzf", tgz, "-C", src]);
+  symlinkSync("/etc/passwd", join(src, "package", "evil"));
+  const out = join(root, "out.tgz");
+  const r = spawnSync("tar", ["--format", "ustar", "-czf", out, "-C", src, "package"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  expect(r.status).toBe(0); chmodSync(out, 0o600);
+  await expect(writeDeployManifest(out, 1)).rejects.toThrow("invalid-archive");
+});
+it("readRelease surfaces missing sidecar reason", async () => {
+  const { root, tgz } = fixture();
+  expect(await attempt(tgz, root)).toBe("manifest-missing");
+});
+
+it("rejects an unsupported approval version", async () => {
+  const { root, tgz } = fixture(), archiveSha = digest(readFileSync(tgz));
+  await writeDeployManifest(tgz, 123); approve(root, tgz, archiveSha);
+  const path = join(root, "roam", "deploy", "approvals", `${archiveSha}.json`);
+  const approval = JSON.parse(readFileSync(path, "utf8")); approval.version = 2;
+  writeFileSync(path, JSON.stringify(approval));
+  await expect(readApproval(root, archiveSha)).rejects.toThrow("approval-invalid");
+});
+
+it("rejects an archive without an embedded Pi pin", async () => {
+  const { tgz } = fixture({ pi: 'const pin = "missing";\n' });
+  await expect(writeDeployManifest(tgz, 123)).rejects.toThrow("release-pi-unavailable");
+});
+
+it("ignores non-UTF-8 padding after a tar header name", async () => {
+  const { tgz } = fixture();
+  const tar = gunzipSync(readFileSync(tgz));
+  const end = tar.indexOf(0, 0);
+  expect(end).toBeLessThan(98);
+  tar[end + 1] = 0xff;
+  tar.fill(0x20, 148, 156);
+  const checksum = tar.subarray(0, 512).reduce((sum, byte) => sum + byte, 0);
+  tar.write(checksum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
+  writeFileSync(tgz, gzipSync(tar));
+  await expect(writeDeployManifest(tgz, 123)).resolves.toBeUndefined();
 });

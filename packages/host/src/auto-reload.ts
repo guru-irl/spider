@@ -169,7 +169,10 @@ type BashReloadHandoff = {
   sessionId: string; pending: PendingBash[]; movePending: PendingBash[]; consumed: Set<string>; moveConsumed: Set<string>;
 };
 const bashHandoffKey = Symbol.for("spider.auto-reload.bash-handoff.v1");
+// Presence shares the move fence's exact transcript matching, without the reload timeout.
+const bashProbeKey = Symbol.for("spider.herdr.bash-probe.v1");
 const reloadHost = globalThis as typeof globalThis & {
+  [bashProbeKey]?: WeakMap<ExtensionContext["sessionManager"], (ctx: ExtensionContext) => boolean>;
   [bashHandoffKey]?: WeakMap<ExtensionContext["sessionManager"], BashReloadHandoff>;
 };
 
@@ -470,6 +473,7 @@ export function registerAutoReload(
     // Only a matching result clears the move fence. Automatic reload also has an age limit.
     const pending = { command: event.command, excluded: event.excludeFromContext, baseline, startedAt: Date.now() };
     pendingBash.push(pending); movePendingBash.push(pending);
+    (reloadHost[bashProbeKey] ??= new WeakMap()).set(manager, bashMayRun);
   });
   pi.on("turn_end", activity);
   pi.on("agent_start", activity);
@@ -488,6 +492,7 @@ export function registerAutoReload(
       reloadHost[bashHandoffKey].delete(manager);
       if (handoff?.sessionId === manager.getSessionId()) {
         pendingBash = handoff.pending; movePendingBash = handoff.movePending;
+        (reloadHost[bashProbeKey] ??= new WeakMap()).set(manager, bashMayRun);
         for (const id of handoff.consumed) consumedBashResults.add(id);
         for (const id of handoff.moveConsumed) consumedMoveBashResults.add(id);
       }
@@ -540,6 +545,7 @@ export function registerAutoReload(
   });
   pi.on("session_shutdown", (event, ctx) => {
     try {
+      if (ctx?.sessionManager) reloadHost[bashProbeKey]?.delete(ctx.sessionManager);
       if (event?.reason !== "reload" || !movePendingBash.length || !ctx?.sessionManager) return;
       // Pi keeps the manager (and any running shell) when replacing the extension runner.
       const manager = ctx.sessionManager;

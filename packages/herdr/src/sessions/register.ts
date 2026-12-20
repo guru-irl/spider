@@ -15,8 +15,12 @@ import type { LaunchModel, RecordedLaunch } from './launch-environment.js';
 const LAUNCH_MODELS = Symbol.for('spider.herdr.launch-models.v1');
 const registrationGlobal = globalThis as typeof globalThis & { [LAUNCH_MODELS]?: Map<string, LaunchModel> };
 const launchModels = registrationGlobal[LAUNCH_MODELS] ??= new Map<string, LaunchModel>();
+const BASH_PROBE = Symbol.for('spider.herdr.bash-probe.v1');
 const TURN_SEQUENCES = Symbol.for('spider.herdr.turn-sequences.v1');
-const turnGlobal = globalThis as typeof globalThis & { [TURN_SEQUENCES]?: Map<string, number> };
+const turnGlobal = globalThis as typeof globalThis & {
+  [TURN_SEQUENCES]?: Map<string, number>;
+  [BASH_PROBE]?: WeakMap<ExtensionContext['sessionManager'], (ctx: ExtensionContext) => boolean>;
+};
 const turnSequences = turnGlobal[TURN_SEQUENCES] ??= new Map<string, number>();
 export interface SessionRegistrationPorts extends ProcessInventoryPorts {
   currentSession(ctx: ExtensionContext): ProcessPresence; owner(): Owner | null;
@@ -42,7 +46,12 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
   let recorded: { terminal: TerminalIdentity; activityId: string } | undefined;
   let turn: PresenceMetadata['turn'];
   let context: ExtensionContext | undefined;
-  let renewing = false;
+  let renewing = false, agentActive = false, bashPending = false;
+  const settled = (ctx: ExtensionContext) => !agentActive && ctx.isIdle() && !ctx.hasPendingMessages();
+  function bashRunning(ctx: ExtensionContext): boolean {
+    const probe = turnGlobal[BASH_PROBE]?.get(ctx.sessionManager);
+    return probe ? probe(ctx) : bashPending;
+  }
   const turnKey = JSON.stringify([ports.processIdentity.pid, ports.processIdentity.startIdentity]);
   function updateTurn(active: boolean): void {
     const seq = (turnSequences.get(turnKey) ?? 0) + 1;
@@ -117,7 +126,15 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
   const renewalTimer = setInterval(() => {
     try {
       const ctx = context, current = turn;
-      if (disposed || stopping || renewing || !ctx || !current || current.active) return;
+      if (disposed || stopping || !ctx || !current) return;
+      // Pi appends bash results without emitting agent_settled. Never infer completion from isIdle alone.
+      if (bashPending && settled(ctx) && !bashRunning(ctx)) {
+        bashPending = false;
+        updateTurn(false);
+        void startActivation(ctx, false, false, true).catch(() => {});
+        return;
+      }
+      if (renewing || current.active) return;
       const pause = readPause(dirname(ports.leases.root));
       if (!pause || 'closed' in pause || !ctx.isIdle() || ctx.hasPendingMessages()) return;
       const canPublish = () => {
@@ -133,11 +150,26 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
   }, 2000);
   renewalTimer.unref?.();
   const unsubscribe = [
-    pi.on('session_start', async (event, ctx) => { updateTurn(false); await startActivation(ctx, true, event.reason === 'startup'); }),
+    pi.on('session_start', async (event, ctx) => {
+      agentActive = false;
+      bashPending = event.reason === 'reload' && bashRunning(ctx);
+      updateTurn(bashPending);
+      await startActivation(ctx, true, event.reason === 'startup');
+    }),
+    pi.on('user_bash', async (_event, ctx) => {
+      bashPending = true;
+      updateTurn(true);
+      await startActivation(ctx, false, false, true);
+    }),
     // Input can be handled by a later extension. The first accepted-input signal is before_agent_start.
-    pi.on('before_agent_start', async (_event, ctx) => { updateTurn(true); await startActivation(ctx, false, false, true); }),
-    pi.on('agent_start', async (_event, ctx) => { updateTurn(true); await startActivation(ctx, false, false, true); }),
-    pi.on('agent_settled', async (_event, ctx) => { updateTurn(!(ctx.isIdle() && !ctx.hasPendingMessages())); await startActivation(ctx, false, false, true); }),
+    pi.on('before_agent_start', async (_event, ctx) => { agentActive = true; updateTurn(true); await startActivation(ctx, false, false, true); }),
+    pi.on('agent_start', async (_event, ctx) => { agentActive = true; updateTurn(true); await startActivation(ctx, false, false, true); }),
+    pi.on('agent_settled', async (_event, ctx) => {
+      agentActive = false;
+      if (bashPending && settled(ctx)) bashPending = bashRunning(ctx);
+      updateTurn(bashPending || !settled(ctx));
+      await startActivation(ctx, false, false, true);
+    }),
     pi.on('session_info_changed', async (_event, ctx) => startActivation(ctx, false)),
     pi.on('model_select', async (_event, ctx) => startActivation(ctx, false, false, true)),
     pi.on('thinking_level_select', async (_event, ctx) => startActivation(ctx, false, false, true)),

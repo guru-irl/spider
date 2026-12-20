@@ -10,6 +10,8 @@ import { createTerminalRegistry, hash, writePrivateJson } from '../sessions/regi
 import { createSessionLeases } from '../sessions/lease.js';
 import { registerHerdrSessions } from '../sessions/register.js';
 import { loadedBuildPresence } from '../../../host/src/roam/build-presence.js';
+import { createHostSessionFixture } from '../../../host/src/__tests__/fixtures/pi-events.js';
+import { registerAutoReload } from '../../../host/src/auto-reload.js';
 import { LOADED_BUILD } from '../../../host/src/build-id.js';
 
 it('publishes the loaded build and deploy protocol', async () => {
@@ -138,6 +140,94 @@ it('publishes sequenced turn activity until Pi settles without pending work', as
   const settled = (await store.list())[0].turn!;
   expect(settled.active).toBe(false);
   expect(settled.seq).toBeGreaterThan(started.seq);
+});
+
+async function turnFixture() {
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-activity-'));
+  onTestFinished(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); });
+  await mkdir(join(root, 'roam'), { mode: 0o700 });
+  await writeFile(join(root, 'roam', 'config.json'), '{}', { mode: 0o600 });
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  const host = createHostSessionFixture({ cwd: root, sessionId: 'session', hasUI: false });
+  const pi = Object.assign(host.pi, { getThinkingLevel: () => 'high' }) as unknown as ExtensionAPI;
+  let pending = false;
+  const ctx = Object.assign(host.ctx, { hasPendingMessages: () => pending });
+  const emit = async (name: string, event: object = {}) => {
+    for (const handler of host.hooks.get(name) ?? []) await handler(event, ctx);
+  };
+  registerAutoReload(pi, { identity: LOADED_BUILD, url: import.meta.url }, () => false, () => true, () => false);
+  const herdr = join(root, 'herdr'), identity = { pid: 310, startIdentity: 'birth' };
+  const published: NonNullable<PresenceMetadata['turn']>[] = [];
+  let beforePublish: (() => void) | undefined;
+  const registration = registerHerdrSessions(pi, {
+    registry: createTerminalRegistry(herdr), leases: createSessionLeases(herdr), processIdentity: identity,
+    processes: async () => [], probe: async () => ({ kind: 'absent' }), owner: () => null, coreStartedAt: () => 1,
+    currentSession: () => ({ ...identity, sessionFile: null, sessionName: null, kind: 'top-level', hcAddress: null }),
+    launchEnvironment: { agentDirectory: root, extensionArguments: [] },
+    presence: { ...createProcessPresence(herdr), async record({ turn }, canPublish) {
+      if (canPublish) beforePublish?.();
+      if (turn && (!canPublish || canPublish())) published.push(turn);
+    } },
+  });
+  onTestFinished(async () => { await emit('session_shutdown', { reason: 'quit' }); await registration.dispose(); });
+  await emit('session_start', { reason: 'startup' });
+  return { ctx, emit, published, latest: () => published.at(-1)!, setPending(value: boolean) { pending = value; },
+    pause: () => beginPause(root, '00000000-0000-4000-8000-000000000001'),
+    onRenewal(fn: () => void) { beforePublish = fn; }, tick: () => vi.advanceTimersByTimeAsync(2000) };
+}
+
+it.each(['sequence', 'idle', 'pending'])('rejects an in-flight renewal after a change to %s', async change => {
+  const f = await turnFixture();
+  await f.pause();
+  let entered = false, settled: Promise<void> | undefined;
+  f.onRenewal(() => {
+    entered = true;
+    if (change === 'sequence') settled = f.emit('agent_settled');
+    if (change === 'idle') f.ctx.isIdle = () => false;
+    if (change === 'pending') f.setPending(true);
+  });
+  await f.tick();
+  await settled;
+  expect(entered).toBe(true);
+  expect(f.published.filter(turn => turn.renewedAt)).toEqual([]);
+});
+
+it('keeps user bash busy until its new matching result and idle context', async () => {
+  const f = await turnFixture();
+  const entries = f.ctx.sessionManager.getEntries();
+  const result = (id: string, excludeFromContext: boolean) => entries.push({ id, type: 'message',
+    message: { role: 'bashExecution', command: 'pwd', excludeFromContext } });
+  result('old', true);
+  await f.emit('user_bash', { command: 'pwd', excludeFromContext: true });
+  const busy = f.latest();
+  expect(busy.active).toBe(true);
+  await f.pause();
+  result('different', false);
+  await f.emit('agent_settled');
+  await f.tick();
+  expect(f.latest()).toMatchObject({ active: true, renewedAt: 0 });
+  f.setPending(true);
+  result('matching', true);
+  await f.tick();
+  expect(f.latest().active).toBe(true);
+  f.setPending(false);
+  await f.tick();
+  expect(f.latest()).toMatchObject({ active: false, renewedAt: 0 });
+  expect(f.latest().seq).toBeGreaterThan(busy.seq);
+  await f.tick();
+  expect(f.latest().renewedAt).toBeGreaterThan(0);
+});
+
+it('does not settle a concurrent agent when user bash finishes', async () => {
+  const f = await turnFixture();
+  await f.emit('agent_start');
+  await f.emit('user_bash', { command: 'pwd', excludeFromContext: false });
+  f.ctx.sessionManager.getEntries().push({ id: 'new', type: 'message', message: { role: 'bashExecution', command: 'pwd' } });
+  await f.tick();
+  expect(f.latest().active).toBe(true);
+  await f.emit('agent_settled');
+  expect(f.latest().active).toBe(false);
 });
 
 it('does not renew the idle proof when publishing busy fails', async () => {

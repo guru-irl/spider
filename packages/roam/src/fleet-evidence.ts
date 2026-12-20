@@ -6,7 +6,6 @@ import { strictFleetJson, validJob, type Observation } from "./fleet-observe.js"
 import type { Job } from "./maintenance-jobs.js";
 
 export type Receipt = import("./fleet-record.js").Effect & { version: 1; run: string; revision: number; at: number; digest: string; owner: import("./fleet-record.js").Owner | null; reference: string; exit: number };
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const machine = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const sha = /^[0-9a-f]{64}$/;
 
@@ -29,7 +28,7 @@ function readReceipt(root: string, name: string): unknown {
 
 export function verifyReceipt(run: FleetRun, input: unknown, observed: Observation | null, snapshot?: readonly Job[]): FleetEvent {
   const selection = input as { target?: string; action?: string; reference?: string | null } | null;
-  if (!selection || typeof selection.target !== "string" || !machine.test(selection.target) || typeof selection.action !== "string" || !uuid.test(selection.action)) throw Error("receipt-invalid");
+  if (!selection || typeof selection.target !== "string" || !machine.test(selection.target) || typeof selection.action !== "string" || !sha.test(selection.action)) throw Error("receipt-invalid");
   const entries = run.targets.flatMap(t => t.history).filter(e => e.intent.target === selection.target && e.intent.action === selection.action && (e.result === null || e.result.kind === "observe"));
   if (entries.length !== 1) throw Error("receipt-invalid");
   const entry = entries[0];
@@ -49,7 +48,8 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
     const home = run.spec.homes.find(h => h.machine === entry.intent.target && h.sessionId === entry.intent.session);
     if (!home || !sameOwner(receipt.owner, home.owner)) return event("hold", "receipt-invalid");
   }
-  if (receipt.exit !== 0) return event("failed", "explicit-failure");
+  if (receipt.exit === 10) return event("failed", "explicit-failure");
+  if (receipt.exit !== 0) return event("observe", "unknown-effect");
   if (!observed) return event("observe", "observation-missing");
   if (observed.target !== selection.target || observed.action !== selection.action || !Number.isSafeInteger(observed.at) || observed.at < entry.intentAt || receipt.digest !== observed.digest || !run.spec.machines.includes(entry.intent.target)) return event("hold", "evidence-conflict");
   const facts = observed.facts as Facts;

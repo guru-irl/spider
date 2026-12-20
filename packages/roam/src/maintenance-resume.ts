@@ -1,11 +1,11 @@
+import type { Check, Job } from "./maintenance-jobs";
+export type { Check, Job } from "./maintenance-jobs";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { writePrivateJson, withProcessLock } from "@spider/herdr/sessions/registry";
 import type { MaintenanceRecord, SavedPause } from "./maintenance-cli";
-import type { Job } from "./maintenance-jobs";
 import { isMachineId } from "./machine-id";
-export type Check = { ok: true } | { ok: false; reason: string };
 export type ResumeRecord = MaintenanceRecord & { publication: "success" | "abort-before-publication" | "failed" | "unknown";
   claimSha256: string; readbackSha256: string; originalSha256: string; pauseSha256: string };
 type IO = { out(text: string): void; err(text: string): void };

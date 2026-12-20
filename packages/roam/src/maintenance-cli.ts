@@ -1,3 +1,5 @@
+import type { Check, Job } from "./maintenance-jobs";
+export type { Check, Job } from "./maintenance-jobs";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -7,9 +9,6 @@ import { beginPause, readPause } from "./maintenance";
 import { isMachineId } from "./machine-id";
 import { readPrivateProvisionJson } from "./provision-input";
 
-export type Check = { ok: true } | { ok: false; reason: string };
-export type Job = { mode: "hub" | "hub-v0" | "supervisor" | "supervisor-v0"; label: string; definitionSha256: string; node: string; path: string } &
-  ({ active: true; pid: number; birth: string } | { active: false; pid: null; birth: null });
 export type MaintenanceRecord = { version: 1; run: string; machine: string; releaseSha256: string; rosterSha256: string; observedAt: number; expiresAt: number; action: string; preflight: string; authoritySha256: string; loadersSha256: string; inhibitionSha256: string };
 export type SavedPause = { record: MaintenanceRecord; jobs: readonly Job[]; phase: "fenced" | "drained" | "resuming" | "restored" };
 type IO = { out(text: string): void; err(text: string): void };

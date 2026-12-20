@@ -1,3 +1,4 @@
+import { actionId } from "../deploy-wire";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import { openRun, transition, type FleetSpec } from "../fleet-record";
 import { verifyReceipt } from "../fleet-evidence";
 
 const run = "11111111-1111-4111-8111-111111111111";
-const action = "22222222-2222-4222-8222-222222222222";
+const action = "2".repeat(64);
 const target = "33333333-3333-4333-8333-333333333333";
 const other = "44444444-4444-4444-8444-444444444444";
 const digest = "a".repeat(64);
@@ -18,7 +19,7 @@ const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).dige
 function fixture() {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "fleet-observe-")); roots.push(root);
   mkdirSync(join(root, "observations"), { mode: 0o700 }); mkdirSync(join(root, "inbox"), { mode: 0o700 });
-  const spec = JSON.stringify({ version: 1, run, machines: [target], releaseSha256: digest });
+  const spec = JSON.stringify({ version: 2, run, machines: [target], releaseSha256: digest });
   const facts = { run, step: "install", revision: 1, releaseSha256: digest };
   const pin = { version: 1, run, action, target, job: "job-1", intentAt: 1 };
   let serial = 0;
@@ -126,8 +127,9 @@ describe("independent observation", () => {
 it("binds a real record, observer and receipt to the sealed spec", async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "fleet-binding-")); roots.push(root);
   const now = Date.now();
-  const spec: FleetSpec = { version: 1, run, readyAt: now - 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "build", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
+  const spec: FleetSpec = { version: 2, hub: target, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run, readyAt: now - 1000, releaseSha256: digest, schema: 1, runtime: "node", build: "build", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } };
   let state = await openRun(root, spec);
+  const action = actionId(run, target, "preflight", state.specSha256, 0);
   state = await transition(root, state.revision, { kind: "intent", target, action, step: "preflight" });
   const entry = state.targets[0].history[0];
   mkdirSync(join(root, "observations"), { mode: 0o700 }); mkdirSync(join(root, "inbox"), { mode: 0o700 });

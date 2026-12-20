@@ -1,3 +1,5 @@
+import type { Check } from "./maintenance-jobs";
+export type { Check } from "./maintenance-jobs";
 import { constants } from "node:fs";
 import { link, lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -6,7 +8,6 @@ import { isMachineId } from "./machine-id";
 import type { FleetRun, FleetEvent, Reason, Home } from "./fleet-record";
 import type { Action } from "./fleet-order";
 import type { Observation, ManagedReadback } from "./fleet-observe";
-type Check = { ok: true } | { ok: false; reason: string };
 export type Preconditions = {
   census: { at: number; homes: readonly Home[] };
   reservation: Check; authority: Check; compatibility: Check;

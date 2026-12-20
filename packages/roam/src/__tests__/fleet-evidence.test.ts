@@ -6,7 +6,7 @@ import { expect, onTestFinished, test } from "vitest";
 import { verifyReceipt } from "../fleet-evidence.js";
 
 const target = "11111111-1111-4111-8111-111111111111";
-const action = "22222222-2222-4222-8222-222222222222";
+const action = "2".repeat(64);
 const runId = "33333333-3333-4333-8333-333333333333";
 const digest = "a".repeat(64);
 const other = "b".repeat(64);
@@ -24,7 +24,7 @@ function fixture(step = "install") {
   mkdirSync(join(directory, "inbox"), { mode: 0o700 });
   const now = Date.now();
   const intent = { target, action, step };
-  const run: any = { directory, specSha256: other, spec: { version: 1, run: runId, readyAt: now - 2000, releaseSha256: digest, schema: 1, runtime: "node", build: "new", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } }, revision: 1, deadline: now + 598000, lastAt: now, targets: [{ target, history: [{ intent, intentAt: now - 1000, revision: 1, result: null }], next: "observe" }], next: ["observe"] };
+  const run: any = { directory, specSha256: other, spec: { version: 2, hub: target, archiveSha256: digest, runtimeSha256: digest, rosterSha256: digest, drainBudgetMs: 120000, run: runId, readyAt: now - 2000, releaseSha256: digest, schema: 1, runtime: "node", build: "new", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } }, revision: 1, deadline: now + 598000, lastAt: now, targets: [{ target, history: [{ intent, intentAt: now - 1000, revision: 1, result: null }], next: "observe" }], next: ["observe"] };
   const reference = `${target}.${action}.json`;
   const input = { target, action, reference };
   const receipt: any = { version: 1, run: runId, ...intent, revision: 1, at: now - 100, digest, owner: null, reference, exit: 0 };
@@ -63,7 +63,7 @@ test("does not promote missing replies, observations or failed installs", () => 
   const f = fixture();
   expect(verifyReceipt(f.run, { ...f.input, reference: null }, f.observed)).toMatchObject({ kind: "observe", reason: "missing-reply" });
   expect(verifyReceipt(f.run, f.input, null)).toMatchObject({ kind: "observe", reason: "observation-missing" });
-  f.receipt.exit = 1; f.write();
+  f.receipt.exit = 10; f.write();
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "failed", reason: "explicit-failure" });
 });
 
@@ -196,7 +196,7 @@ test("adoption accepts a new owner for a previously absent home", () => {
 });
 
 test("a nonzero receipt from the wrong owner is not a bound failure", () => {
-  const f = fixture("install"); f.receipt.owner = { pid: 7, birth: "unbound" }; f.receipt.exit = 1; f.write();
+  const f = fixture("install"); f.receipt.owner = { pid: 7, birth: "unbound" }; f.receipt.exit = 10; f.write();
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
 });
 
@@ -237,4 +237,9 @@ test("rejects duplicate receipt keys, a BOM and malformed UTF-8", () => {
     writeFileSync(file, bytes);
     expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
   }
+});
+
+test("an indeterminate worker exit cannot prove a failure", () => {
+  const f = fixture(); f.receipt.exit = 11; f.write();
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({kind:"observe",reason:"unknown-effect"});
 });

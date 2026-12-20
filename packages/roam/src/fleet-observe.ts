@@ -1,3 +1,4 @@
+import { strictFleetJson, isPhase } from "./deploy-wire";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -16,42 +17,7 @@ const obj = (x: unknown): x is Record<string, unknown> => x !== null && typeof x
 const shape = (x: unknown, required: string[], optional: string[] = []): x is Record<string, unknown> =>
   obj(x) && required.every(k => Object.hasOwn(x, k)) && Object.keys(x).every(k => required.includes(k) || optional.includes(k));
 /** Parse bounded JSON without losing duplicate object members or invalid UTF-8. */
-export function strictFleetJson(bytes: Buffer): unknown {
-  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) throw new SyntaxError("BOM");
-  const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  const result: unknown = JSON.parse(source);
-  let i = 0;
-  const space = () => { while (i < source.length && /[\t\n\r ]/.test(source[i])) i++; };
-  const string = (): string => {
-    const start = i++;
-    while (i < source.length) {
-      if (source[i] === "\\") { i += 2; continue; }
-      if (source[i++] === '"') return JSON.parse(source.slice(start, i)) as string;
-    }
-    throw new SyntaxError("string");
-  };
-  const value = (): void => {
-    space();
-    if (source[i] === '"') { string(); return; }
-    if (source[i] === "{") {
-      i++; space(); const keys = new Set<string>();
-      if (source[i] === "}") { i++; return; }
-      while (true) {
-        space(); const key = string();
-        if (keys.has(key)) throw new SyntaxError("duplicate key");
-        keys.add(key); space(); i++; value(); space();
-        if (source[i++] === "}") return;
-      }
-    }
-    if (source[i] === "[") {
-      i++; space(); if (source[i] === "]") { i++; return; }
-      while (true) { value(); space(); if (source[i++] === "]") return; }
-    }
-    while (i < source.length && !/[\t\n\r ,\]}]/.test(source[i])) i++;
-  };
-  value();
-  return result;
-}
+export { strictFleetJson } from "./deploy-wire";
 function parse(bytes: Buffer): unknown {
   try { return strictFleetJson(bytes); }
   catch { return fail("evidence-conflict"); }
@@ -85,12 +51,12 @@ function reason(error: unknown): never {
 export function managedReadback(directoryPath: string): ManagedReadback {
   return { async read(target, id, intentAt) {
     try {
-      if (!isAbsolute(directoryPath) || resolve(directoryPath) !== directoryPath || !isMachineId(target) || !uuid(id) || !integer(intentAt)) fail("evidence-conflict");
+      if (!isAbsolute(directoryPath) || resolve(directoryPath) !== directoryPath || !isMachineId(target) || !digest(id) || !integer(intentAt)) fail("evidence-conflict");
       const observations = join(directoryPath, "observations");
       directory(directoryPath); directory(observations);
       const specBytes = readFile(join(directoryPath, "spec.json"), 1024 * 1024).bytes;
       const spec = parse(specBytes);
-      if (!obj(spec) || spec.version !== 1 || !uuid(spec.run) || !digest(spec.releaseSha256) ||
+      if (!obj(spec) || spec.version !== 2 || !uuid(spec.run) || !digest(spec.releaseSha256) ||
           !Array.isArray(spec.machines) || !spec.machines.every(isMachineId) ||
           new Set(spec.machines).size !== spec.machines.length || !spec.machines.includes(target)) fail("evidence-conflict");
       const pin = parse(readFile(join(observations, `${id}.pin.json`), 16384).bytes);
@@ -105,12 +71,11 @@ export function managedReadback(directoryPath: string): ManagedReadback {
     } catch (error) { return reason(error); }
   } };
 }
-const steps = ["preflight", "backup", "delivery", "pause", "stop", "install", "verify", "resume", "adoption"];
 const fields = ["releaseSha256", "settingsSha256", "filesSha256", "shimSha256", "pointerSha256", "launchSha256"];
 function validOwner(x: unknown): boolean { return x === null || (shape(x, ["pid", "birth"]) && integer(x.pid) && x.pid > 0 && text(x.birth)); }
 function validHome(x: unknown, machines: readonly MachineId[]): boolean {
   return shape(x, ["sessionId", "machine", "epoch", "owner", "role", "build"]) && text(x.sessionId) &&
-    typeof x.machine === "string" && machines.includes(x.machine) && integer(x.epoch) && validOwner(x.owner) &&
+    typeof x.machine === "string" && machines.includes(x.machine) && (x.epoch === null || integer(x.epoch)) && validOwner(x.owner) &&
     ["ordinary", "router", "controller"].includes(x.role as string) && (x.build === null || text(x.build));
 }
 export function validJob(x: unknown): x is import("./maintenance-jobs").Job {
@@ -121,7 +86,7 @@ export function validJob(x: unknown): x is import("./maintenance-jobs").Job {
 }
 function facts(input: unknown, spec: {sha256: string; roster: readonly MachineId[]}): Record<string, unknown> {
   if (!shape(input, ["run", "step", "revision"], [...fields, "native", "health", "censusAt", "homes", "jobs", "retain"]) ||
-      !uuid(input.run) || !steps.includes(input.step as string) || !integer(input.revision)) fail("evidence-conflict");
+      !uuid(input.run) || !isPhase(input.step) || !integer(input.revision)) fail("evidence-conflict");
   for (const field of fields) if (Object.hasOwn(input, field) && !digest(input[field])) fail("evidence-conflict");
   if (Object.hasOwn(input, "native") && (!shape(input.native, ["ok", "launchSha256"]) || typeof input.native.ok !== "boolean" || !digest(input.native.launchSha256))) fail("evidence-conflict");
   if (Object.hasOwn(input, "health") && (!shape(input.health, ["doctor", "sync", "status"]) ||
@@ -137,7 +102,7 @@ function canonical(value: unknown): string {
 }
 export async function observeAction(target: MachineId, action: string, intentAt: number, source: ManagedReadback): Promise<Observation> {
   try {
-    if (!isMachineId(target) || !uuid(action) || !integer(intentAt)) fail("evidence-conflict");
+    if (!isMachineId(target) || !digest(action) || !integer(intentAt)) fail("evidence-conflict");
     const result = await source.read(target, action, intentAt);
     const spec = result.spec;
     if (!spec || !digest(spec.sha256) || !digest(spec.releaseSha256) || !Array.isArray(spec.roster) ||

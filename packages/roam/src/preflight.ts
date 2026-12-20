@@ -1,3 +1,5 @@
+import type { Job } from "./maintenance-jobs";
+export type { Job } from "./maintenance-jobs";
 import { createHash, randomUUID } from "node:crypto";
 import { linkSync, lstatSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -10,8 +12,6 @@ import type { LaunchCheck, LaunchInput } from "./preflight-launch";
 import type { ProbeFileRoute, ProbeSlot, TransferProbeResult } from "./preflight-transfer";
 import { readPrivateProvisionJson } from "./provision-input";
 
-export type Job = { mode: "hub" | "hub-v0" | "supervisor" | "supervisor-v0"; label: string; definitionSha256: string; node: string; path: string } &
-  ({ active: true; pid: number; birth: string } | { active: false; pid: null; birth: null });
 export type Binding = { version: 1; run: string; machine: MachineId; releaseSha256: string; rosterSha256: string; observedAt: number; expiresAt: number };
 export type PreflightProof = Binding & { mode: "compatible"; stageSha256: string; jobs: readonly Job[]; launchSha256: string; transferSha256: string; result: "pass" };
 export type PreflightPorts = {

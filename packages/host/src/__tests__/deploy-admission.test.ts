@@ -221,7 +221,7 @@ it.each(['closed', 'pause'])('fences direct Pi actions during %s', async mode =>
   if (mode === 'closed') await setAdmission(root, run, 'closed');
   else await beginPause(root, run);
   expect(await emit('session_before_compact')).toBeUndefined(); // Overflow in the admitted turn.
-  expect.soft(await emit('user_bash', bash)).toMatchObject({ result: { exitCode: 1, output: expect.stringContaining(run) } });
+  await expect(emit('user_bash', bash)).rejects.toMatchObject({ code: 'SPIDER_ADMISSION_CLOSED', message: expect.stringContaining(run) });
   await emit('agent_end');
   expect.soft(await emit('cache_warming_decision')).toEqual({ action: 'stop' });
   for (const event of ['session_before_tree', 'session_before_fork', 'session_before_compact']) {

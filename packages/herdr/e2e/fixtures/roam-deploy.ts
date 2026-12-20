@@ -164,8 +164,7 @@ async function manager(suite: Suite, site: Site, target: Site) {
 }
 
 async function startResident(suite: Suite, site: Site) {
-  const cwd = suite.ownPath(join(site.home, 'project'));
-  await mkdir(cwd, { mode: 0o700 });
+  const cwd = await suite.projectInHome(site.home, ['project']);
   const launch = await runHc(site.hc, ['run', '--bg', '--no-notify', '--outlive-parent', '--keep', '--json', '--cwd', cwd, '--',
     '/usr/bin/env', '-u', 'PI_CODING_AGENT_SESSION_DIR', `PI_CODING_AGENT_DIR=${site.agent}`, `SPIDER_GLOBAL_ROOT=${site.root}`,
     `SPIDER_HERDR_E2E_PROCESS_DOMAIN=${site.env.SPIDER_HERDR_E2E_PROCESS_DOMAIN}`, suite.pi.launcher], site.env);
@@ -253,7 +252,14 @@ async function stageSites(suite: Suite, boxes: number, legacy: boolean) {
     const machine = await stageMachine(suite, core, randomUUID(), alias, `m${index}`, packed);
     const base = dirname(machine.root), home = core.env.HOME, ports = suite.ownPath(join(base, 'bin'));
     const release = suite.ownPath(await readJson(join(machine.root, 'roam/active-release.json')));
-    if (!legacy) await copyFile(join(out, 'extension.js'), suite.ownPath(join(release, 'dist/extension.js')));
+    if (!legacy) {
+      const bundle = suite.ownPath(join(release, 'dist/extension.js'));
+      await copyFile(join(out, 'extension.js'), bundle);
+      // The Linux package shim checks the ready stamp before activating Spider.
+      const ready = suite.ownPath(`${bundle}.ready`);
+      await writeFile(`${ready}.new`, `${stamp(await readFile(bundle))}\n`, privateFile);
+      await rename(`${ready}.new`, ready);
+    }
     const site: Site = { ...machine, home, ports, cli: suite.ownPath(join(release, 'dist/roam/cli.mjs')),
       launchctl: join(ports, 'launchctl.mjs'), systemctl: join(ports, 'systemctl.mjs'), hc: join(ports, 'hc.mjs'), serviceNode: join(ports, 'node') };
     await mkdir(ports, { mode: 0o700 });

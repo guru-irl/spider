@@ -2494,8 +2494,7 @@ it("rejects an unsupported departure ID before looking up journal rows", () => {
 
 it("refuses an incomplete compact part when constructing a confirmed plan", () => {
   const { parts } = fixture();
-  const compact = structuredClone(parts[0].content) as typeof parts[0]["content"] & { version: number };
-  compact.version = 2;
+  const compact = { ...structuredClone(parts[0].content), version: 2 as const };
   const bundle = { version: 1, cohort: "joined", parts: [{ content: compact, sha256: "a".repeat(64) }],
     writers: [], stores: [], holders: [], resolutions: [] } as unknown as InventoryBundle;
   expect(() => checkedPlan(bundle, "b".repeat(64) as ReturnType<typeof evidenceDigest>, 65536, [])).toThrow();

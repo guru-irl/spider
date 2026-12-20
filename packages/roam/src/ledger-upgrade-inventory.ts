@@ -20,7 +20,12 @@ import { parsePlacement } from "./relocate/journal";
 // Limits are refusals, not truncation. No source database is opened by SQLite.
 const JSON_LIMIT = 4 * 1024 * 1024;
 export const EVIDENCE_BUNDLE_LIMIT: number = 512 * 1024 * 1024;
+export const EVIDENCE_COMPACT_BUNDLE_LIMIT: number = 256 * 1024 * 1024;
 const DB_LIMIT = 4 * 1024 * 1024 * 1024;
+// A completed image may grow after conversion. Bound its file and scratch
+// independently of the legacy evidence and JSON budgets.
+const COMMITTED_DB_LIMIT = 4 * 1024 * 1024 * 1024;
+const COMMITTED_SCRATCH_LIMIT = 4 * 1024 * 1024 * 1024;
 // The catalog is inspected before the collector can safely create snapshots.
 const CATALOG_LIMIT = 256 * 1024 * 1024;
 const TOTAL_DB_LIMIT = 16 * 1024 * 1024 * 1024;
@@ -49,14 +54,47 @@ type FileEntry = { path: string; scope: Scope | "unknown"; project: string | nul
   projectIdentity?: { path: string; dev: string; ino: string }; cutoverDigest?: string;
   changeRefs?: { seq: number; changeId: string; row: number; sha256: string }[]; errors: Issue[] };
 type Header = { path: string; id: string; cwd: string; version: number; timestamp: string; sha256: string; contentSha256?: string };
-export type ManifestPart = { version: 1; cohort: string; machine: string; sources: SourceList; files: FileEntry[];
+type JournalProjection = { kind: "moves-v1"; operations: { total: number; omittedComplete: number };
+  actions: { total: number; omitted: number }; locationIds: string[]; mentioned: string[] };
+export type ManifestPart = { version: 1 | 2; cohort: string; machine: string; sources: SourceList; files: FileEntry[];
   catalog: { path: string; sha256: string; tables: Tables } | null;
-  journal: { path: string; sha256: string; tables: Tables } | null;
+  journal: { path: string; sha256: string; tables: Tables; projection?: JournalProjection } | null;
   machineDirectory: { path: string; kind: "missing" | "present" | "refused"; entries?: string[]; sha256?: string };
   configuration: Array<{ path: string; kind: "missing" | "present" | "refused"; sha256?: string; facts?: unknown }>;
   headers: Header[]; childBindings: ChildBinding[]; errors: Issue[];
   transcriptDiscovery?: { skippedNonSessions: number } };
 type Tables = Record<string, { columns: string[]; rows: Record<string, unknown>[] } | null>;
+
+/** Bound canonical bytes before making another whole-part string. */
+export function assertEvidenceBudget(value: unknown, limit: number = EVIDENCE_PART_LIMIT): void {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid evidence limit");
+  let used = 1; // The serialized part ends in a newline.
+  const active = new Set<object>();
+  const charge = (bytes: number) => {
+    used += bytes;
+    if (!Number.isSafeInteger(used) || used > limit) throw new Error("Evidence part size exceeds limit");
+  };
+  const walk = (item: unknown, depth: number): void => {
+    if (depth > 128) throw new Error("Evidence nesting exceeds limit");
+    if (item === null || typeof item !== "object") {
+      const encoded = JSON.stringify(item);
+      if (encoded === undefined) throw new Error("Invalid evidence value");
+      charge(Buffer.byteLength(encoded)); return;
+    }
+    if (active.has(item)) throw new Error("Cyclic evidence");
+    active.add(item);
+    if (Array.isArray(item)) {
+      charge(2 + Math.max(0, item.length - 1));
+      for (const entry of item) walk(entry === undefined ? null : entry, depth + 1);
+    } else {
+      const entries = Object.entries(item).filter(([, entry]) => entry !== undefined);
+      charge(2 + Math.max(0, entries.length - 1));
+      for (const [key, entry] of entries) { charge(Buffer.byteLength(JSON.stringify(key)) + 1); walk(entry, depth + 1); }
+    }
+    active.delete(item);
+  };
+  walk(value, 0);
+}
 
 export function parseSourceList(value: unknown): SourceList {
   if (!record(value)) throw new Error("Invalid source list");
@@ -137,23 +175,27 @@ type DatabaseSnapshot = { sha256: string; size: number; bytes?: Buffer; file?: s
 
 // Keep source databases closed to SQLite. Copy and hash through a verified
 // descriptor; SQLite opens only the private snapshot under scratch.
-function copyDatabase(path: string, destination?: string): DatabaseSnapshot {
+function copyDatabase(path: string, destination?: string, requireSafeMode = false, limit = DB_LIMIT): DatabaseSnapshot {
   sidecars(path);
   assertDirectory(dirname(path));
-  const initial = lstatSync(path);
-  if (!initial.isFile() || initial.nlink !== 1 || realpathSync(path) !== path ||
-      typeof process.getuid === "function" && initial.uid !== process.getuid()) throw new Error("Unsafe file");
-  if (!Number.isSafeInteger(initial.size) || initial.size < 0 || initial.size > DB_LIMIT) throw new Error("Oversized file");
+  const initial = lstatSync(path, { bigint: true });
+  if (!initial.isFile() || initial.nlink !== 1n || realpathSync(path) !== path ||
+      typeof process.getuid === "function" && initial.uid !== BigInt(process.getuid()) ||
+      requireSafeMode && process.platform !== "win32" && (initial.mode & 0o022n) !== 0n) throw new Error("Unsafe file");
+  if (initial.size < 0n || initial.size > BigInt(limit)) throw new Error("Oversized file");
+  const same = (a: typeof initial, b: typeof initial) => a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.mode === b.mode && a.uid === b.uid && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && b.nlink === 1n;
   const input = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   let output: number | undefined;
   try {
-    const before = fstatSync(input);
-    if (!sameStat(initial, before)) throw new Error("Changed file");
+    const before = fstatSync(input, { bigint: true });
+    if (!same(initial, before)) throw new Error("Changed file");
+    const total = Number(before.size);
     if (destination) output = openSync(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     const digest = createHash("sha256"), buffer = Buffer.allocUnsafe(128 * 1024);
     let position = 0;
-    while (position < before.size) {
-      const count = readSync(input, buffer, 0, Math.min(buffer.length, before.size - position), position);
+    while (position < total) {
+      const count = readSync(input, buffer, 0, Math.min(buffer.length, total - position), position);
       if (!count) throw new Error("Changed file");
       digest.update(buffer.subarray(0, count));
       if (output !== undefined) {
@@ -166,10 +208,25 @@ function copyDatabase(path: string, destination?: string): DatabaseSnapshot {
       }
       position += count;
     }
-    if (!sameStat(before, fstatSync(input)) || !sameStat(before, lstatSync(path)) || realpathSync(path) !== path) throw new Error("Changed file");
+    if (!same(before, fstatSync(input, { bigint: true })) || !same(before, lstatSync(path, { bigint: true })) || realpathSync(path) !== path) throw new Error("Changed file");
     sidecars(path);
-    return { sha256: digest.digest("hex"), size: before.size, ...(destination ? { file: destination } : {}) };
+    return { sha256: digest.digest("hex"), size: total, ...(destination ? { file: destination } : {}) };
   } finally { if (output !== undefined) closeSync(output); closeSync(input); }
+}
+/** Hash a cold database through the same identity and sidecar checks as collection. */
+export function coldDatabaseDigest(path: string): string { return copyDatabase(path).sha256; }
+
+/** Copy a cold committed store to an exclusive private file, never to a buffer. */
+export function copyCommittedDatabase(path: string, destination: string,
+  limits: { database: number; scratch: number } = { database: COMMITTED_DB_LIMIT, scratch: COMMITTED_SCRATCH_LIMIT }): { sha256: string; size: number } {
+  if (!Number.isSafeInteger(limits.database) || limits.database < 1 || limits.database > COMMITTED_DB_LIMIT ||
+      !Number.isSafeInteger(limits.scratch) || limits.scratch < 1 || limits.scratch > COMMITTED_SCRATCH_LIMIT) throw new Error("Invalid committed size limit");
+  const parent = dirname(destination); assertDirectory(parent);
+  const stat = lstatSync(parent);
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid() ||
+      process.platform !== "win32" && (stat.mode & 0o077) !== 0) throw new Error("Unsafe snapshot directory");
+  const snapshot = copyDatabase(path, destination, true, Math.min(limits.database, limits.scratch));
+  return { sha256: snapshot.sha256, size: snapshot.size };
 }
 function value(v: unknown): unknown {
   if (typeof v === "bigint") { const n = Number(v); if (!Number.isSafeInteger(n)) throw new Error("Unsafe database integer"); return n; }
@@ -229,6 +286,77 @@ function snapshotTables(snapshot: DatabaseSnapshot, names?: readonly string[], l
     const size = estimateEvidenceTables(db, namesToRead, limit);
     if (db.pragma("quick_check", { simple: true }) !== "ok") throw new Error("Inconsistent SQLite snapshot");
     return { tables: tableSnapshot(db, namesToRead), size };
+  } finally { db.close(); }
+}
+// Stream every journal row, including discarded rows, from the verified copy.
+// A byte-length query precedes transferring any row into JavaScript.
+function journalSnapshot(snapshot: DatabaseSnapshot, locationIds: string[], limit: number, path: string):
+  { tables: Tables; projection: JournalProjection; size: number; issues: Issue[] } {
+  const db = openSnapshot(snapshot);
+  try {
+    if (db.pragma("quick_check", { simple: true }) !== "ok") throw new Error("Inconsistent SQLite snapshot");
+    const names = (db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[]).map(row => row.name);
+    if (names.length > ENTRY_LIMIT || names.some(name => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name))) throw new Error("Invalid journal table names");
+    const compact = new Set(["roam_operations", "roam_operation_actions"]);
+    // Unchanged tables must fit before any row is transferred.
+    estimateEvidenceTables(db, names.filter(name => !compact.has(name)), limit);
+    const tables: Tables = {}, issues: Issue[] = [], reported = new Set<string>();
+    const projection: JournalProjection = { kind: "moves-v1", operations: { total: 0, omittedComplete: 0 },
+      actions: { total: 0, omitted: 0 }, locationIds, mentioned: [] };
+    const unmatched = new Set(locationIds), hits = new Set<string>();
+    let size = Buffer.byteLength(canonicalScopedJson(projection)) + 128;
+    const charge = (bytes: number) => {
+      size += bytes;
+      if (!Number.isSafeInteger(size) || size > limit) throw new Error("Evidence table size exceeds limit");
+    };
+    const scanned = names.map(name => {
+      const columns = (db.prepare(`PRAGMA table_info("${name}")`).all() as { name: string }[]).map(column => column.name);
+      if (!columns.length || new Set(columns).size !== columns.length) throw new Error("Invalid journal columns");
+      const quoted = columns.map(column => `"${column.replaceAll('"', '""')}"`);
+      const count = (db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM "${name}" LIMIT ${ROW_LIMIT + 1})`).get() as { n: number }).n;
+      if (count > ROW_LIMIT) throw new Error("Evidence table row count exceeds limit");
+      const bytes = quoted.map(column => `coalesce(length(CAST(${column} AS BLOB)),0)`).join("+");
+      if (db.prepare(`SELECT 1 FROM "${name}" WHERE (${bytes}) > ? LIMIT 1`).get(8 * 1024 * 1024)) {
+        throw new Error("Evidence row size exceeds limit");
+      }
+      charge(Buffer.byteLength(canonicalScopedJson({ [name]: { columns, rows: [] } })) + 1);
+      return { name, columns, count };
+    });
+    for (const { name, columns, count } of scanned) {
+      const retained: { key: string; row: Record<string, unknown> }[] = [];
+      if (name === "roam_operations") projection.operations.total = count;
+      if (name === "roam_operation_actions") projection.actions.total = count;
+      for (const raw of db.prepare(`SELECT * FROM "${name}"`).safeIntegers().iterate() as Iterable<Record<string, unknown>>) {
+        const row = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, value(v)]));
+        const encoded = canonicalScopedJson(row), encodedBytes = Buffer.byteLength(encoded);
+        if (encodedBytes > 16 * 1024 * 1024) throw new Error("Evidence row size exceeds limit");
+        for (const id of unmatched) if (encoded.includes(id)) { unmatched.delete(id); hits.add(id); }
+        let parsedResult: unknown = undefined;
+        for (const [column, data] of Object.entries(row)) {
+          if (!column.endsWith("_json") || data === null) continue;
+          try {
+            if (typeof data !== "string") throw new Error("Invalid JSON");
+            const parsed = parseJournalJson(data);
+            if (column === "result_json") parsedResult = parsed;
+          } catch {
+            const detail = `${name}.${column}`;
+            if (!reported.has(detail)) { issues.push({ code: "journal-invalid-json", path, detail }); reported.add(detail); }
+          }
+        }
+        const move = typeof row.operation_id === "string" && row.operation_id.startsWith("v0-") && isRoamUuid(row.operation_id.slice(3));
+        if (name === "roam_operations" && !move && typeof row.result_json === "string" && parsedResult !== null && parsedResult !== undefined) {
+          projection.operations.omittedComplete++; continue;
+        }
+        if (name === "roam_operation_actions" && !move) { projection.actions.omitted++; continue; }
+        charge(encodedBytes + 1);
+        retained.push({ key: encoded, row });
+      }
+      retained.sort((a, b) => order(a.key, b.key));
+      tables[name] = { columns, rows: retained.map(item => item.row) };
+    }
+    projection.mentioned = [...hits].sort(order);
+    charge(Buffer.byteLength(canonicalScopedJson(projection)));
+    return { tables, projection, size, issues };
   } finally { db.close(); }
 }
 // The normal inventory intentionally projects only migration-relevant tables.
@@ -336,9 +464,13 @@ function retainedTableDigest(db: Database.Database, name: string, projection: re
 }
 
 /** Compare a committed v15 target to its verified v14 backup, not to a self-reported target digest. */
-export function assertPreservedCutover(backup: Buffer, current: Buffer, windows: readonly { after: number; ids: readonly string[] }[],
+export function assertPreservedCutover(backup: Buffer, current: Buffer | string | Database.Database, windows: readonly { after: number; ids: readonly string[] }[],
   conversationGeneration: string): void {
-  const old = openMemorySnapshot(backup), live = openMemorySnapshot(current);
+  const old = openMemorySnapshot(backup);
+  let live: Database.Database;
+  try { live = typeof current === "string" ? openSqliteRaw(current, { readonly: true, fileMustExist: true }) :
+    Buffer.isBuffer(current) ? openMemorySnapshot(current) : current; }
+  catch (error) { old.close(); throw error; }
   try {
     const schema = (db: Database.Database) => db.prepare("SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")
       .all() as { name: string; sql: string | null }[];
@@ -502,7 +634,7 @@ export function assertPreservedCutover(backup: Buffer, current: Buffer, windows:
         if (find.get(row.name) !== lastSeq) throw new Error("Changed retained sequence");
       }
     }
-  } finally { old.close(); live.close(); }
+  } finally { old.close(); if (typeof current === "string" || Buffer.isBuffer(current)) live.close(); }
 }
 
 const CATALOG_TABLES = ["projects", "session_bindings", "roam_store_links", "roam_folder_associations", "roam_repo_maps", "roam_workspace_maps", "roam_locations", "session_homes", "roam_home_actions", "roam_cursors", "run_routes"];
@@ -666,8 +798,10 @@ type RecoverySource = { inventory: LegacyInventory; bytes: Buffer };
 
 /** Collect evidence only. Recovery entries must be verified against a committed target and its v14 backup. */
 export function collectOffline(sources: SourceList, options: { cohort: string; scratchRoot: string; transcriptLimit?: number;
-  recovery?: ReadonlyMap<string, RecoverySource> }): ManifestPart {
+  recovery?: ReadonlyMap<string, RecoverySource>; format?: 1 | 2 }): ManifestPart {
   sources = parseSourceList(sources);
+  const format = options.format ?? 1;
+  if (format !== 1 && format !== 2) throw new Error("Invalid evidence format");
   if (!text(options.cohort) || options.cohort.length > 128) throw new Error("Invalid cohort");
   const transcriptLimit = options.transcriptLimit ?? TRANSCRIPT_LIMIT;
   if (!Number.isSafeInteger(transcriptLimit) || transcriptLimit < 1 || transcriptLimit > TRANSCRIPT_LIMIT) throw new Error("Invalid transcript limit");
@@ -869,14 +1003,18 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       if (missing(file.path)) { file.kind = "missing"; file.errors.push({ code: "missing" }); continue; }
       const snapshot = retain(file.path), db = openSnapshot(snapshot);
       let size: number;
+      // SLIM-JOIN: use the compact event budget before loading any legacy rows.
       try { size = estimateEvidenceTables(db, legacyTables, EVIDENCE_PART_LIMIT - evidenceBytes); } finally { db.close(); }
       const restored = options.recovery?.get(file.path);
       if (restored) {
         if (restored.inventory.file.path !== file.path || restored.inventory.scope !== file.scope) throw new Error("Invalid recovered source");
+        if (format === 2) checkTables(restored.inventory.tables, 2, true);
         const { digest: _digest, ...body } = restored.inventory;
         const observed = { ...body, nativeProject: file.project };
         file.inventory = { ...observed, digest: hash(canonicalScopedJson(observed)) };
       } else {
+        // SLIM-JOIN: pass format 2 to inspectLegacyFile once the compact reader lands.
+        if (format === 2) throw new Error("Compact source reader is unavailable");
         const inspected = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, evidenceBudget: true, ...(file.project ? { nativeProject: file.project } : {}) });
         if (inspected.kind === "missing" || snapshot.sha256 !== inspected.inventory.file.sha256) throw new Error("Changed source");
         file.inventory = inspected.inventory;
@@ -1061,9 +1199,20 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
   const journalPath = join(sources.globalRoot, "roam", "journal.db");
   let journal: ManifestPart["journal"] = null, journalMissing = false;
   try {
-    const snapshot = retain(journalPath), captured = snapshotTables(snapshot, undefined, EVIDENCE_PART_LIMIT - evidenceBytes);
-    evidenceBytes += captured.size;
-    journal = { path: journalPath, sha256: snapshot.sha256, tables: captured.tables };
+    const snapshot = retain(journalPath);
+    if (format === 2) {
+      const locationIds = [...new Set((catalog?.tables.roam_locations?.rows ?? [])
+        .filter(row => text(row.session_id) && row.file != null).map(row => row.session_id as string))].sort(order);
+      if (locationIds.length > ENTRY_LIMIT) throw new Error("Evidence journal location scope exceeds limit");
+      const captured = journalSnapshot(snapshot, locationIds, EVIDENCE_PART_LIMIT - evidenceBytes, journalPath);
+      evidenceBytes += captured.size;
+      journal = { path: journalPath, sha256: snapshot.sha256, tables: captured.tables, projection: captured.projection };
+      errors.push(...captured.issues);
+    } else {
+      const captured = snapshotTables(snapshot, undefined, EVIDENCE_PART_LIMIT - evidenceBytes);
+      evidenceBytes += captured.size;
+      journal = { path: journalPath, sha256: snapshot.sha256, tables: captured.tables };
+    }
   }
   catch (error) { const problem = issue(journalPath, error); journalMissing = problem.code === "missing"; if (!journalMissing) errors.push({ ...problem, code: "journal-unavailable" }); }
   if (configuration.some(item => item.path.endsWith(`${sep}config.json`) && item.kind === "present")) {
@@ -1076,14 +1225,15 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     // A box never writes the hub result. Defer only its participant rows to the cohort proof below.
     if (record(config) && config.role === "box" && config.machineId === sources.machine &&
         isBoxParticipant(row, sources.machine, config.hubMachineId)) continue;
-    if (row.result_json === null || !Object.hasOwn(row, "result_json")) errors.push({ code: "pending-operation", path: journalPath,
+    if (row.result_json === null || !Object.hasOwn(row, "result_json") || format === 2 &&
+        typeof row.result_json === "string" && (() => { try { return parseJournalJson(row.result_json) === null; } catch { return false; } })()) errors.push({ code: "pending-operation", path: journalPath,
       ...(text(row.operation_id) ? { detail: row.operation_id } : {}) });
   }
   for (const row of journal?.tables.freeze_journal?.rows ?? []) {
     if (row.state !== "complete" && row.state !== "aborted") errors.push({ code: "pending-freeze", path: journalPath,
       ...(text(row.session_id) ? { detail: row.session_id } : {}) });
   }
-  for (const [table, contents] of Object.entries(journal?.tables ?? {})) {
+  for (const [table, contents] of Object.entries(format === 1 ? journal?.tables ?? {} : {})) {
     for (const row of contents?.rows ?? []) for (const [column, data] of Object.entries(row)) {
       if (!column.endsWith("_json") || data === null) continue;
       try {
@@ -1168,7 +1318,8 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     }
     // A freeze is retained after completion; an operation or other journal
     // record mentioning the session is also a reason not to infer no move.
-    if (Object.values(journal.tables).some(table => table?.rows.some(entry => canonicalScopedJson(entry).includes(id)))) return false;
+    if (format === 2 ? !journal.projection || !journal.projection.locationIds.includes(id) || journal.projection.mentioned.includes(id) :
+        Object.values(journal.tables).some(table => table?.rows.some(entry => canonicalScopedJson(entry).includes(id))) ) return false;
     const matches = headers.filter(header => header.id === id);
     if (matches.length !== 1 || matches[0].path !== row.file || matches[0].cwd !== row.cwd || matches[0].version !== 3 ||
         !sources.transcriptRoots.some(root => {
@@ -1226,6 +1377,7 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
     });
     for (const file of dispatches) {
       if (incompleteStores) { file.errors.push({ code: "child-evidence", detail: "Origin worktree or project binding is incomplete" }); continue; }
+      // SLIM-JOIN: enforce the compact locator budget before this read.
       try { childBindings.push(...collectChildBindings(open.get(file.path)!, { machine: sources.machine,
         dispatchStore: file.inventory?.storeKey ?? file.path, transcriptRoots: sources.transcriptRoots, stores, remote: [] }, { evidenceBudget: true })); }
       catch (error) { file.errors.push({ code: "child-evidence", detail: error instanceof Error ? error.message : "Child evidence unavailable" }); }
@@ -1240,6 +1392,8 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       if (recovered !== undefined) {
         if (copyDatabase(file.path).sha256 !== recovered) throw new Error("Changed recovered source");
       } else {
+        // SLIM-JOIN: repeat the compact read on the second source observation.
+        if (format === 2) throw new Error("Compact source reader is unavailable");
         const again = inspectLegacyFile(file.path, file.scope, { scratchRoot: scratch, evidenceBudget: true, ...(file.project ? { nativeProject: file.project } : {}) });
         if (again.kind !== "present" || canonicalScopedJson(again.inventory) !== canonicalScopedJson(file.inventory)) throw new Error("Changed source");
       }
@@ -1275,18 +1429,20 @@ export function collectOffline(sources: SourceList, options: { cohort: string; s
       canonicalScopedJson(headerErrors) !== canonicalScopedJson(recheckedHeaderErrors)) throw new Error("Transcript tree changed during collection");
   for (const file of fileList) file.errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
   errors.sort((a, b) => order(canonicalScopedJson(a), canonicalScopedJson(b)));
-  return { version: 1, cohort: options.cohort, machine: sources.machine, sources, files: fileList, catalog, journal,
+  const part: ManifestPart = { version: format, cohort: options.cohort, machine: sources.machine, sources, files: fileList, catalog, journal,
     machineDirectory: roamingDirectory, configuration, headers, childBindings, errors,
     transcriptDiscovery: { skippedNonSessions: discovery.skippedNonSessions } };
+  if (format === 2) assertEvidenceBudget(part);
+  return part;
   } finally { rmSync(snapshotDir, { recursive: true, force: true }); }
 }
 
 /** Parse and publish one private part. The output is an exclusive atomic link. */
-export function collectToFile(cohort: string, sourceFile: string, output: string): { sha256: string; files: number; holds: number } {
+export function collectToFile(cohort: string, sourceFile: string, output: string, format: 1 | 2 = 1): { sha256: string; files: number; holds: number } {
   pathValue(sourceFile); pathValue(output); assertDirectory(dirname(output));
   const input = readBounded(sourceFile, JSON_LIMIT, true), sources = parseSourceList(json(input));
   const scratch = dirname(sourceFile);
-  const part = collectOffline(sources, { cohort, scratchRoot: scratch });
+  const part = collectOffline(sources, { cohort, scratchRoot: scratch, format });
   const sourceRoots = [sources.globalRoot, ...sources.transcriptRoots, ...sources.projects.map(p => p.project), ...sources.repos.map(p => p.project),
     ...sources.additional.flatMap(p => p.project ? [p.project] : []), ...part.files.map(f => dirname(f.path))];
   if (sourceRoots.some(root => inside(root, output) || inside(root, dirname(output)))) throw new Error("Output must be outside every source directory");
@@ -1321,21 +1477,45 @@ function checkIssue(value: unknown): void {
     throw new Error("Invalid collector issue");
   }
 }
-function checkTables(value: unknown): void {
+function checkTables(value: unknown, format: 1 | 2 = 1, inventory = false): void {
   if (!record(value) || Object.keys(value).length > ENTRY_LIMIT) throw new Error("Invalid evidence tables");
   for (const [name, table] of Object.entries(value)) {
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) throw new Error("Invalid evidence table name");
     if (table === null) continue;
-    shape(table, ["columns", "rows"]); strings(table.columns);
+    const projected = format === 2 && inventory && name === "run_events";
+    shape(table, projected ? ["columns", "rows", "projection"] : ["columns", "rows"]); strings(table.columns);
     if (!Array.isArray(table.rows) || table.rows.length > ROW_LIMIT) throw new Error("Evidence table exceeds limit");
     const columns = table.columns;
+    if (projected) {
+      if (!["id", "uuid", "run_id", "session_id", "type", "payload"].every(column => columns.includes(column))) throw new Error("Invalid event columns");
+      const p = table.projection;
+      shape(p, ["kind", "total", "allRowsSha256", "owners"]);
+      if (p.kind !== "locators-v1" || !Number.isSafeInteger(p.total) || Number(p.total) < 0 || Number(p.total) > ROW_LIMIT ||
+          !digestText(p.allRowsSha256) || !(p.owners === null || Array.isArray(p.owners))) throw new Error("Invalid event projection");
+      if (Array.isArray(p.owners)) {
+        if (p.owners.length + table.rows.length !== p.total) throw new Error("Invalid event owners");
+        let bytes = 2 + Math.max(0, p.owners.length - 1);
+        for (const pair of p.owners) {
+          if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(text)) throw new Error("Invalid event owners");
+          bytes += Buffer.byteLength(canonicalScopedJson(pair));
+          if (bytes > 1024 * 1024) throw new Error("Invalid event owners");
+        }
+      }
+      if (table.rows.length > Number(p.total)) throw new Error("Invalid event total");
+      let previous: number | undefined;
+      for (const row of table.rows) {
+        if (!record(row) || row.type !== "child_transcript" || !Number.isSafeInteger(row.id) ||
+            previous !== undefined && Number(row.id) <= previous) throw new Error("Invalid event locator");
+        previous = Number(row.id);
+      }
+    }
     for (const row of table.rows) {
       if (!record(row) || Object.keys(row).length !== columns.length ||
           columns.some(column => !Object.hasOwn(row, column))) throw new Error("Invalid evidence row");
     }
   }
 }
-function checkInventory(value: unknown, path: string, scope: string): asserts value is LegacyInventory {
+function checkInventory(value: unknown, path: string, scope: string, format: 1 | 2): asserts value is LegacyInventory {
   shape(value, ["version", "scope", "file", "machine", "stream", "storeKey", "nativeProject", "head", "digest", "schema", "tables"]);
   if (!Number.isSafeInteger(value.version) || Number(value.version) < 0 || Number(value.version) > 14 || value.scope !== scope ||
       !(value.machine === null || isRoamUuid(value.machine)) || !(value.stream === null || isRoamUuid(value.stream)) ||
@@ -1356,7 +1536,7 @@ function checkInventory(value: unknown, path: string, scope: string): asserts va
     shape(row, ["type", "name", "tbl_name", "sql"]);
     if (!text(row.type) || !text(row.name) || !text(row.tbl_name) || !(row.sql === null || typeof row.sql === "string")) throw new Error("Invalid schema evidence");
   }
-  checkTables(value.tables);
+  checkTables(value.tables, format, true);
   const { digest, ...body } = value;
   if (hash(canonicalScopedJson(body)) !== digest) throw new Error("Inventory digest mismatch");
 }
@@ -1365,6 +1545,69 @@ function checkSnapshot(value: unknown): asserts value is ManifestPart["catalog"]
   shape(value, ["path", "sha256", "tables"]);
   if (!absolute(value.path) || !digestText(value.sha256)) throw new Error("Invalid database evidence");
   checkTables(value.tables);
+}
+function checkJournal(value: unknown, catalog: ManifestPart["catalog"], format: 1 | 2, issues: unknown[], machine: string,
+  configuration: unknown): asserts value is ManifestPart["journal"] {
+  if (value === null) return;
+  if (format === 1) { checkSnapshot(value); return; }
+  shape(value, ["path", "sha256", "tables", "projection"]);
+  if (!absolute(value.path) || !digestText(value.sha256)) throw new Error("Invalid journal evidence");
+  checkTables(value.tables);
+  const p = value.projection;
+  shape(p, ["kind", "operations", "actions", "locationIds", "mentioned"]);
+  if (p.kind !== "moves-v1") throw new Error("Invalid journal projection");
+  shape(p.operations, ["total", "omittedComplete"]); shape(p.actions, ["total", "omitted"]);
+  const count = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0 && Number(n) <= ROW_LIMIT;
+  if (![p.operations.total, p.operations.omittedComplete, p.actions.total, p.actions.omitted].every(count)) throw new Error("Invalid journal counts");
+  strings(p.locationIds); strings(p.mentioned);
+  const sorted = (ids: string[]) => ids.every((id, i) => !i || order(ids[i - 1], id) < 0);
+  const scope = new Set(p.locationIds), hits = new Set(p.mentioned);
+  if (!sorted(p.locationIds) || !sorted(p.mentioned) || p.mentioned.some(id => !scope.has(id))) {
+    throw new Error("Invalid journal mention scope");
+  }
+  const expected = [...new Set((catalog?.tables.roam_locations?.rows ?? []).filter(row => text(row.session_id) && row.file != null)
+    .map(row => row.session_id as string))].sort(order);
+  if (canonicalScopedJson(expected) !== canonicalScopedJson(p.locationIds)) throw new Error("Journal scope differs from catalog");
+  const tables = value.tables as Tables;
+  const ops = tables.roam_operations?.rows ?? [], actions = tables.roam_operation_actions?.rows ?? [];
+  if (!tables.roam_operations && p.operations.total !== 0 || !tables.roam_operation_actions && p.actions.total !== 0 ||
+      ops.length + Number(p.operations.omittedComplete) !== p.operations.total ||
+      actions.length + Number(p.actions.omitted) !== p.actions.total) throw new Error("Invalid journal totals");
+  const move = (row: Record<string, unknown>) => typeof row.operation_id === "string" && row.operation_id.startsWith("v0-") && isRoamUuid(row.operation_id.slice(3));
+  const config = Array.isArray(configuration) ? configuration.find(item => record(item) && typeof item.path === "string" && item.path.endsWith(`${sep}config.json`)) : undefined;
+  const facts = record(config) && record(config.facts) ? config.facts : undefined;
+  const hasIssue = (code: string, detail?: string) => issues.some(issue => record(issue) && issue.code === code && issue.path === value.path &&
+    (detail === undefined || issue.detail === detail));
+  for (const row of ops) {
+    let complete = false, parsedNull = row.result_json == null;
+    if (typeof row.result_json === "string") {
+      try { parsedNull = parseJournalJson(row.result_json) === null; complete = !parsedNull; } catch { /* Invalid JSON must carry an issue below. */ }
+    }
+    if (!move(row) && complete) throw new Error("Unexpected completed journal row");
+    const deferred = facts?.role === "box" && facts.machineId === machine && isBoxParticipant(row, machine, facts.hubMachineId);
+    if (parsedNull && !deferred && !hasIssue("pending-operation", text(row.operation_id) ? row.operation_id : undefined)) {
+      throw new Error("Missing pending-operation hold");
+    }
+  }
+  if (actions.some(row => !move(row))) throw new Error("Unexpected non-move action");
+  for (const row of tables.freeze_journal?.rows ?? []) if (row.state !== "complete" && row.state !== "aborted" &&
+      !hasIssue("pending-freeze", text(row.session_id) ? row.session_id : undefined)) throw new Error("Missing pending-freeze hold");
+  for (const [tableName, table] of Object.entries(tables)) for (const row of table?.rows ?? []) for (const [column, data] of Object.entries(row)) {
+    if (!column.endsWith("_json") || data === null) continue;
+    try { if (typeof data !== "string") throw new Error("Invalid JSON"); parseJournalJson(data); }
+    catch { if (!hasIssue("journal-invalid-json", `${tableName}.${column}`)) throw new Error("Missing invalid journal JSON hold"); }
+  }
+  // Retained rows must not contradict a claimed absence. Hits in omitted rows
+  // are origin-attested and checked again by local collection before writing.
+  for (const table of Object.values(tables)) {
+    let previous: string | undefined;
+    for (const row of table?.rows ?? []) {
+      const encoded = canonicalScopedJson(row);
+      if (previous !== undefined && order(previous, encoded) > 0) throw new Error("Unsorted journal rows");
+      if (p.locationIds.some(id => encoded.includes(id) && !hits.has(id))) throw new Error("Missing journal mention");
+      previous = encoded;
+    }
+  }
 }
 function checkConfigFacts(value: unknown, file: "machine" | "config" | "route"): void {
   try {
@@ -1400,10 +1643,15 @@ function checkConfigFacts(value: unknown, file: "machine" | "config" | "route"):
     }
   } catch { throw new Error("Invalid configuration facts"); }
 }
-function checkPart(value: unknown, cohort: string): asserts value is ManifestPart {
+export function checkPart(value: unknown, cohort: string): asserts value is ManifestPart {
   shape(value, ["version", "cohort", "machine", "sources", "files", "catalog", "journal", "headers", "childBindings", "errors"],
     ["machineDirectory", "configuration", "transcriptDiscovery"]);
-  if (value.version !== 1 || value.cohort !== cohort || !isRoamUuid(value.machine)) throw new Error("Invalid part identity");
+  if (value.version !== 1 && value.version !== 2 || value.cohort !== cohort || !isRoamUuid(value.machine)) throw new Error("Invalid part identity");
+  if (value.version === 2) assertEvidenceBudget(value);
+  if (value.version === 2 && (value.machineDirectory === undefined || !Array.isArray(value.configuration) || value.configuration.length !== 3 ||
+      !Array.isArray(value.headers) || value.headers.some(header => !record(header) || !digestText(header.contentSha256)))) {
+    throw new Error("Incomplete compact source evidence");
+  }
   const sources = parseSourceList(value.sources);
   if (sources.machine !== value.machine || canonicalScopedJson(sources) !== canonicalScopedJson(value.sources)) throw new Error("Invalid part sources");
   list(value.errors); value.errors.forEach(checkIssue);
@@ -1419,7 +1667,7 @@ function checkPart(value: unknown, cohort: string): asserts value is ManifestPar
     }
     if (file.kind === "present") {
       if (!Object.hasOwn(file, "inventory") || file.scope === "unknown") throw new Error("Missing present inventory");
-      checkInventory(file.inventory, file.path, String(file.scope));
+      checkInventory(file.inventory, file.path, String(file.scope), value.version as 1 | 2);
       if (instances.has(file.inventory.file.instance)) throw new Error("Duplicate file instance");
       instances.add(file.inventory.file.instance);
       if (!Array.isArray(file.changeRefs) || file.changeRefs.length > ROW_LIMIT) throw new Error("Invalid change references");
@@ -1435,13 +1683,14 @@ function checkPart(value: unknown, cohort: string): asserts value is ManifestPar
         if (row.seq !== ref.seq || row.change_id !== ref.changeId || hash(canonicalScopedJson(row)) !== ref.sha256) throw new Error("Change digest mismatch");
       }
     } else if (file.inventory !== undefined || file.changeRefs !== undefined) throw new Error("Unexpected refused inventory");
+    if (value.version === 2 && file.kind !== "present" && file.errors.length === 0) throw new Error("Unexplained incomplete source");
     if (file.projectIdentity !== undefined) {
       shape(file.projectIdentity, ["path", "dev", "ino"]);
       if (file.projectIdentity.path !== file.project || typeof file.projectIdentity.dev !== "string" || !/^\d+$/.test(file.projectIdentity.dev) ||
           typeof file.projectIdentity.ino !== "string" || !/^[1-9]\d*$/.test(file.projectIdentity.ino)) throw new Error("Invalid project identity");
     }
   }
-  checkSnapshot(value.catalog); checkSnapshot(value.journal);
+  checkSnapshot(value.catalog); checkJournal(value.journal, value.catalog, value.version as 1 | 2, value.errors, value.machine as string, value.configuration);
   if (value.catalog !== null && value.catalog.path !== join(sources.globalRoot, "spider.db")) throw new Error("Catalog path mismatch");
   if (value.journal !== null && value.journal.path !== join(sources.globalRoot, "roam", "journal.db")) throw new Error("Journal path mismatch");
   if (value.machineDirectory !== undefined) {
@@ -1503,15 +1752,23 @@ function checkPart(value: unknown, cohort: string): asserts value is ManifestPar
 }
 
 /** Read only the private bundle; all origin files were captured by collection. */
-export function inspectBundleFile(file: string): { sha256: string; verdicts: ReturnType<typeof verifyInputs>; impacts: ReturnType<typeof fileImpact> } {
+export function inspectBundleFile(file: string, options: { compactBytes?: number; onFormat?: (format: 1 | 2) => void } = {}):
+  { sha256: string; verdicts: ReturnType<typeof verifyInputs>; impacts: ReturnType<typeof fileImpact> } {
   pathValue(file);
-  const raw = json(readBounded(file, EVIDENCE_BUNDLE_LIMIT, true));
+  const compactLimit = options.compactBytes ?? EVIDENCE_COMPACT_BUNDLE_LIMIT;
+  if (!Number.isSafeInteger(compactLimit) || compactLimit < 1 || compactLimit > EVIDENCE_COMPACT_BUNDLE_LIMIT) throw new Error("Invalid bundle limit");
+  const bytes = readBounded(file, EVIDENCE_BUNDLE_LIMIT, true);
+  const raw = json(bytes);
   shape(raw, ["version", "cohort", "parts", "writers", "stores", "holders", "resolutions"]);
   if (raw.version !== 1 || !text(raw.cohort) || raw.cohort.length > 128) throw new Error("Invalid cohort bundle");
   list(raw.parts); list(raw.writers); list(raw.stores); list(raw.holders); list(raw.resolutions);
+  if (bytes.length > compactLimit && raw.parts.some(entry => record(entry) && record(entry.content) && entry.content.version === 2)) {
+    throw new Error("Compact bundle exceeds limit");
+  }
   if (raw.resolutions.length) throw new Error("Resolutions are not available at this stage");
   const parts: CohortEvidence["parts"] = [], rawParts: { sha256: string; content: unknown }[] = [];
   const digests = new Set<string>(), machines = new Set<string>(), observations = new Map<string, string>();
+  let format: 1 | 2 | undefined;
   const observe = (machine: string, path: string, digest: string) => {
     const key = canonicalScopedJson([machine, path]), previous = observations.get(key);
     if (previous !== undefined && previous !== digest) throw new Error("Conflicting source digest observations");
@@ -1519,8 +1776,11 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
   };
   for (const entry of raw.parts) {
     shape(entry, ["sha256", "content"]);
+    if (record(entry.content) && entry.content.version === 2) assertEvidenceBudget(entry.content);
     if (!digestText(entry.sha256) || digests.has(entry.sha256) || hash(`${canonicalScopedJson(entry.content)}\n`) !== entry.sha256) throw new Error("Part digest mismatch or duplicate");
     checkPart(entry.content, raw.cohort);
+    if (format !== undefined && format !== entry.content.version) throw new Error("Mixed evidence formats");
+    format = entry.content.version;
     if (machines.has(entry.content.machine)) throw new Error("Duplicate machine part");
     machines.add(entry.content.machine); digests.add(entry.sha256);
     const machine = entry.content.machine;
@@ -1536,7 +1796,8 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
     const content = { ...entry.content, machineDirectory: entry.content.machineDirectory ?? missingDirectory,
       configuration: entry.content.configuration ?? [],
       errors: complete ? entry.content.errors : [...entry.content.errors, { code: "legacy-part-incomplete" }] };
-    parts.push({ sha256: entry.sha256, content: content as ReplayPart });
+    // SLIM-JOIN: db-core must recognize v2 during history classification.
+    parts.push({ sha256: entry.sha256, content: content as unknown as ReplayPart });
   }
   for (const part of parts) for (const binding of part.content.childBindings) {
     const origin = parts.find(candidate => candidate.content.machine === binding.origin);
@@ -1573,6 +1834,8 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
   holders.sort((a, b) => order(a.key, b.key));
   const evidence: CohortEvidence = { cohort: raw.cohort, parts, writers, stores, holders };
   const canonical = { version: 1, cohort: raw.cohort, parts: rawParts, writers, stores, holders, resolutions: raw.resolutions };
+  // Bundle hashing has no trailing newline; the budget helper charges one.
+  if (format === 2) assertEvidenceBudget(canonical, compactLimit + 1);
   // Only departures reached from an ordered home chain can discharge a participant operation.
   const pending = new Set(parts.flatMap(({ content }) => (content.journal?.tables.roam_operations?.rows ?? [])
     .filter(row => row.result_json == null).map(row => canonicalScopedJson([content.machine, row.operation_id ?? null]))));
@@ -1600,5 +1863,6 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
       }
     }
   }
+  options.onFormat?.(format ?? 1);
   return { sha256: hash(canonicalScopedJson(canonical)), verdicts, impacts: fileImpact(verdicts) };
 }

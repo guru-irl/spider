@@ -14,7 +14,7 @@ function replay(bundle: Manifest) {
   const { facts, context } = replayUpgradeEvidence(bundle, pending);
   const files: CollectedFile[] = [];
   for (const { content: part } of bundle.evidence!.bundle.parts) {
-    if (part.version !== 1 || part.cohort !== bundle.cohort) throw new Error("Different cohort part");
+    if (part.version !== 1 && part.version !== 2 || part.cohort !== bundle.cohort) throw new Error("Different cohort part");
     // Inspect retained journal rows even if a checkpoint is missing: the
     // operation may have started before the first session ID was recorded.
     const journal = (part as typeof part & { journal?: { tables: LegacyInventory["tables"] } | null }).journal;

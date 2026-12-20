@@ -26,7 +26,7 @@ export type UpgradePlan = {
 // Selection operates on the unwrapped contents. Only the strict inventory
 // reader can supply the retained bundle and its independently computed findings.
 type SelectionPart = {
-  version: 1;
+  version: 1 | 2;
   cohort: string;
   machine: MachineId;
   sources: { globalRoot: string };

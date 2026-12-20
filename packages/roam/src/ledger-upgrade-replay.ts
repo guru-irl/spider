@@ -1,4 +1,6 @@
 import { readDepartures } from "./ledger-upgrade-moves";
+import { assertEvidenceBudget, checkPart, EVIDENCE_COMPACT_BUNDLE_LIMIT } from "./ledger-upgrade-inventory";
+import type { ReplayPart } from "@spider/db-core/roam/upgrade-input";
 import { join } from "node:path";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
@@ -34,6 +36,12 @@ export class UnsupportedResolutions extends Error {
 }
 
 export function checkedPlan(bundle: InventoryBundle, releaseDigest: Sha, limit: number, resolutions: UpgradePlan["resolutions"]): UpgradePlan {
+  const formats = new Set(bundle.parts.map(part => part.content.version));
+  if (formats.size !== 1 || [...formats].some(format => format !== 1 && format !== 2)) throw new Error("Mixed evidence formats");
+  if (formats.has(2)) {
+    assertEvidenceBudget(bundle, EVIDENCE_COMPACT_BUNDLE_LIMIT + 1);
+    for (const { content } of bundle.parts) checkPart(content, bundle.cohort);
+  }
   if (!Number.isSafeInteger(limit) || limit < 1 || !Array.isArray(resolutions)) throw new Error("Invalid confirmed plan");
   if (resolutions.length !== 0) throw new UnsupportedResolutions();
   return { version: 1, bundleSha256: evidenceDigest(bundle), releaseDigest, limit, resolutions, ...planIdentity(bundle) };
@@ -43,6 +51,12 @@ export function checkedPlan(bundle: InventoryBundle, releaseDigest: Sha, limit: 
 export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>): { facts: ReplayedCut; context: RetiredCopy[] } {
   if (!manifest.evidence) throw new Error("Missing verified inventory");
   const { bundle, plan, verdicts } = manifest.evidence;
+  const formats = new Set(bundle.parts.map(part => part.content.version));
+  if (formats.size !== 1 || [...formats].some(format => format !== 1 && format !== 2)) throw new Error("Mixed evidence formats");
+  if (formats.has(2)) {
+    assertEvidenceBudget(bundle, EVIDENCE_COMPACT_BUNDLE_LIMIT + 1);
+    for (const { content } of bundle.parts) checkPart(content, bundle.cohort);
+  }
   if (manifest.resolutions.length || plan.resolutions.length || bundle.resolutions.length) throw new UnsupportedResolutions();
   const { generation, hub } = planIdentity(bundle);
   if (plan.bundleSha256 !== evidenceDigest(bundle) || generation !== plan.generation || hub !== plan.hub ||
@@ -107,5 +121,5 @@ export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>):
     }
   }
   return { facts: { hub, release: plan.releaseDigest, limit: plan.limit, generation, writers, observed: writers, owners, missing,
-    pins, placements, backup, operations: [], readDeparture: readDepartures(bundle.parts.map(part => part.content), pending) }, context };
+    pins, placements, backup, operations: [], readDeparture: readDepartures(bundle.parts.map(part => part.content) as unknown as ReplayPart[], pending) }, context };
 }

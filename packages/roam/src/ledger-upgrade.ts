@@ -18,6 +18,8 @@ import { confirmedFiles, confirmUpgrade, verifyHomeEvidence } from "./ledger-upg
 import { assertPreservedCutover, coldDatabaseDigest, collectOffline, copyCommittedDatabase, cutoverDigest, cutoverFileDigest, EVIDENCE_BUNDLE_LIMIT, EVIDENCE_COMPACT_BUNDLE_LIMIT, inspectBundleFile, UnsupportedConversationMetadataError, VectorExtensionError, type RecoverySource } from "./ledger-upgrade-inventory";
 import { checkedPlan, UnsupportedResolutions, type RetiredCopy } from "./ledger-upgrade-replay";
 import { readLocalRoamIdentity } from "./local-identity";
+import { verifyRepoDisposition } from "../../db-core/src/ledger-v15-upgrade";
+import type { Unit } from "./deploy-ledger-local";
 
 class MissingJournalError extends Error {
   constructor() { super("Journal missing before writing"); }
@@ -252,7 +254,8 @@ function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 |
   throw new Error("Missing or changed confirmed backup");
 }
 
-function verifyRetainedTarget(db: Db, file: CheckedFile, backup: string, current: Buffer | string | Db["raw"], backupHash: Sha): void {
+function verifyRetainedTarget(db: Db, file: CheckedFile, backup: string, current: Buffer | string | Db["raw"], backupHash: Sha,
+  verifyRepo = false): void {
   const layout = validateRoamLayout(db, file.inventory.scope, "inspect"), key = file.inventory.storeKey;
   if (!layout.captureSafe || layout.needsWrite || layout.triggerDrift.length || !key || storeScope(key) !== file.inventory.scope) {
     throw new Error("Changed committed cutover layout");
@@ -265,7 +268,8 @@ function verifyRetainedTarget(db: Db, file: CheckedFile, backup: string, current
   const proofs = db.prepare("SELECT k,proof FROM roam_ledger_upgrade").all() as { k: string; proof: string }[];
   if (proofs.some(proof => !allowed.has(proof.k))) throw new Error("Unexpected committed cutover proof");
   const repoProof = proofs.find(proof => proof.k === canonicalScopedJson(["home-readback"]));
-  if (repoProof && repoProof.proof !== canonicalScopedJson({ version: 1,
+  if (verifyRepo) verifyRepoReadback(db, file, backupHash);
+  else if (repoProof && repoProof.proof !== canonicalScopedJson({ version: 1,
     backup: backupHash, homes: file.homes })) throw new Error("Changed repository readback");
   const ack = readAck(db, key as StoreKey, file.machine);
   if (ack && (ack.manifest !== file.manifest || ack.generation !== file.generation || ack.receiver.instance !== file.inventory.file.instance ||
@@ -297,8 +301,32 @@ function withBackupSnapshot<T>(path: string, sha256: Sha, read: (copy: string) =
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
+function verifyRepoReadback(db: Db, file: CheckedFile, backup: Sha): void {
+  if (file.inventory.scope !== "repo") return;
+  const actual = db.prepare("SELECT proof FROM roam_ledger_upgrade WHERE k=?").pluck().get('["home-readback"]');
+  if (actual === undefined) {
+    verifyRepoDisposition(file.inventory, []);
+    return;
+  }
+  if (typeof actual !== "string") throw new Error("Changed repository readback");
+  const decoded = parseRoamJson(actual);
+  if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) throw new Error("Changed repository readback");
+  const saved = decoded as Record<string, unknown>;
+  if (Object.keys(saved).sort().join(",") !== "backup,homes,version" ||
+      saved.version !== 1 || saved.backup !== backup || !Array.isArray(saved.homes) || !saved.homes.length ||
+      canonicalScopedJson(saved) !== actual) throw new Error("Changed repository readback");
+  const available = new Set(file.homes.map(home => canonicalScopedJson(home))), used = new Set<string>();
+  for (const home of saved.homes) {
+    const encoded = canonicalScopedJson(home);
+    if (!available.has(encoded) || used.has(encoded)) throw new Error("Changed repository readback");
+    used.add(encoded);
+  }
+  verifyRepoDisposition(file.inventory, saved.homes as HomeProof[]);
+}
+
 /** Never let SQLite open a cold WAL source merely to inspect a possible retry. */
-function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false, cutover?: string, format: 1 | 2 = 1): { homes: HomeProof[]; backup: { path: string; sha256: Sha } } {
+export function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false, cutover?: string, format: 1 | 2 = 1,
+  verifyRepo = false): { homes: HomeProof[]; backup: { path: string; sha256: Sha } } {
   const path = file.inventory.file.path;
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "spider-upgrade-")));
   try {
@@ -318,7 +346,8 @@ function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = fa
     try {
       const sha256 = committedUpgrade(db, file, hub), backupPath = verifyBackup(file, sha256, cutover, format);
       backup = { path: backupPath, sha256 };
-      if (cutover) withBackupSnapshot(backupPath, sha256, backupCopy => verifyRetainedTarget(db, file, backupCopy, copy, sha256));
+      if (verifyRepo) verifyRepoReadback(db, file, sha256);
+      if (cutover) withBackupSnapshot(backupPath, sha256, backupCopy => verifyRetainedTarget(db, file, backupCopy, copy, sha256, verifyRepo));
       if (exportHomes) for (const cut of file.roots) {
         if (cut.kind !== "home") continue;
         const root = readRoot(db, cut.project, cut.root), { through: _, digest: _digest, ...pin } = cut.home;
@@ -351,6 +380,49 @@ function finishCommittedFile(db: Db, file: CheckedFile): void {
 
 export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: MachineId, context: readonly RetiredCopy[] = [], format: 1 | 2 = 1,
   checkJournal: () => void = () => {}): void {
+  upgradeLocalFiles(files, manifestHub, context, format, checkJournal);
+}
+
+/** Select only a complete unit from the independently derived order. */
+export function selectLocalUnit(files: readonly CheckedFile[], unit: Unit, ordered: readonly Unit[]): readonly CheckedFile[] {
+  const ids = new Set<string>(), seen = new Set<string>();
+  let selected: Unit | undefined;
+  for (const candidate of ordered) {
+    if (!candidate.id || ids.has(candidate.id) || !candidate.files.length ||
+        candidate.requires.some(id => !ids.has(id)) || new Set(candidate.requires).size !== candidate.requires.length) {
+      throw new Error("Invalid unit order");
+    }
+    ids.add(candidate.id);
+    if (candidate.id === unit.id) selected = candidate;
+    for (const path of candidate.files) {
+      const key = canonicalScopedJson([candidate.machine, path]);
+      if (seen.has(key)) throw new Error("Duplicate unit file");
+      seen.add(key);
+    }
+  }
+  if (!selected || canonicalScopedJson(selected) !== canonicalScopedJson(unit) || !files.length ||
+      selected.machine !== files[0].machine) throw new Error("Unplanned unit");
+  for (const file of files) {
+    const candidates = ordered.filter(candidate => candidate.machine === file.machine && candidate.files.includes(file.inventory.file.path));
+    if (candidates.length !== 1 || (candidates[0].pass === "repo") !== (file.inventory.scope === "repo")) {
+      throw new Error("Unit coverage differs from confirmed local files");
+    }
+  }
+  const chosen = files.filter(file => selected!.files.includes(file.inventory.file.path));
+  if (chosen.length !== selected.files.length) throw new Error("Unit contains an unconfirmed file");
+  return chosen;
+}
+
+/** The order is derived from the sealed manifest, not from caller-selected paths. */
+export function upgradeLocalPass(files: readonly CheckedFile[], manifestHub: MachineId, context: readonly RetiredCopy[], format: 1 | 2,
+  checkJournal: () => void, unit: Unit, ordered: readonly Unit[]): void {
+  const selected = selectLocalUnit(files, unit, ordered);
+  for (const file of selected) if (file.inventory.scope === "repo") verifyRepoDisposition(file.inventory, file.homes);
+  upgradeLocalFiles(files, manifestHub, context, format, checkJournal, new Set(selected), true);
+}
+
+function upgradeLocalFiles(files: readonly CheckedFile[], manifestHub: MachineId | undefined, context: readonly RetiredCopy[], format: 1 | 2,
+  checkJournal: () => void, selected?: ReadonlySet<CheckedFile>, verifyRepo = false): void {
   const binding = confirmedLocalBinding(files, manifestHub);
   const targets = new Map<string, string>();
   for (const copy of context) {
@@ -364,7 +436,7 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
   const pending: CheckedFile[] = [], complete: CheckedFile[] = [];
   for (const file of files) {
     if (coldVersion(file.inventory.file.path) === 15) {
-      verifyCommittedFile(file, binding.hub, false, targets.get(file.inventory.file.path), format);
+      verifyCommittedFile(file, binding.hub, false, targets.get(file.inventory.file.path), format, verifyRepo);
       complete.push(file);
     } else pending.push(file);
   }
@@ -380,9 +452,10 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
   const checkCompletedBackups = () => {
     for (const file of complete) {
       const digest = targets.get(file.inventory.file.path), db = handles.get(file)!;
-      if (digest) {
+      if (digest || verifyRepo) {
         const sha256 = committedUpgrade(db, file, binding.hub), backup = verifyBackup(file, sha256, digest, format);
-        withBackupSnapshot(backup, sha256, copy => verifyRetainedTarget(db, file, copy, db.raw, sha256));
+        if (verifyRepo) verifyRepoReadback(db, file, sha256);
+        if (digest) withBackupSnapshot(backup, sha256, copy => verifyRetainedTarget(db, file, copy, db.raw, sha256, verifyRepo));
       }
     }
   };
@@ -427,7 +500,7 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
       }).immediate();
     }
     checkCompletedBackups();
-    const backups = pending.map(file => {
+    const backups = pending.filter(file => !selected || selected.has(file)).map(file => {
       checkJournal();
       checkRetained();
       checkCompletedBackups();
@@ -437,6 +510,7 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
     });
     checkCompletedBackups();
     for (const file of complete) {
+      if (selected && !selected.has(file)) continue;
       checkJournal();
       checkRetained();
       checkCompletedBackups();
@@ -632,10 +706,14 @@ export function verifyCollectedSources(local: ManifestPart, scratchRoot: string,
 
 // This is an origin-local observation, not a fleet barrier. A trusted controller
 // must collect every matching result under a continuous writer fence.
-function preflightPlan(path: string, manifest: Manifest, cohort: string, confirmation: string, homes: readonly HomeProof[]) {
+export function preflightPlan(path: string, manifest: Manifest, cohort: string, confirmation: string, homes: readonly HomeProof[],
+  globalRoot: string = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider"), verifyRepo: boolean = false): {
+    localFiles: CheckedFile[]; localContext: RetiredCopy[]; format: 1 | 2; machine: MachineId; checkJournal: () => void;
+    partDigest: string; planDigest: string; releaseDigest: Sha;
+  } {
   const { bundle, plan } = manifest.evidence!;
   const { files: checked, context } = confirmUpgrade(manifest, cohort, confirmation, homes);
-  const root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
+  const root = globalRoot;
   const config = readLocalRoamIdentity(root);
   const entry = bundle.parts.find(part => part.content.machine === config.machineId), local = entry?.content;
   if (!entry || !local || local.sources.globalRoot !== root || config.hubMachineId !== plan.hub || plan.limit > config.limits.replyBytes) {
@@ -656,7 +734,7 @@ function preflightPlan(path: string, manifest: Manifest, cohort: string, confirm
         throw new Error("Retired source changed before recovery");
       }
     }
-    const { backup } = verifyCommittedFile(file, plan.hub, false, copy?.source.cutoverDigest, local.version);
+    const { backup } = verifyCommittedFile(file, plan.hub, false, copy?.source.cutoverDigest, local.version, verifyRepo);
     recovery.set(file.inventory.file.path, { inventory: file.inventory, ...backup });
   }
   const checkJournal = () => {
@@ -677,11 +755,22 @@ function preflightPlan(path: string, manifest: Manifest, cohort: string, confirm
   if (pending.length) preflightConfirmedLocal(pending, plan.hub, local.version);
   for (const file of localFiles.filter(file => !pending.includes(file))) {
     const cutover = localContext.find(copy => copy.target.path === file.inventory.file.path)?.source.cutoverDigest;
-    verifyCommittedFile(file, plan.hub, false, cutover, local.version);
+    verifyCommittedFile(file, plan.hub, false, cutover, local.version, verifyRepo);
   }
   checkJournal();
   return { localFiles, localContext, format: local.version, machine: local.machine, checkJournal,
     partDigest: entry.sha256, planDigest: confirmation, releaseDigest: plan.releaseDigest };
+}
+
+/** A preflight-confirmed source is either still original or a verified commit. */
+export function localFileStatus(file: CheckedFile, hub: MachineId, context: readonly RetiredCopy[], format: 1 | 2): "untouched" | "committed" {
+  if (coldVersion(file.inventory.file.path) === 15) {
+    const cutover = context.find(copy => copy.target.path === file.inventory.file.path)?.source.cutoverDigest;
+    verifyCommittedFile(file, hub, false, cutover, format, true);
+    return "committed";
+  }
+  preflightConfirmedLocal([file], hub, format);
+  return "untouched";
 }
 
 function applyPlan(path: string, manifest: Manifest, cohort: string, confirmation: string, homes: readonly HomeProof[]) {

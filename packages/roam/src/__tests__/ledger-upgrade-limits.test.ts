@@ -360,6 +360,7 @@ it.each(["rows", "bytes"] as const)("holds an oversized journal by %s before loa
   expect(part.journal).toBeNull();
   expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "journal-unavailable", path: journal,
     detail: expect.stringMatching(/evidence.*(row|size).*limit/i) })]));
+  if (problem === "rows") expect(part.errors.find(error => error.code === "journal-unavailable")?.detail).toContain("--format 2");
   expect(loaded).toBe(0);
 });
 
@@ -590,6 +591,8 @@ it("validates compact summaries and event projections at the bundle boundary", (
   expect(publish()).toThrow();
   projection.owners = null;
   projection.total = 2_000_001;
+  expect(publish()).not.toThrow();
+  projection.total = 10_000_001;
   expect(publish()).toThrow();
   projection.owners = [];
   projection.total = 0;
@@ -858,7 +861,7 @@ it("compares a private backup file with the fenced target without a backup buffe
 it("budgets a compact journal independently of conservative project estimates", () => {
   const f = fixture(), work = createReplica("worktree", MACHINE), path = work.db.raw.name;
   work.db.exec(`ALTER TABLE sessions ADD COLUMN extra TEXT;
-    INSERT INTO sessions(id,started_at,origin_machine,extra) VALUES ('parent',1,'${MACHINE}',printf('%.*c',12582912,'x'))`);
+    INSERT INTO sessions(id,started_at,origin_machine,extra) VALUES ('parent',1,'${MACHINE}',printf('%.*c',16777216,'x'))`);
   work.db.close();
   f.source.projects.push({ path, project: work.root });
   const observed = inspectLegacyFile(path, "worktree", { scratchRoot: f.outside, nativeProject: work.root, format: 2, evidenceBudget: true });
@@ -870,13 +873,14 @@ it("budgets a compact journal independently of conservative project estimates", 
   const recovery = new Map([[path, { inventory, path: backup, sha256: createHash("sha256").update(readFileSync(backup)).digest("hex") }]]);
   const roam = join(f.global.root, "roam"); mkdirSync(roam);
   const db = openDb(join(roam, "journal.db"));
-  db.exec(`CREATE TABLE evidence(body TEXT); INSERT INTO evidence VALUES (printf('%.*c',6291456,'x'));
-    INSERT INTO evidence VALUES (printf('%.*c',6291456,'y'))`);
+  db.exec(`CREATE TABLE evidence(body TEXT);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5)
+    INSERT INTO evidence SELECT printf('%.*c',8388608,'x') FROM n`);
   db.close();
   const part = collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside, format: 2, recovery });
   expect(part.files.find(file => file.path === path)?.kind).toBe("present");
   expect(part.journal).not.toBeNull();
-  expect(part.journal?.tables.evidence?.rows).toHaveLength(2);
+  expect(part.journal?.tables.evidence?.rows).toHaveLength(5);
   expect(part.errors.some(error => error.code === "journal-unavailable")).toBe(false);
 });
 
@@ -892,4 +896,17 @@ it("charges retained journal bytes rather than multiplying unchanged payloads", 
   expect(part.journal).not.toBeNull();
   expect(part.journal?.tables.evidence?.rows).toHaveLength(6);
   expect(part.errors.some(error => error.code === "journal-unavailable")).toBe(false);
+});
+
+
+it("names the manifest when a compact part exceeds its byte limit", () => {
+  const f = fixture(), file = join(f.outside, "oversized-bundle.json");
+  const fd = openSync(file, "w", 0o600);
+  try {
+    writeSync(fd, '{"version":1,"cohort":"fixture","parts":[{"sha256":"x","content":{"version":2,"padding":"');
+    const chunk = Buffer.alloc(8 * 1024 * 1024, 120);
+    for (let i = 0; i < 17; i++) writeSync(fd, chunk);
+    writeSync(fd, '"}}],"writers":[],"stores":[],"holders":[],"resolutions":[]}');
+  } finally { closeSync(fd); }
+  expect(() => inspectBundleFile(file)).toThrow(`Evidence part size exceeds limit: ${file}`);
 });

@@ -2731,6 +2731,21 @@ it("runs a read-only local preflight bound to the confirmed plan and source part
 });
 
 
+it("reports a missing journal when it disappears during backup", () => {
+  const { plan, apply, global, local } = fixture();
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global), journal = join(local.globalRoot, "roam", "journal.db");
+  let moved = false;
+  atBackupPublication(() => { if (!moved) { moved = true; renameSync(journal, `${journal}.saved`); } });
+  const result = apply(planned.out);
+  expect(moved).toBe(true);
+  expect(result.code).not.toBe(0);
+  expect(result.err).toContain("Journal missing");
+  expect(readFileSync(global)).toEqual(before);
+});
+
+
 it("refuses store commits when the cold journal changes during backup", () => {
   const { plan, apply, global, local, f } = fixture();
   const planned = plan();

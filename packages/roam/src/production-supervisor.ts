@@ -42,6 +42,7 @@ import { HerdrError, parseCore } from "@spider/herdr/client/parse";
 import { requireCoreAvailable } from "@spider/herdr/client/liveness";
 
 import { readSupervisorCorePin, supervisorCoreEnvironment, type SupervisorCorePin } from "./enrollment";
+import { readPause } from "./maintenance";
 export interface SupervisorCore {
   pin: SupervisorCorePin; identity: import("@spider/herdr").CoreIdentity; pid: number; env: Readonly<NodeJS.ProcessEnv>;
 }
@@ -399,7 +400,7 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
       } catch { /* Placement is best effort; a failed lookup must not change owner liveness. */ }
       return observed;
     }
-    const supervisor = createParticipantSupervisor({ root, agent: runtime.agent, clock, diagnostics, connection,
+    const supervisor = createParticipantSupervisor({ root, agent: runtime.agent, clock, diagnostics, connection, paused: () => readPause(root) !== null,
       async identityCurrent() { const current = readLocalIdentity(root); return current.role === "box" && current.machineId === runtime.config.machineId && current.hubMachineId === runtime.config.hubMachineId && participantCaptureReady(root, current.machineId); },
       events: createSupervisorEvents(runtime.db.raw.name, eventClient),
       async beforeInspect(sessionId) { await observeHosting({ ...hosting, sessionId }); },
@@ -416,6 +417,7 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
             bootId: system.bootId, limits: system.limits, shell: system.shell ?? "/bin/sh", sessionBytes: runtime.config.limits.sessionBytes } });
         let launched: Awaited<ReturnType<typeof adapter.launch>>;
         try {
+          if (readPause(root) !== null) return { code: 3, reason: "maintenance-paused", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: null };
           launched = await adapter.launch({ sessionId: intent.sessionId, file: intent.file, cwd: intent.cwd, epoch: intent.epoch, moveId: intent.moveId,
             pi: absolutePi, sha256: createHash("sha256").update(bytes).digest("hex"), operationId }, { mode: mode === "initial" ? "fresh" : "reconcile", beforeSpawn });
         } catch (error) {

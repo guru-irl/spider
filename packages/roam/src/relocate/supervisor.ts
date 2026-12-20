@@ -7,6 +7,7 @@ export type LocalHomeSupervisorPorts = HomeSupervisorPorts & { clearRefusal?(ses
 
 export type StopSupervisorPorts = LocalHomeSupervisorPorts & {
   catalog?: Db;
+  paused?(): boolean;
   stopStopped(home: StoppedHome): Promise<StopObservation>;
 };
 
@@ -81,11 +82,12 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         await stopSession(sessionId);
         continue;
       }
-      if (home.state !== "running") continue;
+      if (home.state !== "running" || ports.paused?.()) continue;
       if (placementRefusal) { report(sessionId,placementRefusal); continue; }
       try {
         if (!placement) { report(sessionId, { code: "destination-copy-missing", message: "The local session copy is missing.", nextStep: "Restore a local copy before starting this session." }); continue; }
         const owner = await ports.owner(sessionId);
+        if (ports.paused?.()) continue;
         if (owner.kind === "unknown") {
           report(sessionId, { code: "start-pending", message: "The local session owner is unknown.", nextStep: "Check the local session owner before trying again." });
           continue;
@@ -97,12 +99,13 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         // Refresh membership even for a live owner: a restored source home may
         // have a newer epoch after an uncertain moving-home publication.
         const activated = await ports.activate(home, placement);
+        if (ports.paused?.()) continue;
         if (!activated.ok) { report(sessionId, activated.refusal); continue; }
         if (owner.kind === "live") { clearRefusal(sessionId); continue; }
         const result = await ports.start(home, placement);
         if (!result.ok) report(sessionId, result.refusal);
         else clearRefusal(sessionId);
-      } catch { report(sessionId, unavailable()); }
+      } catch { if (!ports.paused?.()) report(sessionId, unavailable()); }
     }
   }
 

@@ -33,7 +33,7 @@ export async function stopParticipantWithExclusion(db: Db, sessionId: string, be
   return result;
 }
 export function createParticipantSupervisor(input: {
-  root: string; agent: AgentPorts; clock: Clock; identityCurrent?(): Promise<boolean>;
+  root: string; agent: AgentPorts; clock: Clock; identityCurrent?(): Promise<boolean>; paused?(): boolean;
   connection?: SupervisorPorts["connection"]; events: { subscribe(listener: () => void): () => void };
   /** Refresh external stop evidence before reading authoritative intent. */
   beforeInspect?(sessionId: string): Promise<void>;
@@ -96,7 +96,7 @@ export function createParticipantSupervisor(input: {
       return entries.length ? `${launchId}-restart-${entries.length}` : launchId;
     },
   });
-  return createSupervisor({ connection: input.connection, clock: input.clock, journal: input.agent.journal, intents, runningIntents: trusted, events: input.events,
+  return createSupervisor({ connection: input.connection, paused: input.paused, clock: input.clock, journal: input.agent.journal, intents, runningIntents: trusted, events: input.events,
     inspect, launch,
     async hostingWarning(id, warning) { writeLocal(global, HOSTING_WARNING_CODE, id, warning ?? undefined); },
     async readHostingWarning(id) { const warning = readLocal<unknown>(global, HOSTING_WARNING_CODE, id); return validHostingWarning(warning) ? warning : undefined; },

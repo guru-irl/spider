@@ -354,6 +354,7 @@ describe("v0 controls", () => {
     } finally {await hub.stop();source.close();}
   });
   it("v0 CLI and supervisor entrypoints bypass legacy services",async()=>{
+    const root=socketRoot(); mkdirSync(join(root,"roam"),{mode:0o700}); vi.stubEnv("SPIDER_GLOBAL_ROOT",root);
     const f=fixture(),hubStop=vi.fn(async()=>{}),supervisorStop=vi.fn(async()=>{});
     const hub=vi.fn(async()=>{queueMicrotask(()=>process.emit("SIGTERM"));return {stop:hubStop};});
     const supervisor=vi.fn(async()=>{queueMicrotask(()=>process.emit("SIGTERM"));return {stop:supervisorStop};});

@@ -10,6 +10,7 @@ import { parseV0AgentReply, parseV0AgentRequest, parseV0RelayAgentRequest, V0_IN
 import { readPeerRevocation } from "./revocation";
 import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-catalog";
 import { requestV0Services, runV0Service, type V0PlacementControlServices } from "./relocate/service";
+import { startMaintenanceHub } from "./maintenance-hub";
 import { startV0Hub, runV0Agent, V0HubLockRefusal, recoverMacHomeWithoutHub } from "./relocate/runtime";
 import type { V0Result } from "./relocate/types";
 import { corePinDiagnostics, corePinDiagnosticText } from "./core-pin-diagnostics";
@@ -354,7 +355,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   }
   if (argv[0] === "roam" && argv[1] === "hub-v0") {
     if(argv.length!==2){io.err("Use spider roam hub-v0.\n");return 2;}
-    try{await runV0Service(()=> (options?.v0?.hub ?? startV0Hub)(root));return 0;}
+    try{await runV0Service(()=>startMaintenanceHub(root, () => (options?.v0?.hub ?? startV0Hub)(root)));return 0;}
     catch(error){io.err(error instanceof V0HubLockRefusal ? `${error.message}\n` : "The v0 hub could not start. Check the local roaming configuration.\n");return 1;}
   }
   if (argv[0] === "roam" && ["relocate", "set-home"].includes(argv[1])) {
@@ -667,13 +668,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   }
   if (argv[0] === "roam" && argv[1] === "hub" && argv.length === 2) {
     try {
-      const hub = await startProductionHub(root, { moveFactory: options?.moveFactory, placementFactory: options?.placementFactory });
-      try {
-        await new Promise<void>(done => {
-          const stop = () => { process.off("SIGINT", stop); process.off("SIGTERM", stop); done(); };
-          process.once("SIGINT", stop); process.once("SIGTERM", stop);
-        });
-      } finally { await hub.stop(); }
+      await runV0Service(() => startMaintenanceHub(root, () => startProductionHub(root, {
+        moveFactory: options?.moveFactory, placementFactory: options?.placementFactory,
+      })));
       return 0;
     } catch { io.err("Cannot start the roaming hub. Run spider roam doctor.\n"); return 1; }
   }

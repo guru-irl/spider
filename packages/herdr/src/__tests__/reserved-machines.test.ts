@@ -24,6 +24,14 @@ function scanTestSource(file: string, text: string): string[] {
     if (ts.isVariableDeclaration(owner) && owner.type?.getText(source) === 'Hlc') return true;
     return ts.isCallExpression(owner) && ['compareHlc', 'observeHlc'].includes(owner.expression.getText(source));
   };
+  const isDeployMachineIdentity = (node: ts.PropertyAssignment): boolean => {
+    if (!ts.isStringLiteral(node.initializer) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(node.initializer.text) ||
+        !ts.isObjectLiteralExpression(node.parent)) return false;
+    const properties = node.parent.properties.filter(ts.isPropertyAssignment);
+    if (properties.length !== node.parent.properties.length) return false;
+    const fields = properties.map(p => p.name.getText(source).replace(/^['"]|['"]$/g, '')).sort().join(',');
+    return fields === 'beforeSha256,machine,outcome,proof' || fields === 'doctor,machine,status,sync';
+  };
   const walk = (node: ts.Node) => {
     if (ts.isPropertyAssignment(node)) {
       const key = node.name.getText(source).replace(/^['"]|['"]$/g, '');
@@ -33,7 +41,7 @@ function scanTestSource(file: string, text: string): string[] {
       const machineConfig = key === 'name' && ts.isObjectLiteralExpression(node.parent)
         && node.parent.properties.some(p => ts.isPropertyAssignment(p) && p.name.getText(source) === 'runtime');
       const machineProperty = ['machine', 'machineName', 'on', 'spider.machine'].includes(key)
-        && !(key === 'machine' && isClockMachine(node));
+        && !(key === 'machine' && (isClockMachine(node) || isDeployMachineIdentity(node)));
       if ((machineConfig || machineProperty) && ts.isStringLiteral(value) && value.text !== 'spider.machine') check(value, value.text);
       // Rate-table model aliases are not machine aliases.
       const modelRates = ts.isObjectLiteralExpression(node.parent) && node.parent.properties.some(p => ts.isPropertyAssignment(p) && p.name.getText(source) === 'tiers');
@@ -84,6 +92,20 @@ it('distinguishes clock identities from machine and SSH destinations', () => {
     'fixture.test.ts:5: unreserved test machine unsafe.example',
   ]);
 }, 5000);
+
+it('recognizes deploy machine IDs without exempting UUID destinations', () => {
+  const id = '00000000-0000-4000-8000-000000000003';
+  const text = [
+    `const health = { machine: "${id}", doctor: "ok", status: "ok", sync: "ok" };`,
+    `const peer = { machine: "${id}", outcome: "held", proof: null, beforeSha256: "x" };`,
+    `const route = { machine: "${id}" };`,
+    'const badHealth = { machine: "unsafe.example", doctor: "ok", status: "ok", sync: "ok" };',
+  ].join('\n');
+  expect(scanTestSource('fixture.test.ts', text)).toEqual([
+    `fixture.test.ts:3: unreserved test machine ${id}`,
+    'fixture.test.ts:4: unreserved test machine unsafe.example',
+  ]);
+});
 
 it.each([
   ['machine', 'const selection = { machine: "unsafe.example" };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],

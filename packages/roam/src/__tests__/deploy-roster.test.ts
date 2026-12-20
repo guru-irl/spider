@@ -283,6 +283,14 @@ test("shell PID is not the Pi owner", async () => {
   const renewedJoin = await api.observeKnownProcesses(site,[],renewedPresence);
   expect(renewedJoin.rows).toMatchObject([{presence:{turn:{seq:7,renewedAt:101}}}]);
   expect(renewedJoin.unknown).toBe(1);
+  for (const drift of [{seq:8},{since:2}]) {
+    const before = snapshot.rows[0].presence;
+    let reads = 0;
+    const changed = await api.observeKnownProcesses(site,[],{...sources,presence:async()=>
+      ++reads === 1 ? [before] : [{...before,turn:{...before.turn,...drift}}]});
+    expect(changed.rows).toEqual([]);
+    expect(changed.unknown).toBeGreaterThan(1);
+  }
   let presenceReads = 0;
   const changedPresence = {...sources,presence:async()=>++presenceReads === 1 ? [snapshot.rows[0].presence] : [{...snapshot.rows[0].presence,selection:{provider:'fixture',model:'other',thinking:'high'}}]};
   const changedJoin = await api.observeKnownProcesses(site,[],changedPresence);

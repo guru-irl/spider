@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, realpathSync
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import type { Peer, Transport } from "../contracts";
 import type { ProbeFileRoute } from "../preflight-transfer";
 import { withParts } from "../preflight-parts";
@@ -12,6 +12,7 @@ const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const machines = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"];
 const release = "a".repeat(64);
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const partDigest = (content: unknown) => hash(Buffer.from(`${canonicalScopedJson(content)}\n`));
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
@@ -21,8 +22,8 @@ function fixture() {
   const sources = machines.map((machine, i) => ({ version: 1, machine, globalRoot: `/peer${i}`, projects: [], repos: [], transcriptRoots: [], additional: [] }));
   const content = sources.map(source => ({ version: 1, cohort: "demo", machine: source.machine, sources: source, files: [], catalog: null, journal: null,
     machineDirectory: { path: "/machine", kind: "missing" }, configuration: [], headers: [], childBindings: [], errors: [] }));
-  const bytes = content.map((part, i) => Buffer.from(JSON.stringify({ kind: "rehearsal", machine: machines[i], cohort: "demo", content: part, run, releaseSha256: release, digest: evidenceDigest(part) })));
-  const entries = bytes.map((b, i) => ({ machine: machines[i], bytes: b.length, sha256: hash(b), digest: evidenceDigest(content[i]) }));
+  const bytes = content.map((part, i) => Buffer.from(JSON.stringify({ kind: "rehearsal", machine: machines[i], cohort: "demo", content: part, run, releaseSha256: release, digest: partDigest(part) })));
+  const entries = bytes.map((b, i) => ({ machine: machines[i], bytes: b.length, sha256: hash(b), digest: partDigest(content[i]) }));
   const manifest = { run, releaseSha256: release, cohort: "demo", entries };
   const save = () => writeFileSync(join(scratch, "parts.json"), JSON.stringify(manifest), { mode: 0o600 }); save();
   const request = { run, releaseSha256: release, cohort: "demo", machines, sources, metadataSha256: "b".repeat(64), scratch, writers: [], stores: [], holders: [] };
@@ -42,7 +43,7 @@ const transport = {} as Transport;
 
 it("releases only the complete bound set after every peer proves cleanup", async () => {
   const f = fixture();
-  const result = await withParts(f.request as never, transport, async parts => parts.map(p => p.machine), f.ports);
+  const result = await withParts(f.request as never, transport, async parts => parts.map(p => p.content.machine), f.ports);
   expect(result).toEqual(machines);
   expect(f.files.size).toBe(0);
   expect(existsSync(join(f.scratch, "parts-work"))).toBe(false);
@@ -114,7 +115,7 @@ it("holds without a cleanup provider", async () => {
 it("pins the request across asynchronous route discovery", async () => {
   const f = fixture();
   f.ports.peers = async () => { f.request.run = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"; return f.peers; };
-  expect(await withParts(f.request as never, transport, async parts => parts.map(p => p.machine), f.ports)).toEqual(machines);
+  expect(await withParts(f.request as never, transport, async parts => parts.map(p => p.content.machine), f.ports)).toEqual(machines);
 });
 
 it("rejects extra manifest fields rather than accepting a remote path", async () => {
@@ -127,4 +128,11 @@ it("refuses an unsafe enrolled root without reading or inspecting", async () => 
   const f = fixture(); f.peers[0].globalRoot = "/"; let inspected = false;
   await expect(withParts(f.request as never, transport, async () => { inspected = true; }, f.ports)).rejects.toThrow("part-set");
   expect(inspected).toBe(false);
+});
+
+it("preserves a cohort refusal through cleanup", async () => {
+  const f = fixture();
+  expect(await withParts(f.request as never, transport, async () => ({ ok: false, reason: "cohort-incomplete" }), f.ports))
+    .toEqual({ ok: false, reason: "cohort-incomplete" });
+  expect(f.files.size).toBe(0);
 });

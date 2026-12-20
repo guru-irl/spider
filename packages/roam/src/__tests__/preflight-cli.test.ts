@@ -44,6 +44,12 @@ function fixture() {
 }
 
 describe("compatible preflight", () => {
+  it("observes service jobs against the global root both times", async () => {
+    const f = fixture(); const observed: string[] = [];
+    f.ports.observeJobs = async root => { observed.push(root); return [f.job]; };
+    expect(await runPreflight(["--request", f.request], f.io, f.ports)).toBe(0);
+    expect(observed).toEqual([f.root, f.root]);
+  });
   it("passes only after a staged launch and independently confirmed peer cleanup", async () => {
     const f = fixture();
     const exit = await runPreflight(["--request", f.request], f.io, f.ports);

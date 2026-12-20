@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto";
 import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Peer, Transport } from "./contracts";
-import type { LocalRequest, RehearsalRequest } from "./preflight-part";
+import { partPath, type CollectionSite, type LocalRequest, type RehearsalRequest } from "./preflight-part";
+import { parseSourceList, partSha256 } from "./ledger-upgrade-inventory";
+import type { PartsPorts } from "./preflight-parts";
 import type { InventoryBundle } from "./ledger-upgrade-contracts";
 
 type IO = { out(text: string): void; err(text: string): void };
@@ -13,6 +13,9 @@ type Check = { ok: true } | { ok: false; reason: string };
 type Site = { globalRoot: string; machineId: MachineId; peers: readonly Peer[] };
 type Ports = {
   site: Site;
+  parts?: PartsPorts;
+  collectionSite?: CollectionSite;
+  inventory?: Parameters<typeof import("./preflight-part").makePart>[2];
   transportFactory: (site: Site) => Transport;
   makePart?: typeof import("./preflight-part").makePart;
   withParts?: typeof import("./preflight-parts").withParts;
@@ -62,16 +65,13 @@ function validate(request: LocalRequest, site: Site) {
       request.machines.some(id => !admitted.includes(id))) fail("cohort-incomplete");
   if (request.sources.length !== admitted.length || new Set(request.sources.map(source => source.machine)).size !== admitted.length ||
       request.sources.some(source => !admitted.includes(source.machine as MachineId))) fail("cohort-incomplete");
-  for (const source of request.sources) {
-    if (source.version !== 1 || !Array.isArray(source.projects) || !Array.isArray(source.repos) ||
-        !Array.isArray(source.transcriptRoots) || !Array.isArray(source.additional)) fail("request-invalid");
-    pathWithin(request.scratch, source.globalRoot);
-    for (const path of source.transcriptRoots) pathWithin(request.scratch, path);
-    for (const entry of [...source.projects, ...source.repos, ...source.additional]) {
-      pathWithin(request.scratch, entry.path);
-      if (entry.project !== undefined) pathWithin(request.scratch, entry.project);
-    }
+  for (const input of request.sources) {
+    let source: ReturnType<typeof parseSourceList>;
+    try { source = parseSourceList(input); } catch { fail("request-invalid"); }
+    const enrolledRoot = source.machine === site.machineId ? site.globalRoot : site.peers.find(peer => peer.machineId === source.machine)?.globalRoot;
+    if (!enrolledRoot || source.globalRoot !== enrolledRoot) fail("source-mismatch");
   }
+  if (join(request.scratch, "part.json") !== partPath(site.globalRoot, request.run)) fail("request-invalid");
 }
 
 export async function inspectRehearsal(request: RehearsalRequest, ports?: Ports): Promise<Check> {
@@ -84,10 +84,11 @@ export async function inspectRehearsal(request: RehearsalRequest, ports?: Ports)
     const withParts = ports.withParts ?? (await import("./preflight-parts")).withParts;
     return await withParts(request, ports.transportFactory(ports.site), async (parts, directory) => {
       pathWithin(request.scratch, directory); privateDirectory(directory);
-      if (parts.length !== request.machines.length || new Set(parts.map(part => part.machine)).size !== parts.length ||
-          parts.some(part => !request.machines.includes(part.machine as MachineId) || part.cohort !== request.cohort)) fail("cohort-incomplete");
+      if (parts.length !== request.machines.length || new Set(parts.map(part => part.content.machine)).size !== parts.length ||
+          parts.some(part => !request.machines.includes(part.content.machine as MachineId) || part.content.cohort !== request.cohort)) return { ok: false, reason: "cohort-incomplete" } as const;
+      if (parts.some(part => partSha256(part.content) !== part.sha256)) return { ok: false, reason: "part-digest" } as const;
       const bundle: InventoryBundle = { version: 1, cohort: request.cohort,
-        parts: parts.map(content => ({ content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") })),
+        parts: parts.map(part => ({ content: part.content, sha256: part.sha256 })),
         writers: request.writers, stores: request.stores, holders: request.holders, resolutions: [] };
       const temporary = mkdtempSync(join(directory, ".cohort-"));
       try {
@@ -98,7 +99,7 @@ export async function inspectRehearsal(request: RehearsalRequest, ports?: Ports)
         catch { return { ok: false, reason: "inspection-failed" } as const; }
         return migrationHeld(result) ? { ok: false, reason: "migration-holds" } as const : { ok: true } as const;
       } finally { rmSync(temporary, { recursive: true }); }
-    });
+    }, ports.parts);
   } catch (error) { return { ok: false, reason: reason(error) }; }
 }
 
@@ -117,7 +118,7 @@ export async function runRehearsal(input: unknown, io: IO, ports?: Ports): Promi
       validate(value.request, ports.site);
       if (!("machine" in value) || value.machine !== ports.site.machineId) fail("source-mismatch");
       const makePart = ports.makePart ?? (await import("./preflight-part")).makePart;
-      await makePart(value.request, value.machine);
+      await makePart(value.request, value.machine, ports.inventory, ports.collectionSite);
       result = { ok: true };
     } catch (error) { result = { ok: false, reason: reason(error) }; }
   }

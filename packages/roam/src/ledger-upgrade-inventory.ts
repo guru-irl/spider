@@ -21,6 +21,7 @@ const HEADER_LIMIT = 64 * 1024;
 const ENTRY_LIMIT = 10000;
 const ROW_LIMIT = 100000;
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+export const partSha256 = (content: unknown): string => hash(`${canonicalScopedJson(content)}\n`);
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const inside = (root: string, path: string) => { const rel = relative(root, path); return rel === "" || !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -709,7 +710,7 @@ export function collectToFile(cohort: string, sourceFile: string, output: string
     linkSync(temporary, output);
     unlinkSync(temporary);
   } finally { rmSync(directory, { recursive: true, force: true }); }
-  return { sha256: hash(body), files: part.files.length, holds: part.errors.length + part.files.reduce((n, file) => n + file.errors.length, 0) };
+  return { sha256: partSha256(part), files: part.files.length, holds: part.errors.length + part.files.reduce((n, file) => n + file.errors.length, 0) };
 }
 
 
@@ -919,7 +920,7 @@ export function inspectBundleFile(file: string): { sha256: string; verdicts: Ret
   };
   for (const entry of raw.parts) {
     shape(entry, ["sha256", "content"]);
-    if (!digestText(entry.sha256) || digests.has(entry.sha256) || hash(`${canonicalScopedJson(entry.content)}\n`) !== entry.sha256) throw new Error("Part digest mismatch or duplicate");
+    if (!digestText(entry.sha256) || digests.has(entry.sha256) || partSha256(entry.content) !== entry.sha256) throw new Error("Part digest mismatch or duplicate");
     checkPart(entry.content, raw.cohort);
     if (machines.has(entry.content.machine)) throw new Error("Duplicate machine part");
     machines.add(entry.content.machine); digests.add(entry.sha256);

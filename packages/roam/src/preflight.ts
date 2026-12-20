@@ -98,7 +98,7 @@ export async function runPreflight(args: readonly string[], io: IO, ports?: Pref
     const binding: Binding = { version: 1, run, machine: config.machineId, releaseSha256: window.releaseSha256,
       rosterSha256: hash(JSON.stringify([machine, ...roster.map(p => p.machineId)])), observedAt: window.observedAt, expiresAt: window.expiresAt };
     phase = "launch";
-    const jobs = jobsChecked(await ports.observeJobs(roam), config.role), inputs = await ports.launchInputs(stage, stageSha, config.role);
+    const jobs = jobsChecked(await ports.observeJobs(root), config.role), inputs = await ports.launchInputs(stage, stageSha, config.role);
     if (!sameStage(inputs.service, inputs.detached, stage, stageSha, config.role)) return refuse("binding-mismatch");
     const evidence: LaunchCheck[] = [];
     for (const input of [...jobs.filter(j => j.active).map(j => ({ ...inputs.service, node: j.node, path: j.path })), inputs.detached]) {
@@ -127,7 +127,7 @@ export async function runPreflight(args: readonly string[], io: IO, ports?: Pref
       finishes.push({ run, machine: peer.machineId, slot, token: c.token, settled: true, absent: true, checkedAt: ports.now() });
     }
     phase = "aggregate";
-    if (JSON.stringify(jobs) !== JSON.stringify(jobsChecked(await ports.observeJobs(roam), config.role))) return refuse("job-drift");
+    if (JSON.stringify(jobs) !== JSON.stringify(jobsChecked(await ports.observeJobs(root), config.role))) return refuse("job-drift");
     if (JSON.stringify(readPrivateProvisionJson(configPath, 512 * 1024)) !== JSON.stringify(configData)) return refuse("binding-mismatch");
     const end = ports.now(); if (!Number.isSafeInteger(end) || end < now || end >= window.expiresAt) return refuse("expired");
     const proof: PreflightProof = { ...binding, mode: "compatible", stageSha256: stageSha, jobs,

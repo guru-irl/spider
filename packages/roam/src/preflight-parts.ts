@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, rmSync, rmdirSync } from "node:fs";
 import { isAbsolute, join, posix } from "node:path";
-import { evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { parseSourceList, partSha256 } from "./ledger-upgrade-inventory";
+import { partPath } from "./preflight-part";
 import type { Peer, Transport } from "./contracts";
 import type { ManifestPart } from "./ledger-upgrade-inventory";
 import type { RehearsalRequest } from "./preflight-part";
@@ -11,7 +13,9 @@ import { isMachineId } from "./machine-id";
 export type PeerSource = () => Promise<readonly Peer[]>;
 export type RouteFactory = (peer: Peer) => Promise<ProbeFileRoute>;
 export type ConfirmAbsent = (route: ProbeFileRoute, path: string) => Promise<{ ok: true } | { ok: false; reason: string }>;
-export type PartsPorts = { peers: PeerSource; route: RouteFactory; confirmAbsent: ConfirmAbsent };
+export type PartsPorts = { peers: PeerSource; route: RouteFactory; confirmAbsent: ConfirmAbsent;
+  local?: { machineId: string; globalRoot: string; route: ProbeFileRoute } };
+export type VerifiedPart = { content: ManifestPart; sha256: string };
 type Entry = { machine: string; bytes: number; sha256: string; digest: string };
 const MAX_PART = 4 * 1024 * 1024;
 const MAX_MANIFEST = 1024 * 1024;
@@ -56,7 +60,7 @@ function entriesFor(value: unknown, request: RehearsalRequest): Entry[] {
   if (new Set(entries.map(e => e.machine)).size !== entries.length || entries.some(e => !request.machines.includes(e.machine))) fail("part-set");
   return entries;
 }
-function unwrap(bytes: Buffer, entry: Entry, request: RehearsalRequest): ManifestPart {
+function unwrap(bytes: Buffer, entry: Entry, request: RehearsalRequest): VerifiedPart {
   if (!Buffer.isBuffer(bytes) || bytes.length !== entry.bytes) return fail("part-size");
   if (hash(bytes) !== entry.sha256) return fail("part-digest");
   let value: unknown;
@@ -68,16 +72,16 @@ function unwrap(bytes: Buffer, entry: Entry, request: RehearsalRequest): Manifes
   const content = value.content;
   const source = request.sources.filter(s => s.machine === entry.machine);
   if (source.length !== 1 || content.version !== 1 || content.machine !== entry.machine || content.cohort !== request.cohort ||
-      evidenceDigest(content.sources) !== evidenceDigest(source[0]) || !Array.isArray(content.errors) || content.errors.length ||
+      canonicalScopedJson(content.sources) !== canonicalScopedJson(parseSourceList(source[0])) || !Array.isArray(content.errors) || content.errors.length ||
       !Array.isArray(content.files) || content.files.some(f => !record(f) || !Array.isArray(f.errors) || f.errors.length))
     return fail("part-binding");
-  if (evidenceDigest(content) !== entry.digest) return fail("part-digest");
-  return content as ManifestPart;
+  if (partSha256(content) !== entry.digest) return fail("part-digest");
+  return { content: content as ManifestPart, sha256: entry.digest };
 }
 
 /** Ports are supplied by the coordinator. A missing authenticated route fails closed. */
 export async function withParts<T>(request: RehearsalRequest, _transport: Transport,
-  inspect: (parts: readonly ManifestPart[], directory: string) => Promise<T>, ports?: PartsPorts): Promise<T> {
+  inspect: (parts: readonly VerifiedPart[], directory: string) => Promise<T>, ports?: PartsPorts): Promise<T> {
   if (!ports) return fail("cleanup-unproved");
   let entries: Entry[], peers: readonly Peer[];
   try {
@@ -89,12 +93,13 @@ export async function withParts<T>(request: RehearsalRequest, _transport: Transp
     privateDirectory(request.scratch);
     entries = entriesFor(readManifest(join(request.scratch, "parts.json")), request);
     peers = await ports.peers();
-    if (!Array.isArray(peers) || request.machines.some(m => peers.filter(p => p.machineId === m).length !== 1)) fail("part-set");
+    if (!Array.isArray(peers) || request.machines.some(m =>
+      peers.filter(p => p.machineId === m).length + (ports.local?.machineId === m ? 1 : 0) !== 1)) fail("part-set");
     peers = peers.map(peer => Object.freeze({ ...peer }));
     for (const machine of request.machines) {
-      const peer = peers.find(p => p.machineId === machine)!;
+      const peer = peers.find(p => p.machineId === machine) ?? (ports.local?.machineId === machine ? ports.local : undefined);
       const source = request.sources.filter(s => s.machine === machine);
-      if (source.length !== 1 || typeof peer.globalRoot !== "string" || peer.globalRoot === "/" ||
+      if (source.length !== 1 || !peer || typeof peer.globalRoot !== "string" || peer.globalRoot === "/" ||
           peer.globalRoot.length > 4096 || /[\u0000-\u001f\u007f]/.test(peer.globalRoot) ||
           !posix.isAbsolute(peer.globalRoot) || posix.normalize(peer.globalRoot) !== peer.globalRoot ||
           source[0].globalRoot !== peer.globalRoot) fail("part-set");
@@ -111,13 +116,14 @@ export async function withParts<T>(request: RehearsalRequest, _transport: Transp
   let result: T | undefined, failure: unknown, cleanup = true;
   try {
     for (const entry of entries) {
-      const peer = peers.find(p => p.machineId === entry.machine)!;
-      const path = posix.join(peer.globalRoot, "roam", "preflight", request.run, "part.json");
+      const peer = peers.find(p => p.machineId === entry.machine);
+      const local = ports.local?.machineId === entry.machine ? ports.local : undefined;
+      const path = partPath((peer ?? local)!.globalRoot, request.run);
       const item = { entry, path, route: null as ProbeFileRoute | null }; routes.push(item);
-      item.route = await ports.route(peer);
+      item.route = local ? local.route : await ports.route(peer!);
       if (await item.route.resolve() !== entry.machine) fail("part-binding");
     }
-    const parts: ManifestPart[] = [];
+    const parts: VerifiedPart[] = [];
     for (const item of routes) {
       const bytes = await item.route!.read(item.path, item.entry.bytes + 1);
       if (await item.route!.resolve() !== item.entry.machine) fail("part-binding");

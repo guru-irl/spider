@@ -42,8 +42,11 @@ function fixture(pax = false, installedOnly = false): { root: string; input: Lau
   const files = [["dist", "extension.js"].join("/"), ["dist", "roam", "cli.mjs"].join("/"), ["dist", "roam", "supervisor.mjs"].join("/"), "package.json"].map(path => ({ path, sha256: createHash("sha256").update(readFileSync(join(source, path))).digest("hex") }));
   const pairs = [["better-sqlite3/build/Release/better_sqlite3.node", "better-sqlite3"], ["better-sqlite3/package.json", "better-sqlite3"],
     [`${platformPackage}/vec0.${suffix}`, platformPackage], [`${platformPackage}/package.json`, platformPackage], ["sqlite-vec/package.json", "sqlite-vec"]];
-  const evidence = pairs.map(([path, name]) => ({ path, sha256: createHash("sha256").update(readFileSync(join(deps, path))).digest("hex"),
-    version: JSON.parse(readFileSync(join(deps, name, "package.json"), "utf8")).version as string })).sort((a, b) => a.path < b.path ? -1 : 1);
+  const jsPaths = ["index.js", "database.js", "util.js", "sqlite-error.js", ...["wrappers", "transaction", "pragma", "backup", "serialize", "function", "aggregate", "table", "inspect"].map(name => `methods/${name}.js`)].map(path => `better-sqlite3/lib/${path}`);
+  jsPaths.push("bindings/bindings.js", "file-uri-to-path/index.js", "sqlite-vec/index.cjs");
+  const digest = (path: string) => { const bytes = readFileSync(join(deps, path)); return { path, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length }; };
+  const evidence: DependencyDigest[] = [...pairs.map(([path, name]) => ({ ...digest(path),
+    version: JSON.parse(readFileSync(join(deps, name, "package.json"), "utf8")).version as string })), ...jsPaths.map(digest)].sort((a, b) => a.path < b.path ? -1 : 1);
   return { root, deps, files, evidence, input: { node: process.execPath, path: dirname(process.execPath),
     activeCli, stageDir, depsRoot: deps, archivePath, archiveSha256, role: "hub" } };
 }
@@ -160,32 +163,46 @@ it("does not launch the native probe if a help child changes a verified dependen
   expect(stageAttempts).toBe(0);
 });
 
+async function stageForReadback(input: LaunchInput) {
+  const staged = await probeLaunch(input);
+  expect(staged.ok).toBe(true);
+  if (!staged.ok) throw new Error("staging failed");
+  return staged;
+}
+
 it("refuses a dependency changed inside the probe before the native load", async () => {
-  const { input, deps, files, evidence } = fixture(false, true);
+  const { root, input, deps } = fixture();
   bypassHelpChildren();
-  const binding = join(deps, "better-sqlite3", "build", "Release", "better_sqlite3.node");
-  writeFileSync(join(deps, "better-sqlite3", "lib", "index.js"),
-    `require('node:fs').writeFileSync(${JSON.stringify(binding)}, 'tampered'); module.exports=require('./database');`);
-  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+  const binding = join(deps, "better-sqlite3", "build", "Release", "better_sqlite3.node"), activate = join(root, "activate");
+  const wrapper = join(deps, "better-sqlite3", "lib", "index.js"), original = readFileSync(wrapper, "utf8");
+  writeFileSync(wrapper, `if (require('node:fs').existsSync(${JSON.stringify(activate)})) require('node:fs').writeFileSync(${JSON.stringify(binding)}, 'tampered');\n` + original);
+  const staged = await stageForReadback(input);
+  writeFileSync(activate, "go");
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps })).toEqual({ ok: false, reason: "deps-digest" });
 });
 
 it("refuses an unrecorded SQLite binding before loading it", async () => {
-  const { input, deps, files, evidence } = fixture(false, true);
+  const { root, input, deps } = fixture();
   bypassHelpChildren();
-  const alternate = join(deps, "better-sqlite3", "other", "better_sqlite3.node");
+  const alternate = join(deps, "better-sqlite3", "other", "better_sqlite3.node"), activate = join(root, "activate");
   mkdirSync(dirname(alternate)); writeFileSync(alternate, "unrecorded");
-  writeFileSync(join(deps, "better-sqlite3", "lib", "index.js"),
-    `const D=require('./database'); module.exports=function(file){return new D(file,{nativeBinding:${JSON.stringify(alternate)}})}`);
-  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+  const wrapper = join(deps, "better-sqlite3", "lib", "index.js"), original = readFileSync(wrapper, "utf8");
+  writeFileSync(wrapper, original + `\nif (require('node:fs').existsSync(${JSON.stringify(activate)})) {const D=module.exports; module.exports=function(file){return new D(file,{nativeBinding:${JSON.stringify(alternate)}})}}`);
+  const staged = await stageForReadback(input);
+  writeFileSync(activate, "go");
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps })).toEqual({ ok: false, reason: "deps-digest" });
 });
 
 it("refuses an unrecorded vector extension before loading it", async () => {
-  const { input, deps, files, evidence } = fixture(false, true);
+  const { root, input, deps } = fixture();
   bypassHelpChildren();
-  const alternate = join(deps, platformPackage, "other", `vec0.${suffix}`);
+  const alternate = join(deps, platformPackage, "other", `vec0.${suffix}`), activate = join(root, "activate");
   mkdirSync(dirname(alternate)); writeFileSync(alternate, "unrecorded");
-  writeFileSync(join(deps, "sqlite-vec", "index.cjs"), `module.exports={getLoadablePath:()=>${JSON.stringify(alternate)}}`);
-  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: files, expectedDeps: evidence })).toEqual({ ok: false, reason: "deps-digest" });
+  const wrapper = join(deps, "sqlite-vec", "index.cjs"), original = readFileSync(wrapper, "utf8");
+  writeFileSync(wrapper, original + `\nif (require('node:fs').existsSync(${JSON.stringify(activate)})) module.exports.getLoadablePath=()=>${JSON.stringify(alternate)};`);
+  const staged = await stageForReadback(input);
+  writeFileSync(activate, "go");
+  expect(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps })).toEqual({ ok: false, reason: "deps-digest" });
 });
 
 it("does not launch the native probe for a dependency linked outside the install", async () => {
@@ -223,6 +240,7 @@ it("refuses a modified JavaScript wrapper before starting any readback child", a
   if (!staged.ok) throw new Error("staging failed");
   const wrapper = join(deps, "better-sqlite3", "lib", "index.js");
   const original = readFileSync(wrapper, "utf8");
+  expect(staged.deps).toContainEqual({ path: "better-sqlite3/lib/index.js", size: Buffer.byteLength(original), sha256: createHash("sha256").update(original).digest("hex") });
   const changed = original.replace("'use strict'", '"use strict"');
   expect(changed).not.toBe(original);
   writeFileSync(wrapper, changed);
@@ -247,6 +265,26 @@ it("refuses an extra JavaScript dependency loaded only during readback", async (
   const result = await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps: staged.deps });
   expect.soft(existsSync(loaded)).toBe(true);
   expect(result).toEqual({ ok: false, reason: "deps-digest" });
+});
+
+it("refuses an incorrect recorded size before starting any readback child", async () => {
+  const { input } = fixture();
+  const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  let readback = false, attempts = 0;
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (readback) attempts++;
+    if (args[0] === "-e" && args.length === 4) return spawn(command, args, options);
+    return { pid: 0, output: [], stdout: args[0] === "-e" ? JSON.stringify([process.execPath, process.versions.node]) : "", stderr: "", status: 0, signal: null };
+  }) as typeof spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const staged = await probeLaunch(input);
+  expect(staged.ok).toBe(true);
+  if (!staged.ok) throw new Error("staging failed");
+  const expectedDeps = staged.deps.map(file => file.path === "sqlite-vec/package.json" ? { ...file, size: 0 } : file);
+  readback = true;
+  expect.soft(await probeLaunch({ ...input, archivePath: undefined, expectedFiles: staged.files, expectedDeps })).toEqual({ ok: false, reason: "deps-digest" });
+  expect(attempts).toBe(0);
 });
 
 it("rejects installed readback without the saved dependency evidence", async () => {

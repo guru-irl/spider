@@ -120,6 +120,17 @@ export function replayUpgradeEvidence(manifest: Manifest, pending: Set<string>):
       }
     }
   }
+  for (const { target } of context) {
+    const input = target.inventory!;
+    if (input.scope !== "worktree") continue;
+    for (const table of ["decisions", "status_reports", "status_pull_requests"]) {
+      if (input.schema.some(row => row.type === "table" && row.name === table)) continue;
+      const reserved = [table, `idx_${table}_roam_key`, ...(table === "decisions" ? ["idx_decisions_session_answer_seq"] : [])];
+      if (input.schema.some(row => row.type !== "trigger" && typeof row.name === "string" && reserved.includes(row.name.toLowerCase()))) {
+        throw new Error("Conflicting newly introduced session table schema");
+      }
+    }
+  }
   return { facts: { hub, release: plan.releaseDigest, limit: plan.limit, generation, writers, observed: writers, owners, missing,
     pins, placements, backup, operations: [], readDeparture: readDepartures(bundle.parts.map(part => part.content) as unknown as ReplayPart[], pending) }, context };
 }

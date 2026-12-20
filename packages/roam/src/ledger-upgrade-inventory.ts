@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, open
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
-import { CONVERSATIONS_SCHEMA, openSqliteRaw, type Db } from "@spider/db-core";
+import { CONVERSATIONS_SCHEMA, DECISIONS_SCHEMA, openSqliteRaw, type Db } from "@spider/db-core";
 import { isRoamUuid, parseJournalJson, parseRoamJson } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { LEDGER_ENTITIES } from "@spider/db-core/roam/ledger-descriptors";
@@ -487,7 +487,7 @@ function retainedTableDigest(db: Database.Database, name: string, projection: re
 
 /** Compare a committed v15 target to its verified v14 backup, not to a self-reported target digest. */
 export function assertPreservedCutover(backup: Buffer | string, current: Buffer | string | Database.Database, windows: readonly { after: number; ids: readonly string[] }[],
-  conversationGeneration: string): void {
+  conversationGeneration: string, scope: Scope): void {
   // A string names an exclusive private snapshot, never the source backup.
   const old = typeof backup === "string" ? openSnapshot({ file: backup, sha256: "", size: 0 }) : openMemorySnapshot(backup);
   let live: Database.Database;
@@ -499,18 +499,26 @@ export function assertPreservedCutover(backup: Buffer | string, current: Buffer 
       .all() as { name: string; sql: string | null }[];
     const before = schema(old), after = schema(live), prior = new Map(before.map(table => [table.name, table.sql]));
     const now = new Map(after.map(table => [table.name, table.sql]));
-    for (const table of ["decisions", "status_reports", "status_pull_requests"]) {
-      if (!prior.has(table) && now.has(table)) throw new Error("Unproved newly introduced session table");
-    }
+    const sessionTables = ["decisions", "status_reports", "status_pull_requests"];
     const template = openSqliteRaw(":memory:");
     try {
       template.exec(CONVERSATIONS_SCHEMA);
+      template.exec(DECISIONS_SCHEMA);
+      for (const table of sessionTables) template.exec(`CREATE UNIQUE INDEX idx_${table}_roam_key ON ${table}(roam_key)`);
       template.exec("CREATE TABLE main.roam_ledger_upgrade(k TEXT PRIMARY KEY, proof TEXT NOT NULL) WITHOUT ROWID");
       const expected = new Map(schema(template).map(table => [table.name, table.sql]));
       for (const table of after) if (!prior.has(table.name)) {
         if (!migratedTables.has(table.name)) throw new Error("Unexpected table after cutover");
-        if ((table.name.startsWith("conversation_") || table.name === "roam_ledger_upgrade") &&
+        if ((table.name.startsWith("conversation_") || table.name === "roam_ledger_upgrade" || sessionTables.includes(table.name)) &&
             table.sql !== expected.get(table.name)) throw new Error("Changed new table schema");
+      }
+      const indexesFor = (db: Database.Database, table: string) => db.prepare(
+        "SELECT name,sql FROM sqlite_schema WHERE type='index' AND tbl_name=? ORDER BY name").all(table);
+      for (const table of sessionTables) if (scope === "worktree" && !prior.has(table)) {
+        if (!now.has(table) || canonicalScopedJson(indexesFor(live, table)) !== canonicalScopedJson(indexesFor(template, table)) ||
+            Number(live.prepare(`SELECT count(*) FROM ${quotedName(table)}`).pluck().get()) !== 0) {
+          throw new Error("Unproved newly introduced session table");
+        }
       }
     } finally { template.close(); }
     const indexes = (db: Database.Database) => db.prepare("SELECT name,tbl_name,sql FROM sqlite_schema WHERE type='index' ORDER BY name")
@@ -850,8 +858,14 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
     let snapshot: DatabaseSnapshot;
     if (restored) {
       recoveredBytes.set(path, copyDatabase(path).sha256);
-      if (!snapshotDir) throw new Error("Recovered source needs private scratch");
-      snapshot = copyDatabase(restored.path, join(snapshotDir, `${snapshotSequence++}.db`), true);
+      if (snapshotDir) snapshot = copyDatabase(restored.path, join(snapshotDir, `${snapshotSequence++}.db`), true);
+      else {
+        // The global catalog is needed before scratch overlap can be ruled out.
+        sidecars(restored.path);
+        const bytes = readBounded(restored.path, CATALOG_LIMIT, true);
+        sidecars(restored.path);
+        snapshot = { bytes, sha256: hash(bytes), size: bytes.length };
+      }
       if (snapshot.sha256 !== restored.sha256) throw new Error("Changed recovered backup");
     } else {
       snapshot = snapshotDir ? copyDatabase(path, join(snapshotDir, `${snapshotSequence++}.db`)) : (() => {
@@ -1440,7 +1454,7 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
       if (String(stat.dev) !== file.projectIdentity.dev || String(stat.ino) !== file.projectIdentity.ino) throw new Error("Project identity changed during collection");
     }
   }
-  if (catalog && copyDatabase(global).sha256 !== catalog.sha256) throw new Error("Catalog changed during collection");
+  if (catalog && copyDatabase(global).sha256 !== (recoveredBytes.get(global) ?? catalog.sha256)) throw new Error("Catalog changed during collection");
   if (journal && copyDatabase(journalPath).sha256 !== journal.sha256) throw new Error("Journal changed during collection");
   if (journalMissing && !missing(journalPath)) throw new Error("Journal appeared during collection");
   try {

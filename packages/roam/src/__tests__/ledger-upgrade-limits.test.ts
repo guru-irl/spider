@@ -645,7 +645,7 @@ it("compares retained cutover history through the already fenced database withou
   const backup = readFileSync(path), db = openDb(path, { fileMustExist: true });
   try {
     db.exec("DROP TABLE IF EXISTS todos_fts; DROP TABLE todos");
-    expect(() => assertPreservedCutover(backup, db.raw as never, [], "generation")).not.toThrow();
+    expect(() => assertPreservedCutover(backup, db.raw, [], "generation", "worktree")).not.toThrow();
     expect(db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(0);
   } finally { db.close(); }
 });
@@ -811,7 +811,7 @@ it("compares a private backup file with the fenced target without a backup buffe
   const db = openDb(path, { fileMustExist: true });
   try {
     db.exec("DROP TABLE IF EXISTS todos_fts; DROP TABLE todos");
-    expect(() => assertPreservedCutover(backupPath as never, db.raw, [], "generation")).not.toThrow();
+    expect(() => assertPreservedCutover(backupPath, db.raw, [], "generation", "worktree")).not.toThrow();
     expect(db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(0);
   } finally { db.close(); }
 });

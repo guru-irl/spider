@@ -231,7 +231,7 @@ function coldVersion(path: string): number {
   } finally { closeSync(fd); }
 }
 
-function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 | 2 = 1): string | undefined {
+function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 | 2 = 1): string {
   const directory = join(file.globalRoot, "roam", "backups"), { inventory } = file;
   const prefix = `${inventory.scope}-${createHash("sha256").update(inventory.file.path).digest("hex")}-v${inventory.version}`;
   if (realpathSync(directory) !== directory) throw new Error("Unsafe backup directory");
@@ -242,7 +242,7 @@ function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 |
     const backup = inspectOfflineLegacy(path, inventory.scope, undefined, format);
     if (backup.kind !== "present" || backup.inventory.file.sha256 !== sha ||
         logicalInventory(backup.inventory) !== logicalInventory(inventory)) continue;
-    if (!cutover) return undefined;
+    if (!cutover) return path;
     if (inventory.storeKey && cutoverFileDigest(path, inventory.storeKey) === cutover && coldDatabaseDigest(path) === sha) return path;
   }
   throw new Error("Missing or changed confirmed backup");
@@ -278,7 +278,7 @@ function verifyRetainedTarget(db: Db, file: CheckedFile, backup: string, current
     if (root.kind !== "home") throw new Error("Missing committed seed");
     windows.push({ after: root.value.after, ids: root.value.ids });
   }
-  assertPreservedCutover(backup, current, windows, checkedConversationGeneration(file));
+  assertPreservedCutover(backup, current, windows, checkedConversationGeneration(file), file.inventory.scope);
 }
 
 // Only the private copy is opened by SQLite. Recheck the cold source after use.
@@ -294,7 +294,7 @@ function withBackupSnapshot<T>(path: string, sha256: Sha, read: (copy: string) =
 }
 
 /** Never let SQLite open a cold WAL source merely to inspect a possible retry. */
-function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false, cutover?: string, format: 1 | 2 = 1): { homes: HomeProof[]; backup?: { path: string; sha256: Sha } } {
+function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false, cutover?: string, format: 1 | 2 = 1): { homes: HomeProof[]; backup: { path: string; sha256: Sha } } {
   const path = file.inventory.file.path;
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "spider-upgrade-")));
   try {
@@ -310,13 +310,11 @@ function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = fa
     const db = openDbReadOnly(copy);
     if (!db) throw new Error("Missing private upgrade snapshot");
     const homes: HomeProof[] = [];
-    let backup: { path: string; sha256: Sha } | undefined;
+    let backup: { path: string; sha256: Sha };
     try {
       const sha256 = committedUpgrade(db, file, hub), backupPath = verifyBackup(file, sha256, cutover, format);
-      if (backupPath) {
-        withBackupSnapshot(backupPath, sha256, backupCopy => verifyRetainedTarget(db, file, backupCopy, copy, sha256));
-        backup = { path: backupPath, sha256 };
-      }
+      backup = { path: backupPath, sha256 };
+      if (cutover) withBackupSnapshot(backupPath, sha256, backupCopy => verifyRetainedTarget(db, file, backupCopy, copy, sha256));
       if (exportHomes) for (const cut of file.roots) {
         if (cut.kind !== "home") continue;
         const root = readRoot(db, cut.project, cut.root), { through: _, digest: _digest, ...pin } = cut.home;
@@ -380,7 +378,6 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
       const digest = targets.get(file.inventory.file.path), db = handles.get(file)!;
       if (digest) {
         const sha256 = committedUpgrade(db, file, binding.hub), backup = verifyBackup(file, sha256, digest, format);
-        if (!backup) throw new Error("Missing cutover backup");
         withBackupSnapshot(backup, sha256, copy => verifyRetainedTarget(db, file, copy, db.raw, sha256));
       }
     }
@@ -571,7 +568,7 @@ export function confirmedManifest(path: string, planPath: string): Manifest {
     evidence: { ...input, plan } };
 }
 
-function compareSources(local: ManifestPart, current: ManifestPart, recovered: ReadonlySet<string> = new Set(), strictContext = false): void {
+function compareSources(local: ManifestPart, current: ManifestPart, recovered: ReadonlySet<string> = new Set()): void {
   const evidence = ({ transcriptDiscovery: _, ...part }: ManifestPart) => part;
   if (canonicalScopedJson(evidence(current)) === canonicalScopedJson(evidence(local))) return;
   // An earlier commit replaces a v14 file. Its original inventory, plan and
@@ -592,7 +589,7 @@ function compareSources(local: ManifestPart, current: ManifestPart, recovered: R
     directory: part.machineDirectory.entries?.filter(name => name !== "backups"),
     files: part.files.map(file => completed.has(file.path) && !recovered.has(file.path)
       ? { path: file.path, project: file.project, scope: file.scope } : file),
-    ...(strictContext ? { errors: part.errors, childBindings: part.childBindings } : {}),
+    errors: part.errors, childBindings: part.childBindings,
   });
   if (current.machineDirectory.kind !== "present" || canonicalScopedJson(project(current)) !== canonicalScopedJson(project(local))) {
     throw new Error("Local sources changed during recovery");
@@ -601,9 +598,9 @@ function compareSources(local: ManifestPart, current: ManifestPart, recovered: R
 
 /** Repeat the origin collection; a hash cannot prove omitted rows by itself. */
 export function verifyCollectedSources(local: ManifestPart, scratchRoot: string,
-  recovery: ReadonlyMap<string, RecoverySource> = new Map(), strictContext = false): void {
+  recovery: ReadonlyMap<string, RecoverySource> = new Map()): void {
   const current = collectOffline(local.sources, { cohort: local.cohort, scratchRoot, recovery, format: local.version });
-  compareSources(local, current, new Set(recovery.keys()), strictContext);
+  compareSources(local, current, new Set(recovery.keys()));
 }
 
 // This is an origin-local observation, not a fleet barrier. A trusted controller
@@ -620,22 +617,23 @@ function preflightPlan(path: string, manifest: Manifest, cohort: string, confirm
   const localFiles = checked.filter(file => file.machine === local.machine);
   const localContext = context.filter(copy => copy.machine === local.machine);
   const recovery = new Map<string, RecoverySource>();
-  for (const copy of localContext) {
-    if (coldVersion(copy.target.path) !== 15) continue;
-    const source = copy.source.inventory!, file = localFiles.find(item => item.inventory.file.path === copy.target.path);
-    if (!file || !source.storeKey || !copy.source.cutoverDigest) throw new Error("Missing retired-copy recovery evidence");
-    const observed = inspectOfflineLegacy(source.file.path, source.scope, { nativeProject: source.nativeProject ?? undefined }, local.version);
-    if (observed.kind !== "present" || canonicalScopedJson(observed.inventory) !== canonicalScopedJson(source) ||
-        cutoverFileDigest(source.file.path, source.storeKey) !== copy.source.cutoverDigest) {
-      throw new Error("Retired source changed before recovery");
+  for (const file of localFiles) {
+    if (coldVersion(file.inventory.file.path) !== 15) continue;
+    const copy = localContext.find(item => item.target.path === file.inventory.file.path);
+    if (copy) {
+      const source = copy.source.inventory!;
+      if (!source.storeKey || !copy.source.cutoverDigest) throw new Error("Missing retired-copy recovery evidence");
+      const observed = inspectOfflineLegacy(source.file.path, source.scope, { nativeProject: source.nativeProject ?? undefined }, local.version);
+      if (observed.kind !== "present" || canonicalScopedJson(observed.inventory) !== canonicalScopedJson(source) ||
+          cutoverFileDigest(source.file.path, source.storeKey) !== copy.source.cutoverDigest) {
+        throw new Error("Retired source changed before recovery");
+      }
     }
-    const { backup } = verifyCommittedFile(file, plan.hub, false, copy.source.cutoverDigest, local.version);
-    if (!backup) throw new Error("Missing verified cutover backup");
-    recovery.set(copy.target.path, { inventory: file.inventory, ...backup });
+    const { backup } = verifyCommittedFile(file, plan.hub, false, copy?.source.cutoverDigest, local.version);
+    recovery.set(file.inventory.file.path, { inventory: file.inventory, ...backup });
   }
-  // Recollect everything; only completed targets with verified v14 backups are
-  // replayed as their original inputs. Their live bytes are rechecked as well.
-  verifyCollectedSources(local, dirname(path), recovery, localContext.length > 0);
+  // Recollect every completed file from its verified v14 backup and recheck its live bytes.
+  verifyCollectedSources(local, dirname(path), recovery);
   confirmedLocalBinding(localFiles, plan.hub);
   assertConfirmedRelease(localFiles, runningPackageRoot());
   const pending = localFiles.filter(file => coldVersion(file.inventory.file.path) !== 15);

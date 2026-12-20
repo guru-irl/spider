@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { beginPause, endPause } from '../../../roam/src/maintenance.js';
 import { createProcessPresence, type PresenceMetadata } from '../sessions/presence.js';
 import { createTerminalRegistry, hash, writePrivateJson } from '../sessions/registry.js';
 import { createSessionLeases } from '../sessions/lease.js';
@@ -38,6 +39,9 @@ it('rejects malformed metadata on write and read', async () => {
     { selection: { provider: 'fixture', model: '', thinking: 'high' } },
     { selection: { provider: 'fixture', model: 'router', thinking: 'high', extra: true } },
     { capabilities: { deploy: '1' } },
+    { turn: { active: false, since: 1, seq: 1 } },
+    { turn: { active: false, since: 1, seq: 1, renewedAt: -1 } },
+    { turn: { active: false, since: 1, seq: 1, renewedAt: 1.5 } },
   ];
   for (const thinking of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
     await store.record({ ...base, selection: { provider: 'provider/model:1', model: 'x'.repeat(128), thinking } });
@@ -48,6 +52,19 @@ it('rejects malformed metadata on write and read', async () => {
     await writePrivateJson(join(root, 'processes', `302-${hash('birth')}.json`), { version: 1, sessionId: null, mode: 'rpc', extensionArguments: [], ...base, ...metadata });
     await expect(store.list()).rejects.toMatchObject({ code: 'invalid-process-presence' });
   }
+});
+
+it('rejects negative zero in a turn sequence on write and read', async () => {
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-turn-invalid-'));
+  onTestFinished(async () => { await rm(root,{recursive:true,force:true}); });
+  const store = createProcessPresence(root);
+  const base = {pid:308,startIdentity:'birth',sessionFile:null,sessionName:null,kind:'top-level' as const,hcAddress:null};
+  await expect(store.record({...base,turn:{active:false,since:1,seq:-0,renewedAt:0}})).rejects.toMatchObject({code:'invalid-process-presence'});
+  await store.record({...base,turn:{active:false,since:1,seq:0,renewedAt:0}});
+  const file = join(root,'processes',`308-${hash('birth')}.json`);
+  await writeFile(`${file}.new`,JSON.stringify({version:1,sessionId:null,mode:'unknown',extensionArguments:[],...base,turn:{active:false,since:1,seq:0,renewedAt:0}}).replace('"seq":0','"seq":-0'),{mode:0o600});
+  await rename(`${file}.new`,file);
+  await expect(store.list()).rejects.toMatchObject({code:'invalid-process-presence'});
 });
 
 it('router selection survives a physical model response and an older delayed update', async () => {
@@ -87,6 +104,135 @@ it('router selection survives a physical model response and an older delayed upd
   expect((await store.list())[0]).toMatchObject({ sessionId: 'tree-session', selection: { provider: 'fixture', model: 'tree-model', thinking: 'high' } });
   await fire('session_info_changed', {}, context('router', 'new-session'));
   expect((await store.list())[0]).toMatchObject({ sessionId: 'new-session', selection: { provider: 'fixture', model: 'router', thinking: 'high' } });
+});
+
+it('publishes sequenced turn activity until Pi settles without pending work', async () => {
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-turn-'));
+  onTestFinished(async () => { await rm(root, { recursive: true, force: true }); });
+  const store = createProcessPresence(root);
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
+  const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) => { handlers.set(name, handler); return () => handlers.delete(name); }, getThinkingLevel: () => 'high' } as unknown as ExtensionAPI;
+  let idle = true, pending = false;
+  const ctx = { mode: 'rpc', model: { provider: 'fixture', id: 'router' }, isIdle: () => idle, hasPendingMessages: () => pending, sessionManager: { getSessionId: () => 'session', getSessionFile: () => undefined } } as unknown as ExtensionContext;
+  const identity = { pid: 306, startIdentity: 'birth' };
+  const registration = registerHerdrSessions(pi, { presence: store, registry: createTerminalRegistry(root), leases: createSessionLeases(root), processes: async () => [], probe: async () => ({ kind: 'absent' }), processIdentity: identity, currentSession: () => ({ ...identity, sessionFile: null, sessionName: null, kind: 'top-level', hcAddress: null }), owner: () => null, coreStartedAt: () => 1, launchEnvironment: { agentDirectory: root, extensionArguments: [] } });
+  onTestFinished(async () => { await registration.dispose(); });
+  const fire = async (name:string) => { await handlers.get(name)?.({},ctx); };
+  await fire('session_start');
+  const initial = (await store.list())[0].turn;
+  expect(initial).toEqual({active:false,since:expect.any(Number),seq:expect.any(Number),renewedAt:0});
+  idle = false;
+  await fire('before_agent_start');
+  const started = (await store.list())[0].turn!;
+  expect(started.active).toBe(true);
+  expect(started.seq).toBeGreaterThan(initial!.seq);
+  await fire('agent_start');
+  await fire('agent_end');
+  expect((await store.list())[0].turn?.active).toBe(true);
+  await fire('agent_start'); // a retry after the low-level end stays busy
+  idle = true; pending = true;
+  await fire('agent_settled');
+  expect((await store.list())[0].turn?.active).toBe(true);
+  pending = false;
+  await fire('agent_settled');
+  const settled = (await store.list())[0].turn!;
+  expect(settled.active).toBe(false);
+  expect(settled.seq).toBeGreaterThan(started.seq);
+});
+
+it('does not renew the idle proof when publishing busy fails', async () => {
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-turn-failure-'));
+  onTestFinished(async () => { vi.useRealTimers(); await rm(root,{recursive:true,force:true}); });
+  await mkdir(join(root,'roam'),{mode:0o700});
+  const herdr = join(root,'herdr');
+  const store = createProcessPresence(herdr);
+  let writes = 0, delayRenewal = false;
+  const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return {promise,resolve}; };
+  let completed = deferred();
+  const entered = deferred(), release = deferred();
+  onTestFinished(() => { release.resolve(); });
+  const presence = {...store,record:async (value:Parameters<typeof store.record>[0], canPublish?: () => boolean) => {
+    writes++;
+    if (value.turn?.active) throw new Error('write-failed');
+    if (delayRenewal && value.turn?.renewedAt) { entered.resolve(); await release.promise; }
+    await store.record(value,canPublish); completed.resolve();
+  }};
+  const handlers = new Map<string,(event:unknown,ctx:ExtensionContext)=>Promise<unknown>>();
+  const pi = {on:(name:string,handler:(event:unknown,ctx:ExtensionContext)=>Promise<unknown>)=>{handlers.set(name,handler);return()=>handlers.delete(name);},getThinkingLevel:()=> 'high'} as unknown as ExtensionAPI;
+  let idle = true, pending = false;
+  const ctx = {mode:'rpc',model:{provider:'fixture',id:'router'},isIdle:()=>idle,hasPendingMessages:()=>pending,sessionManager:{getSessionId:()=> 'session',getSessionFile:()=>undefined}} as unknown as ExtensionContext;
+  const identity = {pid:309,startIdentity:'birth'};
+  vi.useFakeTimers({toFake:['setInterval','clearInterval','Date']}); vi.setSystemTime(100000);
+  const registration = registerHerdrSessions(pi,{presence,registry:createTerminalRegistry(herdr),leases:createSessionLeases(herdr),processes:async()=>[],probe:async()=>({kind:'absent'}),processIdentity:identity,currentSession:()=>({...identity,sessionFile:null,sessionName:null,kind:'top-level',hcAddress:null}),owner:()=>null,coreStartedAt:()=>1,launchEnvironment:{agentDirectory:root,extensionArguments:[]}});
+  onTestFinished(async () => { await registration.dispose(); });
+  await handlers.get('session_start')!({reason:'startup'},ctx);
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(writes).toBe(1); // No writes merely because the session is idle.
+  const run = '00000000-0000-4000-8000-000000000001';
+  await beginPause(root,run);
+  pending = true;
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(writes).toBe(1);
+  pending = false;
+  completed = deferred();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(writes).toBe(2); await completed.promise;
+  const first = (await store.list())[0].turn!;
+  completed = deferred();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(writes).toBe(3); await completed.promise;
+  const second = (await store.list())[0].turn!;
+  expect(first).toMatchObject({active:false,seq:second.seq,renewedAt:108000});
+  expect(second.renewedAt).toBe(110000);
+  delayRenewal = true;
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(writes).toBe(4); await entered.promise;
+  idle = false;
+  const busy = handlers.get('before_agent_start')!({},ctx);
+  release.resolve();
+  await expect(busy).rejects.toThrow('write-failed');
+  await vi.advanceTimersByTimeAsync(6000);
+  expect((await store.list())[0].turn).toEqual(second); // A13 cannot see a later renewal.
+  expect(writes).toBe(5);
+  idle = true; pending = true;
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(writes).toBe(5);
+  await endPause(root,run);
+  pending = false;
+  await handlers.get('agent_settled')!({},ctx);
+  expect(writes).toBe(6);
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(writes).toBe(6);
+  await writePrivateJson(join(root,'roam','maintenance.json'),{version:1,run:'invalid'});
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(writes).toBe(6);
+});
+
+it('keeps delayed turn updates ordered by their events', async () => {
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-turn-order-'));
+  onTestFinished(async () => { await rm(root,{recursive:true,force:true}); });
+  const store = createProcessPresence(root);
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const blocked = new Promise<void>(resolve => { entered = resolve; });
+  const published:boolean[] = [];
+  let writes = 0;
+  const presence = {...store, record:async (value:Parameters<typeof store.record>[0]) => {
+    if (++writes === 2) { entered(); await gate; }
+    await store.record(value); published.push((await store.list())[0].turn!.active);
+  }};
+  const handlers = new Map<string,(event:unknown,ctx:ExtensionContext)=>Promise<unknown>>();
+  const pi = {on:(name:string,handler:(event:unknown,ctx:ExtensionContext)=>Promise<unknown>)=>{handlers.set(name,handler);return()=>handlers.delete(name);},getThinkingLevel:()=> 'high'} as unknown as ExtensionAPI;
+  const ctx = {mode:'rpc',model:{provider:'fixture',id:'router'},isIdle:()=>true,hasPendingMessages:()=>false,sessionManager:{getSessionId:()=> 'session',getSessionFile:()=>undefined}} as unknown as ExtensionContext;
+  const identity = {pid:307,startIdentity:'birth'};
+  const registration = registerHerdrSessions(pi,{presence,registry:createTerminalRegistry(root),leases:createSessionLeases(root),processes:async()=>[],probe:async()=>({kind:'absent'}),processIdentity:identity,currentSession:()=>({...identity,sessionFile:null,sessionName:null,kind:'top-level',hcAddress:null}),owner:()=>null,coreStartedAt:()=>1,launchEnvironment:{agentDirectory:root,extensionArguments:[]}});
+  onTestFinished(async () => { release(); await registration.dispose(); });
+  await handlers.get('session_start')!({reason:'startup'},ctx);
+  const first = handlers.get('before_agent_start')!({},ctx); await blocked;
+  const second = handlers.get('agent_start')!({},ctx);
+  const third = handlers.get('agent_settled')!({},ctx);
+  release(); await Promise.all([first,second,third]);
+  expect(published).toEqual([false,true,true,false]);
 });
 
 it('shutdown drains pending presence updates before removal', async () => {

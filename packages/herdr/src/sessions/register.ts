@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { randomBytes } from 'node:crypto';
+import { dirname } from 'node:path';
+import { readPause } from '@spider/roam/maintenance';
 import type { Disposable, Owner, ProcessPresence, SessionId, TerminalIdentity } from '../contracts.js';
 import { processContainsCaller } from '../client/hc.js';
 import type { PresenceMetadata, ProcessPresenceStore } from './presence.js';
@@ -13,6 +15,9 @@ import type { LaunchModel, RecordedLaunch } from './launch-environment.js';
 const LAUNCH_MODELS = Symbol.for('spider.herdr.launch-models.v1');
 const registrationGlobal = globalThis as typeof globalThis & { [LAUNCH_MODELS]?: Map<string, LaunchModel> };
 const launchModels = registrationGlobal[LAUNCH_MODELS] ??= new Map<string, LaunchModel>();
+const TURN_SEQUENCES = Symbol.for('spider.herdr.turn-sequences.v1');
+const turnGlobal = globalThis as typeof globalThis & { [TURN_SEQUENCES]?: Map<string, number> };
+const turnSequences = turnGlobal[TURN_SEQUENCES] ??= new Map<string, number>();
 export interface SessionRegistrationPorts extends ProcessInventoryPorts {
   currentSession(ctx: ExtensionContext): ProcessPresence; owner(): Owner | null;
   registry: TerminalRegistry; presence: ProcessPresenceStore; leases: SessionLeases;
@@ -35,6 +40,16 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
   const pendingActivations = new Set<Promise<void>>();
   let activationTail: Promise<void> = Promise.resolve();
   let recorded: { terminal: TerminalIdentity; activityId: string } | undefined;
+  let turn: PresenceMetadata['turn'];
+  let context: ExtensionContext | undefined;
+  let renewing = false;
+  const turnKey = JSON.stringify([ports.processIdentity.pid, ports.processIdentity.startIdentity]);
+  function updateTurn(active: boolean): void {
+    const seq = (turnSequences.get(turnKey) ?? 0) + 1;
+    if (!Number.isSafeInteger(seq)) throw new Error('turn-sequence-exhausted');
+    turnSequences.set(turnKey, seq);
+    turn = { active, since: turn?.active === active ? turn.since : Date.now(), seq, renewedAt: 0 };
+  }
   const isSelf = (p: { pid: number; startIdentity: string | null }) => p.pid === ports.processIdentity.pid && p.startIdentity === ports.processIdentity.startIdentity;
   const ownInventory: ProcessInventoryPorts = {
     ...ports,
@@ -69,8 +84,8 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
     if (original) launchModels.set(key, original);
     return { ...launch, ...(original ? { model: original } : {}) };
   }
-  async function activation(ctx: ExtensionContext, started: boolean, startup: boolean, current: ProcessPresence, metadata: PresenceMetadata, sessionId: SessionId, presenceOnly: boolean): Promise<void> {
-    await ports.presence.record({ ...current, ...metadata, sessionId, mode: ctx.mode, extensionArguments: ports.launchEnvironment.extensionArguments }); // Presence does not depend on HC, enablement, or child status.
+  async function activation(ctx: ExtensionContext, started: boolean, startup: boolean, current: ProcessPresence, metadata: PresenceMetadata, sessionId: SessionId, presenceOnly: boolean, canPublish?: () => boolean): Promise<void> {
+    await ports.presence.record({ ...current, ...metadata, sessionId, mode: ctx.mode, extensionArguments: ports.launchEnvironment.extensionArguments }, canPublish); // Presence does not depend on HC, enablement, or child status.
     if (presenceOnly || ports.admitted?.() === false) return;
     if (current.sessionFile !== null && current.kind === 'top-level') await reserve(current.sessionFile, sessionId);
     const owner = ports.owner(); if (!owner || ctx.mode !== 'tui' || current.kind !== 'top-level') return;
@@ -80,13 +95,15 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
     await ports.registry.record({ owner: { ...owner, sessionFile: current.sessionFile, name: current.sessionName }, recordedAt: Date.now(), coreStartedAt: ports.coreStartedAt(), environment: ports.launchEnvironment, activityId, ...(current.sessionFile !== null && ports.captureLaunch ? { launch: capture(ctx, startup) } : {}) }, newActivity ? ports.processIdentity : undefined);
     recorded = { terminal: owner.terminal, activityId };
   }
-  function startActivation(ctx: ExtensionContext, started: boolean, startup = false, presenceOnly = false): Promise<void> {
+  function startActivation(ctx: ExtensionContext, started: boolean, startup = false, presenceOnly = false, renewal?: { turn: NonNullable<PresenceMetadata['turn']>; canPublish: () => boolean }): Promise<void> {
     if (disposed || stopping) return Promise.resolve();
+    context = ctx;
     const current = ports.currentSession(ctx);
-    const { selection: _selection, ...metadata } = ports.metadata?.() ?? {};
+    const { selection: _selection, turn: _turn, ...metadata } = ports.metadata?.() ?? {};
     const selection = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id, thinking: pi.getThinkingLevel() } : undefined;
     const sessionId = ctx.sessionManager.getSessionId() as SessionId;
-    const pending = activationTail.then(() => activation(ctx, started, startup, current, { ...metadata, ...(selection ? { selection } : {}) }, sessionId, presenceOnly));
+    const currentTurn = renewal?.turn ?? turn;
+    const pending = activationTail.then(() => activation(ctx, started, startup, current, { ...metadata, ...(selection ? { selection } : {}), ...(currentTurn ? { turn: currentTurn } : {}) }, sessionId, presenceOnly, renewal?.canPublish));
     activationTail = pending.catch(() => {}); pendingActivations.add(pending);
     void pending.then(() => pendingActivations.delete(pending), () => pendingActivations.delete(pending));
     return pending;
@@ -97,19 +114,41 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
     // The disk lease survives teardown; the same process claims it in the destination runtime.
     held.clear(); await ports.presence.remove(ports.processIdentity);
   }
+  const renewalTimer = setInterval(() => {
+    try {
+      const ctx = context, current = turn;
+      if (disposed || stopping || renewing || !ctx || !current || current.active) return;
+      const pause = readPause(dirname(ports.leases.root));
+      if (!pause || 'closed' in pause || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+      const canPublish = () => {
+        const now = readPause(dirname(ports.leases.root));
+        return !disposed && !stopping && context === ctx && turn?.seq === current.seq && !turn.active &&
+          !!now && !('closed' in now) && now.run === pause.run && ctx.isIdle() && !ctx.hasPendingMessages();
+      };
+      renewing = true;
+      void startActivation(ctx, false, false, true, { turn: { ...current, renewedAt: Date.now() }, canPublish })
+        .catch(() => {})
+        .finally(() => { renewing = false; });
+    } catch { renewing = false; /* Do not publish idle if its state cannot be checked. */ }
+  }, 2000);
+  renewalTimer.unref?.();
   const unsubscribe = [
-    pi.on('session_start', async (event, ctx) => startActivation(ctx, true, event.reason === 'startup')),
+    pi.on('session_start', async (event, ctx) => { updateTurn(false); await startActivation(ctx, true, event.reason === 'startup'); }),
+    // Input can be handled by a later extension. The first accepted-input signal is before_agent_start.
+    pi.on('before_agent_start', async (_event, ctx) => { updateTurn(true); await startActivation(ctx, false, false, true); }),
+    pi.on('agent_start', async (_event, ctx) => { updateTurn(true); await startActivation(ctx, false, false, true); }),
+    pi.on('agent_settled', async (_event, ctx) => { updateTurn(!(ctx.isIdle() && !ctx.hasPendingMessages())); await startActivation(ctx, false, false, true); }),
     pi.on('session_info_changed', async (_event, ctx) => startActivation(ctx, false)),
     pi.on('model_select', async (_event, ctx) => startActivation(ctx, false, false, true)),
     pi.on('thinking_level_select', async (_event, ctx) => startActivation(ctx, false, false, true)),
     pi.on('session_tree', async (_event, ctx) => startActivation(ctx, false)),
     pi.on('session_before_switch', async event => { if (ports.admitted?.() === false || !event.targetSessionFile) return; try { await reserve(event.targetSessionFile); } catch (error) { if (!active()) return; warn(herdrErrorNotice(error)); return { cancel: true }; } }),
     pi.on('session_shutdown', async (event, ctx) => {
-      stopping = true;
+      stopping = true; context = undefined;
       await Promise.allSettled([...pendingActivations]);
       try { await cleanup(event.reason === 'reload' ? ctx.sessionManager?.getSessionFile?.() : event.reason === 'resume' || event.reason === 'new' ? event.targetSessionFile : undefined); }
       finally { stopping = false; }
     }),
   ];
-  return { async dispose() { if (disposed) return; disposed = true; for (const off of unsubscribe) off(); await Promise.allSettled([...pendingActivations]); await cleanup(); } };
+  return { async dispose() { if (disposed) return; disposed = true; clearInterval(renewalTimer); for (const off of unsubscribe) off(); await Promise.allSettled([...pendingActivations]); await cleanup(); } };
 }

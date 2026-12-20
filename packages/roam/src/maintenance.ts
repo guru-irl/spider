@@ -10,16 +10,17 @@ export type Pause = { version: 1; run: string };
 const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const key = "roam-maintenance";
 
-function directory(globalRoot: string): string {
+function directoryInfo(globalRoot: string): { path: string; dev: bigint; ino: bigint } {
   const root = join(globalRoot, "roam");
   assertTestConfigPath(root);
   if (!isAbsolute(globalRoot) || resolve(globalRoot) !== realpathSync(globalRoot) || realpathSync(root) !== root) throw new Error("Unsafe roaming root");
-  const global = lstatSync(globalRoot), info = lstatSync(root);
+  const global = lstatSync(globalRoot), info = lstatSync(root, { bigint: true });
   if (!global.isDirectory() || global.isSymbolicLink() || !info.isDirectory() || info.isSymbolicLink() ||
-      typeof process.getuid === "function" && (global.uid !== process.getuid() || info.uid !== process.getuid()) ||
-      process.platform !== "win32" && (info.mode & 0o7777) !== 0o700) throw new Error("Unsafe roaming root");
-  return root;
+      typeof process.getuid === "function" && (global.uid !== process.getuid() || info.uid !== BigInt(process.getuid())) ||
+      process.platform !== "win32" && ((global.mode & 0o022) !== 0 || (info.mode & 0o7777n) !== 0o700n)) throw new Error("Unsafe roaming root");
+  return { path: root, dev: info.dev, ino: info.ino };
 }
+function directory(globalRoot: string): string { return directoryInfo(globalRoot).path; }
 
 function validateRun(run: string): void {
   if (typeof run !== "string" || !runId.test(run)) throw new Error("Invalid maintenance run");
@@ -44,7 +45,12 @@ function readablePause(root: string): Pause | null {
 }
 
 function locked<T>(root: string, work: () => Promise<T>): Promise<T> {
-  return withProcessLock(directory(root), key, work, { timeoutMs: 5000 });
+  const before = directoryInfo(root);
+  return withProcessLock(before.path, key, async () => {
+    const after = directoryInfo(root);
+    if (after.dev !== before.dev || after.ino !== before.ino) throw new Error("Roaming root changed during lock acquisition");
+    return work();
+  }, { timeoutMs: 5000 });
 }
 
 /** Re-read and retry an unconfirmed pause before stopping agents. */

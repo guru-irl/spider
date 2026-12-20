@@ -144,10 +144,25 @@ function evidence(p,version) {
   p=fs.realpathSync(p); if (!inside(p)) throw 0;
   return {path:path.relative(root,p).split(path.sep).join('/'),sha256:createHash('sha256').update(read(p)).digest('hex'),version};
 }
+const expected=JSON.parse(process.env.SPIDER_PREFLIGHT_DEPS), mismatch=Symbol('deps-digest');
+function verifyExpected() {
+  if (!expected) return;
+  try {
+    for (const file of expected) {
+      const p=fs.realpathSync(path.join(root,file.path));
+      if (!inside(p) || createHash('sha256').update(read(p)).digest('hex')!==file.sha256) throw 0;
+    }
+  } catch { throw mismatch; }
+}
+function verifyRecorded(p) {
+  if (expected && !expected.some(file=>path.join(root,file.path)===fs.realpathSync(p))) throw mismatch;
+}
 const loaded=[], moduleLoader=require('node:module'), loadNative=moduleLoader._extensions['.node'];
 moduleLoader._extensions['.node']=(mod,file)=>{
+  verifyExpected();
   if (!inside(file)) throw 0;
   const info=packageInfo(file), before=evidence(file,info.version);
+  verifyRecorded(info.file); verifyRecorded(file);
   loadNative(mod,file); if (JSON.stringify(before)!==JSON.stringify(evidence(file,info.version))) throw 0;
   loaded.push({file:fs.realpathSync(file),before});
 };
@@ -155,22 +170,22 @@ let db, sqlite, binding;
 try {
   const entry=r.resolve('better-sqlite3'); if (!inside(entry)) throw 0;
   sqlite=packageInfo(entry); if (sqlite.name!=='better-sqlite3') throw 0;
-  const D=r('better-sqlite3'); db=new D(':memory:');
+  verifyExpected(); verifyRecorded(sqlite.file); const D=r('better-sqlite3'); db=new D(':memory:');
   const native=Object.keys(require.cache).filter(p=>p.endsWith('.node'));
   if (native.length!==1 || path.basename(native[0])!=='better_sqlite3.node' || !inside(native[0])) throw 0;
   binding=native[0]; if (loaded.length!==1 || loaded[0].file!==fs.realpathSync(binding) || JSON.stringify(loaded[0].before)!==JSON.stringify(evidence(binding,sqlite.version)) || packageInfo(binding).file!==sqlite.file || db.prepare('SELECT 1 AS value').get().value!==1) throw 0;
-} catch { process.stdout.write('native'); process.exit(1); }
+} catch (error) { process.stdout.write(error===mismatch?'deps-digest':'native'); process.exit(1); }
 try {
   const entry=r.resolve('sqlite-vec'); if (!inside(entry)) throw 0;
   const vec=packageInfo(entry); if (vec.name!=='sqlite-vec') throw 0;
-  const extension=r('sqlite-vec').getLoadablePath(); if (!inside(extension)) throw 0;
+  verifyExpected(); verifyRecorded(vec.file); const extension=r('sqlite-vec').getLoadablePath(); if (!inside(extension)) throw 0;
   const ext=packageInfo(extension), before=evidence(extension,ext.version);
-  db.loadExtension(extension); db.exec('CREATE VIRTUAL TABLE v USING vec0(embedding float[4])');
+  verifyExpected(); verifyRecorded(ext.file); verifyRecorded(extension); db.loadExtension(extension); db.exec('CREATE VIRTUAL TABLE v USING vec0(embedding float[4])');
   if (JSON.stringify(before)!==JSON.stringify(evidence(extension,ext.version)) || !Object.keys(require.cache).every(inside)) throw 0;
   const records=[evidence(sqlite.file,sqlite.version),loaded[0].before,evidence(vec.file,vec.version),
     evidence(ext.file,ext.version),before];
   process.stdout.write(JSON.stringify([...new Map(records.map(row=>[row.path,row])).values()]));
-} catch { process.stdout.write('vector'); process.exitCode=1; }
+} catch (error) { process.stdout.write(error===mismatch?'deps-digest':'vector'); process.exitCode=1; }
 finally { db.close(); }
 `;
 
@@ -200,13 +215,30 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     if (!input.archivePath && !input.expectedDeps) throw new Error();
     if (input.expectedDeps) expectedDeps = dependencyManifest(input.expectedDeps);
   } catch { return fail("deps-digest"); }
+  let stage: string, deps: string;
+  try {
+    stage = realpathSync(input.stageDir);
+    const parent = dirname(stage);
+    deps = basename(parent) === "node_modules" ? parent : basename(dirname(parent)) === "node_modules" ? dirname(parent) : join(parent, "node_modules");
+    if (!isAbsolute(input.depsRoot) || !lstatSync(input.depsRoot).isDirectory() || realpathSync(input.depsRoot) !== deps) throw new Error();
+  } catch { return fail("native"); }
+  const dependenciesUnchanged = () => {
+    try {
+      for (const file of expectedDeps ?? []) {
+        const path = realpathSync(join(deps, file.path));
+        if (!path.startsWith(deps + sep) || hash(readBounded(path, MAX_BYTES)) !== file.sha256) throw new Error();
+      }
+      return true;
+    } catch { return false; }
+  };
+  if (!dependenciesUnchanged()) return fail("deps-digest");
   let home: string;
   try { home = mkdtempSync(join(tmpdir(), "spider-launch-")); } catch { return fail("runtime"); }
   try {
     const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
     const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1" };
     const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
-    const run = (args: string[]) => spawnSync(input.node, args, { cwd: home, env, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 4096 });
+    const run = (args: string[], extraEnv: Record<string, string> = {}) => spawnSync(input.node, args, { cwd: home, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 4096 });
     const runtime = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node]))"]);
     try {
       if (failed(runtime)) throw new Error();
@@ -217,16 +249,13 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     const entries = [input.activeCli, join(input.stageDir, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(input.stageDir, "dist/roam/supervisor.mjs")] : [])];
     const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(input.stageDir)); } catch { return false; } };
     for (const file of entries) {
+      if (!dependenciesUnchanged()) return fail("deps-digest");
       if (failed(spawnSync(input.node, [file, "--help"], { cwd: home, env, stdio: "ignore", timeout: 5000, killSignal: "SIGKILL" }))) return fail("cli");
       if (!unchanged()) return fail("stage-digest");
     }
-    const stage = realpathSync(input.stageDir), parent = dirname(stage);
-    const deps = basename(parent) === "node_modules" ? parent : basename(dirname(parent)) === "node_modules" ? dirname(parent) : join(parent, "node_modules");
-    try {
-      if (!isAbsolute(input.depsRoot) || !lstatSync(input.depsRoot).isDirectory() || realpathSync(input.depsRoot) !== deps) throw new Error();
-    } catch { return fail("native"); }
-    const native = run(["-e", nativeProbe, stage, deps]);
-    if (failed(native)) return fail(native.stdout === "vector" ? "vector" : "native");
+    if (!dependenciesUnchanged()) return fail("deps-digest");
+    const native = run(["-e", nativeProbe, stage, deps], { SPIDER_PREFLIGHT_DEPS: JSON.stringify(expectedDeps ?? null) });
+    if (failed(native)) return fail(native.stdout === "deps-digest" ? "deps-digest" : native.stdout === "vector" ? "vector" : "native");
     let evidence: DependencyDigest[];
     try { evidence = dependencyManifest(JSON.parse(native.stdout)); } catch { return fail("native"); }
     if (expectedDeps && JSON.stringify(expectedDeps) !== JSON.stringify(evidence)) return fail("deps-digest");

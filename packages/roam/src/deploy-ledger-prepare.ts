@@ -1,0 +1,425 @@
+import { createHash } from "node:crypto";
+import type { MachineId } from "@spider/db-core/roam/types";
+import type { Digest, FleetRun } from "./fleet-record";
+import { canonicalJson, strictFleetJson, type Artifact, type Site, type Stage, type Request, type Provider, type IO } from "./deploy-wire";
+import type { Observation } from "./fleet-observe";
+import type { SourceList } from "./ledger-upgrade-inventory";
+import type { Manifest } from "./ledger-upgrade-contracts";
+import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
+import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
+
+// These aliases are replaced by B00t's exports at the join.
+export type Pin = {machine:MachineId;ref:InhibitionJournal};
+export type PrepareVerb = "db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";
+export type DbVerb = PrepareVerb|"db:apply"|"db:export"|"db:proof"|"db:committed";
+export type Cut = {id:"ledger-v15";mode:"trial"|"apply";attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:{start:number;end:number};environment:"isolated"|"live"};
+export type Driver = {run:FleetRun;cut:Cut;sites:readonly MachineId[];effect(target:MachineId,verb:DbVerb,input:Artifact,ordinal:number):Promise<Artifact>;read(target:MachineId,ref:Artifact):Promise<Buffer>;transfer(from:MachineId,to:MachineId,ref:Artifact):Promise<Artifact>;check():Promise<void>};
+export type ScopeProjection = {cohort:readonly MachineId[];limits:Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>};
+export type PlanScope = ScopeProjection & {backups:Readonly<Record<MachineId,{a:InhibitionJournal;b:InhibitionJournal}>>};
+export type LedgerPlan = {cohort:string;manifest:Artifact;plan:Artifact;confirm:Digest;parts:readonly Artifact[];release:Digest;limit:number;scopeSha256:Digest;backups:Readonly<Record<MachineId,{a:Digest;b:Digest}>>};
+export type At = Stage["manifest"]["from"];
+export type Inventory = {sources:SourceList;stores:readonly string[];state:readonly string[];replyBytes:number;digest:Digest};
+export type Cold = (site:Site,at:At)=>Promise<{census:CensusResult;restarters:RestarterCheck}>;
+export type Inputs = <T>(site:Site,q:Request,parse:(v:unknown)=>T)=>T;
+export type BackupPorts = {cold:Cold;pin(site:Site,generation:"A"|"B",digest:Digest):Promise<Digest>};
+export type PlanIO = {materialize(pin:Pin):Promise<string>;verifyB(machine:MachineId,backups:{a:InhibitionJournal;b:InhibitionJournal}):Promise<void>;plan(argv:readonly string[],io:IO):number;confirm(manifest:string,plan:string):Manifest};
+export type TrialVerb = Exclude<PrepareVerb,"db:distribute"|"db:repeat"|"db:preflight">;
+export type PreparationInput =
+  | {version:1;verb:"db:inventory";pass:"before"}
+  | {version:1;verb:"db:inventory";pass:"after";delivery:InhibitionJournal}
+  | {version:1;verb:"db:backup-a"|"db:streams";inventory:InhibitionJournal}
+  | {version:1;verb:"db:backup-b";inventory:InhibitionJournal;previous:InhibitionJournal;delivery:InhibitionJournal}
+  | {version:1;verb:"db:sync";index:InhibitionJournal}
+  | {version:1;verb:"db:collect";inventory:InhibitionJournal;scope:InhibitionJournal;cohort:string}
+  | {version:1;verb:"db:plan";scope:InhibitionJournal;parts:InhibitionJournal;limit:number};
+export type PrepPorts = {
+  readInputs:Inputs;cold:Cold;
+  discover(site:Site):Promise<Inventory>;
+  inventoryEvidence(site:Site,inventory:Inventory,at:At):Promise<Artifact>;
+  readInventory(site:Site,ref:InhibitionJournal):Promise<Inventory>;
+  backup(site:Site,inventory:Inventory,generation:"A"|"B",p:BackupPorts,at:At):Promise<Artifact>;
+  verify(site:Site,pin:InhibitionJournal,untouched:readonly string[],p:BackupPorts,at:At):Promise<void>;
+  backupPorts:BackupPorts;
+  backupResult(site:Site,q:Request):Promise<InhibitionJournal>;
+  syncAction(site:Site,q:Request,index:InhibitionJournal):Promise<Artifact>;
+  streams(site:Site,inventory:Inventory,at:At):Promise<Artifact>;
+  collect(site:Site,inventory:Inventory,cohort:string,pass:"first",at:At,scope:PlanScope):Promise<Artifact>;
+  plan(site:Site,parts:readonly Pin[],limit:number,p:PlanIO,at:At,scope:PlanScope):Promise<LedgerPlan>;
+  planIO:PlanIO;
+  readScope(site:Site,ref:InhibitionJournal):Promise<PlanScope>;
+  readParts(site:Site,ref:InhibitionJournal):Promise<readonly Pin[]>;
+  writePlan(site:Site,plan:LedgerPlan,at:At):Promise<Artifact>;
+  observe(site:Site,q:Request,nonce:string,input:PreparationInput):Promise<Observation>;
+};
+export type BackupProof = {candidate:Pin;publication:Pin;observation:Pin};
+export type BackupPair = {a:Pin;b:Pin};
+export type CompletedPlan = {summary:Artifact;parts:readonly Pin[];scope:PlanScope};
+
+// All methods must be bound to authenticated journal and producer evidence.
+// None has a production default on this unjoined base.
+export type PrepareBindings = {
+  cold(machine:MachineId):Promise<{census:CensusResult;restarters:RestarterCheck}>;
+  input(target:MachineId,verb:PrepareVerb,ordinal:number,refs:readonly Pin[],scope?:PlanScope):Promise<Artifact>;
+  locate(machine:MachineId,artifact:Artifact):Pin;
+  pinBackup(machine:MachineId,generation:"A"|"B",candidate:Pin):Promise<Pin>;
+  observePin(machine:MachineId,generation:"A"|"B",candidate:Pin,published:Pin):Promise<Pin>;
+  delivery(d:Driver,backups:readonly BackupProof[]):Promise<Pin>;
+  compareInventory(machine:MachineId,first:Pin,second:Pin):Promise<void>;
+  compareBackups(machine:MachineId,first:Pin,second:Pin,a:BackupProof,b:BackupProof):Promise<void>;
+  scopeDocument(d:Driver):Promise<Buffer>;
+  projectScope(value:unknown,cut:Cut):ScopeProjection;
+  completed(d:Driver):Promise<CompletedPlan|null>;
+  verifyPlan(d:Driver,plan:LedgerPlan,parts:readonly Pin[],scope:PlanScope):Promise<void>;
+  recover(d:Driver):Promise<void>;
+};
+
+const digest = (v:unknown):v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+const uint = (v:unknown):v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const obj = (v:unknown):v is Record<string,unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const keys = (v:Record<string,unknown>,names:readonly string[]) => Object.keys(v).length === names.length && names.every(k=>Object.hasOwn(v,k));
+const same = (a:unknown,b:unknown) => canonicalJson(a) === canonicalJson(b);
+const hash = (b:string|Buffer) => createHash("sha256").update(b).digest("hex");
+function hold():never {throw Error("preparation-held");}
+function validArtifact(v:unknown):v is Artifact {
+  return obj(v) && keys(v,["name","sha256","bytes"]) && typeof v.name === "string" && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(v.name) && digest(v.sha256) && uint(v.bytes);
+}
+function checkPin(pin:Pin,machine:MachineId,run:string,artifact?:Artifact):void {
+  if (!pin || pin.machine !== machine || !pin.ref || !validArtifact(pin.ref.artifact) ||
+      !pin.ref.from || pin.ref.from.run !== run || !digest(pin.ref.from.action) ||
+      !(pin.ref.from.slot === "act" || pin.ref.from.slot === "in" || /^observe-[a-f0-9]{32}$/.test(pin.ref.from.slot)) ||
+      artifact && !same(pin.ref.artifact,artifact)) hold();
+}
+function distinct(a:Pin,b:Pin):boolean {return a.ref.from.action !== b.ref.from.action || a.ref.from.slot !== b.ref.from.slot;}
+function checkCohort(d:Driver):MachineId[] {
+  const sites = [...d.sites].sort(), spec = [...d.run.spec.machines].sort();
+  if (d.cut.id !== "ledger-v15" || !["trial","apply"].includes(d.cut.mode) || !digest(d.cut.release) || !digest(d.cut.scope) ||
+      !sites.length || new Set(sites).size !== sites.length || !sites.includes(d.run.spec.hub) || !same(sites,spec)) hold();
+  return sites;
+}
+function checkProjection(scope:ScopeProjection,sites:readonly MachineId[]):void {
+  if (!scope || !Array.isArray(scope.cohort) || !same([...scope.cohort].sort(),sites) || new Set(scope.cohort).size !== sites.length ||
+      !obj(scope.limits) || !same(Object.keys(scope.limits).sort(),sites)) hold();
+  for (const machine of sites) {
+    const limits = scope.limits[machine];
+    if (!limits || !keys(limits,["partBytes","planBytes"]) || !uint(limits.partBytes) || limits.partBytes === 0 ||
+        !uint(limits.planBytes) || limits.planBytes === 0) hold();
+  }
+}
+function checkScope(scope:PlanScope,sites:readonly MachineId[],run:string,backups?:Readonly<Record<MachineId,BackupPair>>):void {
+  checkProjection(scope,sites);
+  if (!obj(scope.backups) || !same(Object.keys(scope.backups).sort(),sites)) hold();
+  for (const machine of sites) {
+    const pair = scope.backups[machine];
+    if (!pair || !keys(pair,["a","b"])) hold();
+    checkPin({machine,ref:pair.a},machine,run);
+    checkPin({machine,ref:pair.b},machine,run);
+    if (pair.a.from.slot !== "act" || pair.b.from.slot !== "act" || !distinct({machine,ref:pair.a},{machine,ref:pair.b}) ||
+        backups && (!same(pair.a,backups[machine].a.ref) || !same(pair.b,backups[machine].b.ref))) hold();
+  }
+}
+async function approvedScope(d:Driver,p:PrepareBindings,sites:readonly MachineId[]):Promise<ScopeProjection> {
+  const bytes = await p.scopeDocument(d);
+  if (!Buffer.isBuffer(bytes) || bytes.length > 1024*1024 || hash(bytes) !== d.cut.scope) return hold();
+  const value = strictFleetJson(bytes), seal = canonicalJson(value);
+  const projection = p.projectScope(value,d.cut);
+  if (hash(bytes) !== d.cut.scope || canonicalJson(value) !== seal || !obj(projection) || !keys(projection,["cohort","limits"])) return hold();
+  checkProjection(projection,sites);
+  return structuredClone(projection);
+}
+async function coldAll(d:Driver,p:PrepareBindings,sites:readonly MachineId[]):Promise<void> {
+  for (const machine of sites) {
+    await d.check();
+    const proof = await p.cold(machine);
+    requireMigrationQuiet(proof.census);
+    requireMigrationRestarters(proof.restarters);
+  }
+}
+async function effect(d:Driver,p:PrepareBindings,machine:MachineId,verb:PrepareVerb,ordinal:number,refs:readonly Pin[],scope?:PlanScope):Promise<Pin> {
+  await d.check();
+  const seal = canonicalJson({refs,scope:scope ?? null});
+  const input = await p.input(machine,verb,ordinal,refs,scope);
+  if (canonicalJson({refs,scope:scope ?? null}) !== seal || !validArtifact(input)) hold();
+  const result = await d.effect(machine,verb,input,ordinal);
+  if (!validArtifact(result)) hold();
+  const origin = p.locate(machine,result);
+  checkPin(origin,machine,d.run.spec.run,result);
+  if (origin.ref.from.slot !== "act") hold();
+  return origin;
+}
+async function pinSet(d:Driver,p:PrepareBindings,sites:readonly MachineId[],generation:"A"|"B",candidates:Readonly<Record<MachineId,Pin>>):Promise<Record<MachineId,BackupProof>> {
+  const hub = d.run.spec.hub, run = d.run.spec.run, published:Record<MachineId,Pin> = {}, proofs:Record<MachineId,BackupProof> = {};
+  for (const machine of sites) {
+    await d.check();
+    const seal = canonicalJson(candidates[machine]);
+    const receipt = await p.pinBackup(machine,generation,candidates[machine]);
+    if (canonicalJson(candidates[machine]) !== seal) hold();
+    checkPin(receipt,hub,run);
+    if (receipt.ref.from.slot !== "act" || !distinct(receipt,candidates[machine])) hold();
+    published[machine] = receipt;
+  }
+  for (const machine of sites) {
+    await d.check();
+    const seal = canonicalJson({candidate:candidates[machine],publication:published[machine]});
+    const observation = await p.observePin(machine,generation,candidates[machine],published[machine]);
+    if (canonicalJson({candidate:candidates[machine],publication:published[machine]}) !== seal) hold();
+    checkPin(observation,hub,run);
+    if (!/^observe-[a-f0-9]{32}$/.test(observation.ref.from.slot) || !distinct(observation,published[machine]) || !distinct(observation,candidates[machine])) hold();
+    proofs[machine] = {candidate:candidates[machine],publication:published[machine],observation};
+  }
+  return proofs;
+}
+async function readPlan(d:Driver,p:PrepareBindings,completed:CompletedPlan,sites:readonly MachineId[]):Promise<Artifact> {
+  const {summary,parts,scope} = completed, run = d.run.spec.run;
+  checkScope(scope,sites,run);
+  if (!validArtifact(summary) || summary.bytes > 1024*1024 || parts.length !== sites.length) hold();
+  const raw = await d.read(d.run.spec.hub,summary);
+  if (!Buffer.isBuffer(raw) || raw.length !== summary.bytes || hash(raw) !== summary.sha256) hold();
+  const value = strictFleetJson(raw);
+  if (!obj(value) || !keys(value,["cohort","manifest","plan","confirm","parts","release","limit","scopeSha256","backups"]) ||
+      canonicalJson(value) !== raw.toString("utf8") || value.cohort !== `ledger-${run}` || !validArtifact(value.manifest) ||
+      !validArtifact(value.plan) || !digest(value.confirm) || value.release !== d.cut.release ||
+      value.scopeSha256 !== hash(canonicalJson(scope)) || value.limit !== Math.min(...sites.map(m=>scope.limits[m].planBytes)) ||
+      !Array.isArray(value.parts) || value.parts.length !== sites.length || !obj(value.backups) || !same(Object.keys(value.backups).sort(),sites)) hold();
+  if (value.manifest.bytes === 0 || value.manifest.bytes > 256*1024*1024 || value.plan.bytes === 0 ||
+      value.plan.bytes > Math.min(...sites.map(m=>scope.limits[m].planBytes))) hold();
+  for (let i=0;i<sites.length;i++) {
+    const machine = sites[i], part = parts[i], saved = value.backups[machine];
+    if (!part || part.machine !== machine || !validArtifact(part.ref?.artifact) || !same(part.ref.artifact,value.parts[i]) ||
+        part.ref.artifact.bytes === 0 || part.ref.artifact.bytes > Math.min(scope.limits[machine].partBytes,128*1024*1024) || !obj(saved) || !keys(saved,["a","b"]) ||
+        saved.a !== scope.backups[machine].a.artifact.sha256 || saved.b !== scope.backups[machine].b.artifact.sha256) hold();
+    if (part.ref.from.run !== run || !digest(part.ref.from.action) || part.ref.from.slot !== (machine === d.run.spec.hub ? "act" : "in")) hold();
+  }
+  const checked:LedgerPlan = {cohort:`ledger-${run}`,manifest:value.manifest,plan:value.plan,confirm:value.confirm,
+    parts:parts.map(part=>part.ref.artifact),release:d.cut.release,limit:Math.min(...sites.map(m=>scope.limits[m].planBytes)),
+    scopeSha256:hash(canonicalJson(scope)),backups:Object.fromEntries(sites.map(m=>[m,{a:scope.backups[m].a.artifact.sha256,b:scope.backups[m].b.artifact.sha256}]))};
+  const seal = canonicalJson({value,checked,parts,scope,summary});
+  await p.verifyPlan(d,checked,parts,scope);
+  if (canonicalJson({value,checked,parts,scope,summary}) !== seal) hold();
+  return summary;
+}
+
+function reference(v:unknown):v is InhibitionJournal {
+  return obj(v) && keys(v,["artifact","from"]) && validArtifact(v.artifact) && obj(v.from) &&
+    keys(v.from,["run","action","slot"]) && typeof v.from.run === "string" && digest(v.from.action) &&
+    typeof v.from.slot === "string" && (v.from.slot === "act" || v.from.slot === "in" || /^observe-[a-f0-9]{32}$/.test(v.from.slot));
+}
+export function parsePreparationInputs(value:unknown):PreparationInput {
+  if (!obj(value) || value.version !== 1 || typeof value.verb !== "string") return hold();
+  switch (value.verb) {
+    case "db:inventory":
+      if (keys(value,["version","verb","pass"]) && value.pass === "before") return {version:1,verb:"db:inventory",pass:"before"};
+      if (keys(value,["version","verb","pass","delivery"]) && value.pass === "after" && reference(value.delivery))
+        return {version:1,verb:"db:inventory",pass:"after",delivery:value.delivery};
+      break;
+    case "db:backup-b":
+      if (keys(value,["version","verb","inventory","previous","delivery"]) && reference(value.inventory) && reference(value.previous) && reference(value.delivery))
+        return {version:1,verb:"db:backup-b",inventory:value.inventory,previous:value.previous,delivery:value.delivery};
+      break;
+    case "db:backup-a": case "db:streams":
+      if (keys(value,["version","verb","inventory"]) && reference(value.inventory)) return {version:1,verb:value.verb,inventory:value.inventory};
+      break;
+    case "db:sync":
+      if (keys(value,["version","verb","index"]) && reference(value.index)) return {version:1,verb:"db:sync",index:value.index};
+      break;
+    case "db:collect":
+      if (keys(value,["version","verb","inventory","scope","cohort"]) && reference(value.inventory) && reference(value.scope) &&
+          typeof value.cohort === "string" && /^ledger-[0-9a-f-]{36}$/.test(value.cohort))
+        return {version:1,verb:"db:collect",inventory:value.inventory,scope:value.scope,cohort:value.cohort};
+      break;
+    case "db:plan":
+      if (keys(value,["version","verb","scope","parts","limit"]) && reference(value.scope) && reference(value.parts) && uint(value.limit) && value.limit > 0)
+        return {version:1,verb:"db:plan",scope:value.scope,parts:value.parts,limit:value.limit};
+  }
+  return hold();
+}
+function actionAt(q:Request):At {
+  return {run:q.run,action:q.action,slot:q.role === "act" ? "act" : `observe-${q.nonce.replaceAll("-","")}`};
+}
+async function workerCold(p:PrepPorts,site:Site,at:At):Promise<void> {
+  const proof = await p.cold(site,at);
+  requireMigrationQuiet(proof.census);
+  requireMigrationRestarters(proof.restarters);
+}
+function providerInput(p:PrepPorts,site:Site,q:Request,verb:TrialVerb,role:"act"|"observe"):PreparationInput {
+  if (site.machine !== q.target || q.role !== role || String(q.verb) !== verb || !digest(q.action)) return hold();
+  const input = p.readInputs(site,q,parsePreparationInputs);
+  if (input.verb !== verb) return hold();
+  for (const value of Object.values(input)) if (reference(value) && value.from.run !== q.run) hold();
+  return input;
+}
+async function workerScope(p:PrepPorts,site:Site,q:Request,ref:InhibitionJournal):Promise<PlanScope> {
+  const scope = await p.readScope(site,ref);
+  if (!scope || !Array.isArray(scope.cohort)) return hold();
+  const sites = [...scope.cohort].sort();
+  checkScope(scope,sites,q.run);
+  if (!sites.includes(site.machine)) hold();
+  return scope;
+}
+export function preparationProviders(p:PrepPorts):ReadonlyMap<TrialVerb,Provider> {
+  const verbs:readonly TrialVerb[] = ["db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"];
+  const backupPorts:BackupPorts = {...p.backupPorts,cold:p.cold};
+  return new Map(verbs.map(verb=>[verb,{
+    async act(site:Site,q:Request):Promise<Artifact> {
+      const input = providerInput(p,site,q,verb,"act"), at = actionAt(q);
+      await workerCold(p,site,at);
+      let result:Artifact;
+      switch (input.verb) {
+        case "db:inventory": result = await p.inventoryEvidence(site,await p.discover(site),at); break;
+        case "db:backup-a": case "db:backup-b": {
+          const inventory = await p.readInventory(site,input.inventory);
+          result = await p.backup(site,inventory,input.verb === "db:backup-a" ? "A" : "B",backupPorts,at);
+          break;
+        }
+        case "db:sync": result = await p.syncAction(site,q,input.index); break;
+        case "db:streams": result = await p.streams(site,await p.readInventory(site,input.inventory),at); break;
+        case "db:collect": {
+          if (input.cohort !== `ledger-${q.run}`) return hold();
+          const scope = await workerScope(p,site,q,input.scope), seal = canonicalJson(scope);
+          const inventory = await p.readInventory(site,input.inventory);
+          if (canonicalJson(scope) !== seal) return hold();
+          result = await p.collect(site,inventory,input.cohort,"first",at,scope);
+          if (canonicalJson(scope) !== seal || result.bytes === 0 || result.bytes > Math.min(scope.limits[site.machine].partBytes,128*1024*1024)) return hold();
+          break;
+        }
+        case "db:plan": {
+          if (site.role !== "hub") return hold();
+          const scope = await workerScope(p,site,q,input.scope), sites = [...scope.cohort].sort(), scopeSeal = canonicalJson(scope);
+          if (input.limit !== Math.min(...sites.map(machine=>scope.limits[machine].planBytes))) return hold();
+          const parts = await p.readParts(site,input.parts);
+          if (canonicalJson(scope) !== scopeSeal || parts.length !== sites.length) return hold();
+          for (let i=0;i<sites.length;i++) {
+            const part = parts[i];
+            if (!part || part.machine !== sites[i]) return hold();
+            checkPin({machine:site.machine,ref:part.ref},site.machine,q.run);
+            if (part.ref.artifact.bytes === 0 || part.ref.artifact.bytes > Math.min(scope.limits[part.machine].partBytes,128*1024*1024)) return hold();
+          }
+          const partsSeal = canonicalJson(parts);
+          const plan = await p.plan(site,parts,input.limit,p.planIO,at,scope);
+          if (canonicalJson(scope) !== scopeSeal || canonicalJson(parts) !== partsSeal) return hold();
+          result = await p.writePlan(site,plan,at);
+          if (canonicalJson(scope) !== scopeSeal || canonicalJson(parts) !== partsSeal) return hold();
+          break;
+        }
+      }
+      if (!validArtifact(result)) return hold();
+      return result;
+    },
+    async observe(site:Site,q:Request,nonce:string):Promise<Observation> {
+      const input = providerInput(p,site,q,verb,"observe"), at = actionAt(q);
+      if (nonce !== q.nonce) return hold();
+      await workerCold(p,site,at);
+      if (input.verb === "db:backup-a" || input.verb === "db:backup-b") {
+        const inventory = await p.readInventory(site,input.inventory), result = await p.backupResult(site,q);
+        checkPin({machine:site.machine,ref:result},site.machine,q.run);
+        if (result.from.action !== q.action || result.from.slot !== "act") return hold();
+        const untouched = [...new Set([...inventory.state,...inventory.sources.transcriptRoots])];
+        await p.verify(site,result,untouched,backupPorts,at);
+      }
+      await workerCold(p,site,at);
+      const observed = await p.observe(site,q,nonce,input);
+      if (!observed || observed.action !== q.action || observed.target !== q.target || observed.job !== nonce ||
+          !uint(observed.at) || observed.at < q.intentAt || !digest(observed.digest) || !obj(observed.facts)) return hold();
+      return observed;
+    },
+  }]));
+}
+
+function boundDriver(base:Driver):{driver:Driver;check:()=>void} {
+  const snapshot = () => canonicalJson({cut:base.cut,sites:base.sites,spec:base.run.spec,
+    ...(base.run.specSha256 === undefined ? {} : {specSha256:base.run.specSha256})});
+  const initial = snapshot(), check = () => {if (snapshot() !== initial) hold();};
+  const driver:Driver = {...base,
+    async check() {check(); await base.check(); check();},
+    async effect(target,verb,input,ordinal) {check(); const result = await base.effect(target,verb,input,ordinal); check(); return result;},
+    async read(target,ref) {check(); const result = await base.read(target,ref); check(); return result;},
+    async transfer(from,to,ref) {check(); const result = await base.transfer(from,to,ref); check(); return result;},
+  };
+  return {driver,check};
+}
+
+async function runPreparation(original:Driver,p:PrepareBindings):Promise<Artifact> {
+  const bound = boundDriver(original), d = bound.driver;
+  const sites = checkCohort(d), run = d.run.spec.run, hub = d.run.spec.hub;
+  const approved = await approvedScope(d,p,sites);
+  bound.check();
+  const prior = await p.completed(d);
+  bound.check();
+  if (prior) {
+    if (!same({cohort:prior.scope.cohort,limits:prior.scope.limits},approved)) hold();
+    const result = await readPlan(d,p,prior,sites); bound.check(); return result;
+  }
+  await coldAll(d,p,sites);
+  const first:Record<MachineId,Pin> = {}, second:Record<MachineId,Pin> = {};
+  const a:Record<MachineId,Pin> = {}, b:Record<MachineId,Pin> = {};
+  for (const machine of sites) first[machine] = await effect(d,p,machine,"db:inventory",0,[]);
+  for (const machine of sites) a[machine] = await effect(d,p,machine,"db:backup-a",0,[first[machine]]);
+  const aProof = await pinSet(d,p,sites,"A",a);
+  await coldAll(d,p,sites);
+  await d.check();
+  const deliveryInputs = sites.map(machine=>aProof[machine]), deliverySeal = canonicalJson(deliveryInputs);
+  const syncDriver:Driver = {...d,async effect(target,verb,input,ordinal) {
+    if (!sites.includes(target) || (verb !== "db:sync" && verb !== "db:streams")) return hold();
+    return d.effect(target,verb,input,ordinal);
+  }};
+  const delivery = await p.delivery(syncDriver,deliveryInputs);
+  if (canonicalJson(deliveryInputs) !== deliverySeal) hold();
+  bound.check();
+  checkPin(delivery,hub,run);
+  if (!/^observe-[a-f0-9]{32}$/.test(delivery.ref.from.slot)) hold();
+  await coldAll(d,p,sites);
+  for (const machine of sites) second[machine] = await effect(d,p,machine,"db:inventory",1,[delivery]);
+  for (const machine of sites) {
+    await d.check();
+    const seal = canonicalJson([first[machine],second[machine]]);
+    await p.compareInventory(machine,first[machine],second[machine]);
+    if (canonicalJson([first[machine],second[machine]]) !== seal) hold();
+  }
+  for (const machine of sites) b[machine] = await effect(d,p,machine,"db:backup-b",0,[second[machine],a[machine],delivery]);
+  const bProof = await pinSet(d,p,sites,"B",b);
+  const backups:Record<MachineId,BackupPair> = {};
+  for (const machine of sites) {
+    await d.check();
+    const seal = canonicalJson([first[machine],second[machine],aProof[machine],bProof[machine]]);
+    await p.compareBackups(machine,first[machine],second[machine],aProof[machine],bProof[machine]);
+    if (canonicalJson([first[machine],second[machine],aProof[machine],bProof[machine]]) !== seal) hold();
+    backups[machine] = {a:a[machine],b:b[machine]};
+  }
+  const scope:PlanScope = {...approved,backups:Object.fromEntries(sites.map(machine=>[machine,{a:backups[machine].a.ref,b:backups[machine].b.ref}]))};
+  bound.check();
+  checkScope(scope,sites,run,backups);
+  await coldAll(d,p,sites);
+  const originals:Record<MachineId,Pin> = {}, parts:Pin[] = [];
+  for (const machine of sites) {
+    const part = await effect(d,p,machine,"db:collect",0,[second[machine],a[machine],b[machine]],scope);
+    if (part.ref.artifact.bytes === 0 || part.ref.artifact.bytes > Math.min(scope.limits[machine].partBytes,128*1024*1024)) hold();
+    originals[machine] = part;
+  }
+  for (const machine of sites) {
+    const part = originals[machine];
+    await d.check();
+    const copy = machine === hub ? part.ref.artifact : await d.transfer(machine,hub,part.ref.artifact);
+    if (!same(copy,part.ref.artifact)) hold();
+    const local = p.locate(hub,copy);
+    checkPin(local,hub,run,copy);
+    if (local.ref.from.slot !== (machine === hub ? "act" : "in")) hold();
+    // The part remains attributed to its original producer; its ref is the hub copy.
+    parts.push({machine,ref:local.ref});
+  }
+  await coldAll(d,p,sites);
+  const plan = await effect(d,p,hub,"db:plan",0,parts,scope);
+  const result = await readPlan(d,p,{summary:plan.ref.artifact,parts,scope},sites);
+  bound.check();
+  return result;
+}
+
+/** Coordinate only through the first plan. Restoration belongs to B09t/A21. */
+export async function prepareLedger(d:Driver,p?:PrepareBindings):Promise<Artifact> {
+  if (!p) return hold();
+  try {return await runPreparation(d,p);}
+  catch (error) {
+    const recovery:Driver = {...d,async effect() {return hold();}};
+    try {await p.recover(recovery);}
+    catch {throw Error("preparation-recovery-held");}
+    throw error;
+  }
+}

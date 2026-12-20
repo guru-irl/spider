@@ -1,0 +1,154 @@
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { onTestFinished, test, expect } from "vitest";
+import { advance } from "../fleet-step";
+
+const runId = "00000000-0000-4000-8000-000000000001";
+const targets = ["00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003"];
+const actions = ["00000000-0000-4000-8000-000000000004", "00000000-0000-4000-8000-000000000005"];
+const ok = { ok: true } as const;
+function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), "fleet-step-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  mkdirSync(join(directory, "outbox"), { mode: 0o700 });
+  let state: any = { directory, spec: { version: 1, run: runId, readyAt: 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: targets, homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: Object.fromEntries(targets.map(t => [t, "e".repeat(64)])) }, specSha256: "a".repeat(64), revision: 0, deadline: 601000, lastAt: 1000, targets: targets.map(target => ({ target, history: [], next: "preflight" })), next: ["preflight", "preflight"] };
+  let crash = false;
+  const ports: any = {
+    now: () => 2000,
+    preconditions: async () => ({ census: { at: 2000, homes: [] }, reservation: ok, authority: ok, compatibility: ok, inhibition: ok, routerHandoff: ok, reloadDrain: ok }),
+    openRun: async () => structuredClone(state),
+    transition: async (_dir: string, rev: number, event: any) => {
+      if (state.revision !== rev) throw new Error("revision-conflict");
+      const target = state.targets.find((t: any) => t.target === event.target);
+      if (event.kind === "intent") target.history.push({ intent: { target: event.target, action: event.action, step: event.step }, intentAt: 2000, revision: rev + 1, result: null });
+      else target.history.at(-1).result = event;
+      target.next = event.kind === "intent" || event.kind === "observe" ? "observe" : "hold";
+      state.revision++; state.lastAt = 2000;
+      if (crash) { crash = false; throw new Error("crash"); }
+      return structuredClone(state);
+    },
+    nextActions: (run: any) => run.targets.filter((t: any) => t.next === "preflight").map((t: any) => ({ target: t.target, operationId: actions[targets.indexOf(t.target)], step: "preflight" })),
+    readback: () => ({}), observeAction: async () => null,
+    verifyReceipt: () => { throw new Error("unexpected"); },
+  };
+  return { directory, ports, read: () => structuredClone(state), crashAfterIntent: () => { crash = true; } };
+}
+test("recovers an interrupted intent without a duplicate instruction and advances another target", async () => {
+  const f = fixture();
+  f.crashAfterIntent();
+  await expect(advance(f.read(), undefined, f.ports)).rejects.toThrow();
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
+  const result = await advance(f.read(), undefined, f.ports);
+  expect(result.targets[0].history).toHaveLength(1);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([`${actions[1]}.json`]);
+  expect(JSON.parse(readFileSync(join(f.directory, "outbox", `${actions[1]}.json`), "utf8"))).toMatchObject({ run: runId, target: targets[1], action: actions[1], step: "preflight" });
+});
+
+test("creates the private outbox when a new run has none", async () => {
+  const f = fixture();
+  rmSync(join(f.directory, "outbox"), { recursive: true });
+  const run = await advance(f.read(), undefined, f.ports);
+  expect(run.targets.map((t: any) => t.history.length)).toEqual([1, 1]);
+  expect(readdirSync(join(f.directory, "outbox")).sort()).toEqual(actions.map(a => `${a}.json`).sort());
+});
+
+test("does not treat a non-boolean proof as an authorized reservation", async () => {
+  const f = fixture();
+  const base = f.ports.preconditions;
+  f.ports.preconditions = async () => ({ ...await base(), reservation: { ok: "yes" } });
+  const run = await advance(f.read(), undefined, f.ports);
+  expect(run.refusal).toBe("reservation-lost");
+  expect(run.revision).toBe(0);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
+});
+
+test("an uncertain publication never overwrites an instruction or blocks an independent target", async () => {
+  const f = fixture();
+  writeFileSync(join(f.directory, "outbox", `${actions[0]}.json`), "previous", { mode: 0o600 });
+  const run = await advance(f.read(), undefined, f.ports);
+  expect(run.targets[0].history[0].result).toMatchObject({ kind: "observe", reason: "unknown-effect" });
+  expect(readFileSync(join(f.directory, "outbox", `${actions[0]}.json`), "utf8")).toBe("previous");
+  expect(readdirSync(join(f.directory, "outbox")).sort()).toEqual(actions.map(a => `${a}.json`).sort());
+});
+
+test.each([
+  ["reservation", "reservation-lost"], ["authority", "not-authorized"],
+  ["compatibility", "incompatible"], ["inhibition", "observation-missing"],
+  ["routerHandoff", "observation-missing"], ["reloadDrain", "observation-missing"],
+])("refuses a failed %s check before any intent", async (key, reason) => {
+  const f = fixture(), base = f.ports.preconditions;
+  f.ports.preconditions = async () => ({ ...await base(), [key]: { ok: false, reason: "unverified" } });
+  const run = await advance(f.read(), undefined, f.ports);
+  expect(run.refusal).toBe(reason);
+  expect(run.revision).toBe(0);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
+});
+test.each(["preflight", "backup", "delivery", "pause", "stop", "install", "verify", "resume", "adoption"])("does not replay an interrupted %s intent", async step => {
+  const f = fixture();
+  const next = f.ports.nextActions;
+  f.ports.nextActions = (run: any) => next(run).map((a: any) => ({ ...a, step }));
+  f.crashAfterIntent();
+  await expect(advance(f.read(), undefined, f.ports)).rejects.toThrow();
+  const run = await advance(f.read(), undefined, f.ports);
+  expect(run.targets[0].history).toHaveLength(1);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([`${actions[1]}.json`]);
+  await advance(f.read(), undefined, f.ports);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([`${actions[1]}.json`]);
+});
+test("refuses stale census, deadline and rewind without extending the window", async () => {
+  const f = fixture(), base = f.ports.preconditions;
+  f.ports.preconditions = async () => ({ ...await base(), census: { at: 2001, homes: [] } });
+  expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("stale");
+  f.ports.preconditions = async () => ({ ...await base(), census: { at: -118001, homes: [] } });
+  expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("stale");
+  f.ports.now = () => 601000;
+  expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("deadline");
+  f.ports.now = () => 999;
+  expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("clock-uncertain");
+  expect(f.read().revision).toBe(0);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
+});
+test("losing authorization after intent records observation but publishes nothing", async () => {
+  const f = fixture(), base = f.ports.preconditions;
+  let calls = 0;
+  f.ports.preconditions = async () => ({ ...await base(), authority: ++calls === 1 ? ok : { ok: false, reason: "lost" } });
+  const run = await advance(f.read(), undefined, f.ports);
+  expect(run.refusal).toBe("not-authorized");
+  expect(run.targets[0].history[0].result).toMatchObject({ kind: "observe", reason: "not-authorized" });
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
+});
+test("a failed install cannot be reconciled into a restart while another target can proceed", async () => {
+  const f = fixture(), next = f.ports.nextActions;
+  f.ports.nextActions = (run: any) => next(run).filter((a: any) => a.target === targets[0]).map((a: any) => ({ ...a, step: "install" }));
+  await advance(f.read(), undefined, f.ports);
+  f.ports.nextActions = next;
+  f.ports.observeAction = async () => ({ action: actions[0], target: targets[0], at: 2000, job: "job", digest: "b".repeat(64), facts: {} });
+  f.ports.verifyReceipt = (_run: any, s: any) => ({ target: s.target, action: s.action, step: "install", kind: "failed", reason: "explicit-failure" });
+  const selection = { target: targets[0], action: actions[0], reference: `${targets[0]}.${actions[0]}.json` };
+  const run = await advance(f.read(), selection, f.ports);
+  expect(run.targets[0].history[0].result).toMatchObject({ kind: "failed", reason: "explicit-failure" });
+  expect(readdirSync(join(f.directory, "outbox")).sort()).toEqual(actions.map(a => `${a}.json`).sort());
+  await expect(advance(f.read(), selection, f.ports)).rejects.toThrow("receipt-invalid");
+  expect(f.read().targets[0].history).toHaveLength(1);
+});
+
+test("the default proof source refuses rather than scheduling when unwired", async () => {
+  const f = fixture();
+  const { preconditions: _source, ...providers } = f.ports;
+  const run = await advance(f.read(), undefined, providers);
+  expect(run.refusal).toBe("reservation-lost");
+  expect(run.revision).toBe(0);
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
+});
+
+test("rechecks the original deadline after the proof source settles", async () => {
+  const f = fixture(), base = f.ports.preconditions; let now = 2000, calls = 0; f.ports.now = () => now;
+  f.ports.preconditions = async () => { const p = await base(); if (++calls === 2) now = 601000; return p; };
+  const run = await advance(f.read(), undefined, f.ports); expect(run.refusal).toBe("deadline");
+  expect(readdirSync(join(f.directory, "outbox"))).toEqual([]);
+});
+test("unexpected provider errors do not expose private text", async () => {
+  const f = fixture(); f.ports.openRun = async () => { throw new Error("private detail"); };
+  await expect(advance(f.read(), undefined, f.ports)).rejects.toThrow(/^unavailable$/);
+});

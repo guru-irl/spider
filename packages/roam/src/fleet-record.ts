@@ -22,6 +22,7 @@ export type TargetState = {target:MachineId;history:readonly Entry[];next:Step|"
 export type FleetRun = {directory:string;spec:FleetSpec;specSha256:Digest;revision:number;deadline:Ms;lastAt:Ms;targets:readonly TargetState[];next:readonly TargetState["next"][]};
 type Stored = Omit<FleetRun,"directory"|"deadline"|"next"|"targets"> & {targets:{target:MachineId;history:Entry[]}[]};
 const RECORD_BYTES = 1024 * 1024;
+const MAX_UNPUBLISHED_ATTEMPTS = 3;
 const steps: Step[] = ["preflight","backup","delivery","pause","stop","install","verify","resume","adoption"];
 const reasons: Reason[] = ["missing-reply","unknown-effect","explicit-failure","receipt-invalid","evidence-conflict","observation-missing","stale","owner-drift","build-mismatch","settings-mismatch","health-failed","deadline","clock-uncertain","reservation-lost","incompatible","not-authorized","unavailable"];
 const uuid = (x:unknown): x is string => typeof x === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x);
@@ -48,8 +49,8 @@ function validSpec(s:unknown): s is FleetSpec {
   }
   return true;
 }
-// Bound a successful history with maximum-width integer fields, including an
-// adoption for each home (or one sessionless adoption for an empty machine).
+// Reserve a full-size entry for each allowed unpublished attempt as well as
+// each success, using maximum-width integers and one adoption per home.
 function completedRecordFits(spec:FleetSpec):boolean {
   const max = Number.MAX_SAFE_INTEGER;
   const targets = spec.machines.map(target => {
@@ -58,7 +59,8 @@ function completedRecordFits(spec:FleetSpec):boolean {
       return {intent,intentAt:max,revision:max,result:{...intent,kind:"success",digest:spec.releaseSha256}};
     };
     const homes = spec.homes.filter(h => h.machine === target);
-    return {target,history:[...steps.slice(0,-1).map(step => entry(step)),...(homes.length ? homes.map(h => entry("adoption",h.sessionId)) : [entry("adoption")])]};
+    const completed = [...steps.slice(0,-1).map(step => entry(step)),...(homes.length ? homes.map(h => entry("adoption",h.sessionId)) : [entry("adoption")])];
+    return {target,history:completed.flatMap(e => Array(MAX_UNPUBLISHED_ATTEMPTS + 1).fill(e))};
   });
   return Buffer.byteLength(JSON.stringify({spec,specSha256:spec.releaseSha256,revision:max,lastAt:max,targets})) <= RECORD_BYTES;
 }
@@ -70,11 +72,15 @@ function validEvent(e:unknown): e is FleetEvent {
   const {kind,digest: d,reason,...effect} = e;
   return validEffect(effect) && ((kind === "intent" || kind === "unpublished") ? !Object.hasOwn(e,"digest") && !Object.hasOwn(e,"reason") : kind === "success" ? digest(d) && !Object.hasOwn(e,"reason") : ["failed","hold","observe"].includes(kind as string) && reasons.includes(reason as Reason) && !Object.hasOwn(e,"digest"));
 }
-function next(target:Stored["targets"][number], spec:FleetSpec):TargetState["next"] {
+function next(target:Stored["targets"][number], spec:FleetSpec, ignoreAttemptCap = false):TargetState["next"] {
   const last = target.history.at(-1);
   if (!last) return "preflight";
   if (!last.result || last.result.kind === "observe") return "observe";
-  if (last.result.kind === "unpublished") return last.intent.step;
+  if (last.result.kind === "unpublished") {
+    if (ignoreAttemptCap) return last.intent.step;
+    const attempts = target.history.filter(e => e.intent.step === last.intent.step && e.intent.session === last.intent.session && e.result?.kind === "unpublished").length;
+    return attempts >= MAX_UNPUBLISHED_ATTEMPTS ? "hold" : last.intent.step;
+  }
   if (last.result.kind !== "success") return "hold";
   if (last.intent.step !== "adoption") return steps[steps.indexOf(last.intent.step) + 1];
   const done = new Set(target.history.filter(e => e.intent.step === "adoption" && e.result?.kind === "success").map(e => e.intent.session));
@@ -110,7 +116,8 @@ async function load(dir:string):Promise<Stored> {
     for (const e of t.history) {
       if (!object(e) || !keys(e,["intent","intentAt","revision","result"]) || !validEffect(e.intent) || e.intent.target !== t.target || actions.has(e.intent.action) || !uint(e.intentAt) || e.intentAt < raw.spec.readyAt || e.intentAt >= raw.spec.readyAt + 600000 || e.intentAt > raw.lastAt || !uint(e.revision) || e.revision < 1 || e.revision > raw.revision || revisions.has(e.revision)) throw Error("record-invalid");
       if (e.result !== null && (!validEvent(e.result) || e.result.kind === "intent" || !equal(e.intent, Object.fromEntries(Object.entries(e.result).filter(([k]) => !["kind","digest","reason"].includes(k)))))) throw Error("record-invalid");
-      if (next({target:t.target as string,history:prior},raw.spec) !== e.intent.step || (prior.length && (e.revision <= prior[prior.length-1].revision || e.intentAt < prior[prior.length-1].intentAt))) throw Error("record-invalid");
+      // Histories written before the attempt cap may already exceed it.
+      if (next({target:t.target as string,history:prior},raw.spec,true) !== e.intent.step || (prior.length && (e.revision <= prior[prior.length-1].revision || e.intentAt < prior[prior.length-1].intentAt))) throw Error("record-invalid");
       const effect = e.intent, homes = raw.spec.homes.filter(h => h.machine === t.target);
       if (effect.step === "adoption" ? (homes.length ? !effect.session || !homes.some(h => h.sessionId === effect.session) : effect.session !== undefined) || prior.some(p => p.intent.step === "adoption" && p.intent.session === effect.session && p.result?.kind !== "unpublished") : effect.session !== undefined) throw Error("record-invalid");
       prior.push(e as Entry); actions.add(e.intent.action); revisions.add(e.revision);

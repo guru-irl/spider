@@ -107,12 +107,20 @@ test("a fitting run persists and reopens after every home is adopted", async ({o
   const {dir} = await fixture(onTestFinished);
   const homes = [10,11].map(id => ({sessionId:`00000000-0000-4000-8000-${String(id).padStart(12,"0")}`,machine,epoch:1,owner:null,role:"ordinary" as const,build:null}));
   let run = await openRun(dir,{...spec,homes});
-  let id = 100;
+  let id = 100, home = 0;
   for (const step of ["preflight","backup","delivery","pause","stop","install","verify","resume","adoption","adoption"] as const) {
-    const session = step === "adoption" ? homes[id - 108].sessionId : undefined;
-    const effect = {target:machine,action:`00000000-0000-4000-8000-${String(id++).padStart(12,"0")}`,step,...(session ? {session} : {})};
-    run = await transition(dir,run.revision,{...effect,kind:"intent"});
-    run = await transition(dir,run.revision,{...effect,kind:"success",digest});
+    const session = step === "adoption" ? homes[home++].sessionId : undefined;
+    const effect = () => ({target:machine,action:`00000000-0000-4000-8000-${String(id++).padStart(12,"0")}`,step,...(session ? {session} : {})});
+    if (step === "preflight" || step === "adoption") {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const unpublished = effect();
+        run = await transition(dir,run.revision,{...unpublished,kind:"intent"});
+        run = await transition(dir,run.revision,{...unpublished,kind:"unpublished"});
+      }
+    }
+    const success = effect();
+    run = await transition(dir,run.revision,{...success,kind:"intent"});
+    run = await transition(dir,run.revision,{...success,kind:"success",digest});
   }
   expect((await openRun(dir)).next).toEqual(["done"]);
 });
@@ -123,6 +131,76 @@ test("rejects a run whose completed home history exceeds the record limit before
   await expect(openRun(dir,{...spec,homes})).rejects.toThrow("record-invalid");
   expect(await readdir(dir)).not.toContain("fleet.json");
   expect(await readdir(dir)).not.toContain("spec.json");
+});
+
+test("holds after three unpublished attempts and writes nothing more for the target", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  const homes = Array.from({length:400}, (_, id) => ({sessionId:`00000000-0000-4000-8000-${String(id).padStart(12,"0")}`,machine,epoch:1,owner:null,role:"ordinary" as const,build:null}));
+  let run = await openRun(dir,{...spec,homes});
+  for (let id = 100; id < 103; id++) {
+    const effect = {...intent,action:`00000000-0000-4000-8000-${String(id).padStart(12,"0")}`};
+    run = await transition(dir,run.revision,effect);
+    run = await transition(dir,run.revision,{...effect,kind:"unpublished"});
+    expect(run.next).toEqual([id === 102 ? "hold" : "preflight"]);
+  }
+  const before = await readFile(join(dir,"fleet.json"));
+  expect(before.byteLength).toBeLessThanOrEqual(1024 * 1024);
+  expect((await openRun(dir)).next).toEqual(["hold"]);
+  await expect(transition(dir,run.revision,{...intent,action:"00000000-0000-4000-8000-000000000104"})).rejects.toThrow("transition-invalid");
+  expect(await readFile(join(dir,"fleet.json"))).toEqual(before);
+});
+
+test("rejects a run that fits without retries but not with the attempt cap", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  const homes = Array.from({length:500}, (_, id) => ({sessionId:`00000000-0000-4000-8000-${String(id).padStart(12,"0")}`,machine,epoch:1,owner:null,role:"ordinary" as const,build:null}));
+  await expect(openRun(dir,{...spec,homes})).rejects.toThrow("record-invalid");
+  expect(await readdir(dir)).not.toContain("fleet.json");
+  expect(await readdir(dir)).not.toContain("spec.json");
+});
+
+test("a large completed history with two retries per home remains readable within the limit", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  const homes = Array.from({length:400}, (_, id) => ({sessionId:`00000000-0000-4000-8000-${String(id).padStart(12,"0")}`,machine,epoch:1,owner:null,role:"ordinary" as const,build:null}));
+  await openRun(dir,{...spec,homes});
+  const file = join(dir,"fleet.json"), saved = JSON.parse(await readFile(file,"utf8"));
+  let revision = 0, id = 100;
+  const add = (step:string, session:string | undefined, kind:"success"|"unpublished") => {
+    const effect = {target:machine,action:`00000000-0000-4000-8000-${String(id++).padStart(12,"0")}`,step,...(session ? {session} : {})};
+    const result = kind === "success" ? {...effect,kind,digest} : {...effect,kind};
+    saved.targets[0].history.push({intent:effect,intentAt:2000,revision:++revision,result});
+    revision++;
+  };
+  for (const step of ["preflight","backup","delivery","pause","stop","install","verify","resume"]) add(step,undefined,"success");
+  for (const [index,home] of homes.entries()) {
+    add("adoption",home.sessionId,"unpublished");
+    add("adoption",home.sessionId,"unpublished");
+    if (index < homes.length - 1) add("adoption",home.sessionId,"success");
+  }
+  saved.revision = revision; saved.lastAt = 2000;
+  await writeFile(file,JSON.stringify(saved),{mode:0o600});
+  let run = await openRun(dir);
+  expect(run.next).toEqual(["adoption"]);
+  const effect = {target:machine,action:`00000000-0000-4000-8000-${String(id).padStart(12,"0")}`,step:"adoption",session:homes[homes.length - 1].sessionId} as const;
+  run = await transition(dir,run.revision,{...effect,kind:"intent"});
+  run = await transition(dir,run.revision,{...effect,kind:"success",digest});
+  expect((await openRun(dir)).next).toEqual(["done"]);
+  expect((await readFile(file)).byteLength).toBeLessThanOrEqual(1024 * 1024);
+});
+
+test("older records with more than three unpublished attempts reopen held", async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  await openRun(dir,spec);
+  const file = join(dir,"fleet.json"), saved = JSON.parse(await readFile(file,"utf8"));
+  saved.targets[0].history = Array.from({length:4}, (_, id) => {
+    const effect = {target:machine,action:`00000000-0000-4000-8000-${String(id + 100).padStart(12,"0")}`,step:"preflight"};
+    return {intent:effect,intentAt:2000,revision:id * 2 + 1,result:{...effect,kind:"unpublished"}};
+  });
+  saved.revision = 8; saved.lastAt = 2000;
+  await writeFile(file,JSON.stringify(saved),{mode:0o600});
+  expect((await openRun(dir)).next).toEqual(["hold"]);
+  const before = await readFile(file);
+  await expect(transition(dir,8,intent)).rejects.toThrow("transition-invalid");
+  expect(await readFile(file)).toEqual(before);
 });
 
 test("a sessionless machine can complete its adoption", async ({onTestFinished}) => {

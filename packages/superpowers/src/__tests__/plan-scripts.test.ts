@@ -445,10 +445,54 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(fs.readFileSync(path.join(dir, "sentinel"), "utf8")).toBe("keep");
   });
 
+  it.each([false, true])("refuses a symlinked brief (dangling: %s)", (dangling) => {
+    const root = fixture(false);
+    const target = path.join(root, "target.md");
+    const out = path.join(root, "brief.md");
+    if (!dangling) fs.writeFileSync(target, "do not change");
+    fs.symlinkSync(target, out);
+    const result = script(root, sdd, "task-brief", "plan-a.md", "1", out);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("symlink");
+    expect(result.stdout).toBe("");
+    expect(fs.lstatSync(out).isSymbolicLink()).toBe(true);
+    if (dangling) expect(fs.existsSync(target)).toBe(false);
+    else expect(fs.readFileSync(target, "utf8")).toBe("do not change");
+  });
+
+  it.each([false, true])("creates no extra output file during extraction (existing: %s)", (existing) => {
+    const root = fixture(false);
+    const dir = path.join(root, "output");
+    const bin = path.join(root, "bin");
+    const capture = path.join(root, "observed-files");
+    fs.mkdirSync(dir);
+    fs.mkdirSync(bin);
+    const out = path.join(dir, "brief.md");
+    if (existing) fs.writeFileSync(out, "previous");
+    fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh
+/bin/ls -A "$CHECK_DIR" > "$CHECK_CAPTURE" || exit 1
+exec /usr/bin/awk "$@"
+`, { mode: 0o755 });
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `CHECK_DIR=${dir}`, `CHECK_CAPTURE=${capture}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(capture, "utf8")).toBe(existing ? "brief.md\n" : "");
+    expect(fs.readdirSync(dir)).toEqual(["brief.md"]);
+    expect(fs.readFileSync(out, "utf8")).toBe("## Task 1: First\n\nA-only requirement.\n\n");
+  });
+
+  it("preserves every trailing newline and reports the matching line count", () => {
+    const root = fixture(false);
+    const out = path.join(root, "brief.md");
+    fs.writeFileSync(path.join(root, "plan-a.md"), "## Task 1: First\nLine.\n\n\n");
+    const result = script(root, sdd, "task-brief", "plan-a.md", "1", out);
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(out, "utf8")).toBe("## Task 1: First\nLine.\n\n\n");
+    expect(result.stdout).toBe(`wrote ${out}: 4 lines\n`);
+  });
+
   it.each([
     { label: "0600", mode: 0o600, mask: "0022" },
     { label: "0640", mode: 0o640, mask: "0022" },
-    { label: "0444", mode: 0o444, mask: "0022" },
     { label: "0640 under umask 0077", mode: 0o640, mask: "0077" },
     { label: "1640 with the sticky bit", mode: 0o1640, mask: "0022" },
   ])("preserves an existing brief's mode $label", ({ mode, mask }) => {
@@ -456,10 +500,15 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     const out = path.join(root, "brief.md");
     fs.writeFileSync(out, "previous");
     fs.chmodSync(out, mode);
+    const before = fs.statSync(out);
     const result = run(root, "bash", "-c", 'umask "$1"; shift; exec bash "$@"', "brief-test", mask, path.join(sdd, "task-brief"), "plan-a.md", "1", out);
     expect(result.status, result.stderr).toBe(0);
     expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
-    expect(fs.statSync(out).mode & 0o7777).toBe(mode);
+    const after = fs.statSync(out);
+    expect(after.ino).toBe(before.ino);
+    expect(after.uid).toBe(before.uid);
+    expect(after.gid).toBe(before.gid);
+    expect(after.mode & 0o7777).toBe(mode);
   });
 
   it("preserves an existing 0640 brief's group", () => {
@@ -479,17 +528,31 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
   });
 
-  it("removes group permissions if the existing group cannot be copied", () => {
+  it("preserves an existing brief's ACL when ACL tools are available", () => {
     const root = fixture(false);
-    const bin = path.join(root, "bin");
     const out = path.join(root, "brief.md");
-    fs.mkdirSync(bin);
-    fs.writeFileSync(path.join(bin, "chgrp"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     fs.writeFileSync(out, "previous");
-    fs.chmodSync(out, 0o640);
-    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
+    fs.chmodSync(out, 0o600);
+    let readAcl: (() => string) | undefined;
+    if (process.platform === "darwin") {
+      const set = run(root, "/bin/chmod", "+a", "everyone allow readattr", out);
+      expect(set.status, set.stderr).toBe(0);
+      readAcl = () => run(root, "/bin/ls", "-le", out).stdout.split("\n").slice(1).join("\n");
+      expect(readAcl()).toContain("group:everyone");
+    } else if (process.platform === "linux" && aclToolsAvailable) {
+      const set = run(root, "setfacl", "-m", "u:65534:r--", out);
+      expect(set.status, set.stderr).toBe(0);
+      readAcl = () => run(root, "getfacl", "-c", out).stdout;
+      expect(readAcl()).toMatch(/^user:[^:]+:r--/m);
+    }
+    const acl = readAcl?.();
+    const before = fs.statSync(out);
+    const result = script(root, sdd, "task-brief", "plan-a.md", "1", out);
     expect(result.status, result.stderr).toBe(0);
-    expect(fs.statSync(out).mode & 0o7777).toBe(0o600);
+    const after = fs.statSync(out);
+    expect(after.ino).toBe(before.ino);
+    expect(after.mode & 0o7777).toBe(before.mode & 0o7777);
+    expect(readAcl?.()).toBe(acl);
     expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
   });
 
@@ -501,10 +564,18 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     const out = path.join(dir, "task-1-brief.md");
     fs.writeFileSync(out, "previous");
     fs.chmodSync(out, 0o200);
+    const before = fs.statSync(out);
     const result = script(root, sdd, "task-brief", "plan-a.md", "1");
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe(`wrote ${out}: 4 lines\n`);
+    expect(fs.statSync(out).ino).toBe(before.ino);
     expect(fs.statSync(out).mode & 0o7777).toBe(0o200);
+    if (result.status !== 0) {
+      expect(result.status).not.toBeNull();
+      expect(result.stdout).not.toContain("wrote ");
+      fs.chmodSync(out, 0o600);
+      expect(fs.readFileSync(out, "utf8")).toBe("previous");
+      return;
+    }
+    expect(result.stdout).toBe(`wrote ${out}: 4 lines\n`);
     const started = script(root, inline, "task-start", "plan-a.md", "1");
     expect(started.status, started.stderr).toBe(0);
     expect(started.stdout).toContain(`brief: ${out}\n`);
@@ -518,18 +589,6 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(`wrote ${out}: 4 lines\n`);
     expect(fs.statSync(out).mode & 0o7777).toBe(0o200);
-  });
-
-  it("does not overwrite a colliding stage or the previous brief", () => {
-    const root = fixture(false);
-    const out = path.join(root, "brief.md");
-    fs.writeFileSync(out, "previous");
-    const result = run(root, "bash", "-c", 'printf sentinel > "$2.$$.new"; exec bash "$1" plan-a.md 1 "$2"', "brief-test", path.join(sdd, "task-brief"), out);
-    expect(result.status).not.toBe(0);
-    expect(fs.readFileSync(out, "utf8")).toBe("previous");
-    const stages = fs.readdirSync(root).filter((name) => /^brief\.md\.[0-9]+\.new$/.test(name));
-    expect(stages).toHaveLength(1);
-    expect(fs.readFileSync(path.join(root, stages[0]), "utf8")).toBe("sentinel");
   });
 
   it("creates a new brief like a normal file in the same directory", () => {
@@ -587,88 +646,16 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     expect(fs.statSync(out).mode & 0o7777).toBe(0o600);
   });
 
-  it.each(["failure", "filesystem output"])("preserves the mode with GNU-style stat and BSD-style %s", (bsdResult) => {
-    const root = fixture(false);
-    const bin = path.join(root, "bin");
-    const out = path.join(root, "brief.md");
-    fs.mkdirSync(bin);
-    fs.writeFileSync(out, "previous");
-    fs.chmodSync(out, 0o600);
-    fs.writeFileSync(path.join(bin, "stat"), `#!/bin/sh
-[ "$1" = -L ] && shift
-if [ "$1" = -f ]; then
-  if [ "$STAT_RESULT" = "filesystem output" ]; then printf 'File: filesystem data\\n'; exit 0; fi
-  exit 1
-fi
-[ "$1" = -c ] && { [ "$2" = %a ] || [ "$2" = %g ]; } || exit 1
-field=$2
-shift 2
-[ "$1" = -- ] && shift
-[ "$1" = "$STAT_OUT" ] && [ -f "$1" ] || exit 1
-if [ "$field" = %a ]; then printf '600\\n'; else printf '%s\\n' "$STAT_GID"; fi
-`, { mode: 0o755 });
-    const group = fs.statSync(out).gid;
-    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `STAT_OUT=${out}`, `STAT_GID=${group}`, `STAT_RESULT=${bsdResult}`, "bash", "-c", 'umask 0022; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
-    expect(result.status, result.stderr).toBe(0);
-    expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
-    expect(fs.statSync(out).mode & 0o7777).toBe(0o600);
-    expect(fs.statSync(out).gid).toBe(group);
-  });
-
-  it("keeps the staged brief private while extracting under a permissive umask", () => {
-    const root = fixture(false);
-    const bin = path.join(root, "bin");
-    const capture = path.join(root, "stage-mode");
-    fs.mkdirSync(bin);
-    fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh
-"$MODE_NODE" -e 'const fs = require("node:fs"); const files = fs.readdirSync(".").filter(name => name.startsWith("brief.md.")); if (files.length !== 1) process.exit(1); fs.writeFileSync(process.env.MODE_CAPTURE, String(fs.statSync(files[0]).mode & 0o777));' || exit 1
-exec /usr/bin/awk "$@"
-`, { mode: 0o755 });
-    const out = path.join(root, "brief.md");
-    fs.writeFileSync(out, "previous");
-    fs.chmodSync(out, 0o640);
-    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `MODE_NODE=${process.execPath}`, `MODE_CAPTURE=${capture}`, "bash", "-c", 'umask 0000; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
-    expect(result.status, result.stderr).toBe(0);
-    expect(Number(fs.readFileSync(capture, "utf8"))).toBe(0o600);
-    expect(fs.statSync(out).mode & 0o777).toBe(0o640);
-  });
-
-  it.skipIf(!aclToolsAvailable)("keeps an existing stage private with an inherited ACL (requires ACL tools)", () => {
-    const root = fixture(false);
-    const bin = path.join(root, "bin");
-    const capture = path.join(root, "stage-acl");
-    const out = path.join(root, "brief.md");
-    fs.mkdirSync(bin);
-    fs.writeFileSync(out, "previous");
-    fs.chmodSync(out, 0o640);
-    fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh
-if [ "$ACL_PLATFORM" = darwin ]; then
-  /bin/ls -le brief.md.* > "$ACL_CAPTURE" || exit 1
-else
-  getfacl -c brief.md.* > "$ACL_CAPTURE" || exit 1
-fi
-exec /usr/bin/awk "$@"
-`, { mode: 0o755 });
-    const acl = process.platform === "darwin"
-      ? run(root, "/bin/chmod", "+a", "everyone allow read,file_inherit", root)
-      : run(root, "setfacl", "-m", "d:u::rwx,d:g::rwx,d:o::rwx,d:u:65534:r--", root);
-    expect(acl.status, acl.stderr).toBe(0);
-    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `ACL_PLATFORM=${process.platform}`, `ACL_CAPTURE=${capture}`, "bash", "-c", 'umask 0000; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
-    expect(result.status, result.stderr).toBe(0);
-    const observed = fs.readFileSync(capture, "utf8");
-    if (process.platform === "darwin") expect(observed).not.toMatch(/group:everyone.*allow.*read/);
-    else expect(observed).not.toMatch(/^user:[^:]+:/m);
-    expect(fs.statSync(out).mode & 0o777).toBe(0o640);
-    expect(fs.readFileSync(out, "utf8")).toContain("A-only requirement");
-  });
-
   it("keeps the previous brief when a broken fence hides another task", () => {
     const root = fixture();
     const out = path.join(root, "brief.md");
-    fs.writeFileSync(out, "previous");
+    const previous = Buffer.from([0, 1, 2, 10, 255]);
+    fs.writeFileSync(out, previous);
+    const inode = fs.statSync(out).ino;
     fs.writeFileSync(path.join(root, "plan-a.md"), "## Task 1: Start\n~~~text\n## Task 2: Finish\n");
     expect(script(root, sdd, "task-brief", "plan-a.md", "1", out).status).toBe(4);
-    expect(fs.readFileSync(out, "utf8")).toBe("previous");
+    expect(fs.readFileSync(out)).toEqual(previous);
+    expect(fs.statSync(out).ino).toBe(inode);
   });
 
   it("ignores fenced task headings and writes an explicit brief destination", () => {

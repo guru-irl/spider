@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import fs, { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openDb, openDbReadOnly, type Db } from "../db";
-import { assessHistory, classifyHistory, collectChildBindings, inspectLegacy, inspectLegacyFile, resolveRoot, type OriginFiles, type RootEvidence, type StoreEvidence } from "../roam/upgrade-input";
+import { assessHistory, classifyHistory, collectChildBindings, inspectLegacy, inspectLegacyFile, resolveRoot, retiredNativeCopy, verifyInputs, type CohortEvidence, type OriginFiles, type RootEvidence, type StoreEvidence } from "../roam/upgrade-input";
 import { canonicalScopedJson, readScopedStoreIdentity } from "../roam/scoped-prefix";
+import { projectRunEvents } from "../roam/upgrade-event-evidence";
+import { assertInventoryTransaction } from "../roam/upgrade-state";
 import { createReplica } from "./roam-v14-replica";
 import { collectOffline } from "../../../roam/src/ledger-upgrade-inventory";
 
@@ -73,6 +75,320 @@ it("inventories a closed v14 file without changing its bytes or omitting legacy 
   expect(inventory.tables.roam_receipts?.rows).toEqual([expect.objectContaining({ peer_machine: B, through_seq: 5 })]);
   expect(inspectLegacyFile(file, "worktree", options)).toEqual(result);
   expect(directoryBytes(f.root)).toEqual(before);
+});
+
+it("commits every event while retaining only ordered child locators in compact inventory", () => {
+  const f = createReplica("worktree", A);
+  const file = f.db.raw.name;
+  session(f.db, "owner");
+  run(f.db, RUN, "owner", EVENT, { version: 1, history: { machineId: A } });
+  f.db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,NULL,'owner',2,'message',?)")
+    .run("c".repeat(32), "private ordinary payload");
+  f.db.close();
+  const options = { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 as const };
+  const read = () => {
+    const result = inspectLegacyFile(file, "worktree", options);
+    if (result.kind !== "present") throw new Error("Missing fixture");
+    return result.inventory;
+  };
+  const compact = read();
+  const table = compact.tables.run_events!;
+  expect(table.projection).toMatchObject({ kind: "locators-v1", total: 2, owners: [["c".repeat(32), "owner"]],
+    allRowsSha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(table.rows).toEqual([expect.objectContaining({ uuid: EVENT, type: "child_transcript" })]);
+  expect(JSON.stringify(compact)).not.toContain("private ordinary payload");
+  expect(read()).toEqual(compact);
+  const full = inspectLegacyFile(file, "worktree", { scratchRoot: options.scratchRoot });
+  if (full.kind !== "present") throw new Error("Missing fixture");
+  expect(full.inventory.tables.run_events!.rows).toHaveLength(2);
+  expect(full.inventory.tables.run_events).not.toHaveProperty("projection");
+  const db = openDb(file, { fileMustExist: true });
+  try { db.prepare("UPDATE run_events SET payload='changed' WHERE type='message'").run(); } finally { db.close(); }
+  const changed = read();
+  expect(changed.tables.run_events!.rows).toEqual(table.rows);
+  expect(changed.tables.run_events!.projection?.allRowsSha256).not.toBe(table.projection?.allRowsSha256);
+});
+
+it("commits SQLite storage types as well as equal-looking event values", () => {
+  const f = createReplica("worktree", A), path = join(f.root, "types.db"), db = openDb(path);
+  try { db.exec(`CREATE TABLE run_events(id INTEGER PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT,payload BLOB);
+    INSERT INTO run_events VALUES(1,'event',NULL,'owner','message',1);
+    INSERT INTO run_events VALUES(2,'child','run','owner','child_transcript',X'00FF'); PRAGMA user_version=14`); }
+  finally { db.close(); }
+  const read = () => {
+    const result = inspectLegacyFile(path, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 });
+    if (result.kind !== "present") throw new Error("Missing fixture");
+    return result.inventory.tables.run_events!;
+  };
+  const integer = read();
+  expect(integer.rows[0].payload).toEqual({ blobBase64: "AP8=" });
+  const changed = openDb(path, { fileMustExist: true });
+  try { changed.exec("UPDATE run_events SET payload=1.0 WHERE id=1"); } finally { changed.close(); }
+  const real = read();
+  expect(real.rows).toEqual(integer.rows);
+  expect(real.projection!.owners).toEqual(integer.projection!.owners);
+  expect(real.projection!.allRowsSha256).not.toBe(integer.projection!.allRowsSha256);
+});
+
+it("detects a same-count omitted-column mutation in a logical backup", () => {
+  const f = createReplica("worktree", A), source = f.db.raw.name, backup = join(f.root, "backup.db");
+  f.db.prepare("INSERT INTO run_events(uuid,session_id,ts,type,summary,payload) VALUES (?,'owner',1,'message','before','payload')").run(EVENT);
+  f.db.close();
+  copyFileSync(source, backup);
+  const read = (file: string) => {
+    const result = inspectLegacyFile(file, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 });
+    if (result.kind !== "present") throw new Error("Missing fixture");
+    return result.inventory.tables.run_events!;
+  };
+  const original = read(source);
+  expect(read(backup)).toEqual(original);
+  const db = openDb(backup, { fileMustExist: true });
+  try { db.prepare("UPDATE run_events SET summary='after' WHERE uuid=?").run(EVENT); } finally { db.close(); }
+  const changed = read(backup);
+  expect(changed.rows).toEqual(original.rows);
+  expect(changed.projection!.owners).toEqual(original.projection!.owners);
+  expect(changed.projection!.total).toBe(original.projection!.total);
+  expect(changed.projection!.allRowsSha256).not.toBe(original.projection!.allRowsSha256);
+});
+
+it("discards the whole owner index when encoded UTF-8 pairs exceed its byte limit", () => {
+  const f = createReplica("worktree", A), path = join(f.root, "owners.db"), db = openDb(path);
+  try {
+    db.exec(`CREATE TABLE run_events(id INTEGER PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT,payload TEXT);
+      PRAGMA user_version=14`);
+    const insert = db.prepare("INSERT INTO run_events VALUES(?,printf('%032x',?),NULL,?,'message','x')");
+    const owner = "é".repeat(120);
+    db.raw.transaction(() => { for (let i = 1; i <= 5000; i++) insert.run(i, i, owner); })();
+  } finally { db.close(); }
+  const observed = inspectLegacyFile(path, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 });
+  if (observed.kind !== "present") throw new Error("Missing fixture");
+  expect(observed.inventory.tables.run_events).toMatchObject({ rows: [], projection: { total: 5000, owners: null } });
+});
+
+it("preserves locator columns even when a column is named __proto__", () => {
+  const f = createReplica("worktree", A), path = join(f.root, "columns.db"), db = openDb(path);
+  try { db.exec(`CREATE TABLE run_events(id INTEGER PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT,payload TEXT,"__proto__" TEXT);
+    INSERT INTO run_events VALUES(1,'event','run','owner','child_transcript','{}','extra'); PRAGMA user_version=14`); }
+  finally { db.close(); }
+  const observed = inspectLegacyFile(path, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 });
+  if (observed.kind !== "present") throw new Error("Missing fixture");
+  const row = observed.inventory.tables.run_events!.rows[0];
+  expect(Object.hasOwn(row, "__proto__")).toBe(true);
+  expect(row["__proto__"]).toBe("extra");
+});
+
+it("refuses a UTF-16 SQLite event table rather than misreading its text", () => {
+  const f = createReplica("worktree", A), path = join(f.root, "utf16.db"), db = openDb(path);
+  try {
+    db.raw.pragma("encoding = 'UTF-16le'");
+    db.exec(`CREATE TABLE run_events(id INTEGER PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT,payload TEXT);
+      INSERT INTO run_events VALUES(1,'event',NULL,'owner','message','payload'); PRAGMA user_version=14`);
+  } finally { db.close(); }
+  expect(() => inspectLegacyFile(path, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 })).toThrow(/encoding/i);
+});
+
+it("preserves a leading UTF-8 marker in locator text and omitted event commitments", () => {
+  const f = createReplica("worktree", A), file = f.db.raw.name;
+  f.db.prepare("INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES (?,'owner',1,'message',?)").run(EVENT, "\ufeffordinary");
+  f.db.prepare("INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES (?,'owner',2,'child_transcript',?)").run(FORK_EVENT, "\ufefflocator");
+  f.db.close();
+  const read = () => {
+    const result = inspectLegacyFile(file, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 });
+    if (result.kind !== "present") throw new Error("Missing fixture");
+    return result.inventory.tables.run_events!;
+  };
+  const before = read();
+  expect(before.rows[0].payload).toBe("\ufefflocator");
+  const db = openDb(file, { fileMustExist: true });
+  try { db.prepare("UPDATE run_events SET payload='ordinary' WHERE uuid=?").run(EVENT); } finally { db.close(); }
+  expect(read().projection!.allRowsSha256).not.toBe(before.projection!.allRowsSha256);
+});
+
+it("refuses unsupported explicit evidence formats", () => {
+  const f = createReplica("worktree", A), file = f.db.raw.name;
+  f.db.close();
+  expect(() => inspectLegacyFile(file, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 3 as unknown as 1 }))
+    .toThrow(/format/i);
+});
+
+it("applies the SQLite schema budget only when explicitly requested", () => {
+  const f = createReplica("worktree", A), path = join(f.root, "schema.db"), db = openDb(path);
+  try {
+    db.exec(`CREATE TABLE unrelated(value TEXT DEFAULT '${"é".repeat(1500000)}'); PRAGMA user_version=14`);
+    db.raw.pragma("wal_checkpoint(TRUNCATE)");
+    db.raw.pragma("journal_mode = DELETE");
+  } finally { db.close(); }
+  const options = { scratchRoot: process.env.SPIDER_GLOBAL_ROOT! };
+  const input = inspectLegacyFile(path, "worktree", options);
+  expect(input.kind).toBe("present");
+  if (input.kind !== "present") throw new Error("Expected a snapshot");
+  const snapshot = openDbReadOnly(path)!;
+  try {
+    expect(inspectLegacy(snapshot, "worktree").version).toBe(14);
+    expect(() => inspectLegacy(snapshot, "worktree", { evidenceBudget: true })).toThrow(/schema.*budget/i);
+  } finally { snapshot.close(); }
+  expect(() => inspectLegacyFile(path, "worktree", { ...options, format: 2, evidenceBudget: true })).toThrow(/schema.*budget/i);
+  const writer = openDb(path, { fileMustExist: true });
+  try {
+    const check = (evidenceBudget: boolean) => writer.raw.transaction(() =>
+      assertInventoryTransaction(writer, input.inventory, A, { evidenceBudget }))();
+    expect(() => check(false)).not.toThrow();
+    expect(() => check(true)).toThrow(/schema.*budget/i);
+  } finally { writer.close(); }
+});
+
+it("refuses compact locators that cannot fit the remaining part budget", () => {
+  const f = createReplica("worktree", A);
+  f.db.prepare("INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES (?,'owner',1,'child_transcript',?)")
+    .run(EVENT, "x".repeat(5000));
+  expect(() => f.db.raw.transaction(() => projectRunEvents(f.db, 1024 * 1024 + 1024))()).toThrow(/budget/i);
+});
+
+it("retains malformed, duplicate and orphan locators in ID order, and distinguishes missing from empty", () => {
+  const f = createReplica("worktree", A), path = join(f.root, "events.db");
+  const db = openDb(path);
+  try {
+    db.exec(`CREATE TABLE run_events(id INTEGER PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT,payload TEXT);
+      INSERT INTO run_events VALUES(9,'dup','orphan','other','child_transcript','bad json');
+      INSERT INTO run_events VALUES(3,'dup','orphan','owner','child_transcript',NULL);
+      PRAGMA user_version=14`);
+  } finally { db.close(); }
+  const options = { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 as const };
+  const read = () => {
+    const result = inspectLegacyFile(path, "worktree", options);
+    if (result.kind !== "present") throw new Error("Missing fixture");
+    return result.inventory.tables.run_events;
+  };
+  expect(read()).toMatchObject({ rows: [{ id: 3, uuid: "dup", payload: null }, { id: 9, uuid: "dup", payload: "bad json" }],
+    projection: { total: 2, owners: [] } });
+  const reset = openDb(path, { fileMustExist: true });
+  try { reset.exec("DELETE FROM run_events"); } finally { reset.close(); }
+  expect(read()).toMatchObject({ rows: [], projection: { total: 0, owners: [] } });
+  const drop = openDb(path, { fileMustExist: true });
+  try { drop.exec("DROP TABLE run_events"); } finally { drop.close(); }
+  expect(read()).toBeNull();
+});
+
+it.each([
+  ["unsupported ID", "id TEXT PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT,payload TEXT", "INSERT INTO run_events VALUES('1','a',NULL,'s','message','ok')", /layout/i],
+  ["unsafe ID", "id INTEGER PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT,payload TEXT", "INSERT INTO run_events VALUES(9007199254740992,'a',NULL,'s','message','ok')", /unsafe integer/i],
+  ["non-binary locator collation", "id INTEGER PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT COLLATE NOCASE,payload TEXT", "INSERT INTO run_events VALUES(1,'a',NULL,'s','CHILD_TRANSCRIPT','ok')", /collation/i],
+  ["invalid UTF-8", "id INTEGER PRIMARY KEY,uuid TEXT,run_id TEXT,session_id TEXT,type TEXT,payload TEXT", "INSERT INTO run_events VALUES(1,'a',NULL,'s','message',CAST(X'80' AS TEXT))", /encoded data|encoding/i],
+] as const)("refuses %s before publishing compact events", (_label, schema, insert, reason) => {
+  const f = createReplica("worktree", A), path = join(f.root, "events.db");
+  const db = openDb(path);
+  try { db.exec(`CREATE TABLE run_events(${schema}); ${insert}; PRAGMA user_version=14`); } finally { db.close(); }
+  expect(() => inspectLegacyFile(path, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 })).toThrow(reason);
+});
+
+it("does not reinterpret partial format-1 tables or incomplete format-2 tables as native evidence", () => {
+  const evidence = historyFixture();
+  expect(classifyHistory(evidence)).toBe("native");
+  const work = evidence.part.files.find(file => file.path === evidence.file)!.inventory!;
+  const events = work.tables.run_events!;
+  events.projection = { kind: "locators-v1", total: 0, allRowsSha256: "a".repeat(64), owners: [] };
+  const refresh = () => {
+    const { digest: _, ...body } = work;
+    work.digest = createHash("sha256").update(canonicalScopedJson(body)).digest("hex");
+  };
+  refresh();
+  expect(classifyHistory(evidence)).toBe("unknown");
+  evidence.part.version = 2;
+  expect(classifyHistory(evidence)).toBe("native");
+  events.projection.total = 1;
+  refresh();
+  expect(classifyHistory(evidence)).toBe("unknown");
+  delete events.projection;
+  refresh();
+  expect(classifyHistory(evidence)).toBe("unknown");
+});
+
+it("does not retire a copy whose omitted event payload differs", () => {
+  const evidence = historyFixture(work => {
+    work.prepare("INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES (?,'local',1,'message','before')").run(EVENT);
+  });
+  const { part } = evidence, source = part.files.find(file => file.path === evidence.file)!;
+  const project = source.project!, options = { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, nativeProject: project, format: 2 as const };
+  const original = inspectLegacyFile(source.path, "worktree", options);
+  if (original.kind !== "present") throw new Error("Missing fixture");
+  part.version = 2;
+  source.inventory = original.inventory;
+  const old = source.inventory, key = "worktree:fixture:workspace", stream = old.stream!;
+  old.storeKey = key;
+  old.tables.roam_meta!.rows[0].store_key = key;
+  source.cutoverDigest = "d".repeat(64);
+  const targetPath = join(part.sources.globalRoot, "roam", "stores", `${createHash("sha256").update(key).digest("hex")}.db`);
+  const current = structuredClone(old), dev = "1", ino = "12345";
+  const targetFields = [targetPath, dev, ino];
+  current.file = { path: targetPath, dev, ino, birthtimeNs: null,
+    instance: createHash("sha256").update(JSON.stringify(targetFields)).digest("hex"), sha256: "e".repeat(64) };
+  const cursor = (kind: string, value: unknown) => ({ peer_machine: "", peer_stream: `spider-local:${kind}:${JSON.stringify([key, value])}`, last_seq: 0 });
+  old.tables.roam_cursors!.rows.push({ peer_machine: "", peer_stream: "mapping-fence", last_seq: 0 },
+    cursor("mapping-fence-target", { file: targetPath, device: dev, inode: ino, clearOnCancel: false }));
+  current.tables.roam_cursors!.rows.push(cursor("context-cutover-source", { sha256: "a".repeat(64),
+    source: { key, file: source.path, storage: "native", machineId: A, streamId: stream, dev: old.file.dev, ino: old.file.ino } }));
+  const refresh = (inventory: typeof old) => {
+    const { digest: _, ...body } = inventory;
+    inventory.digest = createHash("sha256").update(canonicalScopedJson(body)).digest("hex");
+  };
+  refresh(old); refresh(current);
+  part.catalog!.tables.roam_store_links!.rows.push({ store_key: key, storage: "private", file: targetPath,
+    machine_id: A, stream_id: stream, dev, ino });
+  part.files.push({ ...source, path: targetPath, inventory: current });
+  expect(retiredNativeCopy(part, source)).toBe(true);
+  const db = openDb(source.path, { fileMustExist: true });
+  try { db.prepare("UPDATE run_events SET payload='after' WHERE uuid=?").run(EVENT); } finally { db.close(); }
+  const changed = inspectLegacyFile(source.path, "worktree", options);
+  if (changed.kind !== "present") throw new Error("Missing fixture");
+  expect(changed.inventory.tables.run_events!.rows).toEqual(old.tables.run_events!.rows);
+  current.tables.run_events = changed.inventory.tables.run_events;
+  refresh(current);
+  expect(retiredNativeCopy(part, source)).toBe(false);
+});
+
+it("replays the same child ownership and holds from full and compact native evidence", () => {
+  const evidence = historyFixture(work => {
+    session(work, "child");
+    const directory = join(dirname(work.raw.name), "subagent-sessions", RUN);
+    run(work, RUN, "local", EVENT, { version: 1, directory });
+    work.prepare("INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES (?,'local',1,'message','private')").run("c".repeat(32));
+  });
+  const project = evidence.part.files.find(file => file.path === evidence.file)!.project!;
+  const read = inspectLegacyFile(evidence.file, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, nativeProject: project, format: 2 });
+  if (read.kind !== "present") throw new Error("Missing fixture");
+  const v1 = evidence.part.files.find(file => file.path === evidence.file)!.inventory!;
+  expect(read.inventory.tables.run_events!.rows).toEqual(v1.tables.run_events!.rows.filter(row => row.type === "child_transcript"));
+  const make = (compact: boolean): CohortEvidence => {
+    const part = structuredClone(evidence.part);
+    part.version = compact ? 2 : 1;
+    if (compact) part.files.find(file => file.path === evidence.file)!.inventory = structuredClone(read.inventory);
+    const sha256 = "f".repeat(64), directory = join(project, "subagent-sessions", RUN), childDigest = "c".repeat(64);
+    return { cohort: "small", parts: [{ sha256, content: { ...part, cohort: "small",
+      sources: { ...part.sources, transcriptRoots: [join(project, "sessions"), project] },
+      headers: [
+        { id: "local", cwd: project, path: join(project, "sessions", "project", "2026-01-01T00-00-00-000Z_local.jsonl"), version: 3, timestamp: "2026-01-01T00:00:00.000Z", sha256: "b".repeat(64) },
+        { id: "child", cwd: project, path: join(directory, `${RUN}.jsonl`), version: 3, timestamp: "2026-01-01T00:00:00.000Z", sha256: childDigest },
+      ], childBindings: [{ child: "child", parent: "local", run: RUN, dispatchStore: evidence.file, childStore: evidence.file,
+        origin: A, headerDigest: childDigest, eventUuid: EVENT }] } }],
+      stores: part.files.map(file => ({ part: sha256, file: file.path })), writers: [{ part: sha256, file: evidence.file }], holders: [] };
+  };
+  const full = make(false), compact = make(true);
+  const outcomes = (cohort: CohortEvidence) => verifyInputs(cohort).filter(verdict => verdict.file === evidence.file)
+    .map(({ root, owner, candidate, unresolved }) => ({ root, owner, candidate, unresolved }));
+  expect(outcomes(full)).toEqual([{ root: "local", owner: { machine: A, epoch: null }, candidate: true, unresolved: [] }]);
+  expect(outcomes(compact)).toEqual(outcomes(full));
+  const mixed: CohortEvidence = { ...full, parts: [full.parts[0], compact.parts[0]] };
+  expect(outcomes(mixed).every(verdict => !verdict.candidate && verdict.unresolved.includes("Mixed or unsupported evidence formats"))).toBe(true);
+  for (const cohort of [full, compact]) {
+    const inventory = cohort.parts[0].content.files.find(file => file.path === evidence.file)!.inventory!;
+    const table = inventory.tables.run_events!;
+    table.rows = table.rows.filter(row => row.type !== "child_transcript");
+    if (table.projection) table.projection.total--;
+    const { digest: _, ...body } = inventory;
+    inventory.digest = createHash("sha256").update(canonicalScopedJson(body)).digest("hex");
+  }
+  expect(outcomes(full)[0]).toMatchObject({ candidate: false });
+  expect(outcomes(compact)).toEqual(outcomes(full));
 });
 
 it("records an unnamed native file without inventing a roaming key", () => {
@@ -551,6 +867,48 @@ it("finds the child after the temporary route has expired", () => {
   f.global.db.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(RUN, "parent", f.a.db.raw.name);
   f.global.db.prepare("DELETE FROM run_routes WHERE run_id=?").run(RUN);
   expect(collectChildBindings(f.a.db, f.origin)).toEqual([wanted("child", "parent", RUN, "store-A", t.digest)]);
+});
+
+it("reads native child bindings past the collector row limit", () => {
+  const f = fixture();
+  f.a.db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200001)
+    INSERT INTO run_events(id,session_id,ts,type) SELECT i,'owner',1,'message' FROM n`);
+  expect(collectChildBindings(f.a.db, f.origin)).toEqual([]);
+  expect(() => collectChildBindings(f.a.db, f.origin, { evidenceBudget: true })).toThrow(/row count.*limit/i);
+});
+
+it("uses bounded compact locator reads for child bindings", () => {
+  const f = fixture();
+  session(f.a.db, "owner"); session(f.a.db, "child");
+  const t = transcript(f.scratch, RUN, `${RUN}.jsonl`, "child", f.cwdA);
+  run(f.a.db, RUN, "owner", EVENT, { version: 1, directory: t.directory });
+  expect(collectChildBindings(f.a.db, f.origin, { format: 2 })).toEqual(collectChildBindings(f.a.db, f.origin));
+  f.a.db.prepare("UPDATE run_events SET payload=? WHERE uuid=?").run("é".repeat(1500000), EVENT);
+  expect(() => collectChildBindings(f.a.db, f.origin, { format: 2 })).toThrow(/byte budget/i);
+});
+
+it.each(["missing", "orphan", "duplicate", "parent", "malformed"] as const)("keeps the %s child locator hold in compact mode", kind => {
+  const f = fixture();
+  session(f.a.db, "owner"); session(f.a.db, "child");
+  const t = transcript(f.scratch, RUN, `${RUN}.jsonl`, "child", f.cwdA);
+  run(f.a.db, RUN, "owner", EVENT, { version: 1, directory: t.directory });
+  if (kind === "missing") f.a.db.exec("DELETE FROM run_events");
+  else if (kind === "orphan") f.a.db.prepare("UPDATE run_events SET run_id=? WHERE uuid=?").run(FORK, EVENT);
+  else if (kind === "duplicate") f.a.db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,?,?,1,'child_transcript','{}')")
+    .run(FORK_EVENT, RUN, "owner");
+  else if (kind === "parent") {
+    f.a.db.prepare("DELETE FROM run_events WHERE uuid=?").run(EVENT);
+    f.a.db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,?,'other',1,'child_transcript','{}')").run(EVENT, RUN);
+  }
+  else f.a.db.prepare("UPDATE run_events SET payload='invalid' WHERE uuid=?").run(EVENT);
+  const reason = (format: 1 | 2) => {
+    try { collectChildBindings(f.a.db, f.origin, { format }); }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+    return "not held";
+  };
+  const full = reason(1);
+  expect(full).not.toBe("not held");
+  expect(reason(2)).toBe(full);
 });
 
 it("uses the fresh file header ID instead of the run ID", () => {

@@ -1,22 +1,27 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertTestConfigPath, backupBeforeMigration, migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
-import { checkedHubCut, evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
+import { checkedHubCut, evidenceDigest, UnmatchedRepoRowError } from "@spider/db-core/roam/upgrade-evidence";
 import { inspectLegacyFile, type LegacyInventory } from "@spider/db-core/roam/upgrade-input";
+import { validateRoamLayout } from "@spider/db-core/roam/layout";
 import { acknowledgeStore } from "@spider/db-core/roam/upgrade-readback";
-import { readAck, readRoot, assertCheckedTransaction, assertConvertibleInput, committedUpgrade, confirmNativeReadback, installCheckedProof, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
+import { readAck, readRoot, checkedConversationGeneration, assertCheckedTransaction, assertInventoryTransaction, assertConvertibleInput, committedUpgrade, confirmNativeReadback, installCheckedProof, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
 import type { CheckedFile, Completion, HomeProof, Sha } from "@spider/db-core/roam/upgrade-contracts";
-import type { MachineId } from "@spider/db-core/roam/types";
+import type { MachineId, Scope, StoreKey } from "@spider/db-core/roam/types";
 import type { FileImpact, InventoryBundle, Manifest, ManifestPart, Resolution, UpgradePlan } from "./ledger-upgrade-contracts";
-import { confirmedFiles, verifyHomeEvidence } from "./ledger-upgrade-check";
-import { collectOffline, inspectBundleFile } from "./ledger-upgrade-inventory";
-import { checkedPlan, UnsupportedResolutions } from "./ledger-upgrade-replay";
+import { confirmedFiles, confirmUpgrade, verifyHomeEvidence } from "./ledger-upgrade-check";
+import { assertPreservedCutover, coldDatabaseDigest, collectOffline, copyCommittedDatabase, cutoverDigest, cutoverFileDigest, EVIDENCE_BUNDLE_LIMIT, EVIDENCE_COMPACT_BUNDLE_LIMIT, inspectBundleFile, UnsupportedConversationMetadataError, VectorExtensionError, type RecoverySource } from "./ledger-upgrade-inventory";
+import { checkedPlan, UnsupportedResolutions, type RetiredCopy } from "./ledger-upgrade-replay";
 import { readLocalRoamIdentity } from "./local-identity";
+
+class MissingJournalError extends Error {
+  constructor() { super("Journal missing before writing"); }
+}
 
 type BindingConfig = { machineId: MachineId; hubMachineId: MachineId };
 type ReadBindingConfig = (root: string) => BindingConfig | undefined;
@@ -70,7 +75,7 @@ export function installConfirmedBinding(db: Db, files: readonly CheckedFile[], m
   saveBinding(db, hubCut ? { ...binding, hubCut } : binding);
 }
 
-function assertAlreadyWal(file: CheckedFile): void {
+function assertAlreadyWal(file: { inventory: LegacyInventory }): void {
   const fd = openSync(file.inventory.file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = fstatSync(fd, { bigint: true }), header = Buffer.alloc(20);
@@ -82,13 +87,18 @@ function assertAlreadyWal(file: CheckedFile): void {
   } finally { closeSync(fd); }
 }
 
+function inspectOfflineLegacy(path: string, scope: Scope, options: Parameters<typeof inspectLegacyFile>[2], format: 1 | 2):
+  ReturnType<typeof inspectLegacyFile> {
+  return inspectLegacyFile(path, scope, { ...options, format, evidenceBudget: true });
+}
+
 /** Reinspect the complete local set before creating a backup or opening for writes. */
-export function preflightConfirmedLocal(files: readonly CheckedFile[], manifestHub: MachineId | undefined): { generation: Sha; hub: MachineId } {
+export function preflightConfirmedLocal(files: readonly CheckedFile[], manifestHub: MachineId | undefined, format: 1 | 2 = 1): { generation: Sha; hub: MachineId } {
   const binding = confirmedLocalBinding(files, manifestHub);
   for (const file of files) {
     try {
-      const current = inspectLegacyFile(file.inventory.file.path, file.inventory.scope,
-        { nativeProject: file.inventory.nativeProject ?? undefined });
+      const current = inspectOfflineLegacy(file.inventory.file.path, file.inventory.scope,
+        { nativeProject: file.inventory.nativeProject ?? undefined }, format);
       if (current.kind !== "present" || canonicalScopedJson(current.inventory) !== canonicalScopedJson(file.inventory)) {
         throw new Error("Inventory differs");
       }
@@ -122,8 +132,8 @@ function backupSha(path: string): Sha {
 }
 
 /** Validate every input first, then make and logically verify every backup. */
-export function prepareConfirmedBackups(files: readonly CheckedFile[], manifestHub: MachineId | undefined): readonly PreparedBackup[] {
-  preflightConfirmedLocal(files, manifestHub);
+export function prepareConfirmedBackups(files: readonly CheckedFile[], manifestHub: MachineId | undefined, format: 1 | 2 = 1): readonly PreparedBackup[] {
+  preflightConfirmedLocal(files, manifestHub, format);
   const prepared: PreparedBackup[] = [];
   for (const file of files) {
     const { sha256: _sha256, ...identity } = file.inventory.file;
@@ -137,23 +147,26 @@ export function prepareConfirmedBackups(files: readonly CheckedFile[], manifestH
     let path: string;
     try { path = backupBeforeMigration(source, file.inventory.scope, file.globalRoot, file.inventory.version); }
     finally { source.close(); }
-    const current = inspectLegacyFile(file.inventory.file.path, file.inventory.scope,
-      { nativeProject: file.inventory.nativeProject ?? undefined });
+    const current = inspectOfflineLegacy(file.inventory.file.path, file.inventory.scope,
+      { nativeProject: file.inventory.nativeProject ?? undefined }, format);
     if (current.kind !== "present" || canonicalScopedJson(current.inventory) !== canonicalScopedJson(file.inventory)) {
       throw new Error("Confirmed input changed during backup");
     }
-    prepared.push(verifyPreparedBackup(file, path));
+    prepared.push(verifyPreparedBackup(file, path, undefined, format));
   }
   return prepared;
 }
 
-function verifyPreparedBackup(file: CheckedFile, path: string): PreparedBackup {
-  const backup = inspectLegacyFile(path, file.inventory.scope);
+function verifyPreparedBackup(file: CheckedFile, path: string, cutover?: string, format: 1 | 2 = 1): PreparedBackup {
+  const backup = inspectOfflineLegacy(path, file.inventory.scope, undefined, format);
   if (backup.kind !== "present" || logicalInventory(backup.inventory) !== logicalInventory(file.inventory)) {
     throw new Error("Confirmed backup does not match the source");
   }
   const sha256 = backupSha(path);
-  if (sha256 !== backup.inventory.file.sha256) throw new Error("Confirmed backup changed after inspection");
+  if (sha256 !== backup.inventory.file.sha256 || cutover && (!file.inventory.storeKey ||
+      cutoverFileDigest(path, file.inventory.storeKey) !== cutover || backupSha(path) !== sha256)) {
+    throw new Error("Confirmed backup changed after inspection");
+  }
   return { file, path, sha256 };
 }
 
@@ -222,7 +235,7 @@ function coldVersion(path: string): number {
   } finally { closeSync(fd); }
 }
 
-function verifyBackup(file: CheckedFile, sha: Sha): void {
+function verifyBackup(file: CheckedFile, sha: Sha, cutover?: string, format: 1 | 2 = 1): string {
   const directory = join(file.globalRoot, "roam", "backups"), { inventory } = file;
   const prefix = `${inventory.scope}-${createHash("sha256").update(inventory.file.path).digest("hex")}-v${inventory.version}`;
   if (realpathSync(directory) !== directory) throw new Error("Unsafe backup directory");
@@ -230,25 +243,82 @@ function verifyBackup(file: CheckedFile, sha: Sha): void {
     if (name !== `${prefix}.db` && !(name.startsWith(`${prefix}-`) && name.endsWith(".db"))) continue;
     const path = join(directory, name);
     if (backupSha(path) !== sha) continue;
-    const backup = inspectLegacyFile(path, inventory.scope);
-    if (backup.kind === "present" && backup.inventory.file.sha256 === sha &&
-        logicalInventory(backup.inventory) === logicalInventory(inventory)) return;
+    const backup = inspectOfflineLegacy(path, inventory.scope, undefined, format);
+    if (backup.kind !== "present" || backup.inventory.file.sha256 !== sha ||
+        logicalInventory(backup.inventory) !== logicalInventory(inventory)) continue;
+    if (!cutover) return path;
+    if (inventory.storeKey && cutoverFileDigest(path, inventory.storeKey) === cutover && coldDatabaseDigest(path) === sha) return path;
   }
   throw new Error("Missing or changed confirmed backup");
 }
 
+function verifyRetainedTarget(db: Db, file: CheckedFile, backup: string, current: Buffer | string | Db["raw"], backupHash: Sha): void {
+  const layout = validateRoamLayout(db, file.inventory.scope, "inspect"), key = file.inventory.storeKey;
+  if (!layout.captureSafe || layout.needsWrite || layout.triggerDrift.length || !key || storeScope(key) !== file.inventory.scope) {
+    throw new Error("Changed committed cutover layout");
+  }
+  const allowed = new Set([canonicalScopedJson(["store"]), ...file.roots.map(cut => canonicalScopedJson(["root", cut.project, cut.root]))]);
+  if (file.plan) allowed.add(canonicalScopedJson(["plan"]));
+  if (file.inventory.scope === "repo" && file.homes.length) allowed.add(canonicalScopedJson(["home-readback"]));
+  const ackKey = canonicalScopedJson(["ack", key, file.machine]);
+  if (file.inventory.scope === "worktree" && file.roots.every(cut => cut.kind === "home")) allowed.add(ackKey);
+  const proofs = db.prepare("SELECT k,proof FROM roam_ledger_upgrade").all() as { k: string; proof: string }[];
+  if (proofs.some(proof => !allowed.has(proof.k))) throw new Error("Unexpected committed cutover proof");
+  const repoProof = proofs.find(proof => proof.k === canonicalScopedJson(["home-readback"]));
+  if (repoProof && repoProof.proof !== canonicalScopedJson({ version: 1,
+    backup: backupHash, homes: file.homes })) throw new Error("Changed repository readback");
+  const ack = readAck(db, key as StoreKey, file.machine);
+  if (ack && (ack.manifest !== file.manifest || ack.generation !== file.generation || ack.receiver.instance !== file.inventory.file.instance ||
+      ack.entries.length !== file.roots.length || ack.entries.some(entry => {
+        const cut = file.roots.find(candidate => candidate.root === entry.root);
+        if (!cut || cut.kind !== "home" || entry.kind !== "verified") return true;
+        const root = readRoot(db, cut.project, cut.root);
+        return root.kind !== "home" || entry.result !== root.value.result || entry.rows !== root.value.rows;
+      }))) throw new Error("Changed committed cutover acknowledgement");
+  const windows: { after: number; ids: readonly string[] }[] = [];
+  for (const cut of file.roots) {
+    if (cut.kind !== "home") continue;
+    const root = readRoot(db, cut.project, cut.root);
+    if (root.kind !== "home") throw new Error("Missing committed seed");
+    windows.push({ after: root.value.after, ids: root.value.ids });
+  }
+  assertPreservedCutover(backup, current, windows, checkedConversationGeneration(file), file.inventory.scope);
+}
+
+// Only the private copy is opened by SQLite. Recheck the cold source after use.
+function withBackupSnapshot<T>(path: string, sha256: Sha, read: (copy: string) => T): T {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "spider-backup-")));
+  try {
+    const copy = join(directory, "backup.db"), snapshot = copyCommittedDatabase(path, copy);
+    if (snapshot.sha256 !== sha256) throw new Error("Confirmed backup changed");
+    const result = read(copy);
+    if (coldDatabaseDigest(path) !== sha256) throw new Error("Confirmed backup changed");
+    return result;
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
 /** Never let SQLite open a cold WAL source merely to inspect a possible retry. */
-function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false): HomeProof[] {
-  const path = file.inventory.file.path, snapshot = releaseFile(path, 512n * 1024n * 1024n, true);
-  const directory = mkdtempSync(join(tmpdir(), "spider-upgrade-"));
+function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = false, cutover?: string, format: 1 | 2 = 1): { homes: HomeProof[]; backup: { path: string; sha256: Sha } } {
+  const path = file.inventory.file.path;
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "spider-upgrade-")));
   try {
     const copy = join(directory, "current.db");
-    writeFileSync(copy, snapshot.bytes, { flag: "wx", mode: 0o600 });
+    const snapshot = copyCommittedDatabase(path, copy);
+    const header = Buffer.alloc(100), fd = openSync(copy, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { if (readSync(fd, header, 0, header.length, 0) !== header.length) throw new Error("Malformed completed SQLite image"); }
+    finally { closeSync(fd); }
+    const encodedPageSize = header.readUInt16BE(16), pageSize = encodedPageSize === 1 ? 65536 : encodedPageSize;
+    if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0 || snapshot.size % pageSize !== 0) {
+      throw new Error("Malformed completed SQLite image");
+    }
     const db = openDbReadOnly(copy);
     if (!db) throw new Error("Missing private upgrade snapshot");
     const homes: HomeProof[] = [];
+    let backup: { path: string; sha256: Sha };
     try {
-      verifyBackup(file, committedUpgrade(db, file, hub));
+      const sha256 = committedUpgrade(db, file, hub), backupPath = verifyBackup(file, sha256, cutover, format);
+      backup = { path: backupPath, sha256 };
+      if (cutover) withBackupSnapshot(backupPath, sha256, backupCopy => verifyRetainedTarget(db, file, backupCopy, copy, sha256));
       if (exportHomes) for (const cut of file.roots) {
         if (cut.kind !== "home") continue;
         const root = readRoot(db, cut.project, cut.root), { through: _, digest: _digest, ...pin } = cut.home;
@@ -262,7 +332,7 @@ function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHomes = fa
       }
     } finally { db.close(); }
     if (coldVersion(path) !== 15 || backupSha(path) !== snapshot.sha256) throw new Error("Completed file changed");
-    return homes;
+    return { homes, backup };
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
@@ -279,16 +349,26 @@ function finishCommittedFile(db: Db, file: CheckedFile): void {
   if (ack.entries.some(entry => entry.kind !== "verified")) throw new Error("Committed home readback held");
 }
 
-export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: MachineId): void {
+export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: MachineId, context: readonly RetiredCopy[] = [], format: 1 | 2 = 1,
+  checkJournal: () => void = () => {}): void {
   const binding = confirmedLocalBinding(files, manifestHub);
+  const targets = new Map<string, string>();
+  for (const copy of context) {
+    const source = copy.source.inventory, target = copy.target.inventory;
+    if (!source || !target || !source.storeKey || !copy.source.cutoverDigest ||
+        copy.source.cutoverDigest !== copy.target.cutoverDigest || copy.machine !== files[0].machine ||
+        files.filter(file => file.inventory.file.path === copy.target.path && file.inventory.file.instance === target.file.instance).length !== 1 ||
+        targets.has(copy.target.path)) throw new Error("Retired context does not match the confirmed targets");
+    targets.set(copy.target.path, copy.source.cutoverDigest);
+  }
   const pending: CheckedFile[] = [], complete: CheckedFile[] = [];
   for (const file of files) {
     if (coldVersion(file.inventory.file.path) === 15) {
-      verifyCommittedFile(file, binding.hub);
+      verifyCommittedFile(file, binding.hub, false, targets.get(file.inventory.file.path), format);
       complete.push(file);
     } else pending.push(file);
   }
-  if (pending.length) preflightConfirmedLocal(pending, manifestHub);
+  if (pending.length) preflightConfirmedLocal(pending, manifestHub, format);
   const packageRoot = runningPackageRoot();
   assertConfirmedRelease(files, packageRoot);
   for (const file of files) {
@@ -296,8 +376,42 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
     if (file.inventory.storeKey && binding.hub !== file.machine) checkedHubCut(file, binding.hub);
   }
   assertConfirmedRelease(files, packageRoot);
-  const handles = new Map<CheckedFile, Db>();
+  const handles = new Map<CheckedFile, Db>(), retained = new Map<RetiredCopy, Db>();
+  const checkCompletedBackups = () => {
+    for (const file of complete) {
+      const digest = targets.get(file.inventory.file.path), db = handles.get(file)!;
+      if (digest) {
+        const sha256 = committedUpgrade(db, file, binding.hub), backup = verifyBackup(file, sha256, digest, format);
+        withBackupSnapshot(backup, sha256, copy => verifyRetainedTarget(db, file, copy, db.raw, sha256));
+      }
+    }
+  };
+  const checkRetained = () => {
+    for (const [copy, db] of retained) {
+      const inventory = copy.source.inventory!;
+      assertInventoryTransaction(db, inventory, copy.machine, { evidenceBudget: true });
+      if (backupSha(inventory.file.path) !== inventory.file.sha256 ||
+          cutoverDigest(db.raw, inventory.storeKey!) !== copy.source.cutoverDigest) {
+        throw new Error("Retired source changed under its fence");
+      }
+    }
+  };
   try {
+    // Lock retained sources as evidence, never as migration or backup targets.
+    for (const copy of [...context].sort((a, b) => a.source.path < b.source.path ? -1 : 1)) {
+      const inventory = copy.source.inventory!;
+      const observed = inspectOfflineLegacy(inventory.file.path, inventory.scope,
+        { nativeProject: inventory.nativeProject ?? undefined }, format);
+      if (observed.kind !== "present" || canonicalScopedJson(observed.inventory) !== canonicalScopedJson(inventory)) {
+        throw new Error("Retired source changed before fencing");
+      }
+      assertAlreadyWal({ inventory });
+      const db = openDb(inventory.file.path, { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0 });
+      retained.set(copy, db);
+      if (db.pragma("locking_mode=EXCLUSIVE") !== "exclusive") throw new Error("Cannot fence retired source");
+      db.exec("BEGIN EXCLUSIVE");
+    }
+    checkRetained();
     // Retain SQLite's exclusive locks across the last checks and all local commits.
     for (const file of [...files].sort((a, b) => a.inventory.file.path < b.inventory.file.path ? -1 : 1)) {
       assertAlreadyWal(file);
@@ -307,25 +421,42 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
       db.raw.transaction(() => {
         if (complete.includes(file)) committedUpgrade(db, file, binding.hub);
         else {
-          assertCheckedTransaction(db, file);
+          assertCheckedTransaction(db, file, { evidenceBudget: true });
           if (backupSha(file.inventory.file.path) !== file.inventory.file.sha256) throw new Error("Confirmed database bytes changed");
         }
       }).immediate();
     }
-    const backups = pending.map(file => verifyPreparedBackup(file,
-      backupBeforeMigration(handles.get(file)!, file.inventory.scope, file.globalRoot, file.inventory.version)));
+    checkCompletedBackups();
+    const backups = pending.map(file => {
+      checkJournal();
+      checkRetained();
+      checkCompletedBackups();
+      return verifyPreparedBackup(file,
+        backupBeforeMigration(handles.get(file)!, file.inventory.scope, file.globalRoot, file.inventory.version),
+        targets.get(file.inventory.file.path), format);
+    });
+    checkCompletedBackups();
     for (const file of complete) {
+      checkJournal();
+      checkRetained();
+      checkCompletedBackups();
       const db = handles.get(file)!;
       finishCommittedFile(db, file);
     }
     for (const backup of backups) {
+      checkJournal();
+      checkRetained();
+      checkCompletedBackups();
       const file = backup.file, db = handles.get(file)!;
       migrate(db, file.inventory.scope, { machineId: file.machine, globalRoot: file.globalRoot,
-        projectKey: file.inventory.nativeProject ?? undefined }, { upgrade: file, installUpgrade(target, actualBackup) {
+        projectKey: file.inventory.nativeProject ?? undefined }, { upgrade: file, evidenceBudget: true, installUpgrade(target, actualBackup) {
           if (backupSha(backup.path) !== backup.sha256 || backupSha(actualBackup) !== backup.sha256) {
             throw new Error("Confirmed backup changed before migration");
           }
           assertConfirmedRelease(files, packageRoot);
+          checkJournal();
+          checkRetained();
+          checkCompletedBackups();
           installCheckedProof(target, file, backup.sha256);
           if (file.inventory.scope === "repo" && file.homes.length) {
             target.prepare("INSERT INTO main.roam_ledger_upgrade(k,proof) VALUES (?,?)").run('["home-readback"]',
@@ -335,8 +466,18 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
         } });
       if (committedUpgrade(db, file, binding.hub) !== backup.sha256) throw new Error("Committed backup changed");
       finishCommittedFile(db, file);
+      complete.push(file);
     }
-  } finally { for (const db of handles.values()) db.close(); }
+    checkRetained();
+    checkCompletedBackups();
+  } finally {
+    try { for (const db of handles.values()) db.close(); }
+    finally {
+      for (const db of retained.values()) {
+        try { if (db.raw.inTransaction) db.exec("ROLLBACK"); } finally { db.close(); }
+      }
+    }
+  }
 }
 
 export type UpgradeCliPorts = {
@@ -350,11 +491,11 @@ export type UpgradeCliPorts = {
 
 type UpgradeCliIO = { out(text: string): void; err(text: string): void };
 
-function readPrivateJson(file: string): unknown {
+function readPrivateJson(file: string, limit = 16 * 1024 * 1024): unknown {
   if (!isAbsolute(file) || resolve(file) !== file) throw new Error("Expected an absolute evidence path");
   assertTestConfigPath(file);
   const link = lstatSync(file, { bigint: true });
-  if (!link.isFile() || link.nlink !== 1n || realpathSync(file) !== file || link.size > 16n * 1024n * 1024n ||
+  if (!link.isFile() || link.nlink !== 1n || realpathSync(file) !== file || link.size > BigInt(limit) ||
       typeof process.getuid === "function" && link.uid !== BigInt(process.getuid()) ||
       process.platform !== "win32" && (link.mode & 0o077n) !== 0n) throw new Error("Unsafe evidence file");
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -402,8 +543,9 @@ function writePrivateJson(file: string, value: unknown): string {
 
 /** Decode using the collector's strict parser, then bind its canonical ordering to these exact bytes. */
 function inventoryBundle(path: string) {
-  const inspection = inspectBundleFile(path);
-  const bundle = readPrivateJson(path) as InventoryBundle;
+  const observed: { format: 1 | 2 } = { format: 1 };
+  const inspection = inspectBundleFile(path, { onFormat: value => { observed.format = value; } });
+  const bundle = readPrivateJson(path, observed.format === 2 ? EVIDENCE_COMPACT_BUNDLE_LIMIT : EVIDENCE_BUNDLE_LIMIT) as InventoryBundle;
   const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
   const refs = (a: unknown, b: unknown) => compare(canonicalScopedJson(a), canonicalScopedJson(b));
   bundle.parts.sort((a, b) => compare(a.sha256, b.sha256));
@@ -430,8 +572,30 @@ export function confirmedManifest(path: string, planPath: string): Manifest {
     evidence: { ...input, plan } };
 }
 
-function compareSources(local: ManifestPart, current: ManifestPart): void {
-  if (canonicalScopedJson(current) === canonicalScopedJson(local)) return;
+function compareSources(local: ManifestPart, current: ManifestPart, recovered: ReadonlySet<string> = new Set()): void {
+  const relevantHeaders = (part: ManifestPart) => {
+    const placed = new Set<string>(); let unproved = false;
+    for (const row of part.catalog?.tables.roam_cursors?.rows ?? []) {
+      const prefix = "spider-local:relocate-managed:";
+      if (row.peer_machine !== "" || typeof row.peer_stream !== "string" || !row.peer_stream.startsWith(prefix)) continue;
+      try {
+        const value: unknown = parseRoamJson(row.peer_stream.slice(prefix.length));
+        if (!Array.isArray(value) || typeof value[1] !== "object" || !value[1] || typeof value[1].file !== "string") unproved = true;
+        else placed.add(value[1].file);
+      } catch { unproved = true; }
+    }
+    return part.headers.filter(header => unproved || placed.has(header.path) || part.sources.transcriptRoots.some(root => {
+      const parts = relative(root, header.path).split(sep);
+      if (basename(root) === "sessions" && parts.length === 2 &&
+          /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_.+\.jsonl$/.test(parts[1])) return true;
+      if (parts.length !== 3 || parts[0] !== "subagent-sessions" || !isRoamUuid(parts[1])) return false;
+      const suffix = `_${parts[1]}.jsonl`;
+      return parts[2] === `${parts[1]}.jsonl` || parts[2].endsWith(suffix) &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(parts[2].slice(0, -suffix.length));
+    }));
+  };
+  const evidence = ({ transcriptDiscovery: _, ...part }: ManifestPart) => ({ ...part, headers: relevantHeaders(part) });
+  if (canonicalScopedJson(evidence(current)) === canonicalScopedJson(evidence(local))) return;
   // An earlier commit replaces a v14 file. Its original inventory, plan and
   // backup are verified separately before making any additional writes.
   const completed = new Set(local.files.filter(file => coldVersion(file.path) === 15).map(file => file.path));
@@ -441,34 +605,88 @@ function compareSources(local: ManifestPart, current: ManifestPart): void {
     const directory = current.machineDirectory;
     const entries = directory.entries?.filter(name => name !== "backups");
     if (directory.kind === "present" && entries && directory.entries?.includes("backups") &&
-        canonicalScopedJson({ ...current, machineDirectory: { ...directory, entries, sha256: evidenceDigest(entries) } }) ===
-        canonicalScopedJson(local)) return;
+        canonicalScopedJson(evidence({ ...current, machineDirectory: { ...directory, entries, sha256: evidenceDigest(entries) } })) ===
+        canonicalScopedJson(evidence(local))) return;
     throw new Error("Local sources changed");
   }
   const project = (part: ManifestPart) => ({
-    configuration: part.configuration, journal: part.journal, headers: part.headers,
+    configuration: part.configuration, journal: part.journal, headers: relevantHeaders(part), transcriptDefects: part.transcriptDefects,
     directory: part.machineDirectory.entries?.filter(name => name !== "backups"),
-    files: part.files.map(file => completed.has(file.path) ? { path: file.path, project: file.project, scope: file.scope } : file),
+    files: part.files.map(file => completed.has(file.path) && !recovered.has(file.path)
+      ? { path: file.path, project: file.project, scope: file.scope } : file),
+    errors: part.errors, childBindings: part.childBindings,
   });
   if (current.machineDirectory.kind !== "present" || canonicalScopedJson(project(current)) !== canonicalScopedJson(project(local))) {
     throw new Error("Local sources changed during recovery");
   }
 }
 
-function applyPlan(path: string, manifest: Manifest, cohort: string, confirmation: string, homes: readonly HomeProof[]) {
+/** Repeat the origin collection; a hash cannot prove omitted rows by itself. */
+export function verifyCollectedSources(local: ManifestPart, scratchRoot: string,
+  recovery: ReadonlyMap<string, RecoverySource> = new Map()): void {
+  const current = collectOffline(local.sources, { cohort: local.cohort, scratchRoot, recovery, format: local.version });
+  if (current.files.some(file => file.errors.some(error => error.code === "cutover-digest-unavailable" &&
+      error.detail === "Unable to load sqlite-vec extension"))) throw new VectorExtensionError(undefined);
+  compareSources(local, current, new Set(recovery.keys()));
+}
+
+// This is an origin-local observation, not a fleet barrier. A trusted controller
+// must collect every matching result under a continuous writer fence.
+function preflightPlan(path: string, manifest: Manifest, cohort: string, confirmation: string, homes: readonly HomeProof[]) {
   const { bundle, plan } = manifest.evidence!;
-  const checked = confirmedFiles(manifest, cohort, confirmation, homes);
+  const { files: checked, context } = confirmUpgrade(manifest, cohort, confirmation, homes);
   const root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
   const config = readLocalRoamIdentity(root);
-  const local = bundle.parts.find(part => part.content.machine === config.machineId)?.content;
-  if (!local || local.sources.globalRoot !== root || config.hubMachineId !== plan.hub || plan.limit > config.limits.replyBytes) {
+  const entry = bundle.parts.find(part => part.content.machine === config.machineId), local = entry?.content;
+  if (!entry || !local || local.sources.globalRoot !== root || config.hubMachineId !== plan.hub || plan.limit > config.limits.replyBytes) {
     throw new Error("Local configuration differs from the plan");
   }
-  // Repeat the origin-local collector under the cold-file fence. This also
-  // checks absent sources, listings, aliases and complete first header lines.
-  const current = collectOffline(local.sources, { cohort, scratchRoot: dirname(path) });
-  compareSources(local, current);
-  upgradeLocal(checked.filter(file => file.machine === local.machine), plan.hub);
+  const localFiles = checked.filter(file => file.machine === local.machine);
+  const localContext = context.filter(copy => copy.machine === local.machine);
+  const recovery = new Map<string, RecoverySource>();
+  for (const file of localFiles) {
+    if (coldVersion(file.inventory.file.path) !== 15) continue;
+    const copy = localContext.find(item => item.target.path === file.inventory.file.path);
+    if (copy) {
+      const source = copy.source.inventory!;
+      if (!source.storeKey || !copy.source.cutoverDigest) throw new Error("Missing retired-copy recovery evidence");
+      const observed = inspectOfflineLegacy(source.file.path, source.scope, { nativeProject: source.nativeProject ?? undefined }, local.version);
+      if (observed.kind !== "present" || canonicalScopedJson(observed.inventory) !== canonicalScopedJson(source) ||
+          cutoverFileDigest(source.file.path, source.storeKey) !== copy.source.cutoverDigest) {
+        throw new Error("Retired source changed before recovery");
+      }
+    }
+    const { backup } = verifyCommittedFile(file, plan.hub, false, copy?.source.cutoverDigest, local.version);
+    recovery.set(file.inventory.file.path, { inventory: file.inventory, ...backup });
+  }
+  const checkJournal = () => {
+    if (!local.journal) throw new MissingJournalError();
+    try {
+      if (coldDatabaseDigest(local.journal.path) !== local.journal.sha256) throw new Error("Journal changed before writing");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new MissingJournalError();
+      throw error;
+    }
+  };
+  checkJournal();
+  // Recollect every completed file from its verified v14 backup and recheck its live bytes.
+  verifyCollectedSources(local, dirname(path), recovery);
+  confirmedLocalBinding(localFiles, plan.hub);
+  assertConfirmedRelease(localFiles, runningPackageRoot());
+  const pending = localFiles.filter(file => coldVersion(file.inventory.file.path) !== 15);
+  if (pending.length) preflightConfirmedLocal(pending, plan.hub, local.version);
+  for (const file of localFiles.filter(file => !pending.includes(file))) {
+    const cutover = localContext.find(copy => copy.target.path === file.inventory.file.path)?.source.cutoverDigest;
+    verifyCommittedFile(file, plan.hub, false, cutover, local.version);
+  }
+  checkJournal();
+  return { localFiles, localContext, format: local.version, machine: local.machine, checkJournal,
+    partDigest: entry.sha256, planDigest: confirmation, releaseDigest: plan.releaseDigest };
+}
+
+function applyPlan(path: string, manifest: Manifest, cohort: string, confirmation: string, homes: readonly HomeProof[]) {
+  const local = preflightPlan(path, manifest, cohort, confirmation, homes);
+  upgradeLocal(local.localFiles, manifest.evidence!.plan.hub, local.localContext, local.format, local.checkJournal);
 }
 
 function commandFlags(argv: readonly string[], required: readonly string[], optional: readonly string[] = []): Map<string, string> | undefined {
@@ -488,7 +706,7 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
   if (kind === "resolve" && !ports) { io.err(`${new UnsupportedResolutions().message}\n`); return 1; }
   const planFlag = ports ? [] : ["--plan"];
   const flags = kind === "plan" ? commandFlags(argv, ["--manifest", "--limit", "--out"])
-    : kind === "apply" ? commandFlags(argv, ["--manifest", "--cohort", "--confirm", ...planFlag], ["--home-proof"])
+    : kind === "apply" || kind === "preflight" ? commandFlags(argv, ["--manifest", "--cohort", "--confirm", ...planFlag], ["--home-proof"])
     : kind === "collect" ? commandFlags(argv, ["--cohort", "--sources", "--out"])
     : kind === "inspect" ? commandFlags(argv, ["--manifest"], ["--plan", "--committed-home", "--out"])
     : kind === "resolve" ? commandFlags(argv, ["--manifest", "--session", "--store", "--root", "--disposition", "--out", ...planFlag], ["--home"])
@@ -497,15 +715,19 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
   if (!flags) return bad();
   const cohort = flags.get("--cohort"), confirmation = flags.get("--confirm"), disposition = flags.get("--disposition"), home = flags.get("--home");
   if ((cohort !== undefined && !cohort.trim()) ||
-      (kind === "apply" && (!confirmation || !/^[0-9a-f]{64}$/.test(confirmation))) ||
+      ((kind === "apply" || kind === "preflight") && (!confirmation || !/^[0-9a-f]{64}$/.test(confirmation))) ||
       (kind === "resolve" && (disposition !== "convert" && disposition !== "backup-only" ||
         disposition === "convert" && !isRoamUuid(home) || disposition === "backup-only" && home !== undefined))) return bad();
   try {
     if (kind === "plan") {
-      const { bundle } = inventoryBundle(flags.get("--manifest")!);
+      const input = inventoryBundle(flags.get("--manifest")!), { bundle } = input;
       const limit = flags.get("--limit")!;
       if (!/^[1-9][0-9]*$/.test(limit)) return bad();
       const plan = checkedPlan(bundle, releaseDigest(runningPackageRoot()), Number(limit), []);
+      const manifest: Manifest = { version: 1, cohort: bundle.cohort, parts: bundle.parts.map(part => part.content),
+        writers: bundle.writers, stores: bundle.stores, holders: bundle.holders, resolutions: plan.resolutions,
+        evidence: { ...input, plan } };
+      confirmedFiles(manifest, bundle.cohort, evidenceDigest(plan), []);
       io.out(`${writePrivateJson(flags.get("--out")!, plan)}\n`);
     } else if (kind === "collect") {
       if (!ports?.collect) throw new Error("Evidence collection is unavailable");
@@ -522,7 +744,7 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
         const local = files.find(file => file.inventory.file.path === flags.get("--committed-home") && file.globalRoot === root &&
           file.machine === config.machineId && config.hubMachineId === plan.hub);
         if (!local || coldVersion(local.inventory.file.path) !== 15) throw new Error("Missing committed local home");
-        const proofs = verifyCommittedFile(local, plan.hub, true);
+        const { homes: proofs } = verifyCommittedFile(local, plan.hub, true, undefined, manifest.evidence!.bundle.parts[0].content.version);
         if (!proofs.length) throw new Error("No committed home");
         verifyHomeEvidence(files, proofs);
         io.out(`${writePrivateJson(flags.get("--out")!, proofs)}\n`);
@@ -542,6 +764,13 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
       const proof = flags.get("--home-proof"), homes = proof ? readPrivateJson(proof) : [];
       if (!Array.isArray(homes) || proof && !homes.length) return bad();
       const path = flags.get("--manifest")!;
+      if (kind === "preflight") {
+        if (ports) throw new Error("Local preflight requires verified sources");
+        const result = preflightPlan(path, confirmedManifest(path, flags.get("--plan")!), cohort!, confirmation!, homes as HomeProof[]);
+        io.out(`${canonicalScopedJson({ machine: result.machine, partDigest: result.partDigest,
+          planDigest: result.planDigest, releaseDigest: result.releaseDigest })}\n`);
+        return 0;
+      }
       if (ports) {
         const confirmed = ports.confirm(readPrivateJson(path), cohort!, confirmation!, homes);
         confirmedLocalBinding(confirmed.files, confirmed.manifestHub);
@@ -551,7 +780,10 @@ export function runLedgerUpgradeCli(argv: readonly string[], io: UpgradeCliIO,
     }
     return 0;
   } catch (error) {
-    io.err(error instanceof UnsupportedResolutions ? `${error.message}\n` : "Ledger migration request refused.\n");
+    io.err(error instanceof UnsupportedConversationMetadataError ? "Unsupported conversation metadata layout.\n" :
+      error instanceof VectorExtensionError ? "Unable to load sqlite-vec extension.\n" :
+      error instanceof UnsupportedResolutions || error instanceof UnmatchedRepoRowError || error instanceof MissingJournalError
+        ? `${error.message}\n` : "Ledger migration request refused.\n");
     return 1;
   }
 }
@@ -574,7 +806,7 @@ export function verifyLocalUpgrade(globalDb: Db, manifest: Manifest): FileImpact
       if (scopedFileIdentity(path).instance !== file.inventory.file.instance) throw new Error("Changed file");
       db = file === catalog ? globalDb : openDbReadOnly(path);
       if (!db) throw new Error("Missing file");
-      verifyBackup(file, committedUpgrade(db, file, plan.hub));
+      verifyBackup(file, committedUpgrade(db, file, plan.hub), undefined, manifest.evidence!.bundle.parts[0].content.version);
     } catch {
       impacts.push({ machine: file.machine, file: path, root: null, reason: "Upgrade proof or backup unavailable" });
     } finally { if (db && db !== globalDb) db.close(); }

@@ -9,7 +9,7 @@ import { loadMachineIdentity } from "./roam/machine";
 import { indexPresent, validateRoamLayout } from "./roam/layout";
 import { addRoamSchema, addRoamSchemaV15 } from "./roam/schema";
 import { migrateHomeV0 } from "./roam/home-v0-migration";
-import { confirmNativeReadback, resumeNativeReadback, installCheckedProof, saveBinding, assertCheckedTransaction, assertConvertibleInput, beginCheckedProof, assertStartupUpgradeSafe, installInitialUpgrade, readBinding, readUpgrade } from "./roam/upgrade-state";
+import { checkedConversationGeneration, confirmNativeReadback, resumeNativeReadback, installCheckedProof, saveBinding, assertCheckedTransaction, assertConvertibleInput, beginCheckedProof, assertStartupUpgradeSafe, installInitialUpgrade, readBinding, readUpgrade } from "./roam/upgrade-state";
 import type { CheckedFile, Sha } from "./roam/upgrade-contracts";
 import type { MachineId } from "./roam/types";
 
@@ -229,7 +229,7 @@ export function migrate(
   db: Db,
   scope: "global" | "repo" | "worktree" | "project",
   options?: { machineId: MachineId; globalRoot: string; projectKey?: string },
-  behavior?: { abortOnIndexBusy?: boolean; upgrade?: CheckedFile; installUpgrade?: (db: Db, backup: string) => void },
+  behavior?: { abortOnIndexBusy?: boolean; upgrade?: CheckedFile; installUpgrade?: (db: Db, backup: string) => void; evidenceBudget?: boolean },
 ): void {
   // "project" is a deprecated alias for "worktree"
   const actualScope = scope === "project" ? "worktree" : scope;
@@ -269,7 +269,7 @@ export function migrate(
       throw new Error("Confirmed input does not match this migration");
     }
     assertConvertibleInput(checked);
-    db.withRetry(() => db.raw.transaction(() => assertCheckedTransaction(db, checked)).immediate());
+    db.withRetry(() => db.raw.transaction(() => assertCheckedTransaction(db, checked, { evidenceBudget: behavior?.evidenceBudget })).immediate());
   } else {
     if (observed === 15) resumeNativeReadback(db, actualScope, options?.machineId);
     assertStartupUpgradeSafe(db, observed, options?.machineId, actualScope);
@@ -329,7 +329,7 @@ export function migrate(
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
       if (checked) {
         if (current !== observed || current >= SCHEMA_VERSION) throw new Error("Confirmed migration needs recovery");
-        assertCheckedTransaction(db, checked);
+        assertCheckedTransaction(db, checked, { evidenceBudget: behavior?.evidenceBudget });
         if (automatic && inspectNativeStart(db, actualScope, globalRoot).manifest !== checked.manifest) {
           throw new Error("Native selection changed before migration");
         }
@@ -384,7 +384,12 @@ export function migrate(
           if (v === 14) addRoamSchema(db, actualScope, machineId);
           if (v === 15) {
             if (actualScope === "worktree") ensureDecisionsSchema(db);
-            if (actualScope === "repo") db.exec(CONVERSATIONS_SCHEMA);
+            if (actualScope === "repo") {
+              const hasMeta = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_meta'").get();
+              const hadGeneration = hasMeta && !!db.prepare("SELECT 1 FROM conversation_meta WHERE id=1").get();
+              db.exec(CONVERSATIONS_SCHEMA);
+              if (checked && !hadGeneration) db.prepare("UPDATE conversation_meta SET generation=? WHERE id=1").run(checkedConversationGeneration(checked));
+            }
             const upgradeOptions = { from: current === 14 || hadRoamSchema ? "v14" as const : "pre14" as const,
               projectKey: options?.projectKey, ...(checked ? { upgrade: checked } : {}) };
             if (checked) beginCheckedProof(db);

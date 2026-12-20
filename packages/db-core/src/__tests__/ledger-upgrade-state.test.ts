@@ -1,7 +1,7 @@
 import nodeFs, { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openDb, openDbReadOnly, type Db } from "../db";
@@ -12,6 +12,7 @@ import { canonicalScopedJson, readScopedStoreIdentity } from "../roam/scoped-pre
 import { homeHistory } from "../roam/upgrade-history";
 import { inspectLegacyFile } from "../roam/upgrade-input";
 import { V13 } from "./fixtures/historical-schemas";
+import { createReplica } from "./roam-v14-replica";
 import { ensurePrivateStoreLink, mapWorkspace } from "../roam/repo-map";
 import type { CheckedFile, Plan, Release, RootProof, Sha, StoreAck } from "../roam/upgrade-contracts";
 import type { MachineId, StoreKey } from "../roam/types";
@@ -75,6 +76,82 @@ it("rechecks the original inventory under the migration writer lock", () => {
   expect(db.prepare("SELECT id FROM sessions ORDER BY id").pluck().all()).toEqual(["late", "old"]);
   expect(db.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
   expect(db.pragma("user_version")).toBe(13);
+});
+
+it("rechecks omitted events and locator rows inside the writer transaction", () => {
+  const f = createReplica("worktree", machine), file = f.db.raw.name;
+  f.db.prepare("INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES (?,'owner',1,'message','before')").run("a".repeat(32));
+  f.db.prepare("INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES (?,'owner',2,'child_transcript','locator')").run("b".repeat(32));
+  f.db.close();
+  const result = inspectLegacyFile(file, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 });
+  if (result.kind !== "present") throw new Error("Missing fixture");
+  const inventory = result.inventory;
+  const db = openDb(file, { fileMustExist: true });
+  onTestFinished(() => db.close());
+  const check = () => db.raw.transaction(() => upgradeState.assertInventoryTransaction(db, inventory, machine)).immediate();
+  expect(check).not.toThrow();
+  db.prepare("UPDATE run_events SET payload='after' WHERE type='message'").run();
+  expect(check).toThrow(/changed/i);
+  db.prepare("UPDATE run_events SET payload='before' WHERE type='message'").run();
+  expect(check).not.toThrow();
+  inventory.tables.run_events!.rows[0].payload = "substituted";
+  expect(check).toThrow(/changed/i);
+  expect(db.prepare("SELECT count(*) AS n FROM run_events").get()).toEqual({ n: 2 });
+});
+
+it("refuses a same-count event mutation between preflight and migration", () => {
+  const f = createReplica("worktree", machine), file = f.db.raw.name;
+  f.db.prepare("INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES (?,'owner',1,'message','before')").run("a".repeat(32));
+  f.db.close();
+  const observed = inspectLegacyFile(file, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 });
+  if (observed.kind !== "present") throw new Error("Missing fixture");
+  const digest = "a".repeat(64) as Sha;
+  const checked: CheckedFile = { globalRoot: f.root, machine, release: digest, manifest: digest, generation: digest,
+    roots: [], dispositions: [], homes: [], plan: null, inventory: observed.inventory };
+  const db = openDb(file, { fileMustExist: true });
+  onTestFinished(() => db.close());
+  let mutated = false;
+  const original = nodeFs.linkSync;
+  const spy = vi.spyOn(nodeFs, "linkSync").mockImplementation((source, destination) => {
+    original(source, destination);
+    if (!mutated && typeof destination === "string" && destination.includes(`${sep}roam${sep}backups${sep}`) && destination.endsWith(".db")) {
+      mutated = true;
+      db.prepare("UPDATE run_events SET payload='after' WHERE uuid=?").run("a".repeat(32));
+    }
+  });
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: f.root }, { upgrade: checked,
+    installUpgrade() { throw new Error("The changed source reached installation"); } })).toThrow(/confirmed rows changed/i);
+  expect(mutated).toBe(true);
+  expect(db.pragma("user_version")).toBe(14);
+  expect(db.prepare("SELECT payload FROM run_events").pluck().get()).toBe("after");
+  expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_ledger_upgrade'").get()).toBeUndefined();
+});
+
+it("never treats a projected pre-v14 event table as empty", () => {
+  const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "upgrade-old-projection-")), file = join(root, "project.db");
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const db = openDb(file);
+  try {
+    db.exec(V13.worktree);
+    db.exec("INSERT INTO run_events(session_id,ts,type,payload) VALUES ('owner',1,'message','old')");
+    db.raw.pragma("user_version = 13");
+  } finally { db.close(); }
+  const observed = inspectLegacyFile(file, "worktree", { scratchRoot: scratch, nativeProject: root });
+  if (observed.kind !== "present") throw new Error("Missing fixture");
+  const events = observed.inventory.tables.run_events!;
+  expect(events.rows).toHaveLength(1);
+  events.rows = [];
+  events.projection = { kind: "locators-v1", total: 1, allRowsSha256: "a".repeat(64), owners: [["event", "owner"]] };
+  const digest = "a".repeat(64) as Sha;
+  const checked: CheckedFile = { globalRoot: root, machine, release: digest, manifest: digest, generation: digest,
+    roots: [], dispositions: [], homes: [], plan: null, inventory: observed.inventory };
+  expect(() => upgradeState.assertConvertibleInput(checked)).toThrow(/empty native store/i);
+  events.projection.total = 0;
+  events.projection.owners = [];
+  expect(() => upgradeState.assertConvertibleInput(checked)).toThrow(/empty native store/i);
 });
 
 it("installs an empty checked proof and binding only in the migration transaction", () => {

@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { openSqliteRaw } from "@spider/db-core";
+import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import type Database from "better-sqlite3";
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import { deployEnrolled, readAdmission } from "./deploy-admission";
@@ -14,29 +15,73 @@ import { withMaintenanceLock } from "./maintenance";
 import { databaseBytes } from "./ledger-upgrade-inventory";
 import { probeLocalProcess } from "./relocate/local";
 
-export type RetireHolderPort = { inspect(sessionIds: readonly string[], dbPaths: readonly string[]): Promise<{ sessions: readonly string[]; cwds: readonly string[] }> };
-export type RetireOpenFile = { pid: number; fd: string; path: string; dev?: string; ino?: string };
-export type RetireHolderSources = { scan(): Promise<readonly RetireOpenFile[]>; birth(pid: number): Promise<string | null> };
-export function parseRetireProcessTable(output: string): number[] {
-  const result: number[] = [], seen = new Set<number>();
+export type RetireHolderPort = { inspect(sessionIds: readonly string[], dbPaths: readonly string[], candidates?: readonly string[]): Promise<{ sessions: readonly string[]; cwds: readonly string[]; trustedUids?: Readonly<Record<string, number>>; otherUids?: Readonly<Record<string, number>>; unknownPaths?: readonly string[]; sidecarAliases?: readonly string[] }> };
+export type RetireOpenFile = { pid: number; fd: string; path: string; dev?: string; ino?: string; kind?: "directory" | "unknown" };
+type RetireScan = { rows: readonly RetireOpenFile[]; trustedUids: Readonly<Record<string, number>>; otherUids: Readonly<Record<string, number>>; unknownPaths?: readonly string[]; sidecarAliases?: readonly string[] };
+type RetireProcessScan = { rows: readonly RetireOpenFile[]; processes: readonly RetireProcess[]; observed: readonly number[]; uid: number };
+export type RetireHolderSources = { scan(candidates?: readonly string[], dbPaths?: readonly string[]): Promise<readonly RetireOpenFile[] | RetireProcessScan>; birth(pid: number): Promise<string | null>; probe?(pid: number): Promise<"live" | "absent" | "unknown"> };
+export type RetireProcess = { pid: number; uid: number };
+export function parseRetireProcessTable(output: string): RetireProcess[] {
+  const result: RetireProcess[] = [], seen = new Set<number>();
   for (const line of output.split("\n")) {
     if (!line.trim()) continue;
-    const match = /^\s*(\d+)\s+([A-Za-z][A-Za-z+<>]*)\s*$/.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)(?:\s+([^\s\x00-\x1f\x7f]+))?\s*$/.exec(line);
     if (!match) throw Error("holder-output-invalid");
-    const pid = Number(match[1]);
-    if (!Number.isSafeInteger(pid) || seen.has(pid)) throw Error("holder-output-invalid");
+    const pid = Number(match[1]), uid = Number(match[2]);
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(uid) || seen.has(pid)) throw Error("holder-output-invalid");
     seen.add(pid);
-    if (pid > 0 && !match[2].startsWith("Z")) result.push(pid);
+    if (pid > 0 && !/^Z[A-Za-z+<>]*$/.test(match[3] ?? "")) result.push({ pid, uid });
   }
   if (!result.length) throw Error("holder-unavailable");
   return result;
 }
-export async function verifyRetireCoverage(expected: readonly number[], observed: readonly number[], probe: (pid: number) => Promise<"live" | "absent" | "unknown">): Promise<void> {
-  const seen = new Set(observed);
-  for (const pid of expected) {
-    if (!Number.isSafeInteger(pid) || pid <= 0) throw Error("holder-output-invalid");
-    if (!seen.has(pid) && await probe(pid) !== "absent") throw Error("holder-unavailable");
+function inspectStoreAccess(file: string, uid: number, requirePrivate: boolean): { unknown: boolean; alias: boolean } {
+  try {
+    const dir = dirname(file), base = basename(file), names = readdirSync(dir), folded = foldPath(base);
+    const sidecars = names.filter(name => {
+      const value = foldPath(name);
+      return value === `${folded}-wal` || value === `${folded}-shm` || value === `${folded}-journal` || value.startsWith(`${folded}-mj`);
+    });
+    const exactNames = [`${base}-wal`, `${base}-shm`, `${base}-journal`, ...sidecars.filter(name => foldPath(name).startsWith(`${folded}-mj`)).map(name => `${base}-mj${name.slice(name.toLowerCase().lastIndexOf("-mj") + 3)}`)];
+    let alias = false, unknown = false;
+    for (const name of new Set(exactNames)) {
+      try {
+        lstatSync(join(dir, name));
+        if (!names.includes(name)) alias = true;
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    if (requirePrivate) for (const item of [file, ...sidecars.map(name => join(dir, name))]) {
+      try {
+        const st = lstatSync(item);
+        if (!st.isFile() || st.isSymbolicLink() || st.uid !== uid || (st.mode & 0o7777) !== 0o600) unknown = true;
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    return { unknown, alias };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { unknown: false, alias: false };
+    return { unknown: true, alias: false };
   }
+}
+export async function verifyRetireCoverage(expected: readonly RetireProcess[], observed: readonly number[], probe: (pid: number) => Promise<"live" | "absent" | "unknown">, uid: number, dbPaths: readonly string[]): Promise<{ trustedUids: Record<string, number>; otherUids: Record<string, number>; unknownPaths: string[]; sidecarAliases: string[] }> {
+  const seen = new Set(observed), trustedUids: Record<string, number> = {}, otherUids: Record<string, number> = {};
+  for (const row of expected) {
+    if (!Number.isSafeInteger(row.pid) || row.pid <= 0 || !Number.isSafeInteger(row.uid) || row.uid < 0) throw Error("holder-output-invalid");
+    if (row.uid === uid) {
+      if (!seen.has(row.pid) && await probe(row.pid) !== "absent") throw Error("holder-unavailable");
+    } else {
+      const counts = row.uid < 500 ? trustedUids : otherUids;
+      counts[row.uid] = (counts[row.uid] ?? 0) + 1;
+    }
+  }
+  const requirePrivate = Object.keys(otherUids).some(value => Number(value) >= 501);
+  const unknownPaths: string[] = [], sidecarAliases: string[] = [];
+  for (const file of new Set(dbPaths)) {
+    if (!path(file)) throw Error("holder-path-invalid");
+    const status = inspectStoreAccess(file, uid, requirePrivate);
+    if (status.unknown) unknownPaths.push(file);
+    if (status.alias) sidecarAliases.push(file);
+  }
+  return { trustedUids, otherUids, unknownPaths, sidecarAliases };
 }
 export function parseRetireLsof(output: string): RetireOpenFile[] {
   if (!output || !/\0\n*$/.test(output)) throw Error("holder-output-invalid");
@@ -46,7 +91,17 @@ export function parseRetireLsof(output: string): RetireOpenFile[] {
     if (fd === undefined) return;
     if (pid === undefined) throw Error("holder-output-invalid");
     if (pid > 0 && (fd === "cwd" || fd === "mem" || /^[0-9]+[rwu]?$/.test(fd))) {
-      if (!type) throw Error("holder-output-invalid");
+      if (!type) {
+        if (/^[0-9]+[rwu]?$/.test(fd) && name && !dev && !ino) {
+          if (isAbsolute(name)) {
+            if (name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
+            result.push({ pid, fd, path: name, kind: "unknown" });
+          }
+          fd = type = name = dev = ino = undefined;
+          return;
+        }
+        throw Error("holder-output-invalid");
+      }
       if (fd === "cwd" || type === "REG" || type === "DIR") {
         if (!name || !isAbsolute(name) || name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
         if (fd === "cwd") {
@@ -56,8 +111,8 @@ export function parseRetireLsof(output: string): RetireOpenFile[] {
         else if (type === "REG") {
           if (!dev || !ino || !/^0x[0-9a-f]+$/i.test(dev) || !/^[0-9]+$/.test(ino)) throw Error("holder-output-invalid");
           result.push({ pid, fd, path: name, dev: String(BigInt(dev)), ino: String(BigInt(ino)) });
-        }
-      } else if (!["CHR", "BLK", "FIFO", "PIPE", "IPv4", "IPv6", "unix", "sock", "KQUEUE", "PSXSEM", "PSXSHM", "NDRV", "systm"].includes(type)) throw Error("holder-output-invalid");
+        } else if (type === "DIR") result.push({ pid, fd, path: name, kind: "directory" });
+      }
     }
     fd = type = name = dev = ino = undefined;
   };
@@ -77,7 +132,7 @@ export function parseRetireLsof(output: string): RetireOpenFile[] {
       if (fd === undefined || type !== undefined || field.length === 1) throw Error("holder-output-invalid");
       type = field.slice(1);
     } else if (field.startsWith("n")) {
-      if (fd === undefined || name !== undefined || field.length === 1) throw Error("holder-output-invalid");
+      if (fd === undefined || name !== undefined) throw Error("holder-output-invalid");
       name = field.slice(1);
     } else if (field.startsWith("D")) {
       if (fd === undefined || dev !== undefined || field.length === 1) throw Error("holder-output-invalid");
@@ -122,13 +177,28 @@ function heldFile(row: RetireOpenFile, inspectSession: boolean): { sqlite: boole
   } finally { closeSync(fd); }
 }
 export function createRetireHolderPort(sources: RetireHolderSources): RetireHolderPort {
-  return { async inspect(sessionIds, dbPaths) {
-    if (sessionIds.some(id => typeof id !== "string" || !id) || dbPaths.some(file => !path(file))) throw Error("holder-path-invalid");
-    const wanted = new Set(sessionIds), sensitive = new Set<string>(), insensitive = new Set<string>(), volumes = new Map<number, boolean>();
+  return { async inspect(sessionIds, dbPaths, candidates) {
+    try {
+    if (sessionIds.some(id => typeof id !== "string" || !id) || dbPaths.some(file => !path(file)) || candidates?.some(file => !path(file))) throw Error("holder-path-invalid");
+    const wanted = new Set(sessionIds), sensitive = new Set<string>(), insensitive = new Set<string>(), volumes = new Map<number, boolean>(), unknownPaths = new Set<string>(), sidecarAliases = new Set<string>();
+    const matchingCandidate = (value: string) => {
+      if (!candidates) return value;
+      const target = foldPath(value);
+      return candidates.filter(candidate => {
+        const base = foldPath(candidate);
+        return inside(base, target) || target.startsWith(`${base} (`) || ["-wal", "-shm", "-journal"].some(suffix => target === base + suffix) || target.startsWith(`${base}-mj`);
+      }).sort((a, b) => b.length - a.length)[0];
+    };
+    const markUnknown = (value: string) => { const candidate = matchingCandidate(value); if (candidate) unknownPaths.add(candidate); };
     for (const file of dbPaths) for (const suffix of ["", "-wal", "-shm"]) {
-      const candidate = canonicalCandidate(file + suffix), dev = lstatSync(candidate.ancestor).dev;
-      if (!volumes.has(dev)) volumes.set(dev, caseInsensitiveVolume(candidate.ancestor));
-      if (volumes.get(dev)) insensitive.add(foldPath(candidate.canonical)); else sensitive.add(candidate.canonical);
+      try {
+        const candidate = canonicalCandidate(file + suffix), dev = lstatSync(candidate.ancestor).dev;
+        if (!volumes.has(dev)) volumes.set(dev, caseInsensitiveVolume(candidate.ancestor));
+        if (volumes.get(dev)) insensitive.add(foldPath(candidate.canonical)); else sensitive.add(candidate.canonical);
+      } catch (error) {
+        if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) { markUnknown(file); continue; }
+        throw error;
+      }
     }
     const select = (rows: readonly RetireOpenFile[]) => {
       const cwd = new Map<number, string>(), matches: Array<{ pid: number; fd: string; path: string; session: string | null; database: boolean }> = [];
@@ -139,40 +209,91 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
           cwd.set(row.pid, row.path);
         }
       }
+      const candidateRelations = candidates?.flatMap(candidate => {
+        try { return [pathRelations(candidate)]; }
+        catch (error) {
+          if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) { markUnknown(candidate); return []; }
+          throw error;
+        }
+      });
+      const possiblyRelevant = (value: string) => matchingCandidate(value) !== undefined;
+      const relevant = (value: string) => {
+        try { return !candidateRelations || candidateRelations.some(candidate => candidate.contains(value)); }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code ?? "";
+          if (["EPERM", "EACCES"].includes(code)) { markUnknown(value); return false; }
+          if (["ENOENT", "ESRCH"].includes(code) && !possiblyRelevant(value)) return false;
+          throw error;
+        }
+      };
       for (const row of rows) {
-        if (!(row.fd === "mem" || /^[0-9]+[rwu]?$/.test(row.fd)) || !isAbsolute(row.path)) continue;
-        if (row.path.endsWith(" (deleted)")) throw Error("holder-unavailable");
-        if (!path(row.path)) throw Error("holder-unavailable");
-        const canonical = canonicalCandidate(row.path).canonical, evidence = heldFile(row, wanted.size > 0);
-        const database = evidence.sqlite || sensitive.has(canonical) || insensitive.has(foldPath(canonical)) || /-(?:wal|shm|journal)$/i.test(canonical) || /\/project\.db$/i.test(canonical);
-        const session = evidence.session;
-        if (database || session && wanted.has(session)) matches.push({ ...row, session: session && wanted.has(session) ? session : null, database });
+        if (row.kind === "unknown") { markUnknown(row.path); continue; }
+        if (row.kind === "directory" || !(row.fd === "mem" || /^[0-9]+[rwu]?$/.test(row.fd)) || !isAbsolute(row.path)) continue;
+        if (!wanted.size && !possiblyRelevant(row.path)) continue;
+        try {
+          if (row.path.endsWith(" (deleted)") || !path(row.path)) throw Error("holder-unavailable");
+          const canonical = canonicalCandidate(row.path).canonical;
+          const named = sensitive.has(canonical) || insensitive.has(foldPath(canonical));
+          const evidence = heldFile(row, wanted.size > 0), session = evidence.session;
+          if (named || session && wanted.has(session)) matches.push({ ...row, session: session && wanted.has(session) ? session : null, database: named });
+        } catch (error) {
+          if (!possiblyRelevant(row.path)) continue;
+          if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) { markUnknown(row.path); continue; }
+          throw error;
+        }
       }
       const observations = matches.map(row => {
-        const working = row.database ? cwd.get(row.pid) : undefined;
-        if (row.database && !working) throw Error("holder-unavailable");
-        return { ...row, cwd: working ? realpathSync(working) : null };
-      }).sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b)));
-      return observations;
+        if (row.database && !cwd.has(row.pid)) throw Error("holder-unavailable");
+        return { ...row, cwd: null as string | null };
+      });
+      for (const [pid, working] of cwd) if (relevant(working)) {
+        try { observations.push({ pid, fd: "cwd", path: working, session: null, database: false, cwd: realpathSync(working) }); }
+        catch (error) {
+          if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) { markUnknown(working); continue; }
+          throw error;
+        }
+      }
+      return observations.sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b)));
     };
-    const first = select(await sources.scan()), births = new Map<number, string>();
+    const normalize = async (scan: readonly RetireOpenFile[] | RetireProcessScan): Promise<RetireScan> => {
+      if (Array.isArray(scan)) return { rows: scan, trustedUids: {}, otherUids: {} };
+      if (!sources.probe) throw Error("holder-unavailable");
+      const processScan = scan as RetireProcessScan;
+      const coverage = await verifyRetireCoverage(processScan.processes, processScan.observed, sources.probe, processScan.uid, dbPaths);
+      return { rows: processScan.rows, ...coverage };
+    };
+    const firstRaw = await sources.scan(candidates, dbPaths), firstScan = await normalize(firstRaw);
+    for (const item of firstScan.unknownPaths ?? []) markUnknown(item);
+    for (const item of firstScan.sidecarAliases ?? []) sidecarAliases.add(item);
+    const first = select(firstScan.rows), births = new Map<number, string>();
     for (const row of first) if (!births.has(row.pid)) {
       const birth = await sources.birth(row.pid);
       if (!birth) throw Error("holder-unavailable");
       births.set(row.pid, birth);
     }
-    const last = select(await sources.scan());
-    if (canonicalJson(first) !== canonicalJson(last)) throw Error("holder-drift");
+    const lastRaw = await sources.scan(candidates, dbPaths), lastScan = await normalize(lastRaw);
+    for (const item of lastScan.unknownPaths ?? []) markUnknown(item);
+    for (const item of lastScan.sidecarAliases ?? []) sidecarAliases.add(item);
+    const last = select(lastScan.rows);
+    if (Array.isArray(firstRaw) !== Array.isArray(lastRaw) || canonicalJson(first) !== canonicalJson(last) || canonicalJson(firstScan.trustedUids) !== canonicalJson(lastScan.trustedUids) || canonicalJson(firstScan.otherUids) !== canonicalJson(lastScan.otherUids)) throw Error("holder-drift");
     for (const [pid, birth] of births) if (await sources.birth(pid) !== birth) throw Error("holder-drift");
-    return { sessions: [...new Set(first.flatMap(row => row.session ? [row.session] : []))].sort(),
+    const result = { sessions: [...new Set(first.flatMap(row => row.session ? [row.session] : []))].sort(),
       cwds: [...new Set(first.flatMap(row => row.cwd ? [row.cwd] : []))].sort() };
+    return { ...result, ...(!Array.isArray(lastRaw) ? { trustedUids: lastScan.trustedUids, otherUids: lastScan.otherUids } : {}),
+      ...(unknownPaths.size ? { unknownPaths: [...unknownPaths].sort() } : {}), ...(sidecarAliases.size ? { sidecarAliases: [...sidecarAliases].sort() } : {}) };
+    } catch (error) {
+      if (error instanceof Error && /^holder-[a-z-]+$/.test(error.message)) throw error;
+      if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw Error("holder-unknown");
+      throw Error("holder-unavailable");
+    }
   } };
 }
 const executeHolder = promisify(execFile);
 const localRetireHolders = createRetireHolderPort({
-  async scan() {
-    if (process.platform !== "darwin") throw Error("holder-unavailable");
-    const options = { encoding: "utf8" as const, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } };
+  async scan(_candidates, _dbPaths) {
+    if (process.platform !== "darwin" || process.getuid === undefined) throw Error("holder-unavailable");
+    const uid = process.getuid();
+    const options = { encoding: "utf8" as const, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/dev/null" } };
     let help: string;
     try { const result = await executeHolder("/usr/sbin/lsof", ["-h"], options); help = result.stdout + result.stderr; }
     catch (error) {
@@ -181,27 +302,29 @@ const localRetireHolders = createRetireHolderPort({
       help = (failure.stdout ?? "") + (failure.stderr ?? "");
     }
     if (!help.includes("Anyone can list all files")) throw Error("holder-unavailable");
-    const processList = await executeHolder("/bin/ps", ["-axo", "pid=,stat="], options);
+    const processList = await executeHolder("/bin/ps", ["-axo", "pid=,uid=,stat="], options);
     if (processList.stderr.trim()) throw Error("holder-unavailable");
     const expected = parseRetireProcessTable(processList.stdout);
+    // Builds without device-cache support omit -D from their help output.
     const cacheArgs = /(?:^|\s)-D(?:\s|,|$)/m.test(help) ? ["-Di"] : [];
-    const { stdout, stderr } = await executeHolder("/usr/sbin/lsof", [...cacheArgs, "-nP", "-F0pftnDi"], options);
+    const { stdout, stderr } = await executeHolder("/usr/sbin/lsof", [...cacheArgs, "-nP", "-u", String(uid), "-F0pftnDi"], options);
     if (stderr.trim()) throw Error("holder-unavailable");
     const rows = parseRetireLsof(stdout);
     const observed = stdout.split("\0").map(field => field.replace(/^\n+/, "")).filter(field => /^p[1-9][0-9]*$/.test(field)).map(field => Number(field.slice(1)));
-    await verifyRetireCoverage(expected, observed, async pid => (await probeLocalProcess(pid)).kind);
-    return rows;
+    return { rows, processes: expected, observed, uid };
   },
+  async probe(pid) { return (await probeLocalProcess(pid)).kind; },
   async birth(pid) { const state = await probeLocalProcess(pid); return state.kind === "live" && state.startIdentity ? state.startIdentity : null; },
 });
 export type RetireOptions = { root: string; expectFile: string; protectFile: string; confirm?: string; holders?: RetireHolderPort };
 type ProjectEntry = { kind: "absent-registration" | "stub-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; evidenceDigest?: string } |
   { kind: "legacy-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; fileSha256: string; userVersion: number };
-type BindingEntry = { kind: "stale-binding"; sessionId: string; worktreeRoot: string; rowDigest: string };
+type BindingEntry = { kind: "stale-binding" | "orphan-binding"; sessionId: string; worktreeRoot: string; rowDigest: string };
 export type RetireEntry = ProjectEntry | BindingEntry;
 type Row = Record<string, unknown>;
 type SavedRow = { id: number; row: Row };
 type Table = { columns: string[]; rows: SavedRow[] } | null;
+const isBinding = (e: RetireEntry): e is BindingEntry => e.kind === "stale-binding" || e.kind === "orphan-binding";
 type CatalogSource = { path: string; dev: string; ino: string; size: number; sha256: string };
 type Plan = { version: 1; source: CatalogSource; schema: string; entries: readonly RetireEntry[]; protection: { file: string; sha256: string; paths: string[] };
   observations: unknown[]; catalog: Record<string, string>; removed: Record<string, SavedRow[]> };
@@ -238,7 +361,7 @@ function expected(file: string): RetireEntry[] {
     const fields = Object.keys(item).sort().join(",");
     const e = item as RetireEntry;
     if (typeof e.rowDigest !== "string" || !/^[a-f0-9]{64}$/.test(e.rowDigest)) throw Error("expect-invalid");
-    if (e.kind === "stale-binding") {
+    if (isBinding(e)) {
       if (fields !== "kind,rowDigest,sessionId,worktreeRoot" || typeof e.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(e.sessionId) || !path(e.worktreeRoot)) throw Error("expect-invalid");
     } else {
       if (e.kind === "legacy-store") {
@@ -250,7 +373,7 @@ function expected(file: string): RetireEntry[] {
     }
     return e;
   });
-  const projects = entries.filter((e): e is ProjectEntry => e.kind !== "stale-binding"), bindings = entries.filter((e): e is BindingEntry => e.kind === "stale-binding");
+  const projects = entries.filter((e): e is ProjectEntry => !isBinding(e)), bindings = entries.filter(isBinding);
   if (new Set(projects.map(e => e.projectKey)).size !== projects.length || new Set(projects.map(e => e.dbPath)).size !== projects.length || new Set(bindings.map(e => e.sessionId)).size !== bindings.length) throw Error("expect-duplicate");
   return entries;
 }
@@ -287,7 +410,7 @@ function caseInsensitiveVolume(ancestor: string): boolean {
   }
 }
 const foldPath = (value: string) => value.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
-const entryPaths = (e: RetireEntry): string[] => e.kind === "stale-binding" ? [e.worktreeRoot] : [e.projectKey, e.realPath, e.dbPath];
+const entryPaths = (e: RetireEntry): string[] => isBinding(e) ? [e.worktreeRoot] : [e.projectKey, e.realPath, e.dbPath];
 function pathRelations(base: string): { contains(value: unknown): boolean; equal(value: unknown): boolean; overlaps(value: unknown): boolean } {
   const candidate = canonicalCandidate(base), insensitive = caseInsensitiveVolume(candidate.ancestor);
   const left = insensitive ? foldPath(candidate.canonical) : candidate.canonical;
@@ -483,7 +606,14 @@ function catalogSnapshot(file: string): { source: CatalogSource; bytes: Buffer; 
 }
 async function plan(root: string, source: CatalogSource, entries: RetireEntry[], protect: Plan["protection"], db: Database.Database, holders: RetireHolderPort): Promise<Plan> {
   const catalog = capture(db), get = (name: string) => catalog[name]?.rows ?? [];
-  const projectEntries = entries.filter((e): e is ProjectEntry => e.kind !== "stale-binding"), bindingEntries = entries.filter((e): e is BindingEntry => e.kind === "stale-binding");
+  entries = entries.map(e => {
+    if (!isBinding(e)) return e;
+    const relation = pathRelations(e.worktreeRoot);
+    const registered = get("projects").some(r => relation.overlaps(r.row.project_key) || relation.overlaps(r.row.real_path));
+    if (e.kind === "orphan-binding" && registered) throw Error("binding-kind-mismatch");
+    return { ...e, kind: registered ? "stale-binding" : "orphan-binding" };
+  });
+  const projectEntries = entries.filter((e): e is ProjectEntry => !isBinding(e)), bindingEntries = entries.filter(isBinding);
   const paths = new Set(projectEntries.flatMap(entryPaths));
   const projectPaths = new Set(projectEntries.flatMap(e => [e.projectKey, e.realPath]));
   const selected = (value: unknown) => typeof value === "string" && paths.has(value);
@@ -497,21 +627,30 @@ async function plan(root: string, source: CatalogSource, entries: RetireEntry[],
   });
   const dbPaths = get("projects").map(r => r.row.db_path);
   if (dbPaths.some(value => !path(value))) throw Error("catalog-path-invalid");
-  const live = await holders.inspect(bindingEntries.map(e => e.sessionId), dbPaths as string[]);
-  if (!live || !Array.isArray(live.sessions) || !Array.isArray(live.cwds) || live.sessions.some(s => typeof s !== "string") || live.cwds.some(c => !path(c))) throw Error("holder-unavailable");
+  const live = await holders.inspect(bindingEntries.map(e => e.sessionId), projectEntries.map(e => e.dbPath), entries.flatMap(entryPaths));
+  if (!live || !Array.isArray(live.sessions) || !Array.isArray(live.cwds) || live.sessions.some(s => typeof s !== "string") || live.cwds.some(c => !path(c)) ||
+      [live.trustedUids, live.otherUids].some(counts => counts && Object.entries(counts).some(([id, count]) => !/^(?:0|[1-9][0-9]*)$/.test(id) || !Number.isSafeInteger(count) || count <= 0)) ||
+      live.unknownPaths && (!Array.isArray(live.unknownPaths) || live.unknownPaths.some(item => !entries.flatMap(entryPaths).includes(item))) ||
+      live.sidecarAliases && (!Array.isArray(live.sidecarAliases) || live.sidecarAliases.some(item => !projectEntries.some(e => e.dbPath === item)))) throw Error("holder-unavailable");
+  if (live.sidecarAliases?.length) throw Error("sidecar-alias");
+  if (live.unknownPaths?.length) throw Error("holder-unknown");
   const guarded = entries.flatMap(entryPaths).map(pathRelations);
-  if (live.cwds.some(cwd => guarded.some(candidate => candidate.overlaps(cwd)))) throw Error("live-cwd-protected");
+  if (live.cwds.some(cwd => guarded.some(candidate => candidate.contains(cwd)))) throw Error("live-cwd-protected");
+  const locked = await Promise.all(bindingEntries.map(async e => {
+    try { return await inspectIdLock(join(root, "herdr"), e.sessionId); }
+    catch { throw Error("holder-unknown"); }
+  }));
   if (get("projects").some(r => !projects.includes(r) && (selected(r.row.project_key) || selected(r.row.real_path) || selected(r.row.db_path)))) throw Error("shared-registration");
   if (get("session_bindings").some(r => !path(r.row.worktree_root))) throw Error("binding-invalid");
   if (get("run_routes").some(r => !path(r.row.db_path))) throw Error("route-invalid");
-  const bindings = bindingEntries.map(e => {
+  const bindings = bindingEntries.map((e, index) => {
     const matches = get("session_bindings").filter(r => r.row.session_id === e.sessionId);
     if (matches.length !== 1 || matches[0].row.worktree_root !== e.worktreeRoot || digest(matches[0].row) !== e.rowDigest) throw Error("catalog-drift");
     const rootRelation = pathRelations(e.worktreeRoot);
     const registered = get("projects").filter(r => rootRelation.overlaps(r.row.project_key) || rootRelation.overlaps(r.row.real_path));
     if (registered.some(r => !projects.includes(r) || projectEntries[projects.indexOf(r)].kind !== "absent-registration")) throw Error("binding-retained-project");
     if ([...get("roam_folder_associations"), ...get("roam_workspace_maps"), ...get("roam_repo_maps")].some(r => rootRelation.overlaps(r.row.path) && !projectPaths.has(String(r.row.path)))) throw Error("binding-retained-map");
-    if (live.sessions.includes(e.sessionId) || get("session_homes").some(r => r.row.session_id === e.sessionId) ||
+    if (locked[index] || live.sessions.includes(e.sessionId) || get("session_homes").some(r => r.row.session_id === e.sessionId) ||
         get("roam_locations").some(r => r.row.session_id === e.sessionId) || get("roam_home_actions").some(r => r.row.session_id === e.sessionId) ||
         get("run_routes").some(r => r.row.session_id === e.sessionId)) throw Error("binding-live");
     return matches[0];
@@ -686,8 +825,9 @@ async function plan(root: string, source: CatalogSource, entries: RetireEntry[],
       : e.kind === "legacy-store" ? { entry: e, repo: repoEvidence, legacy: legacies.get(e) }
       : { entry: e, repo: repoEvidence, stub: stubs.get(e) };
   });
+  if (live.trustedUids || live.otherUids) observations.push({ holders: { trustedUids: live.trustedUids ?? {}, otherUids: live.otherUids ?? {} } });
   for (const binding of bindingEntries) observations.push({ entry: binding, root: absenceEvidence(binding.worktreeRoot),
-    liveness: { catalog: ["session_homes", "roam_locations", "roam_home_actions", "run_routes", "roam_cursors"], transcript: "no-open-holder" } });
+    liveness: { catalog: ["session_homes", "roam_locations", "roam_home_actions", "run_routes", "roam_cursors"], idLock: "absent", transcript: "no-open-holder" } });
   const removed = { projects, session_bindings: bindings, roam_store_links: links, roam_folder_associations: folders, roam_workspace_maps: workspaces, roam_repo_maps: repos, roam_cursors: redirects };
   const schemaRows = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Row[];
   const targets = new Set(Object.entries(removed).filter(([, rows]) => rows.length).map(([name]) => name));
@@ -793,7 +933,7 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
   const entries = expected(options.expectFile), protect = protection(options.protectFile, entries), file = join(options.root, "spider.db");
   if (options.confirm === undefined) {
     const snapshot = catalogSnapshot(file), db = memoryDb(snapshot.bytes);
-    try { const p = await plan(options.root, snapshot.source, entries, protect, db, options.holders ?? localRetireHolders); return { entries, plan: p, digest: digest(p) }; }
+    try { const p = await plan(options.root, snapshot.source, entries, protect, db, options.holders ?? localRetireHolders); return { entries: p.entries, plan: p, digest: digest(p) }; }
     finally { db.close(); }
   }
   if (!/^[a-f0-9]{64}$/.test(options.confirm)) throw Error("confirm-invalid");
@@ -827,7 +967,7 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       preparedPlan = p; preparedDigest = currentDigest;
       const auditFile = audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; });
       db.exec("COMMIT"); transaction = false;
-      return { entries: currentEntries, plan: p, digest: currentDigest, audit: auditFile };
+      return { entries: p.entries, plan: p, digest: currentDigest, audit: auditFile };
     } catch (error) {
       if (transaction) {
         db.exec("ROLLBACK"); transaction = false;

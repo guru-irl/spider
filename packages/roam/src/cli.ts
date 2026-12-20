@@ -280,7 +280,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       flags.set(argv[i], argv[i + 1]);
     }
     if (!flags.has("--expect") || !flags.has("--protect") || flags.has("--confirm") === flags.has("--out")) { io.err(use); return 2; }
-    const emptyCounts = () => ({ entries: { "absent-registration": 0, "stub-store": 0, "legacy-store": 0, "stale-binding": 0 }, removed: {
+    const emptyCounts = () => ({ entries: { "absent-registration": 0, "stub-store": 0, "legacy-store": 0, "stale-binding": 0, "orphan-binding": 0 }, removed: {
       projects: 0, session_bindings: 0, roam_store_links: 0, roam_folder_associations: 0, roam_workspace_maps: 0, roam_repo_maps: 0, roam_cursors: 0,
     } });
     try {

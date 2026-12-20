@@ -1342,7 +1342,7 @@ it("finds a held transcript by its header regardless of its filename", async () 
   writeFileSync(transcript, `${JSON.stringify({ type: "session", id: "session" })}\n`);
   const rows = [heldRow(123, "3r", transcript), { pid: 123, fd: "cwd", path: cwd }];
   const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
-  expect(await port.inspect(["session"], [])).toEqual({ sessions: ["session"], cwds: [] });
+  expect(await port.inspect(["session"], [])).toEqual({ sessions: ["session"], cwds: [cwd] });
 });
 
 it("finds the cwd of a process holding a project database", async () => {
@@ -1382,6 +1382,15 @@ it("refuses holder inventory if the named file no longer has the open descriptor
   await expect(port.inspect([], [f.dbPath])).rejects.toThrow();
 });
 
+it("refuses holder inventory when a relevant cwd changes between scans", async () => {
+  const f = fixture("stub-store"); let scan = 0;
+  const port = createRetireHolderPort({
+    scan: async () => [{ pid: 123, fd: "cwd", path: ++scan === 1 ? f.project : f.anchor }],
+    birth: async () => "birth",
+  });
+  await expect(port.inspect([], [], [f.project])).rejects.toThrow("holder-drift");
+});
+
 it("refuses holder inventory when the process birth changes during the scan", async () => {
   const f = fixture("stub-store"); let calls = 0;
   const rows = [heldRow(123, "4u", f.dbPath), { pid: 123, fd: "cwd", path: f.project }];
@@ -1402,19 +1411,39 @@ it("reads the open descriptor of a synthetic database from lsof", () => {
   }
   const f = fixture("stub-store"), fd = openSync(f.dbPath, "r");
   onTestFinished(() => closeSync(fd));
-  const output = execFileSync("/usr/sbin/lsof", ["-nP", "-a", "-p", String(process.pid), "-F0pftnDi"], { encoding: "utf8", timeout: 5000, maxBuffer: 8 * 1024 * 1024 });
+  const env = { PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: f.root };
+  let help = "";
+  try { help = execFileSync("/usr/sbin/lsof", ["-h"], { encoding: "utf8", timeout: 5000, env, stdio: ["ignore", "pipe", "pipe"] }); }
+  catch (error) { const result = error as { stdout?: string; stderr?: string }; help = (result.stdout ?? "") + (result.stderr ?? ""); }
+  const cacheArgs = /(?:^|\s)-D(?:\s|,|$)/m.test(help) ? ["-Di"] : [];
+  const output = execFileSync("/usr/sbin/lsof", [...cacheArgs, "-nP", "-a", "-p", String(process.pid), "-F0pftnDi"], { encoding: "utf8", timeout: 5000, maxBuffer: 8 * 1024 * 1024, env });
   expect(parseRetireLsof(output)).toContainEqual(heldRow(process.pid, String(fd), f.dbPath));
 });
 
 it("parses the process table and excludes the kernel task and zombies", () => {
-  expect(parseRetireProcessTable("    0 Ss\n    1 Ss\n   12 Z\n   13 R+\n")).toEqual([1, 13]);
-  expect(() => parseRetireProcessTable("12 ???\n")).toThrow();
+  expect(parseRetireProcessTable("    0 0 Ss\n    1 0 Ss\n   12 501 Z\n   13 501 R+\n")).toEqual([{ pid: 1, uid: 0 }, { pid: 13, uid: 501 }]);
+  expect(parseRetireProcessTable("12 501 ???\n13 501\n")).toEqual([{ pid: 12, uid: 501 }, { pid: 13, uid: 501 }]);
+  expect(() => parseRetireProcessTable("12 not-a-uid S\n")).toThrow();
+});
+
+it("checks same-user process coverage through the holder port", async () => {
+  const f = fixture(), uid = process.getuid!(), rows = [{ pid: 123, fd: "cwd", path: f.anchor }];
+  let observed = [123];
+  const port = createRetireHolderPort({
+    scan: async () => ({ rows, processes: [{ pid: 123, uid }], observed, uid }),
+    probe: async () => "unknown",
+    birth: async () => "birth",
+  });
+  await expect(port.inspect([], [], [f.project])).resolves.toMatchObject({ sessions: [], cwds: [] });
+  observed = [];
+  await expect(port.inspect([], [], [f.project])).rejects.toThrow("holder-unavailable");
 });
 
 it("rejects a process table entry omitted by the holder scan unless it has exited", async () => {
-  await expect(verifyRetireCoverage([12, 13], [12], async () => "live")).rejects.toThrow();
-  await expect(verifyRetireCoverage([12, 13], [12], async () => "unknown")).rejects.toThrow();
-  await expect(verifyRetireCoverage([12, 13], [12], async () => "absent")).resolves.toBeUndefined();
+  const expected = [{ pid: 12, uid: 501 }, { pid: 13, uid: 501 }];
+  await expect(verifyRetireCoverage(expected, [12], async () => "live", 501, [])).rejects.toThrow();
+  await expect(verifyRetireCoverage(expected, [12], async () => "unknown", 501, [])).rejects.toThrow();
+  await expect(verifyRetireCoverage(expected, [12], async () => "absent", 501, [])).resolves.toEqual({ trustedUids: {}, otherUids: {}, unknownPaths: [], sidecarAliases: [] });
 });
 
 it.each(["p12\0\n", "p12\0f3\0tREG\0D0x1\0i2\0n/project/file\0\n", "p12\0f3u\0tREG\0n/project/file\0\n", "p12\0f3u\0tREG\0\n", "p12\0f3u\0tREG\0n/project/some\\\\040file\0\n", "p12\0f3u\0tunknown\0nunknown\0\n", "p12\0fNOFD\0\n"])("refuses an incomplete or escaped holder record", output => {
@@ -1541,9 +1570,34 @@ it("refuses a session route even when it points outside the retired project", as
 it("holds a binding while its session ID lock exists without an open transcript", async () => {
   const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
   writeFileSync(f.expectFile, canonicalJson([f.entry, bindingEntry(f)]), { mode: 0o600 });
-  const lock = await claimIdLock(join(f.root, "herdr"), "session", { pid: process.pid, startIdentity: "test-start" }, async () => ({ kind: "live", startIdentity: "test-start" }), { bootId: async () => "test-boot" });
-  onTestFinished(async () => { await lock.release(); });
+  let lock: Awaited<ReturnType<typeof claimIdLock>> | undefined;
+  onTestFinished(async () => { await lock?.release(); });
+  lock = await claimIdLock(join(f.root, "herdr"), "session", { pid: process.pid, startIdentity: "test-start" }, async () => ({ kind: "live", startIdentity: "test-start" }), { bootId: async () => "test-boot" });
   await expect(retireStores(f)).rejects.toThrow("binding-live");
+  expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
+});
+
+it("accepts an explicit orphan binding only when no project is registered", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  const binding = { ...bindingEntry(f), kind: "orphan-binding" };
+  writeFileSync(f.expectFile, canonicalJson([binding]), { mode: 0o600 });
+  await expect(retireStores(f)).rejects.toThrow("binding-kind-mismatch");
+  f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  const preview = await retireStores(f);
+  expect(preview.entries).toMatchObject([{ kind: "orphan-binding" }]);
+  await setAdmission(f.root, run, "closed");
+  await retireStores({ ...f, confirm: preview.digest });
+  expect(f.rows("SELECT * FROM session_bindings")).toEqual([]);
+});
+
+it("rechecks the session ID lock inside the confirmation transaction", async () => {
+  const f = fixture(); f.edit("INSERT INTO session_bindings VALUES (?,?,1)", "session", f.project);
+  writeFileSync(f.expectFile, canonicalJson([f.entry, bindingEntry(f)]), { mode: 0o600 });
+  let lock: Awaited<ReturnType<typeof claimIdLock>> | undefined;
+  onTestFinished(async () => { await lock?.release(); });
+  const preview = await retireStores(f); await setAdmission(f.root, run, "closed");
+  lock = await claimIdLock(join(f.root, "herdr"), "session", { pid: process.pid, startIdentity: "test-start" }, async () => ({ kind: "live", startIdentity: "test-start" }), { bootId: async () => "test-boot" });
+  await expect(retireStores({ ...f, confirm: preview.digest })).rejects.toThrow("binding-live");
   expect(f.rows("SELECT * FROM session_bindings")).toHaveLength(1);
 });
 
@@ -1567,25 +1621,61 @@ it("allows an ancestor cwd and protects a cwd of a process with no database open
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow("live-cwd-protected");
 });
 
-it("ignores irrelevant lsof types and nameless pipes", () => {
-  const output = "p12\0fcwd\0tDIR\0n/project\0\nf3u\0tNPOLICY\0\nf4\0tNEXUS\0\nf5\0tCHAN\0\nf6\0tPIPE\0n\0\nf7\0tREG\0D0x7b\0i456\0n/project/db\0\n";
-  expect(parseRetireLsof(output)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "7", path: "/project/db", dev: "123", ino: "456" }]);
+it("keeps typeless pathname descriptors as unknown and ignores non-file records", () => {
+  const prefix = "p12\0fcwd\0tDIR\0n/project\0\n";
+  expect(parseRetireLsof(`${prefix}f8u\0nprotocol unavailable\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }]);
+  expect(parseRetireLsof(`${prefix}f8u\0n/project/unknown\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "8u", path: "/project/unknown", kind: "unknown" }]);
+  expect(() => parseRetireLsof(`${prefix}f8u\0D0x7b\0i456\0nprotocol unavailable\0\n`)).toThrow("holder-output-invalid");
 });
 
-it("requires same-user coverage and skips foreign users only for private paths", async () => {
+it("reports a typeless descriptor only for its relevant candidate", async () => {
+  const f = fixture("stub-store");
+  const rows = [{ pid: 123, fd: "cwd", path: f.anchor }, { pid: 123, fd: "3u", path: f.dbPath, kind: "unknown" as const }, { pid: 123, fd: "4u", path: join(f.root, "other"), kind: "unknown" as const }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  await expect(port.inspect([], [f.dbPath], [f.project, f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+});
+
+it("ignores irrelevant lsof types and nameless pipes", () => {
+  const output = "p12\0fcwd\0tDIR\0n/project\0\nf3u\0tNPOLICY\0\nf4\0tNEXUS\0\nf5\0tCHAN\0\nf6\0tPIPE\0n\0\nf7\0tREG\0D0x7b\0i456\0n/project/db\0\nf8r\0tDIR\0n/project/dir\0\n";
+  expect(parseRetireLsof(output)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "7", path: "/project/db", dev: "123", ino: "456" }, { pid: 12, fd: "8r", path: "/project/dir", kind: "directory" }]);
+});
+
+it("requires same-user coverage and applies modes only for another human UID", async () => {
   const f = fixture("stub-store"), uid = process.getuid!(), foreign = uid === 999 ? 998 : 999;
-  chmodSync(f.project, 0o700); chmodSync(dirname(f.dbPath), 0o700); chmodSync(f.dbPath, 0o600);
-  const rows = parseRetireProcessTable(`1 0 Ss\n12 ${uid} S\n13 ${foreign} S\n`);
-  expect(rows).toEqual([{ pid: 1, uid: 0 }, { pid: 12, uid }, { pid: 13, uid: foreign }]);
-  const unknown = async () => "unknown" as const;
-  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.project, f.dbPath])).resolves.toBeUndefined();
-  await expect(verifyRetireCoverage(rows, [], unknown, uid, [f.project, f.dbPath])).rejects.toThrow("holder-unavailable");
-  chmodSync(f.dbPath, 0o640);
-  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.project, f.dbPath])).rejects.toThrow("holder-unknown");
   chmodSync(f.dbPath, 0o600); chmodSync(f.anchor, 0o770);
-  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.project, f.dbPath])).rejects.toThrow("holder-unknown");
-  chmodSync(f.anchor, 0o700); writeFileSync(`${f.dbPath}-wal`, "", { mode: 0o644 });
-  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.project, f.dbPath])).rejects.toThrow("holder-unknown");
+  const rows = [{ pid: 1, uid: 0 }, { pid: 2, uid: 499 }, { pid: 3, uid: 500 }].filter(row => row.uid !== uid);
+  rows.push({ pid: 12, uid }, { pid: 13, uid: foreign });
+  const trustedUids = Object.fromEntries(rows.filter(row => row.uid !== uid && row.uid < 500).map(row => [String(row.uid), 1]));
+  const otherUids = Object.fromEntries(rows.filter(row => row.uid !== uid && row.uid >= 500).map(row => [String(row.uid), 1]));
+  const unknown = async () => "unknown" as const;
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toEqual({ trustedUids, otherUids, unknownPaths: [], sidecarAliases: [] });
+  await expect(verifyRetireCoverage(rows, [], unknown, uid, [f.dbPath])).rejects.toThrow("holder-unavailable");
+  chmodSync(f.dbPath, 0o640);
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+  await expect(verifyRetireCoverage(rows.filter(row => row.uid !== foreign), [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
+  chmodSync(f.dbPath, 0o600); writeFileSync(`${f.dbPath}-wal`, "", { mode: 0o644 });
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+});
+
+it.each(["wal", "shm", "journal", "normalization", "master-journal"] as const)("reports a %s sidecar alias even without another human UID", async kind => {
+  const f = fixture("stub-store"), file = kind === "normalization" ? join(dirname(f.dbPath), "caf\u00e9.db") : f.dbPath;
+  if (kind === "normalization") writeFileSync(file, "main", { mode: 0o600 });
+  const suffix = kind === "master-journal" ? "-mj123" : kind === "normalization" ? "-wal" : `-${kind}`;
+  const alias = kind === "normalization" ? join(dirname(file), "cafe\u0301.db-wal") : `${file}${suffix.toUpperCase()}`;
+  writeFileSync(alias, "sidecar", { mode: 0o600 });
+  const exact = file + suffix, original = fs.lstatSync;
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) => original(name === exact ? alias : name, options as never)) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  const uid = process.getuid!();
+  await expect(verifyRetireCoverage([{ pid: 12, uid }], [12], async () => "live", uid, [file])).resolves.toMatchObject({ sidecarAliases: [file] });
+});
+
+it("refuses the plan with sidecar-alias for an aliased candidate", async () => {
+  const f = fixture("stub-store");
+  const holders = { inspect: async () => ({ sessions: [] as string[], cwds: [] as string[], sidecarAliases: [f.dbPath] }) };
+  await expect(retireStores({ ...f, holders })).rejects.toThrow("sidecar-alias");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
 });
 
 it("treats privacy denial on a candidate as holder-unknown, not a raw filesystem error", async () => {
@@ -1597,10 +1687,114 @@ it("treats privacy denial on a candidate as holder-unknown, not a raw filesystem
   }) as typeof fs.lstatSync);
   syncBuiltinESMExports();
   onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
-  await expect(port.inspect([], [f.dbPath])).rejects.toThrow("holder-unknown");
+  await expect(port.inspect([], [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+});
+
+it("holds only the relevant candidate when reading its open descriptor is denied", async () => {
+  const f = fixture("stub-store"), rows = [heldRow(123, "3r", f.dbPath), { pid: 123, fd: "cwd", path: f.anchor }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  vi.spyOn(fs, "readSync").mockImplementation(() => { throw Object.assign(new Error("privacy"), { code: "EPERM" }); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(port.inspect(["session"], [f.dbPath], [f.project, f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+});
+
+it("refuses a cwd that aliases a candidate root by case", async () => {
+  const f = fixture(); caseInsensitiveAnchor(f.anchor);
+  const holders = { inspect: async () => ({ sessions: [] as string[], cwds: [join(f.anchor, "DELETED", "child")] }) };
+  await expect(retireStores({ ...f, holders })).rejects.toThrow("live-cwd-protected");
+});
+
+it.each(["unrelated", "candidate"] as const)("scopes a privacy denial for a %s cwd", async location => {
+  const f = fixture("stub-store"), cwd = location === "candidate" ? join(f.project, "private") : join(f.root, "private");
+  mkdirSync(cwd);
+  const rows = [{ pid: 123, fd: "cwd", path: cwd }], original = fs.lstatSync;
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) => {
+    if (name === cwd) throw Object.assign(new Error("privacy"), { code: "EPERM" });
+    return original(name, options as never);
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  const result = port.inspect([], [], [f.project]);
+  if (location === "candidate") await expect(result).resolves.toMatchObject({ unknownPaths: [f.project] });
+  else await expect(result).resolves.toMatchObject({ sessions: [], cwds: [] });
+});
+
+it("ignores an unrelated open file that starts with an incomplete JSON object", async () => {
+  const f = fixture("stub-store"), other = join(f.root, "other.json");
+  writeFileSync(other, "{not a session record");
+  const rows = [heldRow(123, "3r", other), { pid: 123, fd: "cwd", path: f.anchor }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  await expect(port.inspect(["session"], [f.dbPath], [f.project, f.dbPath])).resolves.toMatchObject({ sessions: [], cwds: [] });
+});
+
+it("reports a privacy denial for a selected journal as a candidate hold", async () => {
+  const f = fixture("stub-store"), journal = `${f.dbPath}-journal`;
+  writeFileSync(journal, "journal");
+  const rows = [heldRow(123, "3r", journal), { pid: 123, fd: "cwd", path: f.anchor }], original = fs.readSync, inode = statSync(journal).ino;
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  vi.spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+    if (fs.fstatSync(args[0]).ino === inode) throw Object.assign(new Error("privacy"), { code: "EPERM" });
+    return original(...args);
+  }) as typeof fs.readSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(port.inspect([], [f.dbPath], [f.project, f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+});
+
+it("refuses the plan with holder-unknown when the candidate descriptor cannot be read", async () => {
+  const f = fixture("stub-store"), rows = [heldRow(123, "3r", f.dbPath), { pid: 123, fd: "cwd", path: f.anchor }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  const original = fs.readSync, inode = statSync(f.dbPath).ino;
+  vi.spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+    if (fs.fstatSync(args[0]).ino === inode) throw Object.assign(new Error("privacy"), { code: "EPERM" });
+    return original(...args);
+  }) as typeof fs.readSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow("holder-unknown");
+  expect(f.rows("SELECT * FROM projects")).toHaveLength(1);
+});
+
+it("does not hold a candidate for a privacy denial on an unrelated open file", async () => {
+  const f = fixture("stub-store"), other = join(f.root, "other-private"), original = fs.lstatSync;
+  writeFileSync(other, "private");
+  const rows = [heldRow(123, "3r", other), { pid: 123, fd: "cwd", path: f.anchor }];
+  const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
+  vi.spyOn(fs, "lstatSync").mockImplementation(((name: fs.PathLike, options?: unknown) => {
+    if (name === other) throw Object.assign(new Error("privacy"), { code: "EPERM" });
+    return original(name, options as never);
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await expect(port.inspect(["session"], [f.dbPath], [f.project, f.dbPath])).resolves.toMatchObject({ sessions: [], cwds: [] });
+});
+
+it("records trusted and other-user counts in the private plan", async () => {
+  const f = fixture(), rows = [{ pid: 123, fd: "cwd", path: f.anchor }];
+  const processes = [...Array.from({ length: 4 }, (_, i) => ({ pid: i + 1, uid: 0 })), ...Array.from({ length: 3 }, (_, i) => ({ pid: i + 5, uid: 200 })), ...Array.from({ length: 2 }, (_, i) => ({ pid: i + 8, uid: 999 }))];
+  const port = createRetireHolderPort({ scan: async () => ({ rows, processes, observed: [], uid: 12345 }), probe: async () => "unknown", birth: async () => "birth" });
+  const result = await retireStores({ ...f, holders: port });
+  expect(result.plan.observations).toContainEqual({ holders: { trustedUids: { "0": 4, "200": 3 }, otherUids: { "999": 2 } } });
+});
+
+it("records explicit zero UID counts in the private plan", async () => {
+  const f = fixture(), rows = [{ pid: 123, fd: "cwd", path: f.anchor }];
+  const port = createRetireHolderPort({ scan: async () => ({ rows, processes: [{ pid: 123, uid: 12345 }], observed: [123], uid: 12345 }), probe: async () => "unknown", birth: async () => "birth" });
+  const result = await retireStores({ ...f, holders: port });
+  expect(result.plan.observations).toContainEqual({ holders: { trustedUids: {}, otherUids: {} } });
 });
 
 it.skipIf(process.platform !== "darwin")("runs the real holder adapter for an unrelated synthetic candidate", async () => {
+  const previousRoot = process.env.SPIDER_GLOBAL_ROOT!, previousTmp = process.env.TMPDIR;
+  const testTmp = mkdtempSync(join(previousRoot, "real-holder-"));
+  onTestFinished(() => {
+    process.env.SPIDER_GLOBAL_ROOT = previousRoot;
+    if (previousTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previousTmp;
+    rmSync(testTmp, { recursive: true, force: true });
+  });
+  process.env.SPIDER_GLOBAL_ROOT = testTmp; process.env.TMPDIR = testTmp;
   const f = fixture();
   const result = await retireStores({ root: f.root, expectFile: f.expectFile, protectFile: f.protectFile });
   expect(result.entries.length).toBe(1);

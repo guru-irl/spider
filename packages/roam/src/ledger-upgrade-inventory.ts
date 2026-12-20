@@ -1,6 +1,6 @@
 import { isBoxParticipant, pendingMoveHolds, readDepartures } from "./ledger-upgrade-moves";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
@@ -703,7 +703,7 @@ class TranscriptFormatError extends Error {}
 
 function header(path: string, expected: boolean): Header | TranscriptDefect | null {
   let fd: number | undefined, identified = false;
-  let before: ReturnType<typeof fstatSync> | undefined;
+  let before: Stats | undefined;
   try {
     assertDirectory(dirname(path));
     before = lstatSync(path);

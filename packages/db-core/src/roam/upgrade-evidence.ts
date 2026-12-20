@@ -528,6 +528,9 @@ function roamingRoot(files: CheckedFile[], facts: ReplayedCut, pins: Pin[], proj
         if (!match || !homeRepoRows.has(canonicalScopedJson([origin.inventory.storeKey, source.id, source.digest]))) {
           throw new UnmatchedRepoRowError();
         }
+        const homeRepo = unique(files.filter(file => file.machine === home.machine && file.inventory.scope === "repo" &&
+          file.inventory.storeKey === origin.inventory.storeKey), "home repo");
+        if (rowSets.get(origin.inventory.file.instance) !== rowSets.get(homeRepo.inventory.file.instance)) throw new UnmatchedRepoRowError();
         peerRepoSources.push(source);
       } else if (!match) throw new Error("Unexplained worker or repo contribution");
       origin.dispositions = [...origin.dispositions, disposition(source, home === holder ? "convert" : "replica")];

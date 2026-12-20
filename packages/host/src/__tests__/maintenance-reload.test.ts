@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -205,6 +207,118 @@ it("withdraws a previously announced box target as soon as pause is observed", a
   expect(f.activation.pendingBoxUpdate()).toBeUndefined();
   await endPause(f.root, run);
   expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+});
+
+it("rejects a queued token if a pause cycle happens unseen", async () => {
+  const f = fixture();
+  await f.emit("session_start", { reason: "startup" });
+  f.install(updated); await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.sent).toHaveLength(1);
+  await beginPause(f.root, run);
+  await endPause(f.root, run);
+  await f.queued(0);
+  expect(f.reload).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.sent).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.sent).toHaveLength(2);
+  await f.queued(1);
+  expect(f.reload).toHaveBeenCalledOnce();
+});
+
+it("does not queue while pause publication is between generation and marker", async () => {
+  const f = fixture(), entered = deferred(), finish = deferred();
+  await f.emit("session_start", { reason: "startup" });
+  f.install(updated); await vi.advanceTimersByTimeAsync(30_000);
+  const rename = fsPromises.rename;
+  vi.spyOn(fsPromises, "rename").mockImplementation(async (source, target) => {
+    if (target === join(f.root, "roam", "maintenance.json")) { entered.release(); await finish.promise; }
+    return rename(source, target);
+  });
+  syncBuiltinESMExports();
+  const pause = beginPause(f.root, run);
+  onTestFinished(async () => { finish.release(); await pause.catch(() => {}); });
+  await entered.promise;
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.sent).toHaveLength(0);
+  finish.release(); await pause; await endPause(f.root, run);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.sent).toHaveLength(0);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.sent).toHaveLength(1);
+});
+
+it("holds manual and queued reloads when the generation is unreadable", async () => {
+  const f = fixture();
+  await f.emit("session_start", { reason: "startup" });
+  f.install(updated); await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.sent).toHaveLength(1);
+  publishFile(join(f.root, "roam", "maintenance-generation.json"), "not json");
+  await f.command(); await f.queued(0);
+  expect(f.reload).not.toHaveBeenCalled();
+  expect(f.notify).not.toHaveBeenCalled();
+});
+
+it("does not announce adoption while generation state is unreadable", async () => {
+  const f = fixture();
+  await f.emit("session_start", { reason: "startup" });
+  const shared = (globalThis as Record<symbol, any>)[Symbol.for("spider.auto-reload.v1")];
+  shared.notice = { key: `${initial.sha}@${initial.builtAt} v${initial.version}`, identity: initial };
+  publishFile(join(f.root, "roam", "maintenance-generation.json"), "not json");
+  await f.emit("session_start", { reason: "reload" });
+  expect(f.notify).not.toHaveBeenCalled();
+});
+
+it("reobserves after an unseen pause even if the old queued command never arrives", async () => {
+  const f = fixture();
+  await f.emit("session_start", { reason: "startup" });
+  f.install(updated); await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.sent).toHaveLength(1);
+  await beginPause(f.root, run); await endPause(f.root, run);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.sent).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.sent).toHaveLength(2);
+  await f.queued(0);
+  expect(f.reload).not.toHaveBeenCalled();
+  await f.queued(1);
+  expect(f.reload).toHaveBeenCalledOnce();
+});
+
+it("withdraws a cached box target after an unseen pause cycle", async () => {
+  const f = fixture(true), box = f.box!;
+  await f.emit("session_start", { reason: "startup" });
+  box.activate("b"); await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+  await beginPause(f.root, run); await endPause(f.root, run);
+  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+});
+
+it("restarts box confirmation when the generation changes during observation", async () => {
+  const f = fixture(true), box = f.box!;
+  await f.emit("session_start", { reason: "startup" });
+  box.activate("b"); await vi.advanceTimersByTimeAsync(30_000);
+  const open = fs.openSync; let changed = false;
+  vi.spyOn(fs, "openSync").mockImplementation(((path: any, ...args: any[]) => {
+    if (path === box.pointer && !changed) {
+      changed = true;
+      publishFile(join(f.root, "roam", "maintenance-generation.json"), JSON.stringify({ version: 1, generation: 1 }));
+    }
+    return (open as any)(path, ...args);
+  }) as typeof fs.openSync);
+  syncBuiltinESMExports();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(changed).toBe(true);
+  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  expect(f.notify).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(30_000);
   expect(f.activation.pendingBoxUpdate()).toBeUndefined();
   await vi.advanceTimersByTimeAsync(30_000);

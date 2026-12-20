@@ -211,16 +211,18 @@ function setupPendingCause(error: unknown): { code: string } {
 export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
   if (options?.ledgerUpgrade && argv[0] === "control" && argv[1] === "migrate") return runLedgerUpgradeCli(argv.slice(2), io, options.ledgerUpgrade);
   if (argv[0] === "control" && argv[1] === "migrate" && argv[2] === "collect") {
-    const use = "Use spider control migrate collect --cohort <name> --sources <file> --out <file>.\n";
-    if (argv.length !== 9) { io.err(use); return 2; }
+    const use = "Use spider control migrate collect --cohort <name> --sources <file> --out <file> [--format 1|2].\n";
+    if (argv.length !== 9 && argv.length !== 11) { io.err(use); return 2; }
     const options = new Map<string, string>();
     for (let i = 3; i < argv.length; i += 2) {
-      if (!["--cohort", "--sources", "--out"].includes(argv[i]) || options.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("--")) { io.err(use); return 2; }
+      if (!["--cohort", "--sources", "--out", "--format"].includes(argv[i]) || options.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("--")) { io.err(use); return 2; }
       options.set(argv[i], argv[i + 1]);
     }
-    if (options.size !== 3) { io.err(use); return 2; }
+    if (!["--cohort", "--sources", "--out"].every(key => options.has(key)) ||
+        options.has("--format") && !["1", "2"].includes(options.get("--format")!)) { io.err(use); return 2; }
     try {
-      const result = collectToFile(options.get("--cohort")!, options.get("--sources")!, options.get("--out")!);
+      const format = options.get("--format") === "2" ? 2 : 1;
+      const result = collectToFile(options.get("--cohort")!, options.get("--sources")!, options.get("--out")!, format);
       io.out(`Collected ${result.files} files with ${result.holds} holds. SHA256 ${result.sha256}\n`);
       return 0;
     } catch (error) {

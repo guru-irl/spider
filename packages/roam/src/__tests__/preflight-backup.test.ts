@@ -3,11 +3,12 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { runInNewContext } from "node:vm";
 import Database from "better-sqlite3";
 import { BACKUP_WORKER, backupStores, type BackupGuard } from "../preflight-backup";
 const require = createRequire(import.meta.url);
@@ -29,7 +30,8 @@ function fixture() {
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "source"), scratch = join(root, "scratch");
   mkdirSync(source, { mode: 0o700 }); mkdirSync(scratch, { mode: 0o700 });
-  return { source, scratch, file: join(source, "store.db") };
+  for (const dir of [root, source, scratch]) chmodSync(dir, 0o700);
+  return { root, source, scratch, file: join(source, "store.db") };
 }
 function snapshot(dir: string) {
   return readdirSync(dir).sort().map(name => {
@@ -58,6 +60,35 @@ D.prototype.backup = function(file, opts) { return backup.call(this, file, { ...
   } };
 }
 
+// Run the embedded worker with real SQLite and a controlled source stat, without a child process.
+function changedIdentityGuard(field: "uid" | "dev" | "ino" | null): BackupGuard {
+  return { run(request) {
+    return new Promise((resolve, reject) => {
+      let seen = 0;
+      const workerFs = { ...fs,
+        readFileSync: (path: fs.PathOrFileDescriptor, ...args: unknown[]) => path === 0
+          ? JSON.stringify(request) : Reflect.apply(fs.readFileSync, fs, [path, ...args]),
+        lstatSync: (path: fs.PathLike, ...args: unknown[]) => {
+          const stat = Reflect.apply(fs.lstatSync, fs, [path, ...args]);
+          return path === request.sources[0] && ++seen === 2 && field !== null
+            ? Object.defineProperty(Object.create(stat), field, { value: stat[field] + 1n }) : stat;
+        },
+      };
+      const workerProcess = {
+        argv: ["node", sqlite, binding], getuid: process.getuid, hrtime: process.hrtime,
+        stdout: { write: (text: string) => resolve(JSON.parse(text)) },
+        stderr: { write: () => {} },
+        set exitCode(code: number) { if (code !== 0) reject(new Error("backup child failed")); },
+        exit: () => reject(new Error("backup child exited")),
+      };
+      runInNewContext(BACKUP_WORKER, {
+        require: (id: string) => id === "node:fs" ? workerFs : id === sqlite ? Database : require(id),
+        process: workerProcess, Buffer, setTimeout, clearTimeout,
+      });
+    });
+  } };
+}
+
 it("backs up committed WAL rows, not a pending transaction, without touching the live store", async () => {
   const f = fixture();
   const child = spawn(process.execPath, ["-e", writerSource, sqlite, f.file], { stdio: ["pipe", "pipe", "pipe"], env: { HOME: f.source, PATH: "", TMPDIR: f.source } });
@@ -80,10 +111,40 @@ it("backs up an idle WAL database from a private copy without creating sidecars"
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (42)"); db.close();
   const before = snapshot(f.source);
   expect(before.map(entry => entry.name)).toEqual(["store.db"]);
+  expect([...readFileSync(f.file).subarray(18, 20)]).toEqual([2, 2]);
   const copies = await backupStores([f.file], f.scratch, guard());
   const copy = new Database(copies.get(f.file)!, { readonly: true });
   try { expect(copy.prepare("SELECT id FROM items").all()).toEqual([{ id: 42 }]); } finally { copy.close(); }
   expect(snapshot(f.source)).toEqual(before);
+});
+it.each([
+  ["group-writable source", "file", 0o660], ["other-writable source", "file", 0o602],
+  ["group-writable ancestor", "root", 0o770], ["other-writable ancestor", "root", 0o702],
+] as const)("refuses an idle WAL database with a %s", async (_label, target, mode) => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  chmodSync(f[target], mode);
+  let calls = 0;
+  await expect(backupStores([f.file], f.scratch, { async run() { calls++; return []; } })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(readdirSync(f.source)).toEqual(["store.db"]);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+it("backs up an idle WAL source with unchanged worker identity", async () => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  const before = snapshot(f.source);
+  const copies = await backupStores([f.file], f.scratch, changedIdentityGuard(null));
+  expect(copies.has(f.file)).toBe(true);
+  expect(snapshot(f.source)).toEqual(before);
+});
+it.each(["uid", "dev", "ino"] as const)("refuses an idle WAL source whose %s changes in the worker", async field => {
+  const f = fixture(), db = new Database(f.file);
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER)"); db.close();
+  const before = snapshot(f.source);
+  await expect(backupStores([f.file], f.scratch, changedIdentityGuard(field))).rejects.toThrow();
+  expect(snapshot(f.source)).toEqual(before);
+  expect(readdirSync(f.scratch)).toEqual([]);
 });
 it("does not create another sidecar if one appears before the worker opens an idle WAL store", async () => {
   const f = fixture(), db = new Database(f.file);
@@ -134,6 +195,128 @@ it.each(["SQLITE_BUSY", "ENOSPC"])("does not publish partial copies on %s", asyn
   expect(published.size).toBe(0);
   expect(readdirSync(f.scratch)).toEqual([]);
 });
+it.each([
+  ["group", "source", 0o770], ["group", "root", 0o770],
+  ["other", "source", 0o702], ["other", "root", 0o702],
+] as const)("refuses a %s-writable %s directory before launching", async (_kind, location, mode) => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  chmodSync(f[location], mode);
+  let calls = 0;
+  await expect(backupStores([f.file], f.scratch, { async run({ output }) {
+    calls++; const copy = join(output, "0.db"); copyFileSync(f.file, copy); chmodSync(copy, 0o600);
+    return [{ source: f.file, copy }];
+  } })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
+// Removing the source mode check would allow another user to alter backup inputs.
+it.each([
+  ["database", "", 0o664], ["WAL", "-wal", 0o666],
+  ["SHM", "-shm", 0o662], ["journal", "-journal", 0o666],
+] as const)("refuses a writable source %s before launching", async (_label, suffix, mode) => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  if (suffix) writeFileSync(f.file + suffix, "");
+  chmodSync(f.file + suffix, mode);
+  let calls = 0;
+  await expect(backupStores([f.file], f.scratch, { async run({ output }) {
+    calls++; const copy = join(output, "0.db"); copyFileSync(f.file, copy); chmodSync(copy, 0o600);
+    return [{ source: f.file, copy }];
+  } })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
+it.each(["", "-wal", "-shm", "-journal"])("refuses source %s made writable during backup", async suffix => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  if (suffix) writeFileSync(f.file + suffix, "", { mode: 0o600 });
+  chmodSync(f.file + suffix, 0o600);
+  await expect(backupStores([f.file], f.scratch, { async run({ output }) {
+    const copy = join(output, "0.db"); copyFileSync(f.file, copy); chmodSync(copy, 0o600);
+    chmodSync(f.file + suffix, 0o666);
+    return [{ source: f.file, copy }];
+  } })).rejects.toThrow();
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
+it("refuses a group-writable scratch ancestor before creating output", async () => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  const ancestor = join(f.root, "ancestor"), scratch = join(ancestor, "scratch");
+  mkdirSync(ancestor, { mode: 0o700 }); mkdirSync(scratch, { mode: 0o700 }); chmodSync(ancestor, 0o770);
+  let calls = 0;
+  await expect(backupStores([f.file], scratch, { async run() { calls++; return []; } })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(readdirSync(scratch)).toEqual([]);
+});
+
+it("does not write into a replacement output directory", async () => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  let replacement = "";
+  await expect(backupStores([f.file], f.scratch, { async run(request) {
+    replacement = request.output;
+    renameSync(request.output, `${request.output}-old`); mkdirSync(request.output, { mode: 0o700 });
+    return guard().run(request);
+  } })).rejects.toThrow();
+  expect(replacement).not.toBe("");
+  expect(readdirSync(replacement)).toEqual([]);
+});
+
+it.each(["dev", "ino"] as const)("refuses a mismatched output %s before the worker writes", async field => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  let entries: string[] | undefined;
+  await expect(backupStores([f.file], f.scratch, { async run(request) {
+    const outputIdentity = { ...request.outputIdentity, [field]: String(BigInt(request.outputIdentity[field]) + 1n) };
+    try { return await guard().run({ ...request, outputIdentity }); }
+    catch (error) { entries = readdirSync(request.output); throw error; }
+  } })).rejects.toThrow();
+  expect(entries).toEqual([]);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
+it("allows self-owned entries in sticky writable directories", async () => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  chmodSync(f.root, 0o1777); chmodSync(f.source, 0o1777);
+  expect((await backupStores([f.file], f.scratch, { async run({ output }) {
+    const copy = join(output, "0.db"); copyFileSync(f.file, copy); chmodSync(copy, 0o600);
+    return [{ source: f.file, copy }];
+  } })).has(f.file)).toBe(true);
+});
+
+it("refuses a foreign-owned entry in a sticky ancestor", async () => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  chmodSync(f.root, 0o1777);
+  const lstat = fs.lstatSync, uid = process.getuid!();
+  const spy = vi.spyOn(fs, "lstatSync").mockImplementation(((path: fs.PathLike, options?: { bigint?: boolean }) => {
+    const stat = Reflect.apply(lstat, fs, [path, options]);
+    return String(path) === f.source && !options?.bigint
+      ? Object.defineProperty(Object.create(stat), "uid", { value: uid === 0 ? 1 : 0 }) : stat;
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  let calls = 0;
+  await expect(backupStores([f.file], f.scratch, { async run({ output }) {
+    calls++; const copy = join(output, "0.db"); copyFileSync(f.file, copy); chmodSync(copy, 0o600);
+    return [{ source: f.file, copy }];
+  } })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
+it("refuses a source directory made writable while the guard runs", async () => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  await expect(backupStores([f.file], f.scratch, { async run({ output }) {
+    const copy = join(output, "0.db"); copyFileSync(f.file, copy); chmodSync(copy, 0o600);
+    chmodSync(f.source, 0o770); return [{ source: f.file, copy }];
+  } })).rejects.toThrow();
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
+it.each(["uid", "dev", "ino"] as const)("refuses a source whose %s changes during the worker copy", async field => {
+  const f = fixture(), db = new Database(f.file); db.exec("CREATE TABLE t(id)"); db.close();
+  await expect(backupStores([f.file], f.scratch, changedIdentityGuard(field))).rejects.toThrow("backup child failed");
+  expect(readdirSync(f.scratch)).toEqual([]);
+});
+
 it("refuses a source swapped for a link while the guard runs", async () => {
   const f = fixture();
   const db = new Database(f.file); db.close();

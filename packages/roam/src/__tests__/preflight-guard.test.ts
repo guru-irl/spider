@@ -2,7 +2,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
 import childProcess, { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -131,9 +131,15 @@ it("holds an unsupported platform and a writable alias without publishing", asyn
   const before = snapshot(f.source);
   await expect(backupStores([f.file], f.scratch, createBackupGuard("win32"))).rejects.toThrow("guard-unavailable");
   const alias = join(f.scratch, "alias"); linkSync(f.file, alias);
-  await expect(createBackupGuard(process.platform).run({ sources: [f.file], output: f.scratch, budgetMs: 1000 })).rejects.toThrow();
+  const output = lstatSync(f.scratch, { bigint: true });
+  const request = { sources: [f.file], output: f.scratch, outputIdentity: { dev: String(output.dev), ino: String(output.ino) }, budgetMs: 1000 };
+  await expect(createBackupGuard(process.platform).run(request)).rejects.toThrow();
   expect(readFileSync(f.file)).toEqual(readFileSync(alias));
   expect(snapshot(f.source)[0].sha256).toBe(before[0].sha256);
+  if (hasDarwinBarrier) {
+    unlinkSync(alias);
+    await expect(createBackupGuard(process.platform).run(request)).resolves.toEqual([{ source: f.file, copy: join(f.scratch, "0.db") }]);
+  }
 });
 
 it.skipIf(process.platform !== "darwin")("holds if the policy tool cannot start, with no fallback", async () => {

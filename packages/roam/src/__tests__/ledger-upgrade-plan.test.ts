@@ -1,22 +1,26 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import nodeFs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import nodeUrl from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
+import { CONVERSATIONS_SCHEMA } from "../../../db-core/src/schema";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
+import { verifyRepoDisposition } from "../../../db-core/src/ledger-v15-upgrade";
 import { checkHomeChain } from "@spider/db-core/roam/upgrade-history";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkedCut, evidenceDigest, originalChanges, proveMovedHistory, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
-import { openDb, writeRoamMachineRole } from "@spider/db-core";
+import { openDb, openDbReadOnly, openSqliteRaw, writeRoamMachineRole } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import type { StoreKey } from "@spider/db-core/roam/types";
 import { readAck, readBinding, readPlan, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { BOX, HUB, roamingInput, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
-import { collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
-import { readDepartures } from "../ledger-upgrade-moves";
+import { assertPreservedCutover, collectOffline, inspectBundleFile } from "../ledger-upgrade-inventory";
+import { pendingMoveHolds, readDepartures } from "../ledger-upgrade-moves";
 import { confirmedFiles } from "../ledger-upgrade-check";
-import { confirmedManifest, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
+import { confirmedManifest, prepareConfirmedBackups, releaseDigest, runLedgerUpgradeCli, upgradeLocal, verifyLocalUpgrade } from "../ledger-upgrade";
 import { checkedPlan } from "../ledger-upgrade-replay";
 import { checkDelivery as checkSyncDelivery, sealedThrough } from "../ledger-upgrade-sync";
 import type { InventoryBundle } from "../ledger-upgrade-contracts";
@@ -29,6 +33,9 @@ import { wireContextPlan } from "../relocate/context-placement";
 import { createRelocateJournal, incomingMoveAction, json, parseCheckpoint, parseContextCapture, parseContextInstall, parseContextPlan, parsePlacementV1,
   recordFinalizedArrival, recordInstalledSession, recordStartupSpawn, sessionArtifactForMove, startupCaptureDigest, steps, transcriptReadyAction } from "../relocate/journal";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { fenceReplicaForMapping } from "@spider/db-core/roam/apply";
+import { ensureStoreLinkSchema } from "@spider/db-core/roam/schema";
+import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
 
 function temporaryRelease(control: string) {
   const pkg = join(control, "package"), entries = join(pkg, "dist", "roam");
@@ -43,9 +50,10 @@ function temporaryRelease(control: string) {
   return pkg;
 }
 
-function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hold?: string, candidates = 2,
+function fixture(mode: "first" | "memory" | "compact" = "first", f = roamingInput(mode === "compact" ? "first" : mode), hold?: string, candidates = 2,
   alter?: (box: ReturnType<typeof collectOffline>, hub: ReturnType<typeof collectOffline>, third: ReturnType<typeof collectOffline>) => void, bypassJournalJsonErrors = false,
-  privateRegistration = false, skipVerdictAssertions = false) {
+  privateRegistration = false, skipVerdictAssertions = false, allowHolds = false) {
+  const format = mode === "compact" ? 2 : 1;
   const pkg = temporaryRelease(f.control);
   const cohort = "joined";
   const contents = f.sources.map(source => {
@@ -60,12 +68,14 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
     }
     // A private repo is declared without a project. Only the folder and links pair it to the worktree.
     const listed = f.departures?.some(through => through !== undefined) && source.machine !== HUB ? { ...source, repos: [],
-      additional: [{ scope: "repo" as const, path: source.repos[0].path }] } : source;
-    const content = collectOffline(listed, { cohort, scratchRoot: f.control });
+      additional: [...source.additional, ...source.repos.map(repo => ({ scope: "repo" as const, path: repo.path }))] } : source;
+    const content = collectOffline(listed, { cohort, scratchRoot: f.control, format });
     // Isolate the later replay path from the collector's own JSON check.
     if (bypassJournalJsonErrors) content.errors = content.errors.filter(error => error.code !== "journal-invalid-json");
-    expect(content.errors).toEqual([]);
-    expect(content.files.flatMap(file => file.errors)).toEqual([]);
+    if (!allowHolds) {
+      expect(content.errors).toEqual([]);
+      expect(content.files.flatMap(file => file.errors)).toEqual([]);
+    }
     if (listed !== source) {
       expect(content.files.find(file => file.scope === "repo")?.project).toBeNull();
       expect(content.catalog!.tables.projects!.rows).toHaveLength(privateRegistration ? 1 : 0);
@@ -78,7 +88,7 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key,
     parts: parts.filter(p => p.content.files.some(file => file.inventory?.storeKey === key)).map(p => p.sha256) }));
   const bundle = { version: 1, cohort, parts, writers: refs, stores: refs, holders, resolutions: [] };
-  const manifest = join(f.control, "bundle.json"), output = join(f.control, "plan.json");
+  const manifest = join(f.control, "bundle.json"), output = join(f.control, mode === "compact" ? "compact-plan.json" : "plan.json");
   writeFileSync(manifest, canonicalScopedJson(bundle), { mode: 0o600 });
   const inspection = inspectBundleFile(manifest);
   if (!skipVerdictAssertions) {
@@ -97,6 +107,768 @@ function fixture(mode: "first" | "memory" = "first", f = roamingInput(mode), hol
   const apply = (digest: string) => run("apply", "--manifest", manifest, "--plan", output, "--cohort", cohort, "--confirm", digest);
   return { f, plan, apply, run, pkg, output, manifest, local, global, parts, inspection };
 }
+
+function retiredWorktree(f: ReturnType<typeof roamingInput>, association = true) {
+  const local = f.sources[1], directory = join(local.globalRoot, "roam", "stores");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const global = openDb(join(local.globalRoot, "spider.db"), { fileMustExist: true });
+  const pairs: { source: string; target: string }[] = [];
+  try {
+    ensureStoreLinkSchema(global);
+    for (const [source, scope] of [[local.projects[0].path, "worktree"], [local.repos[0].path, "repo"]] as const) {
+      const original = openDb(source, { fileMustExist: true });
+      if (scope === "repo") original.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1");
+      const { key, stream } = original.prepare("SELECT store_key AS key,stream_id AS stream FROM roam_meta WHERE id=1").get() as { key: StoreKey; stream: string };
+      original.close();
+      const target = join(directory, `${createHash("sha256").update(key).digest("hex")}.db`);
+      copyFileSync(source, target);
+      const old = lstatSync(source, { bigint: true }), copy = lstatSync(target, { bigint: true });
+      const targetDb = openDb(target, { fileMustExist: true });
+      try { writeLocal(targetDb, "context-cutover-source", key, { source: { key, file: source, machineId: BOX, streamId: stream,
+        storage: "native", dev: String(old.dev), ino: String(old.ino) }, sha256: "a".repeat(64) }); }
+      finally { targetDb.close(); }
+      const sourceDb = openDb(source, { fileMustExist: true });
+      try { fenceReplicaForMapping(sourceDb, key, { file: target, device: String(copy.dev), inode: String(copy.ino), clearOnCancel: false }); }
+      finally { sourceDb.close(); }
+      global.prepare("INSERT INTO roam_store_links VALUES (?,?,'private',?,?,?,?)")
+        .run(key, target, BOX, stream, String(copy.dev), String(copy.ino));
+      writeLocal(global, "mapping-redirect", key, target);
+      local.additional.push({ path: target, scope });
+      pairs.push({ source, target });
+    }
+    if (association) {
+      const project = local.projects[0].project, stat = lstatSync(project, { bigint: true });
+      associateFolder(global, { path: project, dev: String(stat.dev), ino: String(stat.ino),
+        worktreeKey: WORK_KEY, repoKey: "repo:fixture-repo" });
+    }
+  } finally { global.close(); }
+  for (const pair of pairs) openDb(pair.target, { fileMustExist: true }).close();
+  return { ...pairs[0], repo: pairs[1] };
+}
+
+it("plans retired copies containing vector tables", () => {
+  const f = roamingInput("first");
+  const db = openDb(f.workFiles[1], { fileMustExist: true });
+  try {
+    db.loadVec();
+    db.prepare("INSERT INTO vectors (rowid, embedding) VALUES (?, ?)")
+      .run(1n, Buffer.from(new Float32Array(384).fill(0.5).buffer));
+  } finally { db.close(); }
+  const pair = retiredWorktree(f), before = [readFileSync(pair.source), readFileSync(pair.repo.source)];
+  const { inspection, plan } = fixture("first", f), planned = plan();
+  expect(inspection.impacts.find(item => item.file === pair.source)).toMatchObject({ status: "context" });
+  expect(inspection.impacts.find(item => item.file === pair.repo.source)).toMatchObject({ status: "context" });
+  expect(planned.code, planned.err).toBe(0);
+  for (const [index, path] of [pair.source, pair.repo.source].entries()) expect(readFileSync(path).equals(before[index])).toBe(true);
+});
+
+it("verifies retained vector history on read-only snapshots and detects changes", () => {
+  const work = legacyReplica("worktree", HUB), path = work.db.raw.name;
+  work.db.loadVec();
+  work.db.prepare("INSERT INTO vectors (rowid, embedding) VALUES (?, ?)")
+    .run(1n, Buffer.from(new Float32Array(384).fill(0.5).buffer));
+  work.db.close();
+  const backup = readFileSync(path), backupPath = join(work.root, "backup.db"), currentPath = join(work.root, "current.db");
+  const coldSnapshot = (bytes: Buffer) => { const copy = Buffer.from(bytes); copy[18] = 1; copy[19] = 1; return copy; };
+  const backupSnapshot = coldSnapshot(backup); writeFileSync(backupPath, backupSnapshot);
+  const db = openDb(path, { fileMustExist: true });
+  try { db.exec("DROP TABLE IF EXISTS todos_fts; DROP TABLE todos"); } finally { db.close(); }
+  const current = readFileSync(path), currentSnapshot = coldSnapshot(current); writeFileSync(currentPath, currentSnapshot);
+  const filesBefore = readdirSync(work.root).sort();
+  expect(() => assertPreservedCutover(backup, current, [], "generation", "worktree")).not.toThrow();
+  expect(() => assertPreservedCutover(backupPath, currentPath, [], "generation", "worktree")).not.toThrow();
+  const readonly = openSqliteRaw(currentPath, { readonly: true, fileMustExist: true });
+  try {
+    expect(() => assertPreservedCutover(backup, readonly, [], "generation", "worktree")).not.toThrow();
+    expect(readonly.readonly).toBe(true);
+  } finally { readonly.close(); }
+  expect(readdirSync(work.root).sort()).toEqual(filesBefore);
+  expect(readFileSync(backupPath).equals(backupSnapshot)).toBe(true);
+  expect(readFileSync(currentPath).equals(currentSnapshot)).toBe(true);
+  expect(readFileSync(path).equals(current)).toBe(true);
+  const changed = openDb(path, { fileMustExist: true });
+  try {
+    changed.loadVec();
+    changed.prepare("UPDATE vectors SET embedding=? WHERE rowid=?")
+      .run(Buffer.from(new Float32Array(384).fill(0.25).buffer), 1n);
+  } finally { changed.close(); }
+  expect(() => assertPreservedCutover(backup, readFileSync(path), [], "generation", "worktree"))
+    .toThrow(/retained table history changed/i);
+});
+
+it("reports a failed vector extension load as a cutover hold", () => {
+  const f = roamingInput("first"), pair = retiredWorktree(f);
+  const sqliteVec = createRequire(import.meta.url)("sqlite-vec") as { getLoadablePath(): string };
+  const spy = vi.spyOn(sqliteVec, "getLoadablePath").mockImplementation(() => { throw new Error("fixture extension failure"); });
+  onTestFinished(() => spy.mockRestore());
+  const part = collectOffline(f.sources[1], { cohort: "joined", scratchRoot: f.control });
+  for (const path of [pair.source, pair.target]) {
+    expect(part.files.find(file => file.path === path)?.errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "cutover-digest-unavailable", detail: expect.stringMatching(/extension/i) }),
+    ]));
+  }
+});
+
+it("reports a vector extension load failure during apply without writing", () => {
+  const f = roamingInput("first"), pair = retiredWorktree(f), { plan, apply } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const before = readFileSync(pair.target);
+  const sqliteVec = createRequire(import.meta.url)("sqlite-vec") as { getLoadablePath(): string };
+  const spy = vi.spyOn(sqliteVec, "getLoadablePath").mockImplementation(() => { throw new Error("fixture extension failure"); });
+  onTestFinished(() => spy.mockRestore());
+  const result = apply(planned.out);
+  expect(result.code).not.toBe(0);
+  expect(result.err).toBe("Unable to load sqlite-vec extension.");
+  expect(readFileSync(pair.target).equals(before)).toBe(true);
+  expect(existsSync(join(f.sources[1].globalRoot, "roam", "backups"))).toBe(false);
+});
+
+it.each([1, 2] as const)("rejects extra conversation metadata columns before planning a retired copy: format %s", format => {
+  const f = roamingInput("first"), repo = openDb(f.sources[1].repos[0].path, { fileMustExist: true });
+  try {
+    repo.exec(`${CONVERSATIONS_SCHEMA} DELETE FROM conversation_meta;
+      ALTER TABLE conversation_meta ADD COLUMN extra TEXT DEFAULT 'default'`);
+  } finally { repo.close(); }
+  const pair = retiredWorktree(f);
+  temporaryRelease(f.control);
+  const parts = f.sources.map(source => {
+    chmodSync(join(source.globalRoot, "roam"), 0o700);
+    if (source.repos.length) {
+      const db = openDb(source.repos[0].path, { fileMustExist: true });
+      try { db.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1"); } finally { db.close(); }
+    }
+    const content = collectOffline(source, { cohort: "joined", scratchRoot: f.control, format });
+    return { content, sha256: createHash("sha256").update(`${canonicalScopedJson(content)}\n`).digest("hex") };
+  });
+  const refs = parts.flatMap(part => part.content.files.map(file => ({ part: part.sha256, file: file.path })));
+  const holders = [WORK_KEY, "global", "repo:fixture-repo"].map(key => ({ key,
+    parts: parts.filter(part => part.content.files.some(file => file.inventory?.storeKey === key)).map(part => part.sha256) }));
+  const manifest = join(f.control, "unsupported-meta.json"), output = join(f.control, "unsupported-meta-plan.json");
+  writeFileSync(manifest, canonicalScopedJson({ version: 1, cohort: "joined", parts, writers: refs, stores: refs, holders, resolutions: [] }), { mode: 0o600 });
+  const paths = [join(f.sources[1].globalRoot, "spider.db"), pair.target, pair.repo.target];
+  const before = paths.map(path => readFileSync(path));
+  let err = "";
+  const code = runLedgerUpgradeCli(["plan", "--manifest", manifest, "--limit", "65536", "--out", output],
+    { out: () => {}, err: text => { err += text; } });
+  expect(code).not.toBe(0);
+  expect(err).toBe("Unsupported conversation metadata layout.\n");
+  expect(existsSync(output)).toBe(false);
+  expect(existsSync(join(f.sources[1].globalRoot, "roam", "backups"))).toBe(false);
+  for (const [index, path] of paths.entries()) {
+    expect(readFileSync(path).equals(before[index])).toBe(true);
+    expect(before[index].readUInt32BE(60)).toBe(14);
+  }
+});
+
+it.each(["first", "compact"] as const)("retains a proved retired copy as context while confirming and applying its active copy: %s", mode => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f);
+  const { inspection, plan, apply, manifest, output } = fixture(mode, f);
+  expect(inspection.impacts.find(item => item.file === source)).toMatchObject({ status: "context", mustStayIntact: true });
+  expect(inspection.verdicts.find(item => item.file === target)).toMatchObject({ candidate: true });
+  const before = readFileSync(source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  expect(files.some(file => file.inventory.file.path === source)).toBe(false);
+  expect(files.some(file => file.inventory.file.path === target)).toBe(true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+  const active = openDb(target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(15); } finally { active.close(); }
+  expect(apply(planned.out).code).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it("resumes a cutover after adding missing v14 session-row keys", () => {
+  const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try {
+    for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+    for (const table of ["decisions", "status_reports", "status_pull_requests"]) {
+      db.exec(`DROP INDEX IF EXISTS "idx_${table}_roam_key"; ALTER TABLE "${table}" DROP COLUMN roam_key`);
+    }
+  } finally { db.close(); }
+  const { source, target } = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === target)!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const before = readFileSync(source);
+  upgradeLocal([active], HUB);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it.each(["decisions", "status_reports", "status_pull_requests"] as const)(
+  "resumes a retired target missing the v14 %s table after the global commit", table => {
+    const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+    try {
+      for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) if (trigger.name.includes(table)) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+      db.exec(`DROP TABLE "${table}"`);
+    } finally { db.close(); }
+    const { source, target, repo } = retiredWorktree(f), before = readFileSync(source);
+    const { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    const global = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+      .find(file => file.inventory.file.path === join(f.sources[1].globalRoot, "spider.db"))!;
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB);
+    const result = apply(planned.out);
+    expect(result.code, result.err).toBe(0);
+    const active = openDb(target, { fileMustExist: true });
+    try {
+      expect(active.pragma("user_version")).toBe(15);
+      expect(active.prepare(`SELECT count(*) FROM "${table}"`).pluck().get()).toBe(0);
+    } finally { active.close(); }
+    for (const path of [global.inventory.file.path, repo.target]) {
+      const file = openDb(path, { fileMustExist: true });
+      try { expect(file.pragma("user_version")).toBe(15); } finally { file.close(); }
+    }
+    expect(apply(planned.out).code).toBe(0);
+    expect(readFileSync(source).equals(before)).toBe(true);
+  },
+);
+
+it("directly applies a retired target missing all v14 session tables", () => {
+  const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try {
+    for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+    db.exec("DROP TABLE decisions; DROP TABLE status_reports; DROP TABLE status_pull_requests");
+  } finally { db.close(); }
+  const { target, repo } = retiredWorktree(f), { plan, apply } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  for (const path of [join(f.sources[1].globalRoot, "spider.db"), target, repo.target]) {
+    const file = openDb(path, { fileMustExist: true });
+    try { expect(file.pragma("user_version")).toBe(15); } finally { file.close(); }
+  }
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it.each(["view", "key-index", "answer-index", "partial-triggers"] as const)(
+  "refuses a conflicting %s before planning a retired target with a missing table", conflict => {
+    const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+    const table = conflict === "answer-index" ? "decisions" : "status_pull_requests";
+    try {
+      if (conflict === "partial-triggers") for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) {
+        db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`); db.exec(trigger.sql);
+      }
+      for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) if (trigger.name.includes(table)) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+      db.exec(`DROP TABLE "${table}"`);
+      if (conflict === "view") db.exec("CREATE VIEW status_pull_requests AS SELECT name FROM sessions");
+      if (conflict === "key-index") db.exec("CREATE INDEX idx_status_pull_requests_roam_key ON sessions(name)");
+      if (conflict === "answer-index") db.exec("CREATE INDEX idx_decisions_session_answer_seq ON sessions(name)");
+    } finally { db.close(); }
+    retiredWorktree(f);
+    const { plan } = fixture("first", f), result = plan();
+    expect(result.code).not.toBe(0);
+    expect(existsSync(join(f.sources[1].globalRoot, "roam", "backups"))).toBe(false);
+    for (const path of [join(f.sources[1].globalRoot, "spider.db"), ...f.workFiles]) {
+      const file = openDb(path, { fileMustExist: true });
+      try { expect(file.pragma("user_version")).toBe(14); } finally { file.close(); }
+    }
+  },
+);
+
+it.each(["decisions-row", "status_reports-row", "status_pull_requests-row", "schema", "extra-index", "missing-index", "missing-tables"] as const)(
+  "refuses %s in a newly introduced session table before continuing recovery", change => {
+    const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+    try {
+      for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+      db.exec("DROP TABLE decisions; DROP TABLE status_reports; DROP TABLE status_pull_requests");
+    } finally { db.close(); }
+    const { target } = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+      .find(file => file.inventory.file.path === target)!;
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([active], HUB);
+    const current = openDb(target, { fileMustExist: true });
+    try {
+      current.exec("UPDATE roam_meta SET capture_enabled=0");
+      if (change === "decisions-row") current.exec("INSERT INTO decisions(session_id,number,title,why,question,options_json,created_at,updated_at) VALUES ('unproved',1,'x','x','x','[]',1,1)");
+      if (change === "status_reports-row") current.exec("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES ('unproved',1,'{}',1)");
+      if (change === "status_pull_requests-row") current.exec("INSERT INTO status_pull_requests(session_id,key,url,generation) VALUES ('unproved','1','x','x')");
+      if (change === "schema") current.exec("ALTER TABLE status_pull_requests ADD COLUMN unproved TEXT");
+      if (change === "extra-index") current.exec("CREATE INDEX unproved_session_index ON status_pull_requests(url)");
+      if (change === "missing-index") current.exec("DROP INDEX idx_status_pull_requests_roam_key");
+      if (change === "missing-tables") current.exec("DROP TABLE decisions; DROP TABLE status_reports; DROP TABLE status_pull_requests");
+      current.exec("UPDATE roam_meta SET capture_enabled=1");
+    } finally { current.close(); }
+    const global = join(f.sources[1].globalRoot, "spider.db"), before = readFileSync(global);
+    expect(apply(planned.out).code).not.toBe(0);
+    expect(readFileSync(global).equals(before)).toBe(true);
+  },
+);
+
+it("refuses unproved newly created session rows during cutover recovery", () => {
+  const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try {
+    for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+    db.exec("DROP TABLE decisions; DROP TABLE status_reports; DROP TABLE status_pull_requests");
+  } finally { db.close(); }
+  const { target } = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === target)!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([active], HUB);
+  const current = openDb(target, { fileMustExist: true });
+  try { current.exec("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES ('unproved',1,'{}',1)"); }
+  finally { current.close(); }
+  expect(apply(planned.out).code).not.toBe(0);
+});
+
+it("resumes a proved old cutover whose project binding predates folder associations", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f, false);
+  const { inspection, plan, apply, manifest, output } = fixture("first", f);
+  expect(inspection.impacts.find(item => item.file === source)).toMatchObject({ status: "context" });
+  expect(inspection.verdicts.find(item => item.file === target)).toMatchObject({ candidate: true });
+  const before = readFileSync(source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  upgradeLocal([files.find(file => file.inventory.file.path === target)!], HUB);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it.each(["work-fence", "repo-fence", "third-stream", "registration"] as const)(
+  "holds an old cutover when its %s is unproved", problem => {
+    const f = roamingInput("first"), pair = retiredWorktree(f, false), local = f.sources[1];
+    if (problem === "work-fence" || problem === "repo-fence") {
+      const db = openDb(problem === "work-fence" ? pair.source : pair.repo.source, { fileMustExist: true });
+      try { db.prepare("DELETE FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").run(); }
+      finally { db.close(); }
+    } else if (problem === "registration") {
+      const db = openDb(join(local.globalRoot, "spider.db"), { fileMustExist: true });
+      try { db.prepare("UPDATE projects SET git_common_dir=?").run(join(local.projects[0].project, "other")); }
+      finally { db.close(); }
+    } else {
+      const staged = join(local.globalRoot, "roam", "stores", ".cutover-staged-third.db");
+      copyFileSync(pair.source, staged);
+      const db = openDb(staged, { fileMustExist: true });
+      try { db.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run("33333333-3333-4333-8333-333333333333"); }
+      finally { db.close(); }
+    }
+    const { inspection, plan } = fixture("first", f, undefined, 2, undefined, false, false, true, true);
+    expect(inspection.impacts.some(item => item.status === "hold")).toBe(true);
+    expect(plan().code).not.toBe(0);
+    expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+  },
+);
+
+it("rejects a new transcript discovery error after a partial global commit", () => {
+  const f = roamingInput("first"), transcripts = join(f.root, "box-transcripts");
+  mkdirSync(transcripts); f.sources[1].transcriptRoots.push(transcripts);
+  const pair = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const global = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === join(f.sources[1].globalRoot, "spider.db"))!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB);
+  nodeFs.symlinkSync(join(transcripts, "missing"), join(transcripts, "unproved.jsonl"));
+  expect(apply(planned.out).code).not.toBe(0);
+  const active = openDb(pair.target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(14); } finally { active.close(); }
+});
+
+it.each([["symlink", "first"], ["unreadable", "first"], ["unreadable", "compact"]] as const)(
+  "rejects a new %s transcript hold after a non-retired global commit: %s", (kind, mode) => {
+    const f = roamingInput("first"), sessions = join(f.root, "box", "sessions"), transcripts = join(sessions, "project");
+    mkdirSync(transcripts, { recursive: true }); f.sources[1].transcriptRoots.push(sessions);
+    const { plan, apply, manifest, output } = fixture(mode, f), planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    const global = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+      .find(file => file.inventory.file.path === join(f.sources[1].globalRoot, "spider.db"))!;
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([global], HUB, [], mode === "compact" ? 2 : 1);
+    if (kind === "symlink") nodeFs.symlinkSync(join(transcripts, "missing"), join(transcripts, "unproved.jsonl"));
+    else writeFileSync(join(transcripts, "2026-01-01T00-00-00-000Z_0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a.jsonl"), "not json\n");
+    expect(readFileSync(global.inventory.file.path).readUInt32BE(60)).toBe(15);
+    const pending = [f.workFiles[1], ...f.sources[1].repos.map(repo => repo.path)];
+    const before = pending.map(path => readFileSync(path));
+    expect(apply(planned.out).code).not.toBe(0);
+    for (const [index, path] of pending.entries()) expect(readFileSync(path).equals(before[index])).toBe(true);
+  },
+);
+
+it.each(["first", "compact"] as const)("resumes a non-retired committed worktree with confirmed child ancestry: %s", mode => {
+  const f = roamingInput("first"), run = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", child = "worker-only";
+  const root = join(f.root, "box-sessions"), dir = join(root, "subagent-sessions", run);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${run}.jsonl`), `${JSON.stringify({ type: "session", version: 3, id: child,
+    timestamp: "2026-01-01T00:00:00.000Z", cwd: f.sources[1].projects[0].project })}\n`);
+  f.sources[1].transcriptRoots.push(root);
+  const work = openDb(f.workFiles[1], { fileMustExist: true });
+  try {
+    work.exec("UPDATE roam_meta SET capture_enabled=0; UPDATE roam_sessions SET state='active' WHERE session_id='parent'");
+    work.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(child, BOX);
+    work.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES (?,'parent','worker','done',?)").run(run, BOX);
+    work.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,?,'parent',1,'child_transcript',?)")
+      .run("e".repeat(32), run, JSON.stringify({ version: 1, directory: dir }));
+    work.exec("UPDATE roam_sessions SET state='retired' WHERE session_id='parent'; UPDATE roam_meta SET capture_enabled=1");
+  } finally { work.close(); }
+  const { plan, apply, manifest, output, parts } = fixture(mode, f), planned = plan();
+  expect(parts.find(part => part.content.machine === BOX)?.content.childBindings).toMatchObject([{ child, parent: "parent", run }]);
+  expect(planned.code, planned.err).toBe(0);
+  const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === f.workFiles[1])!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([active], HUB, [], parts[0].content.version);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it.each(["source-fence", "source-inode", "target-history", "target-inode", "third-stream"] as const)(
+  "does not start apply after %s changes the proved cutover", change => {
+    const f = roamingInput("first"), { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f);
+    const planned = plan(), global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
+    expect(planned.code, planned.err).toBe(0);
+    if (change === "source-fence" || change === "target-history") {
+      const db = openDb(change === "source-fence" ? source : target, { fileMustExist: true });
+      try {
+        if (change === "source-fence") db.prepare("DELETE FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").run();
+        else db.prepare("UPDATE roam_meta SET hlc_count=hlc_count+1 WHERE id=1").run();
+      } finally { db.close(); }
+    } else if (change === "source-inode" || change === "target-inode") {
+      const path = change === "source-inode" ? source : target, bytes = readFileSync(path);
+      renameSync(path, `${path}.old`); writeFileSync(path, bytes);
+    } else {
+      const staged = join(f.sources[1].globalRoot, "roam", "stores", ".cutover-staged-third.db");
+      copyFileSync(source, staged);
+      const db = openDb(staged, { fileMustExist: true });
+      try { db.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run("33333333-3333-4333-8333-333333333333"); }
+      finally { db.close(); }
+    }
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+    expect(apply(planned.out).code).not.toBe(0);
+    expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+    expect(existsSync(join(f.sources[1].globalRoot, "roam", "backups"))).toBe(false);
+  },
+);
+
+it.each(["none", "source", "source-fence", "source-inode", "target", "target-proof", "target-inode", "target-unprojected",
+  "target-change-history", "target-cursor", "target-new-table", "target-trigger", "target-index", "target-extra-proof", "target-fts", "target-ledger-schema", "target-ledger-index", "target-expected-index", "backup", "third-stream"] as const)(
+  "resumes a partially applied retired-copy plan and refuses %s changes", change => {
+    const f = roamingInput("first");
+    if (change === "target-unprojected" || change === "target-expected-index") {
+      const db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+      try { db.exec(change === "target-unprojected" ? "CREATE TABLE custom_history(value TEXT); INSERT INTO custom_history VALUES ('original')"
+        : "DROP INDEX IF EXISTS idx_run_events_run_id"); }
+      finally { db.close(); }
+    }
+    const { source, target } = retiredWorktree(f);
+    const { plan, apply, manifest, output } = fixture("first", f);
+    const original = readFileSync(source), planned = plan();
+    expect(planned.code, planned.err).toBe(0);
+    const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+    const targetFile = files.find(file => file.inventory.file.path === target)!;
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+    upgradeLocal([targetFile], HUB);
+    const global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
+    if (change === "source") appendFileSync(source, "changed");
+    if (change === "source-fence") {
+      const db = openDb(source, { fileMustExist: true });
+      try { db.prepare("DELETE FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").run(); }
+      finally { db.close(); }
+    }
+    if (change === "source-inode" || change === "target-inode") {
+      const path = change === "source-inode" ? source : target, bytes = readFileSync(path);
+      renameSync(path, `${path}.old`); writeFileSync(path, bytes);
+    }
+    if (change === "target") appendFileSync(target, "changed");
+    if (["target-proof", "target-unprojected", "target-change-history", "target-cursor", "target-new-table", "target-trigger", "target-index", "target-extra-proof", "target-fts", "target-ledger-schema", "target-ledger-index", "target-expected-index"].includes(change)) {
+      const db = openDb(target, { fileMustExist: true });
+      try {
+        if (change === "target-proof") db.prepare("UPDATE roam_ledger_upgrade SET proof='{}' WHERE k=?").run('["store"]');
+        if (change === "target-unprojected") db.exec("UPDATE custom_history SET value='changed'");
+        if (change === "target-change-history") expect(db.prepare("UPDATE roam_changes SET body_json='{}' WHERE seq=(SELECT min(seq) FROM roam_changes)").run().changes).toBe(1);
+        if (change === "target-cursor") expect(db.prepare("UPDATE roam_cursors SET last_seq=last_seq+1 WHERE peer_machine='' AND peer_stream LIKE 'spider-local:context-cutover-source:%'").run().changes).toBe(1);
+        if (change === "target-new-table") db.exec("CREATE TABLE unrelated_after_upgrade(value TEXT)");
+        if (change === "target-trigger") db.exec("CREATE TRIGGER unproved_trigger AFTER UPDATE ON sessions BEGIN SELECT 1; END");
+        if (change === "target-index") db.exec("CREATE INDEX unproved_index ON sessions(name)");
+        if (change === "target-extra-proof") db.prepare("INSERT INTO roam_ledger_upgrade(k,proof) VALUES (?,?)").run('["rogue"]', '{}');
+        if (change === "target-fts") db.exec("INSERT INTO ledger_status_fts(headline) VALUES ('unproved')");
+        if (change === "target-ledger-schema") db.exec("ALTER TABLE ledger_work ADD COLUMN unrelated TEXT");
+        if (change === "target-ledger-index") db.exec("CREATE UNIQUE INDEX unproved_ledger_index ON ledger_work(goal)");
+        if (change === "target-expected-index") db.exec("DROP INDEX idx_run_events_run_id; CREATE INDEX idx_run_events_run_id ON run_events(id,run_id)");
+      } finally { db.close(); }
+    }
+    if (change === "backup") {
+      const directory = join(f.sources[1].globalRoot, "roam", "backups");
+      const prefix = `worktree-${createHash("sha256").update(target).digest("hex")}-v14`;
+      const backup = readdirSync(directory).find(name => name.startsWith(prefix) && name.endsWith(".db"))!;
+      appendFileSync(join(directory, backup), "changed");
+    }
+    if (change === "third-stream") {
+      const third = join(f.sources[1].globalRoot, "roam", "stores", ".cutover-staged-third.db");
+      copyFileSync(source, third);
+      const db = openDb(third, { fileMustExist: true });
+      try { db.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run("33333333-3333-4333-8333-333333333333"); }
+      finally { db.close(); }
+    }
+    const result = apply(planned.out);
+    if (change === "none") {
+      expect(result.code, result.err).toBe(0);
+      expect(readFileSync(source).equals(original)).toBe(true);
+      const db = openDb(global, { fileMustExist: true });
+      try { expect(db.pragma("user_version")).toBe(15); } finally { db.close(); }
+    } else {
+      expect(result.code).not.toBe(0);
+      expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+    }
+  },
+);
+
+function atBackupPublication(effect: (path: string) => void) {
+  const original = nodeFs.linkSync;
+  const spy = vi.spyOn(nodeFs, "linkSync").mockImplementation((source, target) => {
+    original(source, target);
+    if (typeof target === "string" && target.includes("/backups/") && target.endsWith(".db.json")) effect(target);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+}
+
+it("resumes the same CLI apply after a later backup fails following the first commit", () => {
+  const f = roamingInput("first"), { source, target, repo } = retiredWorktree(f, false);
+  const { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .filter(file => file.machine === BOX);
+  const targetIndex = files.findIndex(file => [target, repo.target].includes(file.inventory.file.path));
+  expect(targetIndex).toBeGreaterThanOrEqual(0);
+  expect(targetIndex).toBeLessThan(files.length - 1);
+  const before = readFileSync(source), publications: string[] = [];
+  const link = nodeFs.linkSync, open = nodeFs.openSync;
+  const links = vi.spyOn(nodeFs, "linkSync").mockImplementation((from, to) => {
+    link(from, to);
+    if (typeof to === "string" && to.includes("/backups/") && to.endsWith(".db.json")) publications.push(to);
+  });
+  let interrupted = false, finalPublicationValidated = false;
+  const opens = vi.spyOn(nodeFs, "openSync").mockImplementation((path, flags, mode) => {
+    if (publications.length === files.length && path === publications.at(-1) && !finalPublicationValidated) {
+      finalPublicationValidated = true;
+      return open(path, flags, mode);
+    }
+    if (!interrupted && finalPublicationValidated && path === publications[targetIndex + 1]) {
+      interrupted = true;
+      throw new Error("simulated interruption after first commit");
+    }
+    return open(path, flags, mode);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { links.mockRestore(); opens.mockRestore(); syncBuiltinESMExports(); });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(interrupted).toBe(true);
+  expect(files.map(file => readFileSync(file.inventory.file.path).readUInt32BE(60)))
+    .toEqual(files.map((_, index) => index <= targetIndex ? 15 : 14));
+  expect(readFileSync(source).equals(before)).toBe(true);
+  links.mockRestore(); opens.mockRestore(); syncBuiltinESMExports();
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(files.map(file => readFileSync(file.inventory.file.path).readUInt32BE(60))).toEqual([15, 15, 15]);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it("rechecks a newly committed target backup before committing the next file", () => {
+  const f = roamingInput("first"), pair = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .filter(file => file.machine === BOX);
+  const targetIndex = files.findIndex(file => [pair.target, pair.repo.target].includes(file.inventory.file.path));
+  expect(targetIndex).toBeGreaterThanOrEqual(0);
+  expect(targetIndex).toBeLessThan(files.length - 1);
+  const before = readFileSync(pair.source), publications: string[] = [];
+  const link = nodeFs.linkSync, open = nodeFs.openSync;
+  const links = vi.spyOn(nodeFs, "linkSync").mockImplementation((from, to) => {
+    link(from, to);
+    if (typeof to === "string" && to.includes("/backups/") && to.endsWith(".db.json")) publications.push(to);
+  });
+  let originalBackup: Buffer | undefined, backupPath = "", finalPublicationValidated = false;
+  const opens = vi.spyOn(nodeFs, "openSync").mockImplementation((path, flags, mode) => {
+    if (publications.length === files.length && path === publications.at(-1) && !finalPublicationValidated) {
+      finalPublicationValidated = true;
+      return open(path, flags, mode);
+    }
+    if (!originalBackup && finalPublicationValidated && path === publications[targetIndex + 1]) {
+      backupPath = publications[targetIndex].slice(0, -5);
+      originalBackup = readFileSync(backupPath);
+      appendFileSync(backupPath, "changed");
+    }
+    return open(path, flags, mode);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { links.mockRestore(); opens.mockRestore(); syncBuiltinESMExports(); });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(originalBackup).toBeDefined();
+  expect(files.map(file => readFileSync(file.inventory.file.path).readUInt32BE(60)))
+    .toEqual(files.map((_, index) => index <= targetIndex ? 15 : 14));
+  expect(readFileSync(pair.source).equals(before)).toBe(true);
+  links.mockRestore(); opens.mockRestore(); syncBuiltinESMExports();
+  writeFileSync(backupPath, originalBackup!);
+  expect(apply(planned.out).code).toBe(0);
+});
+
+it("refuses recovery if a completed target backup changes before remaining commits", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f);
+  const { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  const file = files.find(item => item.inventory.file.path === target)!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  upgradeLocal([file], HUB);
+  const before = readFileSync(source), global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
+  const directory = join(f.sources[1].globalRoot, "roam", "backups");
+  const prefix = `worktree-${createHash("sha256").update(target).digest("hex")}-v14`;
+  const backup = join(directory, readdirSync(directory).find(name => name.startsWith(prefix) && name.endsWith(".db"))!);
+  let changed = false;
+  atBackupPublication(() => {
+    if (!changed) { changed = true; appendFileSync(backup, "changed"); }
+  });
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(changed).toBe(true);
+  expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+  expect(readFileSync(source).equals(before)).toBe(true);
+});
+
+it("refuses before migration if the retained source changes during backup", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f);
+  const planned = plan(), global = join(f.sources[1].globalRoot, "spider.db"), beforeGlobal = readFileSync(global);
+  expect(planned.code, planned.err).toBe(0);
+  let changed = false;
+  atBackupPublication(() => { if (!changed) { changed = true; appendFileSync(source, "changed"); } });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(changed).toBe(true);
+  expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+  const active = openDb(target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(14); } finally { active.close(); }
+});
+
+it("holds an exclusive fence on each retired source through backup and migration", () => {
+  const f = roamingInput("first"), { source, target } = retiredWorktree(f);
+  const { plan, apply } = fixture("first", f), before = readFileSync(source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  let outcome = "not attempted";
+  atBackupPublication(() => {
+    if (outcome !== "not attempted") return;
+    let db: ReturnType<typeof openDb> | undefined;
+    try {
+      db = openDb(source, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
+      db.exec("BEGIN IMMEDIATE");
+      db.prepare("UPDATE roam_meta SET hlc_count=hlc_count WHERE id=1").run();
+      outcome = "writer admitted";
+    } catch (error) {
+      if (!["SQLITE_BUSY", "SQLITE_LOCKED"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      outcome = "blocked";
+    } finally {
+      if (db?.raw.inTransaction) db.exec("ROLLBACK");
+      db?.close();
+    }
+  });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(outcome).toBe("blocked");
+  expect(readFileSync(source).equals(before)).toBe(true);
+  const active = openDb(target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(15); } finally { active.close(); }
+});
+
+it("refuses an active backup with changed unprojected history before any migration", () => {
+  const f = roamingInput("first"), original = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try { original.exec("CREATE TABLE custom_history(value TEXT); INSERT INTO custom_history VALUES ('original')"); }
+  finally { original.close(); }
+  const { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f);
+  const planned = plan(), before = readFileSync(source), global = join(f.sources[1].globalRoot, "spider.db");
+  const beforeGlobal = readFileSync(global);
+  expect(planned.code, planned.err).toBe(0);
+  const prefix = `worktree-${createHash("sha256").update(target).digest("hex")}-v14`;
+  let changed = false;
+  atBackupPublication(manifest => {
+    if (changed || !manifest.includes(`/backups/${prefix}`)) return;
+    changed = true;
+    const path = manifest.slice(0, -5), backup = openSqliteRaw(path, { fileMustExist: true });
+    try { backup.exec("UPDATE custom_history SET value='changed'"); } finally { backup.close(); }
+    const saved = JSON.parse(readFileSync(manifest, "utf8"));
+    saved.sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+    writeFileSync(manifest, JSON.stringify(saved));
+  });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(changed).toBe(true);
+  expect(readFileSync(source).equals(before)).toBe(true);
+  expect(readFileSync(global).equals(beforeGlobal)).toBe(true);
+  const active = openDb(target, { fileMustExist: true });
+  try { expect(active.pragma("user_version")).toBe(14); } finally { active.close(); }
+});
+
+it("upgrades a cutover copy with gaps in unprojected row identities", () => {
+  const f = roamingInput("first"), original = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try { original.exec("CREATE TABLE custom_history(value TEXT); INSERT INTO custom_history VALUES ('first'),('removed'),('last'); DELETE FROM custom_history WHERE value='removed'"); }
+  finally { original.close(); }
+  const { source, target } = retiredWorktree(f), { plan, apply } = fixture("first", f), before = readFileSync(source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(source).equals(before)).toBe(true);
+  const db = openDb(target, { fileMustExist: true });
+  try { expect(db.prepare("SELECT rowid,value FROM custom_history ORDER BY rowid").all()).toEqual([{ rowid: 1, value: "first" }, { rowid: 3, value: "last" }]); }
+  finally { db.close(); }
+});
+
+it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty", "repo-empty-counter", "repo-empty-generation", "repo-conversation", "repo-counter", "repo-generation", "repo-schema"] as const)("resumes after the %s retired-copy targets commit first", completed => {
+  const f = roamingInput("first");
+  if (completed.startsWith("repo-")) {
+    const db = openDb(f.sources[1].repos[0].path, { fileMustExist: true });
+    try { db.exec(`DROP TABLE IF EXISTS conversation_fts; DROP TABLE IF EXISTS conversation_progress;
+      DROP TABLE IF EXISTS conversation_lease; DROP TABLE IF EXISTS conversation_messages;
+      DROP TABLE IF EXISTS conversation_sessions; DROP TABLE IF EXISTS conversation_meta`);
+      if (completed.startsWith("repo-empty")) db.exec(`${CONVERSATIONS_SCHEMA} DELETE FROM conversation_meta`);
+      if (completed === "repo-old-content") db.exec(`${CONVERSATIONS_SCHEMA}
+        INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('old',3,'now');
+        INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,text)
+          VALUES (5,'key','old','now','entry',0,'user','old message');
+        DROP TABLE conversation_fts; DROP TABLE conversation_meta`);
+    } finally { db.close(); }
+  }
+  const pair = retiredWorktree(f);
+  const { plan, apply, manifest, output } = fixture("first", f);
+  const sourceBytes = [readFileSync(pair.source), readFileSync(pair.repo.source)], planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  const paths = completed === "global" ? [join(f.sources[1].globalRoot, "spider.db")]
+    : completed.startsWith("repo") ? [pair.repo.target] : [pair.target, pair.repo.target];
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  upgradeLocal(files.filter(file => paths.includes(file.inventory.file.path)), HUB);
+  if (completed === "repo-conversation" || completed === "repo-counter" || completed === "repo-generation" || completed === "repo-schema" || completed === "repo-empty-counter" || completed === "repo-empty-generation") {
+    const db = openDb(pair.repo.target, { fileMustExist: true });
+    try {
+      if (completed === "repo-conversation") db.exec("INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('unproved',1,'now')");
+      else if (completed === "repo-counter" || completed === "repo-empty-counter") db.exec("UPDATE conversation_meta SET next_seq=next_seq+1");
+      else if (completed === "repo-generation" || completed === "repo-empty-generation") db.exec("UPDATE conversation_meta SET generation='00000000000000000000000000000000'");
+      else db.exec("ALTER TABLE conversation_sessions ADD COLUMN unrelated TEXT");
+    } finally { db.close(); }
+    expect(apply(planned.out).code).not.toBe(0);
+    expect(readFileSync(pair.target).readUInt32BE(60)).toBe(14);
+    return;
+  }
+  const result = apply(planned.out);
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(pair.source).equals(sourceBytes[0])).toBe(true);
+  expect(readFileSync(pair.repo.source).equals(sourceBytes[1])).toBe(true);
+  expect(apply(planned.out).code).toBe(0);
+  for (const target of [pair.target, pair.repo.target]) {
+    const db = openDb(target, { fileMustExist: true });
+    try { expect(db.pragma("user_version")).toBe(15); } finally { db.close(); }
+  }
+});
 
 async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", problem?: string, adopted = false, legacyEpoch = 1) {
   const f = roamingInput(mode, adopted, legacyEpoch), timestamp = "2026-01-01T00:00:00.000Z", sessionId = "parent";
@@ -270,6 +1042,60 @@ async function movedInput(mode: "moved" | "mixed-runs" | "boxMove" | "returned" 
   return f;
 }
 
+it.each(["direct", "partial", "extra-ledger", "extra-fts"] as const)("applies a retired-copy target with a seeded moved home: %s", async mode => {
+  const f = await movedInput("moved"), local = f.sources[1], project = local.projects[0].project;
+  const global = openDb(join(local.globalRoot, "spider.db"), { fileMustExist: true });
+  const pairs: { source: string; target: string }[] = [];
+  try {
+    for (const [target, scope] of [[local.projects[0].path, "worktree"], [local.repos[0].path, "repo"]] as const) {
+      const source = join(project, ".spider", scope === "worktree" ? "project.db" : "repo.db");
+      copyFileSync(target, source);
+      const native = lstatSync(source, { bigint: true }), linked = lstatSync(target, { bigint: true });
+      const targetDb = openDb(target, { fileMustExist: true });
+      const { key, stream } = targetDb.prepare("SELECT store_key AS key,stream_id AS stream FROM roam_meta WHERE id=1").get() as { key: StoreKey; stream: string };
+      try { writeLocal(targetDb, "context-cutover-source", key, { source: { key, file: source, machineId: BOX, streamId: stream,
+        storage: "native", dev: String(native.dev), ino: String(native.ino) }, sha256: "a".repeat(64) }); }
+      finally { targetDb.close(); }
+      const sourceDb = openDb(source, { fileMustExist: true });
+      try { fenceReplicaForMapping(sourceDb, key, { file: target, device: String(linked.dev), inode: String(linked.ino), clearOnCancel: false }); }
+      finally { sourceDb.close(); }
+      writeLocal(global, "mapping-redirect", key, target);
+      if (scope === "worktree") local.additional.push({ path: source, scope, project });
+      else local.repos.push({ path: source, project });
+      pairs.push({ source, target });
+    }
+    global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,?,?,1,1)")
+      .run(project, project, "fixture-repo", pairs[0].source);
+  } finally { global.close(); }
+  for (const pair of pairs) openDb(pair.target, { fileMustExist: true }).close();
+  const { plan, apply, manifest, output } = fixture("first", f, undefined, 2, undefined, false, true);
+  const before = readFileSync(pairs[0].source), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, []);
+  const active = files.find(file => file.inventory.file.path === pairs[0].target)!;
+  expect(active.roots.some(root => root.kind === "home")).toBe(true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", local.globalRoot);
+  if (mode !== "direct") upgradeLocal([active], HUB);
+  if (mode === "extra-ledger" || mode === "extra-fts") {
+    const db = openDb(pairs[0].target, { fileMustExist: true });
+    try {
+      if (mode === "extra-ledger") db.prepare("INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,?,1,2)").run(WORK_KEY, "unrelated");
+      else db.exec("DELETE FROM ledger_work_fts WHERE rowid=(SELECT rowid FROM ledger_work LIMIT 1)");
+    } finally { db.close(); }
+  }
+  const result = apply(planned.out);
+  if (mode === "extra-ledger" || mode === "extra-fts") {
+    expect(result.code).not.toBe(0);
+    expect(readFileSync(pairs[0].source).equals(before)).toBe(true);
+    return;
+  }
+  expect(result.code, result.err).toBe(0);
+  expect(readFileSync(pairs[0].source).equals(before)).toBe(true);
+  const db = openDb(pairs[0].target, { fileMustExist: true });
+  try { expect(db.prepare("SELECT goal FROM ledger_work").all()).toEqual([{ goal: "From second home" }]); }
+  finally { db.close(); }
+});
+
 it("collects a checkpoint saved with fractional elapsed time", async () => {
   const f = await movedInput("returned", "timing"), hub = f.sources[0];
   const content = collectOffline(hub, { cohort: "joined", scratchRoot: f.control });
@@ -286,6 +1112,37 @@ it("inspects and confirms a move with fractional checkpoint timing", async () =>
   expect(planned.code, planned.err).toBe(0);
   const applied = apply(planned.out);
   expect(applied.code, applied.err).toBe(0);
+});
+
+it("applies a plan when unrelated agent output appears after collection", async () => {
+  const f = await movedInput("returned", "timing"), root = join(f.root, "agent-tmp");
+  mkdirSync(root);
+  f.sources[0].transcriptRoots.push(root);
+  const { plan, apply, parts } = fixture("first", f, undefined, f.sources.length, undefined, true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  writeFileSync(join(root, "capture.jsonl"), '{"t":1713.5,"line":"output"}\n');
+  const before = parts.find(part => part.content.machine === f.sources[0].machine)!.content;
+  const after = collectOffline(f.sources[0], { cohort: "joined", scratchRoot: f.control });
+  expect(after.transcriptDiscovery?.skippedNonSessions).toBe(1);
+  expect({ ...after, transcriptDiscovery: before.transcriptDiscovery }).toEqual(before);
+  const applied = apply(planned.out);
+  expect(applied.code, applied.err).toBe(0);
+});
+
+it("refuses a plan when a valid transcript body changes after collection", async () => {
+  const f = await movedInput("returned", "timing");
+  const { plan, apply, global, local } = fixture("first", f, undefined, f.sources.length, undefined, true);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global);
+  const file = join(f.root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
+  appendFileSync(file, `${JSON.stringify({ type: "message", id: "next", parentId: "turn", timestamp: "2026-01-01T00:00:00.000Z", message: {} })}\n`);
+  expect(apply(planned.out).code).toBe(1);
+  expect(readFileSync(global)).toEqual(before);
+  expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
 });
 
 it("converts a first hub-to-box move and return with deployed journal shapes", async () => {
@@ -564,6 +1421,10 @@ it.each([
   const input = fixture("first", f, reason);
   if (problem === "unmatched") expect(input.inspection.verdicts.filter(v => v.root === "parent").every(v => v.reasons.length === 0)).toBe(true);
   expect(input.plan().code).not.toBe(0);
+  if (["different cuts", "unmatched", "role", "receipt", "gap", "undo"].includes(problem)) {
+    const compact = fixture("compact", f, reason);
+    expect(compact.plan().code).not.toBe(0);
+  }
 });
 
 it.each(["digest", "result"] as const)("rejects a hub %s inconsistent with the checkpoint", async problem => {
@@ -583,13 +1444,22 @@ it.each(["digest", "result"] as const)("rejects a hub %s inconsistent with the c
   expect(input.plan().code).not.toBe(0);
 });
 
-it.each(["mixed", "mixed-runs"] as const)("holds only the root whose hub move record was pruned: %s", async mode => {
-  const f = await movedInput(mode), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const { inspection, plan } = fixture("first", f, undefined, 0, (_box, hub) => {
-    for (const table of ["roam_operations", "roam_operation_actions"]) {
-      const rows = hub.journal!.tables[table]!.rows;
-      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
+function pruneHubMove(hub: ReturnType<typeof collectOffline>, id: string) {
+  for (const table of ["roam_operations", "roam_operation_actions"]) {
+    const rows = hub.journal!.tables[table]!.rows;
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) {
+      rows.splice(i, 1);
+      const summary = hub.journal!.projection;
+      if (summary) (table === "roam_operations" ? summary.operations : summary.actions).total--;
     }
+  }
+}
+
+it.each([["mixed", "first"], ["mixed-runs", "first"], ["mixed", "compact"], ["mixed-runs", "compact"]] as const)(
+  "holds only the root whose hub move record was pruned: %s %s", async (mode, evidence) => {
+  const f = await movedInput(mode), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const { inspection, plan } = fixture(evidence, f, undefined, 0, (_box, hub) => {
+    pruneHubMove(hub, id);
   }, false, false, true);
   const affected = inspection.verdicts.filter(v => v.root === "parent");
   const other = inspection.verdicts.filter(v => v.root === "other");
@@ -600,15 +1470,14 @@ it.each(["mixed", "mixed-runs"] as const)("holds only the root whose hub move re
   expect(plan().code).not.toBe(0);
 });
 
-it("does not isolate a pruned root when its live row names another owner", async () => {
+it.each(["first", "compact"] as const)("does not isolate a pruned root when its live row names another owner: %s", async evidence => {
   const f = await movedInput("mixed-runs"), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const { inspection } = fixture("first", f, undefined, 0, (_box, hub) => {
-    for (const table of ["roam_operations", "roam_operation_actions"]) {
-      const rows = hub.journal!.tables[table]!.rows;
-      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
-    }
+  const { inspection } = fixture(evidence, f, undefined, 0, (_box, hub) => {
+    pruneHubMove(hub, id);
     const inventory = hub.files.find(file => file.path === f.workFiles[0])!.inventory!;
-    inventory.tables.run_events!.rows[0].session_id = "other";
+    const events = inventory.tables.run_events!;
+    if (events.projection) events.projection.owners![0][1] = "other";
+    else events.rows[0].session_id = "other";
     const { digest: _digest, ...body } = inventory;
     inventory.digest = evidenceDigest(body);
   }, false, false, true);
@@ -617,13 +1486,10 @@ it("does not isolate a pruned root when its live row names another owner", async
   expect(other.every(v => !v.candidate)).toBe(true);
 });
 
-it("holds the cohort when a pruned participant cannot identify its root", async () => {
+it.each(["first", "compact"] as const)("holds the cohort when a pruned participant cannot identify its root: %s", async evidence => {
   const f = await movedInput("mixed"), id = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const { inspection } = fixture("first", f, undefined, 0, (box, hub) => {
-    for (const table of ["roam_operations", "roam_operation_actions"]) {
-      const rows = hub.journal!.tables[table]!.rows;
-      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].operation_id === id) rows.splice(i, 1);
-    }
+  const { inspection } = fixture(evidence, f, undefined, 0, (box, hub) => {
+    pruneHubMove(hub, id);
     box.journal!.tables.roam_operation_actions!.rows.find(row => row.operation_id === id && row.action === incomingMoveAction)!.result_json = '{"plan":null}';
   }, false, false, true);
   const other = inspection.verdicts.filter(v => v.root === "other");
@@ -1039,7 +1905,7 @@ it("holds an undo recorded after commit-home", async () => {
 
 it("names an undischarged participant when confirmation refuses an otherwise ready inventory", async () => {
   const f = await movedInput("undone"), extraId = "v0-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
-  const { inspection, plan, manifest, output } = fixture("first", f, undefined, 0, box => {
+  const state = fixture("first", f, undefined, 0, box => {
     const operations = box.journal!.tables.roam_operations!.rows;
     const actions = box.journal!.tables.roam_operation_actions!.rows;
     const incoming = actions.find(row => row.action === incomingMoveAction)!;
@@ -1053,14 +1919,14 @@ it("names an undischarged participant when confirmation refuses an otherwise rea
     operations.push({ ...operations[0], operation_id: extraId,
       digest: evidenceDigest({ machineId: HUB, expectedEpoch: extra.source.epoch, kind: "relocate-v0", args: { plan: extra } }) });
   }, false, false, true);
+  const { inspection, plan, manifest, output } = state;
   const roots = inspection.verdicts.filter(v => v.scope === "worktree");
   expect(roots.length).toBeGreaterThan(0);
   expect(roots.every(v => v.candidate)).toBe(true);
   expect(inspection.impacts.every(impact => impact.status === "candidate" || impact.status === "context")).toBe(true);
-  const planned = plan();
-  expect(planned.code, planned.err).toBe(0);
-  const selected = confirmedManifest(manifest, output);
-  expect(() => confirmedFiles(selected, selected.cohort, planned.out, [])).toThrow("Undischarged participant operation");
+  expect(plan().code).not.toBe(0);
+  const digest = priorPlan(state), selected = confirmedManifest(manifest, output);
+  expect(() => confirmedFiles(selected, selected.cohort, digest, [])).toThrow("Undischarged participant operation");
 });
 
 it("rejects a home chain that undoes the move instead of arriving", async () => {
@@ -1260,11 +2126,13 @@ it.each(["missing upload receipt", "unproved partial download", "missing holder 
         else expect(target.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(HUB).changes).toBeGreaterThan(0);
       } finally { target.close(); }
     }
-    const { inspection, plan, manifest, output } = fixture("first", f, undefined, 2, undefined, false, false, true);
+    const state = fixture("first", f, undefined, 2, undefined, false, false, true);
+    const { inspection, plan, manifest, output } = state;
     const planned = plan();
     if (problem === "missing holder receipt") {
-      expect(planned.code, planned.err).toBe(0);
-      expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])).toThrow("Incomplete delivery");
+      expect(planned.code).not.toBe(0);
+      const digest = priorPlan(state);
+      expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, [])).toThrow("Incomplete delivery");
     } else {
       const reason = problem === "missing upload receipt" ? "Global peer upload delivery is unproved; sync before upgrade" :
         "Global peer hub-stream delivery is unproved; sync before upgrade";
@@ -1405,6 +2273,418 @@ it("converts open work without changing peer memory, its history or local repo m
   try { expect(work.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(1); } finally { work.close(); }
 });
 
+function repoOnlyPeer(different: "text" | "id" | "extra" | "done" | "uuid" | "missing" | "extra row" | null = null) {
+  const input = roamingInput("globalOnlySynced"), peer = input.sources[2];
+  const replica = legacyReplica("repo", peer.machine);
+  replica.db.prepare("UPDATE roam_meta SET capture_enabled=1").run();
+  replica.db.close();
+  const storeDir = join(peer.globalRoot, "roam", "stores"), key = "repo:fixture-repo";
+  mkdirSync(storeDir, { recursive: true, mode: 0o700 });
+  const path = join(storeDir, `${createHash("sha256").update(key).digest("hex")}.db`);
+  renameSync(join(replica.root, "store.db"), path);
+  peer.additional.push({ scope: "repo", path });
+  const paths = [input.sources[0].repos[0].path, input.sources[1].repos[0].path, path];
+  for (const [index, repoPath] of paths.entries()) {
+    const repo = openDb(repoPath, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER, note TEXT)`);
+      const peer = index === 2;
+      repo.prepare("INSERT INTO todos VALUES (?,'parent',7,?,?,?,10,NULL,?)").run(
+        peer && different === "id" ? 9 : 7, (peer && different === "uuid" ? "e" : "c").repeat(32),
+        peer && different === "text" ? "Different peer" : "Repo original", Number(peer && different === "done"),
+        peer && different === "extra" ? "different" : "same");
+      if (!peer || different !== "missing") {
+        repo.prepare("INSERT INTO todos VALUES (8,'parent',8,?,'Repo done',1,11,12,'same')").run("d".repeat(32));
+      }
+      if (peer && different === "extra row") {
+        repo.prepare("INSERT INTO todos VALUES (9,'parent',9,?,'Extra',0,13,NULL,'same')").run("f".repeat(32));
+      }
+    } finally { repo.close(); }
+  }
+  const repo = openDb(path, { fileMustExist: true });
+  const streamId = String(repo.prepare("SELECT stream_id FROM roam_meta").pluck().get());
+  repo.close();
+  const { dev, ino } = statSync(path, { bigint: true });
+  const global = openDb(join(peer.globalRoot, "spider.db"), { fileMustExist: true });
+  try { linkVerifiedStore(global, { key, machineId: peer.machine, file: path, storage: "private", dev: String(dev), ino: String(ino), streamId }); }
+  finally { global.close(); }
+  openDb(path, { fileMustExist: true }).close();
+  return { input, paths };
+}
+
+it("upgrades a repo-only peer only with its owner's committed proof", () => {
+  const { input, paths } = repoOnlyPeer();
+  expect(input.sources[2].projects).toEqual([]);
+  const { f, inspection, plan, apply, run, manifest, output, parts } = fixture("first", input);
+  expect(inspection.impacts.find(item => item.file === paths[2])).toMatchObject({ scope: "repo", status: "context" });
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])).not.toThrow();
+  const withoutProof = apply(planned.out);
+  expect(withoutProof.code).not.toBe(0);
+  const home = openDb(f.workFiles[0], { fileMustExist: true });
+  try {
+    expect(home.pragma("user_version"), withoutProof.err).toBe(15);
+    expect(home.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]);
+  }
+  finally { home.close(); }
+  const proofPath = join(f.control, "repo-only-home.json");
+  const exported = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", proofPath);
+  expect(exported.code, exported.err).toBe(0);
+  const proof = JSON.parse(readFileSync(proofPath, "utf8"));
+  const peerInventory = parts[2].content.files.find(file => file.path === paths[2])!.inventory!;
+  expect(proof[0].root.mapping).toContainEqual(expect.objectContaining({ instance: peerInventory.file.instance,
+    id: 7, session: "parent", uuid: "c".repeat(32) }));
+  const applyProof = (path: string) => run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined",
+    "--confirm", planned.out, "--home-proof", path);
+  expect(applyProof(proofPath).code).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[2].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  for (const problem of ["row", "stream"] as const) {
+    const invalid = structuredClone(proof), path = join(f.control, `repo-only-${problem}.json`);
+    if (problem === "row") invalid[0].root.mapping.find((row: { instance: string }) => row.instance === peerInventory.file.instance).uuid = "e".repeat(32);
+    else invalid[0].pin.stream = "33333333-3333-4333-8333-333333333333";
+    writeFileSync(path, canonicalScopedJson(invalid), { mode: 0o600 });
+    expect(applyProof(path).code).not.toBe(0);
+  }
+  const before = openDb(paths[2], { fileMustExist: true });
+  try {
+    expect(before.pragma("user_version")).toBe(14);
+    expect(before.prepare("SELECT text,done FROM todos ORDER BY id").all()).toEqual([
+      { text: "Repo original", done: 0 }, { text: "Repo done", done: 1 },
+    ]);
+  } finally { before.close(); }
+  const applied = applyProof(proofPath);
+  expect(applied.code, applied.err).toBe(0);
+  expect(applyProof(proofPath).code).toBe(0);
+  const peer = openDb(paths[2], { fileMustExist: true });
+  try {
+    expect(peer.pragma("user_version")).toBe(15);
+    expect(peer.prepare("SELECT name FROM sqlite_schema WHERE name IN ('todos','ledger_work')").all()).toEqual([]);
+  } finally { peer.close(); }
+  const verified = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(verified.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]); }
+  finally { verified.close(); }
+});
+
+// Model a previously issued plan independently of the CLI planning gate.
+function priorPlan(state: ReturnType<typeof fixture>) {
+  const bundle = JSON.parse(readFileSync(state.manifest, "utf8")) as InventoryBundle;
+  const plan = { ...checkedPlan(bundle, releaseDigest(state.pkg), 65536, []), bundleSha256: state.inspection.sha256 };
+  writeFileSync(state.output, canonicalScopedJson(plan), { mode: 0o600 });
+  return evidenceDigest(plan);
+}
+
+it.each(["text", "id", "extra", "done", "uuid", "missing", "extra row"] as const)("refuses a repo-only peer with different %s", problem => {
+  const { input, paths } = repoOnlyPeer(problem);
+  const peerBefore = openDb(paths[2], { fileMustExist: true });
+  const rows = peerBefore.prepare("SELECT * FROM todos ORDER BY id").all();
+  peerBefore.close();
+  const state = fixture("first", input), { f, apply, run, manifest, output } = state;
+  const digest = priorPlan(state);
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, [])).toThrow(/repo.*(match|original|contribution)/i);
+  for (const source of input.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    expect(apply(digest).code).not.toBe(0);
+  }
+  const proofPath = join(f.control, "different-home.json");
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[0].globalRoot);
+  expect(run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", proofPath).code).not.toBe(0);
+  expect(existsSync(proofPath)).toBe(false);
+  for (const path of [...f.workFiles, ...paths]) {
+    const db = openDb(path, { fileMustExist: true });
+    try { expect(db.pragma("user_version")).toBe(14); } finally { db.close(); }
+  }
+  const peer = openDb(paths[2], { fileMustExist: true });
+  try { expect(peer.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(rows); } finally { peer.close(); }
+});
+
+it.each(["text", "id", "extra", "done", "uuid", "missing", "extra row"] as const)("plan reports unmatched repo-only peer %s before apply", problem => {
+  const { input } = repoOnlyPeer(problem);
+  const { plan, output } = fixture("first", input);
+  const result = plan();
+  expect(result.code).not.toBe(0);
+  expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+  expect(result.err).not.toBe("Ledger migration request refused.");
+  expect(existsSync(output)).toBe(false);
+});
+
+it.each(["stream", "store key"] as const)("refuses a repo-only peer whose %s changes after collection", problem => {
+  const { input, paths } = repoOnlyPeer();
+  const { f, plan, apply, run, manifest, output } = fixture("first", input);
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  expect(apply(planned.out).code).not.toBe(0);
+  const proofPath = join(f.control, "identity-home.json");
+  const exported = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", proofPath);
+  expect(exported.code, exported.err).toBe(0);
+  const peer = openDb(paths[2], { fileMustExist: true });
+  try {
+    if (problem === "stream") peer.prepare("UPDATE roam_meta SET stream_id=?").run("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    else peer.prepare("UPDATE roam_meta SET store_key='repo:other'").run();
+  } finally { peer.close(); }
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[2].globalRoot);
+  const refused = run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined",
+    "--confirm", planned.out, "--home-proof", proofPath);
+  expect(refused.code).not.toBe(0);
+  const unchanged = openDb(paths[2], { fileMustExist: true });
+  try {
+    expect(unchanged.pragma("user_version")).toBe(14);
+    expect(unchanged.prepare("SELECT text,done FROM todos ORDER BY id").all()).toEqual([
+      { text: "Repo original", done: 0 }, { text: "Repo done", done: 1 },
+    ]);
+  } finally { unchanged.close(); }
+});
+
+it("upgrades a repo todo only after its committed home proof", () => {
+  const input = roamingInput("first"), repoPath = input.sources[0].repos[0].path;
+  const peerRepoPath = input.sources[1].repos[0].path;
+  for (const path of [repoPath, peerRepoPath]) {
+    const repo = openDb(path, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER);
+        INSERT INTO todos VALUES (7,'parent',7,'${"c".repeat(32)}','Repo original',0,10,NULL);
+        INSERT INTO todos VALUES (8,'parent',8,'${"d".repeat(32)}','Repo done',1,11,12)`);
+    } finally { repo.close(); }
+  }
+  const original = openDb(repoPath, { fileMustExist: true });
+  const before = original.prepare("SELECT * FROM todos ORDER BY id").all();
+  original.close();
+  const { f, inspection, plan, apply, run, manifest, output, parts } = fixture("first", input);
+  const impact = inspection.impacts.find(item => item.file === repoPath)!;
+  expect(impact).toMatchObject({ scope: "repo", status: "context" });
+  expect([...impact.reasons, ...impact.nextEvidence].join(" ")).toMatch(/home.*proof|proof.*home/i);
+  expect(inspection.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "candidate" });
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const refused = apply(planned.out);
+  expect(refused.code).not.toBe(0);
+  const unchanged = openDb(repoPath, { fileMustExist: true });
+  try {
+    expect(unchanged.pragma("user_version")).toBe(14);
+    expect(unchanged.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before);
+  } finally { unchanged.close(); }
+  const committedHome = openDb(f.workFiles[0], { fileMustExist: true });
+  try {
+    expect(committedHome.pragma("user_version")).toBe(15);
+    expect(committedHome.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]);
+  } finally { committedHome.close(); }
+  const homeProof = join(f.control, "repo-home.json");
+  const exported = run("inspect", "--manifest", manifest, "--plan", output,
+    "--committed-home", f.workFiles[0], "--out", homeProof);
+  expect(exported.code, exported.err).toBe(0);
+  const proof = JSON.parse(readFileSync(homeProof, "utf8"));
+  const homeRepo = parts[0].content.files.find(file => file.path === repoPath)!.inventory!;
+  const peerInventory = parts[1].content.files.find(file => file.path === peerRepoPath)!.inventory!;
+  expect(homeRepo.storeKey).toBe(peerInventory.storeKey);
+  // Each writer has its own stream, and the cohort proof binds both streams.
+  expect(homeRepo.stream).not.toBe(peerInventory.stream);
+  for (const instance of [homeRepo.file.instance, peerInventory.file.instance]) {
+    expect(proof[0].root.mapping).toContainEqual(expect.objectContaining({ instance, id: 7, session: "parent", uuid: "c".repeat(32) }));
+  }
+  expect(() => verifyRepoDisposition(peerInventory, proof)).not.toThrow();
+  const applyProof = (path: string) => run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined",
+    "--confirm", planned.out, "--home-proof", path);
+  for (const problem of ["row", "stream"] as const) {
+    const invalid = structuredClone(proof), path = join(f.control, `invalid-home-${problem}.json`);
+    if (problem === "row") invalid[0].root.mapping.find((row: { id: number }) => row.id === 7).uuid = "e".repeat(32);
+    else invalid[0].pin.stream = "33333333-3333-4333-8333-333333333333";
+    writeFileSync(path, canonicalScopedJson(invalid), { mode: 0o600 });
+    expect(applyProof(path).code).not.toBe(0);
+  }
+  const stillOriginal = openDb(repoPath, { fileMustExist: true });
+  try { expect(stillOriginal.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before); }
+  finally { stillOriginal.close(); }
+  const withProof = () => applyProof(homeProof);
+  const applied = withProof();
+  expect(applied.code, applied.err).toBe(0);
+  const home = openDb(f.workFiles[0], { fileMustExist: true });
+  const upgraded = openDb(repoPath, { fileMustExist: true });
+  try {
+    expect(home.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]);
+    expect(upgraded.pragma("user_version")).toBe(15);
+    expect(upgraded.prepare("SELECT name FROM sqlite_schema WHERE name='todos'").get()).toBeUndefined();
+  } finally { home.close(); upgraded.close(); }
+  const backupDir = join(input.sources[0].globalRoot, "roam", "backups");
+  const repoBackups = readdirSync(backupDir).filter(name => name.startsWith("repo-") && name.endsWith(".db"));
+  expect(repoBackups.length).toBeGreaterThan(0);
+  for (const name of repoBackups) {
+    const path = join(backupDir, name), bytes = readFileSync(path);
+    const backup = openDbReadOnly(path);
+    if (!backup) throw new Error("Missing repo backup");
+    try { expect(backup.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before); }
+    finally { backup.close(); }
+    expect(readFileSync(path)).toEqual(bytes);
+  }
+  expect(withProof().code).toBe(0);
+  const retried = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(retried.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B", "Repo original"]); }
+  finally { retried.close(); }
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", input.sources[1].globalRoot);
+  expect(apply(planned.out).code).not.toBe(0);
+  const peerBefore = openDb(peerRepoPath, { fileMustExist: true });
+  try { expect(peerBefore.prepare("SELECT * FROM todos ORDER BY id").all()).toEqual(before); }
+  finally { peerBefore.close(); }
+  const peerApplied = withProof();
+  expect(peerApplied.code, peerApplied.err).toBe(0);
+  const peerRepo = openDb(peerRepoPath, { fileMustExist: true });
+  const peerWork = openDb(f.workFiles[1], { fileMustExist: true });
+  try {
+    expect(peerRepo.pragma("user_version")).toBe(15);
+    expect(peerRepo.prepare("SELECT name FROM sqlite_schema WHERE name='todos'").get()).toBeUndefined();
+    expect(peerWork.prepare("SELECT goal FROM ledger_work").all()).toEqual([]);
+  } finally { peerRepo.close(); peerWork.close(); }
+});
+
+it("refuses a peer repo todo that differs from the home original", () => {
+  const input = roamingInput("first");
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER)`);
+      repo.prepare("INSERT INTO todos VALUES (7,'parent',7,?,?,0,10,NULL)")
+        .run("c".repeat(32), index ? "Different peer" : "Repo original");
+    } finally { repo.close(); }
+  }
+  const state = fixture("first", input), { apply, manifest, output, plan } = state;
+  const digest = priorPlan(state);
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, []))
+    .toThrow(/repo.*(match|original|contribution)/i);
+  expect(apply(digest).code).not.toBe(0);
+  expect(plan().code).not.toBe(0);
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      expect(repo.pragma("user_version")).toBe(14);
+      expect(repo.prepare("SELECT text FROM todos WHERE id=7").pluck().get()).toBe(index ? "Different peer" : "Repo original");
+    } finally { repo.close(); }
+  }
+});
+
+it.each(["row ID", "extra column"] as const)("does not map a peer repo todo with a different %s", problem => {
+  const input = roamingInput("first");
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER, note TEXT)`);
+      repo.prepare("INSERT INTO todos VALUES (?,'parent',7,?,'Repo original',0,10,NULL,?)")
+        .run(index && problem === "row ID" ? 9 : 7, "c".repeat(32), index && problem === "extra column" ? "peer" : "same");
+    } finally { repo.close(); }
+  }
+  const state = fixture("first", input), { f, plan, apply, manifest, output } = state;
+  const digest = priorPlan(state);
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, [])).toThrow(/repo.*(match|original|contribution)/i);
+  for (const source of input.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    expect(apply(digest).code).not.toBe(0);
+  }
+  const planned = plan();
+  expect(planned.code).not.toBe(0);
+  expect(planned.err).toMatch(/repo.*(match|original|contribution)/i);
+  for (const path of f.workFiles) {
+    const home = openDb(path, { fileMustExist: true });
+    try { expect(home.pragma("user_version")).toBe(14); } finally { home.close(); }
+  }
+  const repo = openDb(input.sources[1].repos[0].path, { fileMustExist: true });
+  try {
+    expect(repo.pragma("user_version")).toBe(14);
+    expect(repo.prepare("SELECT id,text,note FROM todos").all()).toEqual([{
+      id: problem === "row ID" ? 9 : 7, text: "Repo original", note: problem === "extra column" ? "peer" : "same",
+    }]);
+  } finally { repo.close(); }
+});
+
+function peerRepoMissingHomeRow(done: 0 | 1) {
+  const input = roamingInput("first");
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER)`);
+      repo.prepare("INSERT INTO todos VALUES (7,'parent',7,?,'Repo original',0,10,NULL)").run("c".repeat(32));
+      if (!index) repo.prepare("INSERT INTO todos VALUES (8,'parent',8,?,'Home only',?,11,NULL)").run("d".repeat(32), done);
+    } finally { repo.close(); }
+  }
+  return input;
+}
+
+it.each([0, 1] as const)("refuses to plan with an empty owned peer repo and home row done=%s", done => {
+  const input = peerRepoMissingHomeRow(done);
+  const peer = openDb(input.sources[1].repos[0].path, { fileMustExist: true });
+  const home = openDb(input.sources[0].repos[0].path, { fileMustExist: true });
+  try { peer.exec("DELETE FROM todos"); home.exec("DELETE FROM todos WHERE id=7"); }
+  finally { peer.close(); home.close(); }
+  const { plan, output, f } = fixture("first", input);
+  const paths = [...f.workFiles, ...input.sources.flatMap(source => [join(source.globalRoot, "spider.db"), source.repos[0].path])];
+  const before = paths.map(path => readFileSync(path));
+  const result = plan();
+  expect(result.code).not.toBe(0);
+  expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+  expect(existsSync(output)).toBe(false);
+  paths.forEach((path, i) => expect(readFileSync(path).equals(before[i])).toBe(true));
+});
+
+it.each([0, 1] as const)("refuses to apply with an empty owned peer repo and home row done=%s", done => {
+  const input = peerRepoMissingHomeRow(done);
+  const peer = openDb(input.sources[1].repos[0].path, { fileMustExist: true });
+  const home = openDb(input.sources[0].repos[0].path, { fileMustExist: true });
+  try { peer.exec("DELETE FROM todos"); home.exec("DELETE FROM todos WHERE id=7"); }
+  finally { peer.close(); home.close(); }
+  const state = fixture("first", input), { f, apply } = state;
+  const digest = priorPlan(state);
+  const paths = [...f.workFiles, ...input.sources.flatMap(source => [join(source.globalRoot, "spider.db"), source.repos[0].path])];
+  const before = paths.map(path => readFileSync(path));
+  for (const source of input.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    const result = apply(digest);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+    expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
+  }
+  paths.forEach((path, i) => expect(readFileSync(path).equals(before[i])).toBe(true));
+});
+
+it.each([0, 1] as const)("refuses to plan when a locally owned peer repo lacks a home row with done=%s", done => {
+  const input = peerRepoMissingHomeRow(done), { plan, output } = fixture("first", input);
+  const result = plan();
+  expect(result.code).not.toBe(0);
+  expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+  expect(existsSync(output)).toBe(false);
+});
+
+it.each([0, 1] as const)("refuses to apply when a locally owned peer repo lacks a home row with done=%s", done => {
+  const input = peerRepoMissingHomeRow(done), state = fixture("first", input), { f, apply, manifest, output } = state;
+  const digest = priorPlan(state);
+  const results = input.sources.map(source => {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    return apply(digest);
+  });
+  const paths = [...f.workFiles, ...input.sources.flatMap(source => [join(source.globalRoot, "spider.db"), source.repos[0].path])];
+  for (const path of paths) {
+    const db = openDb(path, { fileMustExist: true });
+    try { expect(db.pragma("user_version"), path).toBe(14); } finally { db.close(); }
+  }
+  for (const [index, source] of input.sources.entries()) {
+    const repo = openDb(source.repos[0].path, { fileMustExist: true });
+    try {
+      expect(repo.prepare("SELECT id,text,done FROM todos ORDER BY id").all()).toEqual([
+        { id: 7, text: "Repo original", done: 0 },
+        ...(!index ? [{ id: 8, text: "Home only", done }] : []),
+      ]);
+    } finally { repo.close(); }
+    expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
+  }
+  for (const result of results) {
+    expect(result.code).not.toBe(0);
+    expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+  }
+  expect(() => confirmedFiles(confirmedManifest(manifest, output), "joined", digest, [])).toThrow(/repo.*(match|original|contribution)/i);
+});
+
 it("confirms the separate plan, never a bundle digest, and refuses stale fields before backups", () => {
   const { plan, apply, pkg, output, global, local, inspection, run, manifest } = fixture();
   const before = readFileSync(global), result = plan();
@@ -1434,7 +2714,7 @@ it("confirms the separate plan, never a bundle digest, and refuses stale fields 
   }
 });
 
-it("rechecks every confirmed source before the first write and accepts only the retained header range", () => {
+it("rechecks every confirmed source, including the transcript body, before the first write", () => {
   const { plan, apply, f, global, local, parts } = fixture();
   const before = readFileSync(global), result = plan();
   expect(result.code, result.err).toBe(0);
@@ -1456,7 +2736,12 @@ it("rechecks every confirmed source before the first write and accepts only the 
   writeFileSync(extra, "new");
   expect(apply(result.out).code).not.toBe(0);
   renameSync(extra, join(f.control, "late"));
+  const originalHeader = readFileSync(header);
   appendFileSync(header, "trailing body not inventoried\n");
+  expect(apply(result.out).code).not.toBe(0);
+  expect(readFileSync(global).equals(before)).toBe(true);
+  expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+  writeFileSync(header, originalHeader);
   const applied = apply(result.out);
   expect(applied.code, applied.err).toBe(0);
   const catalog = openDb(global), store = openDb(f.workFiles[0]);
@@ -1538,4 +2823,303 @@ it("replays its own native global stamp when an unroamed v14 global already has 
   const reopened = openDb(path, { fileMustExist: true });
   try { expect(readUpgrade(reopened)).toMatchObject({ kind: "native", key: "global", cut: null }); }
   finally { reopened.close(); }
+});
+
+
+it("exports a committed home without concatenating the database image", () => {
+  const { plan, apply, manifest, output, f, run } = fixture();
+  const result = plan();
+  expect(result.code, result.err).toBe(0);
+  expect(apply(result.out).code).toBe(0);
+  const target = f.workFiles[0];
+  // Sparse growth models a database above the old capture cap at small scale.
+  truncateSync(target, Math.ceil(Math.max(statSync(target).size, 2 * 1024 * 1024) / 4096) * 4096);
+  const original = Buffer.concat; let oversizedCapture = false;
+  const spy = vi.spyOn(Buffer, "concat").mockImplementation((buffers, length) => {
+    const bytes = buffers.reduce((sum, buffer) => sum + buffer.byteLength, 0);
+    if (bytes > 256 * 1024) { oversizedCapture = true; throw new Error("Scaled database capture limit"); }
+    return original(buffers, length);
+  });
+  onTestFinished(() => spy.mockRestore());
+  const homeProof = join(f.control, "streamed-home.json");
+  const inspected = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", target, "--out", homeProof);
+  expect(oversizedCapture).toBe(false);
+  expect(inspected.code, inspected.err).toBe(0);
+  expect(JSON.parse(readFileSync(homeProof, "utf8"))[0]).toMatchObject({ kind: "roaming", manifest: result.out });
+});
+
+
+it("rejects an unsupported departure ID before looking up journal rows", () => {
+  const departure = readDepartures([], new Set());
+  expect(() => departure(HUB, "parent", WORK_KEY, "legacy-id")).toThrow(/unsupported.*move/i);
+});
+
+it("refuses an incomplete compact part when constructing a confirmed plan", () => {
+  const { parts } = fixture();
+  const compact = { ...structuredClone(parts[0].content), version: 2 as const };
+  const bundle = { version: 1, cohort: "joined", parts: [{ content: compact, sha256: "a".repeat(64) }],
+    writers: [], stores: [], holders: [], resolutions: [] } as unknown as InventoryBundle;
+  expect(() => checkedPlan(bundle, "b".repeat(64) as ReturnType<typeof evidenceDigest>, 65536, [])).toThrow();
+  bundle.parts.push({ content: parts[0].content, sha256: "c".repeat(64) });
+  expect(() => checkedPlan(bundle, "b".repeat(64) as ReturnType<typeof evidenceDigest>, 65536, [])).toThrow(/mixed evidence formats/i);
+});
+
+
+it("runs a read-only local preflight bound to the confirmed plan and source part", () => {
+  const { plan, global, local, parts, run, manifest, output } = fixture();
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global);
+  const preflight = () => run("preflight", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", planned.out);
+  const ready = preflight();
+  expect(ready.code, ready.err).toBe(0);
+  expect(JSON.parse(ready.out)).toMatchObject({ machine: HUB, planDigest: planned.out,
+    partDigest: parts.find(part => part.content.machine === HUB)!.sha256, releaseDigest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(readFileSync(global)).toEqual(before);
+  expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+  appendFileSync(join(local.globalRoot, "roam", "journal.db"), "changed");
+  expect(preflight().code).not.toBe(0);
+  expect(readFileSync(global)).toEqual(before);
+  expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+});
+
+
+it("reports a missing journal before applying a plan", () => {
+  const { plan, apply, global, local } = fixture();
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global), journal = join(local.globalRoot, "roam", "journal.db");
+  renameSync(journal, `${journal}.saved`);
+  const result = apply(planned.out);
+  expect(result.code).not.toBe(0);
+  expect(result.err).toContain("Journal missing");
+  expect(readFileSync(global)).toEqual(before);
+});
+
+
+it("reports a missing journal when it disappears during backup", () => {
+  const { plan, apply, global, local } = fixture();
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global), journal = join(local.globalRoot, "roam", "journal.db");
+  let moved = false;
+  atBackupPublication(() => { if (!moved) { moved = true; renameSync(journal, `${journal}.saved`); } });
+  const result = apply(planned.out);
+  expect(moved).toBe(true);
+  expect(result.code).not.toBe(0);
+  expect(result.err).toContain("Journal missing");
+  expect(readFileSync(global)).toEqual(before);
+});
+
+
+it("refuses store commits when the cold journal changes during backup", () => {
+  const { plan, apply, global, local, f } = fixture();
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global), journal = join(local.globalRoot, "roam", "journal.db");
+  let changed = false;
+  atBackupPublication(() => { if (!changed) { changed = true; appendFileSync(journal, "changed"); } });
+  expect(apply(planned.out).code).not.toBe(0);
+  expect(changed).toBe(true);
+  expect(readFileSync(global)).toEqual(before);
+  const store = openDb(f.workFiles[0], { fileMustExist: true });
+  try { expect(store.pragma("user_version")).toBe(14); } finally { store.close(); }
+});
+
+
+it.each(["returned", "undo-return"] as const)("replays %s move journals identically after projection", async mode => {
+  const f = await movedInput(mode);
+  const replay = (input: ReturnType<typeof fixture>) => {
+    const planned = input.plan();
+    expect(planned.code, planned.err).toBe(0);
+    const files = confirmedFiles(confirmedManifest(input.manifest, input.output), "joined", planned.out, []);
+    // The bundle orders machines by part digest, which changes with the evidence format.
+    const byFile = (a: { file: string }, b: { file: string }) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0;
+    const owners = input.inspection.verdicts.map(({ file, root, owner, candidate, unresolved }) =>
+      ({ file, root, owner, candidate, unresolved })).sort(byFile);
+    const cuts = files.map(({ inventory, machine, roots, dispositions, childRoots }) =>
+      ({ file: inventory.file.path, machine, roots, dispositions, childRoots })).sort(byFile);
+    return { digest: planned.out, owners, cuts };
+  };
+  const original = fixture("first", f), expected = replay(original);
+  const full = original.parts.map(part => part.content);
+  const projected = fixture("compact", f), actual = replay(projected);
+  const compact = projected.parts.map(part => part.content);
+  expect(actual.owners).toEqual(expected.owners);
+  expect(actual.cuts).toEqual(expected.cuts);
+  const applied = projected.apply(actual.digest);
+  expect(applied.code, applied.err).toBe(0);
+  const ids = ["v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"];
+  const pendingFor = (input: typeof full) => new Set(input.flatMap(part =>
+    (part.journal?.tables.roam_operations?.rows ?? []).filter(row => row.result_json === null)
+      .map(row => canonicalScopedJson([part.machine, row.operation_id]))));
+  const leftPending = pendingFor(full), rightPending = pendingFor(compact);
+  for (const id of ids) {
+    const left = readDepartures(full, leftPending)(HUB, "parent", WORK_KEY, id);
+    const right = readDepartures(compact, rightPending)(HUB, "parent", WORK_KEY, id);
+    expect(right).toEqual(left);
+    expect([...rightPending].sort()).toEqual([...leftPending].sort());
+  }
+  expect(leftPending.size).toBe(0);
+  for (const problem of ["wrong kind", "duplicate sequence", "missing done", "changed encoding", "missing receipt"] as const) {
+    const breakProof = (input: typeof full) => {
+      const hub = input.find(part => part.machine === HUB)!.journal!.tables;
+      const box = input.find(part => part.machine === BOX)!.journal!.tables;
+      const op = hub.roam_operations!.rows.find(row => row.operation_id === ids[0])!;
+      const hubActions = hub.roam_operation_actions!.rows;
+      const done = hubActions.find(row => row.operation_id === ids[0] && row.action === "done")!;
+      if (problem === "wrong kind") op.kind = "other";
+      if (problem === "duplicate sequence") hubActions.push({ ...done });
+      if (problem === "missing done") hubActions.splice(hubActions.indexOf(done), 1);
+      if (problem === "changed encoding") op.result_json = ` ${op.result_json}`;
+      if (problem === "missing receipt") {
+        const actions = box.roam_operation_actions!.rows;
+        const index = actions.findIndex(row => row.operation_id === ids[0] && row.action === "relocate-arrival-finalized");
+        expect(index).toBeGreaterThanOrEqual(0); actions.splice(index, 1);
+      }
+    };
+    const left = structuredClone(full), right = structuredClone(compact);
+    breakProof(left); breakProof(right);
+    const outcome = (input: typeof full) => {
+      try { readDepartures(input, new Set())(HUB, "parent", WORK_KEY, ids[0]); return "accepted"; }
+      catch (error) { return error instanceof Error ? error.message : "unknown"; }
+    };
+    expect(outcome(left)).not.toBe("accepted");
+    expect(outcome(right)).toBe(outcome(left));
+  }
+  // Pruned and unmatched participants remain diagnostic holds in both formats.
+  for (const removeHub of [false, true]) {
+    const left = structuredClone(full), right = structuredClone(compact);
+    for (const input of [left, right]) if (removeHub) {
+      input.find(part => part.machine === HUB)!.journal!.tables.roam_operations!.rows = [];
+    }
+    const pending = new Set([canonicalScopedJson([BOX, ids[0]])]);
+    const a = pendingMoveHolds(left, pending), b = pendingMoveHolds(right, pending);
+    expect({ unknown: b.unknown, roots: [...b.roots] }).toEqual({ unknown: a.unknown, roots: [...a.roots] });
+  }
+});
+
+
+it("resumes a large retired cutover without buffering its pinned backup", () => {
+  const f = roamingInput("first"), original = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try { original.exec("CREATE TABLE retained_padding(id INTEGER PRIMARY KEY, body BLOB); INSERT INTO retained_padding VALUES (1, zeroblob(2097152))"); }
+  finally { original.close(); }
+  const { target } = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === target)!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  upgradeLocal([active], HUB);
+  const alloc = Buffer.alloc; let oversized = false, oversizedStack = "";
+  const spy = vi.spyOn(Buffer, "alloc").mockImplementation(((size: number, ...args: unknown[]) => {
+    const stack = size > 256 * 1024 ? new Error().stack ?? "" : "";
+    if (stack && !stack.includes("inspectBundleFile") && !stack.includes("readPrivateJson")) {
+      oversized = true; oversizedStack = stack; throw new Error("Scaled snapshot memory limit");
+    }
+    return (alloc as (...values: unknown[]) => Buffer)(size, ...args);
+  }) as typeof Buffer.alloc);
+  onTestFinished(() => spy.mockRestore());
+  const resumed = apply(planned.out);
+  expect(oversized, oversizedStack).toBe(false);
+  expect(resumed.code, resumed.err).toBe(0);
+  const current = openDb(target, { fileMustExist: true });
+  try { expect(current.pragma("user_version")).toBe(15); } finally { current.close(); }
+});
+
+function compactInput() {
+  const f = roamingInput("first"), journal = join(f.sources[0].globalRoot, "roam", "journal.db");
+  const db = openSqliteRaw(journal, { fileMustExist: true });
+  try {
+    db.exec(`INSERT INTO roam_operations(operation_id,machine_id,kind,digest,result_json,completed_at)
+      VALUES ('omitted','${HUB}','export','digest','{}',1);
+      INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES ('omitted','done','{}')`);
+  } finally { db.close(); }
+  const work = openDb(f.workFiles[0]);
+  try {
+    work.exec(`UPDATE roam_meta SET capture_enabled=0;
+      INSERT INTO run_events(uuid,session_id,ts,type,payload) VALUES ('${"d".repeat(32)}','parent',1,'tool','ordinary');
+      UPDATE roam_meta SET capture_enabled=1`);
+  } finally { work.close(); }
+  return { f, journal };
+}
+
+it("upgrades compact evidence on two machines after a backups-only interruption and exports the home", () => {
+  const { f } = compactInput();
+  const { parts, plan, apply, run, manifest, output } = fixture("compact", f);
+  expect(parts.map(part => part.content.version)).toEqual([2, 2]);
+  expect(parts[0].content.journal!.projection).toMatchObject({ operations: { omittedComplete: 1 }, actions: { omitted: 1 } });
+  const events = parts[0].content.files.find(file => file.path === f.workFiles[0])!.inventory!.tables.run_events!;
+  expect(events.rows).toEqual([]);
+  expect(events.projection?.total).toBe(1);
+  const result = plan();
+  expect(result.code, result.err).toBe(0);
+  const files = confirmedFiles(confirmedManifest(manifest, output), "joined", result.out, []).filter(file => file.machine === HUB);
+  for (const source of f.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    const ready = run("preflight", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", result.out);
+    expect(ready.code, ready.err).toBe(0);
+  }
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  expect(prepareConfirmedBackups(files, HUB, 2)).toHaveLength(3);
+  expect(files.map(file => readFileSync(file.inventory.file.path).readUInt32BE(60))).toEqual([14, 14, 14]);
+  const resumed = apply(result.out);
+  expect(resumed.code, resumed.err).toBe(0);
+  expect(apply(result.out).code).toBe(0);
+  const proof = join(f.control, "home.json");
+  const exported = run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", proof);
+  expect(exported.code, exported.err).toBe(0);
+  expect(JSON.parse(readFileSync(proof, "utf8"))[0].root.mapping).toContainEqual(expect.objectContaining({ session: "parent", uuid: "b".repeat(32) }));
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  const peer = run("apply", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", result.out, "--home-proof", proof);
+  expect(peer.code, peer.err).toBe(0);
+  expect(f.workFiles.map(path => readFileSync(path).readUInt32BE(60))).toEqual([15, 15]);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
+  const directory = join(f.sources[0].globalRoot, "roam", "backups");
+  const backups = readdirSync(directory).filter(name => name.startsWith("worktree-") && name.endsWith(".db"));
+  expect(backups.length).toBeGreaterThan(0);
+  for (const name of backups) {
+    const backup = openDb(join(directory, name), { fileMustExist: true });
+    try {
+      backup.exec("UPDATE roam_meta SET capture_enabled=0");
+      expect(backup.prepare("UPDATE run_events SET payload='tampered' WHERE payload='ordinary'").run().changes).toBe(1);
+      backup.exec("UPDATE roam_meta SET capture_enabled=1");
+    } finally { backup.close(); }
+  }
+  expect(apply(result.out).code).not.toBe(0);
+  expect(run("inspect", "--manifest", manifest, "--plan", output, "--committed-home", f.workFiles[0], "--out", `${proof}.changed`).code).not.toBe(0);
+});
+
+it.each(["operation", "action", "event"])("rejects an omitted %s mutation after compact planning before any local writes", kind => {
+  const { f, journal } = compactInput();
+  const { plan, apply, parts } = fixture("compact", f);
+  const result = plan();
+  expect(result.code, result.err).toBe(0);
+  const db = openDb(kind === "event" ? f.workFiles[0] : journal);
+  try {
+    if (kind === "event") db.exec("UPDATE roam_meta SET capture_enabled=0");
+    const sql = kind === "event" ? "UPDATE run_events SET payload='altered' WHERE payload='ordinary'" :
+      `UPDATE ${kind === "action" ? "roam_operation_actions" : "roam_operations"} SET result_json='[]' WHERE operation_id='omitted'`;
+    expect(db.prepare(sql).run().changes).toBe(1);
+    if (kind === "event") db.exec("UPDATE roam_meta SET capture_enabled=1");
+  } finally { db.close(); }
+  const before = parts.flatMap(part => part.content.files.map(file => [file.path, readFileSync(file.path)] as const));
+  expect(apply(result.out).code).not.toBe(0);
+  for (const [path, bytes] of before) expect(readFileSync(path).equals(bytes)).toBe(true);
+  for (const source of f.sources) expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
+});
+
+it("refuses a rehashed compact peer projection at its origin before backups", () => {
+  const f = roamingInput("first");
+  const { plan, run, apply, manifest, output } = fixture("compact", f, undefined, 2, box => {
+    const inventory = box.files.find(file => file.path === f.workFiles[1])!.inventory!;
+    inventory.tables.run_events!.projection!.allRowsSha256 = "f".repeat(64);
+    const { digest: _, ...body } = inventory;
+    inventory.digest = evidenceDigest(body);
+  });
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
+  expect(run("preflight", "--manifest", manifest, "--plan", output, "--cohort", "joined", "--confirm", planned.out).code).not.toBe(0);
+  expect(apply(planned.out).code).not.toBe(0);
+  for (const source of f.sources) expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
 });

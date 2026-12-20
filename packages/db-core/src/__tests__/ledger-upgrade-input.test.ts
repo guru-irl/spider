@@ -210,11 +210,18 @@ it("refuses unsupported explicit evidence formats", () => {
     .toThrow(/format/i);
 });
 
-it("refuses an oversized SQLite schema row before inventorying tables", () => {
+it("applies the SQLite schema budget only when explicitly requested", () => {
   const f = createReplica("worktree", A), path = join(f.root, "schema.db"), db = openDb(path);
   try { db.exec(`CREATE TABLE unrelated(value TEXT DEFAULT '${"é".repeat(1500000)}'); PRAGMA user_version=14`); }
   finally { db.close(); }
-  expect(() => inspectLegacyFile(path, "worktree", { scratchRoot: process.env.SPIDER_GLOBAL_ROOT!, format: 2 })).toThrow(/schema.*budget/i);
+  const options = { scratchRoot: process.env.SPIDER_GLOBAL_ROOT! };
+  expect(inspectLegacyFile(path, "worktree", options).kind).toBe("present");
+  const snapshot = openDbReadOnly(path)!;
+  try {
+    expect(inspectLegacy(snapshot, "worktree").version).toBe(14);
+    expect(() => inspectLegacy(snapshot, "worktree", { evidenceBudget: true })).toThrow(/schema.*budget/i);
+  } finally { snapshot.close(); }
+  expect(() => inspectLegacyFile(path, "worktree", { ...options, format: 2, evidenceBudget: true })).toThrow(/schema.*budget/i);
 });
 
 it("refuses compact locators that cannot fit the remaining part budget", () => {
@@ -847,6 +854,14 @@ it("finds the child after the temporary route has expired", () => {
   f.global.db.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(RUN, "parent", f.a.db.raw.name);
   f.global.db.prepare("DELETE FROM run_routes WHERE run_id=?").run(RUN);
   expect(collectChildBindings(f.a.db, f.origin)).toEqual([wanted("child", "parent", RUN, "store-A", t.digest)]);
+});
+
+it("reads native child bindings past the collector row limit", () => {
+  const f = fixture();
+  f.a.db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200001)
+    INSERT INTO run_events(id,session_id,ts,type) SELECT i,'owner',1,'message' FROM n`);
+  expect(collectChildBindings(f.a.db, f.origin)).toEqual([]);
+  expect(() => collectChildBindings(f.a.db, f.origin, { evidenceBudget: true })).toThrow(/row count.*limit/i);
 });
 
 it("uses bounded compact locator reads for child bindings", () => {

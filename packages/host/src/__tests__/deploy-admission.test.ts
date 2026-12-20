@@ -25,6 +25,7 @@ import { registerHooks } from '../hooks';
 import { SessionScheduler } from '../loop/index';
 import { createTimeMath } from '../loop/time-math';
 import { deployFakes } from '../../../roam/src/__tests__/deploy-fakes';
+import * as maintenance from '@spider/roam/maintenance';
 import { beginPause, endPause, readPauseGeneration } from '@spider/roam/maintenance';
 import { admitDeploy, bindLaunch, consumeLaunch, grantLaunch, grantService, readBoundLaunch, readServicePermit, revokePermits, setAdmission, withDeploySpawn } from '@spider/roam/deploy-admission';
 
@@ -105,6 +106,9 @@ it('rejects a Herdr offer generated before a completed pause', async () => {
   const shell = await original.resumeOffer!(request);
   const captured = /SPIDER_HERDR_RESUME_GENERATION=([0-9]+)/.exec(shell)?.[1];
   expect(captured).toBe('0');
+  await setAdmission(root, run, 'roster');
+  expect(await original.resumeOffer!(request)).toBe(resumeApi.resumeWatchShell(join(root, 'herdr'), terminal as never));
+  await setAdmission(root, run, 'normal');
   await beginPause(root, run); await endPause(root, run);
   stale = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: captured });
   await expect(stale.resume!(request, { sessionId: session, file: join(root, 'session.jsonl'), cwd: root } as never)).rejects.toThrow(/maintenance|resume/i);
@@ -339,21 +343,44 @@ it('does not open a startup diagnostic writer after discovery crosses closure', 
   expect(diagnostics).toBe(0);
   expect(gate.inspect().kind).toBe('blocked');
 });
-it('holds reload during restricted reopening after marker removal', async () => {
+function reloadFixture() {
   const root = fixture(), oldRoot = paths.globalRoot;
   paths.globalRoot = root; vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   onTestFinished(() => { paths.globalRoot = oldRoot; vi.unstubAllEnvs(); });
   const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
   const pi = { on() {}, registerCommand(name: string, value: any) { commands.set(name, value); }, sendUserMessage() {} };
-  const reload = vi.fn(async () => {});
+  const reload = vi.fn(async () => {}), notify = vi.fn();
   const ctx = { mode: 'tui', hasUI: true, cwd: root, isIdle: () => true, hasPendingMessages: () => false,
-    ui: { notify() {}, getEditorText: () => '' }, sessionManager: { getSessionId: () => session, getEntries: () => [] }, reload };
+    ui: { notify, getEditorText: () => '' }, sessionManager: { getSessionId: () => session, getEntries: () => [] }, reload };
   registerAutoReload(pi as never, { identity: { sha: 'aaaaaaa', dirty: false, builtAt: '2026-01-01T00:00:00.000Z', version: '0.1.0' }, url: pathToFileURL(join(root, 'extension.js')).href },
     () => true, () => true, () => false, undefined, undefined, () => ({ kind: 'ok' }));
+  return { root, reload, notify, issue: () => commands.get('spider-reload')!.handler('', ctx) };
+}
+it('holds reload during restricted reopening after marker removal', async () => {
+  const { root, reload, issue } = reloadFixture();
   await setAdmission(root, run, 'closed');
   await setAdmission(root, run, 'services');
-  await commands.get('spider-reload')!.handler('', ctx);
+  await issue();
   expect(reload).not.toHaveBeenCalled();
+});
+it('rechecks a queued reload after admission closes under the lock', async () => {
+  const { root, reload, issue, notify } = reloadFixture();
+  let queued: Promise<void> | undefined;
+  const publish = maintenance.publishNextMaintenanceGeneration;
+  const closing = vi.spyOn(maintenance, 'publishNextMaintenanceGeneration').mockImplementationOnce((dir, write) => {
+    // setAdmission owns the lock but its new generation is not visible yet.
+    queued = issue();
+    return publish(dir, write);
+  });
+  onTestFinished(() => closing.mockRestore());
+  await setAdmission(root, run, 'closed');
+  expect(queued).toBeDefined();
+  await queued;
+  expect(notify).toHaveBeenCalledWith("Reload unavailable during maintenance.", "info");
+  expect(reload).not.toHaveBeenCalled();
+  await setAdmission(root, run, 'normal');
+  await issue();
+  expect(reload).toHaveBeenCalledOnce();
 });
 it('holds a due scheduled turn while admission is closed', async () => {
   const root = fixture();

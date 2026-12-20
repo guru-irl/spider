@@ -13,6 +13,10 @@ export type MaintenanceRecord = { version: 1; run: string; machine: string; rele
 export type SavedPause = { record: MaintenanceRecord; jobs: readonly Job[]; phase: "fenced" | "drained" | "resuming" | "restored" };
 type IO = { out(text: string): void; err(text: string): void };
 export type MaintenancePorts = {
+  deployment?: {
+    close: typeof beginPause;
+    reconcile(): Promise<Check>;
+  };
   authority(root: string, file: string): Promise<Check>;
   loaderCapability(jobs: readonly Job[]): Promise<Check>;
   externalInhibition(): Promise<Check>;
@@ -188,28 +192,36 @@ export async function runMaintenanceWithPorts(root: string, args: readonly strin
         output(io, run, machine, phase, ready ? "stop-permitted" : "pending", ready ? "none" : "observe", checks, count);
         return ready ? 0 : 3;
       }
-      if (stored.failed) throw Error("drain-failed");
+      if (stored.failed && !ports.deployment) throw Error("drain-failed");
       if (state.phase !== "fenced" && state.phase !== "drained") throw Error("phase-conflict");
       if (stored.attempted && !marker) throw Error("pause-closed");
       let paused: Awaited<ReturnType<typeof beginPause>>;
-      try { paused = await beginPause(root, run); }
+      try { paused = await (ports.deployment?.close ?? beginPause)(root, run); }
       catch (error) {
         if (error instanceof HerdrError && error.code === "lock-occupied") throw Error("pause-timeout");
         throw error;
       }
       pinned();
       if (paused.status !== "paused") throw Error("pause-unconfirmed");
-      if (!stored.attempted) {
+      if (!stored.attempted || ports.deployment && state.phase === "fenced") {
+        const recovery = stored.attempted && ports.deployment;
         // If the process dies or cannot save the result, the default is a hold.
         stored = { ...stored, attempted: true, failed: true }; await writePrivateJson(snapshot(dir, run), stored);
         let result: Check;
-        try { result = await ports.drainJobs(root, state.jobs); }
+        try { result = recovery ? await recovery.reconcile() : await ports.drainJobs(root, state.jobs); }
         catch {
           pinned();
           stored = { ...stored, failed: false }; await writePrivateJson(snapshot(dir, run), stored);
           output(io, run, machine, phase, "pending", "observe", checks, count); return 3;
         }
         pinned();
+        if (ports.deployment && !result.ok && result.reason === "busy") {
+          if (readPause(root) || !sameJobs(state.jobs, await ports.observeJobs(root), false)) throw Error("job-drift");
+          pinned();
+          await writePrivateJson(snapshot(dir, run), { ...stored, state: { ...state, phase: "restored" } });
+          output(io, run, machine, "restored", "cancelled", "busy", checks, count);
+          return 1;
+        }
         if (!result.ok && result.reason !== "observe") throw Error(["drain-failed", "job-drift", "job-unverified"].includes(result.reason) ? result.reason : "drain-failed");
         stored = { ...stored, failed: false }; await writePrivateJson(snapshot(dir, run), stored);
         if (!result.ok) { output(io, run, machine, phase, "pending", "observe", checks, count); return 3; }

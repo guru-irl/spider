@@ -84,6 +84,18 @@ export function exactHome(a: RelocateHome | null, b: RelocateHome): boolean {
 function sameOwner(a: IdLockObservation | null, b: IdLockObservation): boolean {
   return !!a && a.identity.pid === b.identity.pid && a.identity.startIdentity === b.identity.startIdentity && a.bootId === b.bootId && a.pendingOperationId === b.pendingOperationId;
 }
+export async function terminateLocalPi(pid: number, birth: string, io: Pick<LocalIO, "probe" | "signal">,
+  authorized: () => Promise<boolean>, expired: () => boolean): Promise<"delivered" | "ESRCH" | "drift" | "expired"> {
+  if (!safePid(pid) || !await authorized()) return "drift";
+  const current = await io.probe(pid);
+  if (current.kind !== "live" || !current.pi || current.startIdentity !== birth) return "drift";
+  if (expired()) return "expired";
+  try { await io.signal(pid, "SIGTERM"); return "delivered"; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") return "ESRCH";
+    throw error;
+  }
+}
 export async function probeLocalProcess(pid: number, readStartedAt = false): ReturnType<LocalIO["probe"]> {
   let startIdentity: string | null;
   try { startIdentity = processStartIdentity(pid); }
@@ -385,12 +397,15 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         : !held || held.identity.pid === pid && held.identity.startIdentity === root.startIdentity && held.pendingOperationId === null;
       // A blocked v0 admission can release its lock and leave pi in the
       // terminal. In that case both labels and the process must still match.
-      async function stillOwned(): Promise<boolean> {
+      async function authorized(): Promise<boolean> {
         if (!observed) {
           const matches = await liveTerminals();
           if (matches.length !== 1 || !matches[0].owned || matches[0].terminal !== address || matches[0].pid !== pid) return false;
         }
-        if (!expectedLock(await io.inspect(sessionId))) return false;
+        return expectedLock(await io.inspect(sessionId));
+      }
+      async function stillOwned(): Promise<boolean> {
+        if (!await authorized()) return false;
         const state = await io.probe(root.pid);
         return state.kind === "live" && state.pi && state.startIdentity === root.startIdentity;
       }
@@ -449,17 +464,14 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       substep = "fallback-signal";
       if (!trace.shutdown?.delivered && (await io.probe(pid)).kind !== "absent") {
         if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
-        if (!await stillOwned()) return busy([processName(root)]);
-        if (expired()) return timedOut();
         try {
-          await io.signal(pid,"SIGTERM");
-          trace.fallback = "delivered";
+          const result = await terminateLocalPi(pid, root.startIdentity, io, authorized, expired);
+          if (result === "drift") return busy([processName(root)]);
+          if (result === "expired") return timedOut();
+          trace.fallback = result;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") trace.fallback = "ESRCH";
-          else {
-            trace.fallback = { code: errorDiagnostic(error).code };
-            throw error;
-          }
+          trace.fallback = { code: errorDiagnostic(error).code };
+          throw error;
         }
       }
       substep = "wait-exit";

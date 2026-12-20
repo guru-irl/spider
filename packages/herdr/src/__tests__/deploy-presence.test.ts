@@ -144,6 +144,7 @@ it('does not renew the idle proof when publishing busy fails', async () => {
   const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-turn-failure-'));
   onTestFinished(async () => { vi.useRealTimers(); await rm(root,{recursive:true,force:true}); });
   await mkdir(join(root,'roam'),{mode:0o700});
+  await writeFile(join(root,'roam','config.json'),'{}',{mode:0o600});
   const herdr = join(root,'herdr');
   const store = createProcessPresence(herdr);
   let writes = 0, delayRenewal = false;

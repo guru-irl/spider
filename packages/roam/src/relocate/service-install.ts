@@ -39,6 +39,27 @@ function definition(file: string, rootLine: string, v0: boolean) {
   } finally { closeSync(fd); }
 }
 
+export function supervisorServiceDefinition(directory: string, root: string, v0: boolean) {
+  const escaped = `SPIDER_GLOBAL_ROOT=${root}`.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
+  const result = definition(join(directory, v0 ? v0Unit : legacyUnit), `Environment="${escaped}"`, v0);
+  if (!result) return null;
+  const allowed: Record<string, readonly string[]> = {
+    Unit: ["Description", "StartLimitIntervalSec"],
+    Service: ["Type", "ExecStart", "Environment", "Restart", "RestartSec", "Nice", "IOSchedulingClass", "RestartSteps", "RestartMaxDelaySec", "UMask"],
+    Install: ["WantedBy"],
+  };
+  const seen = new Set<string>(); let section = "";
+  for (const raw of result.text.split("\n")) {
+    const line = raw.trim(); if (!line || line.startsWith("#")) continue;
+    if (/^\[[A-Za-z]+\]$/.test(line)) { section = line.slice(1, -1); if (!allowed[section] || seen.has(section)) throw new Error("Unsafe roaming supervisor definition."); seen.add(section); continue; }
+    const key = line.slice(0, line.indexOf("="));
+    if (!allowed[section]?.includes(key) || key === "Environment" && !/^Environment="(?:SPIDER_GLOBAL_ROOT|SPIDER_ROAM_PI|PI_CODING_AGENT_DIR|SPIDER_ROAM_HC|HC_SESSION|HC_SOCKET|PATH)=/.test(line)) throw new Error("Unsafe roaming supervisor definition.");
+    const id = key === "Environment" ? `${section}:Environment:${/^Environment="([^=]+)=/.exec(line)?.[1]}` : `${section}:${key}`;
+    if (seen.has(id)) throw new Error("Unsafe roaming supervisor definition."); seen.add(id);
+  }
+  return result;
+}
+
 export async function removeLocalSupervisor(ports: SupervisorInstallPorts, rootLine: string, v0: boolean): Promise<string | null> {
   const name = v0 ? v0Unit : legacyUnit, file = join(ports.unitDir, name);
   assertTestConfigPath(file);

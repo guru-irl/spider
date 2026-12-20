@@ -182,8 +182,10 @@ it("home committed and repo still v14", async () => {
   const home = openDbReadOnly(f.f.workFiles[0])!;
   try {
     expect(home.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B","Repo original"]);
-    expect(home.prepare("SELECT id FROM ledger_work WHERE goal='Repo original'").pluck().all())
-      .toEqual([`work:${JSON.stringify(["todo","parent","c".repeat(32)])}`]);
+    expect(home.prepare("SELECT id FROM ledger_work ORDER BY goal").pluck().all()).toEqual([
+      `work:${JSON.stringify(["todo","parent","b".repeat(32)])}`,
+      `work:${JSON.stringify(["todo","parent","c".repeat(32)])}`,
+    ]);
   } finally {home.close();}
 });
 

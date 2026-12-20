@@ -378,3 +378,20 @@ test("resuming a linked instruction removes only its matching temporary without 
   expect(readFileSync(file)).toEqual(bytes);
   expect(readFileSync(join(dir,`.instruction-${targets[1]}`),"utf8")).toBe("other");
 });
+
+test("a sibling settling just before the unpublished write does not strand the intent", async () => {
+  const f = fixture(), transition = f.ports.transition;
+  const sibling = {target:targets[0],action:actions[0],step:"preflight" as const};
+  const first = await transition(f.directory,0,{...sibling,kind:"intent"});
+  let calls = 0;
+  f.ports.preconditions = async () => ++calls === 2 ? denied("authority","not-authorized") : proofs(2000);
+  f.ports.transition = async (dir:string,rev:number,event:{kind:string}) => {
+    if (event.kind === "unpublished" && !f.read().targets[0].history[0].result) {
+      await transition(dir,rev,{...sibling,kind:"success",digest:"c".repeat(64)});
+    }
+    return transition(dir,rev,event);
+  };
+  const run = await advance(first,undefined,f.ports);
+  expect(run.targets.map(t => t.history[0].result?.kind)).toEqual(["success","unpublished"]);
+  expect(readdirSync(join(f.directory,"outbox"))).toEqual([]);
+});

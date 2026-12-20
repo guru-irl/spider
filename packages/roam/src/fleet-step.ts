@@ -243,11 +243,22 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
       run = await serialized(run.directory, () => ports.transition(run.directory,run.revision,{...intent,kind:"intent"}));
       const granted = run;
       const settle = (unknown = false) => serialized(granted.directory, async () => {
-        const current = await ports.openRun(granted.directory);
-        checkIntent(granted,current,action);
-        return ports.transition(current.directory,current.revision,unknown
-          ? { ...intent, kind:"observe", reason:"unknown-effect" }
-          : { ...intent, kind:"unpublished" });
+        // The record lock checks the revision at append. A different writer
+        // may have folded a sibling since our read; retry only on progress.
+        let previous = granted.revision-1;
+        while (true) {
+          const current = await ports.openRun(granted.directory);
+          checkIntent(granted,current,action);
+          if (current.revision <= previous) throw Error("revision-conflict");
+          previous = current.revision;
+          try {
+            return await ports.transition(current.directory,current.revision,unknown
+              ? { ...intent, kind:"observe", reason:"unknown-effect" }
+              : { ...intent, kind:"unpublished" });
+          } catch (error) {
+            if (!(error instanceof Error && error.message === "revision-conflict")) throw error;
+          }
+        }
       });
       let reason:Reason|undefined, global = true;
       try {

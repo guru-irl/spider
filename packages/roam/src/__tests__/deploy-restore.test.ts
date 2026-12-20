@@ -66,7 +66,7 @@ async function fixture(count=0,abort=false) {
     return {artifact:{name,bytes:data.length,sha256:hash(data)},from:{run,action:q.action,slot}};
   }
   let ordinal=0;
-  function request(step:Request['step'],prior?:{journal:Ref;observation:Ref},restart?:RestartInputs):Request {
+  function request(step:Extract<Request['step'],Request['verb']>,prior?:{journal:Ref;observation:Ref},restart?:RestartInputs):Request {
     const inputs=restart ?? {version:1,...(prior?{prior}:{})},action=actionId(run,target,step,specSha256,++ordinal);
     const q:Request={version:1,run,parent:run,action,step,verb:step,target,ordinal,revision:ordinal,intentAt:ordinal*100,
       input,specSha256,workerSha256,inputsSha256:hash(canonicalJson(inputs)),role:'act',nonce:randomUUID(),...(restart?{session:sessions[0].home.sessionId}:{})};
@@ -143,6 +143,7 @@ async function fixture(count=0,abort=false) {
     return request('finish');
   }
   async function replacement(old:Request,outcome:'partial'|'unknown'='partial') {
+    if (old.step!=='resume' && old.step!=='finish') throw Error('invalid fixture step');
     const {nonce,observation}=await observe(old),prior={journal:ref(old,'continuation.json'),observation};
     const q=request(old.step,prior),closed=ref(resume,'closed-pause.json');plan.closed=closed;
     const verify=createContinuationVerifier({recoverOutcome:async()=>({request:q,prior,closed,generation:2,boot:'boot',nonce,writer:'settled',outcome,
@@ -205,6 +206,7 @@ for (const point of ['release','permit','definitions','start','normal','keep']) 
     await expect(f.runJob(old)).rejects.toThrow(finishing?'keep not restored':'interrupted');
     f.crash('');
     await expect(f.runJob(old)).rejects.toThrow();
+    if (old.step!=='resume' && old.step!=='finish') throw Error('invalid fixture step');
     await expect(f.runJob(f.request(old.step))).rejects.toThrow('not-authorized');
     const {q,verdict}=await f.replacement(old);
     expect(verdict.check.ok).toBe(true);

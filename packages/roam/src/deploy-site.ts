@@ -25,6 +25,7 @@ import { readInputs } from "./deploy-action";
 import { parsePauseInputs, pauseProvider, stopProvider, withPauseInputs } from "./deploy-pause";
 import { assertQuiet } from "./deploy-roster";
 import { parseReplacements } from "./deploy-replacements";
+import { resumeProvider, finishProvider } from "./deploy-restore";
 
 export type Ref = Stage["manifest"];
 type Pin = Stage["node"];
@@ -172,6 +173,7 @@ export type SitePorts = {
   parseReplacements(bytes: Buffer, run: string, action: string): Replacements;
   restoreExpected(run: FleetRun, action: Action, record: SiteRecord): Promise<ExpectedEffect>;
   serviceInputs(run: FleetRun, action: Action, record: SiteRecord): Promise<unknown>;
+  authorizeAbort?(run: FleetRun, failed: import("./fleet-record").Entry, request: Request | null): Promise<import("./deploy-abort-driver").AbortGuard | null>;
 };
 export type SitePlan = { inputs: unknown; expected: ExpectedEffect | null };
 export type SiteAdapters = Omit<SitePorts, "workerFor" | "presenceBuild" | "sessionDigest" | "restartSelectionSha256" |
@@ -195,18 +197,19 @@ const digest = /^[a-f0-9]{64}$/;
 function check(value: unknown): asserts value { if (!value) throw Error("evidence-conflict"); }
 // A descriptor alone is not an origin. Match the whole descriptor in the
 // authenticated journal, not a file listing or a digest-to-path cache.
-export function migrationPin(run: FleetRun, journal: MigrationJournal, machine: MachineId, artifact: Artifact): MigrationPin {
-  check(run.spec.machines.includes(machine) && digest.test(artifact.sha256) && Number.isSafeInteger(artifact.bytes) && artifact.bytes >= 0 &&
-    /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(artifact.name));
-  const matches = journal.producers(run).filter(p => p.machine === machine && same(p.ref.artifact, artifact));
+export function migrationPin(run: FleetRun, journal: MigrationJournal, machine: MachineId, ref: Ref): MigrationPin {
+  check(ref && ref.artifact && ref.from && run.spec.machines.includes(machine));
+  const { artifact, from } = ref;
+  check(digest.test(artifact.sha256) && Number.isSafeInteger(artifact.bytes) && artifact.bytes >= 0 &&
+    /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(artifact.name) && from.run === run.spec.run && digest.test(from.action) &&
+    (["act", "in", "inputs"].includes(from.slot) || /^observe-[a-f0-9]{32}$/.test(from.slot)));
+  const matches = journal.producers(run).filter(p => p.machine === machine && same(p.ref, ref));
   check(matches.length === 1);
-  const { from } = matches[0].ref;
-  check(from.run === run.spec.run && digest.test(from.action) && (["act", "in", "inputs"].includes(from.slot) || /^observe-[a-f0-9]{32}$/.test(from.slot)));
   return structuredClone(matches[0]);
 }
 
-export async function readMigrationPin(run: FleetRun, journal: MigrationJournal, machine: MachineId, artifact: Artifact): Promise<Buffer> {
-  const pin = migrationPin(run, journal, machine, artifact);
+export async function readMigrationPin(run: FleetRun, journal: MigrationJournal, machine: MachineId, ref: Ref): Promise<Buffer> {
+  const pin = migrationPin(run, journal, machine, ref);
   const bytes = await journal.read(pin);
   check(bytes.length === pin.ref.artifact.bytes && hash(bytes) === pin.ref.artifact.sha256);
   return bytes;
@@ -390,7 +393,7 @@ async function captureResults(run: FleetRun, q: Request, channel: Pick<SitePipel
 }
 
 type Delta = Partial<SiteRecord>;
-const recorded = new Set<Phase>(["stage", "pause", "stop", "install", "restart"]);
+const recorded:ReadonlySet<string> = new Set(["stage", "pause", "stop", "install", "restart"]);
 function deltaFile(run: FleetRun, action: string) {
   check(digest.test(action));
   return join(run.directory, `${action}.site`);
@@ -535,6 +538,24 @@ export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" 
   return {
     ...channel, cut,
     cancelled: (run, q) => ports.cancelled(run, q),
+    async authorizeAbort(run, failed, request) {
+      bound(run, machine);
+      if (!ports.authorizeAbort || ports.cut || failed.intent.target!==machine ||
+          !run.targets.find(target=>target.target===machine)?.history.some(entry=>same(entry,failed))) return null;
+      return ports.authorizeAbort(run,failed,request);
+    },
+    async restoreInputs(run, failed, action) {
+      bound(run, action.target);
+      const target=run.targets.find(row=>row.target===machine), record=readSiteRecord(run,machine);
+      check(!ports.cut && record && target && failed.intent.target===machine && target.history.some(entry=>same(entry,failed)) &&
+        failed.result?.kind==="failed" && ["pause","stop"].includes(failed.intent.step) && action.step==="resume");
+      const input=await ports.serviceInputs(run,action,record), effect=await ports.restoreExpected(run,action,record);
+      check(input && effect);
+      const data=json(input), {document,expected}=paths(run,action.operationId);
+      check(data.length<=limit);
+      immutable(document,data); immutable(expected,json(effect));
+      return hash(data);
+    },
     async inputsSha256(run, action) {
       bound(run, action.target);
       const { document, expected } = paths(run, action.operationId);
@@ -652,8 +673,6 @@ export type ProductionProviderDependencies = {
   pause(site: Site, q: Request): import("./deploy-preflight").PauseBindingDependencies;
   restart: Omit<import("./deploy-supervisor").RestartPorts, "readInputs">;
   health: import("./deploy-health").HealthDependencies;
-  resumeProvider: Provider;
-  finishProvider: Provider;
   finalAdoption(site: Site, q: Request): Promise<Check>;
   migrationCold?: Cold;
 };
@@ -677,7 +696,7 @@ export function productionProviders(deps: ProductionProviderDependencies): Reado
     installProvider: createProductionInstallProvider(deps.install), verifyProvider: verifier,
     restartProvider, restartPorts: { ...deps.restart, readInputs },
     healthProvider: createProductionHealthProvider(deps.health), adoptionProvider, emptyRestart: adoptionProvider,
-    resumeProvider: deps.resumeProvider, finishProvider: deps.finishProvider, finalAdoption: deps.finalAdoption,
+    resumeProvider, finishProvider, finalAdoption: deps.finalAdoption,
     readInputs, parsePauseInputs, assertQuiet, parseRestartInputs, restartArtifacts, migrationCold: deps.migrationCold,
   });
 }

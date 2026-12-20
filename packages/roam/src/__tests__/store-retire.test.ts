@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs, { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
@@ -1337,19 +1338,40 @@ function heldRow(pid: number, fd: string, file: string) {
   return { pid, fd, path: file, dev: String(info.dev), ino: String(info.ino) };
 }
 
-it("finds a held transcript by its header regardless of its filename", async () => {
+it("finds a held nonstandard transcript when its candidate path is supplied", async () => {
   const f = fixture(), transcript = join(f.root, "custom-name.txt"), cwd = f.anchor;
   writeFileSync(transcript, `${JSON.stringify({ type: "session", id: "session" })}\n`);
   const rows = [heldRow(123, "3r", transcript), { pid: 123, fd: "cwd", path: cwd }];
   const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
-  expect(await port.inspect(["session"], [])).toEqual({ sessions: ["session"], cwds: [cwd] });
+  expect(await port.inspect(["session"], [], undefined, [{sessionId:'session',path:transcript}])).toEqual({ sessions: ["session"], cwds: [cwd] });
+});
+
+it.each(['/', 'ancestor', 'unrelated'] as const)('reports an open selected store with %s cwd', async location => {
+  const f=fixture('stub-store'), cwd=location==='/'?'/':location==='ancestor'?f.anchor:f.root;
+  const rows=[heldRow(123,'3r',f.dbPath),{pid:123,fd:'cwd',path:cwd}];
+  const port=createRetireHolderPort({scan:async()=>rows,birth:async()=>'birth'});
+  expect(await port.inspect([], [f.dbPath], [f.project,f.dbPath])).toMatchObject({heldPaths:[f.dbPath]});
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
+});
+
+it('reads only candidate session transcript paths during binding checks', async () => {
+  const f=fixture(), selected=join(f.root,'timestamp_selected.jsonl'), unrelated=join(f.root,'timestamp_unrelated.jsonl');
+  writeFileSync(selected,`${JSON.stringify({type:'session',id:'selected'})}\n`);
+  writeFileSync(unrelated,`${JSON.stringify({type:'session',id:'unrelated'})}\n`);
+  const otherInode=statSync(unrelated).ino, original=fs.readSync;let unrelatedReads=0;
+  vi.spyOn(fs,'readSync').mockImplementation(((fd:number,...args:unknown[])=>{if(fs.fstatSync(fd).ino===otherInode) unrelatedReads++;return (original as Function)(fd,...args);}) as typeof fs.readSync);
+  syncBuiltinESMExports();onTestFinished(()=>{vi.restoreAllMocks();syncBuiltinESMExports();});
+  const rows=[heldRow(123,'3r',selected),heldRow(123,'4r',unrelated),{pid:123,fd:'cwd',path:f.anchor}];
+  const port=createRetireHolderPort({scan:async()=>rows,birth:async()=>'birth'});
+  expect(await port.inspect(['selected'],[],[f.project])).toMatchObject({sessions:['selected']});
+  expect(unrelatedReads).toBe(0);
 });
 
 it("finds the cwd of a process holding a project database", async () => {
   const f = fixture("stub-store");
   const rows = [heldRow(123, "4u", f.dbPath), { pid: 123, fd: "cwd", path: f.project }];
   const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
-  expect(await port.inspect([], [f.dbPath])).toEqual({ sessions: [], cwds: [f.project] });
+  expect(await port.inspect([], [f.dbPath])).toEqual({ sessions: [], cwds: [f.project], heldPaths: [f.dbPath] });
 });
 
 it("protects a process holding an unregistered SQLite store with a nonstandard filename", async () => {
@@ -1365,7 +1387,7 @@ it("protects a process holding only a registered database sidecar", async () => 
   writeFileSync(`${database}-wal`, "");
   const rows = [heldRow(123, "4u", `${database}-wal`), { pid: 123, fd: "cwd", path: f.anchor }];
   const port = createRetireHolderPort({ scan: async () => rows, birth: async () => "birth" });
-  expect(await port.inspect([], [database])).toEqual({ sessions: [], cwds: [f.anchor] });
+  expect(await port.inspect([], [database])).toEqual({ sessions: [], cwds: [f.anchor], heldPaths: [database] });
 });
 
 it("refuses holder inventory when an open database process has no cwd", async () => {
@@ -1652,7 +1674,8 @@ it("requires same-user coverage and applies modes only for another human UID", a
   await expect(verifyRetireCoverage(rows, [], unknown, uid, [f.dbPath])).rejects.toThrow("holder-unavailable");
   chmodSync(f.dbPath, 0o640);
   await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
-  await expect(verifyRetireCoverage(rows.filter(row => row.uid !== foreign), [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
+  await expect(verifyRetireCoverage(rows.filter(row => row.uid !== foreign && row.uid !== 500), [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
+  if (uid!==500) await expect(verifyRetireCoverage([{pid:12,uid},{pid:14,uid:500}], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({unknownPaths:[f.dbPath]});
   chmodSync(f.dbPath, 0o600); writeFileSync(`${f.dbPath}-wal`, "", { mode: 0o644 });
   await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
 });
@@ -1771,19 +1794,47 @@ it("does not hold a candidate for a privacy denial on an unrelated open file", a
   await expect(port.inspect(["session"], [f.dbPath], [f.project, f.dbPath])).resolves.toMatchObject({ sessions: [], cwds: [] });
 });
 
-it("records trusted and other-user counts in the private plan", async () => {
+it("records the other-human flag rather than UID counts in the plan digest", async () => {
   const f = fixture(), rows = [{ pid: 123, fd: "cwd", path: f.anchor }];
   const processes = [...Array.from({ length: 4 }, (_, i) => ({ pid: i + 1, uid: 0 })), ...Array.from({ length: 3 }, (_, i) => ({ pid: i + 5, uid: 200 })), ...Array.from({ length: 2 }, (_, i) => ({ pid: i + 8, uid: 999 }))];
   const port = createRetireHolderPort({ scan: async () => ({ rows, processes, observed: [], uid: 12345 }), probe: async () => "unknown", birth: async () => "birth" });
   const result = await retireStores({ ...f, holders: port });
-  expect(result.plan.observations).toContainEqual({ holders: { trustedUids: { "0": 4, "200": 3 }, otherUids: { "999": 2 } } });
+  expect(result.plan.observations).toContainEqual({ holders: { otherHuman: true, heldPaths: [] } });
 });
 
-it("records explicit zero UID counts in the private plan", async () => {
+it("ignores volatile per-UID process counts but binds the other-human flag", async () => {
+  const f=fixture(), uid=process.getuid!(), other=uid===500?501:500;let calls=0;
+  const port=createRetireHolderPort({async scan(){
+    const processes=[{pid:123,uid},{pid:124,uid:other},...Array.from({length:++calls%3},(_,i)=>({pid:200+i,uid:0}))];
+    return {rows:[{pid:123,fd:'cwd',path:f.anchor}],processes,observed:[123],uid};
+  },probe:async()=> 'absent',birth:async()=> 'birth'});
+  const a=await retireStores({...f,holders:port}), b=await retireStores({...f,holders:port});
+  expect(a.digest).toBe(b.digest);
+  const clear=await retireStores({...f,holders:{inspect:async()=>({sessions:[],cwds:[],otherHuman:false})}});
+  expect(a.digest).not.toBe(clear.digest);
+});
+
+it("records an explicit false other-human flag in the private plan", async () => {
   const f = fixture(), rows = [{ pid: 123, fd: "cwd", path: f.anchor }];
   const port = createRetireHolderPort({ scan: async () => ({ rows, processes: [{ pid: 123, uid: 12345 }], observed: [123], uid: 12345 }), probe: async () => "unknown", birth: async () => "birth" });
   const result = await retireStores({ ...f, holders: port });
-  expect(result.plan.observations).toContainEqual({ holders: { trustedUids: {}, otherUids: {} } });
+  expect(result.plan.observations).toContainEqual({ holders: { otherHuman: false, heldPaths: [] } });
+});
+
+it.each(
+  (['absent-registration','stub-store','legacy-store'] as const).flatMap(kind=>
+    (['root','ancestor','unrelated'] as const).map(location=>({kind,location})))
+)('refuses a child-held $kind store with $location cwd', async ({kind,location}) => {
+  const f=fixture(kind==='absent-registration'?'absent-registration':'stub-store',true);
+  mkdirSync(dirname(f.dbPath),{recursive:true});
+  const held=kind==='stub-store'?f.dbPath:`${f.dbPath}-wal`;
+  if (held!==f.dbPath) writeFileSync(held,'sidecar',{mode:0o600});
+  if (kind==='legacy-store') writeFileSync(f.expectFile,canonicalJson([legacyEntry(f)]),{mode:0o600});
+  const cwd=location==='root'?'/':location==='ancestor'?f.anchor:f.root;
+  const child=spawn(process.execPath,['-e',`const fs=require('node:fs'); fs.openSync(process.argv[1],'r'); console.log('ready'); setInterval(()=>{},10000);`,held],{cwd,stdio:['ignore','pipe','pipe']});
+  onTestFinished(async()=>{if(child.exitCode===null){child.kill('SIGTERM');await once(child,'exit');}});
+  const [message]=await once(child.stdout!,'data');expect(String(message)).toContain('ready');
+  await expect(retireStores({...f,holders:undefined})).rejects.toThrow('store-held');
 });
 
 it.skipIf(process.platform !== "darwin")("runs the real holder adapter for an unrelated synthetic candidate", async () => {

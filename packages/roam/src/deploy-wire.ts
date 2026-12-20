@@ -21,11 +21,17 @@ export type Roster = { sessions:readonly Session[]; jobs:readonly Job[]; externa
   busy:readonly {session:string;kind:"turn"|"child"|"write";ageMs:number}[] };
 export const deployPhases = ["preflight","stage","pause","stop","install","verify","resume","health","restart","adoption","finish"] as const;
 export type Phase = typeof deployPhases[number];
-export type Verb = Phase;
+export const prepareVerbs = ["catalog:retire","db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan","db:distribute"] as const;
+export const convertVerbs = ["db:inventory","db:repeat","db:preflight","db:apply","db:export","db:proof","db:committed"] as const;
+export const pinVerbs = ["pin:backup-a","pin:backup-b"] as const;
+export type DbVerb = typeof prepareVerbs[number] | typeof convertVerbs[number];
+export type ChildVerb = DbVerb | typeof pinVerbs[number];
+export type Verb = Phase | ChildVerb;
+export type Step = Phase | "prepare" | "convert";
 export type Role = "act"|"observe";
 export type Request = {
   version:1; run:string; target:MachineId; action:Digest; parent:string; ordinal:number; revision:number; intentAt:number;
-  step:Phase; verb:Verb; role:Role; nonce:string; specSha256:Digest; workerSha256:Digest; inputsSha256:Digest|null; input:Artifact; session?:string;
+  step:Step; verb:Verb; role:Role; nonce:string; specSha256:Digest; workerSha256:Digest; inputsSha256:Digest|null; input:Artifact; session?:string;
 };
 export type ProviderArtifact = Artifact & {artifacts?:readonly Artifact[]};
 export type ProviderObservation = Observation & {artifacts?:readonly Artifact[]};
@@ -49,6 +55,7 @@ const path = (v:unknown):v is string => text(v,4096) && isAbsolute(v) && resolve
 const filename = (v:unknown):v is string => typeof v === "string" && /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(v);
 const slotName = (v:unknown):v is string => typeof v === "string" && (v === "in" || v === "inputs" || v === "act" || /^observe-[a-f0-9]{32}$/.test(v));
 export const isPhase = (v:unknown):v is Phase => deployPhases.some(p => p === v);
+export const isVerb = (v:unknown):v is Verb => isPhase(v) || [...prepareVerbs,...convertVerbs,...pinVerbs].some(p => p === v);
 function shape(v:unknown,fields:string,optional?:string):v is Record<string,unknown> {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const required = fields.split(" ");
@@ -80,7 +87,7 @@ export function canonicalJson(value:unknown):string {
   return JSON.stringify(value);
 }
 export function actionId(parent:string,machine:MachineId,verb:Verb,inputSha256:Digest,ordinal:number):Digest {
-  check((uuid(parent) || digest(parent)) && isMachineId(machine) && isPhase(verb) && digest(inputSha256) && uint(ordinal));
+  check((uuid(parent) || digest(parent)) && isMachineId(machine) && isVerb(verb) && digest(inputSha256) && uint(ordinal));
   return createHash("sha256").update(canonicalJson({parent,machine,verb,inputSha256,ordinal})).digest("hex");
 }
 function envelope(v:Record<string,unknown>) {
@@ -89,8 +96,12 @@ function envelope(v:Record<string,unknown>) {
 function request(v:unknown):Request {
   check(shape(v,"version run target action parent ordinal revision intentAt step verb role nonce specSha256 workerSha256 inputsSha256 input","session") && envelope(v));
   check(isMachineId(v.target) && (v.parent === v.run || digest(v.parent)) && typeof v.parent === "string" && uint(v.ordinal) && uint(v.revision) && uint(v.intentAt));
-  check(isPhase(v.step) && v.verb === v.step && digest(v.specSha256) && (v.inputsSha256 === null || digest(v.inputsSha256)) && isArtifact(v.input) && (!Object.hasOwn(v,"session") || uuid(v.session)));
-  check(v.action === actionId(v.parent,v.target,v.step,v.input.sha256,v.ordinal));
+  const compatible = isPhase(v.step) && v.verb === v.step;
+  const child = v.parent !== v.run && !Object.hasOwn(v,"session") && (v.step === "prepare"
+    ? [...prepareVerbs,...pinVerbs].some(verb => verb === v.verb)
+    : v.step === "convert" && convertVerbs.some(verb => verb === v.verb));
+  check((compatible || child) && isVerb(v.verb) && digest(v.specSha256) && (v.inputsSha256 === null || digest(v.inputsSha256)) && isArtifact(v.input) && (!Object.hasOwn(v,"session") || uuid(v.session)));
+  check(v.action === actionId(v.parent,v.target,v.verb,v.input.sha256,v.ordinal));
   return v as Request;
 }
 function receipt(v:unknown):WireReceipt {

@@ -57,7 +57,13 @@ function instruction(site:Site,q:Request) {
   requireProof(privateBytes(artifactPath(site,q.run,q.action,'act','request.json'),65536).equals(encodeRequest(q)));
   const bytes = privateBytes(artifactPath(site,q.run,q.action,'inputs','inputs.json'),1048576);
   requireProof(hash(bytes)===q.inputsSha256);
-  return document(bytes);
+  const value=document(bytes), finish=value.finish;
+  if (q.step==='finish' && finish && typeof finish==='object' && !Array.isArray(finish) && Object.hasOwn(finish,'prior')) {
+    const {prior,...payload}=finish as Record<string,unknown>;
+    requireProof(!Object.hasOwn(value,'prior'));
+    return {...value,finish:payload,prior};
+  }
+  return value;
 }
 async function closedFence(site:Site,run:string) {
   const state = await readAdmission(site.root), marker = readPause(site.root);

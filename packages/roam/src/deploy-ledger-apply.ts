@@ -9,6 +9,7 @@ import type { Digest, FleetRun } from "./fleet-record";
 import { createCommitApply, ForwardOnly, type ApplyIntent, type ApplyRecord } from "./deploy-ledger-intent";
 import { homeProofKey } from "./deploy-ledger-order";
 import type { At, Cut, Driver, Inputs, WriteVerb } from "./deploy-migration";
+import { migrationOrdinal } from "./fleet-migration";
 import type { LedgerPlan } from "./deploy-ledger-plan";
 import { createOrderedLocal, type LocalCut, type LocalPorts, type Unit } from "./deploy-ledger-local";
 export type { Driver } from "./deploy-migration";
@@ -16,19 +17,18 @@ type Repeat = {plan:LedgerPlan; units:readonly Unit[]};
 type ColdResult = {census:CensusResult; restarters:RestarterCheck};
 type FileState = {file:string; machine:MachineId} & ({state:"untouched"|"unknown"}|{state:"committed"; schema:number; backup:Artifact});
 type Job = {unit:Unit} & (
-  {verb:"db:apply"; proof?:Artifact} | {verb:"db:export"; key:string} |
-  {verb:"db:proof"; proofs:readonly Artifact[]; completed:readonly {unit:string;machine:MachineId;artifact:Artifact}[]} | {verb:"db:committed"}
+  {verb:"db:apply"; proof?:Ref} | {verb:"db:export"; key:string} |
+  {verb:"db:proof"; proofs:readonly Ref[]; completed:readonly {unit:string;machine:MachineId;ref:Ref}[]} | {verb:"db:committed"}
 );
 export type ApplyPorts = {
   record:ApplyRecord;
   // Reclose admission first. Only contain positively identified successors, never a transaction.
   contain(d:Driver):Promise<void>;
   settle(d:Driver):Promise<{run:FleetRun; state:"settled"|"in-flight"|"unknown"}>;
-  requireTrial(d:Driver):Promise<Artifact>;
-  repeatLedger(d:Driver,pin:Artifact):Promise<Repeat>;
-  reopenSealed(d:Driver,pin:Artifact,intent:ApplyIntent):Promise<Repeat>;
-  confirmCut(run:FleetRun,plan:Digest):Promise<Artifact>;
-  locate(machine:MachineId,artifact:Artifact):Ref;
+  requireTrial(d:Driver):Promise<Ref>;
+  repeatLedger(d:Driver,pin:Ref):Promise<Repeat>;
+  reopenSealed(d:Driver,pin:Ref,intent:ApplyIntent):Promise<Repeat>;
+  confirmCut(run:FleetRun,plan:Digest):Promise<Ref>;
   checked(plan:LedgerPlan):Promise<readonly CheckedFile[]>;
   cold(machine:MachineId):Promise<ColdResult>;
   // B07 reconstructs committed bindings and verifies the actual product backup on every sample.
@@ -38,11 +38,11 @@ export type ApplyPorts = {
   // Check exact answer or same-cut renewal, reservation, owners, staged pins and continuous exclusion.
   authorize(d:Driver,plan:LedgerPlan,answer:Ref):Promise<void>;
   // Materialize canonical inputs only. Use the saved unit ID and settled prior attempt to
-  // allocate a fresh continuation ordinal. No intent or grant here.
-  prepare(d:Driver,plan:LedgerPlan,job:Job):Promise<{input:Artifact; ordinal:number; parent:Digest}>;
+  // allocate a fresh continuation sample. No intent or grant here.
+  prepare(d:Driver,plan:LedgerPlan,job:Job):Promise<{input:Ref; sample:number; parent:Digest}>;
   dispatchRecorded(run:FleetRun,intent:ApplyIntent):Promise<void>;
   proof(bytes:Buffer):HomeProof;
-  verifyCommitted(unit:Unit,artifact:Artifact):Promise<void>;
+  verifyCommitted(unit:Unit,ref:Ref):Promise<void>;
 };
 
 function requireCut(ok:unknown):asserts ok {
@@ -120,17 +120,17 @@ async function scan(p:ApplyPorts,d:Driver,r:Repeat) {
   return pending;
 }
 
-async function verifiedProof(p:ApplyPorts,d:Driver,files:readonly CheckedFile[],a:Artifact,key:string) {
-  const bytes = await d.read(d.run.spec.hub,a);
+async function verifiedProof(p:ApplyPorts,d:Driver,files:readonly CheckedFile[],ref:Ref,key:string) {
+  const bytes = await d.read(d.run.spec.hub,ref), a = ref.artifact;
   requireCut(bytes.length===a.bytes && createHash("sha256").update(bytes).digest("hex")===a.sha256);
   const proof = p.proof(bytes);
   requireCut(homeProofKey(files,proof)===key);
   return proof;
 }
 
-export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise<void> {
+export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void> {
   const commitApply = createCommitApply(p.record);
-  return async function convertLedger(d:Driver,pin:Artifact):Promise<void> {
+  return async function convertLedger(d:Driver,pin:Ref):Promise<void> {
     requireCut(d.cut.mode==="apply" && d.cut.id==="ledger-v15");
     let forward = true;
     try {
@@ -154,7 +154,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
       const producers = coverage(d,r,files);
       if (latch) requireCut(latch.plan===plan.confirm && latch.unit===units[0].id &&
         latch.child.verb==="db:apply" && latch.child.step==="convert" && latch.child.target===units[0].machine &&
-        latch.firstApply.sha256===latch.child.inputsSha256 && latch.answer.from.run===d.run.spec.run);
+        latch.firstApply.artifact.sha256===latch.child.inputsSha256 && latch.firstApply.from.run===d.run.spec.run && latch.answer.from.run===d.run.spec.run);
       const pending = await scan(p,d,r);
       if (!latch && pending.size!==files.length) throw new ForwardOnly();
       async function settledRun() {
@@ -170,7 +170,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
         if (observed.size!==pending.size || ![...observed].every(f=>pending.has(f))) throw new ForwardOnly();
       }
       const current = await settledRun();
-      const answer = latch?.answer ?? p.locate(hub,await p.confirmCut(current,plan.confirm));
+      const answer = latch?.answer ?? await p.confirmCut(current,plan.confirm);
       requireCut(answer.from.run===current.spec.run);
       async function guard() {
         await quiet(p,d);
@@ -179,26 +179,26 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
       }
       async function effect(job:Exclude<Job,{verb:"db:apply"}>) {
         await guard();
-        const {input,ordinal} = await p.prepare(d,plan,job);
+        const {input,sample} = await p.prepare(d,plan,job);
         await guard();
-        return d.effect(job.unit.machine,job.verb,input,ordinal);
+        return d.effect(job.unit.machine,job.verb,input,sample);
       }
-      async function copy(from:MachineId,to:MachineId,a:Artifact) {
+      async function copy(from:MachineId,to:MachineId,a:Ref) {
         if (from===to) return a;
         await guard();
         const result = await d.transfer(from,to,a);
-        requireCut(result.sha256===a.sha256 && result.bytes===a.bytes);
+        requireCut(result.artifact.sha256===a.artifact.sha256 && result.artifact.bytes===a.artifact.bytes);
         return result;
       }
-      const exports = new Map<string,Artifact>(), committed = new Map<string,Artifact>();
+      const exports = new Map<string,Ref>(), committed = new Map<string,Ref>();
       const byId = new Map(units.map(unit=>[unit.id,unit]));
       async function dependencies(unit:Unit) {
-        const proofs:Artifact[] = [], homes:HomeProof[] = [];
-        const completed:{unit:string;machine:MachineId;artifact:Artifact}[] = [];
+        const proofs:Ref[] = [], homes:HomeProof[] = [];
+        const completed:{unit:string;machine:MachineId;ref:Ref}[] = [];
         for (const id of unit.requires) {
           const source = byId.get(id), receipt = committed.get(id);
           requireCut(source && receipt && source.files.every(f=>!pending.has(fileKey(source.machine,f))));
-          completed.push({unit:id,machine:source.machine,artifact:await copy(source.machine,unit.machine,receipt)});
+          completed.push({unit:id,machine:source.machine,ref:await copy(source.machine,unit.machine,receipt)});
         }
         for (const key of unit.proofs) {
           const source = producers.get(key);
@@ -219,12 +219,12 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
         if (unit.files.some(f=>pending.has(fileKey(unit.machine,f)))) {
           const proof = await dependencies(unit);
           await guard();
-          const {input,ordinal,parent} = await p.prepare(d,plan,{unit,verb:"db:apply",proof});
+          const {input,sample,parent} = await p.prepare(d,plan,{unit,verb:"db:apply",proof});
           await unchanged();
           await guard();
           if (!latch) {
             const intent:ApplyIntent = {unit:unit.id,plan:plan.confirm,answer,firstApply:input,
-              child:{parent,ordinal,target:unit.machine,inputsSha256:input.sha256,step:"convert",verb:"db:apply"}};
+              child:{parent,ordinal:migrationOrdinal("convert","db:apply",sample),target:unit.machine,inputsSha256:input.artifact.sha256,step:"convert",verb:"db:apply"}};
             // Once the append starts, even an exception can mean a durable write.
             forward = true;
             const saved = await commitApply(current,intent);
@@ -232,7 +232,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Artifact)=>Promise
             await unchanged();
             await guard();
             await p.dispatchRecorded(saved,intent);
-          } else await d.effect(unit.machine,"db:apply",input,ordinal);
+          } else await d.effect(unit.machine,"db:apply",input,sample);
           await settledRun();
           for (const f of unit.files) pending.delete(fileKey(unit.machine,f));
           await unchanged();

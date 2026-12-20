@@ -1,5 +1,6 @@
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Digest, FleetRun } from "./fleet-record";
+import type { trialView } from "./fleet-migration";
 import type { Cut, DbVerb, Pin, Ref } from "./deploy-migration";
 import { canonicalJson } from "./deploy-wire";
 import { isMachineId } from "./machine-id";
@@ -75,7 +76,7 @@ export function replayTrial(cut:Cut,events:readonly TrialEvent[]):TrialState {
   }
   return parseTrial({cut:trusted,firstApply:null,permits,plan,restored});
 }
-const allowed = new Set<DbVerb>(["db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]);
+const allowed = new Set<DbVerb>(["db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]);
 function validChild(v:unknown,cut:Cut):v is Child {
   return shape(v,["parent","step","verb","target","ordinal","inputsSha256"]) && digest(v.parent) && v.step === "prepare" &&
     typeof v.verb === "string" && allowed.has(v.verb as DbVerb) && isMachineId(v.target) && Object.hasOwn(cut.old,v.target) &&
@@ -141,9 +142,9 @@ function observed(j:TrialJournal,p:Pin,kind:TrialProof["kind"],now:number,source
     found.revision > source.revision && found.revision < beforeRevision && found.observedAt >= Math.max(source.intentAt,after) && found.observedAt <= now && found.expiresAt >= now);
 }
 
-// The journal extension is a structural port until the v3 A01 codec is joined.
-// Its references must already be verified at their recorded producer locations.
-export function trialBarrier(state:TrialState,run:FleetRun,now:number):TrialBarrier {
+// References come from the authenticated v3 journal projection.
+type PolicyRun = FleetRun | ReturnType<typeof trialView>;
+export function trialBarrier(state:TrialState,run:PolicyRun,now:number):TrialBarrier {
   try {
     const s = parseTrial(state), cohort = Object.keys(s.cut.old).sort();
     if (!uint(now) || !object(run) || !("trial" in run) || !object(run.spec) || !Array.isArray(run.spec.machines) ||
@@ -269,7 +270,7 @@ export function trialBarrier(state:TrialState,run:FleetRun,now:number):TrialBarr
   } catch {return "hold";}
 }
 
-export function allowTrialChild(state:TrialState,run:FleetRun,now:number,child:Child):void {
+export function allowTrialChild(state:TrialState,run:PolicyRun,now:number,child:Child):void {
   if (trialBarrier(state,run,now) !== "prepare" || !("trial" in run)) throw Error("child-not-authorized");
   const j = parseJournal(run.trial,Object.keys(state.cut.old));
   allowChild(state.cut,child,j.planned);
@@ -278,7 +279,7 @@ export function allowTrialChild(state:TrialState,run:FleetRun,now:number,child:C
     j.children.some(c => c.child.parent === child.parent && c.child.target === child.target && c.child.ordinal === child.ordinal)) throw Error("child-not-authorized");
 }
 
-export function allowTrialStop(state:TrialState,run:FleetRun,now:number,target:MachineId,session:string):void {
+export function allowTrialStop(state:TrialState,run:PolicyRun,now:number,target:MachineId,session:string):void {
   if (trialBarrier(state,run,now) !== "stop" || !run.spec.homes.some(h => h.machine === target && h.sessionId === session)) throw Error("stop-not-authorized");
   const t = run.targets.find(row => row.target === target);
   if (!t || t.history.some(e => e.intent.step === "stop" && e.intent.session === session && e.result?.kind !== "unpublished")) throw Error("stop-not-authorized");

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { captureReadback, pinReadback } from "../fleet-observe";
 import { pinnedRequest } from "../fleet-step";
-import { driverJournal, type DriverEffects } from "../fleet-driver-journal";
+import { bindMigrationJournal, driverJournal, type DriverEffects } from "../fleet-driver-journal";
+import { bindTrialPolicy } from "../deploy-ledger-journal-bindings";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { actionId, canonicalJson, strictFleetJson, type Phase } from "../deploy-wire";
 import { eligible as compatibleGrant, openRun, transition, workerPins, type FleetSpec } from "../fleet-record";
@@ -70,7 +71,7 @@ function scenario(header = spec) {
     return action;
   }
   function child(parent:string,target:string,verb:ChildVerb,sample=0,step:"prepare"|"convert"="prepare") {
-    const ordinal = migrationOrdinal(step,verb,sample), input = pin(target,parent);
+    const ordinal = migrationOrdinal(step,verb,sample), input = pin(target,last[target]!);
     const inputsSha256 = input.ref.artifact.sha256;
     const action = ports.actionId(parent,target,verb,log.specSha256,ordinal);
     add({kind:"reserve",parent,target,verb,step,input,inputsSha256,sample,ordinal,action});
@@ -106,9 +107,31 @@ function scenario(header = spec) {
     add({kind:"close",outcome:"trial-complete"});
     return log;
   }
-  return {log,add,root,pause,stop,begin,child,prepare,complete};
+  return {log,add,root,pause,stop,begin,child,prepare,complete,last};
 }
 const replay = (log:MigrationLog) => replayMigration(log,spec,ports);
+
+test("trial stop grants refresh all permits under the journal policy",async()=>{
+  const s=scenario();s.pause();
+  for (const {event} of s.log.journal) if ((event.kind==='proof' && event.role==='permit') || event.kind==='permit') event.pin.ref.artifact.name='ledger-permit.json';
+  const state=replayMigration(s.log,spec,ports), checked:string[]=[];let revoked=0;
+  const bound=bindTrialPolicy(ports,{async stopDriver(){return {run:state,sites:machines,async check(){},stopSet:{async refresh(pin){checked.push(pin.machine);return pin;},async revoke(){revoked++;}}};},
+    async authorizePin(){return true;},async authorize(){return true;}});
+  const target=base.homes[0]!,event={kind:'intent' as const,target:target.machine,step:'stop' as const,session:target.sessionId,action:sha('new-stop'),inputsSha256:digest};
+  expect(await bound.beforeIntent(state,event,1000+s.log.revision)).toBe(true);
+  expect(checked.sort()).toEqual([...machines].sort());expect(revoked).toBe(0);
+  const denied=bindTrialPolicy(ports,{async stopDriver(){return {run:state,sites:machines,async check(){},stopSet:{async refresh(){throw Error('expired');},async revoke(){revoked++;}}};},
+    async authorizePin(){return true;},async authorize(){return true;}});
+  expect(await denied.beforeIntent(state,event,1000+s.log.revision)).toBe(false);expect(revoked).toBe(1);
+});
+
+test('trial policy admits a reserved settlement child after the stop barrier',async()=>{
+  const s=scenario();s.stop();const parent=s.begin('prepare'),target=machines[0]!,ordinal=migrationOrdinal('prepare','db:settle',0);
+  const input=pin(target,s.last[target]!),action=ports.actionId(parent,target,'db:settle',s.log.specSha256,ordinal);
+  s.add({kind:'reserve',parent,target,verb:'db:settle',step:'prepare',input,inputsSha256:input.ref.artifact.sha256,sample:0,ordinal,action});
+  const state=replay(s.log), policy=bindTrialPolicy(ports,{async stopDriver(){throw Error('unused');},async authorizePin(){return true;},async authorize(){return true;}});
+  expect(await policy.beforeIntent(state,{kind:'child',action},1000+s.log.revision)).toBe(true);
+});
 
 test("trial slots are fixed and disjoint even when providers reuse sample zero",()=>{
   const verbs = ["db:inventory","db:backup-a","db:sync","db:streams","db:streams","db:inventory","db:backup-b","db:collect","db:plan","db:settle","pin:backup-a","pin:backup-b"] as const;
@@ -257,7 +280,7 @@ test("restart after reservation or lost child reply never redispatches or consum
   grant=true;
   const saved = await journal.intent(child);
   expect(journal.pending(parent,hub)).toBeNull();
-  expect(saved).toEqual({fresh:true,action:ports.actionId(parent,hub,"db:settle",sha(spec),9)});
+  expect(saved).toEqual({fresh:true,ordinal:9,action:ports.actionId(parent,hub,"db:settle",sha(spec),9)});
   const again = migrationJournal(dir,spec,ports);
   expect(await again.intent(child)).toEqual({...saved,fresh:false});
   await expect(again.intent({...child,input:pin(hub,digest)})).rejects.toThrow();
@@ -296,7 +319,7 @@ test("apply starts only after the repeat preflight; an unknown first write remai
   const event = s.log.journal.at(-1)!.event;
   Object.assign(event,{outcome:"unknown",pin:null,observation:null});
   const state = replayMigration(s.log,apply,ports);
-  expect(state.firstApply).toEqual(pin(hub,parent).ref.artifact);
+  expect(state.firstApply).toEqual(pin(hub,s.last[hub]!));
   expect(state.children.at(-1)?.action).toBe(action);
   expect(state.outcome).toBe("blocked");
   expect(()=>trialView(state)).toThrow();
@@ -346,8 +369,9 @@ test("driver records the mapped slot once and settles a lost reply without dispa
   const bound:DriverEffects = {...effects,async dispatch(saved) { expect(saved.ordinal).toBe(9); sent++; throw Error("lost reply"); },
     async settle(saved) { return {kind:"result",action:saved.action,outcome:"success",pin:pin(hub,saved.action),observation:observation(hub,saved.action)}; }};
   const driver = driverJournal(journal,bound);
-  const request = {parent,step:"prepare",target:hub,verb:"db:settle",ordinal:0,input:pin(hub,parent),inputsSha256:null} as const;
+  const request = {parent,step:"prepare",target:hub,verb:"db:settle",sample:0,input:pin(hub,s.last[hub]!),inputsSha256:null} as const;
   const grant = await driver.intent(request);
+  expect(grant).toMatchObject({ordinal:9,fresh:true});
   const site:Parameters<typeof driver.dispatch>[2] = {ctx:{site:{...deployFakes().site,machine:hub,role:"hub"},
     stage:{archiveSha256:digest,workerSha256:workers[hub]!,node:{path:"/synthetic/node",sha256:digest},manifest:pin(hub,parent).ref},
     verify:refuse,local:null},route:null};
@@ -401,6 +425,15 @@ test("an apply cut cannot skip distribution, repeated planning or cohort preflig
   expect(()=>replayMigration(s.log,apply,ports)).toThrow();
 });
 
+test("a child cannot consume a descriptor attributed to an unrecorded producer",()=>{
+  const s = scenario(); s.stop(); const parent = s.begin("prepare");
+  s.child(parent,hub,"db:settle");
+  const reservation = s.log.journal.find(row=>row.event.kind==="reserve")!.event;
+  if (reservation.kind!=="reserve") throw Error();
+  reservation.input.ref.from.action = sha("unrecorded producer");
+  expect(()=>replay(s.log)).toThrow("record-invalid");
+});
+
 test("a stopped cohort without every successful settle cannot start backup A",()=>{
   const s = scenario(); s.stop(); const action = s.begin("prepare");
   for (const m of machines.slice(1)) s.child(action,m,"db:settle");
@@ -426,7 +459,7 @@ test("the driver can cross the stop barrier on verified empty sites without synt
   const last = s.log.journal.pop()!.event;
   s.log.revision--;
   await seed(dir,s.log);
-  const j = migrationJournal(dir,spec,ports), driver = driverJournal(j,effects);
+  const j = migrationJournal(dir,spec,ports), driver = bindMigrationJournal(dir,spec,ports,effects);
   const open = await driver.fleet.openRun(dir);
   expect(driver.stopped(open,open.lastAt)).toBe(false);
   await expect(driver.begin(open,"prepare")).rejects.toThrow();
@@ -439,6 +472,20 @@ test("the driver can cross the stop barrier on verified empty sites without synt
 });
 
 
+test("hub backup-set input is reserved under its pin action",()=>{
+  const s=scenario();s.stop();const parent=s.begin('prepare');
+  for (const m of machines) s.child(parent,m,'db:settle');
+  for (const m of machines) s.child(parent,m,'db:inventory');
+  for (const m of machines) s.child(parent,m,'db:backup-a');
+  const input=pin(hub,sha('backup-set'),'inputs');input.ref.artifact.name='inputs.json';
+  s.add({kind:'inputs',parent,verb:'pin:backup-a',pin:input});
+  const ordinal=migrationOrdinal('prepare','pin:backup-a',0), action=ports.actionId(parent,hub,'pin:backup-a',s.log.specSha256,ordinal);
+  s.add({kind:'reserve',parent,step:'prepare',target:hub,verb:'pin:backup-a',sample:0,ordinal,action,input,inputsSha256:input.ref.artifact.sha256});
+  s.add({kind:'child',action});
+  const child=replay(s.log).children.at(-1)!;
+  expect(child.document).toEqual(input);expect(child.ordinal).toBe(10);
+});
+
 test("re-entering the prepare hook reuses consumed inputs and completed transfers without a second grant",async({onTestFinished})=>{
   const dir = await mkdtemp(join(tmpdir(),"migration-"));
   onTestFinished(()=>rm(dir,{recursive:true,force:true}));
@@ -449,7 +496,7 @@ test("re-entering the prepare hook reuses consumed inputs and completed transfer
   input.ref.artifact={name:"inputs.json",bytes:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")};
   const record = migrationJournal(dir,spec,ports), driver = driverJournal(record,{...effects,inputs:async()=>input});
   await driver.inputs(parent,hub,"db:settle",bytes);
-  const request = {parent,step:"prepare",target:hub,verb:"db:settle",ordinal:0,input,inputsSha256:input.ref.artifact.sha256} as const;
+  const request = {parent,step:"prepare",target:hub,verb:"db:settle",sample:0,input,inputsSha256:input.ref.artifact.sha256} as const;
   const {action} = await driver.intent(request);
   const result = pin(hub,action), to = machines[1]!;
   const settled = await record.append((await record.read()).revision,{kind:"result",action,outcome:"success",pin:result,observation:observation(hub,action)});
@@ -458,7 +505,7 @@ test("re-entering the prepare hook reuses consumed inputs and completed transfer
   const reopened = migrationJournal(dir,spec,ports), resumed = driverJournal(reopened,effects);
   expect(await resumed.inputs(parent,hub,"db:settle",bytes)).toEqual(input);
   expect(resumed.pending(parent,hub)).toEqual({verb:"db:settle",pin:input});
-  expect(await resumed.intent(request)).toEqual({action,fresh:false});
+  expect(await resumed.intent(request)).toEqual({action,fresh:false,ordinal:9});
   expect(resumed.pending(parent,hub)).toBeNull();
   expect(await resumed.copy(result,to,parent)).toEqual(copy);
   expect((await reopened.read()).revision).toBe(before.revision);

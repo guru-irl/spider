@@ -141,8 +141,10 @@ async function context(site:Site,q:Request,abort:boolean) {
   };
   const prior=readInputs(site,q,value=>{
     requireState(value && typeof value==='object' && !Array.isArray(value));
-    if (!Object.hasOwn(value,'prior')) return null;
-    const {observation}=(value as {prior:{observation:Ref}}).prior;
+    const body=q.step==='finish' && Object.hasOwn(value,'finish') ? (value as {finish:unknown}).finish : value;
+    requireState(body && typeof body==='object' && !Array.isArray(body));
+    if (!Object.hasOwn(body,'prior')) return null;
+    const {observation}=(body as {prior:{observation:Ref}}).prior;
     const {artifact,from}=observation;
     requireState(from.run===q.run && artifact.name==='observation.json');
     const data=privateBytes(artifactPath(site,q.run,from.action,from.slot,artifact.name),1048576);

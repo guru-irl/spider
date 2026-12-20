@@ -38,7 +38,7 @@ const required = {
   restart:["homes","censusAt","selectionSha256"], adoption:["homes","censusAt","selectionSha256"], finish:["restored","homes","censusAt"],
 } satisfies Record<Phase,readonly (keyof Facts)[]>;
 
-export function verifyReceipt(run: FleetRun, input: unknown, observed: Observation | null, snapshot?: readonly Job[]): FleetEvent {
+export function verifyReceipt(run: Pick<FleetRun,"directory"|"spec"|"specSha256"|"targets">, input: unknown, observed: Observation | null, snapshot?: readonly Job[], checkedAt:number=Date.now()): FleetEvent {
   const selection = input as { target?: string; action?: string; reference?: string | null } | null;
   if (!selection || typeof selection.target !== "string" || !machine.test(selection.target) || typeof selection.action !== "string" || !sha.test(selection.action)) throw Error("receipt-invalid");
   const entries = run.targets.flatMap(t => t.history).filter(e => e.intent.target === selection.target && e.intent.action === selection.action && (e.result === null || e.result.kind === "observe"));
@@ -58,7 +58,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
   if (receipt.version !== 1 || receipt.run !== run.spec.run || receipt.target !== entry.intent.target || receipt.action !== entry.intent.action || receipt.step !== entry.intent.step || receipt.session !== entry.intent.session || receipt.reference !== name || receipt.revision !== entry.revision || !Number.isSafeInteger(receipt.at) || receipt.at < entry.intentAt || !Number.isSafeInteger(receipt.exit) || !sha.test(receipt.digest)) return event("hold", "receipt-invalid");
   let worker: string;
   try { worker = workerFor(run,entry.intent.target); } catch { return event("hold","evidence-conflict"); }
-  if (receipt.nonce !== entry.nonce || receipt.workerSha256 !== worker || typeof receipt.boot !== "string" || !receipt.boot || receipt.at > Date.now()) return event("hold","receipt-invalid");
+  if (receipt.nonce !== entry.nonce || receipt.workerSha256 !== worker || typeof receipt.boot !== "string" || !receipt.boot || receipt.at > checkedAt) return event("hold","receipt-invalid");
   if (!entry.intent.session && receipt.owner !== null) return event("hold", "receipt-invalid");
   if (entry.intent.session && entry.intent.step === "verify" && receipt.owner !== null) return event("hold", "receipt-invalid");
   if (entry.intent.session && entry.intent.step !== "adoption" && entry.intent.step !== "restart" && entry.intent.step !== "verify") {
@@ -68,7 +68,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
   if (receipt.exit === jobExit.failed) return event("failed", "explicit-failure");
   if (receipt.exit !== jobExit.success) return event("observe", "unknown-effect");
   if (!observed) return event("observe", "observation-missing");
-  if (observed.target !== selection.target || observed.action !== selection.action || !Number.isSafeInteger(observed.at) || observed.at < entry.intentAt || observed.at > Date.now() || Date.now()-observed.at > 120000 || !run.spec.machines.includes(entry.intent.target)) return event("hold", "evidence-conflict");
+  if (observed.target !== selection.target || observed.action !== selection.action || !Number.isSafeInteger(observed.at) || observed.at < entry.intentAt || observed.at > checkedAt || checkedAt-observed.at > 120000 || !run.spec.machines.includes(entry.intent.target)) return event("hold", "evidence-conflict");
   const facts:Facts = observed.facts;
   if (!facts || typeof facts !== "object" || Array.isArray(facts) || Object.keys(facts).some(k => !factKeys.has(k))) return event("hold", "evidence-conflict");
   try {
@@ -79,7 +79,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
   if (effectDigest(observed.facts) !== receipt.digest) return event("hold","evidence-conflict");
   if (facts.settingsSha256 !== undefined && facts.settingsSha256 !== run.spec.settings[entry.intent.target]) return event("hold", "settings-mismatch");
   const step = entry.intent.step;
-  if (facts.censusAt !== undefined && (!Number.isSafeInteger(facts.censusAt) || facts.censusAt < entry.intentAt || facts.censusAt > Date.now() || Date.now()-facts.censusAt > 120000)) return event("hold","stale");
+  if (facts.censusAt !== undefined && (!Number.isSafeInteger(facts.censusAt) || facts.censusAt < entry.intentAt || facts.censusAt > checkedAt || checkedAt-facts.censusAt > 120000)) return event("hold","stale");
   if (facts.settingsSha256 === undefined || required[step].some(k=>!Object.hasOwn(facts,k))) return event("observe","observation-missing");
   if (Object.hasOwn(facts,"retain")) return event("hold","owner-drift");
   const q:Request = {version:1,...entry.intent,run:run.spec.run,parent:run.spec.run,ordinal:entry.ordinal,role:"act",verb:step,
@@ -87,7 +87,7 @@ export function verifyReceipt(run: FleetRun, input: unknown, observed: Observati
     input:{name:"spec.json",sha256:run.specSha256,bytes:Buffer.byteLength(canonicalJson(run.spec))}};
   let expected:ExpectedEffect;
   try {
-    if (!matchesReadback(run.directory,q,observed,receipt.boot)) return event("hold","evidence-conflict");
+    if (!matchesReadback(run.directory,q,observed,receipt.boot,checkedAt)) return event("hold","evidence-conflict");
     expected = step === "preflight" || step === "stage" ? {generation:0} : expectedEffect(run.directory,q);
   } catch { return event("hold","evidence-conflict"); }
   if (step !== "preflight" && step !== "stage" && facts.generation !== expected.generation) return event("hold","stale");

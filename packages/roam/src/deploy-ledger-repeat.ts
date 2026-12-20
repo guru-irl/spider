@@ -5,7 +5,7 @@ import type { Observation } from "./fleet-observe";
 import type { CensusResult } from "./deploy-roster";
 import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
 import { requireMigrationQuiet } from "./deploy-roster";
-import type { Cut, DbVerb, Driver } from "./deploy-migration";
+import type { Cut, DbVerb, Driver, Ref } from "./deploy-migration";
 import { comparePlans, type LedgerPlan } from "./deploy-ledger-plan";
 import type { PlanScope } from "./deploy-cut-approval";
 import type { Unit } from "./deploy-ledger-local";
@@ -13,9 +13,9 @@ export type { Cut, DbVerb, Driver } from "./deploy-migration";
 export type { LedgerPlan } from "./deploy-ledger-plan";
 export type { Unit } from "./deploy-ledger-local";
 
-export type Baseline = {plan:LedgerPlan;scope:PlanScope;units:readonly Unit[];parts:readonly {machine:MachineId;artifact:Artifact}[]};
+export type Baseline = {plan:LedgerPlan;scope:PlanScope;units:readonly Unit[];parts:readonly {machine:MachineId;ref:Ref}[]};
 export type RepeatKind = "distribute"|"inventory"|"collect"|"plan"|"preflight";
-export type RepeatContext = {pin:Artifact;baseline:Baseline;scans:ReadonlyMap<MachineId,Artifact>;parts:ReadonlyMap<MachineId,Artifact>;repeated?:LedgerPlan};
+export type RepeatContext = {pin:Ref;baseline:Baseline;scans:ReadonlyMap<MachineId,Ref>;parts:ReadonlyMap<MachineId,Ref>;repeated?:LedgerPlan};
 export type MigrationPhase = Request["step"]|"prepare"|"seal"|"convert"|"ready";
 export type MigrationRequest = Omit<Request,"step"|"verb"> & {step:MigrationPhase;verb:MigrationPhase|DbVerb;inputsSha256:Digest|null};
 export type RepeatProvider = {act(site:Site,q:MigrationRequest):Promise<Artifact>;observe(site:Site,q:MigrationRequest,nonce:string):Promise<Observation>};
@@ -82,19 +82,19 @@ export function createRepeatProviders(p:RepeatProviderPorts):(read:Inputs)=>Read
 export type RepeatPorts = {
   // These ports reopen only journal-bound producer actions. The baseline uses
   // the real plan parser and ordering algorithm; no name or digest search.
-  baseline(d:Driver,pin:Artifact):Promise<Baseline>;
+  baseline(d:Driver,pin:Ref):Promise<Baseline>;
   // Verify the exact plan and part were distributed under the prepare parent.
-  distributed(d:Driver,site:MachineId,pin:Artifact):Promise<void>;
+  distributed(d:Driver,site:MachineId,pin:Ref):Promise<void>;
   // Require a fresh settled seal observation, including exclusion of old sync.
   sealed(d:Driver,site:MachineId):Promise<void>;
   // Publish canonical inputs and a bounded index with explicit origins.
-  input(d:Driver,site:MachineId,kind:RepeatKind,context:RepeatContext):Promise<Artifact>;
+  input(d:Driver,site:MachineId,kind:RepeatKind,context:RepeatContext):Promise<Ref>;
   // Check fresh strict census, restarters, inventory, transcripts and B pin.
-  scan(d:Driver,site:MachineId,ref:Artifact):Promise<void>;
+  scan(d:Driver,site:MachineId,ref:Ref):Promise<void>;
   // Verify exact part bytes and the real repeated manifest and plan parsers.
-  part(d:Driver,site:MachineId,ref:Artifact):Promise<Artifact>;
-  repeatedPlan(d:Driver,site:MachineId,ref:Artifact):Promise<LedgerPlan>;
-  preflight(d:Driver,site:MachineId,ref:Artifact):Promise<{machine:MachineId;partDigest:Digest;planDigest:Digest;releaseDigest:Digest}>;
+  part(d:Driver,site:MachineId,ref:Ref):Promise<Ref>;
+  repeatedPlan(d:Driver,site:MachineId,ref:Ref):Promise<LedgerPlan>;
+  preflight(d:Driver,site:MachineId,ref:Ref):Promise<{machine:MachineId;partDigest:Digest;planDigest:Digest;releaseDigest:Digest}>;
 };
 const sameArtifact = (a:Artifact,b:Artifact) => a.sha256 === b.sha256 && a.bytes === b.bytes;
 function assertBaseline(d:Driver,b:Baseline):void {
@@ -109,7 +109,7 @@ function assertBaseline(d:Driver,b:Baseline):void {
       b.units.some(u => !sites.has(u.machine)) || new Set(b.units.map(u => u.id)).size !== b.units.length) throw Error("invalid-baseline");
   const unmatched = [...b.plan.parts];
   for (const part of b.parts) {
-    const index = unmatched.findIndex(a => sameArtifact(a,part.artifact));
+    const index = unmatched.findIndex(a => sameArtifact(a,part.ref.artifact));
     if (index < 0) throw Error("invalid-baseline");
     unmatched.splice(index,1);
   }
@@ -121,10 +121,10 @@ function samePlan(first:LedgerPlan,repeat:LedgerPlan):boolean {
     first.parts.length === repeat.parts.length && first.parts.every((a,i) => sameArtifact(a,repeat.parts[i]));
 }
 export function createRepeatLedger(p:RepeatPorts):{
-  distributeLedger(d:Driver,pin:Artifact):Promise<void>;
-  repeatLedger(d:Driver,pin:Artifact):Promise<{plan:LedgerPlan;units:readonly Unit[]}>;
+  distributeLedger(d:Driver,pin:Ref):Promise<void>;
+  repeatLedger(d:Driver,pin:Ref):Promise<{plan:LedgerPlan;units:readonly Unit[]}>;
 } {
-  async function context(d:Driver,pin:Artifact):Promise<RepeatContext> {
+  async function context(d:Driver,pin:Ref):Promise<RepeatContext> {
     await d.check();
     const baseline = await p.baseline(d,pin);
     assertBaseline(d,baseline);
@@ -133,9 +133,9 @@ export function createRepeatLedger(p:RepeatPorts):{
   return {
     async distributeLedger(d,pin) {
       const c = await context(d,pin);
-      for (const [ordinal,site] of d.sites.entries()) {
+      for (const site of d.sites) {
         await d.check();
-        await d.effect(site,"db:distribute",await p.input(d,site,"distribute",c),ordinal);
+        await d.effect(site,"db:distribute",await p.input(d,site,"distribute",c),0);
       }
     },
     async repeatLedger(d,pin) {
@@ -148,34 +148,34 @@ export function createRepeatLedger(p:RepeatPorts):{
         await d.check();
         await p.sealed(d,site);
       }
-      const scans = new Map<MachineId,Artifact>(), parts = new Map<MachineId,Artifact>();
+      const scans = new Map<MachineId,Ref>(), parts = new Map<MachineId,Ref>();
       const progress:RepeatContext = {...c,scans,parts};
-      for (const [ordinal,site] of d.sites.entries()) {
+      for (const site of d.sites) {
         await d.check();
-        const receipt = await d.effect(site,"db:inventory",await p.input(d,site,"inventory",progress),ordinal);
+        const receipt = await d.effect(site,"db:inventory",await p.input(d,site,"inventory",progress),0);
         await p.scan(d,site,receipt);
         scans.set(site,receipt);
       }
-      for (const [ordinal,site] of d.sites.entries()) {
+      for (const site of d.sites) {
         await d.check();
-        const receipt = await d.effect(site,"db:repeat",await p.input(d,site,"collect",progress),ordinal);
+        const receipt = await d.effect(site,"db:repeat",await p.input(d,site,"collect",progress),0);
         const part = await p.part(d,site,receipt);
         const prior = c.baseline.parts.find(item => item.machine === site);
-        if (!prior || !sameArtifact(prior.artifact,part)) throw Error("part-drift");
+        if (!prior || !sameArtifact(prior.ref.artifact,part.artifact)) throw Error("part-drift");
         parts.set(site,part);
       }
       const hub = d.run.spec.hub;
       await d.check();
-      const receipt = await d.effect(hub,"db:repeat",await p.input(d,hub,"plan",progress),d.sites.length);
+      const receipt = await d.effect(hub,"db:repeat",await p.input(d,hub,"plan",progress),1);
       const repeated = await p.repeatedPlan(d,hub,receipt);
       if (!samePlan(c.baseline.plan,repeated)) throw Error("plan-drift");
       comparePlans(c.baseline.plan,repeated,c.baseline.scope);
       const prepared = {...progress,repeated};
-      for (const [ordinal,site] of d.sites.entries()) {
+      for (const site of d.sites) {
         await d.check();
-        const result = await d.effect(site,"db:preflight",await p.input(d,site,"preflight",prepared),ordinal);
+        const result = await d.effect(site,"db:preflight",await p.input(d,site,"preflight",prepared),0);
         const evidence = await p.preflight(d,site,result);
-        if (evidence.machine !== site || evidence.partDigest !== parts.get(site)?.sha256 ||
+        if (evidence.machine !== site || evidence.partDigest !== parts.get(site)?.artifact.sha256 ||
             evidence.planDigest !== repeated.confirm || evidence.releaseDigest !== repeated.release) throw Error("preflight-drift");
       }
       return {plan:repeated,units:c.baseline.units};

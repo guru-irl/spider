@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { trialHost } from "../../../host/src/roam/deploy-ledger-trial";
-import { trialBindings, type Cut, type Pin, type TrialPorts } from "../deploy-ledger-trial-bindings";
+import { trialBindings, trialOrdinal, type Cut, type Pin, type TrialPorts } from "../deploy-ledger-trial-bindings";
 import { canonicalJson, type Artifact } from "../deploy-wire";
 import { workerPins, type FleetRun } from "../fleet-record";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
@@ -16,8 +16,8 @@ const digest = "a".repeat(64);
 const runId = "00000000-0000-4000-8000-000000000003";
 const cut: Cut = { id: "ledger-v15", mode: "trial", attempt: runId, scope: digest, approval: digest,
   release: digest, helper: digest, policy: digest, old: Object.fromEntries(cohort.map(id => [id, digest])), environment: "isolated", window: { start: 1, end: 2000 } };
-const verbs = ["db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
-const effectsInOrder = ["db:inventory", "db:backup-a", "db:sync", "db:streams", "db:streams", "db:inventory", "db:backup-b", "db:collect", "db:plan"];
+const verbs = ["db:inventory", "db:settle", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
+const effectsInOrder = ["db:inventory", "db:settle", "db:backup-a", "db:sync", "db:streams", "db:streams", "db:inventory", "db:backup-b", "db:collect", "db:plan"];
 const inputs = <T>(_site: unknown, _request: unknown, parse: (v: unknown) => T) => parse({});
 function artifact(name: string, data: string): Artifact {
   return { name, sha256: createHash("sha256").update(data).digest("hex"), bytes: Buffer.byteLength(data) };
@@ -27,6 +27,8 @@ const receipt = artifact("trial.json", "restored");
 function pin(a: Artifact, machine = cohort[0]!): Pin {
   return { machine, ref: { artifact: a, from: { run: runId, action: digest, slot: "act" } } };
 }
+
+const planRef = pin(plan).ref, receiptRef = pin(receipt).ref;
 
 function fixture(cleanup: (fn: () => void) => void) {
   const root = mkdtempSync(join(tmpdir(), "trial-"));
@@ -57,7 +59,7 @@ function fixture(cleanup: (fn: () => void) => void) {
     async cold() { return { census: { strictness: "migration", valid: true, homes: [], writers: plan, turns: [], busy: [], unknown: 0 },
       restarters: { strictness: "migration", ok: true } }; },
     async syncPeers() { return { approved: peers, configured: peers }; },
-    async backupIndex() { return plan; },
+    async backupIndex() { return planRef; },
     async finalSync(d, a) {
       await d.effect(machine, "db:sync", a, 0);
       await d.effect(machine, "db:streams", a, 0);
@@ -73,21 +75,22 @@ function fixture(cleanup: (fn: () => void) => void) {
     createDriver: (run, cut, authorize) => ({ run, cut, sites: run.spec.machines, async check() {},
       cold: id => ports.cold({ ...site, machine: id }, pin(plan).ref.from), async transfer(_, __, a) { return a; },
       async read() { return Buffer.from("first"); }, async effect(target, verb, input, ordinal) {
-        await authorize({ parent: digest, step: "prepare", target, verb, inputsSha256: input.sha256, ordinal });
+        const mapped = trialOrdinal(verb as typeof verbs[number], ordinal ?? 0);
+        await authorize({ parent: digest, step: "prepare", target, verb, inputsSha256: input.artifact.sha256, ordinal:mapped });
         effects.push(verb);
-        return plan;
+        return planRef;
       } }),
     async prepareRoot(parent, act) {
       const result = await act(parent);
-      save({ plan: pin(result), restored: [] });
+      save({ plan: {machine:cohort[0]!,ref:result}, restored: [] });
     },
     async prepareLedger(d, io) {
       for (const verb of verbs) {
         if (verb === "db:sync") await io.delivery(d, cohort.map(id => pin(plan, id)));
-        else if (verb === "db:streams") await d.effect(machine, "db:inventory", plan, 1);
-        else await d.effect(machine, verb, plan, 0);
+        else if (verb === "db:streams") await d.effect(machine, "db:inventory", planRef, 1);
+        else await d.effect(machine, verb, planRef, 0);
       }
-      return plan;
+      return planRef;
     },
     restorePorts: { async settle() { effects.push("settle"); }, async restore(id) { effects.push(`restore:${id}`); return pin(receipt, id); },
       async restart() { throw Error("unexpected launch"); }, async verify() { return pin(receipt); }, async normal() {} },
@@ -95,10 +98,10 @@ function fixture(cleanup: (fn: () => void) => void) {
       await p.settle(d);
       const restored = [];
       for (const id of cohort) restored.push(await p.restore(id));
-      save({ plan: a && pin(a), restored });
-      return receipt;
+      save({ plan: a && {machine:cohort[0]!,ref:a}, restored });
+      return receiptRef;
     },
-    async readReceipt() { return receipt; },
+    async readReceipt() { return receiptRef; },
     async summary() { return "saved"; },
   };
   const open = () => trialHost("isolated", () => ports).operator(site, cut, inputs);
@@ -120,17 +123,17 @@ test("crash between first plan and restore", async ({ onTestFinished }) => {
   expect(await f.open().phases.before(f.run)).toEqual(new Set());
   expect(await f.open().phases.before(f.run)).toEqual(new Set());
   expect(f.effects).toEqual([...effectsInOrder, "settle", ...cohort.map(id => `restore:${id}`)]);
-  expect(await f.open().receipt(f.run)).toEqual(receipt);
+  expect(await f.open().receipt(f.run)).toEqual(receiptRef);
 });
 
 test("unverified restoration is not a trial receipt", async ({ onTestFinished }) => {
   const f = fixture(onTestFinished);
-  f.ports.restoreTrial = async () => receipt;
+  f.ports.restoreTrial = async () => receiptRef;
   await expect(f.open().phases.before(f.run)).rejects.toThrow("trial-restoration-unverified");
   await expect(f.open().receipt(f.run)).rejects.toThrow("trial-restoration-unverified");
 });
 
-test("operator and job accept only the same seven trial providers", async ({ onTestFinished }) => {
+test("operator and job accept only the same eight trial providers", async ({ onTestFinished }) => {
   const f = fixture(onTestFinished);
   const host = trialHost("isolated", () => f.ports);
   for (const bind of [host.operator, host.job]) {
@@ -141,8 +144,8 @@ test("operator and job accept only the same seven trial providers", async ({ onT
     expect([...migration.providers.keys()]).toEqual(verbs);
     const d = driver(f.run, cut);
     await expect(migration.ready(d)).rejects.toThrow("trial-only");
-    await expect(migration.convert(d, plan)).rejects.toThrow("trial-only");
-    await expect(d.effect(machine, "db:apply", plan, 1)).rejects.toThrow("trial-child-refused");
+    await expect(migration.convert(d, planRef)).rejects.toThrow("trial-only");
+    await expect(d.effect(machine, "db:apply", planRef, 1)).rejects.toThrow("trial-child-refused");
   }
   f.ports.preparationProviders = () => new Map();
   expect(f.open).toThrow("trial-provider-set");
@@ -183,7 +186,7 @@ test("a configured core outside the approved cohort cannot start v14 sync", asyn
   const f = fixture(onTestFinished);
   f.ports.syncPeers = async () => ({ approved: peers, configured: [...peers.slice(1), { ...peers[0]!, core: "changed" }] });
   await expect(f.open().phases.before(f.run)).rejects.toThrow("trial-sync-cohort");
-  expect(f.effects).toEqual(["db:inventory", "db:backup-a"]);
+  expect(f.effects).toEqual(["db:inventory", "db:settle", "db:backup-a"]);
 });
 
 test("a restored abort cannot produce a receipt or start another plan", async ({ onTestFinished }) => {
@@ -198,7 +201,7 @@ test("a restored abort cannot produce a receipt or start another plan", async ({
 
 test("a substituted persisted receipt cannot certify a restored run", async ({ onTestFinished }) => {
   const f = fixture(onTestFinished);
-  f.ports.readReceipt = async () => artifact("trial.json", "foreign");
+  f.ports.readReceipt = async () => pin(artifact("trial.json", "foreign")).ref;
   await expect(f.open().phases.before(f.run)).rejects.toThrow("trial-receipt-mismatch");
 });
 
@@ -236,21 +239,21 @@ test("a compatible record has no migration entry", async ({ onTestFinished }) =>
 
 test("an incomplete backup index never reaches delivery", async ({ onTestFinished }) => {
   const f = fixture(onTestFinished);
-  f.ports.prepareLedger = async (d, io) => { await io.delivery(d, [pin(plan)]); return plan; };
+  f.ports.prepareLedger = async (d, io) => { await io.delivery(d, [pin(plan)]); return planRef; };
   await expect(f.open().phases.before(f.run)).rejects.toThrow("trial-backup-set");
   expect(f.effects).toEqual([]);
 });
 
-test("per-verb samples occupy distinct child ordinals for the same parent and target", async ({ onTestFinished }) => {
+test("trial providers pass samples unchanged to the journal allocator", async ({ onTestFinished }) => {
   const f = fixture(onTestFinished);
   const create = f.ports.createDriver;
   const ordinals: number[] = [];
   f.ports.createDriver = (...args) => {
     const base = create(...args);
-    return { ...base, async effect(...effect) { ordinals.push(effect[3]); return base.effect(...effect); } };
+    return { ...base, async effect(...effect) { ordinals.push(effect[3] ?? 0); return base.effect(...effect); } };
   };
   await f.open().phases.before(f.run);
-  expect(ordinals).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  expect(ordinals).toEqual([0, 0, 0, 0, 0, 1, 1, 0, 0, 0]);
 });
 
 test("the durable child policy can veto an otherwise allowed verb", async ({ onTestFinished }) => {
@@ -259,5 +262,5 @@ test("the durable child policy can veto an otherwise allowed verb", async ({ onT
     if (child.verb === "db:sync") throw Error("wrong parent");
   };
   await expect(f.open().phases.before(f.run)).rejects.toThrow("wrong parent");
-  expect(f.effects).toEqual(["db:inventory", "db:backup-a"]);
+  expect(f.effects).toEqual(["db:inventory", "db:settle", "db:backup-a"]);
 });

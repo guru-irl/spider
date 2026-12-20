@@ -3,7 +3,10 @@ import { closeSync, constants, fsyncSync, linkSync, openSync, unlinkSync, writeF
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { localBootId } from "@spider/herdr/sessions/id-lock";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
-import { execute, readInputs, successReceipt, failureReceipt, holdReceipt } from "./deploy-action";
+import { execute, readInputs, resolveContinuation, successReceipt, failureReceipt, holdReceipt } from "./deploy-action";
+import { productionProviders, type ProductionProviderDependencies } from "./deploy-site";
+import { restoreBeforePublication, restoreRestartProvider, withRestoreInputs, type RestoreBindings } from "./deploy-restore";
+import type { ContinuationVerdict, ContinuationVerifier } from "./deploy-continue";
 import { preflightProvider } from "./deploy-preflight";
 import { deployEnv } from "./deploy-owner";
 import { readLocalRoamIdentity } from "./local-identity";
@@ -23,8 +26,13 @@ export type ReceiptWriter = {
 };
 
 const receiptWriter:ReceiptWriter = {success:successReceipt,failure:failureReceipt,hold:holdReceipt};
+export type JobBindings = {
+  continuation?:ContinuationVerifier;
+  restore?(site:Site,q:Request,verdict?:ContinuationVerdict):Promise<RestoreBindings | null>;
+};
+export type ProductionJobBindings = JobBindings & {providers:ProductionProviderDependencies; migration?:ReadonlyMap<Verb,Provider>};
 
-export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffer = Buffer.alloc(0),writer:ReceiptWriter = receiptWriter):Promise<number> {
+export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffer = Buffer.alloc(0),writer:ReceiptWriter = receiptWriter,bindings?:ProductionJobBindings):Promise<number> {
   if (args.length !== 12 || args[0] !== "--role" || !["act","observe"].includes(args[1]) || args[2] !== "--run" ||
       !isMachineId(args[3]) || args[4] !== "--action" || !/^[0-9a-f]{64}$/.test(args[5]) || args[6] !== "--root" ||
       !isAbsolute(args[7]) || resolve(args[7]) !== args[7] || args[8] !== "--request" || !/^[0-9a-f]{64}$/.test(args[9]) ||
@@ -35,7 +43,12 @@ export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffe
     const env = deployEnv(site);
     for (const key of Object.keys(process.env)) if (!Object.hasOwn(env,key)) delete process.env[key];
     for (const [key,value] of Object.entries(env)) if (value !== undefined) process.env[key] = value;
-    return await runDeployJob(site,args,stdin,io,undefined,writer);
+    const registry = bindings ? new Map<Verb,Provider>(productionProviders(bindings.providers)) : undefined;
+    if (registry && bindings?.migration) for (const [verb,provider] of bindings.migration) {
+      if (registry.has(verb)) throw Error("duplicate-provider");
+      registry.set(verb,provider);
+    }
+    return await runDeployJob(site,args,stdin,io,registry,writer,bindings);
   } catch { return jobExit.invalid; }
 }
 
@@ -76,7 +89,7 @@ function receiptBound(site:Site,q:Request,boot:string,receipt:WireReceipt,outcom
 /** Internal only: request bytes come from the already published slot, never stdin. */
 export async function runDeployJob(site:Site,args:readonly string[],stdin:Buffer,io:IO,
   providers:ReadonlyMap<Verb,Provider> = new Map([["preflight",preflightProvider],["stage",preflightProvider]]),
-  writer:ReceiptWriter = receiptWriter):Promise<number> {
+  writer:ReceiptWriter = receiptWriter,bindings?:JobBindings):Promise<number> {
   let q:Request, slot:string, provider:Provider, boot:string;
   try {
     ({q,slot} = verify(site,args,stdin));
@@ -90,7 +103,17 @@ export async function runDeployJob(site:Site,args:readonly string[],stdin:Buffer
   catch { return jobExit.unknown; }
   let receipt:WireReceipt;
   try {
-    const result = await execute(site,q,provider);
+    const verdict=await resolveContinuation(site,q,bindings?.continuation);
+    const restore=await bindings?.restore?.(site,q,verdict);
+    let selected=provider;
+    if (restore && ["resume","restart","finish"].includes(q.step)) {
+      const plan=await restore.authorize(site,q);
+      if (!plan || canonicalJson(plan.request)!==canonicalJson(q)) throw Error("not-authorized");
+      if (plan.release.kind!=="published") selected=restoreBeforePublication;
+      else if (q.step==="restart") selected=restoreRestartProvider;
+    }
+    const work=()=>execute(site,q,selected,verdict);
+    const result = restore ? await withRestoreInputs({...restore,verdict},work) : await work();
     receipt = receiptBound(site,q,boot,writer.success(site,q,result,boot),"success");
     if (canonicalJson(receipt.artifacts) !== canonicalJson(result.artifacts)) throw Error("receipt-conflict");
   } catch {

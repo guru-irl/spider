@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { assertVisibleProcMounts, planSettle, productionHolders, runSettleCli, settleDigest, settleOne, settleStores } from "../store-settle";
+import { linuxRetireScan, localRetireScan } from '../store-holders';
 import { main } from "../cli";
 import { collectOffline } from "../ledger-upgrade-inventory";
 
@@ -128,6 +129,35 @@ it("refuses symbolic and hard-linked main files", () => {
   unlinkSync(alias);
   linkSync(path, alias);
   expect(planSettle([path], noHolders)).toEqual([{ path, kind: "hold", reason: "multi-link" }]);
+});
+
+it("binds the other-human flag and held paths, but not holder counts, to settlement approval", () => {
+  const held = { path: '/store/a', kind: 'hold' as const, reason: 'held:1' as const };
+  const more = { ...held, reason: 'held:3' as const };
+  const pending = { path: '/store/b', kind: 'settle' as const };
+  expect(settleDigest([held, pending], false)).toBe(settleDigest([more, pending], false));
+  expect(settleDigest([held, pending], false)).not.toBe(settleDigest([held, pending], true));
+  expect(settleDigest([held, pending], false)).not.toBe(settleDigest([{...held,path:'/store/c'}, pending], false));
+});
+
+it('holds a binding when its transcript path is not authoritatively known',async()=>{
+  await expect(localRetireScan([],[],['session'],[])).rejects.toThrow('holder-unavailable');
+});
+
+it('scans Linux cwd and only candidate session descriptors, ignoring zombies',()=>{
+  const root=dirname(fixture()), proc=join(root,'proc'), selected=join(root,'timestamp_selected.jsonl'), other=join(root,'timestamp_other.jsonl');
+  mkdirSync(proc);writeFileSync(join(proc,'mounts'),'proc /proc proc rw,relatime 0 0\n');
+  writeFileSync(selected,'selected');writeFileSync(other,'other');
+  const uid=process.getuid!();
+  for(const [pid,state] of [[101,'S'],[102,'Z']] as const){
+    const dir=join(proc,String(pid));mkdirSync(join(dir,'fd'),{recursive:true});
+    writeFileSync(join(dir,'stat'),`${pid} (test) ${state} 1 1\n`);
+    writeFileSync(join(dir,'status'),`Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    symlinkSync(root,join(dir,'cwd'));symlinkSync(selected,join(dir,'fd','3'));symlinkSync(other,join(dir,'fd','4'));
+  }
+  const scan=linuxRetireScan(proc,['selected'],[]);
+  expect(scan.processes).toEqual([{pid:101,uid}]);expect(scan.observed).toEqual([101]);
+  expect(scan.rows.map(row=>row.path).sort()).toEqual([root,selected].sort());
 });
 
 it("rejects Linux proc mounts that can hide holder processes", () => {
@@ -567,7 +597,7 @@ it("uses Linux locks without requiring private file modes for other UIDs", () =>
 it("requires 0600 files on macOS only when another human UID is running", () => {
   const path = fixture(); leftover(path);
   const current = process.getuid!(), other = current === 501 ? 502 : 501;
-  let processes = `0\n499\n500\n${current}\n`;
+  let processes = `0\n499\n${current}\n`;
   const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(((command: string) => command === "/bin/ps"
     ? { status: 0, signal: null, stdout: processes, stderr: "" }
     : { status: 1, signal: null, stdout: "", stderr: "" }) as typeof childProcess.spawnSync);
@@ -575,7 +605,7 @@ it("requires 0600 files on macOS only when another human UID is running", () => 
   const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "darwin" });
   chmodSync(path, 0o644);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
-  processes += `${other}\n`;
+  processes += `${current===500?other:500}\n`;
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
   chmodSync(path, 0o600); chmodSync(dirname(path), 0o770);
   onTestFinished(() => chmodSync(dirname(path), 0o700));

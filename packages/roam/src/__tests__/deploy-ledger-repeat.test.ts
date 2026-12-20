@@ -31,6 +31,9 @@ const plan: LedgerPlan = {
 };
 const units: Unit[] = [{ id: "base", machine: sites[0], pass: "base", files: ["global"], requires: [], proofs: [], exports: [] }];
 const pin = artifact("summary.json", "f");
+const evidenceRef = (a:Artifact, key:string) => ({artifact:a,from:{run:runId,action:createHash('sha256').update(key).digest('hex'),slot:'act'}});
+const summary = evidenceRef(pin,'summary');
+const partRef = (machine:MachineId,a:Artifact) => evidenceRef(a,`part-${machine}`);
 
 function fixture(drift = false) {
   const events: string[] = [];
@@ -48,17 +51,17 @@ function fixture(drift = false) {
     release: digest("e"), old: Object.fromEntries(sites.map(s => [s, digest("9")])), helper: digest("a"), policy: digest("b"),
     window: {start: 1, end: 9000}, environment: "isolated"};
   const d: Driver = {run, cut, sites,
-    async effect(target, verb, _input, ordinal) { events.push(`${verb}:${target}:${ordinal}`); if (verb === "db:apply") state.firstApply = pin; return artifact("receipt.json", "1"); },
+    async effect(target, verb, _input, ordinal) { events.push(`${verb}:${target}:${ordinal}`); if (verb === "db:apply") state.firstApply = pin; return evidenceRef(artifact("receipt.json", "1"),`${target}-${verb}-${ordinal}`); },
     async read() { throw Error("unused"); }, async transfer() { throw Error("unused"); },
     async check() { events.push("check"); },
   };
   const ports: RepeatPorts = {
-    async baseline() { return {plan, scope, units, parts: sites.map((machine, i) => ({machine, artifact: plan.parts[i]}))}; },
+    async baseline() { return {plan, scope, units, parts: sites.map((machine, i) => ({machine, ref: partRef(machine,plan.parts[i])}))}; },
     async distributed(_d,site) {events.push(`distributed:${site}`);},
     async sealed(_d, site) {events.push(`sealed:${site}`);},
-    async input(_d, _site, _kind) { return pin; },
+    async input(_d, _site, _kind) { return summary; },
     async scan() {},
-    async part(_d, machine) { return plan.parts[sites.indexOf(machine)]; },
+    async part(_d, machine) { return partRef(machine,plan.parts[sites.indexOf(machine)]); },
     async repeatedPlan() { return drift ? {...plan, manifest: artifact("manifest.json", "f")} : plan; },
     async preflight(_d, machine) { return {machine, partDigest: plan.parts[sites.indexOf(machine)].sha256, planDigest: plan.confirm, releaseDigest: plan.release}; },
   };
@@ -68,41 +71,41 @@ function fixture(drift = false) {
 describe("sealed Ledger repeat", () => {
   it("distributes only an apply cut to every site", async () => {
     const apply = fixture();
-    await createRepeatLedger(apply.ports).distributeLedger(apply.d,pin);
+    await createRepeatLedger(apply.ports).distributeLedger(apply.d,summary);
     expect(apply.events.filter(x => x.startsWith("db:distribute:"))).toHaveLength(8);
     expect(apply.events.some(x => x.startsWith("db:repeat:"))).toBe(false);
     const trial = fixture();
     trial.d.cut.mode = "trial";
-    await expect(createRepeatLedger(trial.ports).distributeLedger(trial.d,pin)).rejects.toThrow();
+    await expect(createRepeatLedger(trial.ports).distributeLedger(trial.d,summary)).rejects.toThrow();
     expect(trial.events.some(x => x.startsWith("db:"))).toBe(false);
   });
 
   it("rejects a duplicated fleet member that hides another target", async () => {
     const f = fixture();
     f.d.run.spec.machines = [sites[0],sites[0],...sites.slice(2)];
-    await expect(createRepeatLedger(f.ports).distributeLedger(f.d,pin)).rejects.toThrow();
+    await expect(createRepeatLedger(f.ports).distributeLedger(f.d,summary)).rejects.toThrow();
     expect(f.events.some(x => x.startsWith("db:"))).toBe(false);
   });
 
   it("rejects a cut missing a site's old build pin", async () => {
     const f = fixture();
     f.d.cut.old = Object.fromEntries(sites.slice(0,7).map(site => [site,digest("9")]));
-    await expect(createRepeatLedger(f.ports).distributeLedger(f.d,pin)).rejects.toThrow();
+    await expect(createRepeatLedger(f.ports).distributeLedger(f.d,summary)).rejects.toThrow();
     expect(f.events.some(x => x.startsWith("db:"))).toBe(false);
   });
 
   it("does not distribute a cut pinned to a different fleet release", async () => {
     const f = fixture();
     f.d.cut.release = digest("f");
-    f.ports.baseline = async () => ({plan:{...plan,release:digest("f")},scope,units,parts:sites.map((machine,i) => ({machine,artifact:plan.parts[i]}))});
-    await expect(createRepeatLedger(f.ports).distributeLedger(f.d,pin)).rejects.toThrow();
+    f.ports.baseline = async () => ({plan:{...plan,release:digest("f")},scope,units,parts:sites.map((machine,i) => ({machine,ref:partRef(machine,plan.parts[i])}))});
+    await expect(createRepeatLedger(f.ports).distributeLedger(f.d,summary)).rejects.toThrow();
     expect(f.events.some(x => x.startsWith("db:"))).toBe(false);
   });
 
   it("does not repeat when any private distribution receipt is missing", async () => {
     const f = fixture();
     f.ports.distributed = async (_d,site) => {if (site === sites[7]) throw Error("distribution-missing");};
-    await expect(createRepeatLedger(f.ports).repeatLedger(f.d,pin)).rejects.toThrow("distribution-missing");
+    await expect(createRepeatLedger(f.ports).repeatLedger(f.d,summary)).rejects.toThrow("distribution-missing");
     expect(f.events.some(x => x.startsWith("db:"))).toBe(false);
     expect(f.state.firstApply).toBeNull();
   });
@@ -110,7 +113,7 @@ describe("sealed Ledger repeat", () => {
   it("does not scan until every site has a verified seal", async () => {
     const f = fixture();
     f.ports.sealed = async (_d,site) => {if (site === sites[7]) throw Error("seal-missing");};
-    await expect(createRepeatLedger(f.ports).repeatLedger(f.d,pin)).rejects.toThrow("seal-missing");
+    await expect(createRepeatLedger(f.ports).repeatLedger(f.d,summary)).rejects.toThrow("seal-missing");
     expect(f.events.some(x => x.startsWith("db:"))).toBe(false);
     expect(f.state.firstApply).toBeNull();
   });
@@ -119,7 +122,7 @@ describe("sealed Ledger repeat", () => {
     for (const reason of ["source", "transcript", "restarter", "backup", "retired-copy"]) {
       const f = fixture();
       f.ports.scan = async (_d,site) => {if (site === sites[7]) throw Error(reason);};
-      await expect(createRepeatLedger(f.ports).repeatLedger(f.d,pin)).rejects.toThrow(reason);
+      await expect(createRepeatLedger(f.ports).repeatLedger(f.d,summary)).rejects.toThrow(reason);
       expect(f.events.some(x => x.startsWith("db:repeat:"))).toBe(false);
       expect(f.state.firstApply).toBeNull();
     }
@@ -127,7 +130,7 @@ describe("sealed Ledger repeat", () => {
 
   it("one post-seal byte drifts", async () => {
     const f = fixture(true);
-    await expect(createRepeatLedger(f.ports).repeatLedger(f.d, pin)).rejects.toThrow();
+    await expect(createRepeatLedger(f.ports).repeatLedger(f.d, summary)).rejects.toThrow();
     expect(f.state.firstApply).toBeNull();
     const scans = f.events.filter(x => x.startsWith("db:inventory:"));
     expect(scans).toHaveLength(8);
@@ -137,10 +140,25 @@ describe("sealed Ledger repeat", () => {
 
   it("accepts eight matching local preflights using the plan confirmation", async () => {
     const f = fixture();
-    const result = await createRepeatLedger(f.ports).repeatLedger(f.d,pin);
+    const result = await createRepeatLedger(f.ports).repeatLedger(f.d,summary);
     expect(result).toEqual({plan,units});
     expect(f.events.filter(x => x.startsWith("db:preflight:"))).toHaveLength(8);
     expect(f.state.firstApply).toBeNull();
+  });
+
+  it("passes per-target samples to the journal allocator", async () => {
+    const f = fixture();
+    const ledger = createRepeatLedger(f.ports);
+    await ledger.distributeLedger(f.d,summary);
+    await ledger.repeatLedger(f.d,summary);
+    const effects = f.events.filter(x => x.startsWith('db:'));
+    for (const site of sites) {
+      expect(effects).toContain(`db:distribute:${site}:0`);
+      expect(effects).toContain(`db:inventory:${site}:0`);
+      expect(effects).toContain(`db:repeat:${site}:0`);
+      expect(effects).toContain(`db:preflight:${site}:0`);
+    }
+    expect(effects).toContain(`db:repeat:${sites[0]}:1`);
   });
 
   it("rejects changed plan fields and cross-site preflight receipts", async () => {
@@ -153,7 +171,7 @@ describe("sealed Ledger repeat", () => {
     for (const change of changes) {
       const f = fixture();
       f.ports.repeatedPlan = async () => ({...plan,...change});
-      await expect(createRepeatLedger(f.ports).repeatLedger(f.d,pin)).rejects.toThrow();
+      await expect(createRepeatLedger(f.ports).repeatLedger(f.d,summary)).rejects.toThrow();
       expect(f.state.firstApply).toBeNull();
       expect(f.events.some(x => x.startsWith("db:preflight:"))).toBe(false);
     }
@@ -161,7 +179,7 @@ describe("sealed Ledger repeat", () => {
       const f = fixture();
       const original = f.ports.preflight;
       f.ports.preflight = async (...args) => ({...await original(...args),[field]:field === "machine" ? sites[7] : digest("f")});
-      await expect(createRepeatLedger(f.ports).repeatLedger(f.d,pin)).rejects.toThrow("preflight-drift");
+      await expect(createRepeatLedger(f.ports).repeatLedger(f.d,summary)).rejects.toThrow("preflight-drift");
       expect(f.state.firstApply).toBeNull();
     }
   });
@@ -169,8 +187,8 @@ describe("sealed Ledger repeat", () => {
   it("duplicate part substitution blocks a missing first-plan part", async () => {
     const f = fixture();
     const distinct = {...plan, parts: plan.parts.map((a,i) => i === 1 ? artifact("part-1.json", "1") : a)};
-    f.ports.baseline = async () => ({plan:distinct,scope,units,parts:sites.map(machine => ({machine,artifact:distinct.parts[0]}))});
-    await expect(createRepeatLedger(f.ports).repeatLedger(f.d,pin)).rejects.toThrow("invalid-baseline");
+    f.ports.baseline = async () => ({plan:distinct,scope,units,parts:sites.map(machine => ({machine,ref:partRef(machine,distinct.parts[0])}))});
+    await expect(createRepeatLedger(f.ports).repeatLedger(f.d,summary)).rejects.toThrow("invalid-baseline");
     expect(f.events.some(x => x.startsWith("db:"))).toBe(false);
     expect(f.state.firstApply).toBeNull();
   });

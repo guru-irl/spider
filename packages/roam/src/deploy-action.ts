@@ -6,7 +6,7 @@ import {dirname,join} from "node:path";
 import {localBootId} from "@spider/herdr/sessions/id-lock";
 import {processStartIdentity} from "@spider/herdr/jobs/handoff";
 import {deployEnv} from "./deploy-owner";
-import {permitsContinuation,type ContinuationVerdict} from "./deploy-continue";
+import {permitsContinuation,type ContinuationVerdict,type ContinuationVerifier} from "./deploy-continue";
 import {readAdmission} from "./deploy-admission";
 import {isArtifact,jobArgv,type Check,artifactPath,canonicalJson,encodeRequest,parseRequest,encodeReceipt,parseReceipt,strictFleetJson,jobExit,type WireReceipt,type JobState} from "./deploy-wire";
 import {privateBytes,privateDirectory,publishEvidence,pinReadback,pendingReadback,captureReadback} from "./fleet-observe";
@@ -17,11 +17,6 @@ import {workerFor,type FleetRun,type FleetEvent} from "./fleet-record";
 export type LocalJobs = Pick<DeployRoute,"startJob"|"readReceipt">;
 export type SettleContext = {site:Site; stage:Stage; verify:VerifyStage; local:LocalJobs|null};
 export type Executed = Artifact & {artifacts:readonly Artifact[]};
-export type ContinuationPorts = {
-  verifyContinuation(site:Site,q:Request,prior:{journal:Stage["manifest"];observation:Stage["manifest"]}):Promise<{
-    run:string;site:string;generation:number;inputsSha256:string|null;mode:"services"|"normal";check:Check;
-  }>;
-};
 
 const limit = 1048576;
 const hash = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -88,6 +83,22 @@ export function readInputs<T>(site:Site,q:Request,parse:(v:unknown)=>T):T {
   verify(value);
   return parse(value);
 }
+function continuationPrior(q:Request,value:unknown):Parameters<ContinuationVerifier>[2]|undefined {
+  if (!value || typeof value!=="object" || Array.isArray(value)) return undefined;
+  const body = q.step==="finish" && Object.hasOwn(value,"finish") ? (value as {finish:unknown}).finish : value;
+  if (!body || typeof body!=="object" || Array.isArray(body) || !Object.hasOwn(body,"prior")) return undefined;
+  return (body as {prior:Parameters<ContinuationVerifier>[2]}).prior;
+}
+/** Resolve a continuation only from the authenticated input and original-run evidence. */
+export async function resolveContinuation(site:Site,q:Request,verify?:ContinuationVerifier):Promise<ContinuationVerdict|undefined> {
+  if (q.role!=="act" || (q.step!=="resume" && q.step!=="finish")) return undefined;
+  const prior = readInputs(site,q,value=>continuationPrior(q,value));
+  if (prior===undefined) return undefined;
+  if (!verify) throw Error("not-authorized");
+  const verdict=await verify(site,q,prior);
+  if (!verdict.check.ok) throw Error("not-authorized");
+  return verdict;
+}
 function instruction(site:Site,q:Request) {
   if (site.machine !== q.target || q.input.name !== "spec.json" || q.specSha256 !== q.input.sha256 ||
       !privateBytes(path(site,q,"request.json"),65536).equals(encodeRequest(q))) throw Error("invalid-input");
@@ -101,6 +112,7 @@ async function fence(site:Site,q:Request,verdict?:ContinuationVerdict) {
   const modes:Record<Request["step"],readonly string[]> = {
     preflight:["normal"],stage:["normal"],pause:["normal"],stop:["closed"],install:["closed"],verify:["closed"],
     resume:["closed"],health:["services"],restart:["services","roster"],adoption:["roster"],finish:["services","roster"],
+    prepare:["closed"],convert:["closed"],
   };
   if (verdict || !modes[q.step].includes(state.mode)) {
     if (!permitsContinuation(site,q,state,verdict)) throw Error("not-authorized");
@@ -114,7 +126,7 @@ export async function execute(site:Site,q:Request,p:Provider,verdict?:Continuati
   if (!boot || owner.pid !== process.pid || owner.birth !== processStartIdentity(process.pid)) throw Error("owner-drift");
   instruction(site,q);
   readInputs(site,q,value=>{
-    if (q.role === "act" && (q.step === "resume" || q.step === "finish") && value && Object.hasOwn(value,"prior") && !verdict) throw Error("not-authorized");
+    if (q.role === "act" && (q.step === "resume" || q.step === "finish") && continuationPrior(q,value)!==undefined && !verdict) throw Error("not-authorized");
   });
   if (q.role === "observe") {
     const act = parseRequest(privateBytes(artifactPath(site,q.run,q.action,"act","request.json"),65536));

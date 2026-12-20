@@ -10,6 +10,7 @@ import { pinReadback, captureReadback, privateBytes } from "../fleet-observe";
 import { bindSitePorts, productionProviders, providers, providerInputs, type ProductionProviderDependencies, type ProviderPorts, deploySite, planSite, readSiteRecord, stageOwner, cleanupStage, type SiteRecord, type SitePorts, type SitePins } from "../deploy-site";
 import { parseInstallActionInputs } from "../deploy-install";
 import { nextActions } from "../fleet-order";
+import { resumeProvider, finishProvider } from "../deploy-restore";
 
 const hash = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 const bytes = (v: unknown) => Buffer.from(canonicalJson(v));
@@ -103,17 +104,20 @@ test("production registry refuses unauthenticated install and restart inputs", a
     install: {box: {} as ProductionProviderDependencies["install"]["box"], mac: {} as ProductionProviderDependencies["install"]["mac"],
       verification: {verifyLaunchBinding: unavailable, offline: unavailable, native: unavailable}},
     pause() { throw Error("unexpected adapter"); }, restart: {} as ProductionProviderDependencies["restart"],
-    health: {inspect: unavailable, sync: unavailable}, resumeProvider: fake, finishProvider: fake,
+    health: {inspect: unavailable, sync: unavailable},
     async finalAdoption() { return {ok:false,reason:"unavailable"}; },
   };
   const map = productionProviders(deps);
+  expect(map.get("resume")).toBe(resumeProvider);
+  expect(map.get("finish")).not.toBe(fake);
+  expect(finishProvider.act).toBeTypeOf("function");
   await expect(map.get("install")!.act(f.site, f.request("install"))).rejects.toThrow();
   await expect(map.get("restart")!.act(f.site, f.request("restart", f.session))).rejects.toThrow();
   await expect(map.get("restart")!.act(f.site, f.request("restart"))).rejects.toThrow();
 });
 
 test("the production stop binding authenticates the original pause input", async () => {
-  const f = fixture(), fake = deployFakes().provider;
+  const f = fixture();
   const origin = (name:string) => {
     const data=bytes({name}), from={run:f.id,action:d,slot:"act"};
     put(join(f.run.directory,d,"act",name),data);
@@ -130,7 +134,7 @@ test("the production stop binding authenticates the original pause input", async
   const deps: ProductionProviderDependencies={install:{box:{} as ProductionProviderDependencies["install"]["box"],mac:{} as ProductionProviderDependencies["install"]["mac"],
     verification:{verifyLaunchBinding:unavailable,offline:unavailable,native:unavailable}},
     pause(){reached++;throw Error("authenticated pause");},restart:{} as ProductionProviderDependencies["restart"],health:{inspect:unavailable,sync:unavailable},
-    resumeProvider:fake,finishProvider:fake,async finalAdoption(){return {ok:false,reason:"unavailable"};}};
+    async finalAdoption(){return {ok:false,reason:"unavailable"};}};
   const provider=productionProviders(deps).get("stop")!;
   await expect(Promise.resolve().then(()=>provider.act(f.site,stopGrant))).rejects.toThrow("authenticated pause");
   expect(reached).toBe(1);

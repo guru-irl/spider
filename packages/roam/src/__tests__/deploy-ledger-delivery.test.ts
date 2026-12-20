@@ -22,21 +22,17 @@ function artifact(value:Buffer,name = "evidence.json"):Artifact { return {name,s
 function fixture() {
   const f = deployFakes();
   const machines = [hub,f.site.machine,two];
-  const documents = new Map<string,Buffer>();
-  const origins = new Map<string,Pin>();
   const records = new Map<string,Buffer>();
   const originKey = (pin:Pin) => `${pin.machine}:${pin.ref.from.run}:${pin.ref.from.action}:${pin.ref.from.slot}:${pin.ref.artifact.name}:${pin.ref.artifact.sha256}`;
   let sequence = 1;
-  const add = (machine:string,value:unknown,name="evidence.json"):Artifact => {
-    const data = bytes(value), ref = artifact(data,name);
-    documents.set(`${machine}:${ref.sha256}`,data);
-    const pin:Pin={machine,ref:{artifact:ref,from:{run,action:(sequence++).toString(16).padStart(64,"0"),slot:"act"}}};
-    origins.set(`${machine}:${ref.sha256}`,pin);
+  const add = (machine:string,value:unknown,name="evidence.json"):Pin["ref"] => {
+    const data = bytes(value), a = artifact(data,name);
+    const pin:Pin={machine,ref:{artifact:a,from:{run,action:(sequence++).toString(16).padStart(64,"0"),slot:"act"}}};
     records.set(originKey(pin),data);
-    return ref;
+    return pin.ref;
   };
   const observation = (value:unknown,name:string,machine=hub):Pin => {
-    const ref=add(machine,value,name), pin=origins.get(`${machine}:${ref.sha256}`)!;
+    const pin:Pin={machine,ref:add(machine,value,name)};
     pin.ref.from.slot=`observe-${(sequence++).toString(16).padStart(32,"0")}`;
     records.set(originKey(pin),bytes(value));
     return pin;
@@ -47,11 +43,11 @@ function fixture() {
     const data={sources:{version:1,machine,globalRoot:root,projects:[],repos:[],transcriptRoots:[],additional:[]},stores:[`${root}/store.db`],state:[],replyBytes:1024};
     const digest=hash(canonicalJson(data));digests[machine]=digest;
     const ref=add(machine,{...data,digest},"inventory.json");
-    return [machine,origins.get(`${machine}:${ref.sha256}`)!];
+    return [machine,{machine,ref}];
   }));
   const backups = Object.fromEntries(machines.map(machine => {
     const ref = add(machine,{machine,backup:"A"},"backup.json");
-    return [machine,origins.get(`${machine}:${ref.sha256}`)!];
+    return [machine,{machine,ref}];
   }));
   const backupObservations=Object.fromEntries(machines.map(machine => [machine,observation({version:1,machine,backup:backups[machine].ref,verified:true},"backup-check.json")]));
   const backupA = add(hub,{cohort:machines},"backups.json");
@@ -76,30 +72,29 @@ function fixture() {
   };
   const d = {
     run:{spec:{run}},cut:{helper:"a".repeat(64),scope:"c".repeat(64),old},sites:machines,
-    async effect(machine:string,verb:string,input:Artifact,ordinal:number) {
+    async effect(machine:string,verb:string,input:Pin["ref"],ordinal:number) {
       if (verb === "db:sync") {
-        if (machine!==hub || input.sha256!==backupA.sha256 || ordinal!==0) throw Error("invalid-sync");
+        if (machine!==hub || canonicalJson(input)!==canonicalJson(backupA) || ordinal!==0) throw Error("invalid-sync");
         state.started++;
         if (state.lost) {state.alive = true; throw Error("lost-reply");}
         return add(machine,windows,"sync.json");
       }
       if (verb === "db:streams") {
-        if (!inventory[machine] || input.sha256!==inventory[machine].ref.artifact.sha256 || ordinal!==(sampleCounts[machine] ?? 0)) throw Error("invalid-sample");
+        if (!inventory[machine] || canonicalJson(input)!==canonicalJson(inventory[machine].ref) || ordinal!==(sampleCounts[machine] ?? 0)) throw Error("invalid-sample");
         sampleCounts[machine]=(sampleCounts[machine] ?? 0)+1;
         return add(machine,makeSample(machine),"streams.json");
       }
       throw Error("unexpected-effect");
     },
-    async read(machine:string,ref:Artifact) {const data=documents.get(`${machine}:${ref.sha256}`);if (!data) throw Error("missing");return data;},
+    async read(machine:string,ref:Pin["ref"]) {const data=records.get(originKey({machine,ref}));if (!data) throw Error("missing");return data;},
     async transfer() {throw Error("unexpected-transfer");},async check() {},
   } as unknown as Driver;
-  const fresh = {census:{homes:[],writers:backupA,unknown:0,turns:[],busy:[],strictness:"migration" as const,valid:true},
+  const fresh = {census:{homes:[],writers:backupA.artifact,unknown:0,turns:[],busy:[],strictness:"migration" as const,valid:true},
     restarters:{ok:true as const,strictness:"migration" as const}};
   const ports:DeliveryPorts = {
     async context() {return context;},
     async cohort() {cohortCount++;return observation({version:1,scope:context.scope,hub,configSha256:state.cohortDrift && cohortCount>1 ? "d".repeat(64) : "e".repeat(64),approved:context.sites.map(s => ({machine:s.machine,core:s.core})),ok:true},"cohort.json");},
     async provision(_d,machine) {return observation({version:1,machine,clear:state.provisionBad!==machine},"provision.json",machine);}, async fresh() {return fresh;},async cold() {return fresh;},
-    async pin(_d,machine,ref) {const pin=origins.get(`${machine}:${ref.sha256}`);if (!pin) throw Error("missing");return pin;},
     async readPin(_d,pin) {const data=records.get(originKey(pin));if (!data) throw Error("missing");return data;},
     async statuses() {
       const rows=[one,two].map(machine => ({machine,connected:machine!==one || state.statusBad!=="disconnected",lastSyncAt:machine === one ? state.statusBad==="outside-window" ? 121 : 119 : 149,
@@ -211,7 +206,8 @@ describe("final delivery",() => {
     await expect(withDeliveryPorts(lagged.ports,() => finalSync(lagged.d,lagged.backupA))).rejects.toThrow();
     const complete=fixture();
     const proof=await withDeliveryPorts(complete.ports,() => finalSync(complete.d,complete.backupA));
-    expect(proof.name).toBe("delivery.json");
+    expect(proof.artifact.name).toBe("delivery.json");
+    expect(proof.from).toMatchObject({run,slot:"act"});
     const saved=JSON.parse((await complete.d.read(hub,proof)).toString());
     expect(saved.sync.ref.artifact.name).toBe("sync.json");
     expect(saved.cohortChecks).toHaveLength(2);

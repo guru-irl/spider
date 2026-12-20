@@ -9,6 +9,7 @@ import type { ProcessSnapshot, RosterProcess } from '../deploy-processes';
 import type { Session } from '../deploy-wire';
 import { darwinDescriptors, darwinListeners, linuxDescriptors, linuxListeners } from '../deploy-ledger-descriptors';
 import { formerWriters, requireWriterCoverage, observeLedgerWriters, readLedgerEvidence, type LedgerEvidence, type WriterIO } from '../deploy-ledger-writers';
+import { bindLedgerWriterExclusion } from '../deploy-ledger-prepare';
 
 const digest = 'a'.repeat(64), db = '/synthetic/spider.db', endpoint = '/synthetic/agent/intercom/broker.sock';
 function fixture() {
@@ -59,6 +60,12 @@ function fixture() {
 it("another live Pi is not this broker's owner", async () => {
   const f = fixture(); f.owner(10); f.broker(11);
   expect((await f.scan()).unknown).toBeGreaterThan(0);
+});
+it('binds settlement exclusion to the complete stopped writer census',async()=>{
+  const f=fixture(), exclude=bindLedgerWriterExclusion({saved:async()=>[],io:async()=>f.io});
+  await expect(exclude(f.site,f.inventory)).resolves.toBeUndefined();
+  f.handles.set(2,[{path:'/elsewhere',dev:1n,ino:2n,deleted:false}]);
+  await expect(exclude(f.site,f.inventory)).rejects.toThrow('preparation-held');
 });
 it('hidden alias or orphan group prevents quiet', async () => {
   const f = fixture(); f.handles.set(2, [{ path: '/elsewhere', dev: 1n, ino: 2n, deleted: false }]);

@@ -79,7 +79,7 @@ async function serialized(directory:string, fold:()=>Promise<FleetRun>):Promise<
 // A sibling may have finished since this observation started. Rebase only a
 // receipt for the very same durable intent, never a new grant or an abort.
 export async function foldReceipt(run:FleetRun,event:FleetEvent):Promise<FleetRun> {
-  if (event.kind === "intent" || event.kind === "unpublished" || event.kind === "abort") throw Error("receipt-invalid");
+  if (event.kind === "intent" || event.kind === "restore-intent" || event.kind === "unpublished" || event.kind === "abort") throw Error("receipt-invalid");
   const original = run.targets.find(t => t.target === event.target)?.history.find(e => e.intent.action === event.action);
   if (!original) throw Error("receipt-invalid");
   const directory = run.directory;
@@ -190,6 +190,15 @@ async function publish(run: FleetRun, action: Action, ports:AdvancePorts, proofs
     } finally { await handle?.close(); if (created) await unlink(temp).catch(() => {}); }
   } catch (error) { if (!linkAttempted) throw new Error("unpublished"); throw error; }
 }
+/** Publish a durable restore intent without admitting a second writer or bypassing fleet checks. */
+export async function publishRestoreIntent(run:FleetRun,action:Action,preconditions:PreconditionSource):Promise<FleetRun> {
+  const entry=run.targets.find(t=>t.target===action.target)?.history.at(-1);
+  if (!entry?.restoreOf || entry.result || entry.intent.action!==action.operationId || action.step!=="resume") throw Error("transition-invalid");
+  const ports:AdvancePorts={openRun,transition,nextActions,observeAction,readback:managedReadback,verifyReceipt,now:Date.now,preconditions};
+  const proofs=await preconditions(run,ports.now());
+  if (refusal(run,ports.now(),proofs) || siteRefusal(run,ports.now(),proofs,action.target)) throw Error("not-authorized");
+  return publish(run,action,ports,proofs);
+}
 /** Without a wired proof source this deliberately cannot schedule effects. */
 export async function advance(input: FleetRun, receipt?: unknown, deps?: AdvanceDeps): Promise<AdvanceResult> {
   try {
@@ -219,7 +228,7 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
         }
       }
       event ??= ports.verifyReceipt(run,s,observation);
-      if (event.kind === "intent" || event.kind === "unpublished" || event.kind === "abort" || event.target !== s.target || event.action !== s.action || event.step !== entry.intent.step || event.session !== entry.intent.session) throw new Error("receipt-invalid");
+      if (event.kind === "intent" || event.kind === "restore-intent" || event.kind === "unpublished" || event.kind === "abort" || event.target !== s.target || event.action !== s.action || event.step !== entry.intent.step || event.session !== entry.intent.session) throw new Error("receipt-invalid");
       run = await ports.transition(run.directory, run.revision, event);
     }
     const attempted = new Set<string>();

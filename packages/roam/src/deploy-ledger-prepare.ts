@@ -11,7 +11,8 @@ export type { BackupPorts } from './deploy-ledger-backup';
 import { createHash } from "node:crypto";
 import type { MachineId } from "@spider/db-core/roam/types";
 
-import { canonicalJson, strictFleetJson, type Artifact, type Site, type Request, type Provider } from "./deploy-wire";
+import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Request, type Provider } from "./deploy-wire";
+import { publishEvidence } from "./fleet-observe";
 import type { Observation } from "./fleet-observe";
 import { discoverEnrolledSources, inventoryEvidence, type DiscoveryScope } from "./deploy-ledger-sources";
 import { collectPart, makePlan } from "./deploy-ledger-plan";
@@ -20,6 +21,9 @@ import type { Approval } from "./deploy-release";
 
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
+import { planSettlement, settleStores, type SettleArtifact, type SettleDeps } from "./store-settle";
+import { observeLedgerWriters, type WriterIO } from "./deploy-ledger-writers";
+import type { Session } from "./deploy-wire";
 
 export type ScopeProjection = {cohort:readonly MachineId[];limits:Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>};
 
@@ -27,7 +31,7 @@ export type TrialVerb = Exclude<PrepareVerb,"db:distribute"|"db:repeat"|"db:pref
 export type PreparationInput =
   | {version:1;verb:"db:inventory";pass:"before"}
   | {version:1;verb:"db:inventory";pass:"after";delivery:InhibitionJournal}
-  | {version:1;verb:"db:backup-a"|"db:streams";inventory:InhibitionJournal}
+  | {version:1;verb:"db:settle"|"db:backup-a"|"db:streams";inventory:InhibitionJournal}
   | {version:1;verb:"db:backup-b";inventory:InhibitionJournal;previous:InhibitionJournal;delivery:InhibitionJournal}
   | {version:1;verb:"db:sync";index:InhibitionJournal}
   | {version:1;verb:"db:collect";inventory:InhibitionJournal;cohort:string}
@@ -37,6 +41,7 @@ export type PrepPorts = {
   discover(site:Site):Promise<Inventory>;
   inventoryEvidence(site:Site,inventory:Inventory,at:At):Promise<Artifact>;
   readInventory(site:Site,ref:InhibitionJournal):Promise<Inventory>;
+  settle?(site:Site,inventory:Inventory,at:At):Promise<Artifact>;
   backup(site:Site,inventory:Inventory,generation:"A"|"B",p:BackupPorts,at:At):Promise<Artifact>;
   verify(site:Site,pin:InhibitionJournal,untouched:readonly string[],p:BackupPorts,at:At):Promise<void>;
   backupPorts:BackupPorts;
@@ -51,7 +56,13 @@ export type PrepPorts = {
   writePlan(site:Site,plan:LedgerPlan,at:At):Promise<Artifact>;
   observe(site:Site,q:Request,nonce:string,input:PreparationInput):Promise<Observation>;
 };
-export type PreparationJoinPorts = Omit<PrepPorts,"discover"|"inventoryEvidence"|"collect"|"plan"|"planScope"> & {
+export type SettlementBinding = {
+  deps:SettleDeps;
+  exclusion(site:Site,inventory:Inventory):Promise<void>;
+  publish?(site:Site,at:At,result:SettleArtifact):Promise<Artifact>;
+};
+export type PreparationJoinPorts = Omit<PrepPorts,"discover"|"inventoryEvidence"|"collect"|"plan"|"planScope"|"settle"> & {
+  settlement:SettlementBinding;
   approvedScope(site:Site):Promise<DiscoveryScope>;
   planBinding(site:Site,q:Request):Promise<{approval:Approval;pin:CutPin;cut:Cut;ports:PlanPorts}>;
 };
@@ -90,10 +101,45 @@ export function bindRetainedPlanScope(planBinding:PreparationJoinPorts["planBind
   };
 }
 
+export async function publishSettlement(site:Site,at:At,result:SettleArtifact):Promise<Artifact> {
+  if (at.slot!=='act') return hold();
+  const name='settlement.json', bytes=Buffer.from(canonicalJson(result));
+  publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),bytes);
+  return {name,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length};
+}
+
+export function bindLedgerWriterExclusion(ports:{saved(site:Site):Promise<readonly Session[]>;io(site:Site):Promise<WriterIO>}):SettlementBinding['exclusion'] {
+  return async (site,inventory)=>{
+    const seal=canonicalJson({site,inventory}), [saved,io]=await Promise.all([ports.saved(site),ports.io(site)]);
+    const snapshot=await observeLedgerWriters(site,saved,inventory,io);
+    if (canonicalJson({site,inventory})!==seal || snapshot.unknown!==0 || snapshot.unknownWriters?.length || snapshot.rosterProblems?.length ||
+        snapshot.rows.length || snapshot.busy.length || snapshot.jobs.some(job=>job.active) || !digest(snapshot.coverage)) return hold();
+  };
+}
+
+export function bindColdSettler(cold:Cold,binding:SettlementBinding):NonNullable<PrepPorts['settle']> {
+  return async (site,inventory,at)=>{
+    const seal=canonicalJson({site,inventory,at});
+    const proof=await cold(site,at);
+    requireMigrationQuiet(proof.census);requireMigrationRestarters(proof.restarters);
+    await binding.exclusion(site,inventory);
+    if (canonicalJson({site,inventory,at})!==seal) return hold();
+    const plan=planSettlement([...inventory.stores],binding.deps);
+    if (plan.entries.some(entry=>entry.kind==='hold')) return hold();
+    const result=settleStores(plan.entries,binding.deps,plan.otherHuman);
+    if (result.digest!==plan.digest || result.stopped || result.held.length || result.settled.length+result.clean.length!==inventory.stores.length) return hold();
+    const after=await cold(site,at);
+    requireMigrationQuiet(after.census);requireMigrationRestarters(after.restarters);
+    await binding.exclusion(site,inventory);
+    if (canonicalJson({site,inventory,at})!==seal) return hold();
+    return (binding.publish ?? publishSettlement)(site,at,result);
+  };
+}
+
 // The caller obtains both bindings from the authenticated run and enrollment.
 export function bindPreparationPorts(input:PreparationJoinPorts):PrepPorts {
-  const {approvedScope,planBinding,...ports} = input;
-  return {...ports,
+  const {approvedScope,planBinding,settlement,...ports} = input;
+  return {...ports,settle:bindColdSettler(ports.cold,settlement),
     async discover(site) {
       const original = canonicalJson(site), scope = await approvedScope(site);
       if (canonicalJson(site) !== original) return hold();
@@ -107,19 +153,18 @@ export function bindPreparationPorts(input:PreparationJoinPorts):PrepPorts {
 }
 
 export type BackupProof = {candidate:Pin;publication:Pin;observation:Pin};
-export type SyncIntent = {target:MachineId;input:Artifact;ordinal:number};
+export type SyncIntent = {target:MachineId;input:InhibitionJournal;ordinal:number};
 export type BackupPair = {a:Pin;b:Pin};
-export type CompletedPlan = {summary:Artifact;parts:readonly Pin[];scope:PlanScope};
+export type CompletedPlan = {summary:InhibitionJournal;parts:readonly Pin[];scope:PlanScope};
 
 // All methods must be bound to authenticated journal and producer evidence.
 // None has a production default on this unjoined base.
 export type PrepareBindings = {
   cold(machine:MachineId):Promise<{census:CensusResult;restarters:RestarterCheck}>;
-  input(target:MachineId,verb:PrepareVerb,ordinal:number,refs:readonly Pin[],scope?:PlanScope):Promise<Artifact>;
-  locate(machine:MachineId,artifact:Artifact):Pin;
+  input(target:MachineId,verb:PrepareVerb,ordinal:number,refs:readonly Pin[],scope?:PlanScope):Promise<InhibitionJournal>;
   transfer(source:Pin,target:MachineId):Promise<Pin>;
-  pinBackup(machine:MachineId,generation:"A"|"B",candidate:Pin):Promise<Pin>;
-  observePin(machine:MachineId,generation:"A"|"B",candidate:Pin,published:Pin):Promise<Pin>;
+  pinBackups(generation:"A"|"B",candidates:readonly Pin[]):Promise<Pin>;
+  observePins(generation:"A"|"B",candidates:readonly Pin[],published:Pin):Promise<Pin>;
   syncIntent(d:Driver):Promise<SyncIntent|null>;
   delivery(d:Driver,backups:readonly BackupProof[]):Promise<Pin>;
   compareInventory(machine:MachineId,first:Pin,second:Pin):Promise<void>;
@@ -146,7 +191,7 @@ function validArtifact(v:unknown):v is Artifact {
 function checkPin(pin:Pin,machine:MachineId,run:string,artifact?:Artifact):void {
   if (!pin || pin.machine !== machine || !pin.ref || !validArtifact(pin.ref.artifact) ||
       !pin.ref.from || pin.ref.from.run !== run || !digest(pin.ref.from.action) ||
-      !(pin.ref.from.slot === "act" || pin.ref.from.slot === "in" || /^observe-[a-f0-9]{32}$/.test(pin.ref.from.slot)) ||
+      !(pin.ref.from.slot === "act" || pin.ref.from.slot === "in" || pin.ref.from.slot === "inputs" || /^observe-[a-f0-9]{32}$/.test(pin.ref.from.slot)) ||
       artifact && !same(pin.ref.artifact,artifact)) hold();
 }
 function distinct(a:Pin,b:Pin):boolean {return a.ref.from.action !== b.ref.from.action || a.ref.from.slot !== b.ref.from.slot;}
@@ -203,42 +248,38 @@ async function effect(d:Driver,p:PrepareBindings,machine:MachineId,verb:PrepareV
   await d.check();
   const seal = canonicalJson({refs,scope:scope ?? null});
   const input = await p.input(machine,verb,ordinal,refs,scope);
-  if (canonicalJson({refs,scope:scope ?? null}) !== seal || !validArtifact(input)) hold();
+  if (canonicalJson({refs,scope:scope ?? null}) !== seal) hold();
+  checkPin({machine,ref:input},machine,d.run.spec.run);
   const result = await d.effect(machine,verb,input,ordinal);
-  if (!validArtifact(result)) hold();
-  const origin = p.locate(machine,result);
-  checkPin(origin,machine,d.run.spec.run,result);
+  const origin = {machine,ref:result};
+  checkPin(origin,machine,d.run.spec.run);
   if (origin.ref.from.slot !== "act") hold();
   return origin;
 }
 async function pinSet(d:Driver,p:PrepareBindings,sites:readonly MachineId[],generation:"A"|"B",candidates:Readonly<Record<MachineId,Pin>>):Promise<Record<MachineId,BackupProof>> {
-  const hub = d.run.spec.hub, run = d.run.spec.run, published:Record<MachineId,Pin> = {}, proofs:Record<MachineId,BackupProof> = {};
-  for (const machine of sites) {
-    await d.check();
-    const seal = canonicalJson(candidates[machine]);
-    const receipt = await p.pinBackup(machine,generation,candidates[machine]);
-    if (canonicalJson(candidates[machine]) !== seal) hold();
-    checkPin(receipt,hub,run);
-    if (receipt.ref.from.slot !== "act" || !distinct(receipt,candidates[machine])) hold();
-    published[machine] = receipt;
-  }
-  for (const machine of sites) {
-    await d.check();
-    const seal = canonicalJson({candidate:candidates[machine],publication:published[machine]});
-    const observation = await p.observePin(machine,generation,candidates[machine],published[machine]);
-    if (canonicalJson({candidate:candidates[machine],publication:published[machine]}) !== seal) hold();
-    checkPin(observation,hub,run);
-    if (!/^observe-[a-f0-9]{32}$/.test(observation.ref.from.slot) || !distinct(observation,published[machine]) || !distinct(observation,candidates[machine])) hold();
-    proofs[machine] = {candidate:candidates[machine],publication:published[machine],observation};
-  }
+  const hub = d.run.spec.hub, run = d.run.spec.run, proofs:Record<MachineId,BackupProof> = {};
+  const set=sites.map(machine=>candidates[machine]), seal=canonicalJson(set);
+  await d.check();
+  const publication=await p.pinBackups(generation,set);
+  if (canonicalJson(set)!==seal) hold();
+  checkPin(publication,hub,run);
+  if (publication.ref.from.slot!=="act" || set.some(candidate=>!distinct(publication,candidate))) hold();
+  await d.check();
+  const bound=canonicalJson({set,publication}), observation=await p.observePins(generation,set,publication);
+  if (canonicalJson({set,publication})!==bound) hold();
+  checkPin(observation,hub,run);
+  if (observation.ref.from.action!==publication.ref.from.action || !/^observe-[a-f0-9]{32}$/.test(observation.ref.from.slot) || !distinct(observation,publication) ||
+      set.some(candidate=>!distinct(observation,candidate))) hold();
+  for (const machine of sites) proofs[machine]={candidate:candidates[machine],publication,observation};
   return proofs;
 }
-async function readPlan(d:Driver,p:PrepareBindings,completed:CompletedPlan,sites:readonly MachineId[]):Promise<Artifact> {
+async function readPlan(d:Driver,p:PrepareBindings,completed:CompletedPlan,sites:readonly MachineId[]):Promise<InhibitionJournal> {
   const {summary,parts,scope} = completed, run = d.run.spec.run;
   checkScope(scope,sites,run);
-  if (!validArtifact(summary) || summary.bytes > 1024*1024 || parts.length !== sites.length) hold();
+  checkPin({machine:d.run.spec.hub,ref:summary},d.run.spec.hub,run);
+  if (summary.artifact.bytes > 1024*1024 || parts.length !== sites.length) hold();
   const raw = await d.read(d.run.spec.hub,summary);
-  if (!Buffer.isBuffer(raw) || raw.length !== summary.bytes || hash(raw) !== summary.sha256) hold();
+  if (!Buffer.isBuffer(raw) || raw.length !== summary.artifact.bytes || hash(raw) !== summary.artifact.sha256) hold();
   const value = strictFleetJson(raw);
   if (!obj(value) || !keys(value,["cohort","manifest","plan","confirm","parts","release","limit","scopeSha256","backups"]) ||
       canonicalJson(value) !== raw.toString("utf8") || value.cohort !== `ledger-${run}` || !validArtifact(value.manifest) ||
@@ -281,7 +322,7 @@ export function parsePreparationInputs(value:unknown):PreparationInput {
       if (keys(value,["version","verb","inventory","previous","delivery"]) && reference(value.inventory) && reference(value.previous) && reference(value.delivery))
         return {version:1,verb:"db:backup-b",inventory:value.inventory,previous:value.previous,delivery:value.delivery};
       break;
-    case "db:backup-a": case "db:streams":
+    case "db:settle": case "db:backup-a": case "db:streams":
       if (keys(value,["version","verb","inventory"]) && reference(value.inventory)) return {version:1,verb:value.verb,inventory:value.inventory};
       break;
     case "db:sync":
@@ -322,7 +363,7 @@ async function workerScope(p:PrepPorts,site:Site,q:Request):Promise<PlanScope> {
   return scope;
 }
 export function preparationProviders(p:PrepPorts):ReadonlyMap<TrialVerb,Provider> {
-  const verbs:readonly TrialVerb[] = ["db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"];
+  const verbs:readonly TrialVerb[] = [...(p.settle ? ['db:settle' as const] : []),"db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"];
   const backupPorts:BackupPorts = {...p.backupPorts,cold:p.cold};
   return new Map(verbs.map(verb=>[verb,{
     async act(site:Site,q:Request):Promise<Artifact> {
@@ -331,6 +372,9 @@ export function preparationProviders(p:PrepPorts):ReadonlyMap<TrialVerb,Provider
       let result:Artifact;
       switch (input.verb) {
         case "db:inventory": result = await p.inventoryEvidence(site,await p.discover(site),at); break;
+        case "db:settle":
+          if (!p.settle) return hold();
+          result=await p.settle(site,await p.readInventory(site,input.inventory),at); break;
         case "db:backup-a": case "db:backup-b": {
           const inventory = await p.readInventory(site,input.inventory);
           result = await p.backup(site,inventory,input.verb === "db:backup-a" ? "A" : "B",backupPorts,at);
@@ -403,7 +447,7 @@ function boundDriver(base:Driver):{driver:Driver;check:()=>void} {
   return {driver,check};
 }
 
-async function runPreparation(original:Driver,p:PrepareBindings):Promise<Artifact> {
+async function runPreparation(original:Driver,p:PrepareBindings):Promise<InhibitionJournal> {
   const bound = boundDriver(original), d = bound.driver;
   const sites = checkCohort(d), run = d.run.spec.run, hub = d.run.spec.hub;
   const approved = await approvedScope(d,p,sites);
@@ -418,6 +462,7 @@ async function runPreparation(original:Driver,p:PrepareBindings):Promise<Artifac
   const first:Record<MachineId,Pin> = {}, second:Record<MachineId,Pin> = {};
   const a:Record<MachineId,Pin> = {}, b:Record<MachineId,Pin> = {};
   for (const machine of sites) first[machine] = await effect(d,p,machine,"db:inventory",0,[]);
+  for (const machine of sites) await effect(d,p,machine,"db:settle",0,[first[machine]]);
   for (const machine of sites) a[machine] = await effect(d,p,machine,"db:backup-a",0,[first[machine]]);
   const aProof = await pinSet(d,p,sites,"A",a);
   await coldAll(d,p,sites);
@@ -425,7 +470,10 @@ async function runPreparation(original:Driver,p:PrepareBindings):Promise<Artifac
   const deliveryInputs = sites.map(machine=>aProof[machine]), deliverySeal = canonicalJson(deliveryInputs);
   const savedSync = await p.syncIntent(d);
   bound.check();
-  if (savedSync && (savedSync.target !== hub || !validArtifact(savedSync.input) || !uint(savedSync.ordinal))) hold();
+  if (savedSync) {
+    if (savedSync.target !== hub || !uint(savedSync.ordinal)) hold();
+    checkPin({machine:hub,ref:savedSync.input},hub,run);
+  }
   let syncAction = savedSync ? canonicalJson({target:savedSync.target,verb:"db:sync",input:savedSync.input,ordinal:savedSync.ordinal}) : undefined;
   const syncDriver:Driver = {...d,async effect(target,verb,input,ordinal) {
     if (!sites.includes(target) || (verb !== "db:sync" && verb !== "db:streams")) return hold();
@@ -484,13 +532,13 @@ async function runPreparation(original:Driver,p:PrepareBindings):Promise<Artifac
   }
   await coldAll(d,p,sites);
   const plan = await effect(d,p,hub,"db:plan",0,planRefs,scope);
-  const result = await readPlan(d,p,{summary:plan.ref.artifact,parts,scope},sites);
+  const result = await readPlan(d,p,{summary:plan.ref,parts,scope},sites);
   bound.check();
   return result;
 }
 
 /** Coordinate only through the first plan. Restoration belongs to B09t/A21. */
-export async function prepareLedger(d:Driver,p?:PrepareBindings):Promise<Artifact> {
+export async function prepareLedger(d:Driver,p?:PrepareBindings):Promise<InhibitionJournal> {
   if (!p) return hold();
   try {return await runPreparation(d,p);}
   catch (error) {

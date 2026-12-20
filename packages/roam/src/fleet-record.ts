@@ -11,6 +11,7 @@ import { uptime } from "node:os";
 import type { MigrationSpec } from "./fleet-migration";
 import type { Release } from "./deploy-release";
 import { actionId, canonicalJson, deployPhases, isPhase, strictFleetJson, type Phase } from "./deploy-wire";
+import { verifyRestoreReceipt } from "./fleet-restore-receipt";
 
 export type RunId = string;
 export type Digest = string;
@@ -28,10 +29,11 @@ export type CompatibleSpec = Pick<Release,"readyAt"|"archiveSha256"|"releaseSha2
   authoritySha256:Digest; settings:Readonly<Record<MachineId,Digest>>;
 };
 export type Effect = {target:MachineId;action:Digest;step:Step;session?:string};
-type Abort = Effect & {kind:"abort";reason:"busy"|"explicit-failure";affected:readonly string[];digest:Digest};
-type Result = Effect & ({kind:"unpublished"}|{kind:"success";digest:Digest}|{kind:"failed"|"hold"|"observe";reason:Reason});
-export type FleetEvent = (Effect & {kind:"intent";inputsSha256?:Digest|null}) | Result | Abort;
-export type Entry = {intent:Effect;inputsSha256?:Digest|null;intentAt:Ms;revision:number;ordinal:number;nonce:string;result:Result|null;resultAt?:Ms};
+type Abort = Effect & {kind:"abort";reason:"busy"|"explicit-failure";affected:readonly string[];digest:Digest;restore:{action:Digest;receiptSha256:Digest}};
+type Result = Effect & ({kind:"unpublished"}|{kind:"success";digest:Digest;receiptSha256?:Digest}|{kind:"failed"|"hold"|"observe";reason:Reason});
+type RestoreIntent = Effect & {kind:"restore-intent";step:"resume";failed:Digest;inputsSha256:Digest};
+export type FleetEvent = (Effect & {kind:"intent";inputsSha256?:Digest|null}) | RestoreIntent | Result | Abort;
+export type Entry = {intent:Effect;inputsSha256?:Digest|null;restoreOf?:Digest;intentAt:Ms;revision:number;ordinal:number;nonce:string;result:Result|null;resultAt?:Ms};
 export type TargetState = {target:MachineId;history:readonly Entry[];abort?:Abort;next:Step|"observe"|"hold"|"done"|"cancelled"|"restored"};
 type Terminal = "completed"|"restored"|"cancelled";
 export type FleetRun = {
@@ -122,9 +124,11 @@ function validEvent(e:unknown):e is FleetEvent {
   if (Object.hasOwn(e,"session")) { if (!uuid(e.session)) return false; base.push("session"); }
   switch (e.kind) {
     case "intent": return keys(e,...base) || keys(e,...base,"inputsSha256") && (e.inputsSha256 === null || digest(e.inputsSha256));
+    case "restore-intent": return e.step === "resume" && !Object.hasOwn(e,"session") && keys(e,...base,"failed","inputsSha256") && digest(e.failed) && digest(e.inputsSha256);
     case "unpublished": return keys(e,...base);
-    case "success": return keys(e,...base,"digest") && digest(e.digest);
-    case "abort": return keys(e,...base,"reason","affected","digest") && (e.reason === "busy" || e.reason === "explicit-failure") &&
+    case "success": return (keys(e,...base,"digest") || keys(e,...base,"digest","receiptSha256") && digest(e.receiptSha256)) && digest(e.digest);
+    case "abort": return keys(e,...base,"reason","affected","digest","restore") && (e.reason === "busy" || e.reason === "explicit-failure") &&
+      object(e.restore) && keys(e.restore,"action","receiptSha256") && digest(e.restore.action) && digest(e.restore.receiptSha256) &&
       digest(e.digest) && Array.isArray(e.affected) && e.affected.every(uuid) && new Set(e.affected).size === e.affected.length;
     case "failed": return keys(e,...base,"reason") && (e.reason === "explicit-failure" || (e.step === "pause" && e.reason === "busy"));
     case "hold": case "observe": return keys(e,...base,"reason") && reasons.includes(e.reason as Reason);
@@ -149,6 +153,7 @@ function progress(spec:FleetSpec,t:TargetState):Unit|Exclude<TargetState["next"]
   const plan = itinerary(spec,t);
   let position = 0, attempts = 0;
   for (const entry of t.history.slice(start)) {
+    if (t.abort && entry.restoreOf === t.abort.action && entry.result?.kind === "hold") continue;
     const unit = plan[position];
     if (!unit || entry.intent.target !== t.target || unit.step !== entry.intent.step || unit.session !== entry.intent.session) return "hold";
     if (!entry.result || entry.result.kind === "observe") return "observe";
@@ -180,7 +185,7 @@ export function eligible(spec:FleetSpec,targets:readonly TargetState[],t:TargetS
 function matches(intent:Effect,event:FleetEvent):boolean {
   return intent.target === event.target && intent.step === event.step && intent.action === event.action && intent.session === event.session;
 }
-function apply(state:Stored,targets:Target[],row:Row,revision:number):void {
+function apply(directory:string,state:Stored,targets:Target[],row:Row,revision:number):void {
   const e = row.event;
   if (!validEvent(e)) throw Error("transition-invalid");
   const t = targets.find(site => site.target === e.target);
@@ -192,20 +197,37 @@ function apply(state:Stored,targets:Target[],row:Row,revision:number):void {
       e.action !== actionId(state.spec.run,e.target,e.step,state.specSha256,ordinal)) throw Error("transition-invalid");
     const {kind:_,inputsSha256,...intent} = e;
     t.history.push({intent,...(inputsSha256 ? {inputsSha256} : {}),ordinal,nonce:row.nonce,intentAt:row.at,revision,result:null});
+  } else if (e.kind === "restore-intent") {
+    const failed = t.history.find(entry=>entry.intent.action===e.failed), ordinal=t.history.length;
+    const attempts=t.history.filter(entry=>entry.restoreOf===e.failed);
+    if (t.abort || !failed || failed.result?.kind!=="failed" || !["pause","stop"].includes(failed.intent.step) ||
+        t.history.some(entry=>entry.intent.step==="install") ||
+        targets.some(target=>target.history.some(entry=>!entry.result || entry.result.kind==="observe" ||
+          entry.result.kind==="hold" && !(target===t && entry.restoreOf===e.failed))) ||
+        t.history.some(entry=>entry!==failed && !entry.restoreOf && entry.revision>failed.revision) ||
+        attempts.some(entry=>entry.result?.kind!=="hold") || !row.nonce ||
+        e.action!==actionId(state.spec.run,e.target,"resume",state.specSha256,ordinal)) throw Error("transition-invalid");
+    t.history.push({intent:{target:e.target,action:e.action,step:"resume"},inputsSha256:e.inputsSha256,restoreOf:e.failed,
+      ordinal,nonce:row.nonce,intentAt:row.at,revision,result:null});
+  } else if (e.kind === "abort") {
+    const failed=t.history.find(entry=>entry.intent.action===e.action), restored=last;
+    if (t.abort || !failed || !matches(failed.intent,e) || !restored || restored.restoreOf!==failed.intent.action ||
+        restored.intent.action!==e.restore.action || restored.result?.kind!=="success" ||
+        restored.result.receiptSha256!==e.restore.receiptSha256 || restored.result.digest!==e.digest ||
+        (e.step!=="pause" && e.step!=="stop") || (e.reason==="busy" && e.step!=="pause") ||
+        failed.result?.kind!=="failed" || failed.result.reason!==e.reason ||
+        (e.step==="pause" && e.affected.length>0) || e.affected.some(id=>!state.spec.homes.some(h=>h.machine===t.target && h.sessionId===id)) ||
+        t.history.some(entry=>entry.intent.step==="install")) throw Error("transition-invalid");
+    t.abort=e;
   } else {
     if (!last || !matches(last.intent,e)) throw Error("receipt-conflict");
-    if (e.kind === "abort") {
-      if (t.abort ||
-        (e.step !== "pause" && e.step !== "stop") || (e.reason === "busy" && e.step !== "pause") ||
-        (last.result?.kind !== "success" && last.result?.kind !== "failed") ||
-        (last.result.kind === "failed" && last.result.reason !== e.reason) ||
-        (e.step === "pause" && e.affected.length) || (e.step === "stop" && last.result.kind === "success" && e.affected.length !== state.spec.homes.filter(h => h.machine === t.target).length) || e.affected.some(id => !state.spec.homes.some(h => h.machine === t.target && h.sessionId === id)) ||
-        t.history.some(entry => entry.intent.step === "install")) throw Error("transition-invalid");
-      t.abort = e;
-    } else {
-      if (last.result && (last.result.kind !== "observe" || e.kind === "unpublished" || e.kind === "observe")) throw Error("receipt-conflict");
-      last.result = e; last.resultAt = row.at;
+    if (last.result && (last.result.kind !== "observe" || e.kind === "unpublished" || e.kind === "observe")) throw Error("receipt-conflict");
+    if (e.kind==="success") {
+      if (last.restoreOf) {
+        if (!e.receiptSha256 || !verifyRestoreReceipt(directory,state.spec,state.specSha256,t,last,e,row.at)) throw Error("receipt-conflict");
+      } else if (e.receiptSha256) throw Error("receipt-conflict");
     }
+    last.result = e; last.resultAt = row.at;
   }
   const next = progress(state.spec,t);
   t.next = typeof next === "string" ? next : next.step;
@@ -235,7 +257,7 @@ function replay(directory:string,state:Stored):FleetRun {
   const nonces = new Set<string>();
   for (const [index,row] of journal.entries()) {
     if (!object(row) || !validClock(row) || !object(row.event) || row.at < previous.at ||
-      !keys(row,"event","at","mono","up","boot",...(row.event.kind === "intent" ? ["nonce"] : []))) throw Error("record-invalid");
+      !keys(row,"event","at","mono","up","boot",...(["intent","restore-intent"].includes(row.event.kind) ? ["nonce"] : []))) throw Error("record-invalid");
     const wall = row.at - previous.at, active = row.mono - previous.mono;
     if (!row.boot || previous.boot !== row.boot || active < 0 || row.up < previous.up) unknownMs += wall;
     else if (wall - active > 1000) {
@@ -248,11 +270,11 @@ function replay(directory:string,state:Stored):FleetRun {
       if (index+1 !== revision || !keys(row.event,"kind","outcome") || !mayClose(targets,row.event.outcome)) throw Error("transition-invalid");
       outcome = row.event.outcome;
     } else {
-      if (row.event.kind === "intent") {
+      if (row.event.kind === "intent" || row.event.kind === "restore-intent") {
         if (!isMachineId(row.nonce) || nonces.has(row.nonce)) throw Error("record-invalid");
         nonces.add(row.nonce);
       }
-      apply(state,targets,row,index+1);
+      apply(directory,state,targets,row,index+1);
     }
   }
   if (outcome === "active" && targets.some(t => t.next === "hold")) outcome = "blocked";
@@ -374,12 +396,12 @@ async function append(path:string,expectedRevision:number,change:Change,expected
     const {state,run} = await load(dir);
     if (expectedSpec && run.specSha256 !== expectedSpec) throw Error("spec-changed");
     if (event.kind === "close" && run.outcome === event.outcome) return run;
-    if (event.kind !== "intent" && event.kind !== "close" && state.journal.some(row => row.event.kind === event.kind && equal(row.event,event))) return run;
+    if (event.kind !== "intent" && event.kind !== "restore-intent" && event.kind !== "close" && state.journal.some(row => row.event.kind === event.kind && equal(row.event,event))) return run;
     if (expectedRevision !== state.revision) throw Error("revision-conflict");
     if (run.outcome !== "active" && run.outcome !== "blocked") throw Error("transition-invalid");
     const clock = await sample();
     if (clock.at < run.lastAt) throw Error("transition-invalid");
-    state.journal.push({...clock,event,...(event.kind === "intent" ? {nonce:randomUUID()} : {})});
+    state.journal.push({...clock,event,...(event.kind === "intent" || event.kind === "restore-intent" ? {nonce:randomUUID()} : {})});
     state.revision++;
     const next = replay(dir,state);
     await writePrivateJson(join(dir,"fleet.json"),state,undefined,RECORD_BYTES);

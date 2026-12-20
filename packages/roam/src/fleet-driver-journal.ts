@@ -6,11 +6,11 @@ import type { CensusResult } from "./deploy-roster";
 import type { DeployRoute } from "./deploy-route";
 import { canonicalJson } from "./deploy-wire";
 import type { Digest, FleetRun } from "./fleet-record";
-import type { ChildRequest, DbVerb, MigrationEvent, MigrationJournal, MigrationState, Pin } from "./fleet-migration";
+import { migrationJournal, type ChildRequest, type ChildVerb, type MigrationEvent, type MigrationJournal, type MigrationState, type Pin, type MigrationSpec, type MigrationPorts } from "./fleet-migration";
 
 type Site = {ctx:SettleContext;route:DeployRoute|null};
 type Cold = {census:CensusResult;restarters:RestarterCheck};
-type DriverChild = Omit<ChildRequest,"sample"> & {ordinal:number};
+type DriverChild = ChildRequest;
 type Saved = MigrationState["children"][number];
 type Proof = Extract<MigrationEvent,{kind:"proof"}>;
 type Result = Extract<MigrationEvent,{kind:"result"}>;
@@ -24,7 +24,7 @@ export type DriverEffects = {
   restore(state:MigrationState,plan:Pin,parent:Digest):Promise<readonly Proof[]>;
   plan(state:MigrationState,plan:Pin):Promise<Proof>;
   copy(source:Pin,to:MachineId,parent:Digest):Promise<Pin>;
-  inputs(parent:Digest,target:MachineId,verb:DbVerb,bytes:Buffer):Promise<Pin>;
+  inputs(parent:Digest,target:MachineId,verb:ChildVerb,bytes:Buffer):Promise<Pin>;
   cold(parent:Digest,site:Site,nonce:string):Promise<{cold:Cold;proof:Proof}>;
   observe(parent:Digest,source:Pin,nonce:string,site:Site):Promise<Pin>;
   dispatch(child:Saved,site:Site):Promise<void>;
@@ -32,31 +32,31 @@ export type DriverEffects = {
 };
 export type DriverJournal = Pick<MigrationJournal,"fleet"|"progress"|"stopped"|"trial"|"begin"|"finish"|"close"|"firstApply"|"pending"|"producers"> &
   Pick<DriverEffects,"check"|"read"|"copy"|"inputs"|"observe"> & {
-    cold(parent:Digest,site:Site,nonce:string):Promise<Cold>;
+    cold(parent:Digest,site:Site,nonce:string):Promise<Cold & {writers:Pin["ref"]}>;
     restore(run:FleetRun,plan:Pin,parent:Digest):Promise<readonly Pin[]>;
-    intent(child:DriverChild):Promise<{action:Digest;fresh:boolean}>;
+    intent(child:DriverChild):Promise<{action:Digest;fresh:boolean;ordinal:number}>;
     dispatch(child:DriverChild,action:Digest,site:Site):Promise<void>;
     settle(child:DriverChild,action:Digest,route:DeployRoute|null,ctx:SettleContext):Promise<Pin>;
   };
 
+export function bindMigrationJournal(directory:string,approved:MigrationSpec,ports:MigrationPorts,effects:DriverEffects):DriverJournal {
+  return driverJournal(migrationJournal(directory,approved,ports),effects);
+}
+
 function check(ok:unknown):asserts ok { if (!ok) throw Error("evidence-conflict"); }
 const same = (a:unknown,b:unknown) => canonicalJson(a)===canonicalJson(b);
 const slot = (nonce:string) => `observe-${nonce.replaceAll("-","")}`;
-// The existing effect argument identifies the provider pass. It is not a wire ordinal.
-function request({ordinal,...child}:DriverChild):ChildRequest {
-  return {...child,sample:child.verb==="db:distribute" ? 0 : ordinal};
-}
 
 export function driverJournal(record:MigrationJournal,effects:DriverEffects):DriverJournal {
   // A dispatch right exists only in the invocation that durably added the intent.
   const fresh = new Set<Digest>();
   // A hook can ask for the same document before it replays an already consumed grant.
   // Only expose an actual recorded binding; never publish another reservation on that path.
-  const selected = new Map<string,{verb:DbVerb;pin:Pin}>();
+  const selected = new Map<string,{verb:ChildVerb;pin:Pin}>();
   const key = (parent:Digest,target:MachineId) => `${parent}:${target}`;
   const pending = (parent:Digest,target:MachineId) => record.pending(parent,target) ?? selected.get(key(parent,target)) ?? null;
   async function saved(child:DriverChild,action:Digest) {
-    const expected = request(child), state = await record.read();
+    const expected = child, state = await record.read();
     const c = state.children.find(c=>c.action===action);
     check(c && c.parent===expected.parent && c.step===expected.step && c.verb===expected.verb && c.sample===expected.sample &&
       c.target===expected.target && c.inputsSha256===expected.inputsSha256 && same(c.input,expected.input));
@@ -148,14 +148,15 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
     async cold(parent,site,nonce) {
       const state = await record.read();
       const {cold,proof} = await effects.cold(parent,site,nonce);
-      check(proof.role==="cold" && proof.pin.machine===site.ctx.site.machine && proof.observation.from.slot===slot(nonce));
+      check(proof.role==="cold" && proof.pin.machine===site.ctx.site.machine && proof.observation.from.slot===slot(nonce) &&
+        same(proof.observation.artifact,cold.census.writers));
       await record.append(state.revision,proof);
-      return cold;
+      return {...cold,writers:proof.observation};
     },
     async intent(child) {
       const id = key(child.parent,child.target), prior = selected.get(id);
       if (prior) check(prior.verb===child.verb && prior.pin.ref.artifact.sha256===child.inputsSha256);
-      const grant = await record.intent(request(child));
+      const grant = await record.intent(child);
       selected.delete(id);
       if (grant.fresh) fresh.add(grant.action);
       return grant;

@@ -67,7 +67,7 @@ function producer(pin:Pin,machine:string,run:string) {
 async function read(d:Driver,machine:string,pin:Pin) {
   producer(pin,machine,d.run.spec.run);
   check(pin.ref.from.slot.startsWith('observe-'));
-  const a = pin.ref.artifact, data = await d.read(machine,a);
+  const a = pin.ref.artifact, data = await d.read(machine,pin.ref);
   check(data.length===a.bytes && hash(data)===a.sha256);
   return parse(data);
 }
@@ -89,7 +89,7 @@ function baseline(c:Cut,run:string,machine:string,generation:number,delivery:Dig
   return {run,machine,generation,cut:hash(encode(c)),build:c.old[machine],install:false,firstApply:null,
     syncRevoked:true,launchesRevoked:true,delivery,unknown:0};
 }
-function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly Session[],plan:Artifact|null):Arm {
+function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly Session[],plan:Ref|null):Arm {
   const arm = value as Arm;
   const {generation,delivery,approval,core,at,shim,services,wrapper,owners,capability,journal,permit,completed} = arm;
   approved(approval,c); location(at,run); check(at.slot==='act');
@@ -100,7 +100,7 @@ function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly
   if (completed!==null) producer(completed,machine,run);
   equal(wrapper,{wrapper:wrapper.wrapper,wrapperSha256:wrapper.wrapper.artifact.sha256,originalShimSha256:shim.sha256});
   if (plan) {
-    check(arm.plan); producer(arm.plan,approval.hub,run); equal(arm.plan.ref.artifact,plan);
+    check(arm.plan); producer(arm.plan,approval.hub,run); equal(arm.plan.ref,plan);
   } else check(arm.plan===null);
   keys(shim,'mode sha256');
   check(uint(shim.mode) && shim.mode<=0o7777 && digest(shim.sha256) && wrapper.wrapperSha256!==shim.sha256);
@@ -174,7 +174,7 @@ async function verify(d:Driver,p:RestorePorts,state:SiteState,final:boolean) {
 }
 
 type Restored = Sample & {finish:Pin; observation:Pin};
-type Receipt = {version:1; cut:Cut; from:At; plan:Artifact|null; restored:Restored[]};
+type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[]};
 const name = 'trial.json';
 
 function hubSite(root:string,machine:MachineId):Site {
@@ -186,7 +186,7 @@ function hubSite(root:string,machine:MachineId):Site {
   return {root,machine,role:'hub',agentDir:root,runDir};
 }
 function terminal(site:Site,at:At) { return artifactPath(site,at.run,at.action,at.slot,name); }
-function publish(d:Driver,result:Receipt):Artifact {
+function publish(d:Driver,result:Receipt):Ref {
   const {directory,spec} = d.run;
   const site = hubSite(join(directory,'../../../..'),spec.hub);
   check(directory===join(site.runDir,spec.run));
@@ -204,7 +204,7 @@ function publish(d:Driver,result:Receipt):Artifact {
     validateReceipt(prior,result.restored[0].prior.approval);
     equal(stable(prior),stable(result));
   }
-  return {name,bytes:stored.length,sha256:hash(stored)};
+  return {artifact:{name,bytes:stored.length,sha256:hash(stored)},from:result.from};
 }
 function validateRoster(rows:readonly Session[],cut:Cut,hub:string) {
   check(new Set(rows.map(r=>r.home.sessionId)).size===rows.length);
@@ -222,7 +222,7 @@ function distinct(rows:readonly Session[]) {
   check(new Set(rows.map(r=>canonicalJson([r.boot,r.home.owner?.pid]))).size===rows.length);
 }
 
-export async function restoreTrial(d:Driver,plan:Artifact|null,roster:readonly Session[],p:RestorePorts):Promise<Artifact> {
+export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Session[],p:RestorePorts):Promise<Ref> {
   const {cut,sites} = d;
   check(cut.mode==='trial' && cut.id==='ledger-v15');
   await p.settle(d);
@@ -254,8 +254,9 @@ export async function restoreTrial(d:Driver,plan:Artifact|null,roster:readonly S
   }
   if (plan) {
     // Settlement authenticates the sole successful, zero-hold plan and its producer.
+    reference(plan,run);
     const data = await d.read(hub,plan);
-    check(data.length===plan.bytes && hash(data)===plan.sha256);
+    check(data.length===plan.artifact.bytes && hash(data)===plan.artifact.sha256);
   }
   const ordered = states.flatMap(state=>state.prior.owners.map(row=>({state,row})))
     .sort((a,b)=>Number(a.row.saved.home.role==='controller')-Number(b.row.saved.home.role==='controller'));
@@ -339,8 +340,8 @@ export async function readTrialEvidence(root:string,approval:Approval,cut:Cut,bi
   return {...records.trial,receipt:ref};
 }
 
-export async function requireTrial(root:string,approval:Approval,cut:Cut,bindings?:TrialScopeBindings):Promise<Artifact> {
-  return (await readTrialEvidence(root,approval,cut,bindings)).receipt.artifact;
+export async function requireTrial(root:string,approval:Approval,cut:Cut,bindings?:TrialScopeBindings):Promise<Ref> {
+  return (await readTrialEvidence(root,approval,cut,bindings)).receipt;
 }
 
 function stable(r:Receipt) {

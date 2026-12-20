@@ -163,29 +163,31 @@ test("a real empty store needs its persisted proof-round receipt", async () => {
 
 test("trial cannot enter conversion or release readiness", async () => {
   const f=fixture(), {provider}=deployFakes();
+  const planRef={artifact,from:{run:'00000000-0000-4000-8000-000000000005',action:'f'.repeat(64),slot:'act'}};
   const map=(verbs:DbVerb[])=>new Map(verbs.map(verb=>[verb,provider]));
   let writes=0,reads=0;
   const ports:ReadyPorts={...f.ports,async confirmed(d){reads++;return f.ports.confirmed(d);}};
-  const bindings:LedgerBindings={async preflight(){return artifact;},async fence(){return artifact;},async restoreShim(){return artifact;},async prepare(){return artifact;},async convert(){writes++;},ready:ports,
-    preparation:map(["db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]),
+  const bindings:LedgerBindings={async preflight(){return artifact;},async fence(){return artifact;},async restoreShim(){return artifact;},async prepare(){return planRef;},async convert(){writes++;},ready:ports,
+    preparation:map(["db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]),
     repeat:map(["db:distribute","db:repeat","db:preflight"]),apply:map(["db:apply","db:export","db:proof","db:committed"])};
   const migration=createLedgerMigration(bindings);
   const trial={...f.driver,cut:{...f.driver.cut,mode:"trial" as const}};
-  await expect(migration.convert(trial,artifact)).rejects.toThrow();
+  await expect(migration.convert(trial,planRef)).rejects.toThrow();
   await expect(migration.ready(trial)).rejects.toThrow();
   expect(writes).toBe(0);
   expect(reads).toBe(0);
-  await migration.convert(f.driver,artifact);
+  await migration.convert(f.driver,planRef);
   expect(writes).toBe(1);
 });
 
 test("migration selection requires exactly the three disjoint provider sets", () => {
   const f=fixture(), {provider}=deployFakes();
+  const planRef={artifact,from:{run:'00000000-0000-4000-8000-000000000005',action:'f'.repeat(64),slot:'act'}};
   const makeMap = (verbs:DbVerb[]) => new Map(verbs.map(verb=>[verb,provider]));
   const bindings:LedgerBindings = {
     async preflight(){return artifact;},async fence(){return artifact;},async restoreShim(){return artifact;},
-    async prepare(){return artifact;},async convert(){},ready:f.ports,
-    preparation:makeMap(["db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]),
+    async prepare(){return planRef;},async convert(){},ready:f.ports,
+    preparation:makeMap(["db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]),
     repeat:makeMap(["db:distribute","db:repeat","db:preflight"]),
     apply:makeMap(["db:apply","db:export","db:proof","db:committed"]),
   };
@@ -193,7 +195,7 @@ test("migration selection requires exactly the three disjoint provider sets", ()
   expect(()=>selectLedgerMigration("other",bindings)).toThrow();
   const migration=selectLedgerMigration("ledger-v15",bindings)!;
   expect(migration.id).toBe("ledger-v15");
-  expect(migrationProviders(migration).size).toBe(14);
+  expect(migrationProviders(migration).size).toBe(15);
   expect(()=>createLedgerMigration({...bindings,repeat:makeMap(["db:distribute","db:repeat","db:plan"])})).toThrow();
   expect(()=>createLedgerMigration({...bindings,apply:makeMap(["db:apply","db:export","db:proof"])})).toThrow();
 });

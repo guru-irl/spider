@@ -16,10 +16,11 @@ import { expect, test, vi } from "vitest";
 import { bindOwner, deployEnv, launchDeploy } from "../deploy-owner";
 import { actionId, deployPhases } from "../deploy-wire";
 
-vi.mock("@spider/herdr/sessions/id-lock", () => ({localBootId:async () => "00000000-0000-4000-8000-000000000009"}));
+vi.mock("@spider/herdr/sessions/id-lock", async original => ({...await original<typeof import("@spider/herdr/sessions/id-lock")>(),localBootId:async () => "00000000-0000-4000-8000-000000000009"}));
 const paths = vi.hoisted(() => ({ operator: "" }));
 vi.mock("../package-layout", () => ({ roamingCliEntry: () => paths.operator }));
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
+import { settledRestore } from "./restore-test-support";
 import { processStartTime } from "../../../subagents/src/process-identity";
 
 const run = "00000000-0000-4000-8000-000000000003";
@@ -381,8 +382,9 @@ test("a cancelled run needs a fresh approval attempt", async ({onTestFinished}) 
   const pause = {target:hub,step:"pause" as const,action:actionId(first.run,hub,"pause",fleet.specSha256,fleet.targets[0].history.length)};
   fleet = await transition(dir,fleet.revision,{...pause,kind:"intent"});
   fleet = await transition(dir,fleet.revision,{...pause,kind:"failed",reason:"busy"});
-  fleet = await transition(dir,fleet.revision,{...pause,kind:"abort",reason:"busy",affected:[],digest:sha});
-  for (const step of ["resume","health","finish"] as const) {
+  const restored=await settledRestore(fleet,fleet.targets[0].history.at(-1)!,[]);
+  fleet = await transition(dir,restored.run.revision,restored.event);
+  for (const step of ["health","finish"] as const) {
     const effect = {target:hub,step,action:actionId(first.run,hub,step,fleet.specSha256,fleet.targets[0].history.length)};
     fleet = await transition(dir,fleet.revision,{...effect,kind:"intent"});
     fleet = await transition(dir,fleet.revision,{...effect,kind:"success",digest:sha});

@@ -178,12 +178,12 @@ async function childFixture() {
       throw Error("lost reply");
     },
     async settle(q){expect(q).toEqual(request); expect(JSON.parse(await readFile(effect,"utf8"))).toEqual([artifact,extra]); settled++; return {primary,artifacts:[artifact,extra],observation,nonce:observed};},
-    locate(machine,a){
+    resolve(machine,ref){
       if (machine!==box1) throw Error("missing");
-      if (a.sha256===input.ref.artifact.sha256) return input;
+      if (canonicalJson(ref)===canonicalJson(input.ref)) return input;
       const returned=JSON.parse(readFileSync(effect,"utf8")) as Artifact[];
-      if (!returned.some(x=>canonicalJson(x)===canonicalJson(a))) throw Error("unlisted");
-      return {machine,ref:{artifact:a,from:{run,action,slot:"act"}}};
+      if (canonicalJson(ref.from)!==canonicalJson({run,action,slot:"act"}) || !returned.some(x=>canonicalJson(x)===canonicalJson(ref.artifact))) throw Error("unlisted");
+      return {machine,ref};
     },
     async copy(){throw Error("unused");}, async read(pin,limit){return readFile(await materializeEvidence(f.sites.get(pin.machine)!,pin,limit));}, async check(){},
   };
@@ -192,12 +192,13 @@ async function childFixture() {
 
 it("lost reply observes original action",async () => {
   const f=await childFixture();
-  expect(await createDriver(f.fleet,f.cut,f.p).effect(box1,"db:inventory",f.input.ref.artifact,0)).toEqual(f.artifact);
-  expect(await createDriver(f.fleet,f.cut,f.p).effect(box1,"db:inventory",f.input.ref.artifact,0)).toEqual(f.artifact);
+  expect(await createDriver(f.fleet,f.cut,f.p).effect(box1,"db:inventory",f.input.ref,0)).toEqual(f.primary.ref);
+  expect(await createDriver(f.fleet,f.cut,f.p).effect(box1,"db:inventory",f.input.ref,0)).toEqual(f.primary.ref);
   const reopened=createDriver(f.fleet,f.cut,f.p);
-  expect(await reopened.read(box1,f.artifact)).toEqual(Buffer.from("one"));
-  expect(await reopened.read(box1,f.extra)).toEqual(Buffer.from("four"));
-  await expect(reopened.read(box1,{name:"hidden.json",sha256:id(90),bytes:1})).rejects.toThrow();
+  expect(await reopened.read(box1,f.primary.ref)).toEqual(Buffer.from("one"));
+  expect(await reopened.read(box1,{...f.primary.ref,artifact:f.extra})).toEqual(Buffer.from("four"));
+  await expect(reopened.read(box1,{...f.primary.ref,artifact:{name:"hidden.json",sha256:id(90),bytes:1}})).rejects.toThrow();
+  await expect(reopened.read(box1,{...f.primary.ref,from:{...f.primary.ref.from,action:id(999)}})).rejects.toThrow();
   expect(f.counts()).toEqual({dispatches:1,settled:2});
 });
 
@@ -237,14 +238,14 @@ it("rejects an invalid worker even when both grant and worker port agree",async 
     async dispatch(){calls++;},
     async settle(){return {primary:f.primary,artifacts:[f.artifact],observation:f.observation,nonce:f.observed};},
   };
-  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow();
+  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow();
   expect(calls).toBe(0);
 });
 
 it("snapshots input pins across asynchronous admission checks",async () => {
-  const f=await childFixture(), argument={...f.input.ref.artifact};
-  const p:DriverPorts={...f.p,async verifyInputs(){argument.sha256=id(999);}};
-  expect(await createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",argument,0)).toEqual(f.artifact);
+  const f=await childFixture(), argument=structuredClone(f.input.ref);
+  const p:DriverPorts={...f.p,async verifyInputs(){argument.artifact.sha256=id(999);}};
+  expect(await createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",argument,0)).toEqual(f.primary.ref);
   expect(f.counts().dispatches).toBe(1);
 });
 
@@ -262,9 +263,9 @@ it("requires a fresh observation and explicitly returned primary",async () => {
   const p:DriverPorts={...f.p,async intent(){return {request:f.request,created:false};},
     async settle(){return {primary:f.primary,artifacts:[f.artifact],observation:{...f.observation,ref:{...f.observation.ref,from:{...f.observation.ref.from,slot:`observe-${f.request.nonce.replaceAll("-","")}`}}},nonce:f.request.nonce};},
   };
-  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow("child-unsettled");
+  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow("child-unsettled");
   p.settle=async()=>({primary:f.primary,artifacts:[f.extra],observation:f.observation,nonce:f.observed});
-  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow("child-unsettled");
+  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow("child-unsettled");
 });
 
 it("reopens a completed transfer and rechecks its original slot",async () => {
@@ -307,7 +308,7 @@ it("keeps the original digest while opening a local evidence file",async () => {
 it("revocation after intent never relaunches an occupied action",async () => {
   const f=await childFixture(); let checks=0;
   const p:DriverPorts={...f.p,async authorize(child,pin){await f.p.authorize(child,pin); if (++checks===2) throw Error("revoked");}};
-  const runEffect=()=>createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0);
+  const runEffect=()=>createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0);
   await expect(runEffect()).rejects.toThrow("revoked");
   await expect(runEffect()).rejects.toThrow();
   expect(f.counts().dispatches).toBe(0);
@@ -316,10 +317,10 @@ it("revocation after intent never relaunches an occupied action",async () => {
 it("holds an unplanned child or a grant for another worker",async () => {
   const f=await childFixture(); let grants=0, dispatched=0;
   const wrongPlan:DriverPorts={...f.p,async active(){return {parent:f.child.parent,step:"prepare",planned:[]};},async intent(){grants++; return {request:f.request,created:true};}};
-  await expect(createDriver(f.fleet,f.cut,wrongPlan).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow("child-not-planned");
+  await expect(createDriver(f.fleet,f.cut,wrongPlan).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow("child-not-planned");
   expect(grants).toBe(0);
   const wrongWorker:DriverPorts={...f.p,async intent(){return {request:{...f.request,workerSha256:id(999)},created:true};},async dispatch(){dispatched++;}};
-  await expect(createDriver(f.fleet,f.cut,wrongWorker).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow("child-grant");
+  await expect(createDriver(f.fleet,f.cut,wrongWorker).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow("child-grant");
   expect(dispatched).toBe(0);
 });
 
@@ -328,14 +329,14 @@ it("rejects malformed artifact names in a settled result",async () => {
   const primary={...f.primary,ref:{...f.primary.ref,artifact:bad}};
   const p:DriverPorts={...f.p,async intent(){return {request:f.request,created:false};},
     async settle(){return {primary,artifacts:[bad],observation:f.observation,nonce:f.observed};}};
-  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow();
+  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow();
 });
 
 it("rejects an ambiguous intent creation flag before dispatch",async () => {
   const f=await childFixture(); let calls=0;
   const p:DriverPorts={...f.p,async intent(){return {request:f.request,created:"false" as unknown as boolean};},
     async dispatch(){calls++;},async settle(){return {primary:f.primary,artifacts:[f.artifact],observation:f.observation,nonce:f.observed};}};
-  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow();
+  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow();
   expect(calls).toBe(0);
 });
 
@@ -344,7 +345,7 @@ it("rejects extra fields in returned artifact references",async () => {
   const primary={...f.primary,ref:{...f.primary.ref,artifact:bad}};
   const p:DriverPorts={...f.p,async intent(){return {request:f.request,created:false};},
     async settle(){return {primary,artifacts:[bad],observation:f.observation,nonce:f.observed};}};
-  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow();
+  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow();
 });
 
 it("rejects extra fields in a transfer source",async () => {
@@ -356,10 +357,10 @@ it("rejects extra fields in a transfer source",async () => {
 
 it("rejects extra fields in a located producer origin",async () => {
   const f=await childFixture(); let calls=0;
-  const p:DriverPorts={...f.p,locate(){return {...f.input,ref:{...f.input.ref,from:{...f.input.ref.from,path:"/untrusted"}}};},async authorize(){},
+  const p:DriverPorts={...f.p,resolve(){return {...f.input,ref:{...f.input.ref,from:{...f.input.ref.from,path:"/untrusted"}}};},async authorize(){},
     async intent(){return {request:f.request,created:true};},async dispatch(){calls++;},
     async settle(){return {primary:f.primary,artifacts:[f.artifact],observation:f.observation,nonce:f.observed};}};
-  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow();
+  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow();
   expect(calls).toBe(0);
 });
 
@@ -369,7 +370,7 @@ it("trial never grants distribution or conversion even if planned",async () => {
     const child:Child={...f.child,step,verb};
     const p:DriverPorts={...f.p,async active(){return {parent:child.parent,step,planned:[child]};},
       async intent(){intents++; return {request:f.request,created:true};}};
-    await expect(createDriver(f.fleet,f.cut,p).effect(box1,verb,f.input.ref.artifact,0)).rejects.toThrow("child-not-planned");
+    await expect(createDriver(f.fleet,f.cut,p).effect(box1,verb,f.input.ref,0)).rejects.toThrow("child-not-planned");
   }
   expect(intents).toBe(0);
 });
@@ -399,13 +400,13 @@ it("does not settle a duplicate while its original dispatch is starting",async (
   const p:DriverPorts={...f.p,async dispatch(){started(); await gate;},
     async settle(){return {primary:f.primary,artifacts:[f.artifact],observation:f.observation,nonce:f.observed};}};
   const d=createDriver(f.fleet,f.cut,p);
-  const first=d.effect(box1,"db:inventory",f.input.ref.artifact,0);
+  const first=d.effect(box1,"db:inventory",f.input.ref,0);
   try {
     await dispatchStarted;
     const reopened=createDriver(f.fleet,f.cut,p);
-    await expect(reopened.effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow("child-pending");
+    await expect(reopened.effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow("child-pending");
   } finally { release(); }
-  expect(await first).toEqual(f.artifact);
+  expect(await first).toEqual(f.primary.ref);
 });
 
 it("rejects a local site whose run directory belongs to another root",async () => {
@@ -454,30 +455,31 @@ it("rejects duplicate, foreign and unreturned indexed origins",async () => {
 
 it("checks bytes returned by the bounded control reader",async () => {
   const f=await childFixture(), p:DriverPorts={...f.p,async read(){return Buffer.from("other");}};
-  await expect(createDriver(f.fleet,f.cut,p).read(box1,f.input.ref.artifact)).rejects.toThrow("evidence-mismatch");
+  await expect(createDriver(f.fleet,f.cut,p).read(box1,f.input.ref)).rejects.toThrow("evidence-mismatch");
 });
 
 it("refuses new child intents for a blocked run",async () => {
   const f=await childFixture(), d=createDriver({...f.fleet,outcome:"blocked"},f.cut,f.p);
-  await expect(d.effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow();
-  expect(await d.read(box1,f.input.ref.artifact)).toEqual(Buffer.from("input"));
+  await expect(d.effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow();
+  expect(await d.read(box1,f.input.ref)).toEqual(Buffer.from("input"));
   expect(f.counts().dispatches).toBe(0);
 });
 
 it("resolves a transferred result from the journal after reopening the driver",async () => {
   const f=await fixture(), c=await childFixture(), source=await f.produce(box1,Buffer.from("transfer"));
   const p:DriverPorts={...c.p,
-    locate(machine,a){
-      if (canonicalJson(a)!==canonicalJson(source.ref.artifact)) throw Error("unlisted");
-      if (machine===box1) return source;
-      if (machine===box2) return f.recorded(source,box2);
-      throw Error("missing");
+    resolve(machine,ref){
+      const pin = machine===box1 ? source : machine===box2 ? f.recorded(source,box2) : null;
+      if (!pin || canonicalJson(ref)!==canonicalJson(pin.ref)) throw Error("unlisted");
+      return pin;
     },
     copy:createEvidenceTransfer(f.ports),
     async read(pin,limit){return readFile(await materializeEvidence(f.sites.get(pin.machine)!,pin,limit));},
   };
-  expect(await createDriver(c.fleet,c.cut,p).transfer(box1,box2,source.ref.artifact)).toEqual(source.ref.artifact);
-  expect(await createDriver(c.fleet,c.cut,p).read(box2,source.ref.artifact)).toEqual(Buffer.from("transfer"));
+  const transferred=await createDriver(c.fleet,c.cut,p).transfer(box1,box2,source.ref);
+  expect(transferred).toEqual(f.recorded(source,box2).ref);
+  expect(await createDriver(c.fleet,c.cut,p).read(box2,transferred)).toEqual(Buffer.from("transfer"));
+  await expect(createDriver(c.fleet,c.cut,p).read(box2,source.ref)).rejects.toThrow();
 });
 
 it("refuses two planned inputs for the same child action",async () => {
@@ -486,14 +488,14 @@ it("refuses two planned inputs for the same child action",async () => {
   const p:DriverPorts={...f.p,async active(){return {parent:f.child.parent,step:"prepare",planned:[f.child,conflict]};},
     async intent(){return {request:f.request,created:true};},async dispatch(){calls++;},
     async settle(){return {primary:f.primary,artifacts:[f.artifact],observation:f.observation,nonce:f.observed};}};
-  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref.artifact,0)).rejects.toThrow();
+  await expect(createDriver(f.fleet,f.cut,p).effect(box1,"db:inventory",f.input.ref,0)).rejects.toThrow();
   expect(calls).toBe(0);
 });
 
 it("refuses an oversized control read before fetching bytes",async () => {
   const f=await childFixture(), artifact={name:"large.json",sha256:id(65),bytes:1024*1024+1}; let reads=0;
   const pin:Pin={machine:box1,ref:{artifact,from:{run,action:id(66),slot:"act"}}};
-  const p:DriverPorts={...f.p,locate(){return pin;},async read(){reads++; return Buffer.alloc(0);}};
-  await expect(createDriver(f.fleet,f.cut,p).read(box1,artifact)).rejects.toThrow("control-limit");
+  const p:DriverPorts={...f.p,resolve(){return pin;},async read(){reads++; return Buffer.alloc(0);}};
+  await expect(createDriver(f.fleet,f.cut,p).read(box1,pin.ref)).rejects.toThrow("control-limit");
   expect(reads).toBe(0);
 });

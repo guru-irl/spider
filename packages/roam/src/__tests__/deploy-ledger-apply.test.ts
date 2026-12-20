@@ -9,6 +9,7 @@ import { workerPins, type FleetRun } from "../fleet-record";
 import { createApplyProviders, type WritePorts, createLedgerApply, type ApplyPorts, type Driver } from "../deploy-ledger-apply";
 import { homeProofKey } from "../deploy-ledger-order";
 import { createCommitApply, ForwardOnly, type ApplyIntent } from "../deploy-ledger-intent";
+import { migrationOrdinal } from "../fleet-migration";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
 
 const hub = "00000000-0000-4000-8000-000000000001";
@@ -16,6 +17,7 @@ const box = deployFakes().site.machine;
 const run = "00000000-0000-4000-8000-000000000003";
 const sha = evidenceDigest("release");
 const artifact = (name:string):Artifact => ({name,sha256:evidenceDigest(name),bytes:Buffer.byteLength(canonicalJson(name))});
+const refFor = (a:Artifact) => ({artifact:a,from:{run,action:evidenceDigest(`origin:${a.name}`),slot:'act'}});
 const plan = {plan:artifact("plan"),manifest:artifact("manifest"),confirm:sha,
   cohort:"fixture",parts:[artifact("part")],release:sha,limit:1000,scopeSha256:sha,backups:{}};
 const pin:Pin = {machine:box,key:"global",instance:"home",stream:"stream"};
@@ -87,13 +89,13 @@ function fixture(record?:ReturnType<typeof durableRecord>,pathMode:"legacy"|"abs
     async read(){ return bytes; },async transfer(from,to,a){ copies.push(`${from}:${to}`); return a; },
     async effect(_,verb,input){
       revision++;
-      effects.push(verb+":"+input.name);
-      if (verb==="db:apply") apply(input.name);
+      effects.push(verb+":"+input.artifact.name);
+      if (verb==="db:apply") apply(input.artifact.name);
       if (verb==="db:export") {
         if (flags.missing) throw Error("missing export");
-        return exported;
+        return refFor(exported);
       }
-      return artifact(verb);
+      return refFor(artifact(verb));
     }};
   const p:ApplyPorts = {
     record:{inspect(){
@@ -110,9 +112,9 @@ function fixture(record?:ReturnType<typeof durableRecord>,pathMode:"legacy"|"abs
         return current();
       }},
     async settle(){return {state:flags.crash==="running" ? "in-flight" : "settled",run:current()};},
-    async contain(){closed++;}, async requireTrial(){return artifact("trial");},
+    async contain(){closed++;}, async requireTrial(){return refFor(artifact("trial"));},
     async repeatLedger(){return {plan,units};},async reopenSealed(){return {plan,units};},
-    async confirmCut(){return artifact("answer");},locate(_,a){return {artifact:a,from:{run,action:sha,slot:"act"}};},
+    async confirmCut(){return refFor(artifact("answer"));},
     async checked(){return files;},
     async cold(){return {census:{strictness:"migration",valid:true,homes:[],writers:artifact("writers"),unknown:+flags.unsafe,turns:[],busy:[]},
       restarters:{ok:true,strictness:"migration"}};},
@@ -123,17 +125,17 @@ function fixture(record?:ReturnType<typeof durableRecord>,pathMode:"legacy"|"abs
     async verifyRetired(){},async authorize(){if (clock.now()>=2000 && !flags.renewed) throw Error("expired");},
     async prepare(_,__,job){
       if (job.verb==="db:proof") {
-        expect(job.proofs).toEqual([exported]);
-        expect(job.completed).toEqual([{unit:"base",machine:box,artifact:artifact("db:committed")}]);
+        expect(job.proofs).toEqual([refFor(exported)]);
+        expect(job.completed).toEqual([{unit:"base",machine:box,ref:refFor(artifact("db:committed"))}]);
       }
-      return {input:artifact(job.unit.id),ordinal:revision,parent:sha};
+      return {input:refFor(artifact(job.unit.id)),sample:revision,parent:sha};
     },
     async dispatchRecorded(_,intent){effects.push("first:"+intent.unit); apply(intent.unit);},
     proof(b){return JSON.parse(b.toString());},
     async verifyCommitted(unit){if (!unit.files.every(f=>isConverted(unit.machine,f))) throw Error("incomplete");}
   };
   return {p,d,flags,clock,converted,effects,copies,reopen,homeKey,observed:()=>observed,closed:()=>closed,
-    start:()=>createLedgerApply(p)({...d,run:current()},plan.plan)};
+    start:()=>createLedgerApply(p)({...d,run:current()},refFor(plan.plan))};
 }
 
 test("applies path-based units without conflating equal paths on different machines",async()=>{
@@ -166,6 +168,13 @@ test("predecessor unit IDs do not authorize an unbound home proof",async()=>{
   expect(f.effects).toEqual([]);
 });
 
+test("first apply records the journal-allocated ordinal for its sample",async()=>{
+  const f=fixture(), prepare=f.p.prepare;
+  f.p.prepare=async (...args)=>({...await prepare(...args),sample:2});
+  await f.start();
+  expect(f.reopen()?.child.ordinal).toBe(migrationOrdinal('convert','db:apply',2));
+});
+
 test("crash before and after first intent", async ({onTestFinished}) => {
   for (const edge of ["before","after"]) {
     const dir = mkdtempSync(join(tmpdir(),"apply-record-"));
@@ -174,7 +183,7 @@ test("crash before and after first intent", async ({onTestFinished}) => {
     await expect(f.start()).rejects.toThrow();
     expect(f.effects).toEqual([]);
     if (edge==="before") expect(f.reopen()).toBeNull();
-    else expect(f.reopen()).toMatchObject({firstApply:artifact("base"),unit:"base",plan:plan.confirm,
+    else expect(f.reopen()).toMatchObject({firstApply:refFor(artifact("base")),unit:"base",plan:plan.confirm,
       child:{step:"convert",verb:"db:apply",target:box,inputsSha256:artifact("base").sha256}});
     f.flags.crash=""; await f.start();
     expect(f.converted).toEqual(["home","other","repo"]);
@@ -191,7 +200,7 @@ test("reply lost after one file",async()=>{
     }
   };
   await expect(resume()).rejects.toThrow();
-  expect(f.reopen()?.firstApply).toEqual(artifact("base"));
+  expect(f.reopen()?.firstApply).toEqual(refFor(artifact("base")));
   expect(f.closed()).toBeGreaterThan(0);
   for (const flags of [{crash:"running"},{crash:"",unknown:"other"},{unknown:"",drift:"other"}]) {
     Object.assign(f.flags,flags); await expect(resume()).rejects.toThrow();
@@ -276,10 +285,10 @@ test("a corrupted home or missing product backup cannot release a dependent",asy
 function worker() {
   const {site}=deployFakes();
   const f=fixture(), writes:string[]=[];
-  const ref = f.p.locate(box,plan.plan);
+  const ref = refFor(plan.plan);
   const unit = {id:"base",pass:"base",machine:box,files:["home"],requires:[],proofs:[],exports:[f.homeKey]} as const;
   const inputs = {unit:unit.id,plan:ref,key:null,proof:null,exports:[],completed:[]};
-  const intent:ApplyIntent = {unit:unit.id,plan:plan.confirm,firstApply:artifact("input"),answer:ref,
+  const intent:ApplyIntent = {unit:unit.id,plan:plan.confirm,firstApply:refFor(artifact("input")),answer:ref,
     child:{parent:sha,step:"convert",verb:"db:apply",target:box,inputsSha256:evidenceDigest(inputs),ordinal:1}};
   const ports:WritePorts = {
     async bind(){return {cut:f.d.cut,plan,unit,inputs,intent};},
@@ -383,7 +392,7 @@ test("ordering-only dependencies require completion but no fabricated home proof
 test("the record boundary refuses trial and reports uncertain append as forward-only",async()=>{
   const f=fixture();
   const commit=createCommitApply(f.p.record);
-  const intent:ApplyIntent={unit:"base",plan:plan.confirm,firstApply:artifact("input"),answer:f.p.locate(hub,artifact("answer")),
+  const intent:ApplyIntent={unit:"base",plan:plan.confirm,firstApply:refFor(artifact("input")),answer:refFor(artifact("answer")),
     child:{parent:sha,step:"convert",verb:"db:apply",target:box,inputsSha256:artifact("input").sha256,ordinal:1}};
   f.d.cut.mode="trial";
   await expect(commit(f.d.run,intent)).rejects.toThrow();

@@ -7,6 +7,7 @@ import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { workerPins } from '../fleet-record';
 import { canonicalJson, type Artifact, type Session } from '../deploy-wire';
 import { readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
+import { bindTrialRestore } from '../deploy-ledger-journal-bindings';
 import type { Approval } from '../deploy-release';
 import type { Context, ScopeDocument } from '../deploy-cut-approval';
 
@@ -50,10 +51,10 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
   const apply:Driver['cut'] = {...cut,mode:'apply',attempt:next.attempt,approval:digest(next),window:requested.window,scope:digest(requested)};
   const at = {run,action:hash('terminal'),slot:'act'};
   const file = join(directory,at.action,at.slot,'trial.json');
-  function select(artifact:Artifact) {
+  function select(ref:Pin['ref']) {
     const dir = join(root,'roam/deploy/cuts');
     mkdirSync(dir,{recursive:true,mode:0o700});
-    writeFileSync(join(dir,`${next.attempt}.trial.json`),bytes({ref:{artifact,from:at},scope,requested}),{mode:0o600});
+    writeFileSync(join(dir,`${next.attempt}.trial.json`),bytes({ref,scope,requested}),{mode:0o600});
   }
   const effects:string[] = ['plan'];
   const delivered = new Set(['edit']);
@@ -67,10 +68,12 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
     effects.push(effect);
     if (effect===fault.after) throw Error('lost reply');
   }
+  const records = new Map<string,Buffer>();
   function pin(i:number,kind:string,value:unknown):Pin {
     const data = bytes(value), sha256 = hash(data), machine = sites[i];
-    fakes[i].local.set(sha256,data);
-    return {machine,ref:{artifact:{name:`${kind}.json`,bytes:data.length,sha256},from:{run,action:hash(kind+machine),slot:`observe-${sha256.slice(0,32)}`}}};
+    const result = {machine,ref:{artifact:{name:`${kind}.json`,bytes:data.length,sha256},from:{run,action:hash(kind+machine),slot:`observe-${sha256.slice(0,32)}`}}};
+    records.set(canonicalJson(result),data);
+    return result;
   }
   const plan = pin(0,'plan',{holds:[],release:cut.release,edit:'edit'});
   const driver:Driver = {
@@ -79,7 +82,7 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
         drainBudgetMs:120000,machines:sites,homes:roster.map(r=>r.home),rosterSha256:digest(roster),scopeSha256:cut.scope,authoritySha256:cut.approval,settings:old},
       targets:sites.map(target=>({target,next:'restart',history:[]}))},
     async effect(){throw Error('extra work');},async transfer(){throw Error('distribution');},async check(){},
-    async read(machine,ref){return fakes[sites.indexOf(machine)].local.get(ref.sha256)!;},
+    async read(machine,ref){const data=records.get(canonicalJson({machine,ref})); if (!data) throw Error('unrecorded'); return data;},
   };
   const shim = {mode:0o600,sha256:hash('shim')};
   const services = [{label:'hub',active:true,definitionSha256:hash('unit')},{label:'timer',active:false,definitionSha256:hash('timer')}];
@@ -101,7 +104,7 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
     async restore(machine){
       const i = sites.indexOf(machine), saved = roster[i];
       once(`arm${i}`);
-      return pin(i,'arm',{...base(i),approval,core:`core${i}`,at,plan:clean?plan:null,shim,wrapper:{wrapper:evidence(i,'wrapper.js'),wrapperSha256:wrapper,originalShimSha256:shim.sha256},
+      return pin(i,'arm',{...base(i),approval,core:`core${i}`,at,plan:clean?(fault.drift==='plan-origin'?{...plan,ref:{...plan.ref,from:{...plan.ref.from,action:hash('wrong-producer')}}}:plan):null,shim,wrapper:{wrapper:evidence(i,'wrapper.js'),wrapperSha256:wrapper,originalShimSha256:shim.sha256},
         capability:evidence(i,'capability.json'),journal:evidence(i,'shim.json'),permit:evidence(i,'restore.json'),
         armed:fault.drift==='loader'?shim.sha256:wrapper,services,admission:'roster',completed:normal.has(i)?finished.get(i):null,
         clean:clean&&fault.drift!=='holds',
@@ -132,16 +135,31 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
   };
   const restore = (planned=true) => {
     clean = planned;
-    return restoreTrial(driver,planned?plan.ref.artifact:null,roster,ports);
+    return restoreTrial(driver,planned?plan.ref:null,roster,ports);
   };
   const scopeBindings = async () => ({
     trial:{cut,scope,context,archive:approval.archiveSha256},
     apply:{cut:apply,scope:requested,context:requestedContext,archive:next.archiveSha256},
   });
   const checkTrial = (requestedCut = apply, requestedApproval = next) => requireTrial(root,requestedApproval,requestedCut,scopeBindings);
-  return {driver,root,restore,file,select,apply,requested,requestedContext,next,approval,normal,launched,stopped,fault,effects,delivered,ports,checkTrial,scopeBindings};
+  return {driver,root,restore,file,select,apply,requested,requestedContext,next,approval,normal,launched,stopped,fault,effects,delivered,ports,checkTrial,scopeBindings,plan,roster};
 }
 
+test('journal restoration certifies each missing site after the verified trial receipt',async()=>{
+  const f=fixture(), sites=f.driver.sites, roots=sites.map(machine=>({intent:{target:machine,step:'restore' as const,action:hash(`root:${machine}`)},result:null}));
+  const state={spec:{...f.driver.run.spec,cut:f.driver.cut},specSha256:f.driver.run.specSha256,progress:{plan:f.plan},roots,proofs:[]} as unknown as Parameters<ReturnType<typeof bindTrialRestore>>[0];
+  const seen:string[]=[];
+  const restore=bindTrialRestore({driver:async()=>f.driver as import('../deploy-driver').Driver,roster:async()=>f.roster,ports:async()=>f.ports,
+    async attest(_state,root,receipt){seen.push(root.intent.target);return {kind:'proof',role:'restored',pin:{machine:root.intent.target,ref:{artifact:receipt.artifact,from:{...receipt.from,action:root.intent.action}}},
+      observation:{...receipt,from:{...receipt.from,action:root.intent.action,slot:`observe-${'a'.repeat(32)}`}},expiresAt:2000};}});
+  const proofs=await restore(state,f.plan,roots[0].intent.action);
+  expect(proofs).toHaveLength(8);expect(seen).toEqual(sites);
+  expect(proofs.map(proof=>proof.pin.ref.from.action)).toEqual(roots.map(root=>root.intent.action));
+  expect(f.effects.filter(e=>e.startsWith('launch'))).toEqual([1,2,3,4,5,6,7,0].map(i=>`launch${i}`));
+  const resumed={...state,proofs:proofs.slice(0,2).map(proof=>({kind:'restored' as const,pin:proof.pin}))} as unknown as typeof state;
+  expect(await restore(resumed,f.plan,roots[0].intent.action)).toHaveLength(6);
+  expect(f.effects.filter(e=>e.startsWith('launch'))).toHaveLength(8);
+});
 test('trial stops at first plan and restores the controller last',async()=>{
   const f = fixture();
   const artifact = await f.restore();
@@ -152,12 +170,12 @@ test('trial stops at first plan and restores the controller last',async()=>{
     prior:{delivery:hash('edit'),install:false,firstApply:null,services:[{label:'hub',active:true},{label:'timer',active:false}]},
     owners:[{owner:{model:'m',thinking:'high',terminal:'new0',home:{owner:{pid:71,birth:'new'}}}}],
   });
-  expect(hash(readFileSync(f.file))).toBe(artifact.sha256);
+  expect(hash(readFileSync(f.file))).toBe(artifact.artifact.sha256);
   f.select(artifact);
   await expect(requireTrial(f.root,f.next,f.apply)).rejects.toThrow();
   await expect(f.checkTrial()).resolves.toEqual(artifact);
   const evidence = await readTrialEvidence(f.root,f.next,f.apply,f.scopeBindings);
-  expect(evidence.receipt.artifact).toEqual(artifact);
+  expect(evidence.receipt).toEqual(artifact);
   expect(evidence.cut.mode).toBe('trial');
   expect(evidence.scope.window).toEqual({start:1,end:2000});
 });
@@ -183,7 +201,7 @@ test('CI or partial restore cannot authorize apply',async()=>{
   await expect(aborted.checkTrial()).rejects.toThrow();
 });
 
-for (const drift of ['selection','terminal','wrapper','mode','late','delivery','identity','argv','clients','service','broker','transcript','intent','build','holds']) {
+for (const drift of ['selection','terminal','wrapper','mode','late','delivery','identity','argv','clients','service','broker','transcript','intent','build','holds','plan-origin']) {
   test(`refuses ${drift} drift`,async()=>{
     const f = fixture(); f.fault.drift=drift;
     await expect(f.restore()).rejects.toThrow();
@@ -197,7 +215,7 @@ for (const effect of ['settled','arm3','launch0','finish3','open3','normal3']) {
     const f = fixture(); f.fault.after=effect;
     await expect(f.restore()).rejects.toThrow('lost reply');
     f.select(await f.restore());
-    await expect(f.checkTrial()).resolves.toMatchObject({name:'trial.json'});
+    await expect(f.checkTrial()).resolves.toMatchObject({artifact:{name:'trial.json'}});
     expect(f.launched.size).toBe(8);
   });
 }
@@ -264,7 +282,7 @@ test('retargeting a receipt to a different observation fails even with a new out
   doc.restored[0].observation.ref.artifact.sha256 = hash('unrelated');
   const replacement = bytes(doc);
   writeFileSync(f.file,replacement);
-  f.select({...first,bytes:replacement.length,sha256:hash(replacement)});
+  f.select({...first,artifact:{...first.artifact,bytes:replacement.length,sha256:hash(replacement)}});
   await expect(f.checkTrial()).rejects.toThrow();
 });
 

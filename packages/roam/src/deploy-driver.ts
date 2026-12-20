@@ -7,82 +7,36 @@ import { join } from "node:path";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { privateBytes } from "./fleet-observe";
 import { settle, recoverOutcome, type SettleContext } from "./deploy-action";
-import type { Release } from "./deploy-release";
+import type { Cut, DbVerb, Driver as MigrationDriver, Extra, Migration as MigrationPlugin, Pin as MigrationPin } from "./deploy-migration";
+export type { Cut, DbVerb } from "./deploy-migration";
+export type { Pin as MigrationPin } from "./deploy-migration";
+import type { DriverJournal } from "./fleet-driver-journal";
 import { migrationPin, readMigrationPin, type Ref } from "./deploy-site";
 import type { DeployRoute } from "./deploy-route";
 import { canonicalJson, type Artifact, type Site, deployPhases, parseRequest, encodeRequest, type Phase, type Provider, type Request } from "./deploy-wire";
 import { nextActions, type Action } from "./fleet-order";
 import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
 import { openRun, transition, closeRun, type Digest, type Entry, type FleetRun, type FleetEvent } from "./fleet-record";
+import { createRestoreBeforePublication, type AbortAnswer } from "./deploy-abort-driver";
 
 // Structural ports for the joined migration wire and journal. A v2 run has
 // neither child grants nor an all-site stop itinerary.
-export type Cut = {
-  id: "ledger-v15"; mode: "trial" | "apply"; attempt: string; approval: Digest; scope: Digest; release: Digest;
-  old: Readonly<Record<MachineId, Digest>>; helper: Digest; policy: Digest;
-  window: { start: number; end: number }; environment: "isolated" | "live";
-};
 const trialVerbs = ["db:settle", "db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
-export type DbVerb = typeof trialVerbs[number] | "db:distribute" | "db:repeat" | "db:preflight" |
-  "db:apply" | "db:export" | "db:proof" | "db:committed";
-export type Extra = "prepare" | "seal" | "convert" | "ready";
-export type Driver = {
-  run: FleetRun; cut: Cut; sites: readonly MachineId[];
-  inputs(target: MachineId, verb: DbVerb, doc: unknown): Promise<Artifact>;
+export type Driver = MigrationDriver & {
+  inputs(target: MachineId, verb: DbVerb | "pin:backup-a" | "pin:backup-b", doc: unknown): Promise<Ref>;
   cold(target: MachineId): Promise<{ census: CensusResult; restarters: RestarterCheck }>;
-  hubAct(verb: "pin:backup-a" | "pin:backup-b", input: Artifact): Promise<Artifact>;
-  observe(target: MachineId, ref: Artifact): Promise<Artifact>;
-  effect(target: MachineId, verb: DbVerb, input: Artifact): Promise<Artifact>;
-  read(target: MachineId, ref: Artifact): Promise<Buffer>;
-  transfer(from: MachineId, to: MachineId, ref: Artifact): Promise<Artifact>;
-  check(): Promise<void>;
+  hubAct(verb: "pin:backup-a" | "pin:backup-b", input: Ref): Promise<Ref>;
+  observe(target: MachineId, ref: Ref): Promise<Ref>;
 };
 export type Cold = (site: Site, at: Ref["from"]) => ReturnType<Driver["cold"]>;
-type Hook = (site: Site, q: Request) => Promise<Artifact>;
-export type Migration = {
-  id: "ledger-v15";
-  preflight(site: Site, release: Release, at: Ref["from"]): Promise<Artifact>;
-  fence: Hook; restoreShim: Hook;
-  prepare(d: Driver): Promise<Artifact>;
-  convert(d: Driver, plan: Artifact): Promise<void>;
-  ready(d: Driver): Promise<void>;
-  providers: ReadonlyMap<DbVerb, Provider>;
-};
-export type MigrationPin = { machine: MachineId; ref: Ref };
+export type Migration = MigrationPlugin<Driver>;
 export type MigrationProgress = {
   cut: Cut; plan: MigrationPin | null; converted: boolean; ready: boolean; restored: boolean; complete: boolean;
 };
 type Boundary = Exclude<Extra, "seal"> | "restore";
-type ChildIntent = {
-  parent: Digest; step: "prepare" | "convert"; target: MachineId; verb: DbVerb | "pin:backup-a" | "pin:backup-b";
-  inputsSha256: Digest | null; input: MigrationPin;
-};
+type ChildIntent = import("./fleet-migration").ChildRequest;
 type Child = ChildIntent & { ordinal: number };
-export type MigrationJournal = {
-  fleet: Pick<AdvancePorts, "openRun" | "transition" | "nextActions">;
-  progress(run: FleetRun): MigrationProgress;
-  // Reopen the same parent if interrupted. Finish only after verified results.
-  begin(run: FleetRun, phase: Boundary): Promise<Digest>;
-  finish(parent: Digest, phase: Boundary, plan?: MigrationPin): Promise<void>;
-  close(run: FleetRun, outcome: "trial-complete" | "completed"): Promise<void>;
-  // The old-build launcher verifies the restore pin and saved owners before launch.
-  restore(run: FleetRun, plan: MigrationPin, parent: Digest): Promise<readonly MigrationPin[]>;
-  firstApply(run: FleetRun): Promise<Artifact | null>;
-  check(run: FleetRun, parent: Digest): Promise<void>;
-  // Only authenticated, settled producer rows, including reserved transfers.
-  producers(run: FleetRun): readonly MigrationPin[];
-  read(pin: MigrationPin): Promise<Buffer>;
-  copy(source: MigrationPin, to: MachineId, parent: Digest): Promise<MigrationPin>;
-  inputs(parent: Digest, target: MachineId, verb: DbVerb, bytes: Buffer): Promise<MigrationPin>;
-  pending(parent: Digest, target: MachineId): { verb: DbVerb; pin: MigrationPin } | null;
-  cold(parent: Digest, site: SitePipeline, nonce: string): ReturnType<Driver["cold"]>;
-  observe(parent: Digest, source: MigrationPin, nonce: string, site: SitePipeline): Promise<MigrationPin>;
-  // Allocate a stable ordinal unique per parent and target in the same revision
-  // as the intent and first-apply latch. Reopens return the original ordinal.
-  intent(child: ChildIntent): Promise<{ action: Digest; fresh: boolean; ordinal: number }>;
-  dispatch(child: Child, action: Digest, site: SitePipeline): Promise<void>;
-  settle(child: Child, action: Digest, route: DeployRoute | null, ctx: SettleContext): Promise<MigrationPin>;
-};
+export type MigrationJournal = DriverJournal;
 export type DriveResult = FleetRun | (Omit<FleetRun, "outcome"> & { outcome: "trial-complete" });
 
 export type SitePipeline = {
@@ -93,6 +47,8 @@ export type SitePipeline = {
   upload(run: FleetRun, q: Request): Promise<void>;
   capture(run: FleetRun, q: Request, event: FleetEvent): Promise<void | "hold">;
   cancelled?(run: FleetRun, q: Request): Promise<boolean>;
+  authorizeAbort?(run: FleetRun, failed: Entry, request: Request | null): Promise<import("./deploy-abort-driver").AbortGuard | null>;
+  restoreInputs?(run: FleetRun, failed: Entry, action: Action): Promise<string>;
 };
 type MigrationBinding = { migration: Migration; cut: Cut; journal: MigrationJournal };
 export type DriverPorts = (MigrationBinding | { migration?: never; cut?: never; journal?: never }) & {
@@ -103,7 +59,7 @@ export type DriverPorts = (MigrationBinding | { migration?: never; cut?: never; 
   report(run: DriveResult, unavailable?: readonly MachineId[]): Promise<void>;
   // Additional durable barriers can narrow the schedule, never authorize a skipped step.
   phases?: { before(run: FleetRun): Promise<ReadonlySet<MachineId>> };
-  restoreBeforePublication?(run: FleetRun, entry: Entry): Promise<Extract<FleetEvent, { kind: "abort" }> | null>;
+  restoreBeforePublication?(run: FleetRun, entry: Entry): Promise<AbortAnswer>;
 };
 
 function request(run: FleetRun, entry: Entry, fresh: boolean): Request {
@@ -186,12 +142,21 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
     authorized(sites.includes(target));
     return ports.sites.get(target)!;
   };
-  const locate = (target: MachineId, artifact: Artifact) => migrationPin(run, journal, target, artifact);
+  const locate = (target: MachineId, ref: Ref) => migrationPin(run, journal, target, ref);
   function output(pin: MigrationPin, target: MachineId, slot: string, action?: Digest) {
-    const bound = locate(target, pin.ref.artifact);
+    const bound = locate(target, pin.ref);
     verified(canonicalJson(bound) === canonicalJson(pin) && bound.ref.from.slot === slot &&
       (action === undefined || bound.ref.from.action === action));
-    return bound.ref.artifact;
+    return bound.ref;
+  }
+  function verifyReferences(target:MachineId,value:unknown):void {
+    if (!value || typeof value!=="object") return;
+    if (Object.hasOwn(value,"artifact")) {
+      verified(!Array.isArray(value) && Object.keys(value).sort().join() === "artifact,from");
+      locate(target,value as Ref);
+      return;
+    }
+    for (const child of Object.values(value)) verifyReferences(target,child);
   }
   function permit(verb: DbVerb) {
     const allowed = phase === "prepare" ? trialVerbs.some(v => v === verb) || cut.mode === "apply" && verb === "db:distribute" :
@@ -200,20 +165,22 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
     const provider = migration.providers.get(verb);
     authorized(typeof provider?.act === "function" && typeof provider.observe === "function");
   }
-  async function effect(target: MachineId, verb: Child["verb"], artifact: Artifact) {
-    authorized(phase === "prepare" || phase === "convert");
+  async function effect(target: MachineId, verb: DbVerb | "pin:backup-a" | "pin:backup-b", ref: Ref, sample = 0) {
+    authorized(verb !== "catalog:retire");
+    authorized((phase === "prepare" || phase === "convert") && Number.isSafeInteger(sample) && sample >= 0);
+    if (verb === "db:distribute") sample = 0;
     if (verb === "pin:backup-a" || verb === "pin:backup-b") authorized(target === hub && phase === "prepare");
     else permit(verb);
     const pipeline = site(target);
     await check();
-    const input = locate(target, artifact), pending = journal.pending(parent, target);
+    const input = locate(target, ref), pending = journal.pending(parent, target);
     if (pending) {
       verified(pending.verb === verb);
       output(pending.pin, target, "inputs");
     }
     if (input.ref.from.slot === "inputs") verified(pending && canonicalJson(input) === canonicalJson(pending.pin));
     if (["db:export", "db:proof", "db:committed"].includes(verb)) authorized(await journal.firstApply(run));
-    const intent: ChildIntent = { parent, step: phase, target, verb, input, inputsSha256: pending?.pin.ref.artifact.sha256 ?? null };
+    const intent: ChildIntent = { parent, step: phase, target, verb, input, inputsSha256: pending?.pin.ref.artifact.sha256 ?? null, sample };
     const { action, fresh, ordinal } = await journal.intent(intent);
     verified(/^[a-f0-9]{64}$/.test(action) && Number.isSafeInteger(ordinal) && ordinal >= 0 && (!pending || journal.pending(parent, target) === null));
     const child: Child = { ...intent, ordinal };
@@ -231,19 +198,22 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
   const driver: Driver = {
     run, cut: structuredClone(cut), sites: [...sites], check, effect,
     async inputs(target, verb, doc) {
-      permit(verb);
+      authorized(verb!=="catalog:retire");
+      if (verb==="pin:backup-a" || verb==="pin:backup-b") authorized(target===hub && phase==="prepare");
+      else permit(verb);
       site(target);
       const bytes = Buffer.from(canonicalJson(doc));
       verified(bytes.length <= 1048576);
       await check();
+      verifyReferences(target,doc);
       const expected = createHash("sha256").update(bytes).digest("hex");
       const prior = journal.pending(parent, target);
       verified(!prior || prior.verb === verb && prior.pin.ref.artifact.sha256 === expected);
       const pin = prior?.pin ?? await journal.inputs(parent, target, verb, bytes);
-      const artifact = output(pin, target, "inputs"), pending = journal.pending(parent, target);
-      verified(artifact.name === "inputs.json" && artifact.bytes === bytes.length && artifact.sha256 === expected &&
+      const ref = output(pin, target, "inputs"), pending = journal.pending(parent, target);
+      verified(ref.artifact.name === "inputs.json" && ref.artifact.bytes === bytes.length && ref.artifact.sha256 === expected &&
         pending?.verb === verb && canonicalJson(pending.pin) === canonicalJson(pin));
-      return artifact;
+      return ref;
     },
     async cold(target) {
       await check();
@@ -254,8 +224,9 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
       const homes = run.spec.homes.filter(h => h.machine === target);
       verified(evidence.census.homes.length === homes.length && homes.every(h =>
         evidence.census.homes.some(row => canonicalJson(row) === canonicalJson({ ...h, owner: null }))));
-      const writers = locate(target, evidence.census.writers);
-      verified(writers.ref.from.slot === `observe-${nonce.replaceAll("-", "")}`);
+      const writers = locate(target, evidence.writers);
+      verified(canonicalJson(writers.ref.artifact) === canonicalJson(evidence.census.writers) &&
+        writers.ref.from.slot === `observe-${nonce.replaceAll("-", "")}`);
       return evidence;
     },
     hubAct(verb, input) {
@@ -300,16 +271,16 @@ async function boundary(run: FleetRun, ports: DriverPorts & MigrationBinding, ph
       await journal.finish(parent, phase, saved);
       return;
     }
-    verified(plan && plan.ref.from.slot === "act" && canonicalJson(migrationPin(run, journal, run.spec.hub, plan.ref.artifact)) === canonicalJson(plan));
+    verified(plan && plan.ref.from.slot === "act" && canonicalJson(migrationPin(run, journal, run.spec.hub, plan.ref)) === canonicalJson(plan));
     if (phase === "restore") {
       authorized(ports.cut.mode === "trial" && await journal.firstApply(run) === null);
       const restored = await journal.restore(run, plan, parent);
       verified(restored.length === run.spec.machines.length && run.spec.machines.every(machine => {
         const pin = restored.find(p => p.machine === machine);
-        return pin && pin.ref.from.slot === "act" && canonicalJson(pin) === canonicalJson(migrationPin(run, journal, machine, pin.ref.artifact));
+        return pin && pin.ref.from.slot === "act" && canonicalJson(pin) === canonicalJson(migrationPin(run, journal, machine, pin.ref));
       }));
     } else if (phase === "convert") {
-      await plugin.convert(driver, plan.ref.artifact);
+      await plugin.convert(driver, plan.ref);
       authorized(await journal.firstApply(run));
     } else await plugin.ready(driver);
     await journal.finish(parent, phase);
@@ -340,7 +311,7 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
   if (!state.converted) authorized(!deployPhases.slice(deployPhases.indexOf("install")).some(started));
   if (!state.ready) authorized(!deployPhases.slice(deployPhases.indexOf("resume")).some(started));
   if (run.outcome !== "active" || run.next.includes("hold") || run.next.includes("observe")) return null;
-  for (const step of beforeMigration) if (!passed(step)) return step;
+  for (const step of beforeMigration) if (!(step === "stop" ? journal.stopped(run, Date.now()) : passed(step))) return step;
   if (!state.plan) {
     await boundary(run, ports, "prepare", null);
   } else if (trial) {
@@ -394,22 +365,26 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
     function dispatch(since?: number) {
       for (const { target, history } of run.targets) {
         const entry = history.at(-1);
-        if (!entry || entry.result && entry.result.kind !== "observe" || checked.has(entry.intent.action)) continue;
+        if (!entry || entry.restoreOf || entry.result && entry.result.kind !== "observe" || checked.has(entry.intent.action)) continue;
         checked.add(entry.intent.action);
         const fresh = since !== undefined && entry.revision > since && !entry.result;
         active.set(target, reconcile(run, entry, fresh, ports).then(event => ({ target, event }), error => ({ target, error })));
       }
     }
     const abortChecked = new Set<string>(), unavailable = new Set<MachineId>();
+    const restoreBeforePublication=ports.restoreBeforePublication ?? createRestoreBeforePublication({sites:ports.sites,preconditions:ports.preconditions});
     try {
       dispatch();
       for (; ;) {
-        if (!journal && ports.restoreBeforePublication) for (const site of run.targets) {
-          const last = site.history.at(-1);
-          if (site.abort || last?.result?.kind !== "failed" || !["pause", "stop"].includes(last.intent.step) || abortChecked.has(last.intent.action)) continue;
-          abortChecked.add(last.intent.action);
-          const abort = await ports.restoreBeforePublication(run, last);
-          if (abort) run = await transition(directory, run.revision, abort);
+        if (!journal) for (const site of run.targets) {
+          const last = site.history.at(-1), failed = last?.restoreOf ? site.history.find(entry=>entry.intent.action===last.restoreOf) : last;
+          if (site.abort || failed?.result?.kind !== "failed" || !["pause", "stop"].includes(failed.intent.step) || abortChecked.has(failed.intent.action)) continue;
+          abortChecked.add(failed.intent.action);
+          const event = await restoreBeforePublication(run, failed);
+          const current=await openRun(directory);
+          verified(current.specSha256===run.specSha256 && current.revision>=run.revision);
+          run=current;
+          if (event?.kind==="abort") run = await transition(directory, run.revision, event);
         }
         if (!journal || !active.size) {
           const gate = ports.journal ? await migrationGate(run, ports) : undefined;

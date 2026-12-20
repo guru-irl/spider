@@ -44,6 +44,17 @@ test("rejects ambiguous, oversized or misbound bytes in either direction", () =>
   for (const patch of [{outcome:"unknown" as const},{effectSha256:undefined},{artifacts:[input,input]}]) expect(() => encodeReceipt({...r,...patch})).toThrow();
 });
 
+test("pins migration child verbs to their parent phase", () => {
+  const child = "46bf60e0dafd6191955049200b93af7d2a3d8135c1ef481beb9e2757623bec6f";
+  const request = {...q,parent:action,action:child,ordinal:1,step:"convert",verb:"db:apply"} as unknown as Request;
+  expect(actionId(action,machine,"db:apply" as never,zero,1)).toBe(child);
+  expect(parseRequest(encodeRequest(request))).toEqual(request);
+  for (const [step,verb] of [["prepare","db:apply"],["convert","db:backup-a"],["stage","db:apply"],["convert","db:invented"]]) {
+    const bad = {...request,step,verb} as unknown as Request;
+    expect(() => encodeRequest(bad)).toThrow("invalid-input");
+  }
+});
+
 test("accepts only a pinned restart row", () => {
   const home = {sessionId:nonce,machine,epoch:0,role:"ordinary",owner:{pid:1,birth:"x"},build:"old"};
   const row = {home,kind:"managed",launcher:"herdr-pane",uid:1,createdAt:0,boot:"b",core:"a",terminal:"t",cwd:"/a",file:"/a/f",provider:"a",model:"m",thinking:"high"};

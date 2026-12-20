@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
+import { settledRestore } from "./restore-test-support";
 import type { Cut, DbVerb, Migration, MigrationJournal, MigrationPin, MigrationProgress } from "../deploy-driver";
+import type { ChildVerb } from "../fleet-migration";
 import { drive, type DriverPorts, type SitePipeline } from "../deploy-driver";
 import { actionId, artifactPath, canonicalJson, deployPhases, encodeReceipt, parseReceipt, type JobState, type Request, type WireReceipt, type Phase } from "../deploy-wire";
 import { openRun, workerPins, presenceBuild, type FleetEvent, type FleetRun, type FleetSpec, type Home, type TargetState } from "../fleet-record";
@@ -314,7 +316,7 @@ test("a verified busy cancellation does not stop an owner or repeat an abort", a
   f.faults.step = "pause";
   const site = f.ports.sites.get(f.machines[0])!;
   site.cancelled = async () => true;
-  f.ports.restoreBeforePublication = async (_, entry) => ({ ...entry.intent, kind: "abort", reason: "busy", affected: [], digest: d });
+  f.ports.restoreBeforePublication = async (run, entry) => (await settledRestore(run,entry,[])).event;
   const done = await f.run();
   expect(done.outcome).toBe("cancelled");
   expect(await f.run()).toEqual(done);
@@ -400,7 +402,7 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
     if (done) for (const row of f.census) if (row.machine === t.target) row.owner = null;
   }
   save();
-  const pending = new Map<string, { verb: DbVerb; pin: MigrationPin }>();
+  const pending = new Map<string, { verb: ChildVerb; pin: MigrationPin }>();
   const journal: MigrationJournal = {
     fleet: {
       async openRun() { return structuredClone(run); },
@@ -413,7 +415,7 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
         });
       },
       async transition(_, revision, event) {
-        if (revision !== run.revision || event.kind === "abort") throw Error("invalid transition");
+        if (revision !== run.revision || event.kind === "abort" || event.kind === "restore-intent") throw Error("invalid transition");
         const t = run.targets.find(t => t.target === event.target)!;
         if (event.kind === "intent") {
           const { kind: _, ...intent } = event;
@@ -430,6 +432,8 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
       },
     },
     progress: () => structuredClone(progress),
+    trial() { throw Error('unused trial projection'); },
+    stopped: state => state.targets.every(t => t.history.some(e => e.intent.step === "stop" && e.result?.kind === "success")),
     async begin(_, phase) { return sha(phase); },
     async finish(_, phase, plan) {
       if (phase === "prepare") progress.plan = plan!;
@@ -455,7 +459,7 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
       hit("v14");
       return results;
     },
-    async firstApply() { return fault.latch ? artifact : null; },
+    async firstApply() { return fault.latch ? pins[0] : null; },
     async check() {},
     producers: () => pins,
     async read(source) { expect(source).toEqual(pins[0]); return Buffer.from(fault.corrupt ? "swap" : "plan"); },
@@ -478,7 +482,7 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
       census.ref.artifact = { name: "census.json", sha256: sha(nonce), bytes: 4 };
       pins.push(census); hit("cold");
       return { census: { homes: f.census.filter(h => h.machine === site.ctx.site.machine), unknown: 0, valid: true,
-        turns: [], busy: [], writers: census.ref.artifact, strictness: "migration" }, restarters: { ok: true, strictness: "migration" } };
+        turns: [], busy: [], writers: census.ref.artifact, strictness: "migration" }, restarters: { ok: true, strictness: "migration" }, writers: census.ref };
     },
     async observe(_, source, nonce) {
       const proof = pin(source.machine, source.ref.from.action, `observe-${nonce.replaceAll("-", "")}`);
@@ -515,8 +519,8 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
     async prepare(driver) {
       hit("prepare");
       expect(driver.sites).toEqual(f.machines);
-      expect(await driver.read(hub, artifact)).toEqual(Buffer.from("plan"));
-      return artifact;
+      expect(await driver.read(hub, pins[0].ref)).toEqual(Buffer.from("plan"));
+      return pins[0].ref;
     },
     async convert(driver, plan) {
       hit("convert");
@@ -567,9 +571,9 @@ test("migration refuses every trial write and post-plan verb before an intent", 
   const intent = vi.spyOn(f.journal, "intent");
   f.migration.prepare = async driver => {
     for (const verb of ["db:apply", "db:export", "db:proof", "db:committed", "db:distribute", "db:repeat", "db:preflight"] as const) {
-      await expect(driver.effect(f.machines[0], verb, f.artifact)).rejects.toThrow("not-authorized");
+      await expect(driver.effect(f.machines[0], verb, f.pins[0].ref)).rejects.toThrow("not-authorized");
     }
-    return f.artifact;
+    return f.pins[0].ref;
   };
   expect((await f.run()).outcome).toBe("trial-complete");
   expect(intent).not.toHaveBeenCalled();
@@ -635,7 +639,7 @@ test.each(["machine", "slot", "ambiguity", "bytes", "cut", "latch"])("migration 
   const f = await migrationFleet();
   if (conflict === "machine") f.pins[0].machine = f.machines[1];
   if (conflict === "slot") f.pins[0].ref.from.slot = "observe-invalid";
-  if (conflict === "ambiguity") f.pins.push({ ...f.pins[0], ref: { ...f.pins[0].ref, from: { ...f.pins[0].ref.from, action: d } } });
+  if (conflict === "ambiguity") f.pins.push(structuredClone(f.pins[0]));
   if (conflict === "bytes") f.fault.corrupt = true;
   if (conflict === "cut") f.progress.cut.mode = "apply";
   if (conflict === "latch") f.fault.latch = true;
@@ -649,36 +653,86 @@ test("migration binds canonical inputs once and observes the hub pin independent
   const intent = vi.spyOn(f.journal, "intent");
   f.migration.prepare = async driver => {
     const input = await driver.inputs(hub, "db:inventory", { z: 2, a: 1 });
-    expect(input).toEqual({ name: "inputs.json", bytes: 13, sha256: sha('{"a":1,"z":2}') });
+    expect(input.artifact).toEqual({ name: "inputs.json", bytes: 13, sha256: sha('{"a":1,"z":2}') });
     await expect(driver.effect(hub, "db:sync", input)).rejects.toThrow("evidence-conflict");
     const result = await driver.effect(hub, "db:inventory", input);
     const pin = await driver.hubAct("pin:backup-a", result);
     expect(intent.mock.calls.map(([c]) => [c.target, c.verb, c.inputsSha256])).toEqual([
-      [hub, "db:inventory", input.sha256], [hub, "pin:backup-a", null]
+      [hub, "db:inventory", input.artifact.sha256], [hub, "pin:backup-a", null]
     ]);
     expect(await driver.observe(hub, pin)).not.toEqual(pin);
     expect(await driver.observe(hub, pin)).not.toEqual(pin);
     await driver.cold(hub);
     await driver.cold(hub);
-    return f.artifact;
+    return f.pins[0].ref;
   };
   expect((await f.run()).outcome).toBe("trial-complete");
   expect(f.trace.slice(0, 6)).toEqual(["db:inventory", "pin:backup-a", "observe", "observe", "cold", "cold"]);
 });
 
+test("input documents cannot bind an unrecorded identical-byte producer", async () => {
+  const f=await migrationFleet(), [hub]=f.machines;
+  f.migration.prepare=async driver=>{
+    const source=f.pins[0].ref, foreign={...source,from:{...source.from,action:d}};
+    await expect(driver.inputs(hub,"db:inventory",{source:foreign})).rejects.toThrow("evidence-conflict");
+    const input=await driver.inputs(hub,"db:inventory",{source});
+    expect(input.artifact.name).toBe("inputs.json");
+    await driver.effect(hub,"db:inventory",input);
+    return source;
+  };
+  expect((await f.run()).outcome).toBe("trial-complete");
+});
+
+test("the migration driver accepts the journal's verified empty-site stop barrier", async () => {
+  const f = await migrationFleet("trial", 7);
+  f.journal.stopped = () => true;
+  expect((await f.run()).outcome).toBe("trial-complete");
+  expect(f.trace).toContain("prepare");
+  expect(f.trace).not.toContain("stop");
+});
+
+test("identical inventory results retain the producer of each journaled pass", async () => {
+  const f = await migrationFleet(), [hub] = f.machines;
+  const intent = vi.spyOn(f.journal, "intent"), dispatch = f.journal.dispatch;
+  const reads:string[] = [];
+  f.journal.dispatch = async (child, action, site) => {
+    await dispatch(child, action, site);
+    const result = f.pins.find(pin => pin.ref.from.action === action)!;
+    result.ref.artifact = {name:"inventory.json",bytes:9,sha256:sha("inventory")};
+  };
+  f.journal.read = async pin => { reads.push(pin.ref.from.action); return Buffer.from("inventory"); };
+  f.migration.prepare = async driver => {
+    const first = await driver.effect(hub, "db:inventory", f.pins[0].ref, 0);
+    const second = await driver.effect(hub, "db:inventory", f.pins[0].ref, 1);
+    expect(first.artifact).toEqual(second.artifact);
+    expect(first.from.action).not.toBe(second.from.action);
+    expect(await driver.read(hub, first)).toEqual(Buffer.from("inventory"));
+    expect(await driver.read(hub, second)).toEqual(Buffer.from("inventory"));
+    expect(reads).toEqual([first.from.action, second.from.action]);
+    await expect(driver.read(hub, {...first,from:{...first.from,action:d}})).rejects.toThrow("evidence-conflict");
+    f.pins.push({machine:hub,ref:structuredClone(first)});
+    await expect(driver.read(hub, first)).rejects.toThrow("evidence-conflict");
+    f.pins.pop();
+    return f.pins[0].ref;
+  };
+  expect((await f.run()).outcome).toBe("trial-complete");
+  expect(intent.mock.calls.map(([child]) => child.sample)).toEqual([0, 1]);
+});
+
 test("trial settle and hub pin use distinct journal ordinals on the same target", async () => {
   const f = await migrationFleet(), [hub] = f.machines;
   f.migration.providers = new Map([...f.migration.providers, ["db:settle", deployFakes().provider]]);
-  const dispatch = vi.spyOn(f.journal, "dispatch");
+  const dispatch = vi.spyOn(f.journal, "dispatch"), intents = vi.spyOn(f.journal, "intent");
   f.migration.prepare = async driver => {
-    const settled = await driver.effect(hub, "db:settle", f.artifact);
+    const settled = await driver.effect(hub, "db:settle", f.pins[0].ref);
     await driver.hubAct("pin:backup-a", settled);
-    return f.artifact;
+    return f.pins[0].ref;
   };
   expect((await f.run()).outcome).toBe("trial-complete");
   const children = dispatch.mock.calls.map(([child]) => child);
   expect(children.map(child => child.verb)).toEqual(["db:settle", "pin:backup-a"]);
-  expect(new Set(children.map(child => child.ordinal)).size).toBe(2);
+  const grants=await Promise.all(intents.mock.results.map(result=>result.value));
+  expect(new Set(grants.map(grant => grant.ordinal)).size).toBe(2);
 });
 
 test("migration rejects compatible census, unsafe restarters and an act returned as observation", async () => {
@@ -694,8 +748,8 @@ test("migration rejects compatible census, unsafe restarters and an act returned
     f.journal.cold = async (...args) => ({ ...await cold(...args), restarters: { strictness: "migration", ok: false, reason: "unknown" } });
     await expect(driver.cold(hub)).rejects.toThrow("migration-restarters-required");
     f.journal.observe = async (_, pin) => pin;
-    await expect(driver.observe(hub, f.artifact)).rejects.toThrow("evidence-conflict");
-    return f.artifact;
+    await expect(driver.observe(hub, f.pins[0].ref)).rejects.toThrow("evidence-conflict");
+    return f.pins[0].ref;
   };
   expect((await f.run()).outcome).toBe("trial-complete");
 });
@@ -707,7 +761,7 @@ test("migration cannot replace pending inputs or publish a different digest for 
     await expect(driver.inputs(hub, "db:inventory", { key: 2 })).rejects.toThrow("evidence-conflict");
     await driver.effect(hub, "db:inventory", input);
     await expect(driver.effect(hub, "db:inventory", input)).rejects.toThrow("evidence-conflict");
-    return f.artifact;
+    return f.pins[0].ref;
   };
   expect((await f.run()).outcome).toBe("trial-complete");
 });
@@ -746,7 +800,7 @@ test("migration prepare reopens a published input and settles the original hub p
     const result = await driver.effect(hub, "db:inventory", input);
     const pin = await driver.hubAct("pin:backup-b", result);
     await driver.observe(hub, pin);
-    return f.artifact;
+    return f.pins[0].ref;
   };
   const settle = f.journal.settle;
   let lost = true;

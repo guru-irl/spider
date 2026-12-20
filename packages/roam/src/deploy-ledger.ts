@@ -247,7 +247,7 @@ export async function requireFinalAdoption(input:FinalAdoptionCheck):Promise<voi
   await input.verifyFinalSite();
 }
 
-const preparationVerbs:readonly DbVerb[] = ["db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"];
+const preparationVerbs:readonly DbVerb[] = ["db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"];
 const repeatVerbs:readonly DbVerb[] = ["db:distribute","db:repeat","db:preflight"];
 const applyVerbs:readonly DbVerb[] = ["db:apply","db:export","db:proof","db:committed"];
 const allVerbs = [...preparationVerbs,...repeatVerbs,...applyVerbs];

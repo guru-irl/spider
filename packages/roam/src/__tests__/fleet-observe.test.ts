@@ -20,7 +20,7 @@ const digest = "a".repeat(64);
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
-async function fixture(step:Request["step"]="install", captured=true) {
+async function fixture(step:Extract<Request["step"],Request["verb"]>="install", captured=true) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "fleet-observe-")); roots.push(root);
   mkdirSync(join(root, "inbox"), { mode: 0o700 });
   const spec = canonicalJson({ version: 2, run, machines: [target], releaseSha256: digest, ...workerPins(run,{[target]:digest}) });

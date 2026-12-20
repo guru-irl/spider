@@ -156,8 +156,8 @@ function pin(dir:string,id:string) {
   if (q.action !== id || q.role !== "act" || q.nonce === saved.nonce || saved.requested < q.intentAt) fail("evidence-conflict");
   return {q,path,nonce:saved.nonce,requested:saved.requested};
 }
-function decodeCapture(bytes:Buffer,p:ReturnType<typeof pin>,received:number) {
-  if (bytes.length > 1048576 || !integer(received) || received < p.requested || received > Date.now() || Date.now()-p.requested > 120000) fail("stale");
+function decodeCapture(bytes:Buffer,p:ReturnType<typeof pin>,received:number,checkedAt=Date.now()) {
+  if (bytes.length > 1048576 || !integer(received) || !integer(checkedAt) || received < p.requested || received > checkedAt || checkedAt-p.requested > 120000) fail("stale");
   const value = parse(bytes);
   if (!shape(value,["request","boot","facts"]) || !text(value.boot) || !obj(value.facts) || !bytes.equals(Buffer.from(canonicalJson(value))) ||
       canonicalJson(value.request) !== encodeRequest({...p.q,role:"observe",nonce:p.nonce}).toString() ||
@@ -171,7 +171,7 @@ function decodeCapture(bytes:Buffer,p:ReturnType<typeof pin>,received:number) {
   }
   return {boot:value.boot,data};
 }
-function currentRead(dir:string,id:string,target:MachineId,intentAt:number) {
+function currentRead(dir:string,id:string,target:MachineId,intentAt:number,checkedAt=Date.now()) {
   const p = pin(dir,id), q = p.q;
   const specBytes = privateBytes(join(dir,"spec.json"),1048576), spec = parse(specBytes);
   if (q.target !== target || q.intentAt !== intentAt || hash(specBytes) !== q.specSha256 || !obj(spec) || spec.run !== q.run ||
@@ -181,14 +181,19 @@ function currentRead(dir:string,id:string,target:MachineId,intentAt:number) {
   const raw = privateBytes(join(p.path,`${p.nonce}.capture`),1048576);
   const end = parse(privateBytes(join(p.path,`${p.nonce}.end`),1024));
   if (!shape(end,["received","sha256"]) || !integer(end.received) || end.sha256 !== hash(raw)) fail("evidence-conflict");
-  const {boot,data} = decodeCapture(raw,p,end.received), bytes = Buffer.from(canonicalJson(data));
+  const {boot,data} = decodeCapture(raw,p,end.received,checkedAt), bytes = Buffer.from(canonicalJson(data));
   return {job:p.nonce,bytes,sha256:hash(bytes),received:end.received,boot,q,
     spec:{sha256:q.specSha256,releaseSha256:spec.releaseSha256,roster:spec.machines}};
 }
-export function matchesReadback(dir:string,q:Request,observation:Observation,boot:string):boolean {
-  const r = currentRead(dir,q.action,q.target,q.intentAt);
+export function matchesReadback(dir:string,q:Request,observation:Observation,boot:string,checkedAt:number=Date.now()):boolean {
+  const r = currentRead(dir,q.action,q.target,q.intentAt,checkedAt);
   return r.boot === boot && r.job === observation.job && r.received === observation.at && encodeRequest(q).equals(encodeRequest(r.q)) &&
     canonicalJson(facts(parse(r.bytes),r.spec)) === canonicalJson(observation.facts);
+}
+/** Reconstruct a captured observation at its original verification time. */
+export function capturedObservation(dir:string,q:Request,checkedAt:number):Observation {
+  const r=currentRead(dir,q.action,q.target,q.intentAt,checkedAt), normalized=facts(parse(r.bytes),r.spec);
+  return {target:q.target,action:q.action,at:r.received,job:r.job,facts:normalized,digest:hash(canonicalJson(normalized)+"\n")};
 }
 export async function captureReadback(dir:string,q:Request,nonce:string,bytes:Buffer):Promise<Observation> {
   const p = pin(dir,q.action), received = Date.now();

@@ -1,4 +1,7 @@
 import type { MachineId } from "@spider/db-core/roam/types";
+import type { Cut, Pin, Ref, Driver as BaseDriver, Migration as BaseMigration, DbVerb } from "./deploy-migration";
+export type { Cut, Pin } from "./deploy-migration";
+import { migrationOrdinal } from "./fleet-migration";
 import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
 import type { Release } from "./deploy-release";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
@@ -7,45 +10,21 @@ import type { Digest, FleetRun } from "./fleet-record";
 
 // Structural migration ports until the shared wire and journal are joined.
 type At = Stage["manifest"]["from"];
-export type Pin = { machine: MachineId; ref: InhibitionJournal };
-export type Cut = {
-  id: "ledger-v15"; mode: "trial" | "apply"; attempt: string; approval: Digest; scope: Digest; release: Digest;
-  old: Readonly<Record<MachineId, Digest>>; helper: Digest; policy: Digest; window: { start: number; end: number };
-  environment: "isolated" | "live";
-};
 export type Inputs = <T>(site: Site, q: Request, parse: (value: unknown) => T) => T;
 type ColdProof = { census: CensusResult; restarters: RestarterCheck };
 type Cold = (site: Site, at: At) => Promise<ColdProof>;
 type Peer = { uuid: MachineId; core: string };
-const verbs = ["db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
+const verbs = ["db:inventory", "db:settle", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
 type TrialVerb = typeof verbs[number];
-type DbVerb = TrialVerb | "db:distribute" | "db:repeat" | "db:preflight" | "db:apply" | "db:export" | "db:proof" | "db:committed";
 type Child = { parent: Digest; step: "prepare" | "convert"; verb: DbVerb; target: MachineId; ordinal: number; inputsSha256: Digest };
-// A child ordinal is unique per parent and target, not per verb.
-const slots: Record<TrialVerb, readonly number[]> = {
-  "db:inventory": [0, 5], "db:backup-a": [1], "db:sync": [2], "db:streams": [3, 4],
-  "db:backup-b": [6], "db:collect": [7], "db:plan": [8],
-};
 export function trialOrdinal(verb: TrialVerb, sample: number): number {
-  const ordinal = slots[verb]?.[sample];
-  if (!Number.isSafeInteger(sample) || ordinal === undefined) throw Error("trial-child-refused");
-  return ordinal;
+  return migrationOrdinal("prepare", verb, sample);
 }
 
-type Driver = {
-  run: FleetRun; cut: Cut; sites: readonly MachineId[];
-  effect(target: MachineId, verb: DbVerb, input: Artifact, ordinal: number): Promise<Artifact>;
-  read(target: MachineId, ref: Artifact): Promise<Buffer>;
-  transfer(from: MachineId, to: MachineId, ref: Artifact): Promise<Artifact>;
-  check(): Promise<void>;
-  cold(target: MachineId): Promise<ColdProof>;
-};
+type Driver = BaseDriver & { cold(target: MachineId): Promise<ColdProof> };
 type Hook = (site: Site, q: Request) => Promise<Artifact>;
 type Legacy = { preflight(site: Site, release: Release, at: At): Promise<Artifact>; fence: Hook; restoreShim: Hook };
-type Migration = Legacy & {
-  id: "ledger-v15"; prepare(d: Driver): Promise<Artifact>; convert(d: Driver, plan: Artifact): Promise<void>;
-  ready(d: Driver): Promise<void>; providers: ReadonlyMap<DbVerb, Provider>;
-};
+type Migration = BaseMigration<Driver>;
 type TrialState = {
   cut: Cut & { mode: "trial" }; firstApply: null; permits: readonly Pin[]; plan: Pin | null; restored: readonly Pin[];
 };
@@ -58,7 +37,7 @@ type RestorePorts = {
   verify(site: MachineId, launches: readonly Pin[]): Promise<Pin>;
   normal(site: MachineId, proof: Pin): Promise<void>;
 };
-type Restore = (d: Driver, plan: Artifact | null, rows: readonly Session[], p: RestorePorts) => Promise<Artifact>;
+type Restore = (d: Driver, plan: Ref | null, rows: readonly Session[], p: RestorePorts) => Promise<Ref>;
 type StopSet = { refresh(pin: Pin): Promise<void>; revoke(): Promise<void> };
 type Root = "preflight" | "stage" | "pause" | "stop";
 type Local = { cold: Cold; readInputs: Inputs };
@@ -69,8 +48,8 @@ export type TrialPorts = {
   requireBindings(site: Site, cut: Cut): void;
   legacy: Legacy;
   cold: Cold;
-  backupIndex(d: Driver, backups: readonly Pin[]): Promise<Artifact>;
-  finalSync(d: Driver, backupA: Artifact): Promise<Artifact>;
+  backupIndex(d: Driver, backups: readonly Pin[]): Promise<Ref>;
+  finalSync(d: Driver, backupA: Ref): Promise<Ref>;
   syncPeers(): Promise<{ approved: readonly Peer[]; configured: readonly Peer[] }>;
   preflightProvider(preflight: Legacy["preflight"]): Provider;
   migrationPause(p: Local & { legacy: Legacy }): { pause: Provider; stop: Provider };
@@ -85,14 +64,14 @@ export type TrialPorts = {
   read(run: FleetRun): Promise<Snapshot>;
   trialBarrier(state: TrialState, run: FleetRun, now: number): Barrier;
   // Settle or resume the single prepare root and persist its plan before returning.
-  prepareRoot(run: FleetRun, act: (parent: FleetRun) => Promise<Artifact>): Promise<void>;
+  prepareRoot(run: FleetRun, act: (parent: FleetRun) => Promise<Ref>): Promise<void>;
   prepareLedger(d: Driver, io: {
     cold(target: MachineId): Promise<ColdProof>;
     delivery(d: Driver, backups: readonly Pin[]): Promise<void>;
-  }): Promise<Artifact>;
+  }): Promise<Ref>;
   restorePorts: RestorePorts;
   restoreTrial: Restore;
-  readReceipt(run: FleetRun, cut: Cut, plan: Pin): Promise<Artifact>;
+  readReceipt(run: FleetRun, cut: Cut, plan: Pin): Promise<Ref>;
   summary(run: FleetRun): Promise<string>;
 };
 export type TrialBindings = {
@@ -102,12 +81,12 @@ export type TrialBindings = {
   phases: { before(run: FleetRun): Promise<ReadonlySet<MachineId>> };
   driver(run: FleetRun, cut: Cut): Driver;
   restore: Restore;
-  receipt(run: FleetRun): Promise<Artifact>;
+  receipt(run: FleetRun): Promise<Ref>;
   summary(run: FleetRun): Promise<string>;
 };
 
 type FinishPorts = Pick<TrialPorts, "restorePorts" | "restoreTrial"> & Pick<TrialBindings, "receipt">;
-export async function finishPreparation(d: Driver, plan: Artifact, rows: readonly Session[], p: FinishPorts): Promise<Artifact> {
+export async function finishPreparation(d: Driver, plan: Ref, rows: readonly Session[], p: FinishPorts): Promise<Ref> {
   if (d.cut.mode !== "trial") throw Error("trial-only");
   const result = await p.restoreTrial(d, plan, rows, p.restorePorts);
   const verified = await p.receipt(d.run);
@@ -215,11 +194,12 @@ export function trialBindings(site: Site, cut: Cut, inputs: Inputs, ports?: Tria
           if (target !== run.spec.hub) throw Error("trial-sync-cohort");
           await checkPeers();
         }
-        return d.effect(target, trialVerb, input, trialOrdinal(trialVerb, sample));
+        trialOrdinal(trialVerb, sample ?? 0);
+        return d.effect(target, trialVerb, input, sample);
       } };
   }
 
-  async function receipt(run: FleetRun): Promise<Artifact> {
+  async function receipt(run: FleetRun): Promise<Ref> {
     const { state, phase, run: fresh } = await snapshot(run);
     if (phase !== "restored" || !state.plan || state.permits.length ||
         state.restored.length !== fresh.spec.machines.length || !fresh.spec.machines.every(m => state.restored.some(r => r.machine === m))) {
@@ -231,7 +211,7 @@ export function trialBindings(site: Site, cut: Cut, inputs: Inputs, ports?: Tria
   const restore: Restore = async (d, plan, rows, io) => {
     const { state, phase, rows: saved } = await snapshot(d.run);
     if (phase !== "restore" || canonicalJson(d.cut) !== bound || canonicalJson(saved) !== canonicalJson(rows) ||
-        canonicalJson(state.plan?.ref.artifact ?? null) !== canonicalJson(plan)) throw Error("trial-restore-refused");
+        canonicalJson(state.plan?.ref ?? null) !== canonicalJson(plan)) throw Error("trial-restore-refused");
     if (io !== p.restorePorts) throw Error("trial-restore-refused");
     return p.restoreTrial(d, plan, rows, p.restorePorts);
   };
@@ -292,7 +272,7 @@ export function trialBindings(site: Site, cut: Cut, inputs: Inputs, ports?: Tria
     if (current.phase === "restore") {
       const fresh = driver(current.run, current.state.cut);
       if (!current.state.plan) await restore(fresh, null, current.rows, p.restorePorts);
-      else await finishPreparation(fresh, current.state.plan.ref.artifact, current.rows,
+      else await finishPreparation(fresh, current.state.plan.ref, current.rows,
         { restorePorts: p.restorePorts, restoreTrial: restore, receipt });
     } else if (current.phase === "restored" && current.state.plan) await receipt(current.run);
     return allowed;

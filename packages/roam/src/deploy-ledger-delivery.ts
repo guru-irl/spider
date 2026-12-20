@@ -1,4 +1,4 @@
-import type { At, Pin, Cut, Driver } from './deploy-migration';
+import type { At, Pin, Ref, Cut, Driver } from './deploy-migration';
 export type { At, Pin, Cut, Driver } from './deploy-migration';
 import type { Inventory } from './deploy-ledger-sources';
 export type { Inventory } from './deploy-ledger-sources';
@@ -18,7 +18,7 @@ import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 export type SyncRow = {machine:string;startedAt:number;finishedAt:number;code:number;reason:string};
 export type StreamSample = {version:1;machine:MachineId;inventory:Digest;capturedAt:number;unassigned:readonly string[];stores:readonly {key:string;stream:string;head:number;cursors:readonly {sender:MachineId;stream:string;through:number}[]}[]};
 export type DeliverySite = {machine:MachineId;core:string;old:Digest;inventory:Pin;inventoryDigest:Digest;backup:Pin;backupObservation:Pin;ageLimitMs:number;common:readonly string[];expectedOperations:readonly string[]};
-export type DeliveryContext = {hub:MachineId;scope:Digest;backupA:Artifact;sites:readonly DeliverySite[];configured:readonly {machine:MachineId;core:string}[];pending:{map:number;launch:number;operation:number;move:number};grant:{helper:Digest;peers:readonly MachineId[];exclusive:boolean}};
+export type DeliveryContext = {hub:MachineId;scope:Digest;backupA:Ref;sites:readonly DeliverySite[];configured:readonly {machine:MachineId;core:string}[];pending:{map:number;launch:number;operation:number;move:number};grant:{helper:Digest;peers:readonly MachineId[];exclusive:boolean}};
 export type ExitProof = {drained:boolean;revoked:boolean;hubGone:boolean;peersGone:readonly MachineId[]};
 export type SyncStatus = {machine:MachineId;connected:boolean;lastSyncAt:number;observedAt:number;backlog:number|null;operations:readonly {id:string;code:number}[];expectedOperations:readonly string[]};
 export type DeliveryProof = {version:1;context:DeliveryContext;cohortChecks:readonly Pin[];provisions:readonly Pin[];sync:Pin;windows:readonly SyncRow[];samples:readonly [readonly Pin[],readonly Pin[]];status:Pin;exits:readonly Pin[]};
@@ -28,7 +28,6 @@ export type DeliveryPorts = {
   provision(d:Driver,machine:MachineId):Promise<Pin>;
   fresh(d:Driver,machine:MachineId):Promise<{census:CensusResult;restarters:RestarterCheck}>;
   cold(site:Site,at:At):Promise<{census:CensusResult;restarters:RestarterCheck}>;
-  pin(d:Driver,machine:MachineId,artifact:Artifact):Promise<Pin>;
   readPin(d:Driver,pin:Pin):Promise<Buffer>;
   statuses(d:Driver,windows:readonly SyncRow[]):Promise<{rows:readonly SyncStatus[];ref:Pin}>;
   syncRows(d:Driver):Promise<readonly SyncRow[]>;
@@ -36,7 +35,7 @@ export type DeliveryPorts = {
   settle(d:Driver):Promise<"gone"|"in-flight"|"unknown">;
   close(d:Driver):Promise<void>;
   gone(d:Driver,cohort:readonly MachineId[]):Promise<{proof:ExitProof;ref:Pin}>;
-  publish(d:Driver,proof:DeliveryProof):Promise<Artifact>;
+  publish(d:Driver,proof:DeliveryProof):Promise<Ref>;
   now():number;
 };
 const bindings = new AsyncLocalStorage<DeliveryPorts>();
@@ -94,7 +93,7 @@ async function context(p:DeliveryPorts,d:Driver):Promise<DeliveryContext> {
     c.configured.some(x => x.machine===s.machine && x.core===s.core)) &&
     sameSet(c.grant.peers,peers.map(s => s.machine)) && c.grant.exclusive===true && c.grant.helper===d.cut.helper && digest(c.grant.helper));
   hold(c.pending.map===0 && c.pending.launch===0 && c.pending.operation===0 && c.pending.move===0);
-  validArtifact(c.backupA); checkedBytes(c.backupA,await d.read(c.hub,c.backupA));
+  validArtifact(c.backupA.artifact); checkedBytes(c.backupA.artifact,await d.read(c.hub,c.backupA));
   for (const s of c.sites) {
     hold(hasShape(s,"machine core old inventory inventoryDigest backup backupObservation ageLimitMs common expectedOperations") && isRoamUuid(s.machine) && text(s.core) && /^[A-Za-z0-9_-]{1,64}$/.test(s.core) && digest(s.old) && s.old===d.cut.old[s.machine] && digest(s.inventoryDigest) &&
       natural(s.ageLimitMs) && s.ageLimitMs>0 && s.backup.machine===s.machine && isArray(s.common) && unique(s.common) &&
@@ -166,10 +165,10 @@ function checkStatuses(c:DeliveryContext,windows:readonly SyncRow[],statuses:rea
       sameSet(status.operations.map(op => op.id),site.expectedOperations));
   }
 }
-export async function finalSync(d:Driver,backupA:Artifact):Promise<Artifact> {
+export async function finalSync(d:Driver,backupA:Ref):Promise<Ref> {
   try { return await runFinalSync(d,backupA); } catch { throw Error("delivery-held"); }
 }
-async function runFinalSync(d:Driver,backupA:Artifact):Promise<Artifact> {
+async function runFinalSync(d:Driver,backupA:Ref):Promise<Ref> {
   const p=ports(), c=await context(p,d), machines=c.sites.map(s => s.machine), peers=machines.filter(m => m!==c.hub);
   hold(equal(backupA,c.backupA));
   await freshAll(p,d,machines);
@@ -182,7 +181,7 @@ async function runFinalSync(d:Driver,backupA:Artifact):Promise<Artifact> {
     hold(equal(decode(await readPin(p,d,pin)),{version:1,machine,clear:true}));
     provisions.push(pin);
   }
-  let result:Artifact, cleanupExit:Pin|undefined;
+  let result:Ref, cleanupExit:Pin|undefined;
   await d.check(); hold(await p.prior(d)==="unpublished");
   await d.check();
   const secondCohort=await cohort(p,d,c);
@@ -191,17 +190,15 @@ async function runFinalSync(d:Driver,backupA:Artifact):Promise<Artifact> {
   // A lost reply is not permission to close a still-running handler.
   try { result=await d.effect(c.hub,"db:sync",backupA,0); }
   finally { hold(await p.settle(d)==="gone"); await p.close(d); cleanupExit=await exited(p,d,c); await freshAll(p,d,machines); }
-  const raw=await d.read(c.hub,result); checkedBytes(result,raw);
-  const sync=await p.pin(d,c.hub,result);
-  hold(sync.machine===c.hub && equal(sync.ref.artifact,result));
+  const raw=await d.read(c.hub,result); checkedBytes(result.artifact,raw);
+  const sync:Pin={machine:c.hub,ref:result};
   hold((await readPin(p,d,sync)).equals(raw));
   const windows=parseWindows(decode(raw),peers);
   const samples:[Pin[],Pin[]]=[[],[]];
   for (let pass=0;pass<2;pass++) for (const site of c.sites) {
     await freshAll(p,d,machines); await d.check();
-    const produced=await d.effect(site.machine,"db:streams",site.inventory.ref.artifact,pass);
-    const pin=await p.pin(d,site.machine,produced);
-    hold(pin.machine===site.machine && equal(pin.ref.artifact,produced));
+    const produced=await d.effect(site.machine,"db:streams",site.inventory.ref,pass);
+    const pin:Pin={machine:site.machine,ref:produced};
     samples[pass].push(pin);
   }
   const verified=await verify(peers,windows,samples,d,c);
@@ -211,8 +208,8 @@ async function runFinalSync(d:Driver,backupA:Artifact):Promise<Artifact> {
   const proof:DeliveryProof={version:1,context:c,cohortChecks:[firstCohort.pin,secondCohort.pin],provisions,sync,windows,samples,status:verified.status,exits};
   await d.check();
   const resultProof=await p.publish(d,proof), expected=Buffer.from(canonicalJson(proof));
-  hold(resultProof.name==="delivery.json");
-  const published=await d.read(c.hub,resultProof); checkedBytes(resultProof,published); hold(published.equals(expected));
+  hold(resultProof.artifact.name==="delivery.json");
+  const published=await d.read(c.hub,resultProof); checkedBytes(resultProof.artifact,published); hold(published.equals(expected));
   await exited(p,d,c); await freshAll(p,d,machines); await d.check();
   return resultProof;
 }

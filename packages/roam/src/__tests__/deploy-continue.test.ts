@@ -4,17 +4,18 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { deployFakes, fixtureBuild } from './deploy-fakes';
-import { actionId, artifactPath, canonicalJson, type Request, type Session, type Site } from '../deploy-wire';
+import { actionId, artifactPath, canonicalJson, jobArgv, type Request, type Session, type Site } from '../deploy-wire';
+import { runDeployJob } from '../deploy-job';
 import { beginPause, endPause } from '../maintenance';
 import { setAdmission } from '../deploy-admission';
-import { execute, journalStep, readInputs } from '../deploy-action';
+import { execute, journalStep, readInputs, resolveContinuation } from '../deploy-action';
 import { presenceBuild } from '../fleet-record';
 import { restartSelectionSha256, restoreRoster, type RestartInputs, type RestartPorts } from '../deploy-supervisor';
 import { createAbortAuthorizer, createContinuationVerifier, pinClosedPause, pinContinuation,
   type AbortProof, type ContinuationProof, type Ref } from '../deploy-continue';
 
-vi.mock('@spider/herdr/jobs/handoff',()=>({processStartIdentity:()=> 'current'}));
-vi.mock('@spider/herdr/sessions/id-lock',()=>({localBootId:async()=> 'boot'}));
+vi.mock('@spider/herdr/jobs/handoff',async original=>({...await original<typeof import('@spider/herdr/jobs/handoff')>(),processStartIdentity:()=> 'current'}));
+vi.mock('@spider/herdr/sessions/id-lock',async original=>({...await original<typeof import('@spider/herdr/sessions/id-lock')>(),localBootId:async()=> 'boot'}));
 const hash = (bytes:string|Buffer) => createHash('sha256').update(bytes).digest('hex');
 function put(file:string,data:string) {
   mkdirSync(dirname(file),{recursive:true,mode:0o700});
@@ -36,7 +37,7 @@ function fixture() {
     put(artifactPath(site,run,action,slot,name),bytes);
     return {artifact:{name,sha256:hash(bytes),bytes:Buffer.byteLength(bytes)},from:{run,action,slot}};
   }
-  function request(step:Request['step'],ordinal:number,inputs:object):Request {
+  function request(step:Extract<Request['step'],Request['verb']>,ordinal:number,inputs:object):Request {
     const action = actionId(run,target,step,specSha256,ordinal);
     const q:Request = {version:1,run,parent:run,action,step,verb:step,target,ordinal,revision:ordinal+1,intentAt:100+ordinal*50,
       input,specSha256,workerSha256,inputsSha256:hash(canonicalJson(inputs)),role:'act',nonce:randomUUID(),...(step==='restart'?{session:home.sessionId}:{})};
@@ -61,7 +62,8 @@ async function recovery(step:'resume'|'finish'='resume',change='') {
   if (change==='late journal') await endPause(site.root,run);
   const journal = await pinContinuation(site,resume,closed);
   await endPause(site.root,run); await setAdmission(site.root,run,'services');
-  const prior = step==='resume'?resume:request('finish',1,{jobs:[]});
+  const finishInput = change==='nested' ? {adoption:{version:1},finish:{jobs:[]}} : {jobs:[]};
+  const prior = step==='resume'?resume:request('finish',1,finishInput);
   const previous = step==='resume'?journal:await pinContinuation(site,prior,closed);
   const mode = step==='resume'?'services':'normal';
   if (mode==='normal') await setAdmission(site.root,run,'normal');
@@ -70,7 +72,7 @@ async function recovery(step:'resume'|'finish'='resume',change='') {
   const facts = {run,step,revision:prior.revision,generation:change==='generation'?3:2,censusAgeMs:change==='stale services'?120001:10,...(change==='missing services'?{}:{jobs:[]})};
   const observation = store(prior.action,slot,'observation.json',{request:{...prior,role:'observe',nonce},boot:'boot',facts});
   const refs = {journal:previous,observation};
-  const nextInputs = {jobs:change==='different inputs'?[1]:[],prior:refs};
+  const nextInputs = change==='nested' ? {adoption:{version:1},finish:{jobs:[],prior:refs}} : {jobs:change==='different inputs'?[1]:[],prior:refs};
   const q = request(step,2,change==='unbound refs'?{jobs:[]}:nextInputs);
   const proof:ContinuationProof = {request:q,prior:refs,closed,writer:'settled',outcome:'partial',settledAt:155,requestedAt:160,receivedAt:180,checkedAt:210,boot:'boot',jobs:[],generation:2,nonce};
   const verify = createContinuationVerifier({recoverOutcome:async()=>proof});
@@ -97,6 +99,35 @@ for (const step of ['resume','finish'] as const) {
     expect(changes).toBe(1);
   });
 }
+test('action entry obtains a request-bound continuation verdict and holds without a verifier',async()=>{
+  const {site,q,refs,verify} = await recovery();
+  await expect(resolveContinuation(site,q)).rejects.toThrow('not-authorized');
+  let calls=0;
+  const verdict=await resolveContinuation(site,q,async (actualSite,actual,prior)=>{
+    calls++; expect(actualSite).toEqual(site); expect(actual).toEqual(q); expect(prior).toEqual(refs); return verify();
+  });
+  expect(verdict?.check.ok).toBe(true);
+  expect(calls).toBe(1);
+});
+test('finish continuation verifies the combined adoption and finish document',async()=>{
+  const {site,q,refs,verify}=await recovery('finish','nested');
+  expect((await verify()).check.ok).toBe(true);
+  expect((await resolveContinuation(site,q,async (_site,_q,prior)=>{expect(prior).toEqual(refs);return verify();}))?.check.ok).toBe(true);
+});
+test('job entry passes an independently verified continuation to the fence',async()=>{
+  const {site,q,verify}=await recovery();
+  rmSync(artifactPath(site,q.run,q.action,'act','started.json'));
+  let calls=0;
+  const provider={...deployFakes().provider,async act(){
+    const bytes=canonicalJson({run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256})+'\n';
+    put(artifactPath(site,q.run,q.action,'act','claim.json'),bytes);
+    return {name:'claim.json',sha256:hash(bytes),bytes:Buffer.byteLength(bytes)};
+  }};
+  const args=jobArgv('/node','/entry',q,site.root,'act').slice(4);
+  const status=await runDeployJob(site,args,Buffer.alloc(0),{out:()=>{},err:()=>{}},new Map([['resume',provider]]),undefined,
+    {continuation:async()=>{calls++;return verify();}});
+  expect(status).toBe(0);expect(calls).toBe(1);
+});
 test.each(['late pin','late journal'])('cannot capture a %s after marker release',async change=>{
   await expect(recovery('resume',change)).rejects.toThrow('not-authorized');
 });

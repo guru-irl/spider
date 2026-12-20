@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Artifact, type Provider, type Request, type Site } from "../deploy-wire";
-import { bindPreparationPorts, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
+import { bindPreparationPorts, publishSettlement, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
+import { bindJournalPreparation, bindJournalTrial } from "../deploy-ledger-journal-bindings";
 import type { FleetRun } from "../fleet-record";
 
 const hash = (value:string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -14,10 +17,10 @@ type Command = {target:string;verb:string;ordinal:number;refs:readonly Pin[];sco
 
 function fixture(reverseScope = false) {
   const log:string[] = [], bytes = new Map<string,Buffer>(), inputs = new Map<string,Command>();
-  const origins = new Map<string,Pin>(), outputs = new Map<string,Artifact>(), publications = new Map<string,Pin>(), producerPins = new Map<string,Pin>(), observedPins = new Set<string>();
+  const origins:Pin[] = [], outputs = new Map<string,Pin["ref"]>(), publications = new Map<string,Pin>(), producerPins = new Map<string,Pin>(), observedPins = new Set<string>();
   const abandoned:string[] = [], copied:string[] = [];
   let transferAttempt = 0, observationAttempt = 0, savedDelivery:Pin|null = null;
-  let savedSync:{target:string;input:Artifact;ordinal:number}|null = null;
+  let savedSync:{target:string;input:Pin["ref"];ordinal:number}|null = null;
   let badCoverage = false, missingB = false, stale = false, interrupted = false, falseObservation = false, noDeliveryProof = false, changeCut = false, wrongScope = false, emptyPlan = false, extraPart = false, unsafeDelivery = false, requirePinProof = false, extraSync = false, boxSync = false, newSyncAfterReopen = false, strictOrigins = false, requireProducerTransfer = false;
   const limits = Object.fromEntries(machines.map(m=>[m,{partBytes:128*1024*1024,planBytes:1024*1024}]));
   const old = Object.fromEntries(machines.map(m=>[m,hash(`old:${m}`)]));
@@ -25,7 +28,7 @@ function fixture(reverseScope = false) {
   const scopeDocument = {cohort:approvedMachines.map(id=>({id,core:`core-${machines.indexOf(id)}`})),limits,release,old,helper:hash("helper"),policy:hash("policy"),window:{start:0,end:1}};
   const scopeBytes = Buffer.from(canonicalJson(scopeDocument));
   let completed:CompletedPlan|null = null;
-  const key = (machine:string,a:Artifact) => `${machine}/${a.sha256}`;
+  const origin = (machine:string,ref:Pin["ref"]) => origins.find(p=>p.machine===machine && canonicalJson(p.ref)===canonicalJson(ref));
   function artifact(name:string,value:unknown):Artifact {
     const body = Buffer.from(canonicalJson(value));
     const result = {name,sha256:hash(body),bytes:body.length};
@@ -34,7 +37,7 @@ function fixture(reverseScope = false) {
   }
   function pin(machine:string,a:Artifact,label:string):Pin {
     const result = {machine,ref:{artifact:a,from:{run,action:hash(label),slot:"act"}}};
-    origins.set(key(machine,a),result);
+    origins.push(result);
     return result;
   }
   function copyPart(source:Pin,to:string):Pin {
@@ -49,17 +52,17 @@ function fixture(reverseScope = false) {
     run:{spec:{run,hub:machines[0],machines}} as unknown as FleetRun,
     cut:{id:"ledger-v15",mode:"trial",release,scope:hash(scopeBytes),attempt:run,approval:hash("approval"),old,helper:hash("helper"),policy:hash("policy"),window:{start:0,end:1},environment:"isolated"}, sites:machines,
     async check() { log.push("check"); },
-    async read(_machine:string,ref:Artifact) { const result = bytes.get(ref.sha256); if (!result) throw Error("missing"); return result; },
-    async transfer(from:string,to:string,ref:Artifact) {
+    async read(machine:string,ref:Pin["ref"]) { if (!origin(machine,ref)) throw Error("missing-origin"); const result = bytes.get(ref.artifact.sha256); if (!result) throw Error("missing"); return result; },
+    async transfer(from:string,to:string,ref:Pin["ref"]) {
       if (requireProducerTransfer) throw Error("artifact-only-transfer");
-      const source = origins.get(key(from,ref));
+      const source = origin(from,ref);
       if (!source) throw Error("missing-source");
-      return copyPart(source,to).ref.artifact;
+      return copyPart(source,to).ref;
     },
-    async effect(target:string,verb:string,input:Artifact,ordinal:number) {
-      const command = inputs.get(input.sha256);
-      if (!command || command.target !== target || command.verb !== verb || command.ordinal !== ordinal) throw Error("wrong-input");
-      const id = `${target}:${verb}:${ordinal}:${input.sha256}`;
+    async effect(target:string,verb:string,input:Pin["ref"],ordinal = 0) {
+      const command = inputs.get(input.artifact.sha256);
+      if (!origin(target,input) || !command || command.target !== target || command.verb !== verb || command.ordinal !== ordinal) throw Error("wrong-input");
+      const id = `${target}:${verb}:${ordinal}:${input.artifact.sha256}`;
       const old = outputs.get(id);
       if (old) { log.push(`reopen:${verb}:${target}:${ordinal}`); return old; }
       log.push(`${verb}:${target}:${ordinal}`);
@@ -74,14 +77,14 @@ function fixture(reverseScope = false) {
           backups:Object.fromEntries(machines.map(m=>[m,{a:scope.backups[m].a.artifact.sha256,b:scope.backups[m].b.artifact.sha256}]))};
       }
       const result = artifact(verb === "db:plan" ? "summary.json" : `${verb.slice(3)}-${ordinal}.json`,value);
-      outputs.set(id,result);
-      const origin = pin(target,result,id);
-      if (verb === "db:backup-a" || verb === "db:backup-b") producerPins.set(`${target}:${verb}`,origin);
+      const produced = pin(target,result,id);
+      outputs.set(id,produced.ref);
+      if (verb === "db:backup-a" || verb === "db:backup-b") producerPins.set(`${target}:${verb}`,produced);
       if (verb === "db:plan") {
         if (!command.scope) throw Error("missing-scope");
-        completed = {summary:result,parts:command.refs.filter((_,i)=>i%2 === 0),scope:command.scope};
+        completed = {summary:produced.ref,parts:command.refs.filter((_,i)=>i%2 === 0),scope:command.scope};
       }
-      return result;
+      return produced.ref;
     },
   };
   const control:PrepareBindings = {
@@ -98,24 +101,25 @@ function fixture(reverseScope = false) {
             !sameArtifact(refs[2*i].ref.artifact,refs[2*i+1].ref.artifact)) throw Error("wrong-transfer-origin");
       }
       const command = {target,verb,ordinal,refs,...(scope ? {scope} : {})};
-      const ref = artifact("inputs.json",command); inputs.set(ref.sha256,command); return ref;
+      const data = artifact("inputs.json",command); inputs.set(data.sha256,command);
+      const ref = pin(target,data,`input:${target}:${verb}:${ordinal}`); ref.ref.from.slot = "inputs"; return ref.ref;
     },
-    locate(machine:string,ref:Artifact) { const result = origins.get(key(machine,ref)); if (!result) throw Error("missing-origin"); return result; },
     async transfer(source:Pin,target:string) {return copyPart(source,target);},
-    async pinBackup(machine:string,generation:string,candidate:Pin) {
-      const id = `${generation}:${machine}`, prior = publications.get(id);
-      if (prior) {log.push(`reopen-pin:${id}`); return prior;}
-      log.push(`pin:${id}`);
-      const saved = pin(machines[0],artifact("pin.json",{machine,generation,candidate}),`pin:${id}`);
-      publications.set(id,saved);
+    async pinBackups(generation,candidates) {
+      const prior = publications.get(generation);
+      if (prior) {log.push(`reopen-pin:${generation}`); return prior;}
+      log.push(`pin:${generation}`);
+      const saved = pin(machines[0],artifact("pin.json",{generation,candidates}),`pin:${generation}`);
+      publications.set(generation,saved);
       return saved;
     },
-    async observePin(machine:string,generation:string,candidate:Pin,published:Pin) {
-      log.push(`readback:${generation}:${machine}`);
-      if (missingB && generation === "B" && machine === machines[7]) throw Error("missing-pin");
-      const result = pin(machines[0],artifact("readback.json",{machine,generation,candidate,published}),`readback:${generation}:${machine}`);
+    async observePins(generation,candidates,published) {
+      log.push(`readback:${generation}`);
+      if (missingB && generation === "B") throw Error("missing-pin");
+      const result = pin(machines[0],artifact("readback.json",{generation,candidates,published}),`readback:${generation}`);
+      result.ref.from.action=published.ref.from.action;
       if (!falseObservation) result.ref.from.slot = `observe-${hash(String(++observationAttempt)).slice(0,32)}`;
-      observedPins.add(`${generation}:${machine}`);
+      for (const candidate of candidates) observedPins.add(`${generation}:${candidate.machine}`);
       return result;
     },
     async syncIntent() {return savedSync;},
@@ -179,14 +183,58 @@ function fixture(reverseScope = false) {
     noDeliveryProof:()=>{noDeliveryProof=true;},changeCut:()=>{changeCut=true;},wrongScope:()=>{wrongScope=true;},emptyPlan:()=>{emptyPlan=true;},extraPart:()=>{extraPart=true;},unsafeDelivery:()=>{unsafeDelivery=true;},requirePinProof:()=>{requirePinProof=true;},extraSync:()=>{extraSync=true;},boxSync:()=>{boxSync=true;},newSyncAfterReopen:()=>{newSyncAfterReopen=true;},strictOrigins:()=>{strictOrigins=true;},requireProducerTransfer:()=>{requireProducerTransfer=true;}};
 }
 
+it("journal trial requires its providers and cannot run in apply mode",async()=>{
+  const f=fixture(), provider={act:async()=>({name:'claim.json',sha256:hash('claim'),bytes:1}),observe:async()=>{throw Error('unused');}};
+  const providers=new Map((['db:settle','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'] as const).map(verb=>[verb,provider] as const));
+  const ports={legacy:{preflight:async()=>provider.act(),fence:async()=>provider.act(),restoreShim:async()=>provider.act()},providers,
+    preparation:{...f.control,async inputDocument(){return {};},async verifyPins(){}},delivery:{} as import('../deploy-ledger-delivery').DeliveryPorts};
+  expect(()=>bindJournalTrial({...ports,providers:new Map()})).toThrow('trial-bindings-unavailable');
+  const migration=bindJournalTrial(ports), driver={...f.driver,cut:{...f.driver.cut,mode:'apply' as const}} as import('../deploy-driver').Driver;
+  await expect(migration.prepare(driver)).rejects.toThrow('trial-only');
+  await expect(migration.convert(driver,{} as Pin['ref'])).rejects.toThrow('trial-only');
+});
+
+it("journal bindings transfer each exact producer before pinning one backup set",async()=>{
+  const f=fixture(), calls:string[]=[], refs=machines.map((machine,i)=>({machine,ref:{artifact:{name:'same.json',bytes:1,sha256:hash('same')},from:{run,action:hash(`source-${i}`),slot:'act'}}}));
+  let document:unknown;
+  const d={...f.driver,
+    async cold(){return f.control.cold(machines[0]);},
+    async inputs(_machine:string,verb:string,value:unknown){calls.push(`inputs:${verb}`);document=value;return {artifact:{name:'inputs.json',bytes:1,sha256:hash('input')},from:{run,action:hash('input'),slot:'inputs'}};},
+    async transfer(from:string,_to:string,ref:Pin['ref']){calls.push(`transfer:${from}`);return {...ref,from:{...ref.from,action:hash(`copy:${ref.from.action}`),slot:'in'}};},
+    async hubAct(verb:string){calls.push(verb);return {artifact:{name:'pin.json',bytes:1,sha256:hash('pin')},from:{run,action:hash('pin'),slot:'act'}};},
+    async observe(_machine:string,ref:Pin['ref']){calls.push('observe');return {...ref,from:{...ref.from,slot:`observe-${'a'.repeat(32)}`}};},
+  } as unknown as import('../deploy-driver').Driver;
+  const bound=bindJournalPreparation(d,{...f.control,async inputDocument(){return {};},async verifyPins(_d,generation,candidates,published,observed){
+    calls.push(`verify:${generation}`);expect(candidates).toEqual(refs);expect(observed.ref.from.action).toBe(published.ref.from.action);
+  }});
+  const publication=await bound.pinBackups('A',refs);
+  const observation=await bound.observePins('A',refs,publication);
+  expect(observation.ref.from.slot).toMatch(/^observe-/);
+  const backups=(document as {backups:{machine:string;ref:Pin['ref']}[]}).backups;
+  expect(backups.map(row=>row.machine)).toEqual(machines);
+  expect(new Set(backups.map(row=>row.ref.from.action)).size).toBe(machines.length);
+  expect(calls.filter(item=>item.startsWith('transfer:'))).toHaveLength(7);
+  expect(calls.slice(-4)).toEqual(['inputs:pin:backup-a','pin:backup-a','observe','verify:A']);
+});
+
 describe("first cold plan", () => {
+  it("settles every inventoried site before any A backup",async()=>{
+    const f=fixture();await prepareLedger(f.driver,f.control);
+    const inventory=f.log.map((v,i)=>v.startsWith('db:inventory:')&&v.endsWith(':0')?i:-1).filter(i=>i>=0);
+    const settle=f.log.map((v,i)=>v.startsWith('db:settle:')?i:-1).filter(i=>i>=0);
+    const backup=f.log.findIndex(v=>v.startsWith('db:backup-a:'));
+    expect(settle).toHaveLength(machines.length);expect(Math.min(...settle)).toBeGreaterThan(Math.max(...inventory));
+    expect(backup).toBeGreaterThan(Math.max(...settle));
+  });
   it("never syncs before the last independent A pin readback",async () => {
     const f = fixture();
     const result = await prepareLedger(f.driver,f.control);
-    expect(result.name).toBe("summary.json");
+    expect(result.artifact.name).toBe("summary.json");
+    expect(result.from).toMatchObject({run,slot:"act"});
     const sync = f.log.findIndex(x=>x.startsWith("db:sync:"));
-    expect(sync).toBeGreaterThan(f.log.indexOf(`readback:A:${machines[7]}`));
-    expect(f.log.filter(x=>x.startsWith("readback:A:"))).toHaveLength(8);
+    expect(sync).toBeGreaterThan(f.log.indexOf("readback:A"));
+    expect(f.log.filter(x=>x.startsWith("pin:A"))).toHaveLength(1);
+    expect(f.log.filter(x=>x.startsWith("readback:A"))).toHaveLength(1);
     expect(f.log.filter(x=>x.startsWith("db:plan:"))).toHaveLength(1);
     expect(f.log.findIndex(x=>x.startsWith("transfer:"))).toBeGreaterThan(f.log.findIndex(x=>x.startsWith(`db:collect:${machines[7]}:`)));
   });
@@ -200,7 +248,7 @@ describe("first cold plan", () => {
   });
   it("passes the independent A readbacks into delivery",async () => {
     const f = fixture(); f.requirePinProof();
-    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({name:"summary.json"});
+    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({artifact:{name:"summary.json"},from:{run,slot:"act"}});
   });
   it("hands an incomplete backup to the pre-intent recovery owner",async () => {
     const f = fixture(); f.failB();
@@ -215,7 +263,7 @@ describe("first cold plan", () => {
   });
   it("accepts planner scope hashing independent of approved cohort order",async () => {
     const f = fixture(true);
-    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({name:"summary.json"});
+    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({artifact:{name:"summary.json"},from:{run,slot:"act"}});
   });
   it("refuses an approved scope whose bytes do not match the cut",async () => {
     const f = fixture(); f.wrongScope();
@@ -257,7 +305,7 @@ describe("first cold plan", () => {
     await expect(prepareLedger(f.driver,f.control)).rejects.toThrow("partial-transfer");
     f.resumeTransfer();
     f.log.length = 0;
-    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({name:"summary.json"});
+    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({artifact:{name:"summary.json"},from:{run,slot:"act"}});
     expect(f.log.some(x=>x.startsWith("db:sync:"))).toBe(false);
     expect(f.log.some(x=>x.startsWith("db:backup-a:") || x.startsWith("db:backup-b:"))).toBe(false);
     expect(f.log).toContain("reopen-delivery");
@@ -273,11 +321,11 @@ describe("first cold plan", () => {
   });
   it("transfers each part using its explicit producer action",async () => {
     const f = fixture(); f.requireProducerTransfer();
-    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({name:"summary.json"});
+    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({artifact:{name:"summary.json"},from:{run,slot:"act"}});
   });
   it("carries each original producer and its exact hub copy to planning",async () => {
     const f = fixture(); f.strictOrigins();
-    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({name:"summary.json"});
+    await expect(prepareLedger(f.driver,f.control)).resolves.toMatchObject({artifact:{name:"summary.json"},from:{run,slot:"act"}});
   });
   it("refuses a plan with an extra unaccounted part",async () => {
     const f = fixture(); f.extraPart();
@@ -331,10 +379,20 @@ function providerFixture(verb:string,role:"act"|"observe" = "act") {
 }
 
 describe("joined preparation ports", () => {
+  it('publishes the canonical settlement result only once in the action slot',async()=>{
+    const root=mkdtempSync(join(process.env.TMPDIR!,'settlement-receipt-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+    const runDir=join(root,'runs'),action=hash('settlement'),slot=join(runDir,run,action,'act');mkdirSync(slot,{recursive:true,mode:0o700});
+    const site:Site={root,runDir,agentDir:root,role:'hub',machine:machines[0]};
+    const result={version:1 as const,digest:hash('plan'),settled:[],held:[],clean:[]};
+    const at={run,action,slot:'act'}, ref=await publishSettlement(site,at,result), data=readFileSync(join(slot,'settlement.json'));
+    expect(data.toString()).toBe(canonicalJson(result));expect(ref).toEqual({name:'settlement.json',bytes:data.length,sha256:hash(data)});
+    await expect(publishSettlement(site,at,result)).rejects.toThrow();
+  });
   it("refuses collection without fresh quiet and restarter proof",async () => {
     const f = providerFixture("db:collect"), b = {...f.ref,from:{...f.ref.from,action:hash("backup-b")}};
+    const settlement={deps:{holders:()=>new Map()},async exclusion(){},async publish(){return f.ref.artifact;}};
     const scope:PlanScope = {cohort:[f.site.machine],limits:{[f.site.machine]:{partBytes:100,planBytes:100}},backups:{[f.site.machine]:{a:f.ref,b}}};
-    const joined = bindPreparationPorts({...f.ports,approvedScope:async()=>{throw Error("unbound enrollment");},planBinding:async()=>{throw Error("unbound record");}});
+    const joined = bindPreparationPorts({...f.ports,settlement,approvedScope:async()=>{throw Error("unbound enrollment");},planBinding:async()=>{throw Error("unbound record");}});
     f.stale();
     await expect(joined.collect(f.site,f.inventory,`ledger-${run}`,"first",{run,action:hash("collect"),slot:"act"},scope)).rejects.toThrow("migration-quiet-required");
     await expect(joined.plan(f.site,[],100,f.ports.planIO,{run,action:hash("plan"),slot:"act"},scope)).rejects.toThrow("migration-quiet-required");
@@ -343,12 +401,24 @@ describe("joined preparation ports", () => {
     await expect(joined.planScope(f.site,f.request)).rejects.toThrow("unbound record");
     expect(f.log).not.toContain("discover");
     const other = providerFixture("db:collect"); other.failRestarters();
-    const blocked = bindPreparationPorts({...other.ports,approvedScope:async()=>{throw Error("unbound enrollment");},planBinding:async()=>{throw Error("unbound record");}});
+    const blocked = bindPreparationPorts({...other.ports,settlement,approvedScope:async()=>{throw Error("unbound enrollment");},planBinding:async()=>{throw Error("unbound record");}});
     await expect(blocked.collect(other.site,other.inventory,`ledger-${run}`,"first",{run,action:hash("collect"),slot:"act"},scope)).rejects.toThrow("migration-restarters-required");
   });
 });
 
 describe("first-plan providers", () => {
+  it('settles only after fresh quiet and writer exclusion',async()=>{
+    const f=providerFixture('db:settle');f.setInput({version:1,verb:'db:settle',inventory:f.ref});
+    const settlement={deps:{holders:()=>{f.log.push('holders');return new Map();}},
+      async exclusion(){f.log.push('exclusion');},async publish(){f.log.push('publish');return f.ref.artifact;}};
+    const ports=bindPreparationPorts({...f.ports,settlement,approvedScope:async()=>{throw Error('unused');},planBinding:async()=>{throw Error('unused');}});
+    const provider=preparationProviders(ports).get('db:settle')!;
+    await expect(provider.act(f.site,f.request)).resolves.toEqual(f.ref.artifact);
+    expect(f.log.indexOf('exclusion')).toBeLessThan(f.log.indexOf('holders'));
+    expect(f.log.indexOf('publish')).toBeGreaterThan(f.log.indexOf('holders'));
+    f.log.length=0;f.stale();await expect(provider.act(f.site,f.request)).rejects.toThrow();
+    expect(f.log).not.toContain('holders');expect(f.log).not.toContain('publish');
+  });
   it("registers exactly the seven trial verbs and no conversion provider", () => {
     const f = providerFixture("db:inventory");
     expect([...preparationProviders(f.ports).keys()].sort()).toEqual(["db:backup-a","db:backup-b","db:collect","db:inventory","db:plan","db:streams","db:sync"]);

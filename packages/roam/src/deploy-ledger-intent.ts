@@ -1,11 +1,11 @@
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { InhibitionJournal as Ref } from "./deploy-inhibit";
-import { canonicalJson, type Artifact } from "./deploy-wire";
+import { canonicalJson } from "./deploy-wire";
 import type { Digest, FleetRun } from "./fleet-record";
 
 export type ApplyIntent = {
   child: {parent:Digest; step:"convert"; verb:"db:apply"; target:MachineId; ordinal:number; inputsSha256:Digest};
-  unit:string; plan:Digest; answer:Ref; firstApply:Artifact;
+  unit:string; plan:Digest; answer:Ref; firstApply:Ref;
 };
 export type ApplyRecord = {
   inspect(run:FleetRun): {kind:"clear"} | {kind:"trial"} | {kind:"ambiguous"} | {kind:"latched"; intent:ApplyIntent};
@@ -20,10 +20,10 @@ export class ForwardOnly extends Error {
 // conflicting evidence (including a possible write without a latch) is ambiguous.
 export function createCommitApply(record:ApplyRecord):(run:FleetRun,i:ApplyIntent)=>Promise<FleetRun> {
   return async function commitApply(run:FleetRun, i:ApplyIntent):Promise<FleetRun> {
-    if (record.inspect(run).kind !== "clear" || i.answer.from.run !== run.spec.run ||
+    if (record.inspect(run).kind !== "clear" || i.answer.from.run !== run.spec.run || i.firstApply.from.run !== run.spec.run ||
         i.child.step !== "convert" || i.child.verb !== "db:apply" || !run.spec.machines.includes(i.child.target) ||
         !i.unit || !Number.isSafeInteger(i.child.ordinal) || i.child.ordinal < 0 ||
-        i.child.inputsSha256 !== i.firstApply.sha256) throw new ForwardOnly();
+        i.child.inputsSha256 !== i.firstApply.artifact.sha256) throw new ForwardOnly();
     const expected = canonicalJson(i);
     const {directory,revision,specSha256} = run;
     try {

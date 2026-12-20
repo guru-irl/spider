@@ -25,6 +25,7 @@ it("reports interrupted installation twice without changing a read-only run", as
     state = await transition(root, state.revision, { ...effect, kind: "intent" });
     if (step !== "install") state = await transition(root, state.revision, { ...effect, kind: "success", digest });
   }
+  state = await transition(root,state.revision,{...state.targets[0].history.at(-1)!.intent,kind:"observe",reason:"missing-reply"});
   chmodSync(root, 0o500);
   const entries = readdirSync(root), bytes = readFileSync(join(root, "fleet.json"));
   const first = output(), second = output();
@@ -92,7 +93,7 @@ it("reports overtime even while an outstanding effect still needs observation", 
   state = await transition(root, state.revision, { target: machine, action: actionId(run,machine,"preflight",state.specSha256,0), step: "preflight", kind: "intent" });
   vi.mocked(Date.now).mockReturnValue(601000);
   const result = output(); expect(await fleetStatus(root, result.io)).toBe(3);
-  expect(JSON.parse(result.out.join(""))).toMatchObject({ outcome: "active", deadline: 601000, overtime: true, next: [{ target: machine, next: "observe" }] });
+  expect(JSON.parse(result.out.join(""))).toMatchObject({ outcome: "active", deadline: 601000, overtime: true, reason:"pending", unknownMs:200, counts:{pending:1,observe:0}, next: [{ target: machine, next: "pending" }] });
 });
 
 it("distinguishes corroborated sleep, clock adjustment and a different boot", async () => {

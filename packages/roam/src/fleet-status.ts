@@ -2,8 +2,8 @@ import { deployPhases, type IO } from "./deploy-wire";
 import type { FleetRun, TargetState } from "./fleet-record";
 
 type OpenRun = typeof import("./fleet-record").openRun;
-type Next = TargetState["next"];
-const states:readonly Next[] = [...deployPhases,"observe","hold","done","restored","cancelled"];
+type Next = TargetState["next"] | "pending";
+const states:readonly Next[] = [...deployPhases,"pending","observe","hold","done","restored","cancelled"];
 
 function downtime(target:TargetState,now:number):number {
   const paused = target.history.find(e => e.intent.step === "pause" && e.result?.kind !== "unpublished");
@@ -29,21 +29,22 @@ export async function fleetStatus(directory:string,io:IO,open?:OpenRun):Promise<
   const counts = Object.fromEntries(states.map(state => [state,0])) as Record<Next,number>;
   let held:string|undefined;
   const next = run.targets.map(t => {
-    counts[t.next]++;
     const last = t.history.at(-1)?.result;
+    const state = t.next === "observe" && last === null ? "pending" : t.next;
+    counts[state]++;
     const reason = t.next === "hold" ? (last && "reason" in last ? last.reason : "unavailable") : t.abort?.reason;
     if (t.next === "hold") held ??= reason;
-    return {target:t.target,next:t.next,reason,downtimeMs:downtime(t,now)};
+    return {target:t.target,next:state,reason,downtimeMs:downtime(t,now)};
   });
   const stages = run.targets.flatMap(t => t.history.filter(e => e.intent.step === "stage"));
   const staged = stages.filter(e => e.result?.kind === "success");
   const end = staged.length === run.targets.length ? Math.max(...staged.map(e => e.resultAt!)) : now;
   const stagingMs = stages.length ? Math.max(0,end-Math.min(...stages.map(e => e.intentAt))) : 0;
-  const reason = now < run.lastAt ? "clock-uncertain" : held ?? (counts.cancelled ? "busy" : counts.restored ? "explicit-failure" : counts.observe ? "unknown-effect":"none");
+  const reason = now < run.lastAt ? "clock-uncertain" : held ?? (counts.cancelled ? "busy" : counts.restored ? "explicit-failure" : counts.observe ? "unknown-effect" : counts.pending ? "pending":"none");
   const result = {
     version:2,run:run.spec.run,phase:"status",outcome,reason,deadline:run.deadline,overtime:now >= run.deadline,
     elapsedMs:Math.max(0,now-run.spec.readyAt),stagingMs,downtimeMs:Math.max(...next.map(t => t.downtimeMs)),
-    sleepMs:run.sleepMs,unknownMs:run.unknownMs+Math.max(0,now-run.lastAt),
+    sleepMs:run.sleepMs,unknownMs:run.unknownMs,
     recovery:terminal ? null : `spider roam deploy --resume ${run.spec.run}`,
     advisory:true,counts,next:next.slice(0,20),truncated:next.length>20,
   };

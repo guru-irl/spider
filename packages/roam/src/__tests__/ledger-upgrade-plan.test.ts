@@ -708,13 +708,14 @@ it("upgrades a cutover copy with gaps in unprojected row identities", () => {
   finally { db.close(); }
 });
 
-it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-conversation", "repo-counter", "repo-generation", "repo-schema"] as const)("resumes after the %s retired-copy targets commit first", completed => {
+it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-empty", "repo-empty-counter", "repo-empty-generation", "repo-conversation", "repo-counter", "repo-generation", "repo-schema"] as const)("resumes after the %s retired-copy targets commit first", completed => {
   const f = roamingInput("first");
   if (completed.startsWith("repo-")) {
     const db = openDb(f.sources[1].repos[0].path, { fileMustExist: true });
     try { db.exec(`DROP TABLE IF EXISTS conversation_fts; DROP TABLE IF EXISTS conversation_progress;
       DROP TABLE IF EXISTS conversation_lease; DROP TABLE IF EXISTS conversation_messages;
       DROP TABLE IF EXISTS conversation_sessions; DROP TABLE IF EXISTS conversation_meta`);
+      if (completed.startsWith("repo-empty")) db.exec(`${CONVERSATIONS_SCHEMA} DELETE FROM conversation_meta`);
       if (completed === "repo-old-content") db.exec(`${CONVERSATIONS_SCHEMA}
         INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('old',3,'now');
         INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,text)
@@ -731,12 +732,12 @@ it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-convers
     : completed.startsWith("repo") ? [pair.repo.target] : [pair.target, pair.repo.target];
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot);
   upgradeLocal(files.filter(file => paths.includes(file.inventory.file.path)), HUB);
-  if (completed === "repo-conversation" || completed === "repo-counter" || completed === "repo-generation" || completed === "repo-schema") {
+  if (completed === "repo-conversation" || completed === "repo-counter" || completed === "repo-generation" || completed === "repo-schema" || completed === "repo-empty-counter" || completed === "repo-empty-generation") {
     const db = openDb(pair.repo.target, { fileMustExist: true });
     try {
       if (completed === "repo-conversation") db.exec("INSERT INTO conversation_sessions(session_id,rev,started_at) VALUES ('unproved',1,'now')");
-      else if (completed === "repo-counter") db.exec("UPDATE conversation_meta SET next_seq=next_seq+1");
-      else if (completed === "repo-generation") db.exec("UPDATE conversation_meta SET generation='00000000000000000000000000000000'");
+      else if (completed === "repo-counter" || completed === "repo-empty-counter") db.exec("UPDATE conversation_meta SET next_seq=next_seq+1");
+      else if (completed === "repo-generation" || completed === "repo-empty-generation") db.exec("UPDATE conversation_meta SET generation='00000000000000000000000000000000'");
       else db.exec("ALTER TABLE conversation_sessions ADD COLUMN unrelated TEXT");
     } finally { db.close(); }
     expect(apply(planned.out).code).not.toBe(0);
@@ -747,6 +748,7 @@ it.each(["global", "repo", "both", "repo-old", "repo-old-content", "repo-convers
   expect(result.code, result.err).toBe(0);
   expect(readFileSync(pair.source).equals(sourceBytes[0])).toBe(true);
   expect(readFileSync(pair.repo.source).equals(sourceBytes[1])).toBe(true);
+  expect(apply(planned.out).code).toBe(0);
   for (const target of [pair.target, pair.repo.target]) {
     const db = openDb(target, { fileMustExist: true });
     try { expect(db.pragma("user_version")).toBe(15); } finally { db.close(); }
@@ -2495,6 +2497,42 @@ function peerRepoMissingHomeRow(done: 0 | 1) {
   return input;
 }
 
+it.each([0, 1] as const)("refuses to plan with an empty owned peer repo and home row done=%s", done => {
+  const input = peerRepoMissingHomeRow(done);
+  const peer = openDb(input.sources[1].repos[0].path, { fileMustExist: true });
+  const home = openDb(input.sources[0].repos[0].path, { fileMustExist: true });
+  try { peer.exec("DELETE FROM todos"); home.exec("DELETE FROM todos WHERE id=7"); }
+  finally { peer.close(); home.close(); }
+  const { plan, output, f } = fixture("first", input);
+  const paths = [...f.workFiles, ...input.sources.flatMap(source => [join(source.globalRoot, "spider.db"), source.repos[0].path])];
+  const before = paths.map(path => readFileSync(path));
+  const result = plan();
+  expect(result.code).not.toBe(0);
+  expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+  expect(existsSync(output)).toBe(false);
+  paths.forEach((path, i) => expect(readFileSync(path)).toEqual(before[i]));
+});
+
+it.each([0, 1] as const)("refuses to apply with an empty owned peer repo and home row done=%s", done => {
+  const input = peerRepoMissingHomeRow(done);
+  const peer = openDb(input.sources[1].repos[0].path, { fileMustExist: true });
+  const home = openDb(input.sources[0].repos[0].path, { fileMustExist: true });
+  try { peer.exec("DELETE FROM todos"); home.exec("DELETE FROM todos WHERE id=7"); }
+  finally { peer.close(); home.close(); }
+  const state = fixture("first", input), { f, apply } = state;
+  const digest = priorPlan(state);
+  const paths = [...f.workFiles, ...input.sources.flatMap(source => [join(source.globalRoot, "spider.db"), source.repos[0].path])];
+  const before = paths.map(path => readFileSync(path));
+  for (const source of input.sources) {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", source.globalRoot);
+    const result = apply(digest);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toMatch(/repo.*(match|original|contribution)/i);
+    expect(existsSync(join(source.globalRoot, "roam", "backups"))).toBe(false);
+  }
+  paths.forEach((path, i) => expect(readFileSync(path)).toEqual(before[i]));
+});
+
 it.each([0, 1] as const)("refuses to plan when a locally owned peer repo lacks a home row with done=%s", done => {
   const input = peerRepoMissingHomeRow(done), { plan, output } = fixture("first", input);
   const result = plan();
@@ -2728,6 +2766,19 @@ it("runs a read-only local preflight bound to the confirmed plan and source part
   expect(preflight().code).not.toBe(0);
   expect(readFileSync(global)).toEqual(before);
   expect(existsSync(join(local.globalRoot, "roam", "backups"))).toBe(false);
+});
+
+
+it("reports a missing journal before applying a plan", () => {
+  const { plan, apply, global, local } = fixture();
+  const planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const before = readFileSync(global), journal = join(local.globalRoot, "roam", "journal.db");
+  renameSync(journal, `${journal}.saved`);
+  const result = apply(planned.out);
+  expect(result.code).not.toBe(0);
+  expect(result.err).toContain("Journal missing");
+  expect(readFileSync(global)).toEqual(before);
 });
 
 

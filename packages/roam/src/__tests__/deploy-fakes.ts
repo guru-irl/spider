@@ -12,8 +12,10 @@ export type DeployFakes = {
   effects:string[]; claims:Map<string,Artifact>; local:Map<string,Buffer>; remote:Map<string,Buffer>;
 };
 
+const BOX_ID = "00000000-0000-4000-8000-000000000002";
+
 export function deployFakes():DeployFakes {
-  const site:Site = {root:"/synthetic",agentDir:"/synthetic/agent",machine:"00000000-0000-4000-8000-000000000002",role:"box",runDir:"/synthetic/runs"};
+  const site:Site = {root:"/synthetic",agentDir:"/synthetic/agent",machine:BOX_ID,role:"box",runDir:"/synthetic/runs"};
   const processes = new Map<number,{birth:string;running:boolean}>();
   const manager = {active:true,inhibited:false};
   let at = 1000;

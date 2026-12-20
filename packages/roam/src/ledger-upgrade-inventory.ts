@@ -344,6 +344,9 @@ export function assertPreservedCutover(backup: Buffer, current: Buffer, windows:
       .all() as { name: string; sql: string | null }[];
     const before = schema(old), after = schema(live), prior = new Map(before.map(table => [table.name, table.sql]));
     const now = new Map(after.map(table => [table.name, table.sql]));
+    for (const table of ["decisions", "status_reports", "status_pull_requests"]) {
+      if (!prior.has(table) && now.has(table)) throw new Error("Unproved newly introduced session table");
+    }
     const template = openSqliteRaw(":memory:");
     try {
       template.exec(CONVERSATIONS_SCHEMA);

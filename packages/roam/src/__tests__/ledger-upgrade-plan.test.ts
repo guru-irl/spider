@@ -185,6 +185,23 @@ it("resumes a cutover after adding missing v14 session-row keys", () => {
   expect(readFileSync(source).equals(before)).toBe(true);
 });
 
+it("refuses unproved newly created session rows during cutover recovery", () => {
+  const f = roamingInput("first"), db = openDb(f.sources[1].projects[0].path, { fileMustExist: true });
+  try {
+    for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+    db.exec("DROP TABLE decisions; DROP TABLE status_reports; DROP TABLE status_pull_requests");
+  } finally { db.close(); }
+  const { target } = retiredWorktree(f), { plan, apply, manifest, output } = fixture("first", f), planned = plan();
+  expect(planned.code, planned.err).toBe(0);
+  const active = confirmedFiles(confirmedManifest(manifest, output), "joined", planned.out, [])
+    .find(file => file.inventory.file.path === target)!;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[1].globalRoot); upgradeLocal([active], HUB);
+  const current = openDb(target, { fileMustExist: true });
+  try { current.exec("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES ('unproved',1,'{}',1)"); }
+  finally { current.close(); }
+  expect(apply(planned.out).code).not.toBe(0);
+});
+
 it("resumes a proved old cutover whose project binding predates folder associations", () => {
   const f = roamingInput("first"), { source, target } = retiredWorktree(f, false);
   const { inspection, plan, apply, manifest, output } = fixture("first", f);

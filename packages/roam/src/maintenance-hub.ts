@@ -12,8 +12,7 @@ async function allowed(root:string, family:"hub"|"supervisor", ports:ServiceEntr
   const state = await readAdmission(root);
   if (state.state!=="valid") return false;
   if (state.mode==="normal") return true;
-  // Automatic supervisor retries must be fenced before restricted startup is enabled.
-  if (family==="supervisor" || state.mode!=="services" && state.mode!=="roster") return false;
+  if (state.mode!=="services" && state.mode!=="roster") return false;
   const jobs = (await ports.observeJobs(root)).filter(job=>job.active && job.pid===process.pid &&
     (family==="hub" ? job.mode==="hub" || job.mode==="hub-v0" : job.mode==="supervisor" || job.mode==="supervisor-v0"));
   if (jobs.length!==1) return false;

@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { openDbReadOnly } from "@spider/db-core";
-import { decisionApprovalText, isAgentCommand, readDeployDecision, saveDeployApproval, useDeployApproval, readReleaseCandidate, cacheDeployInputs, approveRelease, type DecisionScope, type MigrationApproval, type ReleaseCandidate } from "../deploy-approve";
+import { decisionApprovalText, isAgentCommand, readDeployDecision, saveDeployApproval, useDeployApproval, withMigrationApproval, readReleaseCandidate, cacheDeployInputs, approveRelease, type DecisionScope, type MigrationApproval, type ReleaseCandidate } from "../deploy-approve";
 import type { EnrolledScope } from "../deploy-cli";
 import { readApproval } from "../deploy-release";
-import { inspectArchive } from "../../../../scripts/release/deploy-manifest.mjs";
+import { inspectArchive, manifestInventorySha256 } from "../../../../scripts/release/deploy-manifest.mjs";
 import { RELEASE_ENTRIES } from "../release-request";
 import { fixtureBuild } from "./deploy-fakes";
 import { canonicalJson } from "../deploy-wire";
@@ -111,6 +111,8 @@ test("migration approval binds static scope, context, environment, window and mo
   await expect(saveDeployApproval(root,{...input,migration:undefined},()=>"00000000-0000-4000-8000-000000000003")).rejects.toThrow();
   const approval=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
   const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:"fixture",pi:"fixture",lockSha256:"a".repeat(64),readyAt:1,schema:14};
+  expect(await withMigrationApproval(root,approval,async binding=>binding)).toEqual({approval,release:input.releaseSha256,operation:"trial",
+    scope:migration.scopeSha256,context:migration.contextSha256,environment:migration.environment,window:migration.window,mode:"trial",used:false});
   let starts=0;const launch=async()=>++starts;
   for (const changed of [{...migration,scopeSha256:"3".repeat(64)},{...migration,contextSha256:"4".repeat(64)},
     {...migration,environment:"live" as const},{...migration,window:{...migration.window,end:migration.window.end-1}},
@@ -118,6 +120,7 @@ test("migration approval binds static scope, context, environment, window and mo
     await expect(useDeployApproval(root,approval,release,"trial",scope.cohort,launch,changed)).rejects.toThrow();
   expect(starts).toBe(0);
   expect(await useDeployApproval(root,approval,release,"trial",scope.cohort,launch,migration)).toBe(1);
+  expect(await withMigrationApproval(root,approval,async binding=>binding.used)).toBe(true);
 });
 
 test("apply needs its own live migration approval and decision wording", async ({onTestFinished}) => {
@@ -145,20 +148,26 @@ test("approval inspection binds the archive, sidecars and original readiness", a
   for (const entry of RELEASE_ENTRIES) files[entry] ??= `fixture ${entry}\n`;
   writeFileSync(tgz,archive(files),{mode:0o600});
   const parsed=inspectArchive(readFileSync(tgz));
-  const manifest=Buffer.from(JSON.stringify({version:1,archiveSha256:parsed.archiveSha256,releaseSha256:parsed.releaseSha256,
-    build:parsed.build,pi:parsed.pi,lockSha256:parsed.lockSha256,readyAt:123,schema:14}));
   const hash=(bytes:Buffer)=>createHash("sha256").update(bytes).digest("hex");
+  const entries=[...parsed.files.entries()].sort(([a],[b])=>a < b ? -1 : a > b ? 1 : 0)
+    .map(([path,data])=>({path,size:data.length,sha256:hash(data),exec:false}));
+  const manifest=Buffer.from(JSON.stringify({version:1,archiveSha256:parsed.archiveSha256,releaseSha256:parsed.releaseSha256,
+    build:parsed.build,pi:parsed.pi,lockSha256:parsed.lockSha256,readyAt:123,schema:14,entries}));
   writeFileSync(`${tgz}.deploy.json`,manifest,{mode:0o600});
   const pack=Buffer.from("verified dependency bytes"), packPath=`${tgz}.darwin-arm64-127.deps`;
   writeFileSync(packPath,pack,{mode:0o600});
   const index={version:1 as const,archiveSha256:parsed.archiveSha256,manifestSha256:hash(manifest),lockSha256:parsed.lockSha256,
     platforms:[{os:"darwin" as const,arch:"arm64" as const,abi:"127",node:"22.19.0",nodeSha256:"a".repeat(64),archiveSha256:parsed.archiveSha256,
-      lockSha256:parsed.lockSha256,bytes:pack.length,sha256:hash(pack),inventorySha256:"b".repeat(64),native:[]}],compatibility:[]};
+      lockSha256:parsed.lockSha256,bytes:pack.length,sha256:hash(pack),inventorySha256:"b".repeat(64),native:[],inventory:[]}],compatibility:[]};
   writeFileSync(`${tgz}.deploy.platforms.json`,JSON.stringify(index),{mode:0o600});
   const releases=join(root,"roam/deploy/releases");mkdirSync(releases,{recursive:true,mode:0o700});
-  writeFileSync(join(releases,`${parsed.archiveSha256}.json`),JSON.stringify({version:1,archiveSha256:parsed.archiveSha256,readyAt:123}),{mode:0o600});
+  const readiness=join(releases,`${parsed.archiveSha256}.json`);
+  writeFileSync(readiness,JSON.stringify({version:1,archiveSha256:parsed.archiveSha256,readyAt:123,entriesSha256:manifestInventorySha256(entries)}),{mode:0o600});
   const candidate=await readReleaseCandidate(tgz,root,async()=>index);
   expect(candidate.release).toMatchObject({archiveSha256:parsed.archiveSha256,build:fixtureBuild.join("\n"),readyAt:123});
+  writeFileSync(readiness,JSON.stringify({version:1,archiveSha256:parsed.archiveSha256,readyAt:123,entriesSha256:"0".repeat(64)}));
+  await expect(readReleaseCandidate(tgz,root,async()=>index)).rejects.toThrow();
+  writeFileSync(readiness,JSON.stringify({version:1,archiveSha256:parsed.archiveSha256,readyAt:123,entriesSha256:manifestInventorySha256(entries)}));
   const approval={version:1 as const,attempt:session,archiveSha256:parsed.archiveSha256,manifestSha256:candidate.manifestSha256,
     platformsSha256:candidate.platformsSha256,hub:session,peers:[],controller:session};
   const cached=await cacheDeployInputs(tgz,root,approval,async()=>index);

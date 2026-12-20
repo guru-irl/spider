@@ -3,11 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
-import { deployFakes } from "./deploy-fakes";
-import { actionId, canonicalJson, encodeReceipt, type Artifact, type Phase, type Request, type Session, type WireReceipt } from "../deploy-wire";
-import { type FleetRun, type FleetSpec } from "../fleet-record";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
+import { actionId, canonicalJson, encodeReceipt, encodeRequest, type Artifact, type Phase, type Request, type Session, type WireReceipt } from "../deploy-wire";
+import { workerPins, type FleetRun, type FleetSpec } from "../fleet-record";
 import { pinReadback, captureReadback, privateBytes } from "../fleet-observe";
-import { providers, providerInputs, type ProviderPorts, deploySite, planSite, readSiteRecord, stageOwner, cleanupStage, type SiteRecord, type SitePorts, type SitePins } from "../deploy-site";
+import { bindSitePorts, productionProviders, providers, providerInputs, type ProductionProviderDependencies, type ProviderPorts, deploySite, planSite, readSiteRecord, stageOwner, cleanupStage, type SiteRecord, type SitePorts, type SitePins } from "../deploy-site";
+import { parseInstallActionInputs } from "../deploy-install";
+import { nextActions } from "../fleet-order";
 
 const hash = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 const bytes = (v: unknown) => Buffer.from(canonicalJson(v));
@@ -30,13 +32,13 @@ function fixture() {
     ...selected, kind: "managed", launcher: "herdr-pane", uid: 1, createdAt: 1, boot: "boot", core: "core", terminal: "old", cwd: "/cwd", file: "/file"
   };
   const spec: FleetSpec = {
-    version: 2, run: id, hub: machine, archiveSha256: d, runtimeSha256: d, rosterSha256: hash(bytes({ [machine]: d })), drainBudgetMs: 120000,
-    readyAt: 1, releaseSha256: d, schema: 1, runtime: "node", build: "new", machines: [machine], homes: [saved.home], scopeSha256: d, authoritySha256: d, settings: { [machine]: d }
+    version: 2, run: id, hub: machine, archiveSha256: d, ...workerPins(id, { [machine]: d }), rosterSha256: hash(bytes({ [machine]: d })), drainBudgetMs: 120000,
+    readyAt: 1, releaseSha256: d, schema: 1, runtime: "node", build: fixtureBuild, machines: [machine], homes: [saved.home], scopeSha256: d, authoritySha256: d, settings: { [machine]: d }
   };
   const run: FleetRun = { directory, spec, specSha256: hash(bytes(spec)), revision: 0, lastAt: 1, deadline: 600001, targets: [{ target: machine, history: [], next: "preflight" }], next: ["preflight"], outcome: "active", sleepMs: 0, unknownMs: 0 };
   const origin = (name: string, action = d) => ({ artifact: { name, bytes: 1, sha256: d }, from: { run: id, action, slot: "act" } });
   const pins: SitePins = {
-    stage: { archiveSha256: d, workerSha256: d, node: pin, manifest: origin("tree.json") }, node: origin("node.json"), approval: origin("approval.json"), manifest: origin("manifest.json"), platforms: origin("platforms.json"),
+    stage: { archiveSha256: d, workerSha256: d, node: pin, manifest: { ...origin("tree.json"), from: spec.bootstrap[machine] } }, node: origin("node.json"), approval: origin("approval.json"), manifest: origin("manifest.json"), platforms: origin("platforms.json"),
     before: { unit: null, shim: null, launcher: null, link: null, pointer: null, tree: d }, installed: { installedRoot: "/release", pointer: pin, shim: pin, launcher: pin, service: pin, cli: { path: "/cli" }, piVersion: "1.0.0" },
     preflight: { activeCli: "/cli", archivePath: "/archive", activeSha256: d, pi: "1.0.0", loader: "/loader", loaderSha256: d, route: { socket: "/socket", coreId: "core" }, peerCores: {}, policySha256: d, configSha256: d, roster: { [machine]: d }, compatibility: [], successor: false },
     pi: pin, brokerSha256: d, priorGeneration: 4, servicesGeneration: 7, rosterGeneration: 8, normalGeneration: 9
@@ -54,7 +56,7 @@ function fixture() {
   const pipeline = deploySite(run, { ctx: { site, stage: pins.stage, verify: async () => ({ ok: true }), local: fake.route }, route: null }, pins, ports);
   const action = (step: Phase, sid?: string) => ({ target: machine, operationId: actionId(id, machine, step, run.specSha256, 0), step, ...(sid ? { session: sid } : {}) });
   function request(step: Phase, sid?: string): Request {
-    return { version: 1, run: id, action: action(step).operationId, parent: id, target: machine, ordinal: 0, revision: 1, intentAt: 1, step, verb: step, role: "act", nonce: randomUUID(), specSha256: run.specSha256, workerSha256: d, input: ref("spec.json", bytes(spec)), ...(sid ? { session: sid } : {}) };
+    return { version: 1, run: id, action: action(step).operationId, parent: id, target: machine, ordinal: 0, revision: 1, intentAt: 1, step, verb: step, role: "act", nonce: randomUUID(), specSha256: run.specSha256, workerSha256: d, inputsSha256: null, input: ref("spec.json", bytes(spec)), ...(sid ? { session: sid } : {}) };
   }
   async function capture(step: Phase, values: Record<string, unknown>, sid?: string) {
     const q = request(step, sid), artifacts: Artifact[] = [];
@@ -87,6 +89,55 @@ function fixture() {
     plan: (step: Phase, sid?: string) => planSite(run, action(step, sid), site, pins, record, ports)
   };
 }
+test("production site bindings reject a stage proof without a settled producer", async () => {
+  const f = fixture(), bound = bindSitePorts(f.ports);
+  expect(bound.workerFor(f.run, f.machine)).toBe(d);
+  await expect(Promise.resolve().then(() => bound.pauseProof(f.run, f.request("pause"), f.record.stage))).rejects.toThrow();
+  expect(() => bound.parseReplacements(bytes({}), f.id, d)).toThrow();
+});
+
+test("production registry refuses unauthenticated install and restart inputs", async () => {
+  const f = fixture(), fake = deployFakes().provider;
+  const unavailable = async () => { throw Error("unexpected adapter"); };
+  const deps: ProductionProviderDependencies = {
+    install: {box: {} as ProductionProviderDependencies["install"]["box"], mac: {} as ProductionProviderDependencies["install"]["mac"],
+      verification: {verifyLaunchBinding: unavailable, offline: unavailable, native: unavailable}},
+    pause() { throw Error("unexpected adapter"); }, restart: {} as ProductionProviderDependencies["restart"],
+    health: {inspect: unavailable, sync: unavailable}, resumeProvider: fake, finishProvider: fake,
+    async finalAdoption() { return {ok:false,reason:"unavailable"}; },
+  };
+  const map = productionProviders(deps);
+  await expect(map.get("install")!.act(f.site, f.request("install"))).rejects.toThrow();
+  await expect(map.get("restart")!.act(f.site, f.request("restart", f.session))).rejects.toThrow();
+  await expect(map.get("restart")!.act(f.site, f.request("restart"))).rejects.toThrow();
+});
+
+test("the production stop binding authenticates the original pause input", async () => {
+  const f = fixture(), fake = deployFakes().provider;
+  const origin = (name:string) => {
+    const data=bytes({name}), from={run:f.id,action:d,slot:"act"};
+    put(join(f.run.directory,d,"act",name),data);
+    return {artifact:ref(name,data),from};
+  };
+  const pause=f.request("pause"), stop=f.request("stop");
+  const inputs={roster:origin("roster.json"),external:origin("external.json"),writers:origin("writers.json"),
+    proof:origin("pause-proof.json"),stage:origin("proof.json"),pauseAction:pause.action};
+  const document=bytes(inputs), inputSha256=hash(document), pauseGrant={...pause,inputsSha256:inputSha256}, stopGrant={...stop,inputsSha256:inputSha256};
+  put(join(f.run.directory,pause.action,"inputs/inputs.json"),document);
+  put(join(f.run.directory,pause.action,"act/request.json"),encodeRequest(pauseGrant));
+  put(join(f.run.directory,stop.action,"inputs/inputs.json"),document);
+  const unavailable = async () => { throw Error("unexpected adapter"); }; let reached=0;
+  const deps: ProductionProviderDependencies={install:{box:{} as ProductionProviderDependencies["install"]["box"],mac:{} as ProductionProviderDependencies["install"]["mac"],
+    verification:{verifyLaunchBinding:unavailable,offline:unavailable,native:unavailable}},
+    pause(){reached++;throw Error("authenticated pause");},restart:{} as ProductionProviderDependencies["restart"],health:{inspect:unavailable,sync:unavailable},
+    resumeProvider:fake,finishProvider:fake,async finalAdoption(){return {ok:false,reason:"unavailable"};}};
+  const provider=productionProviders(deps).get("stop")!;
+  await expect(Promise.resolve().then(()=>provider.act(f.site,stopGrant))).rejects.toThrow("authenticated pause");
+  expect(reached).toBe(1);
+  await expect(Promise.resolve().then(()=>provider.act(f.site,{...stopGrant,workerSha256:"f".repeat(64)}))).rejects.toThrow();
+  expect(reached).toBe(1);
+});
+
 test("pin the exact document before upload; refuse a missing or changed grant digest", async () => {
   const f = fixture(), q = f.request("stage"), doc = bytes(f.pins.preflight);
   const digest = await f.pipeline.inputsSha256(f.run, f.action("stage"));
@@ -107,7 +158,8 @@ test("the same pause refs and separate switch and readback pins survive through 
   expect(pause.expected).toEqual({ generation: 6, jobs: [] });
   expect((await f.plan("stop")).inputs).toEqual(pause.inputs);
   const install = await f.plan("install"), verify = await f.plan("verify");
-  expect(install.inputs).toMatchObject({ act: { roster: r.roster, inhibition: { prior: r.external, journal: r.journal }, priorTree: r.priorTree, shimSha256: d }, observe: verify.inputs });
+  expect(install.inputs).toMatchObject({ version: 1, publication: { roster: r.roster, inhibition: { prior: r.external, journal: r.journal }, priorTree: r.priorTree, shimSha256: d }, verification: verify.inputs });
+  expect(parseInstallActionInputs(install.inputs)).toEqual(install.inputs);
   expect(install.expected).toEqual(verify.expected);
   f.ports.checkPeerBindings = () => false;
   await expect(f.plan("install")).rejects.toThrow();
@@ -121,6 +173,23 @@ test("restart selects the stopped transcript, adoption selects only its launch",
   expect((await f.plan("adoption", f.session)).inputs).toMatchObject({ mode: "session", launch, adopted: [], writers: r.writers });
   await expect(f.plan("finish")).rejects.toThrow();
 });
+test("an empty roster schedules and plans a restart without a session", async () => {
+  const f = fixture();
+  f.run.spec.homes = []; f.run.specSha256 = hash(bytes(f.run.spec)); f.record.sessions = [];
+  const phases = ["preflight", "stage", "pause", "stop", "install", "verify", "resume", "health"] as const;
+  f.run.targets[0].history = phases.map((step, ordinal) => {
+    const intent = {target:f.machine,step,action:actionId(f.id,f.machine,step,f.run.specSha256,ordinal)};
+    return {intent,ordinal,nonce:randomUUID(),revision:ordinal+1,intentAt:1,result:{...intent,kind:"success" as const,digest:d}};
+  });
+  f.run.targets[0].next = "restart";
+  const actions = nextActions(f.run, [], 1);
+  expect(actions).toHaveLength(1);
+  expect(actions[0]).toMatchObject({target:f.machine,step:"restart"});
+  expect(Object.hasOwn(actions[0], "session")).toBe(false);
+  const plan = await planSite(f.run,actions[0],f.site,f.pins,f.record,f.ports);
+  expect(plan.inputs).toMatchObject({mode:"final",launch:null,adopted:[]});
+});
+
 test("reopen a receipt-bound journal, census, launch and replacement terminal", async () => {
   const f = fixture(), r = f.record;
   const writers = { saved: true }, external = { entries: [] };
@@ -162,29 +231,27 @@ test("cleanup requires an exact run and inode, not just a prefix", () => {
   expect(names.map(n => existsSync(join(base, n)))).toEqual([false, false, true, true]);
 });
 
-function boundProviders(f: ReturnType<typeof fixture>, publication = "claim.json") {
+function boundProviders(f: ReturnType<typeof fixture>) {
   const { provider } = deployFakes();
   const called: string[] = [];
-  const ports: ProviderPorts<null, null, null> = {
+  const ports: ProviderPorts<null, null> = {
     withPauseInputs: (_, work) => work(), pauseBindings: () => null, restartPorts: null,
-    preflightProvider: provider, pauseProvider: provider, stopProvider: provider, driver: () => null,
-    async publishBoxArtifacts() { throw Error(); }, async publishMacArtifacts(_, q) {
-      called.push("publish");
-      const data = bytes({ published: true }), claim = ref(publication, data);
-      put(join(f.run.directory, q.action, "act", claim.name), data);
-      return { claim, artifacts: [claim, ref("replacement.json", data), ref("replacements.json", data)] };
-    }, async observeBoxReplacements() { throw Error(); }, async observeMacReplacements() {
-      called.push("inspect");
-      return { journal: f.record.journal!, observation: f.record.proof };
-    },
-    verifyProvider: {
+    preflightProvider: provider, pauseProvider: provider, stopProvider: provider,
+    installProvider: {
       ...provider, async act(_, q) {
-        called.push("verify");
+        called.push("install");
         const data = bytes({ verified: true });
         put(join(f.run.directory, q.action, "act/claim.json"), data);
-        return ref("claim.json", data);
+        return { ...ref("claim.json", data), artifacts: [ref("publication.json", data), ref("replacement.json", data), ref("replacements.json", data)] };
+      },
+      async observe(site, q, nonce) {
+        called.push("inspect");
+        return { ...await provider.observe(site, q, nonce), artifacts: [f.record.proof.artifact] };
       }
-    }, observeInstalled: provider.observe, resumeProvider: provider, healthProvider: provider, restartProvider: () => provider, emptyRestart: provider, adoptionProvider: {
+    },
+    verifyProvider: provider, resumeProvider: provider, healthProvider: provider, restartProvider: () => ({ ...provider, async act(site, q) {
+      return { ...await provider.act(site, q), artifacts: [ref("launch-0.json", bytes({})), ref("terminals.json", bytes({}))] };
+    } }), emptyRestart: provider, adoptionProvider: {
       ...provider, async act(site, q) {
         return { ...await provider.act(site, q), artifacts: [ref("adoption-census.json", bytes({}))] };
       }
@@ -204,23 +271,21 @@ function boundProviders(f: ReturnType<typeof fixture>, publication = "claim.json
   return { called, ports, map: providers(ports) };
 }
 test("one authenticated envelope feeds different strict readers", () => {
-  const f = fixture(), q = f.request("install"), document = { act: { publish: 1 }, observe: { verify: 2 } };
-  for (const part of ["act", "observe"] as const) {
+  const f = fixture(), q = f.request("finish"), document = { adoption: { verify: 1 }, finish: { restore: 2 } };
+  for (const part of ["adoption", "finish"] as const) {
     const read = providerInputs((_, __, parse) => parse(document), part);
     expect(read(f.site, q, v => v)).toEqual(document[part]);
     const invalid = providerInputs((_, __, parse) => parse({ ...document, extra: 1 }), part);
     expect(() => invalid(f.site, q, v => v)).toThrow();
   }
 });
-test.each(["claim.json", "publication.json"])("keep %s publication evidence distinct from the installed claim", async publication => {
-  const f = fixture(), { called, map } = boundProviders(f, publication), q = f.request("install"), provider = map.get("install")!;
+test("the site registry retains every joined installation result", async () => {
+  const f = fixture(), { called, map } = boundProviders(f), q = f.request("install"), provider = map.get("install")!;
   const claim = await provider.act(f.site, q);
-  expect(called).toEqual(["publish", "verify"]);
   expect(claim).toMatchObject({ ...ref("claim.json", bytes({ verified: true })), artifacts: [{ name: "publication.json" }, { name: "replacement.json" }, { name: "replacements.json" }] });
-  expect(privateBytes(join(f.run.directory, q.action, "act/publication.json"), 1024)).toEqual(bytes({ published: true }));
   const read = { ...q, role: "observe" as const, nonce: randomUUID() };
   expect(await provider.observe(f.site, read, read.nonce)).toMatchObject({ artifacts: [f.record.proof.artifact] });
-  expect(called).toEqual(["publish", "verify", "inspect"]);
+  expect(called).toEqual(["install", "inspect"]);
 });
 test("refuse normal admission on a failed final census", async () => {
   const f = fixture(), { called, map } = boundProviders(f);
@@ -301,7 +366,7 @@ test("migration plans never downgrade installation or successor evidence to comp
     id: "ledger-v15", mode: "apply", attempt: randomUUID(), approval: d, scope: d, release: d, old: { [f.machine]: d },
     helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
   };
-  expect((await f.plan("install")).inputs).toMatchObject({ act: { strictness: "migration" } });
+  expect((await f.plan("install")).inputs).toMatchObject({ publication: { strictness: "migration" } });
   expect((await f.plan("restart", f.session)).inputs).toMatchObject({ strict: "migration" });
   f.record.launches[f.session] = { ref: f.record.roster, owner: { pid: 2, birth: "new" } };
   expect((await f.plan("adoption", f.session)).inputs).toMatchObject({ strictness: "migration" });
@@ -342,7 +407,7 @@ test("migration publication recognizes a verified peer before any restart", asyn
   const bindings = await f.ports.peerBindings(f.run);
   const proof = { ...f.record.proof, from: { ...f.record.proof.from, action } };
   f.ports.peerBindings = async () => ({ ...bindings, peers: [{ machine, outcome: "installed", proof, beforeSha256: d }] });
-  await expect(f.plan("install")).resolves.toMatchObject({ inputs: { act: { peers: [{ machine, outcome: "installed", proof }] } } });
+  await expect(f.plan("install")).resolves.toMatchObject({ inputs: { publication: { peers: [{ machine, outcome: "installed", proof }] } } });
   peer.history = [];
   await expect(f.plan("install")).rejects.toThrow();
 });

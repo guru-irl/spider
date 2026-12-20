@@ -161,11 +161,12 @@ export type AdoptionProvider = {
 };
 export function createAdoptionProvider(ports:AdoptionPorts):AdoptionProvider {
   async function sample(site:Site,q:Request,input:AdoptionInputs) {
-    healthAssert(q.step === "adoption" && q.verb === "adoption" && q.target === site.machine && input.settings.path === join(site.agentDir,"settings.json") && await ports.fence(site,q,input.generation));
+    healthAssert((q.step === "adoption" && q.verb === "adoption" || q.step === "restart" && q.verb === "restart" && q.session === undefined && input.mode === "final") &&
+      q.target === site.machine && input.settings.path === join(site.agentDir,"settings.json") && await ports.fence(site,q,input.generation));
     const settings = privateBytes(input.settings.path,1048576);
     healthAssert(hash(settings) === input.settings.sha256);
     const roster = readReference(site,q,input.roster), sessions = rosterSessions(roster,site), wanted = new Map(sessions.map(session => [session.home.sessionId,session]));
-    healthAssert(record(roster) && isDeepStrictEqual(roster.writers,input.writers.artifact));
+    healthAssert((q.step !== "restart" || sessions.length === 0) && record(roster) && isDeepStrictEqual(roster.writers,input.writers.artifact));
     const prior = readReference(site,q,input.writers);
     healthAssert(record(prior) && prior.version === 1 && Array.isArray(prior.auxiliaries) && prior.auxiliaries.length <= 1024);
     const previousBrokers = prior.auxiliaries.filter(item => record(item) && item.kind === "broker").map(item => {

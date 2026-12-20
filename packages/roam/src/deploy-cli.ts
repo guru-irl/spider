@@ -87,7 +87,7 @@ export async function drive(directory:string,ports?:PreflightDriverPorts):Promis
     if (spec.run !== id || spec.hub !== approval.hub || spec.archiveSha256 !== release.archiveSha256 ||
         spec.releaseSha256 !== release.releaseSha256 || spec.schema !== release.schema || spec.readyAt !== release.readyAt ||
         !isDeepStrictEqual(spec.build,buildLines(release.build)) ||
-        !isDeepStrictEqual([...spec.machines].sort(),[approval.hub,...approval.peers].sort())) throw Error("input-conflict");
+        !isDeepStrictEqual([...spec.machines].sort(),[approval.hub,...approval.peers.map(peer=>peer.uuid)].sort())) throw Error("input-conflict");
     let run = await openRun(dir,spec);
     for (const machine of spec.machines) workerFor(run,machine);
     for (let round=0;round<spec.machines.length*3+2;round++) {
@@ -259,7 +259,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     const request = startArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
-      if (request.operation === "migration" && !ports.migrationAvailable?.()) throw Error("migration-unavailable");
+      if (request.operation !== "compatible" && !ports.migrationAvailable?.()) throw Error("migration-unavailable");
       if (!ports.driverAvailable?.()) throw Error("driver-unavailable");
       const current = await (ports.enrollment ?? enrolledScope)(root);
       const release = await (ports.readRelease ?? readRelease)(request.file,root);

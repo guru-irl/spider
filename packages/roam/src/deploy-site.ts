@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { artifactPath, canonicalJson, encodeReceipt, parseReceipt, parseSession, strictFleetJson, type Roster } from "./deploy-wire";
+import { artifactPath, canonicalJson, encodeReceipt, encodeRequest, parseReceipt, parseRequest, parseSession, strictFleetJson, type Roster } from "./deploy-wire";
 import { managedReadback, privateBytes, privateDirectory, publishEvidence, validJob } from "./fleet-observe";
 import { pinExpected } from "./fleet-evidence";
 import type { MachineId } from "@spider/db-core/roam/types";
@@ -15,6 +15,16 @@ import type { ExpectedEffect } from "./fleet-evidence";
 import { requireMigrationQuiet } from "./deploy-roster";
 import { requireMigrationRestarters } from "./deploy-inhibit";
 import type { Cold, Cut, MigrationJournal, MigrationPin, SitePipeline } from "./deploy-driver";
+import { workerFor, presenceBuild } from "./fleet-record";
+import { createProductionPauseBindings, pauseProof, preflightProvider, sessionDigest, verifyPauseStage } from "./deploy-preflight";
+import { restartArtifacts, restartProvider, restartSelectionSha256, parseRestartInputs } from "./deploy-supervisor";
+import { adoptionProvider, adoptionSelectionDigest, createProductionHealthProvider, parseLaunchEvidence, checkPeerBindings } from "./deploy-health";
+import { createProductionInstalledVerifier } from "./deploy-installed";
+import { createProductionInstallProvider } from "./deploy-install";
+import { readInputs } from "./deploy-action";
+import { parsePauseInputs, pauseProvider, stopProvider, withPauseInputs } from "./deploy-pause";
+import { assertQuiet } from "./deploy-roster";
+import { parseReplacements } from "./deploy-replacements";
 
 export type Ref = Stage["manifest"];
 type Pin = Stage["node"];
@@ -111,16 +121,7 @@ type Replacements = {
     kind: "launchd" | "systemd-service" | "systemd-timer"; id: string; priorSha256: string; newSha256: string;
   }[]
 };
-type LaunchEvidence = {
-  run: string;
-  action: string;
-  session: string;
-  argv: readonly string[];
-  cwd: string;
-  selection: Selection;
-  terminal: { prior: string; new: string };
-  bound: { pid: number; birth: string; boot: string }
-};
+type LaunchEvidence = import("./deploy-health").LaunchEvidence;
 export type SitePins = {
   preflight: PreflightInputs;
   stage: Stage;
@@ -173,6 +174,18 @@ export type SitePorts = {
   serviceInputs(run: FleetRun, action: Action, record: SiteRecord): Promise<unknown>;
 };
 export type SitePlan = { inputs: unknown; expected: ExpectedEffect | null };
+export type SiteAdapters = Omit<SitePorts, "workerFor" | "presenceBuild" | "sessionDigest" | "restartSelectionSha256" |
+  "adoptionSelectionDigest" | "parseLaunchEvidence" | "stageProofRef" | "pauseProof" | "parseReplacements" | "checkPeerBindings">;
+export function bindSitePorts(adapters: SiteAdapters): SitePorts {
+  return { ...adapters, workerFor, presenceBuild, sessionDigest, restartSelectionSha256, adoptionSelectionDigest,
+    parseLaunchEvidence, parseReplacements, checkPeerBindings, pauseProof,
+    async stageProofRef(run, q, stage) {
+      check(q.step === "stage" && q.role === "act" && stage.from.run === run.spec.run && stage.from.action === q.action &&
+        stage.from.slot === "act" && stage.artifact.name === "proof.json");
+      return structuredClone(stage);
+    },
+  };
+}
 
 const limit = 1048576;
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -282,7 +295,7 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
       act.peers = bindings.peers;
       act.mac = { policySha256: preflight.policySha256, configSha256: preflight.configSha256 };
     }
-    return { inputs: step === "install" ? { act, observe } : observe, expected };
+    return { inputs: step === "install" ? { version: 1, publication: act, verification: observe } : observe, expected };
   }
   if (step === "resume" || step === "health") {
     const generation = pins.servicesGeneration, jobs = installedJobs(run, record, ports, site, stage.node);
@@ -634,11 +647,43 @@ export function cleanupStage(site: Site, run: string): number {
   return removed;
 }
 
+export type ProductionProviderDependencies = {
+  install: import("./deploy-install").ProductionInstallDependencies;
+  pause(site: Site, q: Request): import("./deploy-preflight").PauseBindingDependencies;
+  restart: Omit<import("./deploy-supervisor").RestartPorts, "readInputs">;
+  health: import("./deploy-health").HealthDependencies;
+  resumeProvider: Provider;
+  finishProvider: Provider;
+  finalAdoption(site: Site, q: Request): Promise<Check>;
+  migrationCold?: Cold;
+};
+export function productionProviders(deps: ProductionProviderDependencies): ReadonlyMap<Phase, Provider> {
+  const verifier = createProductionInstalledVerifier(deps.install.verification).verifyProvider;
+  return providers({
+    preflightProvider, pauseProvider, stopProvider, withPauseInputs,
+    pauseBindings(site, q) {
+      let pause = q;
+      if (q.step !== "pause" || q.role !== "act") {
+        const inputs = readInputs(site, q, parsePauseInputs);
+        pause = parseRequest(privateBytes(artifactPath(site, q.run, inputs.pauseAction, "act", "request.json"), 65536));
+        check(pause.step === "pause" && pause.role === "act" && pause.run === q.run && pause.target === q.target &&
+          pause.specSha256 === q.specSha256 && pause.workerSha256 === q.workerSha256 && same(inputs, readInputs(site, pause, parsePauseInputs)));
+        if (q.step === "pause") check(encodeRequest({ ...pause, role: q.role, nonce: q.nonce }).equals(encodeRequest(q)));
+        else check(q.step === "stop");
+      }
+      const binding = createProductionPauseBindings(site, pause, deps.pause(site, q));
+      return { ...binding, verifyStage: (target: Site) => verifyPauseStage(target, pause) };
+    },
+    installProvider: createProductionInstallProvider(deps.install), verifyProvider: verifier,
+    restartProvider, restartPorts: { ...deps.restart, readInputs },
+    healthProvider: createProductionHealthProvider(deps.health), adoptionProvider, emptyRestart: adoptionProvider,
+    resumeProvider: deps.resumeProvider, finishProvider: deps.finishProvider, finalAdoption: deps.finalAdoption,
+    readInputs, parsePauseInputs, assertQuiet, parseRestartInputs, restartArtifacts, migrationCold: deps.migrationCold,
+  });
+}
+
 export type ReadInputs = <T>(site: Site, q: Request, parse: (value: unknown) => T) => T;
-type PublicationResult = { claim: Artifact; artifacts: readonly Artifact[] };
-type Publish<D> = (site: Site, q: Request, driver: D) => Promise<PublicationResult>;
-type Inspect<D> = (site: Site, q: Request, driver: D) => Promise<{ journal: Ref; observation: Ref }>;
-export type ProviderPorts<D, P, R> = {
+export type ProviderPorts<P, R> = {
   migrationCold?: Cold;
   withPauseInputs<T>(ports: P, work: () => Promise<T>): Promise<T>;
   pauseBindings(site: Site, q: Request): P;
@@ -647,13 +692,8 @@ export type ProviderPorts<D, P, R> = {
   preflightProvider: Provider;
   pauseProvider: Provider;
   stopProvider: Provider;
-  publishBoxArtifacts: Publish<D>;
-  publishMacArtifacts: Publish<D>;
-  observeBoxReplacements: Inspect<D>;
-  observeMacReplacements: Inspect<D>;
-  driver(site: Site, q: Request): D;
+  installProvider: Provider;
   verifyProvider: Provider;
-  observeInstalled: Provider["observe"];
   resumeProvider: Provider;
   healthProvider: Provider;
   emptyRestart: Provider;
@@ -667,52 +707,20 @@ export type ProviderPorts<D, P, R> = {
   restartArtifacts(site: Site, q: Request, saved: readonly Session[]): Artifact[];
 };
 /** Authenticate the entire document first. Project only the side requested by a bound provider. */
-export function providerInputs(read: ReadInputs, part: "act" | "observe" | "finish" | "adoption"): ReadInputs {
+export function providerInputs(read: ReadInputs, part: "finish" | "adoption"): ReadInputs {
   return (site, q, parse) => read(site, q, value => {
-    const install = part === "act" || part === "observe";
-    if (q.step !== (install ? "install" : "finish")) return parse(value);
-    check(value && typeof value === "object" && Object.keys(value).sort().join() === (install ? "act,observe" : "adoption,finish"));
+    if (q.step !== "finish") return parse(value);
+    check(value && typeof value === "object" && Object.keys(value).sort().join() === "adoption,finish");
     return parse((value as Record<string, unknown>)[part]);
   });
 }
 
-/** A publication records what changed. The act and observer must attest the same installed facts. */
-function installProvider<D, P, R>(ports: ProviderPorts<D, P, R>): Provider {
-  return {
-    async act(site, q) {
-      const publish = site.role === "hub" ? ports.publishMacArtifacts : ports.publishBoxArtifacts;
-      const { claim, artifacts } = await publish(site, q, ports.driver(site, q));
-      check((claim.name === "claim.json" || claim.name === "publication.json") &&
-        artifacts.filter(a => a.name === claim.name).length === 1 && artifacts.some(a => same(a, claim)));
-      const source = artifactPath(site, q.run, q.action, "act", claim.name), name = "publication.json";
-      const destination = artifactPath(site, q.run, q.action, "act", name);
-      const data = privateBytes(source, limit);
-      check(data.length === claim.bytes && hash(data) === claim.sha256);
-      // An older publisher used the installed verifier's filename. Keep both proofs.
-      if (source !== destination) {
-        check(!lstatSync(destination, { throwIfNoEntry: false }));
-        renameSync(source, destination);
-        syncDirectory(join(site.runDir, q.run, q.action, "act"));
-        check(privateBytes(destination, limit).equals(data));
-      }
-      const installed = await ports.verifyProvider.act(site, q);
-      return { ...installed, artifacts: artifacts.map(a => a.name === claim.name ? { ...claim, name } : a) };
-    },
-    async observe(site, q, nonce) {
-      const inspect = site.role === "hub" ? ports.observeMacReplacements : ports.observeBoxReplacements;
-      const { observation } = await inspect(site, q, ports.driver(site, q));
-      const result = await ports.observeInstalled(site, q, nonce);
-      return { ...result, artifacts: [observation.artifact] };
-    },
-  };
-}
-
 /** Construct this registry in each authenticated job, with site-specific bindings. */
-export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<Phase, Provider> {
-  for (const method of [ports.parsePauseInputs, ports.assertQuiet, ports.withPauseInputs, ports.pauseBindings, ports.restartProvider, ports.publishBoxArtifacts, ports.publishMacArtifacts, ports.observeBoxReplacements, ports.observeMacReplacements,
-  ports.driver, ports.observeInstalled, ports.finalAdoption, ports.readInputs, ports.parseRestartInputs, ports.restartArtifacts]) check(typeof method === "function");
+export function providers<P, R>(ports: ProviderPorts<P, R>): ReadonlyMap<Phase, Provider> {
+  for (const method of [ports.parsePauseInputs, ports.assertQuiet, ports.withPauseInputs, ports.pauseBindings, ports.restartProvider,
+  ports.finalAdoption, ports.readInputs, ports.parseRestartInputs, ports.restartArtifacts]) check(typeof method === "function");
   const launcher = ports.restartProvider(ports.restartPorts);
-  for (const provider of [ports.preflightProvider, ports.pauseProvider, ports.stopProvider, ports.verifyProvider, ports.resumeProvider,
+  for (const provider of [ports.preflightProvider, ports.pauseProvider, ports.stopProvider, ports.installProvider, ports.verifyProvider, ports.resumeProvider,
   ports.healthProvider, launcher, ports.emptyRestart, ports.adoptionProvider, ports.finishProvider]) {
     check(typeof provider?.act === "function" && typeof provider.observe === "function");
   }
@@ -721,7 +729,7 @@ export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<P
       const claim = await provider.act(site, q);
       if (q.step === "pause") {
         const name = "journal.json", data = privateBytes(artifactPath(site, q.run, q.action, "act", name), limit);
-        return { ...claim, artifacts: [{ name, bytes: data.length, sha256: hash(data) }] };
+        return { ...claim, artifacts: [...(claim.artifacts ?? []), { name, bytes: data.length, sha256: hash(data) }] };
       }
       // Stop can produce intermediate samples. Return one explicit post-stop census.
       const { roster, writers, external } = ports.readInputs(site, q, ports.parsePauseInputs);
@@ -737,11 +745,11 @@ export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<P
         requireMigrationQuiet(census);
         requireMigrationRestarters(restarters);
         check(census.homes.length === saved.sessions.length && saved.sessions.every(s => census.homes.some(h => same(h, { ...s.home, owner: null }))));
-        return { ...claim, artifacts: [census.writers] };
+        return { ...claim, artifacts: [...(claim.artifacts ?? []), census.writers] };
       }
       const quiet = await ports.assertQuiet(site, saved, { external: external.from, writers: writers.from }, at, "compatible");
       check(quiet.strictness === "compatible");
-      return { ...claim, artifacts: [quiet.writers] };
+      return { ...claim, artifacts: [...(claim.artifacts ?? []), quiet.writers] };
     }),
     observe: (site, q, nonce) => ports.withPauseInputs(ports.pauseBindings(site, q), () => provider.observe(site, q, nonce)),
   });
@@ -751,8 +759,8 @@ export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<P
       const { sessions } = ports.readInputs(site, q, ports.parseRestartInputs);
       const claim = await launcher.act(site, q);
       const artifacts = ports.restartArtifacts(site, q, sessions);
-      check(artifacts.length === 2);
-      return { ...claim, artifacts };
+      check(artifacts.length === 2 && same(claim.artifacts, artifacts));
+      return claim;
     },
     observe: (site, q, nonce) => (q.session ? launcher : ports.emptyRestart).observe(site, q, nonce),
   };
@@ -765,7 +773,7 @@ export function providers<D, P, R>(ports: ProviderPorts<D, P, R>): ReadonlyMap<P
   };
   return new Map<Phase, Provider>([
     ["preflight", ports.preflightProvider], ["stage", ports.preflightProvider], ["pause", fenced(ports.pauseProvider)], ["stop", fenced(ports.stopProvider)],
-    ["install", installProvider(ports)], ["verify", ports.verifyProvider], ["resume", ports.resumeProvider], ["health", ports.healthProvider],
+    ["install", ports.installProvider], ["verify", ports.verifyProvider], ["resume", ports.resumeProvider], ["health", ports.healthProvider],
     ["restart", restart], ["adoption", ports.adoptionProvider], ["finish", finish],
   ]);
 }

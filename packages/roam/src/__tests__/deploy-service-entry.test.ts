@@ -55,13 +55,14 @@ it("parks when the restricted manager observation is unavailable",async()=>{
   expect(outcome).toBe("parked"); expect(starts).toBe(0);
 });
 
-it("keeps a permitted supervisor parked until its ordinary scans are fenced",async()=>{
+it.each(["matching","wrong-pid","wrong-digest","missing-permit"] as const)("admits only a %s manager-owned supervisor",async condition=>{
   const root=fixture(); await setAdmission(root,run,"closed"); await setAdmission(root,run,"services");
   const supervisor:Job={...job,mode:"supervisor-v0",label:"spider-roam-supervisor-v0.service"};
-  await grantService(root,{run,generation:readPauseGeneration(root)!,mode:supervisor.mode,label:supervisor.label,definitionSha256:sha});
+  if(condition!=="missing-permit") await grantService(root,{run,generation:readPauseGeneration(root)!,mode:supervisor.mode,label:supervisor.label,definitionSha256:condition==="wrong-digest"?"b".repeat(64):sha});
   let starts=0;
-  const service=await startServiceOrPark(root,"supervisor",async()=>{starts++;return {async stop(){}};},{observeJobs:async()=>[supervisor]});
-  onTestFinished(()=>service.stop()); expect(starts).toBe(0);
+  const observed=condition==="wrong-pid"?{...supervisor,pid:process.pid+1}:supervisor;
+  const service=await startServiceOrPark(root,"supervisor",async()=>{starts++;return {async stop(){}};},{observeJobs:async()=>[observed]});
+  onTestFinished(()=>service.stop()); expect(starts).toBe(condition==="matching"?1:0);
 });
 
 it("identifies a permitted legacy hub from its manager-owned process",async()=>{

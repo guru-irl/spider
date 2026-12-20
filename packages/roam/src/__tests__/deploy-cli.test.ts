@@ -10,7 +10,10 @@ import { openRun, workerPins, type FleetSpec } from "../fleet-record";
 import { fixtureBuild } from "./deploy-fakes";
 import { canonicalJson } from "../deploy-wire";
 
-vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
+vi.mock("@spider/herdr/sessions/id-lock", async importOriginal => ({
+  ...await importOriginal<typeof import("@spider/herdr/sessions/id-lock")>(),
+  localBootId: async () => "00000000-0000-4000-8000-000000000009",
+}));
 
 const run = "00000000-0000-4000-8000-000000000003";
 const hub = "00000000-0000-4000-8000-000000000001";
@@ -72,6 +75,18 @@ test("malformed internal jobs are rejected before roaming configuration is opene
   expect(err).toEqual([]);
 });
 
+test("a trial refuses before approval consumption without a migration provider", async ({onTestFinished}) => {
+  const root=mkdtempSync(join(tmpdir(),"deploy-no-migration-"));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const err:string[]=[];let reads=0;
+  const args=["--release",join(root,"release.tgz"),"--migration","ledger-v15","--trial","--scope-sha256","1".repeat(64),
+    "--context-sha256","2".repeat(64),"--environment","isolated","--window-start","0","--window-end",String(Number.MAX_SAFE_INTEGER)];
+  const ports={driverAvailable:()=>true,migrationAvailable:()=>false,async enrollment(){reads++;throw Error("unavailable");}};
+  expect(await runDeploy(root,args,{out:()=>{},err:s=>err.push(s)},ports)).toBe(1);
+  expect(reads).toBe(0);
+  expect(err.join("")).toBe("Migration provider unavailable.\n");
+});
+
 test("a trial start consumes its approved attempt and rejects changed or repeated inputs", async ({ onTestFinished }) => {
   const root = mkdtempSync(join(tmpdir(), "deploy-start-cli-"));
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
@@ -117,7 +132,7 @@ test("a migration window that closes during caching cannot launch", async ({onTe
   await saveDeployApproval(root,{archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:hub,cohort,operation:"trial",migration},()=>"00000000-0000-4000-8000-000000000005");
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:sha,readyAt:1,schema:14};
   let starts=0;
-  const ports={driverAvailable:()=>true,readRelease:async()=>release,enrollment:async()=>({hub,peers,cohort}),
+  const ports={driverAvailable:()=>true,migrationAvailable:()=>true,readRelease:async()=>release,enrollment:async()=>({hub,peers,cohort}),
     cacheInputs:async()=>{clock.mockReturnValue(200);return join(root,"cached.tgz");},
     launchDeploy:async()=>{starts++;return {run,cli:"resume"};}};
   const args=["--release",join(root,"release.tgz"),"--migration","ledger-v15","--trial","--scope-sha256",migration.scopeSha256,
@@ -176,6 +191,26 @@ test("status reports a reserved run without creating a fleet record", async ({ o
   rmSync(dir,{recursive:true});out.length=0;
   expect(await runDeploy(root,["--status",run],io)).toBe(1);
   expect(JSON.parse(out.join(""))).toMatchObject({outcome:"blocked",reason:"unavailable"});
+});
+
+test("preflight accepts the exact approved peer machine set", async ({onTestFinished}) => {
+  const root=mkdtempSync(join(tmpdir(),"deploy-peers-"));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const dir=join(root,"roam/deploy/runs",run);mkdirSync(dir,{recursive:true,mode:0o700});
+  const peer="00000000-0000-4000-8000-000000000008", readyAt=Date.now()-1;
+  const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:sha,readyAt,schema:14};
+  const approval={version:1,attempt:"00000000-0000-4000-8000-000000000005",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[{uuid:peer,core:"core"}],controller:hub};
+  const input={release,approval},route={socket:join(root,"core.sock"),coreId:"core"};
+  const inputSha256=createHash("sha256").update(canonicalJson({input,route})).digest("hex");
+  writeFileSync(join(root,"roam/deploy/active.json"),canonicalJson({version:1,run,inputSha256,input,route,phase:"reserved",startedAt:readyAt}),{mode:0o600});
+  const spec:FleetSpec={version:2,run,hub,archiveSha256:sha,releaseSha256:sha,schema:14,build:fixtureBuild,readyAt,runtime:"node",
+    ...workerPins(run,{[hub]:sha,[peer]:sha}),machines:[hub,peer],homes:[],rosterSha256:sha,scopeSha256:sha,authoritySha256:sha,settings:{[hub]:sha,[peer]:sha},drainBudgetMs:120000};
+  const pass={ok:true as const};
+  const ports={prepare:async()=>({spec,preconditions:async()=>({census:{homes:[]},reservation:pass,authority:pass,
+    compatibility:{ok:false as const,reason:"node-unavailable"},sites:new Map([hub,peer].map(id=>[id,{at:Date.now(),inhibition:pass,routerHandoff:pass,reloadDrain:pass}]))}),
+    target:async()=>{throw Error("no job should start");},upload:async()=>{throw Error("no upload");}})};
+  await expect(drive(dir,ports)).resolves.toBeUndefined();
+  expect((await openRun(dir)).spec.machines).toEqual([hub,peer]);
 });
 
 test("the preflight driver records an in-flight job without reaching pause", async ({ onTestFinished }) => {

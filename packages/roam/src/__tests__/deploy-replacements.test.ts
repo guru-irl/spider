@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
-import { canonicalJson } from "../deploy-wire";
+import { deployFakes } from "./deploy-fakes";
+import { writeJobReplacements } from "../deploy-box";
+import { canonicalJson, type Job, type Request } from "../deploy-wire";
 import { parseReplacements } from "../deploy-replacements";
 
 const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", action = "b".repeat(64), oldSha = "c".repeat(64), newSha = "d".repeat(64);
@@ -22,6 +25,23 @@ it.each([
   ["missing row key", {kind:row.kind,id:row.id,priorSha256:oldSha}],
 ])("rejects %s",(_name, invalid)=>{
   expect(()=>parseReplacements(bytes({...document,replacements:[invalid]}),run,action)).toThrow();
+});
+
+it("accepts actual A15 replacement and empty artifacts",async()=>{
+  const site={...deployFakes().site,role:"box" as const};
+  const q:Request={version:1,run,target:site.machine,action,parent:run,ordinal:0,revision:1,intentAt:1,step:"install",verb:"install",role:"act",
+    nonce:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab",specSha256:oldSha,workerSha256:newSha,inputsSha256:null,input:{name:"spec.json",bytes:1,sha256:oldSha}};
+  const before:Job={mode:"supervisor-v0",label:row.id,definitionSha256:oldSha,node:"/node",path:"/old",active:false,pid:null,birth:null};
+  const after={...before,definitionSha256:newSha,path:"/new"};
+  let captured=Buffer.alloc(0);
+  const save=async (_request:Request,name:string,data:Buffer)=>{
+    captured=Buffer.from(data);
+    return {artifact:{name,bytes:data.length,sha256:createHash("sha256").update(data).digest("hex")},from:{run,action,slot:"act" as const}};
+  };
+  await writeJobReplacements(site,q,[before],[after],async()=>newSha,save);
+  expect(parseReplacements(captured,run,action)).toEqual(document);
+  await writeJobReplacements(site,q,[],[],async()=>{throw Error("unexpected");},save);
+  expect(parseReplacements(captured,run,action).replacements).toEqual([]);
 });
 
 it("rejects duplicate entries and unrelated run, action, or fields",()=>{

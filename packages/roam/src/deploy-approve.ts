@@ -2,16 +2,16 @@ import { openProjectReadOnly, type Db } from "@spider/db-core";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { dirname } from "node:path";
-import { resolveDecisionProject } from "../../host/src/decisions/session";
+import { resolveDecisionProject } from "../../host/src/decisions/project";
 import type { EnrolledScope } from "./deploy-cli";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
-import { inspectArchive, readBounded } from "../../../scripts/release/deploy-manifest.mjs";
+import { inspectArchive, readBounded, validateManifestEntries, manifestInventorySha256 } from "../../../scripts/release/deploy-manifest.mjs";
 import { readPlatforms } from "./deploy-stage";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
-import { readApproval, type Approval, type Release } from "./deploy-release";
+import { parseReleaseManifest, readApproval, type Approval, type Release } from "./deploy-release";
 import { readRoute } from "./deploy-owner";
 import { openRun } from "./fleet-record";
 import { canonicalJson, strictFleetJson, type IO } from "./deploy-wire";
@@ -22,6 +22,34 @@ export type MigrationApproval = {scopeSha256:string;contextSha256:string;environ
   window:{start:number;end:number};mode:"trial"|"apply"};
 export type DecisionScope = {archivePrefix:string;releaseSha256:string;operation:DeployOperation;cohort:readonly string[];migration?:MigrationApproval};
 export type DecisionUse = {session:string;number:number;revision:number;answerSeq:number};
+export type MigrationApprovalBinding = {approval:Approval;release:string;operation:"trial"|"migration";scope:string;context:string;
+  environment:"isolated"|"live";window:{start:number;end:number};mode:"trial"|"apply";used:boolean};
+export async function withMigrationApproval<T>(root:string,approval:Approval,work:(binding:MigrationApprovalBinding)=>Promise<T>):Promise<T> {
+  const base = join(root,"roam","deploy");
+  if (!isMachineId(approval.attempt)) throw Error("approval-invalid");
+  return withProcessLock(base,"approval",async () => {
+    const saved = await readApproval(root,approval.archiveSha256);
+    if (canonicalJson(saved) !== canonicalJson(approval)) throw Error("approval-changed");
+    const file = join(base,"approval-bindings",`${approval.attempt}.json`), bytes = privateBytes(file,1048576);
+    const binding = strictFleetJson(bytes) as {version:unknown;approval:unknown;releaseSha256:unknown;operation:unknown;cohort:unknown;migration:unknown;decision:unknown};
+    if (!binding || Object.keys(binding).sort().join() !== "approval,cohort,decision,migration,operation,releaseSha256,version" || binding.version !== 1 ||
+        !bytes.equals(Buffer.from(canonicalJson(binding))) || canonicalJson(binding.approval) !== canonicalJson(approval) ||
+        typeof binding.releaseSha256 !== "string" || !/^[a-f0-9]{64}$/.test(binding.releaseSha256) ||
+        (binding.operation !== "trial" && binding.operation !== "migration") || !Array.isArray(binding.cohort)) throw Error("approval-scope-mismatch");
+    const migration = migrationScope(binding.operation,binding.migration as MigrationApproval);
+    if (!migration) throw Error("approval-scope-mismatch");
+    decisionApprovalText({archivePrefix:approval.archiveSha256.slice(0,12),releaseSha256:binding.releaseSha256,
+      operation:binding.operation,cohort:binding.cohort as string[],migration});
+    const marker = join(base,"approval-attempts",`${approval.attempt}.json`), exists = !!lstatSync(marker,{throwIfNoEntry:false});
+    const used = exists ? privateBytes(marker,4096) : null;
+    if (used && !used.equals(Buffer.from(canonicalJson({version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256})))) throw Error("approval-invalid");
+    const result = await work({approval:structuredClone(approval),release:binding.releaseSha256,operation:binding.operation,
+      scope:migration.scopeSha256,context:migration.contextSha256,environment:migration.environment,window:structuredClone(migration.window),mode:migration.mode,used:exists});
+    if (!privateBytes(file,bytes.length).equals(bytes) || (!!lstatSync(marker,{throwIfNoEntry:false})) !== exists ||
+        used && !privateBytes(marker,used.length).equals(used)) throw Error("approval-changed");
+    return result;
+  });
+}
 
 function migrationScope(operation:DeployOperation,value:MigrationApproval|undefined):MigrationApproval|null {
   if (operation === "compatible") {if (value !== undefined) throw Error("migration-scope-invalid");return null;}
@@ -173,23 +201,22 @@ export async function useDeployApproval<T>(root:string,approval:Approval,release
 export type ReleaseCandidate = {release:Release;manifestSha256:string;platformsSha256:string};
 export async function readReleaseCandidate(tgz:string,root:string,reader:typeof readPlatforms = readPlatforms):Promise<ReleaseCandidate> {
   const sha = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
-  const manifestBytes = readBounded(`${tgz}.deploy.json`,1048576), platformBytes = readBounded(`${tgz}.deploy.platforms.json`,1048576);
+  const manifestBytes = readBounded(`${tgz}.deploy.json`,4*1048576), platformBytes = readBounded(`${tgz}.deploy.platforms.json`,4*1048576);
+  const release = parseReleaseManifest(manifestBytes);
   const manifest = strictFleetJson(manifestBytes) as Record<string,unknown>;
-  if (!manifest || Object.keys(manifest).sort().join() !== "archiveSha256,build,lockSha256,pi,readyAt,releaseSha256,schema,version" ||
-      manifest.version !== 1 || typeof manifest.archiveSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifest.archiveSha256) ||
-      !Number.isSafeInteger(manifest.readyAt) || (manifest.readyAt as number) < 0 || !Number.isSafeInteger(manifest.schema) || (manifest.schema as number) < 0) throw Error("manifest-invalid");
   const archive = readBounded(tgz,256*1024*1024), parsed = inspectArchive(archive);
+  validateManifestEntries(parsed.files, manifest.entries);
   for (const key of ["archiveSha256","releaseSha256","build","pi","lockSha256"] as const)
     if (manifest[key] !== parsed[key]) throw Error("manifest-mismatch");
   const first = strictFleetJson(readBounded(join(root,"roam","deploy","releases",`${parsed.archiveSha256}.json`),4096)) as Record<string,unknown>;
-  if (!first || Object.keys(first).sort().join() !== "archiveSha256,readyAt,version" || first.version !== 1 ||
-      first.archiveSha256 !== parsed.archiveSha256 || first.readyAt !== manifest.readyAt) throw Error("readiness-conflict");
+  if (!first || Object.keys(first).sort().join() !== "archiveSha256,entriesSha256,readyAt,version" || first.version !== 1 ||
+      first.archiveSha256 !== parsed.archiveSha256 || first.readyAt !== manifest.readyAt ||
+      first.entriesSha256 !== manifestInventorySha256(manifest.entries)) throw Error("readiness-conflict");
   const index = await reader(tgz), manifestSha256 = sha(manifestBytes), platformsSha256 = sha(platformBytes);
   if (index.archiveSha256 !== parsed.archiveSha256 || index.manifestSha256 !== manifestSha256 || index.lockSha256 !== parsed.lockSha256 ||
-      !readBounded(`${tgz}.deploy.platforms.json`,1048576).equals(platformBytes) ||
-      !readBounded(`${tgz}.deploy.json`,1048576).equals(manifestBytes) || !readBounded(tgz,256*1024*1024).equals(archive)) throw Error("platforms-mismatch");
-  return {release:{archiveSha256:parsed.archiveSha256,releaseSha256:parsed.releaseSha256,build:parsed.build,pi:parsed.pi,
-    lockSha256:parsed.lockSha256,readyAt:manifest.readyAt as number,schema:manifest.schema as number},manifestSha256,platformsSha256};
+      !readBounded(`${tgz}.deploy.platforms.json`,4*1048576).equals(platformBytes) ||
+      !readBounded(`${tgz}.deploy.json`,4*1048576).equals(manifestBytes) || !readBounded(tgz,256*1024*1024).equals(archive)) throw Error("platforms-mismatch");
+  return {release,manifestSha256,platformsSha256};
 }
 export type ApprovalPorts = {
   candidate?:(tgz:string,root:string)=>Promise<ReleaseCandidate>;
@@ -301,8 +328,8 @@ export async function cacheDeployInputs(tgz:string,root:string,approval:Approval
     if (!readBounded(file,bytes.length).equals(bytes)) throw Error("release-conflict");
   }
   save(target,readBounded(tgz,256*1024*1024));
-  save(`${target}.deploy.json`,readBounded(`${tgz}.deploy.json`,1048576));
-  save(`${target}.deploy.platforms.json`,readBounded(`${tgz}.deploy.platforms.json`,1048576));
+  save(`${target}.deploy.json`,readBounded(`${tgz}.deploy.json`,4*1048576));
+  save(`${target}.deploy.platforms.json`,readBounded(`${tgz}.deploy.platforms.json`,4*1048576));
   const seen = new Set<string>();
   for (const platform of index.platforms) {
     const id = `${platform.os}-${platform.arch}-${platform.abi}`;

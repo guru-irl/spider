@@ -22,7 +22,7 @@ export type Cut = {
   old: Readonly<Record<MachineId, Digest>>; helper: Digest; policy: Digest;
   window: { start: number; end: number }; environment: "isolated" | "live";
 };
-const trialVerbs = ["db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
+const trialVerbs = ["db:settle", "db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
 export type DbVerb = typeof trialVerbs[number] | "db:distribute" | "db:repeat" | "db:preflight" |
   "db:apply" | "db:export" | "db:proof" | "db:committed";
 export type Extra = "prepare" | "seal" | "convert" | "ready";
@@ -32,7 +32,7 @@ export type Driver = {
   cold(target: MachineId): Promise<{ census: CensusResult; restarters: RestarterCheck }>;
   hubAct(verb: "pin:backup-a" | "pin:backup-b", input: Artifact): Promise<Artifact>;
   observe(target: MachineId, ref: Artifact): Promise<Artifact>;
-  effect(target: MachineId, verb: DbVerb, input: Artifact, ordinal: number): Promise<Artifact>;
+  effect(target: MachineId, verb: DbVerb, input: Artifact): Promise<Artifact>;
   read(target: MachineId, ref: Artifact): Promise<Buffer>;
   transfer(from: MachineId, to: MachineId, ref: Artifact): Promise<Artifact>;
   check(): Promise<void>;
@@ -53,10 +53,11 @@ export type MigrationProgress = {
   cut: Cut; plan: MigrationPin | null; converted: boolean; ready: boolean; restored: boolean; complete: boolean;
 };
 type Boundary = Exclude<Extra, "seal"> | "restore";
-type Child = {
+type ChildIntent = {
   parent: Digest; step: "prepare" | "convert"; target: MachineId; verb: DbVerb | "pin:backup-a" | "pin:backup-b";
-  inputsSha256: Digest | null; input: MigrationPin; ordinal: number;
+  inputsSha256: Digest | null; input: MigrationPin;
 };
+type Child = ChildIntent & { ordinal: number };
 export type MigrationJournal = {
   fleet: Pick<AdvancePorts, "openRun" | "transition" | "nextActions">;
   progress(run: FleetRun): MigrationProgress;
@@ -76,8 +77,9 @@ export type MigrationJournal = {
   pending(parent: Digest, target: MachineId): { verb: DbVerb; pin: MigrationPin } | null;
   cold(parent: Digest, site: SitePipeline, nonce: string): ReturnType<Driver["cold"]>;
   observe(parent: Digest, source: MigrationPin, nonce: string, site: SitePipeline): Promise<MigrationPin>;
-  // A first apply grant and its latch are one revision. Reopens are never fresh.
-  intent(child: Child): Promise<{ action: Digest; fresh: boolean }>;
+  // Allocate a stable ordinal unique per parent and target in the same revision
+  // as the intent and first-apply latch. Reopens return the original ordinal.
+  intent(child: ChildIntent): Promise<{ action: Digest; fresh: boolean; ordinal: number }>;
   dispatch(child: Child, action: Digest, site: SitePipeline): Promise<void>;
   settle(child: Child, action: Digest, route: DeployRoute | null, ctx: SettleContext): Promise<MigrationPin>;
 };
@@ -198,12 +200,11 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
     const provider = migration.providers.get(verb);
     authorized(typeof provider?.act === "function" && typeof provider.observe === "function");
   }
-  async function effect(target: MachineId, verb: Child["verb"], artifact: Artifact, ordinal: number) {
+  async function effect(target: MachineId, verb: Child["verb"], artifact: Artifact) {
     authorized(phase === "prepare" || phase === "convert");
     if (verb === "pin:backup-a" || verb === "pin:backup-b") authorized(target === hub && phase === "prepare");
     else permit(verb);
     const pipeline = site(target);
-    verified(Number.isSafeInteger(ordinal) && ordinal >= 0);
     await check();
     const input = locate(target, artifact), pending = journal.pending(parent, target);
     if (pending) {
@@ -212,9 +213,10 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
     }
     if (input.ref.from.slot === "inputs") verified(pending && canonicalJson(input) === canonicalJson(pending.pin));
     if (["db:export", "db:proof", "db:committed"].includes(verb)) authorized(await journal.firstApply(run));
-    const child: Child = { parent, step: phase, target, verb, input, ordinal, inputsSha256: pending?.pin.ref.artifact.sha256 ?? null };
-    const { action, fresh } = await journal.intent(child);
-    verified(/^[a-f0-9]{64}$/.test(action) && (!pending || journal.pending(parent, target) === null));
+    const intent: ChildIntent = { parent, step: phase, target, verb, input, inputsSha256: pending?.pin.ref.artifact.sha256 ?? null };
+    const { action, fresh, ordinal } = await journal.intent(intent);
+    verified(/^[a-f0-9]{64}$/.test(action) && Number.isSafeInteger(ordinal) && ordinal >= 0 && (!pending || journal.pending(parent, target) === null));
+    const child: Child = { ...intent, ordinal };
     if (fresh) {
       await check();
       if (verb === "db:apply") authorized(await journal.firstApply(run));
@@ -258,7 +260,7 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
     },
     hubAct(verb, input) {
       authorized(verb === "pin:backup-a" || verb === "pin:backup-b");
-      return effect(hub, verb, input, 0);
+      return effect(hub, verb, input);
     },
     async observe(target, ref) {
       await check();
@@ -319,6 +321,9 @@ async function boundary(run: FleetRun, ports: DriverPorts & MigrationBinding, ph
 async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBinding): Promise<Phase | "again" | "trial-complete" | null> {
   const { cut, migration, journal } = ports;
   authorized(cut.id === "ledger-v15" && cut.id === migration.id && (cut.mode === "trial" || cut.mode === "apply"));
+  verified([cut.approval, cut.scope, cut.release, cut.helper, cut.policy].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
+    cut.release === run.spec.releaseSha256 && (cut.environment === "isolated" || cut.environment === "live") &&
+    !!cut.window && Number.isSafeInteger(cut.window.start) && Number.isSafeInteger(cut.window.end) && cut.window.start >= 0 && cut.window.start < cut.window.end);
   const state = journal.progress(run), machines = new Set(run.spec.machines);
   verified(canonicalJson(state.cut) === canonicalJson(cut) && run.spec.machines.length === 8 && machines.size === 8 && run.targets.length === 8 &&
     new Set(run.targets.map(t => t.target)).size === 8 && run.targets.every(t => machines.has(t.target) && !t.abort) &&

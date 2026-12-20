@@ -5,18 +5,21 @@ import nodeFs, { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
-import { deployFakes } from "./deploy-fakes";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import type { Cut, DbVerb, Migration, MigrationJournal, MigrationPin, MigrationProgress } from "../deploy-driver";
 import { drive, type DriverPorts, type SitePipeline } from "../deploy-driver";
 import { actionId, artifactPath, canonicalJson, deployPhases, encodeReceipt, parseReceipt, type JobState, type Request, type WireReceipt, type Phase } from "../deploy-wire";
-import { openRun, type FleetEvent, type FleetRun, type FleetSpec, type Home, type TargetState } from "../fleet-record";
+import { openRun, workerPins, presenceBuild, type FleetEvent, type FleetRun, type FleetSpec, type Home, type TargetState } from "../fleet-record";
 import { privateBytes } from "../fleet-observe";
 import { writePrivateJson } from "@spider/herdr/sessions/registry";
 import { pinExpected } from "../fleet-evidence";
 import { advance } from "../fleet-step";
 import type { LocalJobs } from "../deploy-action";
 
-vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "boot-1" }));
+vi.mock("@spider/herdr/sessions/id-lock", async importOriginal => ({
+  ...await importOriginal<typeof import("@spider/herdr/sessions/id-lock")>(),
+  localBootId: async () => "boot-1",
+}));
 const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 const d = sha("release"), ok = { ok: true } as const;
 function put(file: string, bytes: Buffer) {
@@ -59,8 +62,8 @@ async function fleet(count = 1, durable = false) {
   const id = randomUUID(), machines: FleetSpec["machines"] = Array.from({ length: count }, () => randomUUID()), hub = machines[0];
   const homes: Home[] = [hub, ...machines].map((machine, i) => ({ machine, sessionId: randomUUID(), epoch: 1, role: i ? "ordinary" : "controller", build: "old", owner: { pid: i + 1, birth: "old" } }));
   const spec: FleetSpec = {
-    version: 2, run: id, hub, archiveSha256: d, runtimeSha256: d, rosterSha256: d, drainBudgetMs: 120000,
-    readyAt: Date.now() - 700000, releaseSha256: d, schema: 1, runtime: "node", build: "new", machines, homes, scopeSha256: d, authoritySha256: d, settings: Object.fromEntries(machines.map(m => [m, d]))
+    version: 2, run: id, hub, archiveSha256: d, ...workerPins(id, Object.fromEntries(machines.map(m => [m, d]))), rosterSha256: d, drainBudgetMs: 120000,
+    readyAt: Date.now() - 700000, releaseSha256: d, schema: 1, runtime: "node", build: fixtureBuild, machines, homes, scopeSha256: d, authoritySha256: d, settings: Object.fromEntries(machines.map(m => [m, d]))
   };
   const directory = join(root, id);
   mkdirSync(directory, { mode: 0o700 });
@@ -86,7 +89,7 @@ async function fleet(count = 1, durable = false) {
           for (const h of census.filter(h => h.machine === machine)) {
             if (q.step === "stop") h.owner = null;
             if (q.step === "restart" && q.session === h.sessionId) {
-              h.build = "new";
+              h.build = presenceBuild(fixtureBuild);
               h.owner = { pid: homes.find(x => x.sessionId === h.sessionId)!.owner!.pid, birth: "new" };
             }
           }
@@ -100,12 +103,18 @@ async function fleet(count = 1, durable = false) {
         const claim = Buffer.from(canonicalJson({ ...facts, specSha256: q.specSha256 }) + "\n");
         const data = q.role === "act" ? claim : Buffer.from(canonicalJson({ request: q, boot: fake.clock.boot, facts: { ...facts, censusAgeMs: 0 } }));
         const name = q.role === "act" ? "claim.json" : "observation.json";
-        if (local) put(artifactPath(site, id, q.action, key, name), data);
-        bytes.set(q.action + key, data);
+        const extraNames = q.step === "adoption" ? ["adoption-census.json"] : q.role !== "act" ? [] :
+          q.step === "stage" ? ["prior-tree.json"] : q.step === "install" ? ["publication.json", "replacement.json", "replacements.json"] :
+          q.step === "restart" && q.session !== undefined ? ["launch-0.json", "terminals.json"] : [];
+        const files = [[name, data] as const, ...extraNames.map(extra => [extra, Buffer.from(extra)] as const)];
+        for (const [file, contents] of files) {
+          if (local) put(artifactPath(site, id, q.action, key, file), contents);
+          bytes.set(q.action + key + file, contents);
+        }
         const fail = machine === faults.fail && q.step === faults.step;
         const receipt = parseReceipt(encodeReceipt({
           version: 1, run: id, machine, action: q.action, role: q.role, nonce: q.nonce, boot: fake.clock.boot,
-          workerSha256: d, ...(fail ? { outcome: "failed" as const } : { outcome: "success" as const, effectSha256: sha(claim) }), artifacts: [{ name, bytes: data.length, sha256: sha(data) }]
+          workerSha256: d, ...(fail ? { outcome: "failed" as const } : { outcome: "success" as const, effectSha256: sha(claim) }), artifacts: files.map(([name, value]) => ({ name, bytes: value.length, sha256: sha(value) }))
         }));
         receipts.set(q.action + key, receipt);
         return { state: "unknown", reason: "pending" };
@@ -119,10 +128,10 @@ async function fleet(count = 1, durable = false) {
       ctx: {
         site, local: local ? jobs : null, verify: async () => ok, stage: {
           archiveSha256: d, workerSha256: d, node: { path: "/node", sha256: d },
-          manifest: { artifact: { name: "tree.json", sha256: d, bytes: 1 }, from: { run: id, action: d, slot: "in" } }
+          manifest: { artifact: { name: "tree.json", sha256: d, bytes: 1 }, from: spec.bootstrap[machine] }
         }
       },
-      route: local ? null : { ...fake.route, ...jobs, async transfer(_, __, action, slot, ___, file) { put(file, bytes.get(action + slot)!); } },
+      route: local ? null : { ...fake.route, ...jobs, async transfer(_, __, action, slot, artifact, file) { put(file, bytes.get(action + slot + artifact.name)!); } },
       async inputsSha256() { return null; }, async upload(run, q) { pinExpected(run.directory, q, { generation: 2, jobs: [], selectionSha256: d, filesSha256: d, shimSha256: d, launchSha256: d, pointerSha256: d }); },
       async capture(_, q, event) {
         if (faults.crash && event.kind === "success" && !interrupted.has(q.action)) {
@@ -168,7 +177,7 @@ async function checkpoint(f: Awaited<ReturnType<typeof fleet>>, step: Phase | "h
       if (phase === "stop") for (const row of census) if (row.machine === target) row.owner = null;
       if (phase === "restart") {
         home.owner = { pid: f.homes.find(h => h.sessionId === home.sessionId)!.owner!.pid, birth: "new" };
-        home.build = "new";
+        home.build = presenceBuild(fixtureBuild);
       }
     }
   }
@@ -376,6 +385,7 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
     machine, ref: { artifact, from: { run: f.initial.spec.run, action, slot } }
   });
   const pins = [pin(hub, sha("source"))], children = new Map<string, MigrationPin>();
+  const ordinals = new Map<string, number>(), nextOrdinal = new Map<string, number>();
   const progress: MigrationProgress = { cut: structuredClone(cut), plan: null, converted: false, ready: false, restored: false, complete: false };
   const run: FleetRun = structuredClone(f.initial);
   const save = () => { run.revision++; run.next = run.targets.map(t => t.next); return structuredClone(run); };
@@ -475,11 +485,18 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
       proof.ref.artifact = { ...artifact, name: "proof.json", sha256: sha(nonce) };
       pins.push(proof); hit("observe"); return proof;
     },
-    async intent(child) {
-      pending.delete(child.target);
-      const action = sha(canonicalJson(child));
+    async intent(intent) {
+      pending.delete(intent.target);
+      const key = canonicalJson(intent), scope = `${intent.parent}:${intent.target}`;
+      let ordinal = ordinals.get(key);
+      if (ordinal === undefined) {
+        ordinal = nextOrdinal.get(scope) ?? 0;
+        nextOrdinal.set(scope, ordinal + 1);
+        ordinals.set(key, ordinal);
+      }
+      const child = { ...intent, ordinal }, action = sha(canonicalJson(child));
       if (child.verb === "db:apply") fault.latch = true;
-      return { action, fresh: !children.has(action) };
+      return { action, ordinal, fresh: !children.has(action) };
     },
     async dispatch(child, action) {
       const result = pin(child.target, action);
@@ -504,7 +521,7 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
     async convert(driver, plan) {
       hit("convert");
       const copy = await driver.transfer(hub, peer, plan);
-      await driver.effect(peer, "db:apply", copy, 0);
+      await driver.effect(peer, "db:apply", copy);
     },
     async ready() { hit("ready"); }
   };
@@ -550,7 +567,7 @@ test("migration refuses every trial write and post-plan verb before an intent", 
   const intent = vi.spyOn(f.journal, "intent");
   f.migration.prepare = async driver => {
     for (const verb of ["db:apply", "db:export", "db:proof", "db:committed", "db:distribute", "db:repeat", "db:preflight"] as const) {
-      await expect(driver.effect(f.machines[0], verb, f.artifact, 0)).rejects.toThrow("not-authorized");
+      await expect(driver.effect(f.machines[0], verb, f.artifact)).rejects.toThrow("not-authorized");
     }
     return f.artifact;
   };
@@ -633,8 +650,8 @@ test("migration binds canonical inputs once and observes the hub pin independent
   f.migration.prepare = async driver => {
     const input = await driver.inputs(hub, "db:inventory", { z: 2, a: 1 });
     expect(input).toEqual({ name: "inputs.json", bytes: 13, sha256: sha('{"a":1,"z":2}') });
-    await expect(driver.effect(hub, "db:sync", input, 0)).rejects.toThrow("evidence-conflict");
-    const result = await driver.effect(hub, "db:inventory", input, 0);
+    await expect(driver.effect(hub, "db:sync", input)).rejects.toThrow("evidence-conflict");
+    const result = await driver.effect(hub, "db:inventory", input);
     const pin = await driver.hubAct("pin:backup-a", result);
     expect(intent.mock.calls.map(([c]) => [c.target, c.verb, c.inputsSha256])).toEqual([
       [hub, "db:inventory", input.sha256], [hub, "pin:backup-a", null]
@@ -647,6 +664,21 @@ test("migration binds canonical inputs once and observes the hub pin independent
   };
   expect((await f.run()).outcome).toBe("trial-complete");
   expect(f.trace.slice(0, 6)).toEqual(["db:inventory", "pin:backup-a", "observe", "observe", "cold", "cold"]);
+});
+
+test("trial settle and hub pin use distinct journal ordinals on the same target", async () => {
+  const f = await migrationFleet(), [hub] = f.machines;
+  f.migration.providers = new Map([...f.migration.providers, ["db:settle", deployFakes().provider]]);
+  const dispatch = vi.spyOn(f.journal, "dispatch");
+  f.migration.prepare = async driver => {
+    const settled = await driver.effect(hub, "db:settle", f.artifact);
+    await driver.hubAct("pin:backup-a", settled);
+    return f.artifact;
+  };
+  expect((await f.run()).outcome).toBe("trial-complete");
+  const children = dispatch.mock.calls.map(([child]) => child);
+  expect(children.map(child => child.verb)).toEqual(["db:settle", "pin:backup-a"]);
+  expect(new Set(children.map(child => child.ordinal)).size).toBe(2);
 });
 
 test("migration rejects compatible census, unsafe restarters and an act returned as observation", async () => {
@@ -673,8 +705,8 @@ test("migration cannot replace pending inputs or publish a different digest for 
   f.migration.prepare = async driver => {
     const input = await driver.inputs(hub, "db:inventory", { key: 1 });
     await expect(driver.inputs(hub, "db:inventory", { key: 2 })).rejects.toThrow("evidence-conflict");
-    await driver.effect(hub, "db:inventory", input, 0);
-    await expect(driver.effect(hub, "db:inventory", input, 1)).rejects.toThrow("evidence-conflict");
+    await driver.effect(hub, "db:inventory", input);
+    await expect(driver.effect(hub, "db:inventory", input)).rejects.toThrow("evidence-conflict");
     return f.artifact;
   };
   expect((await f.run()).outcome).toBe("trial-complete");
@@ -711,7 +743,7 @@ test("migration prepare reopens a published input and settles the original hub p
   const f = await migrationFleet(), [hub] = f.machines;
   f.migration.prepare = async driver => {
     const input = await driver.inputs(hub, "db:inventory", { generation: 3 });
-    const result = await driver.effect(hub, "db:inventory", input, 0);
+    const result = await driver.effect(hub, "db:inventory", input);
     const pin = await driver.hubAct("pin:backup-b", result);
     await driver.observe(hub, pin);
     return f.artifact;

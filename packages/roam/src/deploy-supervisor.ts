@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { PiSpawnRequest } from '@spider/herdr/sessions/launcher';
 import { exactLaunchArgv } from '@spider/herdr/sessions/launch-limits';
 import { launchHandoffPath } from '@spider/herdr/sessions/launch-handoff';
-import { artifactPath, canonicalJson, encodeRequest, parseRequest, parseSession, strictFleetJson, type Artifact, type Roster, type Request, type Session, type Site } from './deploy-wire';
+import { artifactPath, canonicalJson, encodeRequest, parseRequest, parseSession, strictFleetJson, type Artifact, type Check, type Roster, type Request, type Session, type Site } from './deploy-wire';
 import { privateBytes, publishEvidence } from './fleet-observe';
 import { findBoundLaunch, grantLaunch, publishLaunchFile, readAdmission, withDeploySpawn } from './deploy-admission';
 import { createExactLaunchAdapter } from './launcher';
@@ -209,6 +209,9 @@ export type RestartPorts = {
   terminalRun?(core:RestartInputs['core'],request:PiSpawnRequest):Promise<{terminal:string}>;
   migration?(site:Site,q:Request):Promise<{census:CensusResult;restarters:RestarterCheck}>;
   clock:{now():number;wait(ms:number):Promise<void>};
+};
+export type AbortAuthorizationPorts = {
+  authorizeAbort(site:Site,q:Request,session:Session,inputs:RestartInputs):Promise<Check>;
 };
 export type RestartResult = {owner:RestartedOwner;homes:Home[];terminalMap:Record<string,string>;artifacts:Artifact[]};
 export function restartSelectionSha256(session:string,selection:RestartSelection):string {

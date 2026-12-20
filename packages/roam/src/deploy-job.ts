@@ -3,7 +3,7 @@ import { closeSync, constants, fsyncSync, linkSync, openSync, unlinkSync, writeF
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { localBootId } from "@spider/herdr/sessions/id-lock";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
-import { execute, readInputs } from "./deploy-action";
+import { execute, readInputs, successReceipt, failureReceipt, holdReceipt } from "./deploy-action";
 import { preflightProvider } from "./deploy-preflight";
 import { deployEnv } from "./deploy-owner";
 import { readLocalRoamIdentity } from "./local-identity";
@@ -11,7 +11,7 @@ import { loadHerdrConfig } from "./host-config";
 import { isMachineId } from "./machine-id";
 import { privateBytes, publishEvidence } from "./fleet-observe";
 import { workerFor, type FleetSpec } from "./fleet-record";
-import { artifactPath, canonicalJson, encodeReceipt, encodeRequest, isArtifact, jobArgv, jobExit, parseReceipt, parseRequest, strictFleetJson,
+import { artifactPath, canonicalJson, encodeReceipt, jobArgv, jobExit, parseReceipt, parseRequest, strictFleetJson,
   type Artifact, type IO, type Provider, type Request, type Site, type Verb, type WireReceipt } from "./deploy-wire";
 
 const hash = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -22,7 +22,9 @@ export type ReceiptWriter = {
   hold(site:Site,request:Request,boot:string):WireReceipt;
 };
 
-export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffer = Buffer.alloc(0),writer?:ReceiptWriter):Promise<number> {
+const receiptWriter:ReceiptWriter = {success:successReceipt,failure:failureReceipt,hold:holdReceipt};
+
+export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffer = Buffer.alloc(0),writer:ReceiptWriter = receiptWriter):Promise<number> {
   if (args.length !== 12 || args[0] !== "--role" || !["act","observe"].includes(args[1]) || args[2] !== "--run" ||
       !isMachineId(args[3]) || args[4] !== "--action" || !/^[0-9a-f]{64}$/.test(args[5]) || args[6] !== "--root" ||
       !isAbsolute(args[7]) || resolve(args[7]) !== args[7] || args[8] !== "--request" || !/^[0-9a-f]{64}$/.test(args[9]) ||
@@ -64,19 +66,6 @@ function verify(site:Site,args:readonly string[],stdin:Buffer):{q:Request;slot:s
   return {q,slot};
 }
 
-function results(site:Site,q:Request,slot:string,primary:Artifact,extras:readonly Artifact[]):ExecutedResult {
-  const first = {name:primary.name,bytes:primary.bytes,sha256:primary.sha256}, artifacts = [first,...extras];
-  if (artifacts.length > 512 || !artifacts.every(isArtifact) || new Set(artifacts.map(ref=>ref.name)).size !== artifacts.length ||
-      artifacts.reduce((n,ref)=>n+ref.bytes,0) > 64*1048576) throw Error("evidence-conflict");
-  for (const ref of artifacts) {
-    if (ref.bytes > 1048576) throw Error("evidence-conflict");
-    const bytes = privateBytes(artifactPath(site,q.run,q.action,slot,ref.name),1048576);
-    if (bytes.length !== ref.bytes || hash(bytes) !== ref.sha256) throw Error("evidence-conflict");
-  }
-  const joined = (primary as Artifact & {artifacts?:readonly Artifact[]}).artifacts;
-  if (joined && canonicalJson(joined) !== canonicalJson(extras) && canonicalJson(joined) !== canonicalJson(artifacts)) throw Error("evidence-conflict");
-  return {...first,artifacts};
-}
 function receiptBound(site:Site,q:Request,boot:string,receipt:WireReceipt,outcome:WireReceipt["outcome"]):WireReceipt {
   const value = parseReceipt(encodeReceipt(receipt));
   if (value.run !== q.run || value.action !== q.action || value.role !== q.role || value.nonce !== q.nonce ||
@@ -87,8 +76,7 @@ function receiptBound(site:Site,q:Request,boot:string,receipt:WireReceipt,outcom
 /** Internal only: request bytes come from the already published slot, never stdin. */
 export async function runDeployJob(site:Site,args:readonly string[],stdin:Buffer,io:IO,
   providers:ReadonlyMap<Verb,Provider> = new Map([["preflight",preflightProvider],["stage",preflightProvider]]),
-  writer?:ReceiptWriter):Promise<number> {
-  if (!writer) return jobExit.invalid;
+  writer:ReceiptWriter = receiptWriter):Promise<number> {
   let q:Request, slot:string, provider:Provider, boot:string;
   try {
     ({q,slot} = verify(site,args,stdin));
@@ -100,18 +88,9 @@ export async function runDeployJob(site:Site,args:readonly string[],stdin:Buffer
   const started = artifactPath(site,q.run,q.action,slot,"started.json");
   try { publishEvidence(started,Buffer.from(canonicalJson({pid:process.pid,birth}))); }
   catch { return jobExit.unknown; }
-  let receipt:WireReceipt, listed:readonly Artifact[] = [];
-  const capture = (value:unknown):void => {
-    const extra = (value as {artifacts?:unknown})?.artifacts;
-    if (extra !== undefined && !Array.isArray(extra)) throw Error("evidence-conflict");
-    listed = structuredClone(extra ?? []) as Artifact[];
-  };
-  const wrapped:Provider = {
-    async act(s,request) {const result = await provider.act(s,request);capture(result);return result;},
-    async observe(s,request,nonce) {const result = await provider.observe(s,request,nonce);capture(result);return result;},
-  };
+  let receipt:WireReceipt;
   try {
-    const primary = await execute(site,q,wrapped), result = results(site,q,slot,primary,listed);
+    const result = await execute(site,q,provider);
     receipt = receiptBound(site,q,boot,writer.success(site,q,result,boot),"success");
     if (canonicalJson(receipt.artifacts) !== canonicalJson(result.artifacts)) throw Error("receipt-conflict");
   } catch {

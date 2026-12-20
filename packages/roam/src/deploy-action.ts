@@ -16,6 +16,11 @@ import {workerFor,type FleetRun,type FleetEvent} from "./fleet-record";
 export type LocalJobs = Pick<DeployRoute,"startJob"|"readReceipt">;
 export type SettleContext = {site:Site; stage:Stage; verify:VerifyStage; local:LocalJobs|null};
 export type Executed = Artifact & {artifacts:readonly Artifact[]};
+export type ContinuationPorts = {
+  verifyContinuation(site:Site,q:Request,prior:{journal:Stage["manifest"];observation:Stage["manifest"]}):Promise<{
+    run:string;site:string;generation:number;inputsSha256:string|null;mode:"services"|"normal";check:Check;
+  }>;
+};
 
 const limit = 1048576;
 const hash = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -370,6 +375,16 @@ export function successReceipt(site:Site,q:Request,result:Executed,boot:string):
   return parseReceipt(encodeReceipt({version:1,run:q.run,action:q.action,role:q.role,nonce:q.nonce,machine:site.machine,boot,
     workerSha256:q.workerSha256,outcome:"success",effectSha256:jobEffect(site,q,primary),artifacts:verified.artifacts}));
 }
+
+function nonSuccessReceipt(site:Site,q:Request,boot:string,outcome:"failed"|"unknown"):WireReceipt {
+  q = parseRequest(encodeRequest(q));
+  if (site.machine !== q.target) throw Error("receipt-invalid");
+  return parseReceipt(encodeReceipt({version:1,run:q.run,action:q.action,role:q.role,nonce:q.nonce,machine:site.machine,boot,
+    workerSha256:q.workerSha256,outcome,artifacts:[]}));
+}
+/** Use failed only for independently established failure, never for a thrown exception. */
+export function failureReceipt(site:Site,q:Request,boot:string):WireReceipt { return nonSuccessReceipt(site,q,boot,"failed"); }
+export function holdReceipt(site:Site,q:Request,boot:string):WireReceipt { return nonSuccessReceipt(site,q,boot,"unknown"); }
 
 /** Providers call this before each file, permit or manager change. An
  * interrupted step has no completion record and cannot be replayed. */

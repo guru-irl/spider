@@ -3,11 +3,11 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
-import { deployFakes } from "./deploy-fakes";
+import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { recoverOutcome, type SettleContext } from "../deploy-action";
 import { privateBytes } from "../fleet-observe";
 import { actionId, artifactPath, canonicalJson, encodeRequest, encodeReceipt, parseReceipt, type Request, type WireReceipt } from "../deploy-wire";
-import { openRun, transition, type FleetSpec } from "../fleet-record";
+import { openRun, transition, workerPins, type FleetSpec } from "../fleet-record";
 import { foldReceipt, pinnedRequest } from "../fleet-step";
 
 const birth = vi.hoisted(() => vi.fn<() => string | null>());
@@ -26,8 +26,8 @@ async function interrupted(mode: string) {
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const site = { ...fake.site, root, role: "hub" as const, runDir: join(root, "runs") };
   const spec: FleetSpec = {
-    version: 2, run: id, hub: target, archiveSha256: d, runtimeSha256: d, rosterSha256: d, drainBudgetMs: 120000,
-    readyAt: Date.now() - 1000, releaseSha256: d, schema: 1, runtime: "node", build: "new", machines: [target], homes: [], scopeSha256: d, authoritySha256: d, settings: { [target]: d }
+    version: 2, run: id, hub: target, archiveSha256: d, ...workerPins(id, { [target]: d }), rosterSha256: d, drainBudgetMs: 120000,
+    readyAt: Date.now() - 1000, releaseSha256: d, schema: 1, runtime: "node", build: fixtureBuild, machines: [target], homes: [], scopeSha256: d, authoritySha256: d, settings: { [target]: d }
   };
   const dir = join(site.runDir, id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -62,7 +62,7 @@ async function interrupted(mode: string) {
   const launched: Request[] = [];
   let reply: WireReceipt | undefined;
   const ctx: SettleContext = {
-    site, verify: async () => ({ ok: true }), stage: { archiveSha256: d, workerSha256: d, node: { path: "/node", sha256: d }, manifest: { artifact: q.input, from: { run: id, action, slot: "in" } } },
+    site, verify: async () => ({ ok: true }), stage: { archiveSha256: d, workerSha256: d, node: { path: "/node", sha256: d }, manifest: { artifact: { name: "tree.json", sha256: d, bytes: 1 }, from: spec.bootstrap[target] } },
     local: {
       async startJob(_, request) {
         launched.push(request);

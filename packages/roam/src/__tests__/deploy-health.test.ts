@@ -304,6 +304,29 @@ test("an unchanged broker from the pre-stop census cannot be adopted", async () 
   await expect(f.observe()).rejects.toThrow();
 });
 
+test("an empty-roster restart verifies a real empty census without a session", async () => {
+  const f = adoptionFixture();
+  const rosterBytes = Buffer.from(canonicalJson({sessions:[],jobs:[],external:{name:"external.json",sha256:"d".repeat(64),bytes:0},writers:f.writers.artifact,busy:[]}));
+  replace(artifactPath(f.site,f.roster.from.run,f.roster.from.action,f.roster.from.slot,f.roster.artifact.name),rosterBytes);
+  f.roster.artifact.bytes = rosterBytes.length; f.roster.artifact.sha256 = createHash("sha256").update(rosterBytes).digest("hex");
+  f.snapshot.rows.length = 0; f.input.mode = "final"; f.input.launch = null;
+  const q = {...f.q,step:"restart" as const,verb:"restart" as const,role:"act" as const,session:undefined,
+    action:actionId(f.q.run,f.q.target,"restart",f.q.specSha256,f.q.ordinal)};
+  delete q.session;
+  mkdirSync(join(f.site.runDir,q.run,q.action,"act"),{recursive:true,mode:0o700});
+  const result = await f.provider.act(f.site,q);
+  expect(JSON.parse(readFileSync(artifactPath(f.site,q.run,q.action,"act","claim.json"),"utf8"))).toMatchObject({step:"restart",homes:[]});
+  expect(result.artifacts.map(item => item.name)).toEqual(["adoption-census.json"]);
+});
+
+test("an empty-roster restart refuses a saved session", async () => {
+  const f = adoptionFixture(); f.input.mode = "final"; f.input.launch = null;
+  const q = {...f.q,step:"restart" as const,verb:"restart" as const,role:"act" as const,session:undefined,
+    action:actionId(f.q.run,f.q.target,"restart",f.q.specSha256,f.q.ordinal)};
+  delete q.session;
+  await expect(f.provider.act(f.site,q)).rejects.toThrow();
+});
+
 test("adoption act returns its census result artifact", async () => {
   const f = adoptionFixture();
   mkdirSync(join(f.site.runDir,f.q.run,f.q.action,"act"),{recursive:true,mode:0o700});

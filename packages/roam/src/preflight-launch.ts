@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -117,6 +117,47 @@ function diskFiles(root: string): FileDigest[] {
     }
   }
   walk(root); return manifest(files);
+}
+// Node does not expose ACLs. An ACL may grant access despite these mode checks.
+function trustedDependencyTree(root: string): boolean {
+  try {
+    if (typeof process.getuid !== "function") return false;
+    const uid = process.getuid(), ancestors: string[] = [];
+    for (let dir = dirname(root);;) {
+      ancestors.push(dir);
+      const parent = dirname(dir); if (parent === dir) break;
+      dir = parent;
+    }
+    for (const dir of ancestors.reverse()) {
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || stat.uid !== 0 && stat.uid !== uid ||
+          (stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0) return false;
+    }
+    let entries = 0;
+    function walk(path: string, depth: number): void {
+      if (++entries > MAX_FILES || depth > 128) throw new Error();
+      const stat = lstatSync(path);
+      if (stat.uid !== uid || depth === 0 && !stat.isDirectory()) throw new Error();
+      if (stat.isSymbolicLink()) {
+        const target = readlinkSync(path), absolute = isAbsolute(target);
+        if (absolute && target !== root && !target.startsWith(root + sep)) throw new Error();
+        let current = absolute ? root : dirname(path);
+        for (const part of (absolute ? target.slice(root.length) : target).split(sep)) {
+          if (!part || part === ".") continue;
+          current = part === ".." ? dirname(current) : join(current, part);
+          if (current !== root && !current.startsWith(root + sep)) throw new Error();
+          if (part !== ".." && lstatSync(current).isSymbolicLink()) throw new Error();
+        }
+      } else {
+        if ((stat.mode & 0o022) !== 0) throw new Error();
+        if (stat.isDirectory()) {
+          for (const name of readdirSync(path)) walk(join(path, name), depth + 1);
+        } else if (!stat.isFile()) throw new Error();
+      }
+    }
+    walk(root, 0);
+    return true;
+  } catch { return false; }
 }
 const nativeProbe = String.raw`
 const {createRequire}=require('node:module'), fs=require('node:fs'), path=require('node:path'), {createHash}=require('node:crypto');
@@ -252,6 +293,11 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     } catch { return false; }
   };
   if (!dependenciesUnchanged()) return fail("deps-digest");
+  const permissionsSafe = () => trustedDependencyTree(deps);
+  if (!permissionsSafe()) return fail("deps-permissions");
+  if (!dependenciesUnchanged()) return fail("deps-digest");
+  try { if (JSON.stringify(files) !== JSON.stringify(diskFiles(stage))) return fail("stage-digest"); }
+  catch { return fail("stage-digest"); }
   let home: string;
   try { home = mkdtempSync(join(tmpdir(), "spider-launch-")); } catch { return fail("runtime"); }
   try {
@@ -266,13 +312,15 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       if (realpathSync(node) !== realpathSync(input.node) || !(major > 22 || major === 22 && (minor > 19 || minor === 19 && patch >= 0))) throw new Error();
     } catch { return fail("runtime"); }
     if (!isAbsolute(input.activeCli)) return fail("cli");
-    const entries = [input.activeCli, join(input.stageDir, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(input.stageDir, "dist/roam/supervisor.mjs")] : [])];
-    const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(input.stageDir)); } catch { return false; } };
+    const entries = [input.activeCli, join(stage, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(stage, "dist/roam/supervisor.mjs")] : [])];
+    const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(stage)); } catch { return false; } };
     for (const file of entries) {
+      if (!permissionsSafe()) return fail("deps-permissions");
       if (!dependenciesUnchanged()) return fail("deps-digest");
       if (failed(spawnSync(input.node, [file, "--help"], { cwd: home, env, stdio: "ignore", timeout: 5000, killSignal: "SIGKILL" }))) return fail("cli");
       if (!unchanged()) return fail("stage-digest");
     }
+    if (!permissionsSafe()) return fail("deps-permissions");
     if (!dependenciesUnchanged()) return fail("deps-digest");
     const native = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null));
     if (failed(native)) return fail(native.stdout === "deps-digest" ? "deps-digest" : native.stdout === "vector" ? "vector" : "native");

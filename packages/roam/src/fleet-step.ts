@@ -1,3 +1,4 @@
+import type { MachineId } from "@spider/db-core/roam/types";
 import type { Check } from "./maintenance-jobs";
 export type { Check } from "./maintenance-jobs";
 import { constants } from "node:fs";
@@ -12,9 +13,9 @@ import { nextActions, type Action } from "./fleet-order";
 import { observeAction, managedReadback, type Observation, type ManagedReadback } from "./fleet-observe";
 import { verifyReceipt } from "./fleet-evidence";
 export type Preconditions = {
-  census: { at: number; homes: readonly Home[] };
+  census: { homes: readonly Home[] };
   reservation: Check; authority: Check; compatibility: Check;
-  inhibition: Check; routerHandoff: Check; reloadDrain: Check;
+  sites: ReadonlyMap<MachineId, { at: number; inhibition: Check; routerHandoff: Check; reloadDrain: Check }>;
 };
 export type PreconditionSource = (run: FleetRun, now: number) => Promise<Preconditions>;
 type Selection = { target: string; action: string; reference: string };
@@ -31,7 +32,7 @@ export type AdvancePorts = {
 };
 export type AdvanceDeps = { preconditions: PreconditionSource } & Partial<Omit<AdvancePorts, "preconditions">>;
 const denied = { ok: false, reason: "unavailable" } as const;
-const closed: PreconditionSource = async (_run, now) => ({ census: { at: now, homes: [] }, reservation: denied, authority: denied, compatibility: denied, inhibition: denied, routerHandoff: denied, reloadDrain: denied });
+const closed: PreconditionSource = async () => ({ census: { homes: [] }, reservation: denied, authority: denied, compatibility: denied, sites: new Map() });
 const digest = /^[0-9a-f]{64}$/;
 function selection(input: unknown): Selection {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("receipt-invalid");
@@ -44,14 +45,22 @@ function refusal(run: FleetRun, now: number, p: Preconditions): Reason | undefin
   if (run.deadline !== run.spec.readyAt + 600000) return "clock-uncertain";
   const checks: [Check | undefined, Reason][] = [
     [p?.reservation, "reservation-lost"], [p?.authority, "not-authorized"], [p?.compatibility, "incompatible"],
-    [p?.inhibition, "observation-missing"], [p?.routerHandoff, "observation-missing"], [p?.reloadDrain, "observation-missing"],
   ];
   for (const [check, fallback] of checks) {
     if (check?.ok !== true) return check && check.ok === false && reasons.includes(check.reason as Reason) ? check.reason as Reason : fallback;
   }
   if (!p.census || !Array.isArray(p.census.homes)) return "observation-missing";
-  const latest = run.lastAt;
-  if (!Number.isSafeInteger(p.census.at) || p.census.at < latest || p.census.at > now || now - p.census.at > 120000) return "stale";
+  return undefined;
+}
+function siteRefusal(run:FleetRun, now:number, p:Preconditions, target:MachineId):Reason|undefined {
+  const site = p.sites?.get(target);
+  if (!site) return "observation-missing";
+  for (const check of [site.inhibition,site.routerHandoff,site.reloadDrain]) {
+    if (check?.ok !== true) return check?.ok === false && reasons.includes(check.reason as Reason) ? check.reason as Reason : "observation-missing";
+  }
+  const entry = run.targets.find(t => t.target === target)?.history.at(-1);
+  const latest = entry?.resultAt ?? entry?.intentAt ?? run.spec.readyAt;
+  if (!Number.isSafeInteger(site.at) || site.at < latest || site.at > now || now-site.at > 120000) return "stale";
   return undefined;
 }
 const folds = new Map<string,Promise<FleetRun>>();
@@ -127,7 +136,8 @@ async function publish(run: FleetRun, action: Action, ports:AdvancePorts, proofs
         await checkDir(root);
         const after = await checkDir(dir), st = await lstat(temp);
         if (before.dev !== after.dev || before.ino !== after.ino || st.dev !== written.dev || st.ino !== written.ino || st.nlink !== 1 || st.ctimeMs !== written.ctimeMs) throw Error("unavailable");
-        if (refusal(current,ports.now(),proofs)) throw Error("unpublished");
+        const now = ports.now();
+        if (refusal(current,now,proofs) || siteRefusal(current,now,proofs,action.target)) throw Error("unpublished");
         linkAttempted = true;
         await link(temp,file);
         await unlink(temp); created = false;
@@ -178,7 +188,14 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
       try { p = await ports.preconditions(run, now); } catch { return { ...run, refusal:"observation-missing" }; }
       const checkedAt = ports.now(), why = refusal(run, checkedAt, p);
       if (why) return { ...run, refusal:why };
-      const action = ports.nextActions(run, p.census.homes, checkedAt).find(a => !attempted.has(a.target));
+      const action = ports.nextActions(run, p.census.homes, checkedAt).find(a => {
+        if (attempted.has(a.target)) return false;
+        const reason = siteRefusal(run,checkedAt,p,a.target);
+        if (!reason) return true;
+        localRefusal ??= reason;
+        attempted.add(a.target);
+        return false;
+      });
       if (!action) return localRefusal ? {...run,refusal:localRefusal} : run;
       attempted.add(action.target);
       const target = run.targets.find(t => t.target === action.target), last = target?.history.at(-1);
@@ -196,20 +213,22 @@ export async function advance(input: FleetRun, receipt?: unknown, deps?: Advance
           ? { ...intent, kind:"observe", reason:"unknown-effect" }
           : { ...intent, kind:"unpublished" });
       });
-      let reason:Reason|undefined;
+      let reason:Reason|undefined, global = true;
       try {
         const after = await ports.openRun(run.directory);
         checkIntent(granted,after,action);
         p = await ports.preconditions(after, ports.now());
         const refreshedAt = ports.now();
-        reason = refusal(after, refreshedAt, p) ??
+        reason = refusal(after, refreshedAt, p);
+        global = !!reason;
+        reason ??= siteRefusal(after,refreshedAt,p,action.target) ??
           (ports.nextActions(selectedRun, p.census.homes, refreshedAt).some(candidate =>
             candidate.target === action.target && candidate.step === action.step && candidate.session === action.session && candidate.operationId === action.operationId)
             ? undefined : "owner-drift");
       } catch { reason = "observation-missing"; }
       if (reason) {
         run = await settle();
-        if (reason !== "owner-drift") return {...run,refusal:reason};
+        if (global) return {...run,refusal:reason};
         localRefusal = reason;
         continue;
       }

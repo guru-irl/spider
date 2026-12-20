@@ -13,6 +13,16 @@ const targets = ["00000000-0000-4000-8000-000000000002", "00000000-0000-4000-800
 const id = (target:string, step:Phase="preflight", ordinal=0) => actionId(runId,target,step,"a".repeat(64),ordinal);
 const actions = targets.map(target => id(target));
 const ok = { ok: true } as const;
+function proofs(at = Date.now()) {
+  return {census:{homes:[]},reservation:ok,authority:ok,compatibility:ok,
+    sites:new Map(targets.map(target => [target,{at,inhibition:ok,routerHandoff:ok,reloadDrain:ok}]))};
+}
+function denied(key:string,reason:string) {
+  const p = proofs(2000), failure = {ok:false,reason};
+  if (key in p) return {...p,[key]:failure};
+  for (const site of p.sites.values()) Object.assign(site,{[key]:failure});
+  return p;
+}
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "fleet-step-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
@@ -21,7 +31,7 @@ function fixture() {
   let crash = false;
   const ports: any = {
     now: () => 2000,
-    preconditions: async () => ({ census: { at: 2000, homes: [] }, reservation: ok, authority: ok, compatibility: ok, inhibition: ok, routerHandoff: ok, reloadDrain: ok }),
+    preconditions: async () => proofs(2000),
     openRun: async () => structuredClone(state),
     transition: async (_dir: string, rev: number, event: any) => {
       if (state.revision !== rev) throw new Error("revision-conflict");
@@ -78,8 +88,8 @@ test("an uncertain publication never overwrites an instruction or blocks an inde
 });
 
 test.each(["reservation", "authority", "compatibility", "inhibition", "routerHandoff", "reloadDrain"]) ("preserves the refusal reason from %s", async key => {
-  const f = fixture(), base = f.ports.preconditions;
-  f.ports.preconditions = async () => ({ ...await base(), [key]: { ok: false, reason: "observation-missing" } });
+  const f = fixture();
+  f.ports.preconditions = async () => denied(key,"observation-missing");
   expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("observation-missing");
 });
 test.each([
@@ -87,8 +97,8 @@ test.each([
   ["compatibility", "incompatible"], ["inhibition", "observation-missing"],
   ["routerHandoff", "observation-missing"], ["reloadDrain", "observation-missing"],
 ])("refuses a failed %s check before any intent", async (key, reason) => {
-  const f = fixture(), base = f.ports.preconditions;
-  f.ports.preconditions = async () => ({ ...await base(), [key]: { ok: false, reason: "unverified" } });
+  const f = fixture();
+  f.ports.preconditions = async () => denied(key,"unverified");
   const run = await advance(f.read(), undefined, f.ports);
   expect(run.refusal).toBe(reason);
   expect(run.revision).toBe(0);
@@ -107,10 +117,10 @@ test.each(["preflight", "stage", "pause", "stop", "install", "verify", "resume",
   expect(readdirSync(join(f.directory, "outbox"))).toEqual([`${id(targets[1],step as Phase)}.json`]);
 });
 test("refuses stale census even in overtime, and rewind without extending the window", async () => {
-  const f = fixture(), base = f.ports.preconditions;
-  f.ports.preconditions = async () => ({ ...await base(), census: { at: 2001, homes: [] } });
+  const f = fixture();
+  f.ports.preconditions = async () => proofs(2001);
   expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("stale");
-  f.ports.preconditions = async () => ({ ...await base(), census: { at: -118001, homes: [] } });
+  f.ports.preconditions = async () => proofs(-118001);
   expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("stale");
   f.ports.now = () => 601000;
   expect((await advance(f.read(), undefined, f.ports)).refusal).toBe("stale");
@@ -186,7 +196,7 @@ test("a real record and scheduler retry a proven-unpublished intent", async () =
   const directory = mkdtempSync(join(tmpdir(), "fleet-retry-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), runtimeSha256: "a".repeat(64), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: [targets[0]], homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
-  const base = () => ({ census: { at: Date.now(), homes: [] }, reservation: ok, authority: ok, compatibility: ok, inhibition: ok, routerHandoff: ok, reloadDrain: ok });
+  const base = () => proofs(Date.now());
   let calls = 0;
   const preconditions = async () => ({ ...base(), authority: ++calls === 2 ? { ok: false as const, reason: "not-authorized" } : ok });
   const first = await advance(await openRun(directory, spec), undefined, { preconditions });
@@ -205,7 +215,7 @@ test("real publication failure before linking can be retried after repair", asyn
   const directory = mkdtempSync(join(tmpdir(), "fleet-repair-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), runtimeSha256: "a".repeat(64), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: "build", machines: [targets[0]], homes: [], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
-  const preconditions = async () => ({ census: { at: Date.now(), homes: [] }, reservation: ok, authority: ok, compatibility: ok, inhibition: ok, routerHandoff: ok, reloadDrain: ok });
+  const preconditions = async () => proofs(Date.now());
   writeFileSync(join(directory, "outbox"), "not a directory");
   const failed = await advance(await openRun(directory, spec), undefined, { preconditions });
   expect(failed.targets[0].history[0].result).toMatchObject({ kind: "unpublished" });
@@ -237,7 +247,7 @@ test.each(["owner", "build", "epoch", "missing"]) ("does not publish when refres
   const preconditions = async () => {
     calls++;
     const revised = changed === "owner" ? { ...home, owner: null } : changed === "build" ? { ...home, build: "other" } : { ...home, epoch: 2 };
-    return { census: { at: Date.now(), homes: calls === 1 ? [home] : changed === "missing" ? [] : [revised] }, reservation: ok, authority: ok, compatibility: ok, inhibition: ok, routerHandoff: ok, reloadDrain: ok };
+    return {...proofs(),census:{homes:calls === 1 ? [home] : changed === "missing" ? [] : [revised]}};
   };
   const run = await advance(await openRun(directory, spec), undefined, { preconditions });
   expect(run.refusal).toBe("owner-drift");
@@ -248,7 +258,7 @@ test.each(["owner", "build", "epoch", "missing"]) ("does not publish when refres
 test("pins canonical grants in overtime and serializes sibling receipts against their original intents", async () => {
   const f = fixture();
   const start = await openRun(f.directory,{...f.read().spec,readyAt:Date.now()-610000});
-  const preconditions = async () => ({...await f.ports.preconditions(),census:{at:Date.now(),homes:[]}});
+  const preconditions = async () => proofs();
   const run = await advance(start,undefined,{preconditions});
   const receipts = run.targets.map(t => {
     const entry = t.history[0];
@@ -290,7 +300,7 @@ test("a stale observer on one target does not suppress its sibling", async () =>
 test.each(["ready", "denied", "exception"])("a sibling receipt during final proof leaves the grant accounted for: %s", async proof => {
   const f = fixture();
   const start = await openRun(f.directory, {...f.read().spec, readyAt: Date.now()-1000});
-  const fresh = async () => ({...await f.ports.preconditions(), census:{at:Date.now(), homes:[]}});
+  const fresh = async () => proofs();
   const first = await advance(start, undefined, {preconditions:fresh, nextActions: run => run.targets[0].history.length ? [] :
     [{target:targets[0], step:"preflight", operationId:actionId(runId,targets[0],"preflight",run.specSha256,0)}]});
   const run = await advance(first, undefined, {preconditions: async current => {
@@ -307,4 +317,32 @@ test.each(["ready", "denied", "exception"])("a sibling receipt during final proo
     expect(files).toHaveLength(1);
     expect(entry.result?.kind).toBe("unpublished");
   }
+});
+
+test.each(["inhibition","routerHandoff","reloadDrain","stale","missing"])("a site with %s proof trouble does not stop a sibling", async key => {
+  const f = fixture();
+  const base = f.ports.preconditions;
+  f.ports.preconditions = async () => {
+    const p = await base();
+    const good = {at:2000,inhibition:ok,routerHandoff:ok,reloadDrain:ok};
+    const sites = new Map([[targets[1],good]]);
+    if (key !== "missing") sites.set(targets[0], key === "stale" ? {...good,at:999} : {...good,[key]:{ok:false,reason:"busy"}});
+    return {...p,sites};
+  };
+  const run = await advance(f.read(),undefined,f.ports);
+  expect(run.targets[0].history).toHaveLength(0);
+  expect(readdirSync(join(f.directory,"outbox"))).toEqual([`${actions[1]}.json`]);
+});
+
+test("a site losing inhibition after intent does not stop its sibling", async () => {
+  const f = fixture(), base = f.ports.preconditions;
+  let calls = 0;
+  f.ports.preconditions = async () => {
+    const p = await base();
+    if (++calls === 2) p.sites.set(targets[0],{...p.sites.get(targets[0]),inhibition:{ok:false,reason:"busy"}});
+    return p;
+  };
+  const run = await advance(f.read(),undefined,f.ports);
+  expect(run.targets[0].history[0].result?.kind).toBe("unpublished");
+  expect(readdirSync(join(f.directory,"outbox"))).toEqual([`${actions[1]}.json`]);
 });

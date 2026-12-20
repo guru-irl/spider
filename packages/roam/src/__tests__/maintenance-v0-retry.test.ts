@@ -6,6 +6,7 @@ import { openDb } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished, vi } from "vitest";
+import * as processIdentity from "../../../subagents/src/process-identity";
 import { DEFAULT_LIMITS, disabledIntercom, type Clock, type RoamConfig } from "../contracts";
 import { beginPause, endPause } from "../maintenance";
 import * as local from "../relocate/local";
@@ -27,6 +28,11 @@ it("does not launch a queued v0 retry during pause, then launches once after rel
     vi.restoreAllMocks();
     syncBuiltinESMExports();
     replica.close();
+  });
+  vi.spyOn(processIdentity, "processStartTime").mockImplementation(pid => pid === process.pid ? "fixture-owner" : null);
+  vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (pid !== process.pid || signal !== 0) throw new Error("Unexpected process probe");
+    return true;
   });
   mkdirSync(join(replica.root, "roam"), { mode: 0o700 });
   writer = openDb(replica.db.raw.name, { fileMustExist: true, checkpointOnClose: false });

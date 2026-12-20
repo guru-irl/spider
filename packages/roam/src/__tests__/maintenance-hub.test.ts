@@ -137,6 +137,8 @@ it.each(["hub", "hub-v0"])("holds %s on a corrupt maintenance marker", async com
   let starts = 0;
   const start = async () => { starts++; return { stop: async () => {} }; };
   vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
-  expect(await main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } })).toBe(1);
+  const pending = main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } });
+  setImmediate(() => process.emit("SIGTERM"));
+  expect(await pending).toBe(0);
   expect(starts).toBe(0);
 });

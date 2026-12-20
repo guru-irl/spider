@@ -175,14 +175,27 @@ it.each(["legacy", "v0"] as const)("%s entry rejects an unsafe marker and a genu
   const fail = async () => { starts++; throw new Error("fixture start failure"); };
   mocks.startLegacy.mockImplementation(fail);
   const io = { out() {}, err() {} }, args = mode === "v0" ? ["--v0"] : [];
-  expect(await main(args, io, { startV0: fail })).toBe(1);
+  const listeners=new Map<string,()=>void>(); let listening!:()=>void;
+  const ready=new Promise<void>(resolve=>{listening=resolve;});
+  const once=process.once.bind(process),off=process.off.bind(process);
+  vi.spyOn(process,"once").mockImplementation(((event:string,fn:()=>void)=>{
+    if(event==="SIGINT" || event==="SIGTERM") {listeners.set(event,fn);if(listeners.size===2) listening();return process;}
+    return once(event,fn);
+  }) as typeof process.once);
+  vi.spyOn(process,"off").mockImplementation(((event:string,fn:()=>void)=>{
+    if(event==="SIGINT" || event==="SIGTERM") {listeners.delete(event);return process;}
+    return off(event,fn);
+  }) as typeof process.off);
+  const denied=main(args,io,{startV0:fail});
+  onTestFinished(async()=>{listeners.get("SIGTERM")?.();await denied;});
+  await ready; listeners.get("SIGTERM")?.(); expect(await denied).toBe(0);
   expect(starts).toBe(0);
   unlinkSync(marker);
   expect(await main(args, io, { startV0: fail })).toBe(1);
   expect(starts).toBe(1);
 });
 
-it.each(["legacy", "v0"] as const)("%s entry exits cleanly while paused and starts after release", async mode => {
+it.each(["legacy", "v0"] as const)("%s entry parks while paused and starts only on a fresh launch", async mode => {
   const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-supervisor")), "supervisor-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
@@ -191,9 +204,13 @@ it.each(["legacy", "v0"] as const)("%s entry exits cleanly while paused and star
   await beginPause(root, run);
   let spawns = 0, stopCount = 0;
   const listeners = new Map<string, () => void>();
+  let listening!:()=>void, parking!:()=>void;
+  const listeningReady=new Promise<void>(resolve=>{listening=resolve;}), parkReady=new Promise<void>(resolve=>{parking=resolve;});
+  const realInterval=globalThis.setInterval;
+  vi.spyOn(globalThis,"setInterval").mockImplementation(((fn:()=>void,ms?:number)=>{if(ms===2**30) parking();return realInterval(fn,ms);}) as typeof setInterval);
   const once = process.once.bind(process), off = process.off.bind(process);
   vi.spyOn(process, "once").mockImplementation(((event: string, fn: () => void) => {
-    if (event === "SIGINT" || event === "SIGTERM") { listeners.set(event, fn); return process; }
+    if (event === "SIGINT" || event === "SIGTERM") { listeners.set(event, fn); if(listeners.size===2) listening(); return process; }
     return once(event, fn);
   }) as typeof process.once);
   vi.spyOn(process, "off").mockImplementation(((event: string, fn: () => void) => {
@@ -204,9 +221,13 @@ it.each(["legacy", "v0"] as const)("%s entry exits cleanly while paused and star
   mocks.startLegacy.mockImplementation(async () => { spawns++; return { stop, get failed() { listeners.get("SIGTERM")?.(); return new Promise(() => {}); } }; });
   const startV0 = async () => { spawns++; queueMicrotask(() => listeners.get("SIGTERM")?.()); return { stop }; };
   const io = { out() {}, err() {} }, args = mode === "v0" ? ["--v0"] : [];
-  expect(await main(args, io, { startV0 })).toBe(0);
-  expect(spawns).toBe(0); expect(listeners.size).toBe(0);
-  await endPause(root, run);
+  const paused=main(args,io,{startV0});
+  onTestFinished(async()=>{listeners.get("SIGTERM")?.();await paused;});
+  expect(await Promise.race([parkReady.then(()=>"parked"),paused.then(()=>"exited")])).toBe("parked");
+  await listeningReady;
+  expect(spawns).toBe(0);
+  await endPause(root, run); expect(spawns).toBe(0);
+  listeners.get("SIGTERM")?.(); expect(await paused).toBe(0); expect(listeners.size).toBe(0);
   expect(await main(args, io, { startV0 })).toBe(0);
   expect(spawns).toBe(1); expect(stopCount).toBe(1); expect(listeners.size).toBe(0);
 });

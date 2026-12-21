@@ -646,11 +646,11 @@ test("migration resumes a successor only after ready", async () => {
   expect(f.trace).toEqual(["restart"]);
 });
 
-test("migration fails closed when publication fails after the latch", async () => {
+test.each([0,1])("migration holds without restarting when publication fails after the latch on site %i", async index => {
   const f = await migrationFleet("apply");
-  f.ports.phases = { async before() { return new Set([f.machines[1]]); } };
+  f.ports.phases = { async before() { return new Set([f.machines[index]]); } };
   f.ports.restoreBeforePublication = async () => { throw Error("rollback"); };
-  f.faults.fail = f.machines[1];
+  f.faults.fail = f.machines[index];
   f.fault.after = "db:apply";
   expect((await f.run()).outcome).toBe("blocked");
   expect((await f.run()).outcome).toBe("blocked");

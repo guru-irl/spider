@@ -1,7 +1,8 @@
+import {restoreMacPointer} from '../deploy-mac';
 import {inspectMacSwitch,checkMacSwitch} from '../deploy-mac-driver';
 import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
-import { lstatSync, readlinkSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { renameSync, lstatSync, readlinkSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createMacDriver, publishVerifiedPeer, readVerifiedPeer, verifyMacStableConfig, type MacDriverPorts } from "../deploy-mac-driver";
@@ -217,24 +218,26 @@ async function legacyFixture(crash=99){
     const dir=join(root,name),{dev,ino}=lstatSync(dir,{bigint:true});
     return {dev,ino,bytes:readFileSync(join(dir,name?'sentinel':'package.json'))};
   });}
+  const tree=legacyMacTree(f.current);
+  let record!:ReturnType<typeof applyFixture>["migration"]["record"];
   const before=identity(f.current),unit=readFileSync(f.unitPath),cli=lstatSync(f.cliLink).ino;
   function bind(q:Request,inputs:InstallInputs){
     const m=applyFixture(f.site,q,inputs,f.newShim);
     Object.assign(m.migration.record.snapshot,{macSwitch,installed:{packageDir:f.current,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.current}}});
-    f.setInputs(m.inputs);
+    record=m.migration.record;f.setInputs(m.inputs);
     return createMacDriver({...f.deps,migration:m.migration});
   }
-  return {...f,backup,identity,before,unit,cli,bind,driver:bind(f.first,f.inputs)};
+  return {...f,backup,identity,before,unit,cli,bind,tree,driver:bind(f.first,f.inputs),record};
 }
 
 it.each([2,3,4,99])('publishes the Mac stable path across a crash after step %i',async crash=>{
   const f=await legacyFixture(crash);
-  const driver:PublicationDriver={...f.driver,async prepare(...args){
-    // Simulate process loss: no in-process hold cleanup runs.
-    const {restoreUnpublished:_,...result}=await f.driver.prepare(...args);return result;
-  }};
+  const driver=f.driver;
   if(crash!==99){
-    await expect(publishMac(f.site,f.first,driver)).rejects.toThrow('interrupted');
+    await expect(publishMac(f.site,f.first,driver)).rejects.toThrow('mac-publication-forward-only');
+    await expect(restoreMacPointer(f.record,f.tree)).rejects.toThrow('mac-publication-forward-only');
+    expect(f.events).toEqual([]);
+    expect(f.record.state.progress.ready).toBe(false);
     expect(f.identity(f.backup)).toEqual(f.before);
     if(crash===2)expect(lstatSync(f.current,{throwIfNoEntry:false})).toBeUndefined();
     else expect(readlinkSync(f.current)).toBe(f.sibling);
@@ -255,9 +258,14 @@ it.each([2,3,4,99])('publishes the Mac stable path across a crash after step %i'
   await expect(publishedRecord(f.site)).rejects.toThrow();
 });
 
-it.each([2,3])('restores the identical checkout on a hold before the marker at %i',async ordinal=>{
-  const f=await legacyFixture(ordinal);
-  await expect(publishMac(f.site,f.first,f.driver)).rejects.toThrow('interrupted');
+it.each([false,true])('pre-latch restore returns the identical checkout, linked=%s',async linked=>{
+  const f=await legacyFixture();
+  Object.assign(f.record.state,{firstApply:null,applyIntent:undefined,progress:{converted:false,ready:false},children:[],
+    roots:[{intent:{step:'restore',target:f.site.machine},result:null}],targets:[{target:f.site.machine,history:[]}]});
+  renameSync(f.current,f.backup);
+  if(linked)symlinkSync(f.sibling,f.current);
+  await restoreMacPointer(f.record,f.tree);
+  await restoreMacPointer(f.record,f.tree);
   expect(f.identity(f.current)).toEqual(f.before);
   expect(existsSync(f.backup)).toBe(false);
   expect(existsSync(f.marker)).toBe(false);

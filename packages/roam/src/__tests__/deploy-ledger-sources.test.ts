@@ -37,6 +37,16 @@ function fixture(registerCleanup:(close:()=>void)=>void = onTestFinished) {
   return {base,root,agentDir,catalog,site,scope};
 }
 
+it('checks the catalog and unregistered data files before listing them for settlement',()=>{
+  const f=fixture(), orphan=join(f.base,'unregistered.db');
+  writeFileSync(orphan,'not opened');chmodSync(orphan,0o644);chmodSync(f.catalog,0o644);
+  expect(listSettlementStores(f.site,f.scope).stores).toContain(orphan);
+  chmodSync(orphan,0o664);
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow();
+  chmodSync(orphan,0o644);chmodSync(f.catalog,0o666);
+  expect(()=>globalSettlementStores(f.site,f.scope)).toThrow();
+});
+
 it('lists present candidates and reports absent registrations without opening candidates',()=>{
   const f=fixture(), missing=join(f.base,'missing','project.db'), orphan=join(f.base,'unregistered.db');
   const catalog=openSqliteRaw(f.catalog);

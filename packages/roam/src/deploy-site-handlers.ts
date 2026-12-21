@@ -238,7 +238,7 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
       const grant=await legacy.provision(),copies=verifiedSyncCopies(site,pin.ref);
       checkPinnedHandler(grant,copies.journal);
       const {keys,pending}=readPinnedReadiness(grant,copies.stores(),copies.journal);
-      const [locks,reservations]=await Promise.all([listPendingIdLocks(join(site.root,'herdr')),inspectIntentReservations(site.root)]);
+      const [locks,reservations]=await Promise.all([listPendingIdLocks(join(site.root,'herdr')),inspectIntentReservations(site.root, "discovery")]);
       readiness={keys,pending:{...pending,launch:locks.length+reservations.length},helper:grant.sha256};
       requireSite(Object.values(readiness.pending).every(n=>n===0),'sync-work-pending');
       if(machine===approved.hub)checkPinnedCohort(grant,copies);

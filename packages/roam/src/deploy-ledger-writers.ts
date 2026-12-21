@@ -2,6 +2,7 @@ import type { StrictSnapshot } from "./deploy-snapshot-types";
 export type { StrictSnapshot } from "./deploy-snapshot-types";
 import type { FormerWriters } from "./deploy-writer-types";
 export type { FormerWriters } from "./deploy-writer-types";
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import {startedWorker} from './deploy-started-worker';
 import {identifyDescendants,processArguments} from './deploy-trial-children';
 import type {KnownPiChild,ObservedPiChild} from './deploy-ledger-pause';
@@ -97,7 +98,7 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
     check(roots.length && roots.every(canonical) && retired.every(path=>canonical(path) && roots.some(root=>path===root || path.startsWith(root+'/'))));
     const retiredPaths=new Set(retired);
     const stores = new Set<string>(), state = new Set<string>(), transcripts = new Set<string>();
-    for (const root of roots) check((await lstat(root)).isDirectory() && await realpath(root) === root);
+    for (const root of roots) check(userDataDirectory(await lstat(root)) && await realpath(root) === root);
     const enrolled = (path: string) => roots.some(root => path === root || path.startsWith(root + '/'));
     const add = (paths: Set<string>, value: unknown) => {
       check(typeof value === 'string' && canonical(value) && enrolled(value));
@@ -106,15 +107,14 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
     const global = join(site.root, 'spider.db'), history = journal(site), herdr = join(site.root, 'herdr');
     add(stores, global); add(state, history);
     check(enrolled(site.agentDir));
-    const privateInfo = async (path: string) => {
+    const dataInfo = async (path: string) => {
       const info = await lstat(path);
-      check(info.uid === process.getuid!() && await realpath(path) === path);
-      check(info.isDirectory() ? (info.mode & 0o7777) === 0o700 : info.isFile() && info.nlink === 1 && (info.mode & 0o7777) === 0o600);
+      check((userDataDirectory(info) || userDataFile(info)) && await realpath(path) === path);
       return info;
     };
     const walk = async (directory: string, depth: number) => {
       check(depth >= 0 && enrolled(directory));
-      const info = await privateInfo(directory);
+      const info = await dataInfo(directory);
       if (!info.isDirectory()) {
         if (options.independent && /\.db-(?:wal|shm|journal|mj[^/]*)$/.test(directory)) return;
         if (directory.endsWith('.jsonl')) add(transcripts, directory);
@@ -150,7 +150,7 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
       if (mapping.launchRecorded) check(await readRecordedLaunch(mapping));
       add(transcripts, mapping.owner.sessionFile);visit(mapping);
     }
-    for (const { intent } of await inspectIntentViews(site.root)) {add(transcripts, intent.file);visit(intent);}
+    for (const { intent } of await inspectIntentViews(site.root, "discovery")) {add(transcripts, intent.file);visit(intent);}
     const jobPrefix = join(jobJournalRoot(site.root), 'sessions') + '/';
     for (const path of state) {
       if (dirname(path) === join(herdr, 'leases')) {
@@ -178,7 +178,7 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
     const queue = new Set([history, ...stores]);
     for (const file of queue) {
       if (retiredPaths.has(file)) continue;
-      check((await privateInfo(file)).isFile());
+      check((await dataInfo(file)).isFile());
       const db = openDiagnosticSnapshot(file); check(db);
       try {
         const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
@@ -256,20 +256,21 @@ async function preSettlementDatabasePaths(roots:readonly string[],known:readonly
     const before=await lstat(path,{bigint:true});
     check(!before.isSymbolicLink() && await realpath(path)===path && before.uid===BigInt(process.getuid!()));
     if (before.isDirectory()) {
+      check(userDataDirectory(before));
       const names=(await readdir(path)).sort(order);entries+=names.length;check(entries<=100000);
       for (const name of names) {check(!/[\x00-\x1f\x7f]/.test(name));stack.push(join(path,name));}
       const after=await lstat(path,{bigint:true});
       check(before.dev===after.dev && before.ino===after.ino && before.mtimeNs===after.mtimeNs && before.ctimeNs===after.ctimeNs);
     } else {
       check(before.isFile());
-      if (/\.(?:db|sqlite|sqlite3)(?:-wal|-shm)?$/i.test(path) || /-journal$/.test(path) || /\.db-mj[^/]*$/.test(path)) files.add(path);
+      if (/\.(?:db|sqlite|sqlite3)(?:-wal|-shm)?$/i.test(path) || /-journal$/.test(path) || /\.db-mj[^/]*$/.test(path)) {check(userDataFile(before));files.add(path);}
     }
   }
   for (const file of known) {
     check(canonical(file) && roots.some(root=>file===root || file.startsWith(root+'/')));
     for (const name of [file,`${file}-wal`,`${file}-shm`,`${file}-journal`]) {
       const info=await lstat(name,{bigint:true}).catch(error=>{if (error.code==='ENOENT') return null;throw error;});
-      if (info) {check(info.isFile() && !info.isSymbolicLink() && info.nlink===1n && await realpath(name)===name);files.add(name);}
+      if (info) {check(userDataFile(info) && await realpath(name)===name);files.add(name);}
     }
   }
   return [...files].sort(order);
@@ -308,8 +309,8 @@ export async function excludePreSettlementWriters(site:Site,q:Request,roots:read
     }
     if (holders.requiresPrivate || holders.otherHuman) for (const file of paths) {
       const info=await lstat(file), directory=dirname(file), parent=await lstat(directory);
-      check(info.isFile() && !info.isSymbolicLink() && info.uid===process.getuid!() && info.nlink===1 && (info.mode & 0o7777)===0o600 &&
-        parent.isDirectory() && !parent.isSymbolicLink() && parent.uid===process.getuid!() && (parent.mode & 0o7777)===0o700 && await realpath(directory)===directory);
+      check(userDataFile(info) && userDataDirectory(parent) &&
+        await realpath(file)===file && await realpath(directory)===directory);
     }
     check((await io.probe(own.pid))?.birth===own.birth && canonicalJson({site,q,roots,known})===seal);
     return {former,roster,paths};
@@ -406,7 +407,7 @@ async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEv
   for (const { owner } of mappings) {
     data.panes.push({ session: owner.sessionId, core: owner.terminal.coreId, terminal: owner.terminal.terminalId, file: owner.sessionFile, cwd: owner.cwd });
   }
-  for (const { intent, supervision } of await inspectIntentViews(site.root)) {
+  for (const { intent, supervision } of await inspectIntentViews(site.root, "discovery")) {
     check(supervision.kind !== 'launching');
     if (supervision.kind === 'live') {
       const { pid, startTime, bootId } = supervision.identity;
@@ -461,14 +462,12 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
     if (!info) continue;
     const directory = !('authority' in input) && (input.sources.transcriptRoots.includes(path) ||
       ['locks','v0-locks','move-folder-locks'].some(name=>path===join(site.root,'roam',name)));
-    check(info.uid === BigInt(uid) && await realpath(path) === path && (directory
-      ? info.isDirectory() && (info.mode & 0o7777n) === 0o700n
-      : info.isFile() && info.nlink === 1n && (info.mode & 0o7777n) === 0o600n));
+    check(await realpath(path) === path && (directory ? userDataDirectory(info, uid) : userDataFile(info, uid)));
     data.files.push({ path, dev: info.dev, ino: info.ino });
   }
   for (const path of ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots)) {
     const info = await lstat(path);
-    check(info.isDirectory() && info.uid === uid && (info.mode & 0o7777) === 0o700 && await realpath(path) === path);
+    check(userDataDirectory(info, uid) && await realpath(path) === path);
   }
   const early='authority' in input;
   await claims(site,early?input.former:input,data);

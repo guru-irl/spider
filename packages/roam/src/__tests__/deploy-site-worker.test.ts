@@ -3,7 +3,8 @@ import {nativeClosureRelPaths} from '../deploy-native-policy';
 import {syncHelperPath,type SyncHelpers} from '../deploy-sync-helpers';
 import {observeApprovedRoots} from "../deploy-site-producers";
 import {sitePreparation} from '../deploy-site-preparation';
-import {retiredInventoryFromProof} from '../deploy-ledger-sources';
+import {openSqliteRaw} from '@spider/db-core';
+import {listSettlementStores,discoverSources,retiredInventoryFromProof} from '../deploy-ledger-sources';
 import {writerDocument} from '../deploy-writer-enrollment';
 import * as authority from '../deploy-trial-authority';
 import {withTrialRecord} from '../deploy-ledger-grant';
@@ -82,7 +83,7 @@ const all=Array.from({length:8},(_,n)=>id(n+1)),hub=all[0],machine=all[7],run=id
 const map=<T>(fn:(m:string,i:number)=>T)=>Object.fromEntries(all.map((m,i)=>[m,fn(m,i)]));
 const d=sha('release'),route={socket:'/socket',coreId:'core'};
 const die=async():Promise<never>=>{throw Error('unexpected effect');};
-async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'failed'|'early'='paused'){
+async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'failed'|'early'='paused',disposable=false){
   const root=mkdtempSync(join(realpathSync(process.env.SPIDER_GLOBAL_ROOT!), 'site-'));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const site:Site={root,runDir:join(root,'roam/deploy/runs'),agentDir:root,machine,role:'box'};
@@ -107,7 +108,10 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const manifest=canonicalJson({version:1,schema:15,archiveSha256:d,releaseSha256:d,readyAt:1000,pi:'1.2.3',lockSha256:d,entries,build:fixtureBuild.join('\n')});
   const approval={version:1,attempt:run,archiveSha256:d,manifestSha256:sha(manifest),platformsSha256:d,hub,controller:id(99),peers:all.slice(1).map(uuid=>({uuid,core:'core'}))};
   const workers=map(m=>sha(m)),settings=map(()=>hash({})),window={start:1000,end:Number.MAX_SAFE_INTEGER};
-  const scope={cohort:all.map(id=>({id,core:'core'})),limits:map(()=>({partBytes:1024,planBytes:1024})),old:workers,release:d,policy:d,helper:helpers,helperManifestSha256:sha(index),window};
+  const retire=disposable?{[machine]:{expectSha256:d,protectSha256:d,disposablePrefixes:[join(root,'trees')],
+    counts:{absent:0,stub:0,legacy:0,staleBinding:0,orphanBinding:0,disposable:1,tables:{projects:1},
+      content:{stores:0,openTodos:0,todos:0,decisions:0,runs:0,sessions:0}}}}:undefined;
+  const scope={...(retire?{retire}:{}),cohort:all.map(id=>({id,core:'core'})),limits:map(()=>({partBytes:1024,planBytes:1024})),old:workers,release:d,policy:d,helper:helpers,helperManifestSha256:sha(index),window};
   const cut={id:'ledger-v15' as const,mode:'trial' as const,attempt:run,approval:hash(approval),scope:hash(scope),release:d,old:workers,policy:d,helper:scope.helper,helperManifestSha256:scope.helperManifestSha256,window,environment:'isolated' as const};
   const unchanged=phase==='busy'||phase==='unpublished';
   const sessions=unchanged?[{home:{machine,sessionId:id(45),owner:{pid:42,birth:'prior'},epoch:1,role:'ordinary' as const,build:'old'},
@@ -158,10 +162,10 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   for(const row of log.journal){const e=row.event;if((e.kind==='permit'||e.kind==='proof' && e.role==='permit') && e.pin.machine===machine)e.pin=permit;}
   const helper=join(stageDir,helperFile);write(helper,Buffer.from('helper'));
   const delivery={machine,ref:save('delivery.json',{})};
-  const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:'linux',units:[{id:'spider-roam-supervisor-v0.service',unitFileState:'disabled',active:false}]},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},
+  const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:'linux',units:[{id:'spider-roam-supervisor-v0.service',unitFileState:'disabled',active:false}]},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},
     installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
   Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',nodeSha256:d},shim:{...shim,mode:'active'}});
-  fake.snapshot={...structuredClone(documents),native:writeNativeFixture(root,nativeClosureRelPaths(local.platform,local.arch)),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
+  fake.snapshot={...structuredClone(documents),native:writeNativeFixture(root,nativeClosureRelPaths(local.platform,local.arch)),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
   if(unchanged){
     const result=log.journal[pause.revision];
     if(result.event.kind!=='success')throw Error('pause');
@@ -559,4 +563,22 @@ it('refuses a helper when the installed native dependency no longer matches the 
   mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
   writeFileSync(file,'replaced',{mode:0o600});
   await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('snapshot-native');
+});
+
+it('passes only the retained disposable prefixes to the list and inventory walks',async()=>{
+  const {site,head,bindings,write}=await fixture('paused',true);
+  const {grant}=await physicalTrialGrant(site,run,head,bindings);
+  const scope=await grant.io.preparation.approvedScope(site),root=site.root;
+  write(join(root,'roam/machine.json'),{machineId:machine});
+  write(join(root,'roam/config.json'),{role:'box',machineId:machine,hubMachineId:hub,coreUnit:'fixture.service'});
+  mkdirSync(join(root,'sessions'),{recursive:true});
+  const catalog=openSqliteRaw(join(root,'spider.db')),journal=openSqliteRaw(join(root,'roam/journal.db'));
+  try {
+    catalog.exec('CREATE TABLE projects(project_key TEXT,real_path TEXT,git_common_dir TEXT,repo_key TEXT,db_path TEXT)');
+    journal.exec('CREATE TABLE fixture(id INTEGER)');
+  } finally {catalog.close();journal.close();}
+  const hidden=join(root,'trees','nested','project.db');write(hidden,'not a store');
+  expect(listSettlementStores(site,scope).stores).not.toContain(hidden);
+  symlinkSync(hidden,join(root,'trees','link'));
+  await expect(discoverSources(site,scope)).resolves.toMatchObject({stores:[join(root,'spider.db')]});
 });

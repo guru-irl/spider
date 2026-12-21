@@ -387,3 +387,32 @@ it('rejects a replaced approved directory before listing, settlement or inventor
   expect(()=>listSettlementStores(f.site,scope)).toThrow('snapshot-roots');
   await expect(discoverSources(f.site,scope)).rejects.toThrow();
 });
+
+it('prunes nested .spider/scratch and approved disposable trees before inspecting any files',async()=>{
+  const f=fixture(),prefix=join(f.base,'trees');
+  const scope={...f.scope,disposablePrefixes:[prefix]};
+  for(const dir of [join(f.base,'project','.spider','scratch','nested'),join(prefix,'work')]) {
+    mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'project.db'),'unreadable database');
+  }
+  expect(listSettlementStores(f.site,scope).stores).toEqual([]);
+  symlinkSync(f.catalog,join(prefix,'link'));
+  await expect(discoverSources(f.site,scope)).resolves.toMatchObject({stores:[f.catalog]});
+  mkdirSync(`${prefix}-real`);writeFileSync(join(`${prefix}-real`,'project.db'),'unregistered');
+  await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
+});
+
+it.each(['session_bindings','run_routes','roam_workspace_maps','roam_store_links','projects'])('holds a remaining disposable %s registration at inventory',async table=>{
+  const f=fixture(),prefix=join(f.base,'trees'),project=join(prefix,'missing'),file=join(project,'project.db');
+  const scope={...f.scope,disposablePrefixes:[prefix]};
+  const db=openSqliteRaw(f.catalog);
+  try {
+    db.exec('CREATE TABLE session_bindings(worktree_root TEXT); CREATE TABLE run_routes(db_path TEXT)');
+    if(table==='session_bindings') db.prepare('INSERT INTO session_bindings VALUES (?)').run(project);
+    if(table==='run_routes') db.prepare('INSERT INTO run_routes VALUES (?)').run(file);
+    if(table==='roam_workspace_maps') db.prepare('INSERT INTO roam_workspace_maps VALUES (?,?,?)').run('r','w',project);
+    if(table==='roam_store_links') db.prepare('INSERT INTO roam_store_links VALUES (?,?,?)').run('worktree:r:w',file,'native');
+    if(table==='projects') db.prepare('INSERT INTO projects VALUES (?,?,NULL,NULL,?)').run(project,project,file);
+  } finally {db.close();}
+  expect(listSettlementStores(f.site,scope).absent).toEqual([]);
+  await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
+});

@@ -69,6 +69,10 @@ test("only the selected answered option authorizes the exact release and cohort"
   const retirement=decisionApprovalText({...scope,retire:{[session]:counts}});
   expect(retirement).toContain(`${session}: absent 1, stub 2, legacy 3, stale binding 0, orphan binding 0`);
   expect(retirement).toContain("The trial does not undo retirement.");
+  const disposable=decisionApprovalText({...scope,retire:{[session]:{...counts,disposablePrefixes:["/trees","/work"],
+    disposable:3,tables:{projects:2,run_routes:1},content:{stores:2,openTodos:1,todos:4,decisions:5,runs:6,sessions:7}}}});
+  for(const detail of ['"/trees"','"/work"','disposable 3','projects 2','run_routes 1','stores 2','open todos 1','all todos 4','decisions 5','runs 6','sessions 7'])
+    expect(disposable).toContain(detail);
   expect(()=>decisionApprovalText({...scope,cohort:scope.cohort.slice(1)})).toThrow();
   const options = [{label:"Approve",effect},{label:"Decline",effect:"Do not start this deployment."}];
   writer.prepare("INSERT INTO decisions VALUES (?,?,?,?,?,?,?,?)").run(session,173,"answered",2,4,123,JSON.stringify(options),JSON.stringify({kind:"options",labels:["Approve"]}));

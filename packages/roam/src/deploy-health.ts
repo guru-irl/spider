@@ -198,6 +198,7 @@ export function createAdoptionProvider(ports:AdoptionPorts):AdoptionProvider {
       const launch = readLaunch(site,proof);
       healthAssert(launch.session === session.home.sessionId);
       const checked = await checkAdoption(site,session,input.build,proof);
+      if (!checked.ok && (checked.reason === 'placement-mismatch' || checked.reason === 'placement-unverified')) throw Error(checked.reason);
       healthAssert(checked.ok);
       launches.set(session.home.sessionId,launch);
     }
@@ -206,6 +207,7 @@ export function createAdoptionProvider(ports:AdoptionPorts):AdoptionProvider {
       const row = snapshot.rows.find(item => item.presence.sessionId === session.home.sessionId)!;
       const expected = input.adopted.find(item => item.session === session.home.sessionId);
       const owner = row.process, launch = launches.get(session.home.sessionId);
+      if (session.placement && !isDeepStrictEqual(row.terminal?.placement,session.placement)) throw Error('placement-mismatch');
       healthAssert(launch && owner.kind === "live" && owner.pi && owner.uid === session.uid && owner.birth !== session.home.owner?.birth &&
         launch.bound.pid === owner.pid && launch.bound.birth === owner.birth && launch.bound.boot === snapshot.boot && row.terminal?.id === launch.terminal.new &&
         (!expected || expected.pid === owner.pid && expected.birth === owner.birth) && row.presence.pid === owner.pid && row.presence.startIdentity === owner.birth &&
@@ -224,13 +226,17 @@ export function createAdoptionProvider(ports:AdoptionPorts):AdoptionProvider {
       !closing.unknownWriters?.some(writer => !!writer.session && wanted.has(writer.session) && ["pi","presence","lock","pending"].includes(writer.kind)) &&
       !previousBrokers.some(old => closing.auxiliaries.some(item => item.kind === "broker" && item.pid === old.pid && item.birth === old.birth)) &&
       sessions.every(session => session.home.owner && closing.absent.some(old => old.pid === session.home.owner!.pid && old.birth === session.home.owner!.birth)));
+    for (const session of sessions.filter(row => ids.has(row.home.sessionId) && row.placement)) {
+      const row = closing.rows.find(item => item.presence.sessionId === session.home.sessionId);
+      if (!isDeepStrictEqual(row?.terminal?.placement,session.placement)) throw Error('placement-mismatch');
+    }
     function rosterView(rows:typeof snapshot.rows) {
       return rows.filter(item => !!item.presence.sessionId && wanted.has(item.presence.sessionId)).map(row => {
         const {presence,process,lock,terminal,home} = row;
         return {id:presence.sessionId,process,lock,home,presence:{pid:presence.pid,birth:presence.startIdentity,file:presence.sessionFile,kind:presence.kind,mode:presence.mode,
           address:presence.hcAddress,build:presence.build,selection:presence.selection,extensionArguments:presence.extensionArguments},
           terminal:terminal && {id:terminal.id,address:terminal.address,core:terminal.core,cwd:terminal.cwd,pid:terminal.pid,birth:terminal.birth,
-            owns:process.kind === "live" && (terminal.pid === process.pid && terminal.birth === process.birth || terminal.members.some(member => member.pid === process.pid && member.birth === process.birth))}};
+            placement:terminal.placement,owns:process.kind === "live" && (terminal.pid === process.pid && terminal.birth === process.birth || terminal.members.some(member => member.pid === process.pid && member.birth === process.birth))}};
       }).sort((a,b) => (a.id ?? "") < (b.id ?? "") ? -1 : (a.id ?? "") > (b.id ?? "") ? 1 : 0);
     }
     healthAssert(isDeepStrictEqual(rosterView(snapshot.rows),rosterView(closing.rows)));
@@ -317,6 +323,7 @@ function readLaunch(site:Site,proof:RestartEvidence):LaunchEvidence {
 export async function checkAdoption(site: Site, saved: Session, build: string, restart?: RestartEvidence): Promise<Check> {
   try {
     const row = parseSession(saved), original = row.home.owner;
+    if (!row.placement) return fail('placement-unverified');
     if (!original || row.home.machine !== site.machine || !buildPattern.test(build) || !restart || !restart.launch ||
         typeof restart.pi !== "string" || !isAbsolute(restart.pi) || resolve(restart.pi) !== restart.pi || !/^[a-f0-9]{64}$/.test(restart.brokerSha256) || !Array.isArray(restart.previousBrokers) ||
         restart.previousBrokers.some(broker => !broker || !Number.isSafeInteger(broker.pid) || broker.pid <= 0 || typeof broker.birth !== "string" || !broker.birth)) return fail("owner-drift");
@@ -340,6 +347,7 @@ export async function checkAdoption(site: Site, saved: Session, build: string, r
         !home || home.sessionId !== row.home.sessionId || home.machine !== row.home.machine || home.epoch !== row.home.epoch ||
         home.owner?.pid !== process.pid || home.owner.birth !== process.birth || launch.terminal.new !== terminal.id ||
         launch.bound.pid !== process.pid || launch.bound.birth !== process.birth || launch.bound.boot !== snapshot.boot) return fail("owner-drift");
+    if (row.placement && !isDeepStrictEqual(terminal.placement,row.placement)) return fail('placement-mismatch');
     const bound = readBoundLaunch(site.root, launch.action);
     if (!bound || bound.pid !== process.pid || bound.birth !== process.birth || bound.session !== row.home.sessionId ||
         bound.permit.session !== row.home.sessionId || bound.permit.run !== restart.run || bound.permit.action !== launch.action ||

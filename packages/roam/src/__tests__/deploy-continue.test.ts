@@ -184,7 +184,7 @@ async function restart(kind:'abort'|'trial'='abort') {
   await setAdmission(site.root,run,'roster');
   const id = home.sessionId, cwd = site.root, file = join(cwd,'session.jsonl');
   const selection = {provider:'local',model:'model',thinking:'high' as const};
-  const session:Session = {home,uid:process.getuid!(),boot:'boot',createdAt:1,kind:'resident',launcher:'herdr-pane',core:'core',terminal:'t1',file,cwd,...selection};
+  const session:Session = {home,uid:process.getuid!(),boot:'boot',createdAt:1,kind:'resident',launcher:'herdr-pane',core:'core',terminal:'t1',file,cwd,...selection,placement:{space:null,tab:null}};
   const text = [
     {type:'session',id,version:3,cwd},
     {type:'model_change',id:'a',parentId:null,provider:'local',modelId:'model'},

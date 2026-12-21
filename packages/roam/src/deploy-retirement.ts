@@ -153,7 +153,7 @@ export function retirementProvider(ports:RetirementProviderPorts):Provider {
       }
       else {
         const authorization=auditAuthorization(site,q,input.approved);
-        const options={root:site.root,expectFile:artifactPath(site,input.expect.from.run,input.expect.from.action,input.expect.from.slot,input.expect.artifact.name),
+        const options={root:site.root,disposablePrefixes:input.approved.disposablePrefixes,expectFile:artifactPath(site,input.expect.from.run,input.expect.from.action,input.expect.from.slot,input.expect.artifact.name),
           protectFile:artifactPath(site,input.protect.from.run,input.protect.from.action,input.protect.from.slot,input.protect.artifact.name),authorization,holders:ports.holders};
         const preview=await retireStores(options);
         await exclude(site,q,unchanged);

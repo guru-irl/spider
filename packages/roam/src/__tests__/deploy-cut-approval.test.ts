@@ -270,3 +270,17 @@ test("a modified cut or scope digest is rejected",async ({onTestFinished})=>{
   value.cut.mode="apply";writeFileSync(file,canonicalJson(value),{mode:0o600});
   await expect(readCut(root,f.a,pin)).rejects.toThrow();
 });
+
+test("disposable approval binds normalized prefixes and disclosed counts",({onTestFinished})=>{
+  const {scope}=fixture(setup(onTestFinished));
+  const counts={absent:0,stub:0,legacy:0,staleBinding:0,orphanBinding:0,disposable:2,tables:{projects:2},
+    content:{stores:1,openTodos:1,todos:2,decisions:3,runs:4,sessions:5}};
+  const approve=(disposablePrefixes:string[],values=counts)=>describeCutScope({...scope,retire:{[id(1)]:{
+    expectSha256:h("1"),protectSha256:h("2"),disposablePrefixes,counts:values}}},window).scopeSha256;
+  const digest=approve(["/a","/b"]);
+  expect(approve(["/a"])).not.toBe(digest);
+  expect(approve(["/a","/b"],{...counts,content:{...counts.content,runs:3}})).not.toBe(digest);
+  for (const prefixes of [["relative"],["/"],["/a/../b"],["/b","/a"],["/a","/a"],[]]) expect(()=>approve(prefixes)).toThrow();
+  expect(()=>approve(["/a"],{...counts,disposable:1})).toThrow();
+  expect(()=>approve(["/a"],{...counts,content:{...counts.content,todos:0}})).toThrow();
+});

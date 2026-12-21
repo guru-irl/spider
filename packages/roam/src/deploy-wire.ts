@@ -12,10 +12,12 @@ export type { Job, Check } from "./maintenance-jobs";
 export type IO = { out(text:string):void; err(text:string):void };
 export type Site = { root:string; agentDir:string; machine:MachineId; role:"hub"|"box"; runDir:string };
 export type Artifact = { name:string; sha256:Digest; bytes:number };
+export type Placement = {space:string|null;tab:string|null};
 export type Session = {
   home:Home; kind:"managed"|"resident"; launcher:"herdr-pane"|"herdr-shell-child";
   uid:number; createdAt:number; boot:string; core:string; terminal:string; cwd:string; file:string;
   provider:string; model:string; thinking:"off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max";
+  placement?:Placement;
 };
 export type Roster = { sessions:readonly Session[]; jobs:readonly Job[]; external:Artifact; writers:Artifact;
   busy:readonly {session:string;kind:"turn"|"child"|"write";ageMs:number}[] };
@@ -70,7 +72,9 @@ export function isArtifact(v:unknown):v is Artifact {
   return shape(v,"name sha256 bytes") && filename(v.name) && digest(v.sha256) && uint(v.bytes);
 }
 export function parseSession(value:unknown):Session {
-  check(shape(value,"home kind launcher uid createdAt boot core terminal cwd file provider model thinking"));
+  check(shape(value,"home kind launcher uid createdAt boot core terminal cwd file provider model thinking","placement"));
+  if (Object.hasOwn(value,"placement")) check(shape(value.placement,"space tab") &&
+    [value.placement.space,value.placement.tab].every(v => v === null || text(v,256)));
   const {home:h,kind,launcher,uid,createdAt,boot,core,terminal,cwd,file,provider,model,thinking} = value;
   check(shape(h,"sessionId machine epoch owner role build") && uuid(h.sessionId) && isMachineId(h.machine) &&
     (h.role === "ordinary" || h.role === "router" || h.role === "controller") && (h.build === null || text(h.build)) &&

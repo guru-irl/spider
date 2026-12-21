@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { deployEnrolled, readAdmission } from "./deploy-admission";
 import { withMaintenanceLock } from "./maintenance";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
@@ -8,9 +8,25 @@ import { canonicalJson, type IO } from "./deploy-wire";
 import { selectRetireCandidates, type RetireCounts, type RetireHolderPort } from "./store-retire";
 
 export type SelectRetirementSummary = { counts: RetireCounts; held: Record<string, number>; expectSha256: string | null; protectSha256: string };
-export type SelectRetirementOptions = { root: string; protectFile: string; outDir: string; holders?: RetireHolderPort };
+export type SelectRetirementOptions = { root: string; protectFile: string; outDir: string; disposablePrefixes?: readonly string[]; holders?: RetireHolderPort };
 const sha=(bytes:Buffer)=>createHash("sha256").update(bytes).digest("hex");
 const canonicalPath=(value:string)=>isAbsolute(value) && resolve(value)===value && !/[\u0000-\u001f\u007f]/.test(value);
+
+export function normalizeDisposablePrefixes(input:readonly string[]):string[] {
+  const prefixes=new Set<string>();
+  for (const raw of input) {
+    if (!isAbsolute(raw) || raw.length>4096 || /[\u0000-\u001f\u007f]/.test(raw)) throw Error("disposable-prefix-invalid");
+    let current=sep as string;
+    for (const part of raw.split(sep)) {
+      current=resolve(current,part);
+      const st=lstatSync(current,{throwIfNoEntry:false});
+      if (st && !st.isDirectory()) throw Error("disposable-prefix-invalid");
+    }
+    if (current===sep) throw Error("disposable-prefix-invalid");
+    prefixes.add(current);
+  }
+  return [...prefixes].sort();
+}
 
 /** Selection only writes private inputs and the operator's held list, never the catalog. */
 export async function selectRetirement(options: SelectRetirementOptions): Promise<SelectRetirementSummary> {
@@ -26,11 +42,14 @@ export async function selectRetirement(options: SelectRetirementOptions): Promis
     const report=join(outDir,"held.json");
     if (lstatSync(report,{throwIfNoEntry:false})) throw Error("out-exists");
     const protect=privateBytes(protectFile,4*1024*1024);
-    const selection=await selectRetireCandidates(root,protectFile,holders);
+    const disposablePrefixes=normalizeDisposablePrefixes(options.disposablePrefixes ?? []);
+    const selection=await selectRetireCandidates(root,protectFile,holders,disposablePrefixes);
     if (!privateBytes(protectFile,4*1024*1024).equals(protect) || canonicalJson(await readAdmission(root))!==canonicalJson(admission)) throw Error("selection-changed");
     const expect=selection.entries.length ? Buffer.from(canonicalJson(selection.entries)) : null;
     if (expect && expect.length>4*1024*1024) throw Error("selection-too-large");
-    const heldBytes=Buffer.from(canonicalJson({version:1,held:selection.held,orphans:selection.orphans}));
+    const stores=new Map(selection.entries.flatMap(e=>e.kind==="disposable-registration" ? e.stores.map(s=>[s.path,s] as const) : []));
+    const heldBytes=Buffer.from(canonicalJson({version:1,held:selection.held,orphans:selection.orphans,
+      ...(disposablePrefixes.length?{disposablePrefixes,stores:[...stores.values()]}:{})}));
     if (heldBytes.length>16*1024*1024) throw Error("selection-too-large");
     for (const dir of [join(root,"roam"),join(root,"roam/deploy"),join(root,"roam/deploy/cut-inputs")]) privateDirectory(dir);
     const base=join(root,"roam/deploy/cut-inputs"), protectSha256=sha(protect), expectSha256=expect && sha(expect);

@@ -74,7 +74,7 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
   const grant:TrialGrant={approved,raw,ports,io:{sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),
-    preparation:{...preparation,...sitePreparation(record,cold),cold,backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>{await current();return structuredClone(discovery);}},pins,
+    preparation:{...preparation,...sitePreparation(record,cold),cold,backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
   return {grant,record,site,legacy};
 }

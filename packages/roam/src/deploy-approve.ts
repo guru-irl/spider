@@ -27,7 +27,8 @@ import { retirementCountsEligible } from "./deploy-retirement-inputs";
 export type DeployOperation = "trial"|"compatible"|"migration";
 export type MigrationApproval = {scopeSha256:string;contextSha256:string;environment:"isolated"|"live";
   window:{start:number;end:number};mode:"trial"|"apply"};
-export type DecisionScope = {archivePrefix:string;releaseSha256:string;operation:DeployOperation;cohort:readonly string[];migration?:MigrationApproval;retire?:Readonly<Record<string,RetireScope["counts"]>>};
+type DecisionCounts = RetireScope["counts"] & Pick<RetireScope,"disposablePrefixes">;
+export type DecisionScope = {archivePrefix:string;releaseSha256:string;operation:DeployOperation;cohort:readonly string[];migration?:MigrationApproval;retire?:Readonly<Record<string,DecisionCounts>>};
 export type DecisionUse = {session:string;number:number;revision:number;answerSeq:number};
 export type MigrationApprovalBinding = {approval:Approval;release:string;operation:"trial"|"migration";scope:string;context:string;
   environment:"isolated"|"live";window:{start:number;end:number};mode:"trial"|"apply";used:boolean};
@@ -71,7 +72,11 @@ function retirementText(sites:DecisionScope["retire"]):string {
   if (!sites || !Object.keys(sites).length) return "";
   const lines=Object.keys(sites).sort().map(id=>{
     const counts=sites[id];
-    return `${id}: absent ${counts.absent}, stub ${counts.stub}, legacy ${counts.legacy}, stale binding ${counts.staleBinding}, orphan binding ${counts.orphanBinding}`;
+    const base=`${id}: absent ${counts.absent}, stub ${counts.stub}, legacy ${counts.legacy}, stale binding ${counts.staleBinding}, orphan binding ${counts.orphanBinding}`;
+    if (counts.disposable===undefined) return base;
+    const c=counts.content, tables=Object.entries(counts.tables).sort(([a],[b])=>a<b?-1:1).map(([name,n])=>`${name} ${n}`);
+    return `${base}, disposable ${counts.disposable} under ${canonicalJson(counts.disposablePrefixes)} (${tables.join(", ")}), `+
+      `stores ${c.stores}, open todos ${c.openTodos}, all todos ${c.todos}, decisions ${c.decisions}, runs ${c.runs}, sessions ${c.sessions}`;
   });
   return ` Catalog retirement: ${lines.join("; ")}. The trial does not undo retirement.`;
 }
@@ -226,10 +231,10 @@ function checkedScope(bytes:Buffer,migration:MigrationApproval):Scope {
 }
 function retirementCounts(input:Scope):DecisionScope["retire"] {
   if (!input.retire) return undefined;
-  const sites:Record<string,RetireScope["counts"]>={};
+  const sites:Record<string,DecisionCounts>={};
   for (const [id,row] of Object.entries(input.retire)) {
     if (!row || !retirementCountsEligible(row.counts)) throw Error("retirement-orphans-unreviewed");
-    sites[id]=row.counts;
+    sites[id]=row.disposablePrefixes ? {...row.counts,disposablePrefixes:row.disposablePrefixes} : row.counts;
   }
   return sites;
 }

@@ -6,6 +6,9 @@ import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { PiSpawnRequest } from '@spider/herdr/sessions/launcher';
+import type { HcClient, TerminalAddress } from '@spider/herdr';
+import { createHcClient } from '@spider/herdr/client/hc';
+import { localHerdrConnection } from './relocate/local';
 import { exactLaunchArgv } from '@spider/herdr/sessions/launch-limits';
 import { launchHandoffPath } from '@spider/herdr/sessions/launch-handoff';
 import { artifactPath, canonicalJson, encodeRequest, parseRequest, parseSession, strictFleetJson, type Artifact, type Check, type Roster, type Request, type Session, type Site } from './deploy-wire';
@@ -207,6 +210,7 @@ export type RestartPorts = {
   snapshot(site:Site,sessions:readonly Session[]):Promise<ProcessSnapshot>;
   exact(site:Site,inputs:RestartInputs):Promise<Parameters<typeof createExactLaunchAdapter>[0]>;
   terminalInfo(site:Site,core:RestartInputs['core'],terminal:string):Promise<RestartTerminal>;
+  setLabels?(site:Site,core:RestartInputs['core'],terminal:string,labels:Readonly<Record<string,string|null>>,session:string,action:string):Promise<void>;
   /** Return absent only after independently proving no labelled terminal or successor process. */
   observeUnbound(site:Site,q:Request,session:Session,core:RestartInputs['core']):Promise<'absent'|'present'|'unknown'>;
   terminalRun?(core:RestartInputs['core'],request:PiSpawnRequest):Promise<{terminal:string}>;
@@ -299,6 +303,31 @@ function verifyTerminal(info:RestartTerminal,site:Site,session:Session,owner:Res
       info.session !== session.home.sessionId || info.operation !== q.action) throw Error('restart-unverified');
   verifyRestartArgv(site,session,q,info.argv,pi);
 }
+export async function setVerifiedPlacementLabels(client:Pick<HcClient,'identity'|'get'|'setLabels'>,core:RestartInputs['core'],terminal:string,session:string,action:string,labels:Readonly<Record<string,string|null>>):Promise<void> {
+  const verifyCore = async () => {
+    const identity = await client.identity();
+    if (identity.coreId !== core.coreId || identity.socket !== core.socket) throw Error('restart-unverified');
+  };
+  const address = terminal as TerminalAddress;
+  const verifyTerminal = async () => {
+    const current = await client.get(address);
+    if (current.address !== address || current.state !== 'live' || current.labels['spider.session'] !== session || current.labels['spider.roam.operation'] !== action) throw Error('restart-unverified');
+    return current;
+  };
+  await verifyCore();
+  const before = await verifyTerminal();
+  if (Object.entries(labels).some(([key,value]) => before.labels[key] !== undefined && before.labels[key] !== value)) throw Error('placement-mismatch');
+  await client.setLabels(address,labels);
+  await verifyCore();
+  const after = await verifyTerminal();
+  if (Object.entries(labels).some(([key,value]) => (after.labels[key] ?? null) !== value)) throw Error('placement-mismatch');
+}
+async function setPlacementLabels(site:Site,core:RestartInputs['core'],terminal:string,labels:Readonly<Record<string,string|null>>,session:string,action:string):Promise<void> {
+  const {binary,env} = localHerdrConnection(site.root);
+  const client = createHcClient({binary,env:{...env,HC_SOCKET:core.socket,PI_CODING_AGENT_DIR:site.agentDir}});
+  try { await setVerifiedPlacementLabels(client,core,terminal,session,action,labels); }
+  finally { await client.dispose(); }
+}
 function publishRestartArtifact(site:Site,q:Request,name:string,value:unknown):Artifact {
   const bytes = Buffer.from(canonicalJson(value)), path = artifactPath(site,q.run,q.action,'act',name);
   if (lstatSync(path,{throwIfNoEntry:false})) {
@@ -313,6 +342,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   if (q.role !== 'act' || !isDeepStrictEqual(roster.sessions,inputs.sessions) || ports.expectedWorker(site,q) !== q.workerSha256) throw Error('restart-input-invalid');
   const scope = verifySpec(site,q,inputs,ports);
   const session = inputs.sessions.find(item => item.home.sessionId === q.session)!;
+  if (!session.placement) throw Error('placement-unverified');
   const pins = readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict), pin = pins.find(item => item.session === q.session);
   if (!pin) throw Error('restart-census-invalid');
   if (inputs.strict === 'migration') {
@@ -355,7 +385,12 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
           return result;
         } finally { invocationSettled = true; }
       },secret)};
-      const adapter = createExactLaunchAdapter({...exact,hc});
+      // Never rediscover labels from an unrelated or later terminal during a deploy.
+      const placement = session.placement;
+      const labels:Record<string,string> = {};
+      if (placement?.space !== null && placement?.space !== undefined) labels['herdr.space'] = placement.space;
+      if (placement?.tab !== null && placement?.tab !== undefined) labels['herdr.tab'] = placement.tab;
+      const adapter = createExactLaunchAdapter({...exact,hc,base:{...base,placementLabels:async()=>labels,placementFallback:()=>labels}});
       let launched:Awaited<ReturnType<typeof adapter.launch>>;
       try {
         launched = await adapter.launch({sessionId:session.home.sessionId,file:session.file,cwd:session.cwd,sha256:pin.sha256,
@@ -391,6 +426,21 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   verifyTerminal(terminal,site,session,view.owner,q,inputs.pi.path);
   if (captured && !isDeepStrictEqual(captured,terminal.argv) || replyTerminal && replyTerminal !== view.owner.terminal) throw Error('restart-unverified');
   const index = inputs.sessions.findIndex(item => item.home.sessionId === q.session), terminalMap = {[session.terminal]:view.owner.terminal};
+  if (session.placement) {
+    const readPlacement = async () => {
+      const fresh = await ports.snapshot(site,inputs.sessions);
+      const owner = verifyRestartedOwner(session,fresh,findBoundLaunch(site.root,q.run,inputs.generation,session.home.sessionId),inputs.expectedBuild,q.run,q.action,inputs.generation);
+      if (owner.terminal !== view.owner!.terminal) throw Error('restart-unverified');
+      return fresh.rows.find(row => row.presence.sessionId === session.home.sessionId)?.terminal?.placement;
+    };
+    const before = await readPlacement();
+    const artifact = artifactPath(site,q.run,q.action,'act',`launch-${index}.json`);
+    if (!lstatSync(artifact,{throwIfNoEntry:false}) && (session.placement.space !== null || session.placement.tab !== null)) {
+      if (!before || (before.space !== null && before.space !== session.placement.space) || (before.tab !== null && before.tab !== session.placement.tab)) throw Error('placement-mismatch');
+      await (ports.setLabels ?? setPlacementLabels)(site,inputs.core,view.owner.terminal,{'herdr.space':session.placement.space,'herdr.tab':session.placement.tab},session.home.sessionId,q.action);
+    }
+    if (!isDeepStrictEqual(await readPlacement(),session.placement)) throw Error('placement-mismatch');
+  }
   const bound = {pid:view.owner.pid,birth:view.owner.birth,boot:view.owner.boot};
   const launch = publishRestartArtifact(site,q,`launch-${index}.json`,{run:q.run,action:q.action,session:q.session,argv:terminal.argv,cwd:session.cwd,
     selection:inputs.selection,terminal:{prior:session.terminal,new:view.owner.terminal},bound});
@@ -425,6 +475,7 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       if (q.role !== 'observe' || nonce !== q.nonce || ports.expectedWorker(site,q) !== q.workerSha256) throw Error('restart-input-invalid');
       const inputs = ports.readInputs(site,q,parseRestartInputs);
       const scope = verifySpec(site,q,inputs,ports);
+      if (!inputs.sessions.find(item => item.home.sessionId === q.session)?.placement) throw Error('placement-unverified');
       readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict);
       const admission = await readAdmission(site.root);
       if (admission.state !== 'valid' || admission.mode !== 'roster' || admission.run !== q.run || admission.generation !== inputs.generation ||
@@ -433,6 +484,11 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       if (!view.owner || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection)) throw Error('restart-unverified');
       const terminal = await ports.terminalInfo(site,inputs.core,view.owner.terminal);
       verifyTerminal(terminal,site,session,view.owner,q,inputs.pi.path);
+      if (session.placement) {
+        const snapshot = await ports.snapshot(site,inputs.sessions);
+        const owner = verifyRestartedOwner(session,snapshot,findBoundLaunch(site.root,q.run,inputs.generation,session.home.sessionId),inputs.expectedBuild,q.run,q.action,inputs.generation);
+        if (owner.terminal !== view.owner.terminal || !isDeepStrictEqual(snapshot.rows.find(row => row.presence.sessionId === session.home.sessionId)?.terminal?.placement,session.placement)) throw Error('placement-mismatch');
+      }
       const index = inputs.sessions.findIndex(item => item.home.sessionId === q.session), terminals = {[session.terminal]:view.owner.terminal};
       const bound = {pid:view.owner.pid,birth:view.owner.birth,boot:view.owner.boot};
       const expected = {run:q.run,action:q.action,session:q.session,argv:terminal.argv,cwd:session.cwd,

@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import { hash } from '@spider/herdr/sessions/registry';
+import { inspectIntentViews } from '../intent';
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -64,4 +66,18 @@ it.each(['catalog', 'project', 'wal', 'shm'])('refuses writable %s evidence', as
   const f = fixture();
   chmodSync(kind === 'catalog' ? f.catalog : kind === 'project' ? f.project : kind === 'wal' ? `${f.project}-wal` : `${f.catalog}-shm`, 0o664);
   await expect(f.sample()).rejects.toThrow(/ledger-(?:writer-incomplete|former-writers-incomplete)/);
+});
+
+it('reads discovered intent files without making the private runtime reader more permissive', async () => {
+  const f = fixture(), intents = join(f.root, 'roam/intents'), sessionId = 'session-1';
+  const path = join(intents, `${hash(sessionId)}.json`);
+  mkdirSync(intents); chmodSync(intents, 0o755);
+  const intent = { sessionId, epoch: 2, desired: 'running', suspended: null, file: f.file, cwd: f.root, moveId: 'move-1' };
+  writeFileSync(path, JSON.stringify({ version: 1, value: { intent, failures: [], supervision: { kind: 'idle', nextAttemptAt: null } } }));
+  chmodSync(path, 0o644);
+  expect((await f.discover()).state).toContain(path);
+  await expect(inspectIntentViews(f.root)).rejects.toThrow('Unsafe hosting state');
+  expect(statSync(path).mode & 0o7777).toBe(0o644);
+  chmodSync(path, 0o664);
+  await expect(f.discover()).rejects.toThrow('ledger-former-writers-incomplete');
 });

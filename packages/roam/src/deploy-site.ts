@@ -433,7 +433,7 @@ function storeDelta(run: FleetRun, q: Request, delta: Delta) {
   immutable(deltaFile(run, q.action), data);
 }
 function authenticateDelta(run: FleetRun, delta: Delta, receipt: WireReceipt) {
-  const refs = [delta.stage, delta.roster, delta.writers, delta.external, delta.priorTree, delta.journal, delta.census, delta.replacements];
+  const refs = [delta.stage, delta.proof, delta.roster, delta.writers, delta.external, delta.priorTree, delta.journal, delta.census, delta.replacements];
   for (const ref of refs) if (ref) {
     check(ref.from.run === receipt.run && ref.from.action === receipt.action && ref.from.slot === "act" && receipt.artifacts.some(a => same(a, ref.artifact)));
   }
@@ -476,6 +476,8 @@ export function readSiteRecord(run: FleetRun, machine: MachineId): SiteRecord | 
     }
     if (intent.step === "stage") {
       check(!record && delta.roster && delta.external && delta.writers && delta.proof && delta.stage && delta.priorTree && delta.sessions && delta.jobs);
+      if (run.spec.version === 3) check(delta.proof.artifact.name === "legacy-capability.json" &&
+        delta.stage.artifact.name === "proof.json" && same(delta.proof.from, delta.stage.from));
       record = {
         roster: delta.roster, external: delta.external, writers: delta.writers, proof: delta.proof, stage: delta.stage, priorTree: delta.priorTree,
         sessions: delta.sessions.map(parseSession), jobs: delta.jobs, launches: {}, terminals: {}
@@ -526,8 +528,10 @@ async function project(run: FleetRun, q: Request, refs: Ref[], ports: SitePorts)
       const value = strictFleetJson(savedBytes(run, roster)) as Roster;
       const external = find(value.external.name), writers = find(value.writers.name);
       check(same(external.artifact, value.external) && same(writers.artifact, value.writers) && value.jobs.every(validJob));
-      const proof = await ports.stageProofRef(run, q, stage);
-      check(proof.from.run === q.run);
+      const launch = await ports.stageProofRef(run, q, stage);
+      check(same(launch, stage));
+      const proof = ports.cut ? find("legacy-capability.json") : launch;
+      check(same(proof.from, stage.from));
       return { stage, proof, roster, priorTree, external, writers, jobs: value.jobs, sessions: value.sessions.map(parseSession) };
     }
     case "pause": return { journal: find("journal.json") };

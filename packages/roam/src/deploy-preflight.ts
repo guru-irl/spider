@@ -558,6 +558,17 @@ export function pauseProof(run:FleetRun,q:Request,stage:StageProofRef):StageProo
   requireProof(proof && proof.version === 1 && proof.run === saved.nonce && proof.machine === q.target && proof.releaseSha256 === run.spec.releaseSha256 &&
     proof.stageSha256 === run.spec.archiveSha256 && proof.mode === "compatible" && proof.result === "pass" && Number.isSafeInteger(proof.observedAt) &&
     proof.observedAt >= saved.intentAt && proof.expiresAt === proof.observedAt + 120000 && proof.expiresAt > Date.now());
+  if (run.spec.version===3) {
+    const matching=receipt.artifacts.filter(a=>a.name==='legacy-capability.json');
+    requireProof(matching.length===1);
+    const [artifact]=matching,data=privateBytes(join(base,artifact.name),MB);
+    requireProof(data.length===artifact.bytes && hash(data)===artifact.sha256);
+    const capability=strictFleetJson(data) as {version:number;run:string;machine:string;cut:string;stage:Artifact;release:Release};
+    requireProof(data.toString()===canonicalJson(capability) && capability.version===1 && capability.run===q.run &&
+      capability.machine===q.target && capability.cut===hash(canonicalJson(run.spec.cut)) && isDeepStrictEqual(capability.stage,stage.artifact) &&
+      capability.release.releaseSha256===run.spec.releaseSha256 && capability.release.archiveSha256===run.spec.archiveSha256);
+    return {from:structuredClone(stage.from),artifact};
+  }
   return structuredClone(stage);
 }
 

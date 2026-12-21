@@ -8,7 +8,7 @@ import type { Digest } from "./fleet-record";
 import type { Artifact, Check, Request, Site } from "./deploy-wire";
 import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from "./deploy-inhibit";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
-import { publishedBoxRecord, publishedInertRecord, type PublicationRecordBinding } from "./deploy-publication-record";
+import { publishedInertRecord, type PublicationRecordBinding } from "./deploy-publication-record";
 
 export type BeforePublish = (site:Site,prior:Artifact,from:At,journal:Ref,route:PinnedCoreRoute,at:At)=>Promise<void>;
 export type LegacyPublication = {prior(site:Site,q:Request):Promise<{tree:Ref;sha:Digest;path:string}>;inert(site:Site,q:Request):Promise<{bytes:Buffer;sha256:Digest;successor:Ref}>;beforePublish:BeforePublish};
@@ -39,6 +39,8 @@ export type PublicationPorts = {
   installContext(d:Driver,pin:Pin):Promise<{site:Site;q:Request}>;
   installCold(d:Driver,pin:Pin):Promise<ColdRead>;
   publicationBinding(d:Driver,pin:Pin):Promise<PublicationRecordBinding>;
+  /** Run publishedBoxRecord at the pinned box, independently of installed(). */
+  boxRecord?(site:Site,q:Request,binding:PublicationRecordBinding):Promise<{sha:string;manifestSha256:string;path:string}>;
   installed(d:Driver,pin:Pin,inertSha256:Digest):Promise<InstalledReadback>;
 };
 export type BeforePublishCold = (site:Site,prior:Artifact,from:At,journal:Ref,route:PinnedCoreRoute,at:At)=>Promise<ColdRead>;
@@ -126,7 +128,12 @@ export function createLedgerPublication(p:PublicationPorts):{ledgerPublication(s
         requireCold(await p.installCold(d,pin));
         const binding = await p.publicationBinding(d,pin);
         if (site.role === "hub") await publishedInertRecord(site,q,legacy,binding);
-        else await publishedBoxRecord(site,q.run,binding);
+        else {
+          requireValid(p.boxRecord);
+          const saved=await p.boxRecord(site,q,structuredClone(binding));
+          requireValid(saved.sha===binding.archiveSha256 && saved.manifestSha256===binding.manifestSha256 &&
+            saved.path===resolve(binding.packageDir,".spider-deploy/published.json"));
+        }
         const readback = await p.installed(d,pin,shim.sha256);
         requireValid(readback && readback.machine === pin.machine && readback.shimSha256 === shim.sha256 && readback.checks &&
           [readback.checks.modes,readback.checks.node,readback.checks.native,readback.checks.settings,readback.checks.pointer,

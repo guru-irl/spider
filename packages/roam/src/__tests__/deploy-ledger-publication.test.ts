@@ -1,4 +1,5 @@
 import {helperPins} from './deploy-helper-fixture';
+import { publishedBoxRecord } from "../deploy-publication-record";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -77,6 +78,7 @@ function fixture() {
     async installCold(_d,pin) {return cold(find(pin.machine));},
     async publicationBinding(_d,pin) {const row = find(pin.machine);
       return {packageDir:row.release,archiveSha256:cut.release,manifestSha256:row.manifestSha256};},
+    async boxRecord(site,q,binding){return publishedBoxRecord(find(site.machine).site,q.run,binding);},
     async installed(_d,pin) {
       const row = find(pin.machine), file = (name:string) => join(row.release,name);
       const matches = (name:string,value:string):Check => {try {return readFileSync(file(name),"utf8") === value ? good : bad;} catch {return bad;}};

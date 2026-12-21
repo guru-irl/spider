@@ -495,7 +495,7 @@ export function writerIO(site: Site, authority?: WriterAuthority, roots: readonl
 }
 
 type ProcessRow = { pid: number; parent: number; group: number; uid: number; command: string };
-function deployExecutable(value:string):boolean {
+export function deployExecutable(value:string):boolean {
   return /(?:^|[\s/])(pi(?:-coding-agent)?|spider(?:[.-][\w.-]+)?|deploy-job)(?=\s|$)|\/(?:dist\/roam\/cli|intercom\/broker|subagent-supervisor)\.mjs(?=\s|$)/i.test(value);
 }
 

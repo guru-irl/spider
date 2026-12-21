@@ -1,3 +1,10 @@
+import {activateMigrationShim} from './deploy-migration-adoption';
+import {loaderExclusion} from './deploy-loader-exclusion';
+import {generatePinnedShim,readInstallStage} from './deploy-box';
+import {readInputs} from './deploy-action';
+import {parseInstallActionInputs} from './deploy-install';
+import {readPublishedRecord} from './deploy-publication-record';
+import {join} from 'node:path';
 import type {SiteReadiness} from './deploy-preflight';
 import {sitePreparation} from './deploy-site-preparation';
 import {noChangeHandler} from './deploy-site-no-change';
@@ -37,7 +44,14 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
   const sources=siteSources(record,bindings.triggers),site={...local,[ledgerSources]:sources};
   const basis=await preStopScope(record);
   const legacy=siteBootstrap(record,site,sources,basis,bindings.probe);
-  const fence=siteFence(site,record,{basis,legacy:legacy.hooks},()=>{
+  const fence=siteFence(site,record,{basis,legacy:legacy.hooks,async loaderPins(){
+    await current();
+    if(!enrolled.length)return [];
+    requireSite(bindings.probe.loaderPins,'loader-lifetime-missing');
+    const pins=await bindings.probe.loaderPins(record);
+    requireSite(pins.every(pin=>pin.releaseSha256===record.install.treeSha256),'loader-release');
+    await current();return pins;
+  }},()=>{
     const {pause,inputs}=readTrialRoster(state,site),parent=pause.action;
     requireSite(inputs.proof.from.action===inputs.stage.from.action && inputs.proof.from.slot==='act' &&
       inputs.proof.artifact.name==='legacy-capability.json','legacy-capability-origin');
@@ -144,6 +158,22 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
   const confirmNoChange=noChangeHandler(bindings.ports);
   return {
     confirmNoChange,
+    async activate(site,q,input){
+      const record=await retained(site,q,input.head);
+      const target={...site,[ledgerSources]:siteSources(record,bindings.triggers)};
+      const from={run:q.run,action:q.action,slot:q.slot};
+      const artifact=await activateMigrationShim(record,q,input.root,async(publication,action)=>{
+        const request=parseRequest(privateBytes(artifactPath(site,q.run,action,'act','request.json'),65536));
+        const {verification}=readInputs(site,request,parseInstallActionInputs);
+        requireSite(request.action===action && request.role==='act' && request.specSha256===record.state.specSha256 &&
+          request.workerSha256===record.approved.workers[site.machine] && request.run===q.run,'activation-input');
+        const stage=await readInstallStage(site,request,publication);
+        return generatePinnedShim(site,stage,join(verification.installedRoot,'dist/extension.js'),publication.shimSha256);
+      },publication=>loaderExclusion(record,target,from,publication));
+      const current=await readPublishedRecord(site,{mode:'active'});
+      requireSite(current.sha===record.approved.archiveSha256 && current.manifestSha256===record.approval.manifestSha256,'activation-publication');
+      return {machine:site.machine,ref:{from,artifact}};
+    },
     refresh:(site,q,input)=>run(site,q,input.head,(ctx,worker)=>refresh(ctx,worker,q,input,bindings)),
     async roster(site,q,input){const record=await retained(site,q,input.head);return {sessions:readTrialRoster(record.state,site).roster.sessions};},
     async revoke(site,q,input){

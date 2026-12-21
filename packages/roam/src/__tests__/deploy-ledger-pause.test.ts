@@ -59,7 +59,8 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const childArgv = new Map<number,string[]>();
     site.agentDir = join(site.runDir, 'agent');
     mkdirSync(site.agentDir, { recursive:true, mode:0o700 });
-    const state = { transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
+    const order:string[]=[];
+    const state = { missingPin:false, pinDrift:false, readbackMissing:false,transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
       alive: true, childLive: false, childOutlives: false, childWaits: 0, childExitAfterWait: 0, childArgvChanged: false, childMissingCensus: false, childHolds: false,
       replace: false, lateChild: false, newShell: false, shell: false, guarded: true, markerCrash: false, coldUnknown: false,
       seq: 1, generation: 1, closes: 0, refreshes: 0, coldReads: 0, journal: false, legacy: false, compatible: false };
@@ -81,18 +82,19 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     };
     const ports: FencePorts = {
       readInputs: (_site, request, parse) => parse(request.action === digest('shim'+machine) ? { capability: inputs.proof } : inputs),
-      legacy: { preflight: async () => inputs.proof.artifact, fence: async (_, request) => {
+      legacy: { preflight: async () => inputs.proof.artifact, fence: async (_, request, recheck) => {
         expect(request.action).not.toBe(pauseAction);
         expect(state.startedAt).toBeGreaterThan(0);
-        state.legacy = true;
+        if(state.pinDrift)state.missingPin=true;
+        await recheck!();order.push('shim');state.legacy = true;
         return artifact('shim.json');
       } },
-      inhibit: async () => ({ check: manager(), journal: ref('journal.json', pauseAction) }),
+      inhibit: async () => {order.push('inhibit');return { check: manager(), journal: ref('journal.json', pauseAction) };},
       check: async (_site, _prior, _journal, _route, at) => {
         if (checks.has(at.slot)) throw Error('duplicate-inhibited.json');
         checks.add(at.slot);
         if (state.login && checks.size === 2) state.generation++;
-        return manager();
+        order.push('readback');return {...manager(),readbackSha256:state.readbackMissing?undefined:digest('restarters')};
       },
       snapshot: async () => ({ boot: clock.boot, uid: row.uid, rows: state.alive ? [{
         home: { ...row.home, role: 'ordinary' }, presence: { version: 1, sessionId: session as SessionId, pid: owner.pid, startIdentity: owner.birth,
@@ -130,10 +132,14 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
             snapshot:{from:{run:q.run,action:'snapshot',slot:`observe-${'1'.repeat(32)}`},artifact:artifact('snapshot.json')} },
           legacyRequest: { ...q, action: digest('shim'+machine) },
           close: async () => {
+            order.push('close');
             if (!state.startedAt) { state.startedAt = clock.now(); state.closes++; }
             if (state.markerCrash) throw Error('marker');
             return fence();
           },
+          checkpoint:async()=>state.guarded?fence():null,
+          loaderPins:async()=>empty || state.missingPin?[]:[{session,boot:row.boot,pid:owner.pid,birth:owner.birth,build:row.home.build!,
+            releaseSha256:digest('release'),reloadAuto:false,lifetime:true,manualReloadBlocked:true}],
           guard: async () => state.guarded && state.legacy && state.startedAt ? fence() : null,
           journal: async () => { state.journal = true; },
           readback: async at => ({ ...at, slot: 'observe-' + digest(String(ordinal++)).slice(0,32) }),
@@ -171,7 +177,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const pause = async () => { pin = await api.pause.act(site, q); return pin; };
     const halt = (target=stop.session) => api.stop.act(site, target ? {...stop,session:target} : stop);
     const verify = () => observeAction(stop);
-    return { machine, q, site, ports, stop, slot, clock, state, children, childArgv, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
+    return { order,machine, q, site, ports, stop, slot, clock, state, children, childArgv, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
   });
   function pins() {
     return nodes.flatMap(n => {
@@ -524,4 +530,15 @@ it('the action claim and fresh stop readback agree without reusing the cold obse
   const observed=await p.observe(n.site,{...n.stop,role:'observe',nonce},nonce);
   expect(observed.facts).toMatchObject({quiet:true,homes:[{owner:null}]});
   expect(observed.artifacts?.map(a=>a.name)).toContain('ledger-cold.json');
+});
+
+it('closes maintenance and reads back inhibition before fencing live loaders and issuing a permit',async()=>{
+  const n=fleet().nodes[0];await n.pause();
+  expect(n.order.slice(0,5)).toEqual(['close','inhibit','readback','readback','shim']);
+  expect(JSON.parse(readFileSync(n.permitFile,'utf8')).pauseLoaderExclusion).toMatchObject({admissionGeneration:1,
+    restartersSha256:digest('restarters'),loaders:[{pid:32,birth:'pi',lifetime:true,reloadAuto:false}]});
+});
+it.each(['missingPin','pinDrift','readbackMissing','markerCrash','timer'] as const)('refuses %s before changing the live shim',async key=>{
+  const n=fleet().nodes[0];n.state[key]=true;
+  await expect(n.pause()).rejects.toThrow();expect(n.state.legacy).toBe(false);expect(n.pin()).toBeUndefined();
 });

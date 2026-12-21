@@ -7,7 +7,7 @@ import {inertNotice} from '../deploy-legacy-shim';
 import type {RetainedSite} from '../deploy-site-record';
 import type {MigrationInstall} from '../deploy-migration-install';
 
-type FixtureState={revision:number;firstApply:{machine:string;ref:InstallInputs['node']}|null;progress:{converted:boolean;ready:boolean};
+type FixtureState={revision:number;roots:{intent:{action:string;step:string;target?:string};result:null|{kind:string}}[];firstApply:{machine:string;ref:InstallInputs['node']}|null;progress:{converted:boolean;ready:boolean};
   targets:{history:{intent:{target:string;action:string;step:string};ordinal:number;nonce:string;revision:number;inputsSha256:string|null;result:null|{kind:string}}[]}[]};
 export function applyFixture(site:Site,q:Request,base:InstallInputs,successor:Buffer):{
   inputs:InstallInputs;shim:string;bytes:Buffer;state:FixtureState;migration:MigrationInstall;calls():number;
@@ -22,9 +22,9 @@ export function applyFixture(site:Site,q:Request,base:InstallInputs,successor:Bu
   const from={run,action:'e'.repeat(64),slot:'act'},art=join(site.runDir,run,from.action,from.slot);
   mkdirSync(art,{recursive:true,mode:0o700});writeFileSync(join(art,'successor.ts'),successor,{mode:0o600});
   const next={from,artifact:{name:'successor.ts',bytes:successor.length,sha256:sha(successor)}};
-  const spec={run,cut:{mode:'apply',id:'ledger-v15',attempt:run,old:{[machine]:inputs.before.tree}},workers:{[machine]:q.workerSha256},archiveSha256:inputs.archiveSha256};
+  const spec={run,hub:machine,cut:{mode:'apply',id:'ledger-v15',attempt:run,old:{[machine]:inputs.before.tree}},workers:{[machine]:q.workerSha256},archiveSha256:inputs.archiveSha256};
   const parent='f'.repeat(64),firstApply={machine,ref:base.node};
-  const state={spec,specSha256:q.specSha256,revision:q.revision,outcome:'active',firstApply,applyIntent:{firstApply:firstApply.ref,child:{target:machine,parent}},
+  const state={spec,events:[],specSha256:q.specSha256,revision:q.revision,outcome:'active',firstApply,applyIntent:{firstApply:firstApply.ref,child:{target:machine,parent}},
     roots:[{intent:{action:parent,step:'convert'},result:{kind:'success'}}],progress:{converted:true,ready:false},
     children:['db:apply','db:committed'].map(verb=>({step:'convert',parent,verb,target:machine,document:firstApply,result:{outcome:'success'}})),
     targets:[{target:machine,history:[{intent:{target:machine,action:q.action,step:'install'},revision:q.revision,ordinal:q.ordinal,nonce:q.nonce,inputsSha256:q.inputsSha256,result:null}]}]};

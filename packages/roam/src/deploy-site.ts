@@ -1,4 +1,3 @@
-import {activateMigrationShim} from './deploy-migration-adoption';
 import {inertNotice} from './deploy-legacy-shim';
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
@@ -717,7 +716,6 @@ export function cleanupStage(site: Site, run: string): number {
 
 export type ProductionProviderDependencies = {
   install: import("./deploy-install").ProductionInstallDependencies;
-  successor?(input:import('./deploy-box').InstallInputs):Promise<Buffer>;
   pause(site: Site, q: Request): import("./deploy-preflight").PauseBindingDependencies;
   restart: Omit<import("./deploy-supervisor").RestartPorts, "readInputs">;
   health: import("./deploy-health").HealthDependencies;
@@ -729,14 +727,6 @@ export type ProductionProviderDependencies = {
 export function productionProviders(deps: ProductionProviderDependencies): ReadonlyMap<Phase, Provider> {
   const migration=deps.install.migration;
   const verifier = createProductionInstalledVerifier(deps.install.verification,migration?.record.run).verifyProvider;
-  const adoption:Provider=migration ? {
-    async act(site,q){
-      check(deps.successor && same(site,migration.record.site));
-      await activateMigrationShim(migration.record,q,deps.successor);
-      return adoptionProvider.act(site,q);
-    },
-    observe:adoptionProvider.observe,
-  } : adoptionProvider;
   const registry = new Map(providers({
     preflightProvider, pauseProvider, stopProvider, withPauseInputs,
     pauseBindings(site, q) {
@@ -754,7 +744,7 @@ export function productionProviders(deps: ProductionProviderDependencies): Reado
     },
     installProvider: createProductionInstallProvider(deps.install), verifyProvider: verifier,
     restartProvider, restartPorts: { ...deps.restart, readInputs },
-    healthProvider: createProductionHealthProvider(deps.health), adoptionProvider:adoption, emptyRestart: adoptionProvider,
+    healthProvider: createProductionHealthProvider(deps.health), adoptionProvider, emptyRestart: adoptionProvider,
     resumeProvider, finishProvider, finalAdoption: deps.finalAdoption,
     readInputs, parsePauseInputs, assertQuiet, parseRestartInputs, restartArtifacts, migrationCold: deps.migrationCold, migrationStop: deps.migrationStop,
   }));

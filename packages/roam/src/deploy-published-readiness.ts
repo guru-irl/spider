@@ -46,7 +46,7 @@ export async function publishedReadiness(record:RetainedSite,installAction:strin
   async function checkPublished(){
     const admission=await readAdmission(site.root);
     requireSite(admission.state==='valid' && admission.run===run && admission.mode!=='normal' && admission.generation===v.generation,'apply-admission');
-    const adopted=state.targets.find(t=>t.target===machine)?.history.some(e=>e.intent.step==='adoption' && e.result?.kind==='success');
+    const adopted=state.progress.ready;
     const active=await readPublishedRecord(site,adopted?{mode:'active'}:{mode:'inert',run});
     const root=dirname(dirname(active.path)),pkg=site.role==='hub'?root:join(root,'node_modules/@guru-irl/spider');
     const marker=strictFleetJson(active.bytes) as {run:string;approvalSha256:string};

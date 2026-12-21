@@ -218,7 +218,10 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   expect(readFileSync(shim)).toEqual(oldBytes);
   inputs = {capability:{artifact:capability,from:at}};
   const fence = request("pause",0,inputs); mkdirSync(join(site.runDir,run,fence.action,"act"),{recursive:true,mode:0o700});
-  const journal = await hooks.fence(site,fence);
+  await expect(hooks.fence(site,fence)).rejects.toThrow('legacy-capability-unverified');
+  let guards=0;
+  const journal = await hooks.fence(site,fence,async()=>{guards++;});
+  expect(guards).toBe(2);
   expect(startPi(shim).opens).toBe(0);
   inputs = {journal:{artifact:journal,from:{run,action:fence.action,slot:"act"}}};
   const restore = request("restart",0,inputs); mkdirSync(join(site.runDir,run,restore.action,"act"),{recursive:true,mode:0o700});

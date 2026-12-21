@@ -147,7 +147,7 @@ export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEn
 }
 
 type Bound=Awaited<ReturnType<NonNullable<FencePorts['local']>['authorize']>>;
-export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'> & {
+export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'|'loaderPins'> & {
   enrollment:WriterEnrollment;
   basis:PreStopScope;
   legacyRequest:Request;
@@ -174,7 +174,13 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
       throw Error('trial-admission-unproven');
     return a;
   };
-  return {readInputs,snapshot:(target,rows)=>observeLedgerWriters(target,rows,io.basis,trialWriterIO(state,site,io.enrollment,io.basis)),inhibit:inhibitLedger,check:checkLedgerInhibition,legacy:io.legacy,
+  return {readInputs,snapshot:(target,rows)=>observeLedgerWriters(target,rows,io.basis,trialWriterIO(state,site,io.enrollment,io.basis)),inhibit:inhibitLedger,async check(target,prior,journal,core,at){
+      const checked=await checkLedgerInhibition(target,prior,journal,core,at);
+      if(!checked.ok)return checked;
+      const bytes=privateBytes(artifactPath(target,at.run,at.action,at.slot,'inhibited.json'),4096);
+      requireEvidence(bytes.equals(Buffer.from(canonicalJson({version:1,run:at.run,generation:spec.generations[target.machine],prior:prior.artifact.sha256}))));
+      return {...checked,readbackSha256:createHash('sha256').update(bytes).digest('hex')};
+    },legacy:io.legacy,
     async cold(target,at){
       requireEvidence(target.machine===site.machine && at.run===spec.run && permit?.kind==='permit');
       await admission();
@@ -204,6 +210,8 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
           requireEvidence(closed.generation===a.generation && closed.boot===writers.boot && closed.boot===await localBootId());
           return closed;
         },
+        loaderPins:io.loaderPins,
+        async checkpoint(){await admission();return io.checkpoint();},
         journal:ref=>io.journal(ref),readback:at=>io.readback(at),cohort:()=>io.cohort(),drain:drainRoster,
         async guard(shim){
           const a=await admission();

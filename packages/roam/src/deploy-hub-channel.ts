@@ -166,10 +166,25 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
     };
     return route?{...member,route:beforeTrialJob(route,before)}:{...member,ctx:{...ctx,local:{...jobs,startJob}}};
   }
-  return {evidence,revoked,log,deliver,target,refresh,fresh,wrap};
+  async function activateLoaders(state:MigrationState){
+    const root=state.roots.find(r=>r.intent.step==='ready' && !r.result);
+    requireHub(root && state.spec.cut.mode==='apply' && state.progress.converted && !state.progress.ready && state.specSha256===sha,'activation-root');
+    for(const machine of spec.machines){
+      const head=await deliver(machine,state.revision),pin=await invoke(machine,'activate',{head,root:root.intent.action});
+      requireHub(pin.machine===machine && pin.ref.from.run===spec.run && pin.ref.from.slot==='act' && pin.ref.artifact.name==='loader-exclusion.json','activation-receipt');
+      const proof=strictFleetJson(await fresh(pin)) as {run:string;root:string;machine:string;action:string;revision:number;specSha256:string;
+        loaderExclusion:import('./deploy-loader-exclusion').LoaderExclusion};
+      const data=proof.loaderExclusion;
+      requireHub(proof.machine===machine && proof.action===pin.ref.from.action && proof.run===spec.run && proof.root===root.intent.action &&
+        proof.revision===state.revision && proof.specSha256===sha && data.admissionGeneration===spec.generations[machine] &&
+        [data.stopReceiptsSha256,data.censusSha256,data.restartersSha256].every(h=>/^[a-f0-9]{64}$/.test(h)),'activation-proof');
+    }
+  }
+  return {evidence,revoked,log,deliver,target,refresh,fresh,wrap,activateLoaders};
 }
 type RefreshRequest=TrialInputs['refresh'] extends infer R?R extends {head:string}?Omit<R,'head'>:never:never;
 export type HubChannel={
+  activateLoaders(state:MigrationState):Promise<void>;
   evidence:ReturnType<typeof retainedEvidence>;revoked:ReturnType<typeof revocations>;
   log():Promise<MigrationLog>;deliver(machine:Machine,revision?:number):Promise<string>;
   target(state:MigrationState,member:ComposedSite):Promise<TargetTrial>;

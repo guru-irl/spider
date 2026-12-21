@@ -234,13 +234,14 @@ export function snapshotArgv(root:string,q:SnapshotRequest):readonly string[] {
     "roam","deploy-job","--role","observe","--run",q.run,"--action",q.action,"--root",root,"--request",sha,"--slot",`observe-${q.nonce.replaceAll("-","")}`];
 }
 
-export const trialVerbs=['refresh','revoke','roster','settle','dispatch','attest','deliver'] as const;
+export const trialVerbs=['activate','refresh','revoke','roster','settle','dispatch','attest','deliver'] as const;
 export type TrialVerb=typeof trialVerbs[number];
 export type TrialRequest={run:string;action:Digest;slot:'act';verb:TrialVerb;inputsSha256:Digest};
 export type TrialHead={seq:number;prev:Digest|null;digest:Digest};
 type TrialPin=import('./fleet-migration').Pin;
 type TrialRef=TrialPin['ref'];
 export type TrialInputs={
+  activate:{head:Digest;root:Digest};
   deliver:{head:TrialHead;approved:string;log:string};
   refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'backup';source:TrialPin;nonce:string});
   revoke:{head:Digest;unchanged?:Digest};
@@ -250,6 +251,7 @@ export type TrialInputs={
   attest:{head:Digest;root:Digest;receipt:TrialRef;data:string};
 };
 export type TrialOutputs={
+  activate:TrialPin;
   deliver:{head:Digest};
   refresh:{kind:'permit'|'readiness'|'backup';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
@@ -299,7 +301,7 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
       shape(v,'head kind source nonce') && v.kind==='backup' && trialPin(v.source) && isMachineId(v.nonce));break;
     case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
     case 'roster':check(shape(v,'head'));break;
-    case 'settle':check(shape(v,'head root') && digest(v.root));break;
+    case 'activate':case 'settle':check(shape(v,'head root') && digest(v.root));break;
     case 'dispatch':check(shape(v,'head root operation') && digest(v.root) && trialOperation(v.operation));break;
     case 'attest':check(shape(v,'head root receipt data') && digest(v.root) && trialRef(v.receipt) && typeof v.data==='string' && Buffer.byteLength(v.data)===v.receipt.artifact.bytes);break;
     default:throw Error('invalid-input');
@@ -315,7 +317,7 @@ export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):Trial
     case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
     case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;
     case 'settle':check(shape(v,'pending syncRevoked launchesRevoked') && uint(v.pending) && typeof v.syncRevoked==='boolean' && typeof v.launchesRevoked==='boolean');break;
-    case 'dispatch':check(trialPin(v));break;
+    case 'activate':case 'dispatch':check(trialPin(v));break;
     case 'attest':check(shape(v,'kind role pin observation expiresAt') && v.kind==='proof' && v.role==='restored' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     default:throw Error('invalid-input');
   }

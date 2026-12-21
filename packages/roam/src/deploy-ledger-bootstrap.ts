@@ -144,7 +144,8 @@ async function qualify(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Ca
 export async function ledgerCapability(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Artifact> {
   return writeArtifact(site,at,"legacy-capability.json",await qualify(site,release,p,at));
 }
-export async function fenceLegacy(site:Site,q:Request,p:LegacyPorts):Promise<Artifact> {
+export async function fenceLegacy(site:Site,q:Request,p:LegacyPorts,recheck?:()=>Promise<void>):Promise<Artifact> {
+  hold(recheck);
   const ref = inputs(site,q,p,"capability"), prior = parseCapability(readArtifact(site,ref.from,ref.artifact));
   hold(ref.artifact.name === "legacy-capability.json" && prior.run === q.run && prior.machine === site.machine && prior.cut === sha256(Buffer.from(canonicalJson(p.cut))));
   const at:At = {run:q.run,action:q.action,slot:"act"};
@@ -153,7 +154,7 @@ export async function fenceLegacy(site:Site,q:Request,p:LegacyPorts):Promise<Art
   const snapshot = captureLegacyShim(prior.shim.path);
   hold(snapshot.dev === prior.shim.dev && snapshot.ino === prior.shim.ino && snapshot.mode === prior.shim.mode && snapshot.sha256 === prior.shim.sha256);
   const journal = saveLegacyFence(site,at,snapshot);
-  await installLegacyFence(site,at,journal,async () => { const checked = await qualify(site,prior.release,p,at); hold(canonicalJson(checked) === canonicalJson(prior)); });
+  await installLegacyFence(site,at,journal,async () => { const checked = await qualify(site,prior.release,p,at); hold(canonicalJson(checked) === canonicalJson(prior)); await recheck(); });
   return journal;
 }
 export async function restoreShim(site:Site,q:Request,p:LegacyPorts):Promise<Artifact> {
@@ -170,9 +171,9 @@ export async function restoreShim(site:Site,q:Request,p:LegacyPorts):Promise<Art
   return writeArtifact(site,{run:q.run,action:q.action,slot:'act'},'guarded-wrapper.json',proof);
 }
 export type LegacyHooks = {preflight:(site:Site,release:Release,at:At)=>Promise<Artifact>;
-  fence:(site:Site,q:Request)=>Promise<Artifact>;restoreShim:(site:Site,q:Request)=>Promise<Artifact>};
+  fence:(site:Site,q:Request,recheck?:()=>Promise<void>)=>Promise<Artifact>;restoreShim:(site:Site,q:Request)=>Promise<Artifact>};
 export function legacyHooks(p:LegacyPorts):LegacyHooks { return {preflight:(site:Site,release:Release,at:At) => ledgerCapability(site,release,p,at),
-  fence:(site:Site,q:Request) => fenceLegacy(site,q,p),restoreShim:(site:Site,q:Request) => restoreShim(site,q,p)}; }
+  fence:(site:Site,q:Request,recheck) => fenceLegacy(site,q,p,recheck),restoreShim:(site:Site,q:Request) => restoreShim(site,q,p)}; }
 export type LoaderRoute = { kind:"implicit"|"explicit"|"package"|"recovery"; complete:boolean; paths:readonly string[] };
 export type LoaderEvidence = { routes:readonly LoaderRoute[]; active:readonly string[]; blocked:{input:boolean;automatic:boolean;reload:boolean} };
 export type LegacyBuildEvidence = {

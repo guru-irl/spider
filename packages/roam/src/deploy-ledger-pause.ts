@@ -149,7 +149,11 @@ type Reading = Pick<StrictSnapshot, 'coverage' | 'brokers'> & {
   owners: { session: string; seq: number; renewedAt: number; since: number }[];
   children: KnownPiChild[];
 };
+export type LoaderPin={session:string;pid:number;birth:string;boot:string;build:string;releaseSha256:string;
+  reloadAuto:false;lifetime:true;manualReloadBlocked:true};
+type PauseLoaderExclusion={admissionGeneration:number;restartersSha256:string;loaders:readonly LoaderPin[]};
 type Permit = {
+  pauseLoaderExclusion:PauseLoaderExclusion;
   kind: 'permit'; strictness: 'migration'; binding: Digest; fence: Fence; journal: Ref; shim: Ref;
   first: Reading; second: Reading;
 };
@@ -165,6 +169,8 @@ type Bound = {
   proof: Ref; roster: Roster; route: PinnedCoreRoute; authority: PreStopAuthority; legacyRequest: Request;
   owners: ReadonlyMap<string, { terminalPid: number; terminalBirth: string; executable: string }>;
   close(): Promise<Fence>;
+  checkpoint?():Promise<Fence|null>;
+  loaderPins?():Promise<readonly LoaderPin[]>;
   guard(shim: Ref): Promise<Fence | null>;
   journal(ref: Ref): Promise<void>;
   permit(): Promise<Ref | undefined>;
@@ -177,8 +183,8 @@ export type FencePorts = {
   readInputs<T>(site: Site, q: Request, parse: (v: unknown) => T): T;
   snapshot(site: Site, saved: readonly Session[]): Promise<StrictSnapshot>;
   inhibit(site: Site, prior: Ref, route: PinnedCoreRoute, at: At): Promise<{ check: RestarterCheck; journal: Ref | null }>;
-  check(site: Site, prior: Ref, journal: Ref, route: PinnedCoreRoute, at: At): Promise<RestarterCheck>;
-  legacy: { preflight(site: Site, release: Release, at: At): Promise<Artifact>; fence(site: Site, q: Request): Promise<Artifact> };
+  check(site: Site, prior: Ref, journal: Ref, route: PinnedCoreRoute, at: At): Promise<RestarterCheck & {readbackSha256?:string}>;
+  legacy: { preflight(site: Site, release: Release, at: At): Promise<Artifact>; fence(site: Site, q: Request, recheck:()=>Promise<void>): Promise<Artifact> };
   cold(site: Site, at: At): Promise<{ census: CensusResult; restarters: RestarterCheck }>;
   local?: {
     parsePauseInputs(value: unknown): PauseInputs;
@@ -333,11 +339,18 @@ function validReading(value: unknown): value is Reading {
     Array.isArray(value.owners) && value.owners.every(owner => fields(owner, 'renewedAt seq session since') &&
       typeof owner.session === 'string' && integer(owner.seq) && integer(owner.since) && integer(owner.renewedAt));
 }
+function validPins(pins:unknown):pins is LoaderPin[]{
+  return Array.isArray(pins) && pins.every(pin=>fields(pin,'session pid birth boot build releaseSha256 reloadAuto lifetime manualReloadBlocked') &&
+    typeof pin.session==='string' && typeof pin.birth==='string' && typeof pin.boot==='string' && typeof pin.build==='string' &&
+    integer(pin.pid) && pin.pid>0 && digest(pin.releaseSha256) && pin.reloadAuto===false && pin.lifetime===true && pin.manualReloadBlocked===true);
+}
 function validPermit(value: unknown): value is Permit {
-  return fields(value, 'binding fence first journal kind second shim strictness') && value.kind === 'permit' &&
+  return fields(value, 'binding fence first journal kind second shim strictness pauseLoaderExclusion') &&
+    fields(value.pauseLoaderExclusion,'admissionGeneration restartersSha256 loaders') && digest(value.pauseLoaderExclusion.restartersSha256) &&
+    validPins(value.pauseLoaderExclusion.loaders) && value.kind === 'permit' &&
     value.strictness === 'migration' && digest(value.binding) && validRef(value.journal) && validRef(value.shim) &&
     fields(value.fence, 'boot generation startedAt') && typeof value.fence.boot === 'string' &&
-    integer(value.fence.generation) && integer(value.fence.startedAt) && validReading(value.first) && validReading(value.second);
+    integer(value.fence.generation) && value.fence.generation===value.pauseLoaderExclusion.admissionGeneration && integer(value.fence.startedAt) && validReading(value.first) && validReading(value.second);
 }
 
 // The permit ref comes from the authenticated successful pause, never directory discovery.
@@ -417,17 +430,40 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
   const issue = async () => {
     const fence = await b.close();
     deadline(fence, io.now());
-    const shim = { artifact: await p.legacy.fence(site, legacy), from: { run: q.run, action: legacy.action, slot: 'act' } };
-    await guard(fence, shim);
+    async function pinned(){
+      requireProof(b.checkpoint && same(await b.checkpoint(),fence));
+      const loaders=structuredClone(await b.loaderPins?.());
+      requireProof(validPins(loaders) && loaders.length===roster.sessions.length && roster.sessions.every(row=>{
+        const matches=loaders.filter(pin=>pin.session===row.home.sessionId),pin=matches[0];
+        return matches.length===1 && row.home.owner && row.home.owner.pid===pin.pid && row.home.owner.birth===pin.birth &&
+          row.boot===pin.boot && pin.boot===fence.boot && pin.build===row.home.build;
+      }));
+      return loaders;
+    }
+    const loaders=await pinned();
     const { check, journal } = await p.inhibit(site, external, b.route, at);
     if (journal) await b.journal(journal);
     requireMigrationRestarters(check);
     requireProof(journal && same(journal.from, at));
+    async function exclusion():Promise<PauseLoaderExclusion>{
+      const read=await b.readback(at);
+      requireProof(read.run===at.run && read.action===at.action && /^observe-[a-f0-9]{32}$/.test(read.slot) && !used.has(read.slot));
+      used.add(read.slot);
+      const result=await p.check(site,external,journal!,b.route,read);
+      requireMigrationRestarters(result);
+      requireProof(digest(result.readbackSha256) && same(loaders,await pinned()));
+      deadline(fence,io.now());
+      return {admissionGeneration:fence.generation,restartersSha256:result.readbackSha256,loaders};
+    }
+    const pauseLoaderExclusion=await exclusion();
+    const beforeWrite=async()=>requireProof(same(pauseLoaderExclusion,await exclusion()));
+    const shim = { artifact: await p.legacy.fence(site, legacy,beforeWrite), from: { run: q.run, action: legacy.action, slot: 'act' } };
+    await guard(fence, shim);
     let first: Reading | null = null;
     for (;;) {
       const second = await sample(fence, journal, shim, new Set());
       if (first && second && continuous(first, second, true)) {
-        const permit: Permit = { kind: 'permit', strictness: 'migration', binding, fence, journal, shim, first, second };
+        const permit: Permit = { kind: 'permit', strictness: 'migration', binding, fence, journal, shim, first, second,pauseLoaderExclusion };
         requireProof(validPermit(permit));
         return publish('ledger-permit.json', permit);
       }

@@ -191,23 +191,32 @@ it('requires a site conversion latch and publishes the migration with the run no
   expect(readFileSync(m.shim)).toEqual(m.bytes);
 });
 
-it('activates only the retained successor at adoption and verifies it again on replay',async()=>{
+it.each([false,true])('activates after cohort verification and aborts for a newly appearing Pi: %s',async appeared=>{
   const f=await fixture(99),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
   f.setInputs(m.inputs);
   await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
-  const request={...f.first,step:'adoption' as const,verb:'adoption' as const,action:'c'.repeat(64),revision:2};
+  const request={run,slot:'act' as const,verb:'activate' as const,action:'c'.repeat(64),inputsSha256:worker},root='9'.repeat(64);
+  mkdirSync(join(f.site.runDir,run,request.action,'act'),{recursive:true,mode:0o700});
   const history=m.state.targets[0].history;
-  Object.assign(history[0],{result:{kind:'success'}});
-  history.push({...history[0],intent:{target:f.site.machine,action:request.action,step:'adoption'},revision:2,result:null});
+  history[0].result={kind:'success'};
+  history.push({...history[0],intent:{target:f.site.machine,action:'7'.repeat(64),step:'verify'},revision:2,result:{kind:'success'}});
   m.state.revision=2;
-  const activate=()=>activateMigrationShim(m.migration.record,request,async()=>f.newShim);
+  let samples=0;
+  const activate=()=>activateMigrationShim(m.migration.record,request,root,async()=>f.newShim,async()=>{
+    samples++;
+    if(appeared && samples===2)throw Error('loader-exclusion');
+    return {admissionGeneration:3,stopReceiptsSha256:worker,censusSha256:worker,restartersSha256:worker};
+  });
   await expect(activate()).rejects.toThrow('migration-adoption');
   expect(readFileSync(m.shim)).toEqual(m.bytes);
-  m.state.progress.ready=true;
-  await activate();
+  m.state.roots.push({intent:{step:'ready',target:f.site.machine,action:root},result:null});
+  if(appeared){
+    await expect(activate()).rejects.toThrow('loader-exclusion');
+    expect(readFileSync(m.shim)).toEqual(m.bytes);return;
+  }
+  const proof=await activate();expect(proof.name).toBe('loader-exclusion.json');
   expect(readFileSync(m.shim)).toEqual(f.newShim);
-  await activate();
-  expect(readFileSync(m.shim)).toEqual(f.newShim);
+  expect(await activate()).toEqual(proof);
   writeFileSync(m.shim,'unexpected');
   await expect(activate()).rejects.toThrow('migration-adoption');
   expect(readFileSync(m.shim,'utf8')).toBe('unexpected');

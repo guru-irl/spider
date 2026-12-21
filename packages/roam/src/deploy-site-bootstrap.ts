@@ -5,7 +5,12 @@ import {verifiedHelperEntries} from './deploy-sync-helpers';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
-import {captureLegacyShim} from './deploy-legacy-shim';
+import {captureLegacyShim,inertTemplatePath,verifyInertTemplate} from './deploy-legacy-shim';
+import {loaderProofFor} from './deploy-loader-capability';
+import {localCheckpoint,readSiteArtifact,reserveObservation} from './deploy-site-fence';
+import {checkLedgerInhibition} from './deploy-ledger-restarters';
+import {requireMigrationRestarters} from './deploy-inhibit';
+import type {Pin} from './fleet-migration';
 import {calculateLegacySpace,legacyHooks,type LegacyPorts,type LegacyProbe} from './deploy-ledger-bootstrap';
 import {verifyStage,type TrialInspection,type SiteReadiness} from './deploy-preflight';
 import {readInputs} from './deploy-action';
@@ -14,7 +19,7 @@ import {privateBytes} from './fleet-observe';
 import {approvedHelper,approvedWrapper,type WrapperGrant} from './deploy-site-wrapper';
 import {installedBytes,inspectLegacyInstall,requireSite,sha} from './deploy-site-physical';
 import type {RetainedSite} from './deploy-site-record';
-import {journalWriterEnrollment} from './deploy-ledger-site-evidence';
+import {journalWriterEnrollment,readMigrationRoster} from './deploy-ledger-site-evidence';
 import {observeTrialProcesses} from './deploy-processes';
 import {observeLedgerWriters,writerIO} from './deploy-ledger-writers';
 import {observeRestarters} from './deploy-ledger-managers';
@@ -24,7 +29,7 @@ import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {parseReleaseManifest} from './deploy-release';
 
 export type ProbeIO={
-  exclusion():Promise<Pick<LegacyProbe,'loaders'|'space'|'reservations'>>;
+  resources():Promise<Pick<LegacyProbe,'loaders'|'space'|'reservations'>>;
 };
 export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
@@ -73,11 +78,33 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     }));
     return {complete:true,unknown:sample.unknown,owners};
   }
-  async function blocked(){
-    const evidence=await io.exclusion();
-    const {input,automatic,reload}=evidence.loaders.blocked;
-    requireSite(input && automatic && reload && captureLegacyShim(snapshot.loader).sha256===snapshot.loaderSha256,'loader-unblocked');
-    return evidence;
+  function capability(){
+    requireSite(snapshot.shim?.path===snapshot.loader && snapshot.shim.sha256===snapshot.loaderSha256 &&
+      captureLegacyShim(snapshot.loader).sha256===snapshot.loaderSha256,'shim-mismatch');
+    requireSite(typeof loaderProofFor(site.machine)?.[cut.mode]==='function','loader-provider-missing');
+    return verifyInertTemplate(run,manifest,approval.manifestSha256,installedBytes(join(stage,inertTemplatePath)));
+  }
+  async function loaderReadiness(){
+    const machine=site.machine,target=state.targets.find(t=>t.target===machine);
+    requireSite(target,'target-missing');
+    const pause=target.history.find(e=>e.intent.step==='pause');
+    if(!pause?.result)return {loaderCapability:capability()};
+    requireSite(pause.result.kind==='success','pause-unconfirmed');
+    const at={run,action:pause.intent.action,slot:'act'};
+    const checkpoint=localCheckpoint(site,at,approved.generations[machine]);
+    const before=await checkpoint.checkpoint();
+    const permit=state.proofs.find(p=>p.kind==='permit' && p.pin.machine===machine && p.pin.ref.from.action===at.action);
+    requireSite(permit && permit.pin.ref.from.slot==='act' && permit.pin.ref.artifact.name==='ledger-permit.json','permit-missing');
+    const {journal,pauseLoaderExclusion}=strictFleetJson(readSiteArtifact(site,permit.pin.ref)) as {
+      journal:Pin['ref'];pauseLoaderExclusion:{inertSha256:string;admissionGeneration:number;restartersSha256:string}};
+    const {inputs}=readMigrationRoster(state,site),read=reserveObservation(site,at);
+    requireSite(canonicalJson(journal.from)===canonicalJson(at) && before && pauseLoaderExclusion.admissionGeneration===before.generation,'pause-mismatch');
+    requireMigrationRestarters(await checkLedgerInhibition(site,inputs.external,journal,source.route,read));
+    const verified=privateBytes(artifactPath(site,run,read.action,read.slot,'inhibited.json'),4096);
+    const inert=verifyInertTemplate(run,manifest,approval.manifestSha256,installedBytes(join(stage,inertTemplatePath)));
+    return {inhibited:sha(verified)===pauseLoaderExclusion.restartersSha256,
+      routerHandoff:canonicalJson(before)===canonicalJson(await checkpoint.checkpoint()),
+      reloadDrain:pauseLoaderExclusion.inertSha256===inert && captureLegacyShim(snapshot.loader).sha256===inert};
   }
   function stageRequest(){
     const entry=state.targets.find(t=>t.target===site.machine)?.history.find(e=>e.intent.step==='stage');
@@ -94,8 +121,9 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   const ports:LegacyPorts={cut,preStop:basis,readInputs,verifyStage:verify,async active(){
     const {observed}=await installed();
     return {revision:observed.build[1].slice('SPIDER_BUILD_COMMIT='.length),build:observed.build.join('\n'),tree:observed.treeSha256,loaders:[snapshot.loader]};
-  },async blocked(){await blocked();return {ok:true};},async probe(){
-    const evidence=await blocked(),active=await ports.active(site),request=stageRequest(),readiness=stageReceipt();
+  },async probe(){
+    capability();
+    const evidence=await io.resources(),active=await ports.active(site),request=stageRequest(),readiness=stageReceipt();
     const guard=wrapper(),observedHelper=sha(installedBytes(syncHelper));
     const identity={tree:install.treeSha256,marker:snapshot.activeBuild,revision:snapshot.activeBuild.split('SPIDER_BUILD_COMMIT=')[1],bundle:install.bundleSha256,helper:sync.sha256};
     return {...evidence,scope:cut.scope,policy:cut.policy,oldSchema:14,newSchema:release.schema,stageRequest:request,stage:await verify(site,request),readiness,
@@ -106,13 +134,13 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   const inspect:TrialInspection=async (local,q,inputs)=>{
     requireSite(local.machine===site.machine && q.run===run && inputs.activeCli===snapshot.activeCli && inputs.activeSha256===snapshot.activeSha256 &&
       inputs.loader===snapshot.loader && inputs.loaderSha256===snapshot.loaderSha256 && inputs.policySha256===snapshot.policySha256 && inputs.configSha256===snapshot.configSha256,'inspection-drift');
-    await installed();stageReceipt();await blocked();await census();wrapper();helper();
+    await installed();stageReceipt();capability();await census();wrapper();helper();
     await observeRestarters(site,run,source.route,source.manager);
     return [];
   };
   async function readiness():Promise<SiteReadiness>{
     await installed();stageReceipt();
-    const evidence=await io.exclusion(),budget=calculateLegacySpace(evidence.space);
+    const evidence=await io.resources(),budget=calculateLegacySpace(evidence.space);
     const reserved=evidence.reservations.length===budget.length && budget.every(row=>evidence.reservations.some(r=>r.device===row.device && r.bytes===row.bytes && r.verified));
     const sample=await observeTrialProcesses(site,sessions,basis),machine=site.machine;
     const entry=state.targets.find(t=>t.target===machine)?.history.find(e=>e.intent.step==='stage' && e.result?.kind==='success');
@@ -127,7 +155,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     const homes=sample.rows.map(r=>{const saved=sessions.find(s=>s.home.sessionId===r.home?.sessionId);requireSite(r.home && saved,'home-missing');return {...r.home,role:saved.home.role};});
     return {machine,specSha256:state.specSha256,workerSha256:approved.workers[machine],settingsSha256,authoritySha256:approved.authoritySha256,
       scopeSha256:cut.scope,at:Date.now(),revision:state.revision,stage:stageProof,homes,busy:sample.busy,compatible:!sample.rosterProblems?.length,
-      reserved,inhibited:evidence.loaders.blocked.automatic,routerHandoff:evidence.loaders.blocked.input,reloadDrain:evidence.loaders.blocked.reload};
+      reserved,...await loaderReadiness()};
   }
   async function provision(){
     const {observed}=await installed();

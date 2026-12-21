@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { captureLegacyShim, installLegacyFence, saveLegacyFence, type ShimSnapshot } from "./deploy-legacy-shim";
-import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Check, type Request, type Session, type Site, type Stage } from "./deploy-wire";
+import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Request, type Session, type Site, type Stage } from "./deploy-wire";
 import type { Release } from "./deploy-release";
 import { parseSourceList } from "./ledger-upgrade-inventory";
 import type { Cut } from "./deploy-migration";
@@ -43,7 +43,7 @@ export type LegacyProbe = {scope:string;policy:string;build:LegacyBuildEvidence;
   wrapper:{approved:string;observed:string};};
 export type LegacyPorts = {cut:Cut;preStop?:import('./deploy-trial-authority').PreStopScope;inventory?(site:Site):Promise<Inventory>;
   active(site:Site):Promise<{revision:string;build:string;tree:string;loaders:readonly string[]}>;
-  blocked(site:Site):Promise<Check>;verifyStage(site:Site,q:Request):Promise<Artifact>;
+  verifyStage(site:Site,q:Request):Promise<Artifact>;
   wrapper?(site:Site,q:Request):Promise<WrapperGrant>;
   probe?(site:Site,release:Release,at:At):Promise<LegacyProbe>;
   readInputs?<T>(site:Site,q:Request,parse:(value:unknown)=>T):T};
@@ -116,7 +116,7 @@ async function qualify(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Ca
   hold(at.slot === "act" && p.probe && p.cut.id === "ledger-v15" && (p.cut.mode === "trial" || p.cut.mode === "apply") &&
     digest(p.cut.scope) && digest(p.cut.policy) && digest(p.cut.helperManifestSha256) && validHelpers(p.cut.helper,Object.keys(p.cut.old)) && digest(p.cut.release) && digest(p.cut.old[site.machine]) &&
     release.schema === 15 && release.releaseSha256 === p.cut.release);
-  const [active,blocked,proof] = await Promise.all([p.active(site),p.blocked(site),p.probe(site,release,at)]);
+  const [active,proof] = await Promise.all([p.active(site),p.probe(site,release,at)]);
   let inventory:string|null=null;
   if (p.cut.mode==='apply' && p.preStop) {
     const {authority,reobserve}=p.preStop;
@@ -130,8 +130,7 @@ async function qualify(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Ca
       Number.isSafeInteger(checked.replyBytes) && checked.replyBytes>0 && digest(checked.digest));
     inventory=checked.digest;
   }
-  hold(blocked.ok === true &&
-    proof.scope === p.cut.scope && proof.policy === p.cut.policy && proof.oldSchema === 14 && proof.newSchema === 15 &&
+  hold(proof.scope === p.cut.scope && proof.policy === p.cut.policy && proof.oldSchema === 14 && proof.newSchema === 15 &&
     proof.build.machine === site.machine && proof.build.approved.tree === p.cut.old[site.machine] && proof.build.approved.helper === p.cut.helper[site.machine]?.sha256 &&
     active.tree === proof.build.installed.tree && active.revision === proof.build.installed.revision && active.build === proof.build.installed.marker &&
     active.loaders.length === proof.loaders.active.length && active.loaders.every((path,index) => path === proof.loaders.active[index]));
@@ -181,7 +180,7 @@ export type LegacyHooks = {preflight:(site:Site,release:Release,at:At)=>Promise<
 export function legacyHooks(p:LegacyPorts):LegacyHooks { return {preflight:(site:Site,release:Release,at:At) => ledgerCapability(site,release,p,at),
   fence:(site:Site,q:Request,recheck) => fenceLegacy(site,q,p,recheck),restoreShim:(site:Site,q:Request) => restoreShim(site,q,p)}; }
 export type LoaderRoute = { kind:"implicit"|"explicit"|"package"|"recovery"; complete:boolean; paths:readonly string[] };
-export type LoaderEvidence = { routes:readonly LoaderRoute[]; active:readonly string[]; blocked:{input:boolean;automatic:boolean;reload:boolean} };
+export type LoaderEvidence = { routes:readonly LoaderRoute[]; active:readonly string[] };
 export type LegacyBuildEvidence = {
   machine:string;
   approved:{revision:string;tree:string;marker:string;bundle:string;executable:string;helper:string};
@@ -223,8 +222,7 @@ export function assertLegacyBuildEvidence(evidence:LegacyBuildEvidence):void {
 // This checks supplied observations; it is not a substitute for their live collection.
 export function assertLegacyLoaderEvidence(evidence:LoaderEvidence):ShimSnapshot {
   const fail = ():never => { throw Error("legacy-loader-unverified"); };
-  if (!evidence || !Array.isArray(evidence.routes) || evidence.routes.length !== 4 || !Array.isArray(evidence.active) || evidence.active.length !== 1 ||
-    !evidence.blocked || evidence.blocked.input !== true || evidence.blocked.automatic !== true || evidence.blocked.reload !== true) return fail();
+  if (!evidence || !Array.isArray(evidence.routes) || evidence.routes.length !== 4 || !Array.isArray(evidence.active) || evidence.active.length !== 1) return fail();
   const kinds = new Set(["implicit","explicit","package","recovery"]), seen = new Set<string>();
   const sole = evidence.active[0];
   if (typeof sole !== "string") return fail();

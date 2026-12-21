@@ -1,4 +1,4 @@
-import { inertNotice } from "./deploy-legacy-shim";
+import { beforeLoaderFence, inertNotice } from "./deploy-legacy-shim";
 import {parseActionSpec} from "./deploy-ledger-grant";
 import { effectDigest } from "./fleet-evidence";
 import { createHash } from "node:crypto";
@@ -125,8 +125,8 @@ export async function beforePublish(site:Site,prior:Artifact,from:Stage["manifes
 export type SiteReadiness = {
   machine:MachineId;specSha256:string;workerSha256:string;settingsSha256:string;authoritySha256:string;scopeSha256:string;
   at:number;revision:number;stage:{at:number;expiresAt:number;digest:string}|null;homes:readonly Home[];busy:Roster["busy"];
-  compatible:boolean;reason?:"node-unavailable";reserved:boolean;inhibited:boolean;routerHandoff:boolean;reloadDrain:boolean;
-};
+  compatible:boolean;reason?:"node-unavailable";reserved:boolean;
+} & ({loaderCapability:string} | {inhibited:boolean;routerHandoff:boolean;reloadDrain:boolean});
 const check = (pass:boolean,reason:string):Check => pass === true ? {ok:true} : {ok:false,reason};
 export async function collectPreconditions(run:FleetRun,now:number,read:(machine:MachineId)=>Promise<SiteReadiness|undefined>):Promise<Preconditions> {
   const {spec,targets} = run, homes:Home[] = [], sites = new Map<MachineId,SitePreconditions>();
@@ -149,6 +149,7 @@ export async function collectPreconditions(run:FleetRun,now:number,read:(machine
         !Array.isArray(row.homes) || row.homes.some(h=>!h || h.machine !== machine) ||
         (initial || beforePause) && (row.homes.length !== expectedHomes.length || expectedHomes.some(h=>!row.homes.some(current=>isDeepStrictEqual(current,h)))) ||
         !Array.isArray(row.busy) || row.busy.some(b=>!b || !uint(b.ageMs) || !["turn","child","write"].includes(b.kind) || typeof b.session !== "string") ||
+        "loaderCapability" in row && !beforeLoaderFence(spec,target,row.loaderCapability) ||
         row.compatible !== true || row.reserved !== true || row.authoritySha256 !== spec.authoritySha256 ||
         needsStage && (!row.stage || !stage || stage.result?.kind !== "success" || row.stage.digest !== stage.result.digest ||
           !uint(row.stage.at) || row.stage.at < stage.intentAt || row.stage.at > row.at || now-row.stage.at > 120000 ||
@@ -164,7 +165,8 @@ export async function collectPreconditions(run:FleetRun,now:number,read:(machine
     homes.push(...row.homes);
     const expiry = Math.min(row.at+120001,needsStage && row.stage ? row.stage.expiresAt : Number.MAX_SAFE_INTEGER);
     if (initial) expiresAt = Math.min(expiresAt,expiry);
-    sites.set(machine,{at:row.at,expiresAt:expiry,inhibition:check(row.inhibited,"unavailable"),routerHandoff:check(row.routerHandoff,"busy"),reloadDrain:check(row.reloadDrain,"busy")});
+    if ("loaderCapability" in row) sites.set(machine,{at:row.at,expiresAt:expiry,loaderCapability:row.loaderCapability});
+    else sites.set(machine,{at:row.at,expiresAt:expiry,inhibition:check(row.inhibited,"unavailable"),routerHandoff:check(row.routerHandoff,"busy"),reloadDrain:check(row.reloadDrain,"busy")});
   }
   if (initial && !ready) sites.clear();
   return {expiresAt,census:{homes},sites,reservation:check(reserved,"reservation-lost"),authority:check(authorized,"not-authorized"),compatibility:check(ready,refusal)};

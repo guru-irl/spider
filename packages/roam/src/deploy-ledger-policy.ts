@@ -26,6 +26,15 @@ const policyInside=(root:string,path:string)=>{const r=relative(root,path);retur
 const policyDigest=(v:unknown):v is string=>typeof v==='string' && /^[a-f0-9]{64}$/.test(v);
 function policyCheck(ok:unknown):asserts ok {if(!ok) throw Error('reserve-invalid');}
 
+export class MissingRestarterChannels extends Error {
+  constructor(){super('reserve-invalid');}
+}
+export function hasRestarterChannels(value:unknown):boolean {
+  if (!policyObject(value) || !policyObject(value.channels)) return false;
+  const channels=value.channels;
+  return restarterChannels.every(key=>Array.isArray(channels[key]));
+}
+
 /** Parse the exact canonical document; its digest is bound separately by the hub. */
 export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
   policyCheck(Buffer.isBuffer(bytes) && bytes.length>0 && bytes.length<=65536);
@@ -33,6 +42,7 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
   policyCheck(policyKeys(doc,'machines,v') && doc.v===2 && policyObject(doc.machines) &&
     Object.keys(doc.machines).length>0 && Object.keys(doc.machines).length<=256 && bytes.equals(Buffer.from(canonicalJson(doc))));
   for(const [machine,value] of Object.entries(doc.machines)) {
+    if (policyObject(value) && !hasRestarterChannels(value.restarters)) throw new MissingRestarterChannels();
     policyCheck(isMachineId(machine) && policyObject(value) &&
       (policyKeys(value,'arch,managers,native,nodePath,platform,reserveBytes,restarters,roots') || policyKeys(value,'arch,managers,native,nodePath,platform,reserveBytes,restarters,roots,shim')) &&
       (value.platform==='linux' || value.platform==='darwin') && (value.arch==='x64' || value.arch==='arm64') && policyPath(value.nodePath) && value.nodePath.endsWith('/node') && Number.isSafeInteger(value.reserveBytes) && Number(value.reserveBytes)>0 && policyKeys(value.roots,'approved,formerWriters,state,transcripts'));

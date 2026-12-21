@@ -318,7 +318,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const doc=writerDocument({machine,specSha256:hash(spec),revision:log.revision,snapshot:authority.snapshot,rosterSha256:authority.rosterSha256,writers:fake.snapshot.writers});
   const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':doc}};
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
-  const bindings={apply:()=>new Map(),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{exclusion:die},
+  const bindings={apply:()=>new Map(),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{resources:die},
     launch:{restart:{},syncRevoked:async()=>true,health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
     preparation:()=>({preparation:{readInputs,planIO:{},readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
   const q=(verb:TrialRequest['verb']):TrialRequest=>({run,action:d,slot:'act',verb,inputsSha256:d});

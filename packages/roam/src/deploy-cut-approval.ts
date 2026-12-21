@@ -111,7 +111,7 @@ function makeScope(scope:Scope,window:Window):{scope:ScopeDocument;context:Conte
   insist(validScope(value) && validContext(context) && (scope.environment === "live" || scope.environment === "isolated"));
   return {scope:value,context};
 }
-function matchesApproval(a:Approval,s:ScopeDocument,c:Context):boolean {
+export function matchesApproval(a:Approval,s:ScopeDocument,c:Context):boolean {
   if (!a || !isMachineId(a.attempt) || !isMachineId(a.hub) || !Array.isArray(a.peers) || c.controller !== a.controller) return false;
   const ids=s.cohort.map(m=>m.id);
   if (!ids.includes(a.hub) || !equal(ids,[a.hub,...a.peers.map(p=>p.uuid)].sort(order))) return false;

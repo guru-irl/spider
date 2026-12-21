@@ -17,7 +17,7 @@ import { migrationPin, readMigrationPin, type Ref } from "./deploy-site";
 import type { DeployRoute } from "./deploy-route";
 import { canonicalJson, type Artifact, type Site, deployPhases, parseRequest, encodeRequest, type Phase, type Provider, type Request } from "./deploy-wire";
 import { nextActions, type Action } from "./fleet-order";
-import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
+import { advance, foldReceipt, pinnedRequest, siteRefusal, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
 import { openRun, transition, closeRun, type Digest, type Entry, type FleetRun, type FleetEvent } from "./fleet-record";
 import { createRestoreBeforePublication, type AbortAnswer } from "./deploy-abort-driver";
 import { verifyRetirementDocument, verifyRetirementInputs } from "./deploy-retirement";
@@ -82,11 +82,9 @@ function request(run: FleetRun, entry: Entry, fresh: boolean): Request {
 }
 
 // Upload can outlive the proof that authorized the outbox entry.
-function current(proof: Preconditions, target: MachineId, at: number): boolean {
-  const local = proof.sites.get(target);
-  const fresh = (value: object) => !("expiresAt" in value) || typeof value.expiresAt === "number" && value.expiresAt > at;
-  return !!local && local.at <= at && at - local.at <= 120000 && fresh(proof) && fresh(local) &&
-    [proof.reservation, proof.authority, proof.compatibility, local.inhibition, local.routerHandoff, local.reloadDrain].every(c => c.ok === true);
+function current(run:FleetRun,proof: Preconditions, target: MachineId, at: number): boolean {
+  return (proof.expiresAt===undefined || proof.expiresAt>at) && !siteRefusal(run,at,proof,target) &&
+    [proof.reservation,proof.authority,proof.compatibility].every(c=>c.ok===true);
 }
 
 async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: DriverPorts): Promise<FleetEvent> {
@@ -100,7 +98,7 @@ async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: Dri
     try {
       await site.upload(run, q);
       const proof = await ports.preconditions(run, Date.now());
-      if (current(proof, q.target, Date.now()) && !revoked()) await (route ?? ctx.local!).startJob(ctx.site, q, ctx.stage, ctx.verify);
+      if (current(run, proof, q.target, Date.now()) && !revoked()) await (route ?? ctx.local!).startJob(ctx.site, q, ctx.stage, ctx.verify);
     } catch { /* Only the target can prove non-publication. */ }
   }
   for (; ;) {
@@ -469,7 +467,7 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
                 const at = Date.now(), actions = eligible(state, proof.census.homes, at);
                 await Promise.all(actions.map(async action => {
                   const { target, operationId } = action;
-                  if (unavailable.has(target) || allowed && !allowed.has(target) || !current(proof, target, at)) return;
+                  if (unavailable.has(target) || allowed && !allowed.has(target) || !current(state, proof, target, at)) return;
                   try { plans.set(operationId, await ports.sites.get(target)!.inputsSha256(state, action)); }
                   catch { unavailable.add(target); }
                 }));

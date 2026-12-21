@@ -1,6 +1,6 @@
 import {writerDocument} from './deploy-writer-enrollment';
 import {checkObservedPolicy} from './deploy-snapshot';
-import {parseDeployPolicy,type DeployPolicy} from './deploy-ledger-policy';
+import {MissingRestarterChannels,parseDeployPolicy,type DeployPolicy} from './deploy-ledger-policy';
 import {validSnapshots,validStages} from './deploy-snapshot-map';
 import {canonicalJson,type Site} from './deploy-wire';
 import {sessionDigest} from './deploy-preflight';
@@ -31,19 +31,23 @@ function requireEnrollment(ok:unknown,reason:string):asserts ok {if(!ok)throw Er
 
 /** A missing or stale policy must not spend the one-use approval. */
 export function enrollmentPolicy(root:string,hub:string,{cut,scope}:RetainedCut):DeployPolicy{
+  if (cut.policy!==scope.policy || !same(cut.helper,scope.helper)) throw Error('trial-policy-invalid');
+  return scopePolicy(root,hub,scope);
+}
+export function scopePolicy(root:string,hub:string,scope:RetainedCut['scope']):DeployPolicy{
   try {
-    const bytes=privateBytes(join(root,'roam/deploy/cut-inputs',`${cut.policy}.json`),65536);
+    const bytes=privateBytes(join(root,'roam/deploy/cut-inputs',`${scope.policy}.json`),65536);
+    requireEnrollment(digest(bytes)===scope.policy,'policy');
     const policy=parseDeployPolicy(bytes);
-    requireEnrollment(digest(bytes)===cut.policy && cut.policy===scope.policy &&
-      same(Object.keys(policy.machines).sort(),scope.cohort.map(m=>m.id).sort()),'policy');
+    requireEnrollment(same(Object.keys(policy.machines).sort(),scope.cohort.map(m=>m.id).sort()),'policy');
     for(const {id,core} of scope.cohort){
       const {managers,roots,nodePath,arch,platform}=policy.machines[id];
-      requireEnrollment(cut.helper[id]?.nodePath===nodePath && cut.helper[id].arch===arch && cut.helper[id].platform===platform && cut.helper[id].platform===(id===hub?'darwin':'linux'),'sync-helper');
+      requireEnrollment(scope.helper[id]?.nodePath===nodePath && scope.helper[id].arch===arch && scope.helper[id].platform===platform && scope.helper[id].platform===(id===hub?'darwin':'linux'),'sync-helper');
       requireEnrollment((id!==hub || roots.approved.includes(root)) && managers.every(row=>row.route.coreId===core &&
         row.kind===(id===hub?'launchd':'systemd') && row.owner===managers[0].owner && same(row.route,managers[0].route)),'policy');
     }
     return policy;
-  } catch {throw Error('trial-policy-invalid');}
+  } catch(error) {throw Error(error instanceof MissingRestarterChannels?'trial-restarters-missing':'trial-policy-invalid');}
 }
 
 /** snapshotTrial verified the receipts and the stage against these facts before sealing the spec. */

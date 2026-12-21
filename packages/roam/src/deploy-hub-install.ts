@@ -39,11 +39,21 @@ export type HubJoin={
   ready(root:string,operation:DeployOperation):Promise<void>;
 };
 
-// Registration is process-local. A partial installation must refuse before approval use.
-let joined:HubJoin|undefined;
-export function installHubJoin(ports:HubJoin):void {
-  requireHub(!joined && [ports?.site,ports?.currentDocuments,ports?.plugin,ports?.ready].every(f=>typeof f==='function'),'join-invalid');
-  joined=Object.freeze({...ports});
+// Site jobs run in separate processes. Owner-only enrollment does not grant site authority.
+export type HubStartup={
+  owner(root:string):Required<Pick<DeployPorts,'checkLocal'|'readRelease'|'cacheInputs'|'enrollment'|'checkLaunch'|'launchDeploy'|'bindOwner'|'ownerOperation'|'ownDeploy'>>;
+  join?:HubJoin;
+};
+let joined:HubJoin|undefined, ownerPorts:HubStartup['owner']|undefined;
+export function installHubJoin(ports:HubJoin|HubStartup):void {
+  requireHub(!joined && !ownerPorts && ports,'join-invalid');
+  const join='owner' in ports?ports.join:ports;
+  if ('owner' in ports) requireHub(typeof ports.owner==='function','join-invalid');
+  if (join) {
+    requireHub([join.site,join.currentDocuments,join.plugin,join.ready].every(f=>typeof f==='function'),'join-invalid');
+    joined=Object.freeze({...join});
+  }
+  if ('owner' in ports) ownerPorts=ports.owner;
 }
 export function installedJobSource(site:Site,run:string):TrialJobSource {
   if (!joined) throw Error('trial-site-bindings-missing');
@@ -57,9 +67,10 @@ export function boundJobSource(site:Site,run:string,bindings:SiteBindings):Retur
   return approved.cut.mode==='apply'?applyJobSource(bindings,log.digest):trialJobSource(bindings,log.digest);
 }
 export function installedOwner(root:string):DeployPorts {
-  if (!joined) return {async prepareOwner(){throw Error('trial-site-bindings-missing');},migrationAvailable:()=>false};
+  const owner=ownerPorts?.(root);
+  if (!joined) return {...owner,async prepareOwner(){throw Error('trial-site-bindings-missing');},migrationAvailable:()=>false};
   const ports=joined;
-  return {trial:hubOwner(root,ports),async prepareOwner(operation){
+  return {...owner,trial:hubOwner(root,ports),async prepareOwner(operation){
     if (operation==='migration') {
       if (![ports.apply?.admit,ports.apply?.pins,ports.apply?.conversion].every(f=>typeof f==='function')) throw Error('apply-bindings-missing');
     }

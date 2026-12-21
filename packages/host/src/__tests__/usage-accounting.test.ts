@@ -422,6 +422,25 @@ it("registers an existing unlisted repo before processing skill reviews", async 
   expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
 });
 
+it.each(["kill", "steer"] as const)("registers an existing unlisted run store on %s", async action => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), file = join(cwd, ".spider", "project.db"), db = openDbAt(file, "worktree");
+  const runs = new RunStore(db), row = runs.create({ sessionId: f.session.getSessionId(), agent: "worker" });
+  db.prepare("INSERT INTO run_events(run_id,session_id,ts,type) VALUES (?,?,?,?)")
+    .run(row.id, f.session.getSessionId(), 1, "spider_usage_reported");
+  if (action === "steer") { runs.start(row.id); runs.setLaunch(row.id, { childMode: "rpc" }); }
+  db.close();
+  await f.emit("session_start", { reason: "startup" });
+  const result = await f.execute(action === "kill" ? { action, id: row.id } : { action: "message", to: row.id, message: "/refused" });
+  if (action === "steer") expect(result.isError).toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const saved = openDbAt(file, "worktree");
+  try {
+    if (action === "kill") expect(new RunStore(saved).get(row.id)?.status).toBe("cancelled");
+    else expect(saved.prepare("SELECT count(*) FROM run_events WHERE run_id=? AND type='steer'").pluck().get(row.id)).toBe(1);
+  } finally { saved.close(); }
+});
+
 it("registers an existing unlisted worktree when restoring run usage", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const cwd = root(), f = setup(cwd), db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");

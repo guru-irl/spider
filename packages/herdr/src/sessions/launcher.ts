@@ -71,9 +71,12 @@ export async function launchSession(request: SessionLaunchRequest, ports: Sessio
   }
 }
 
+export type ExactLaunchSelection = { provider: string; model: string; thinking: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
 export interface ExactSessionLaunchRequest {
-  sessionId: string; file: string; cwd: string; sha256: string; epoch: number; moveId: string | null; pi: string; operationId?: string;
+  sessionId: string; file: string; cwd: string; sha256: string; epoch: number | null; moveId: string | null; pi: string;
+  selection: ExactLaunchSelection | null; deployTokenFile?: string; operationId?: string;
 }
+type ExistingExactSessionLaunchRequest = Omit<ExactSessionLaunchRequest, 'selection'> & { selection?: undefined };
 export type LaunchNoStartProof =
   | { kind: 'prepared-not-invoked'; operationId: string; coreId: string; bootId: string; beforeLaunch: true }
   | ({ kind: 'prelaunch-error'; operationId: string; beforeLaunch: true } &
@@ -234,14 +237,17 @@ async function verifyExactFile(request: ExactSessionLaunchRequest, maximum: numb
   } finally { await handle?.close(); }
 }
 
-export async function launchExactSession(request: ExactSessionLaunchRequest, ports: ExactSessionLaunchPorts): Promise<SessionLaunchResult> {
+export async function launchExactSession(input: ExactSessionLaunchRequest | ExistingExactSessionLaunchRequest, ports: ExactSessionLaunchPorts): Promise<SessionLaunchResult> {
+  const request: ExactSessionLaunchRequest = { ...input, selection: input.selection ?? null };
   const globalRoot = ports.env.SPIDER_GLOBAL_ROOT, agentDirectory = ports.env.PI_CODING_AGENT_DIR;
   const launchMs = ports.launchMs ?? 60_000, reconcileMs = ports.reconcileMs ?? 60_000, sessionBytes = ports.sessionBytes ?? 1024 * 1024 * 1024;
   if (!Number.isSafeInteger(launchMs) || launchMs <= 0 || !Number.isSafeInteger(reconcileMs) || reconcileMs <= 0) throw new HerdrError('launch-deadline-invalid', 'Exact session deadlines must be positive milliseconds');
   if (!Number.isSafeInteger(sessionBytes) || sessionBytes <= 0) throw new HerdrError('launch-environment-invalid', 'Exact session byte limit is invalid');
   const text = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value);
   if (!text(request.sessionId) || !isAbsolute(request.file) || !isAbsolute(request.cwd) || !isAbsolute(request.pi) ||
-      !/^[a-f0-9]{64}$/.test(request.sha256) || !Number.isSafeInteger(request.epoch) || request.epoch < 1 ||
+      !/^[a-f0-9]{64}$/.test(request.sha256) || !(request.epoch === null ? request.moveId === null : Number.isSafeInteger(request.epoch) && request.epoch >= 1) ||
+      request.selection !== null && (!/^[A-Za-z0-9._/:-]{1,128}$/.test(request.selection.provider) || !/^[A-Za-z0-9._/:-]{1,128}$/.test(request.selection.model) || !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(request.selection.thinking)) ||
+      request.deployTokenFile !== undefined && (!isAbsolute(request.deployTokenFile) || resolve(request.deployTokenFile) !== request.deployTokenFile || /[\x00-\x1f\x7f]/.test(request.deployTokenFile)) ||
       !(request.moveId === null || text(request.moveId)) || request.operationId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.operationId) || !isAbsolute(ports.shell) || !globalRoot || !isAbsolute(globalRoot) ||
       !agentDirectory || !isAbsolute(agentDirectory) || !text(ports.machineId) || !text(ports.core.session) || !text(ports.core.coreId) || !isAbsolute(ports.core.socket)) {
     throw new HerdrError('launch-environment-invalid', 'Exact session launch arguments are invalid');
@@ -295,14 +301,16 @@ export async function launchExactSession(request: ExactSessionLaunchRequest, por
       const handoff = await id.prepareHandoff(operationId, file, ports.core.coreId);
       handoffFile = await writeLaunchHandoff(root, { version: 1, operationId, sessionId: request.sessionId,
         sessionFile: file, nonce: handoff.nonce, leaseToken: lease.token });
-      const argv = exactLaunchArgv(ports.shell, request.pi, file, limits, { globalRoot, agentDirectory, handoffFile });
+      const argv = [...exactLaunchArgv(ports.shell, request.pi, file, limits, { globalRoot, agentDirectory, handoffFile }, request.selection)];
       const environment = launchEnvironment({ agentDirectory, extensionArguments: [] });
       const env = safeLaunchEnvironment(ports.env);
       for (const key of Object.keys(env)) if (key.startsWith('HC_')) delete env[key];
+      delete env.SPIDER_DEPLOY_LAUNCH_FILE;
       Object.assign(env, { HC_SESSION: ports.core.session, HC_SOCKET: ports.core.socket, PI_CODING_AGENT_DIR: agentDirectory });
+      if (request.deployTokenFile !== undefined) env.SPIDER_DEPLOY_LAUNCH_FILE = request.deployTokenFile;
       const terminal: ExactTerminalLaunch = { background: true, noNotify: true, outliveParent: true, parent: null,
         labels: { ...placement, [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: request.sessionId, [HERDR_LABELS.machine]: ports.machineId,
-          'spider.roam.epoch': String(request.epoch), 'spider.roam.move': request.moveId ?? '', 'spider.roam.operation': operationId } };
+          ...(request.epoch === null ? {} : { 'spider.roam.epoch': String(request.epoch), 'spider.roam.move': request.moveId ?? '' }), 'spider.roam.operation': operationId } };
       const rechecked = await verifyExactFile(request, sessionBytes);
       if (rechecked.device !== verified.device || rechecked.inode !== verified.inode) {
         throw new HerdrError('session-file-invalid', 'Exact session file was replaced before launch');

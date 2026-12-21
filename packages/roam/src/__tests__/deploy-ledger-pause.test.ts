@@ -236,6 +236,54 @@ it('eighth site busy after seven permits', async () => {
   expect(f.signals).toEqual([]);
 });
 
+function legacyOwner(n:ReturnType<typeof fleet>['nodes'][number], pinned=true) {
+  const local=n.ports.local!,authorize=local.authorize,snapshot=n.ports.snapshot;
+  const build=fixtureBuild[0].slice('SPIDER_BUILD_ID='.length);
+  const tree={treeSha256:digest('prior tree'),build};
+  n.state.unknown=true;
+  local.authorize=async(...args)=>{
+    const bound=await authorize(...args);
+    bound.roster.sessions[0].home.build=build;
+    return {...bound,legacyTree:pinned?tree:undefined};
+  };
+  n.ports.snapshot=async(...args)=>{
+    const sample=await snapshot(...args);
+    for(const {presence} of sample.rows){
+      presence.build={sha:'dd8901f',builtAt:'2026-01-01T00:00:00.000Z',version:'1.2.3',dirty:false};
+      delete presence.turn;
+    }
+    return sample;
+  };
+  return tree;
+}
+
+it('records an unproven turn on both samples and stops the pinned v14 owner once',async()=>{
+  const f=fleet(),n=f.nodes[0];legacyOwner(n);
+  await n.pause();await n.observe();
+  const permit=JSON.parse(readFileSync(n.permitFile,'utf8'));
+  for(const reading of [permit.first,permit.second])expect(reading.owners).toEqual([
+    {session:n.stop.session,turn:{state:'unproven',reason:'v14-no-turn-renewal'}}]);
+  await n.halt();await n.verify();
+  expect(f.intents).toEqual([n.machine]);expect(f.signalKinds).toEqual(['SIGTERM']);
+  expect(JSON.parse(readFileSync(n.coldFile,'utf8')).census.turns[0].state).toBe('stopped');
+});
+
+it.each(['self-reported legacy','malformed turn','changed tree','missing lock','mismatched build'] as const)('refuses missing turn authority: %s',async fault=>{
+  const f=fleet(),n=f.nodes[0],tree=legacyOwner(n,fault!=='self-reported legacy');
+  const read=n.ports.snapshot;
+  n.ports.snapshot=async(...args)=>{
+    const sample=await read(...args),row=sample.rows[0];
+    if(fault==='malformed turn')row.presence.turn={active:false,since:1,seq:1,renewedAt:-1};
+    if(fault==='missing lock')row.lock=null;
+    if(fault==='mismatched build')row.presence.build={...row.presence.build!,sha:'aa00000'};
+    return sample;
+  };
+  if(fault==='changed tree'){
+    await n.pause();tree.treeSha256=digest('other tree');await expect(n.halt()).rejects.toThrow();
+  }else await expect(n.pause()).rejects.toThrow();
+  expect(f.intents).toEqual([]);expect(f.signals).toEqual([]);
+});
+
 it('stale idle after login', async () => {
   const f = fleet(); const n = f.nodes[0];
   n.state.frozen = true;
@@ -893,7 +941,9 @@ it.each([
   ['unknown exit','exit 2',1,'owner-quiesce-unverified'],
   ['output overflow','while :; do echo 1234567890; done',1,'owner-quiesce-unverified'],
 ] as const)('owner quiesce: %s',async (kind,body,count,reason)=>{
-  const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
+  const f=fleet(),n=f.nodes[0],local=n.ports.local!;
+  if(kind==='still busy')legacyOwner(n);
+  const authorize=local.authorize;
   const file=join(n.site.agentDir,'probe'),calls=file+'.calls';
   const script=`#!/bin/sh
 if read line || [ -n "$PROBE_PARENT_ONLY" ] || [ "$(id -u)" != "$3" ]; then exit 3; fi

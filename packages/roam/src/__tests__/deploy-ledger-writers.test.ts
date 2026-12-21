@@ -1,3 +1,4 @@
+import {requireRecoveryCensus} from '../deploy-recovery-roster';
 import {recoveryCensus} from '../deploy-roster';
 import {claimIdLock} from '@spider/herdr/sessions/id-lock';
 import {helperPins} from './deploy-helper-fixture';
@@ -298,6 +299,26 @@ it('a verified live writer cannot stand in for a missing or invalid turn observa
   await expect(sample()).rejects.toThrow('invalid-session');
   f.snap.rows[0].presence.turn=idle;
   await expect(sample()).resolves.toMatchObject({valid:true,unknown:0,turns:[{state:'idle'}]});
+});
+it('keeps the v14 successor turn unproven and requires its exact lock and verified tree',async()=>{
+  const f=fixture(),site={...f.site,runDir:temporary()};f.owner(11);
+  const at={run:'00000000-0000-4000-8000-000000000001',action:digest,slot:'act'};
+  mkdirSync(join(site.runDir,at.run,at.action,at.slot),{recursive:true,mode:0o700});
+  const tree={treeSha256:digest,build:fixtureBuild[0].slice('SPIDER_BUILD_ID='.length)};
+  f.saved[0].home.build=tree.build;
+  f.snap.rows[0].presence.build={sha:'dd8901f',builtAt:'2026-01-01T00:00:00.000Z',version:'1.2.3',dirty:false};
+  const snapshot=await f.scan();expect(snapshot.unknown).toBe(0);
+  const row=snapshot.rows[0],lock=row.lock!;
+  const census=()=>recoveryCensus(site,at,f.saved,new Set(),snapshot,tree);
+  row.lock={...lock,identity:{...lock.identity,startIdentity:'reused'}};
+  expect(census).toThrow('invalid-session');row.lock=lock;
+  row.presence.turn={active:false,seq:0,since:0,renewedAt:-1};
+  expect(census).toThrow('invalid-session');delete row.presence.turn;
+  const proof=census(),home=f.saved[0].home;
+  expect(proof).toMatchObject({valid:false,unknown:1,turns:[{state:'unproven',reason:'v14-no-turn-renewal',seq:null,since:null,renewedAt:null,owner:home.owner}]});
+  expect(()=>requireRecoveryCensus(proof,[home],home.sessionId,[],true)).toThrow('recovery-writer-unverified');
+  expect(()=>requireRecoveryCensus(proof,[home],home.sessionId,[],true,tree)).not.toThrow();
+  expect(()=>requireRecoveryCensus({...proof,unknown:2},[home],home.sessionId,[],true,tree)).toThrow('recovery-writer-unverified');
 });
 it('reads non-roster runs from a disposable v14 diagnostic copy', async () => {
   const f = fixture(), root = temporary(), file = join(root, 'spider.db'), config = join(root, 'config');

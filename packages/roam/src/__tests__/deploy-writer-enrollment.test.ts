@@ -57,6 +57,13 @@ it('does not start a retry after the two second capture budget',async()=>{
   expect(reads).toEqual({former:1,table:1});
 });
 
+it('stops a retry if the former writer scan spends the remaining budget',async()=>{
+  const {capture,io,reads}=raceFixture();
+  io.now=()=>reads.former===2?2001:0;
+  await expect(capture()).rejects.toThrow('writer-capture-unstable');
+  expect(reads).toEqual({former:2,table:1});
+});
+
 it('does not accept a retry that finished outside the original budget',async()=>{
   const {capture,io,reads}=raceFixture();
   io.now=()=>reads.table===2?2001:0;
@@ -113,7 +120,7 @@ it('recaptures after a real child exits between the table and its platform probe
   onTestFinished(async()=>{if(proc.exitCode===null)proc.kill();await exited;});
   const platform=ledgerPlatform(process.platform);
   const writers=await captureWriters(site,input,[site.root],boot,{
-    former:io.former,argv:io.argv,
+    former:io.former,argv:io.argv,now:io.now,
     async table(){
       if(++reads.table>1)return row;
       const table=row+child(proc.pid!);

@@ -243,7 +243,7 @@ export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,work
 export const snapshotReasons:ReadonlySet<string>=new Set(['snapshot-publication','snapshot-mac-switch','snapshot-managers','snapshot-roots','snapshot-installed','snapshot-inspection',
   'snapshot-shim','snapshot-native','snapshot-policy','snapshot-node','snapshot-owner','snapshot-loader','snapshot-build','snapshot-identity',
   'snapshot-service','snapshot-sessions','snapshot-terminal','snapshot-freeBytes','snapshot-safetyBytes','snapshot-detachedPath',
-  'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture','snapshot-writer','argv-ambiguous','snapshot-restarters']);
+  'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture','snapshot-writer','writer-capture-unstable','argv-ambiguous','snapshot-restarters']);
 export function verifySnapshotHold(q:SnapshotRequest,receipt:WireReceipt,bytes:Buffer):never {
   const [artifact]=receipt.artifacts;
   if (receipt.run!==q.run || receipt.machine!==q.target || receipt.nonce!==q.nonce || receipt.action!==q.action || receipt.role!=="observe" ||

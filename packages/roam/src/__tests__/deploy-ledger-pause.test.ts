@@ -979,6 +979,24 @@ ${body}
 });
 
 
+it('never starts a probe with less time remaining than its timeout',async()=>{
+  const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
+  const path=join(n.site.agentDir,'late'),calls=path+'.calls';
+  const script='#!/bin/sh\necho run >> "$1"\nexit 0\n';
+  writeFileSync(path,script,{mode:0o700});
+  const probe={session:n.stop.session!,command:{path,argv:[calls],sha256:digest(script)},timeoutMs:5000,deferMs:1,maxDefers:0};
+  local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  await n.pause();
+  // Leave 2.5 seconds beyond the 25 seconds reserved for site checks and exit.
+  n.clock.advance(n.state.startedAt+120000-n.clock.now()-25000-2500);
+  await expect(n.halt()).rejects.toThrow('owner-stop-budget');
+  expect(existsSync(calls)).toBe(false);
+  expect(JSON.parse(readFileSync(join(n.slot(n.stop,'act'),'owner-quiesce.json'),'utf8')))
+    .toMatchObject({outcome:'owner-stop-budget',attempts:[]});
+  expect(f.intents).toEqual([]);
+  expect(f.signals).toEqual([]);
+});
+
 it('rechecks the stop permit after a quiesce deferral before writing intent',async()=>{
   const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
   const file=join(n.site.agentDir,'probe'),marker=file+'.once';

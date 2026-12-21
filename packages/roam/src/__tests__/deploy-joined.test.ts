@@ -238,6 +238,7 @@ test('the owner acknowledges under the launcher lock and a racing launcher canno
   await expect(ownerOperation(root,run)).rejects.toThrow();
 },30000);
 
+test('refuses hub enrollment when the stop order omits an approved quiesce owner',()=>launchScenario('quiesce'));
 test.for(['start','missing','mismatch','restore','complete'])('launch through the enrolled owner: %s',async scenario=>launchScenario(scenario));
 test.each(['success','failed'] as const)('launch and recover a pending %s child before a plan',async outcome=>launchScenario('restore',outcome));
 
@@ -246,7 +247,9 @@ async function launchScenario(scenario:string,outcome?:'success'|'failed'){
   const roots={approved:[root],transcripts:[root],formerWriters:[],state:[]};
   const core=(m:string)=>m===hub?'local':peers.find(p=>p.uuid===m)!.core;
   const label=(m:string)=>m===hub?'com.spider.roam.hub-v0':'spider-roam-supervisor-v0.service';
-  const policy={v:2 as const,machines:map(m=>({platform:m===hub?'darwin':'linux',arch:m===hub?'arm64':'x64',native:nativeFixture(m===hub),nodePath:'/fixture/node',restarters:idleRestarters(),reserveBytes:10,roots,shim:{path:'/loader',sha256:sha},
+  const probe={session:controller,command:{path:'/fixture/idle',argv:[],sha256:sha},timeoutMs:5000,deferMs:1,maxDefers:0};
+  const policy={v:2 as const,machines:map(m=>({...(scenario==='quiesce' && m===hub?{quiesce:[probe]}:{}),
+    platform:m===hub?'darwin':'linux',arch:m===hub?'arm64':'x64',native:nativeFixture(m===hub),nodePath:'/fixture/node',restarters:idleRestarters(),reserveBytes:10,roots,shim:{path:'/loader',sha256:sha},
     managers:[{kind:m===hub?'launchd':'systemd',id:label(m),owner:501,route:{coreId:core(m),socket:os.socket}}]}))};
   put(join(base,'cut-inputs',`${hash(policy)}.json`),policy);
   const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:run,command:sha,successor:null,
@@ -264,6 +267,7 @@ async function launchScenario(scenario:string,outcome?:'success'|'failed'){
   })).toBe(0);
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:sha,readyAt:1,schema:15};
   let launches=0,effects=0;
+  let checkOrder:()=>void=()=>{throw Error('missing enrollment');};
   os.start=async()=>{
     vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
     launches++;
@@ -289,6 +293,17 @@ async function launchScenario(scenario:string,outcome?:'success'|'failed'){
         activeBuild:release.build,activeCli:entry,activeSha256:sha,configSha256:sha,policySha256:sha,deployPolicySha256:hash(policy),
         freeBytes:100,safetyBytes:10,priorGeneration:0,detachedPath:'/fixture',jobs:[{mode:m===hub?'hub-v0':'supervisor-v0',label:label(m),definitionSha256:sha,node:'/fixture/node',path:'/bin',active:true,pid:12,birth:'linux:123'}]};
     };
+    if(scenario==='quiesce'){
+      const header=await snapshotTrial(root,owner);
+      os.steps.push('trial-start');
+      checkOrder=()=>{
+        expect(header.spec.quiesceFirst).toEqual([probe.session]);
+        expect(()=>snapshotDocuments(root,owner,header,async()=>({}))).not.toThrow();
+        const omitted={...header,spec:{...header.spec,quiesceFirst:[]}};
+        expect(()=>snapshotDocuments(root,owner,omitted,async()=>({}))).toThrow('trial-enrollment-quiesce');
+      };
+      return;
+    }
     if(scenario!=='restore' && scenario!=='complete'){
       vi.spyOn(composition,'openDeployment').mockResolvedValue(owner);
       const work=driveTrial(root,run,dir,installedOwner(root).trial!);
@@ -411,7 +426,8 @@ async function launchScenario(scenario:string,outcome?:'success'|'failed'){
   const out:string[]=[],errors:string[]=[];
   const invoke=(args:string[])=>runDeploy(root,args,{out:s=>out.push(s),err:s=>errors.push(s)},{...installedOwner(root),async launchDeploy(r,input,spent){try{return await launchDeploy(r,input,spent);}catch(e){errors.push(String((e as Error).stack));throw e;}},async checkLaunch(r,input,route){try{await checkLaunch(r,input,route);}catch(e){errors.push(String((e as Error).stack));throw e;}},async enrollment(){return {hub,peers,cohort};},async readRelease(){return release;},async cacheInputs(){return root;}});
   expect(await invoke(['--release',file,'--migration','ledger-v15','--trial',...flags]),errors.join('')).toBe(3);
-  expect(os.steps).toEqual(['ready',...Array(8).fill('stage'),...Array(8).fill('snapshot'),...(scenario==='start'?['trial-start']:[])]);
+  expect(os.steps).toEqual(['ready',...Array(8).fill('stage'),...Array(8).fill('snapshot'),...(scenario==='start' || scenario==='quiesce'?['trial-start']:[])]);
+  if(scenario==='quiesce')return checkOrder();
   if(scenario==='complete'){
     expect(await invoke(['--status',run]),errors.join('')).toBe(0);
     expect(JSON.parse(out.at(-1)!)).toMatchObject({run,outcome:'trial-complete'});

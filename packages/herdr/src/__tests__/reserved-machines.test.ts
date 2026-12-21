@@ -27,10 +27,11 @@ function scanTestSource(file: string, text: string): string[] {
   const isDeployMachineIdentity = (node: ts.PropertyAssignment): boolean => {
     if (!ts.isStringLiteral(node.initializer) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(node.initializer.text) ||
         !ts.isObjectLiteralExpression(node.parent)) return false;
-    const properties = node.parent.properties.filter(ts.isPropertyAssignment);
+    const properties = node.parent.properties.filter(p => ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p));
     if (properties.length !== node.parent.properties.length) return false;
     const fields = properties.map(p => p.name.getText(source).replace(/^['"]|['"]$/g, '')).sort().join(',');
-    return fields === 'beforeSha256,machine,outcome,proof' || fields === 'doctor,machine,status,sync';
+    return fields === 'beforeSha256,machine,outcome,proof' || fields === 'doctor,machine,status,sync' ||
+      fields === 'additional,globalRoot,machine,projects,repos,transcriptRoots,version' || fields === 'core,machine';
   };
   const walk = (node: ts.Node) => {
     if (ts.isPropertyAssignment(node)) {
@@ -105,6 +106,19 @@ it('recognizes deploy machine IDs without exempting UUID destinations', () => {
     `fixture.test.ts:3: unreserved test machine ${id}`,
     'fixture.test.ts:4: unreserved test machine unsafe.example',
   ]);
+});
+
+it.each([
+  ['collector identity with shorthand', 'const value = { version: 1 as const, machine: "00000000-0000-4000-8000-000000000003", globalRoot, projects: [], repos: [], transcriptRoots: [], additional: [] };', []],
+  ['collector identity with an extra field', 'const value = { version: 1 as const, machine: "00000000-0000-4000-8000-000000000003", globalRoot, projects: [], repos: [], transcriptRoots: [], additional: [], extra: true };', ['fixture.test.ts:1: unreserved test machine 00000000-0000-4000-8000-000000000003']],
+  ['collector identity with a non-UUID', 'const value = { version: 1 as const, machine: "unsafe.example", globalRoot, projects: [], repos: [], transcriptRoots: [], additional: [] };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['peer identity', 'const value = { machine: "00000000-0000-4000-8000-000000000003", core: "extra" };', []],
+  ['peer identity with an extra field', 'const value = { machine: "00000000-0000-4000-8000-000000000003", core: "extra", extra: true };', ['fixture.test.ts:1: unreserved test machine 00000000-0000-4000-8000-000000000003']],
+  ['peer identity with a non-UUID', 'const value = { machine: "unsafe.example", core: "extra" };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['peer identity with a spread', 'const value = { machine: "00000000-0000-4000-8000-000000000003", core: "extra", ...other };', ['fixture.test.ts:1: unreserved test machine 00000000-0000-4000-8000-000000000003']],
+  ['peer identity with a method', 'const value = { machine: "00000000-0000-4000-8000-000000000003", core: "extra", other() {} };', ['fixture.test.ts:1: unreserved test machine 00000000-0000-4000-8000-000000000003']],
+])('checks deploy %s', (_name, text, expected) => {
+  expect(scanTestSource('fixture.test.ts', text)).toEqual(expected);
 });
 
 it.each([

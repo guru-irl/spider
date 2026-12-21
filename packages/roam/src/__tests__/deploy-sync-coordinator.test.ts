@@ -4,7 +4,7 @@ import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {expect,onTestFinished,test} from 'vitest';
-import {applyCensus} from '../deploy-hub-bindings';
+import {applyCensus,readCold} from '../deploy-hub-bindings';
 import {journalParts,planIndex,readPreparationOutput} from '../deploy-preparation-plan';
 import {hubPreparation} from '../deploy-hub-preparation';
 import {physicalDelivery} from '../deploy-hub-delivery';
@@ -191,4 +191,27 @@ test('restore reopens the revoked sync on the hub, including the original closed
   f.put(f.act('sync-result.json'),Buffer.from(JSON.stringify(f.rows)));
   f.put(f.act('sync-closed.json'),encode({}));
   expect(check).toThrow('sync-closure');
+});
+
+test('the publication barrier resamples the original cold action after verify but never after resume',async()=>{
+  const {state,channel,sessions}=fixture(),{hub:machine,run,cut}=state.spec;
+  const history=state.targets.find(t=>t.target===machine)!.history,prior=history[0];
+  const origin=prior.intent.action,parent=digest(encode('convert')),firstApply={machine,ref:state.producers[0].ref};
+  const entry=(step:string)=>({intent:{step,target:machine,action:digest(encode(step))},result:{kind:'success'}});
+  Object.assign(cut,{id:'ledger-v15',mode:'apply',attempt:run});
+  Object.assign(state,{progress:{converted:true,ready:false},firstApply,applyIntent:{child:{parent,target:machine},firstApply:firstApply.ref},
+    roots:[{intent:{step:'convert',action:parent},result:{kind:'success'} }],
+    children:['db:apply','db:committed'].map(verb=>({verb,parent,step:'convert',target:machine,document:firstApply,result:{outcome:'success'}}))});
+  const read=()=>readCold(channel,state,machine,'00000000-0000-4000-8000-000000000087');
+  Object.assign(state.targets.find(t=>t.target===machine)!,{history:[prior,entry('install'),entry('verify')]});
+  expect((await read()).proof.pin.ref.from.action).toBe(origin);
+  sessions.restarted=machine;
+  await expect(read()).rejects.toThrow('herdr-core-restarted');
+  sessions.restarted='';
+  Object.assign(state,{firstApply:null});await expect(read()).rejects.toThrow();
+  Object.assign(state,{firstApply});
+  for(const tail of [[entry('verify')],[entry('install'),entry('verify'),entry('resume')],[entry('install'),{...entry('verify'),result:null}]]){
+    Object.assign(state.targets.find(t=>t.target===machine)!,{history:[prior,...tail]});
+    await expect(read()).rejects.toThrow('cold-origin');
+  }
 });

@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {withProcessLock} from '@spider/herdr/sessions/registry';
 import {ownerOperation} from '../deploy-owner';
 import {fixtureBuild} from './deploy-fakes';
@@ -22,7 +23,7 @@ const window:Window = {start:100,end:200};
 const run = id(90);
 const receipt = {artifact:{name:"trial.json",sha256:h("f"),bytes:42},from:{run:id(91),action:h("e"),slot:"act"}};
 const machines = Array.from({length:8},(_,n)=>({id:id(n+1),core:`core-${n+1}`,build:h("a")}));
-const context:Context = {controller:id(30),router:id(31),command:h("c"),successor:null};
+const context:Context = {controller:piSessionId(1),router:piSessionId(2),command:h("c"),successor:null};
 function doc(s:Scope,w:Window):ScopeDocument {
   return {cohort:s.machines.map(({id,core})=>({id,core})),limits:s.limits,release:s.release,
     old:Object.fromEntries(s.machines.map(m=>[m.id,m.build])),helperManifestSha256:s.helperManifestSha256,helper:s.helper,policy:s.policy,window:w};

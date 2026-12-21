@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { workerPins } from "../fleet-record";
 import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -102,9 +103,9 @@ test("rejects linked or publicly readable inbox files", () => {
 
 function adoption() {
   const f = fixture("adoption");
-  const home = { sessionId: "s1", machine: target, epoch: 5, owner: { pid: 10, birth: "old" }, role: "ordinary", build: "old" };
-  f.run.spec.homes = [home]; f.run.targets[0].history[0].intent.session = "s1";
-  f.receipt.session = "s1"; f.receipt.owner = { pid: 11, birth: "new" };
+  const home = { sessionId: piSessionId(1), machine: target, epoch: 5, owner: { pid: 10, birth: "old" }, role: "ordinary", build: "old" };
+  f.run.spec.homes = [home]; f.run.targets[0].history[0].intent.session = piSessionId(1);
+  f.receipt.session = piSessionId(1); f.receipt.owner = { pid: 11, birth: "new" };
   f.observed.facts.homes = [{ ...home, owner: { pid: 11, birth: "new" }, build: "dd8901f@2026-01-01T00:00:00.000Z v1.2.3" }];
   f.observed.facts.censusAt = f.observed.at; reseal(f);
   return f;
@@ -140,7 +141,7 @@ test.each([
 test("retention is forbidden even with explicit authority and a current build", () => {
   const f = adoption(); f.run.spec.homes[0].build = "dd8901f@2026-01-01T00:00:00.000Z v1.2.3";
   f.observed.facts.homes[0].owner = { pid: 10, birth: "old" }; f.receipt.owner = { pid: 10, birth: "old" };
-  f.observed.facts.retain = { sessionId: "s1", pid: 10, birth: "old", authoritySha256: digest }; reseal(f);
+  f.observed.facts.retain = { sessionId: piSessionId(1), pid: 10, birth: "old", authoritySha256: digest }; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold" });
   f.observed.facts.retain.authoritySha256 = other; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
@@ -202,10 +203,10 @@ test("offline verification needs no live health; health checks run separately", 
 
 test("verify requires absent owners, including for a session receipt", () => {
   const f = fixture("verify");
-  const home = { sessionId: "s1", machine: target, epoch: 5, owner: { pid: 10, birth: "old" }, role: "ordinary", build: "old" };
+  const home = { sessionId: piSessionId(1), machine: target, epoch: 5, owner: { pid: 10, birth: "old" }, role: "ordinary", build: "old" };
   f.run.spec.homes = [home];
-  f.run.targets[0].history[0].intent.session = "s1";
-  f.receipt.session = "s1"; f.receipt.owner = null;
+  f.run.targets[0].history[0].intent.session = piSessionId(1);
+  f.receipt.session = piSessionId(1); f.receipt.owner = null;
   f.observed.facts.censusAt = f.observed.at;
   f.observed.facts.homes = [{ ...home, owner: null }];
   reseal(f);
@@ -244,7 +245,7 @@ test("does not select a duplicate or already completed intent", () => {
 test("refuses an alleged retained process with altered birth or malformed owner", () => {
   const f = adoption(); f.run.spec.homes[0].build = "dd8901f@2026-01-01T00:00:00.000Z v1.2.3";
   f.observed.facts.homes[0].owner = { pid: 10, birth: "changed" }; f.receipt.owner = { pid: 10, birth: "changed" };
-  f.observed.facts.retain = { sessionId: "s1", pid: 10, birth: "changed", authoritySha256: digest }; reseal(f);
+  f.observed.facts.retain = { sessionId: piSessionId(1), pid: 10, birth: "changed", authoritySha256: digest }; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
   f.observed.facts.homes[0].owner = {}; f.receipt.owner = {}; reseal(f);
   expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
@@ -273,7 +274,7 @@ test("an indeterminate worker exit cannot prove a failure", () => {
 
 test("checks a restarted session without requiring the final hub session to be running yet", () => {
   const f = adoption();
-  const pending = {...f.run.spec.homes[0],sessionId:"second",role:"controller",owner:{pid:42,birth:"earlier"}};
+  const pending = {...f.run.spec.homes[0],sessionId:piSessionId(2),role:"controller",owner:{pid:42,birth:"earlier"}};
   f.run.spec.homes.push(pending);
   f.observed.facts.homes.push({...pending,owner:null}); reseal(f);
   expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"success"});
@@ -283,7 +284,7 @@ test("checks a restarted session without requiring the final hub session to be r
 
 test("a restricted restore checks the original build only for affected sessions", () => {
   const f = adoption();
-  f.run.targets[0].abort = {affected:["s1"]};
+  f.run.targets[0].abort = {affected:[piSessionId(1)]};
   expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"hold",reason:"build-mismatch"});
   f.observed.facts.homes[0].build = "old"; reseal(f);
   expect(verifyReceipt(f.run,f.input,f.observed)).toMatchObject({kind:"success"});
@@ -344,9 +345,9 @@ test.each(["archiveSha256", "workerSha256"])("requires stage %s to match the spe
 
 
 test('a migration stop proves only the named exit and preserves every remaining owner',()=>{
-  const f=fixture('stop'), session='00000000-0000-4000-8000-000000000003';
+  const f=fixture('stop'), session=piSessionId(3);
   const home={sessionId:session,machine:target,epoch:1,owner:{pid:11,birth:'old'},role:'ordinary',build:'saved'};
-  const otherHome={...home,sessionId:'00000000-0000-4000-8000-000000000004',owner:{pid:12,birth:'other'}};
+  const otherHome={...home,sessionId:piSessionId(4),owner:{pid:12,birth:'other'}};
   f.run.spec.version=3; f.run.spec.homes=[home,otherHome];
   f.receipt.session=f.run.targets[0].history[0].intent.session=session;
   Object.assign(f.observed.facts,{quiet:false,censusAt:f.observed.at,homes:[{...home,owner:null},otherHome]});

@@ -1,6 +1,7 @@
 import { knownPiChildKinds, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 export { knownPiChildKinds, type KnownPiChildKind, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 import {matchesEventsClient} from './deploy-events-client';
+import { isSessionId } from './session-id';
 import { quiesceOwner, requireStopBudget } from './deploy-owner-quiesce';
 import { drainBudget, exitWaitMs, stopReservation, type OwnerQuiesce } from './deploy-ledger-policy';
 import {recordPauseHold,recordPauseSwitches} from './deploy-pause-hold';
@@ -101,7 +102,7 @@ export function configuredMcpChild(observed: ObservedPiChild, agentDir: string, 
 export function identifyPiChild(observed: ObservedPiChild, expected: KnownPiChild, agentDir?: string): KnownPiChild | null {
   const { kind, argv0 } = expected;
   if (!knownPiChildKinds.includes(kind) || !Number.isSafeInteger(expected.pid) || expected.pid <= 1 ||
-      typeof expected.birth !== 'string' || !expected.birth || typeof expected.session !== 'string' || !expected.session ||
+      typeof expected.birth !== 'string' || !expected.birth || !isSessionId(expected.session) ||
       observed.pid !== expected.pid || observed.birth !== expected.birth || observed.session !== expected.session ||
       !Array.isArray(observed.argv) || observed.argv.length > 1024 ||
       !observed.argv.every(arg => typeof arg === 'string' && !arg.includes('\0') && Buffer.byteLength(arg) <= 65536) ||
@@ -339,15 +340,15 @@ function validReading(value: unknown): value is Reading {
     Array.isArray(value.children) && new Set(value.children.map(child => child?.pid)).size === value.children.length &&
     value.children.every(child => child?.kind === 'mcp' ? fields(child, 'argv0 argvSha256 birth kind pid session') &&
       commandName(child.argv0) && digest(child.argvSha256) && integer(child.pid) && child.pid > 1 &&
-      typeof child.birth === 'string' && !!child.birth && typeof child.session === 'string' && !!child.session :
+      typeof child.birth === 'string' && !!child.birth && isSessionId(child.session) :
       fields(child, child?.kind === 'herdr-events' ? 'argv0 argvPrefix birth clientSha256 kind pid session' : 'argv0 argvPrefix birth kind pid session') &&
       !!identifyPiChild({ session: child.session as string, pid: child.pid as number, birth: child.birth as string,
         argv: [child.argv0 as string, ...(Array.isArray(child.argvPrefix) ? child.argvPrefix : [])] }, child as unknown as KnownPiChild)) &&
     Array.isArray(value.brokers) && value.brokers.every(broker => fields(broker, 'birth clients pid') && integer(broker.pid) &&
-      typeof broker.birth === 'string' && Array.isArray(broker.clients) && broker.clients.every((id: unknown) => typeof id === 'string')) &&
+      typeof broker.birth === 'string' && Array.isArray(broker.clients) && broker.clients.every(isSessionId)) &&
     Array.isArray(value.owners) && value.owners.every(owner =>
-      fields(owner,'session turn') ? typeof owner.session==='string' && same(owner.turn,unprovenTurn) :
-      fields(owner, 'renewedAt seq session since') && typeof owner.session === 'string' &&
+      fields(owner,'session turn') ? isSessionId(owner.session) && same(owner.turn,unprovenTurn) :
+      fields(owner, 'renewedAt seq session since') && isSessionId(owner.session) &&
       integer(owner.seq) && integer(owner.since) && integer(owner.renewedAt));
 }
 const inertDigest=(run:string)=>createHash('sha256').update(inertNotice(run)).digest('hex');

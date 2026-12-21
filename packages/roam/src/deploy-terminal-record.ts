@@ -8,6 +8,7 @@ import type {TrialEvidence} from './deploy-cut-approval';
 import {artifactPath,canonicalJson,strictFleetJson,type Site} from './deploy-wire';
 import {privateBytes,publishEvidence} from './fleet-observe';
 import {isMachineId} from './machine-id';
+import { isSessionId } from './session-id';
 import {observedFile} from './deploy-site-producers';
 
 const encode=(x:unknown)=>Buffer.from(canonicalJson(x));
@@ -118,7 +119,7 @@ export async function readTerminalLaunch(site:Site,route:{coreId:string;socket:s
   if(inhibited && (inhibited.address!==owner.address || inhibited.createdAt!==owner.created_ms || inhibited.pid!==owner.pid ||
       inhibited.birth!==owner.birth || typeof inhibited.keep!=='boolean'))throw Error('terminal-drift');
   try {
-    check(isMachineId(owner.session) && route.coreId && route.socket && /^[\w-]{1,64}$/.test(owner.address));
+    check(isSessionId(owner.session) && route.coreId && route.socket && /^[\w-]{1,64}$/.test(owner.address));
     const live=await source.process(owner.pid);
     const raw=await source.get(owner.address) as TerminalIdentity & {holder:string};
     const record=definition(raw);
@@ -164,7 +165,7 @@ export function capturedLaunch(site:Site,run:string,sha256:string,session:string
   const bytes=privateBytes(file(site,run,sha256),131072);
   check(hash(bytes)===sha256,'stale');
   const body=strictFleetJson(bytes) as Capture;
-  check(typeof body.record.keep==='boolean' && body.owner.session===session && same(checkedEnv(site,body.owner,body.record,null),
+  check(isSessionId(session) && typeof body.record.keep==='boolean' && body.owner.session===session && same(checkedEnv(site,body.owner,body.record,null),
     {pi:body.pi,router:body.router,piSha256:body.piSha256}),'stale');
   return {...body,sha256};
 }

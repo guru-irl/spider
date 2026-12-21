@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {restoreMacPointer} from '../deploy-mac';
 import {inspectMacSwitch,checkMacSwitch} from '../deploy-mac-driver';
 import {applyFixture} from './deploy-migration-install-fixture';
@@ -19,7 +20,7 @@ function approved(archiveSha256: string, machine: string) {
   const manifest = enc({ version: 1, archiveSha256, entries: [] });
   const platforms = enc({ version: 1, archiveSha256, manifestSha256: hash(manifest), platforms: [] });
   const approval = enc({ version: 1, attempt: run, archiveSha256, manifestSha256: hash(manifest),
-    platformsSha256: hash(platforms), hub: machine, peers: [], controller: "controller" });
+    platformsSha256: hash(platforms), hub: machine, peers: [], controller: piSessionId(1) });
   return publicationRecordBytes(run, archiveSha256, approval, manifest, platforms);
 }
 function fileRef(name: string, sha256 = worker): InstallRef {

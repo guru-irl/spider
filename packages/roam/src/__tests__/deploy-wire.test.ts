@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -56,9 +57,17 @@ test("pins migration child verbs to their parent phase", () => {
 });
 
 test("accepts only a pinned restart row", () => {
-  const home = {sessionId:nonce,machine,epoch:0,role:"ordinary",owner:{pid:1,birth:"x"},build:"old"};
+  const home = {sessionId:piSessionId(),machine,epoch:0,role:"ordinary",owner:{pid:1,birth:"x"},build:"old"};
   const row = {home,kind:"managed",launcher:"herdr-pane",uid:1,createdAt:0,boot:"b",core:"a",terminal:"t",cwd:"/a",file:"/a/f",provider:"a",model:"m",thinking:"high"};
   expect(parseSession(row)).toEqual(row);
+  expect(parseSession({...row,home:{...home,sessionId:nonce}}).home.sessionId).toBe(nonce); // Older Pi sessions use v4.
+  expect(() => parseSession({...row,home:{...home,machine:home.sessionId}})).toThrow();
+  const id = "019f9857-13b4-7729-8aca-f113e62a5c53";
+  for (const sessionId of [...[1, 3, 5, 6].map(version => id.replace("-7", `-${version}`)),
+    id.toUpperCase(), id.slice(1), id.replace("-8", "-c"), id + "\n", [id], null]) {
+    expect(() => parseSession({...row,home:{...home,sessionId}})).toThrow();
+    expect(() => encodeRequest({...q,session:sessionId} as Request)).toThrow();
+  }
   expect(parseSession({...row,kind:"resident",home:{...home,epoch:null}}).home.epoch).toBeNull();
   expect(() => parseSession({...row,kind:"resident"})).toThrow();
   expect(() => parseSession({...row,home:{...home,owner:{pid:0,birth:"x"}}})).toThrow();

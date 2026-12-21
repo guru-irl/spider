@@ -4,6 +4,7 @@ import { allowApplyStop, applyRestoreSettled, changedTrialSites, requireApplyUnl
 import { canonicalJson, strictFleetJson, type Site } from './deploy-wire';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { isMachineId } from './machine-id';
+import { isSessionId } from './session-id';
 import type { TrialPolicyBindings } from './deploy-ledger-journal-bindings';
 import { trialBarrier, replayTrial } from './deploy-migration-record';
 
@@ -61,7 +62,7 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
       policyCheck(Array.isArray(value.quiesce) && value.quiesce.length<=4096);
       const sessions=new Set<string>();
       for(const probe of value.quiesce){
-        policyCheck(policyKeys(probe,'command,deferMs,maxDefers,session,timeoutMs') && isMachineId(probe.session) && !sessions.has(probe.session));
+        policyCheck(policyKeys(probe,'command,deferMs,maxDefers,session,timeoutMs') && isSessionId(probe.session) && !sessions.has(probe.session));
         sessions.add(probe.session);
         const {command,timeoutMs,deferMs,maxDefers}=probe;
         policyCheck(policyKeys(command,'argv,path,sha256') && policyPath(command.path) && policyDigest(command.sha256) &&
@@ -72,7 +73,7 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
       }
     }
     if(Object.hasOwn(value,'launches'))policyCheck(Array.isArray(value.launches) && value.launches.length<=4096 &&
-      value.launches.every(p=>policyKeys(p,'router,session,sha256') && isMachineId(p.session) && policyDigest(p.sha256) && typeof p.router==='boolean'));
+      value.launches.every(p=>policyKeys(p,'router,session,sha256') && isSessionId(p.session) && policyDigest(p.sha256) && typeof p.router==='boolean'));
     if(stopReservation((value as Partial<DeployMachinePolicy>).quiesce)>drainBudget)throw new QuiesceBudgetExceeded();
     policyCheck(policyKeys(value,fields) &&
       (value.platform==='linux' || value.platform==='darwin') && (value.arch==='x64' || value.arch==='arm64') && policyPath(value.nodePath) && value.nodePath.endsWith('/node') && Number.isSafeInteger(value.reserveBytes) && Number(value.reserveBytes)>0 && policyKeys(value.roots,'approved,formerWriters,state,transcripts'));

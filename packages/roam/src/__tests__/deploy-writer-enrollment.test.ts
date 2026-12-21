@@ -3,6 +3,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {ledgerPlatform} from '../deploy-ledger-descriptors';
 import type {WriterIO} from '../deploy-ledger-writers';
+import { piSessionId } from "./deploy-session-fixture";
 import {mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -139,7 +140,7 @@ it('seals a configured child and refuses a changed owner, unknown command or sub
   onTestFinished(()=>rmSync(agentDir,{recursive:true,force:true}));
   writeFileSync(join(agentDir,'mcp.json'),JSON.stringify({mcpServers:{search:{command:'tool',args:['--stdio']}}}));
   const site={...deployFakes().site,agentDir},machine=site.machine,boot='boot',sha='a'.repeat(64);
-  const sessions=[{home:{machine,sessionId:'owner',owner:{pid:10,birth:'p10'}},boot,uid:501}] as Session[];
+  const sessions=[{home:{machine,sessionId:piSessionId(1),owner:{pid:10,birth:'p10'}},boot,uid:501}] as Session[];
   let birth='p10',arg='--stdio';
   const io={async table(){return '10 1 10 501 pi\n11 10 10 501 tool';},
     async probe(pid:number){return {uid:501,boot,birth:pid===10?birth:'p11',path:'/bin/node',executable:sha};},
@@ -147,7 +148,7 @@ it('seals a configured child and refuses a changed owner, unknown command or sub
     async former(){return {machine,stores:['/synthetic/spider.db'],state:['/synthetic/roam/journal.db'],transcripts:[]};}};
   const capture=()=>captureWriters(site,{sessions,jobs:[]},[site.root],boot,io);
   const writers=await capture();
-  expect(writers.pins).toMatchObject([{pid:10,role:'owner'},{pid:11,role:'child',child:{kind:'mcp',session:'owner'}}]);
+  expect(writers.pins).toMatchObject([{pid:10,role:'owner'},{pid:11,role:'child',child:{kind:'mcp',session:piSessionId(1)}}]);
   const snapshot={artifact:{name:'snapshot.json',bytes:42,sha256:sha},from:{run:'run',action:'snapshot' as const,slot:'act'}};
   const at={machine,specSha256:sha,revision:3,snapshot,rosterSha256:sha,writers};
   const doc=writerDocument(at);
@@ -163,7 +164,7 @@ it('rebinds an enrolled broker and MCP child only after their original processes
   onTestFinished(()=>rmSync(agentDir,{recursive:true,force:true}));
   writeFileSync(join(agentDir,'mcp.json'),JSON.stringify({mcpServers:{search:{command:'tool',args:['--stdio']}}}));
   const site={...deployFakes().site,agentDir},machine=site.machine,boot='boot',sha='a'.repeat(64);
-  const sessions=[{home:{machine,sessionId:'owner',owner:{pid:10,birth:'p10'}},boot,uid:501}] as Session[];
+  const sessions=[{home:{machine,sessionId:piSessionId(1),owner:{pid:10,birth:'p10'}},boot,uid:501}] as Session[];
   const broker='/pkg/dist/intercom/broker.mjs';
   let current=false,arg='--stdio',old=false,parent=20;
   const io={async table(){return current?`20 1 20 501 pi\n21 ${parent} 20 501 tool\n22 20 20 501 /bin/node ${broker}`:`10 1 10 501 pi\n11 10 10 501 tool\n12 10 10 501 /bin/node ${broker}`;},
@@ -172,7 +173,7 @@ it('rebinds an enrolled broker and MCP child only after their original processes
     async former(){return {machine,stores:[],state:[],transcripts:[]};}};
   const {pins}=await captureWriters(site,{sessions,jobs:[],packageDir:'/pkg'},[site.root],boot,io);
   current=true;
-  const owner={session:'owner',pid:20,birth:'p20'},receipt={version:1,boot,pid:22,birth:'p22',sha256:sha};
+  const owner={session:piSessionId(1),pid:20,birth:'p20'},receipt={version:1,boot,pid:22,birth:'p22',sha256:sha};
   const read=()=>recoverDescendants(site,pins,[owner],{brokerSha256:sha},io,()=>receipt);
   expect(await read()).toMatchObject([{pid:10},{pid:21,child:{pid:21,birth:'p21',kind:'mcp'}},{pid:22,child:{pid:22,birth:'p22',kind:'broker'}}]);
   expect(pins.map(pin=>pin.pid)).toEqual([10,11,12]);

@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import type {Home} from '../fleet-record';
 import {physicalJoin} from '../deploy-production';
 import {createHash} from 'node:crypto';
@@ -13,7 +14,7 @@ const id=(n:number)=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const hash=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const run=id(1),hub=id(2),specSha256=hash('spec');
 const machines=Array.from({length:8},(_,i)=>id(i+2));
-const saved:Home={machine:hub,sessionId:id(42),epoch:2,role:'controller',build:'old',owner:{pid:215,birth:'first'}};
+const saved:Home={machine:hub,sessionId:piSessionId(42),epoch:2,role:'controller',build:'old',owner:{pid:215,birth:'first'}};
 const schedule=[...machines.slice(1),hub].flatMap(machine=>[`install:${machine}`,`verify:${machine}`]);
 function fixture(homes:Home[]=[],sample:Home[]=homes.map(h=>({...h,owner:null})),order=schedule){
   const spec={run,hub,machines,homes,authoritySha256:hash('authority'),scopeSha256:hash('scope'),cut:{mode:'apply'},workers:Object.fromEntries(machines.map(m=>[m,hash(m)])),

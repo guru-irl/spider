@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import fs from 'node:fs/promises';
 import { hash } from '@spider/herdr/sessions/registry';
 import { inspectIntentViews } from '../intent';
@@ -72,7 +73,7 @@ it.each(['catalog', 'project', 'wal', 'shm'])('refuses writable %s evidence', as
 });
 
 it('reads discovered intent files without making the private runtime reader more permissive', async () => {
-  const f = fixture(), intents = join(f.root, 'roam/intents'), sessionId = 'session-1';
+  const f = fixture(), intents = join(f.root, 'roam/intents'), sessionId = piSessionId();
   const path = join(intents, `${hash(sessionId)}.json`);
   mkdirSync(intents); chmodSync(intents, 0o755);
   const intent = { sessionId, epoch: 2, desired: 'running', suspended: null, file: f.file, cwd: f.root, moveId: 'move-1' };

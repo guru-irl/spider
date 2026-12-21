@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { workerPins, openRun,transition,type FleetSpec } from "../fleet-record";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -163,9 +164,9 @@ test.each([
 
 test.each([
   {session:undefined,names:[],allowed:true},
-  {session:"00000000-0000-4000-8000-000000000003",names:[],allowed:false},
-  {session:"00000000-0000-4000-8000-000000000003",names:["launch-0.json"],allowed:false},
-  {session:"00000000-0000-4000-8000-000000000003",names:["launch-0.json","terminals.json"],allowed:true},
+  {session:piSessionId(3),names:[],allowed:false},
+  {session:piSessionId(3),names:["launch-0.json"],allowed:false},
+  {session:piSessionId(3),names:["launch-0.json","terminals.json"],allowed:true},
 ])("restart receipt requires launch evidence only for a session: $session $names",async({session,names,allowed})=>{
   const f = await setup("hub"), site = f.ctx.site, step = "restart" as const;
   const q = {...f.q,step,verb:step,action:actionId(f.q.parent,f.q.target,step,f.q.input.sha256,f.q.ordinal),...(session === undefined ? {} : {session})};

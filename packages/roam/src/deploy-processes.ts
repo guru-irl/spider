@@ -1,4 +1,5 @@
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import type { PresenceRecord } from "@spider/herdr/sessions/presence";
 import type { Db } from "@spider/db-core";
 import type { CoreIdentity, TerminalIdentity } from "@spider/herdr/contracts";
@@ -458,7 +459,7 @@ export async function readFeedWriters(root:string,uid:number,ports:FeedWriterSou
     const rows = [...await ports.list(root)].sort((a,b) => a.session.localeCompare(b.session));
     const seen = new Set<string>();
     for (const row of rows) {
-      if (!/^[A-Za-z0-9_-]{1,160}$/.test(row.session) || seen.has(row.session) || !Number.isSafeInteger(row.pid) || row.pid <= 0 || !row.birth || !row.generation) throw Error("feed-writer-invalid");
+      if (!isSessionId(row.session) || seen.has(row.session) || !Number.isSafeInteger(row.pid) || row.pid <= 0 || !row.birth || !row.generation) throw Error("feed-writer-invalid");
       seen.add(row.session);
     }
     return rows;

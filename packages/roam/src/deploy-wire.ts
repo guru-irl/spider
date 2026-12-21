@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Digest, Home } from "./fleet-record";
 import type { Observation } from "./fleet-observe";
@@ -78,7 +79,7 @@ export function parseSession(value:unknown):Session {
   if (Object.hasOwn(value,"placement")) check(shape(value.placement,"space tab") &&
     [value.placement.space,value.placement.tab].every(v => v === null || text(v,256)));
   const {home:h,kind,launcher,uid,createdAt,boot,core,terminal,cwd,file,provider,model,thinking} = value;
-  check(shape(h,"sessionId machine epoch owner role build") && uuid(h.sessionId) && isMachineId(h.machine) &&
+  check(shape(h,"sessionId machine epoch owner role build") && isSessionId(h.sessionId) && isMachineId(h.machine) &&
     (h.role === "ordinary" || h.role === "router" || h.role === "controller") && (h.build === null || text(h.build)) &&
     shape(h.owner,"pid birth") && uint(h.owner.pid) && h.owner.pid > 0 && text(h.owner.birth));
   check(kind === "managed" ? uint(h.epoch) : kind === "resident" && h.epoch === null);
@@ -110,7 +111,7 @@ function request(v:unknown):Request {
   const child = v.parent !== v.run && !Object.hasOwn(v,"session") && (v.step === "prepare"
     ? [...prepareVerbs,...pinVerbs].some(verb => verb === v.verb)
     : v.step === "convert" && convertVerbs.some(verb => verb === v.verb));
-  check((compatible || child) && isVerb(v.verb) && digest(v.specSha256) && (v.inputsSha256 === null || digest(v.inputsSha256)) && isArtifact(v.input) && (!Object.hasOwn(v,"session") || uuid(v.session)));
+  check((compatible || child) && isVerb(v.verb) && digest(v.specSha256) && (v.inputsSha256 === null || digest(v.inputsSha256)) && isArtifact(v.input) && (!Object.hasOwn(v,"session") || isSessionId(v.session)));
   check(v.action === actionId(v.parent,v.target,v.verb,v.input.sha256,v.ordinal));
   return v as Request;
 }
@@ -215,7 +216,7 @@ export function encodeSnapshot(q:SnapshotRequest):Buffer {
   check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy","trial") && envelope(q) &&
     (!Object.hasOwn(q,'trial') || trialRef(q.trial) && q.trial.from.run!==q.run && q.trial.from.slot==='act' && q.trial.artifact.name==='trial.json') &&
     digest(q.stageReceiptSha256) && digest(q.policySha256) && typeof q.policy==='string' && Buffer.byteLength(q.policy)>0 && Buffer.byteLength(q.policy)<=65536 &&
-    q.kind==="snapshot" && q.role==="observe" && isMachineId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
+    q.kind==="snapshot" && q.role==="observe" && isSessionId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
     q.action===snapshotAction(q.run,q.target));
   const s=q.stage;
   check(shape(s,"archiveSha256 workerSha256 node manifest") && digest(s.archiveSha256) && s.workerSha256===q.workerSha256 &&

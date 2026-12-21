@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
@@ -71,14 +72,14 @@ vi.mock('../deploy-hub-stage',()=>({stageSite:async (_r:string,_o:unknown,m:stri
 vi.mock('../deploy-route',async orig=>({...await orig<typeof import('../deploy-route')>(),snapshotSite:async()=>{os.steps.push('snapshot');},
   snapshotInputs:async()=>({snapshots:map(m=>({from:{run,action:'snapshot',slot:slot(m)},artifact:artifact('snapshot.json')})),
     facts:map(m=>{
-      const homes=m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:os.peerHomes?[{machine:m,sessionId:id(20+machines.indexOf(m)),owner:{pid:2,birth:'prior'},epoch:1,role:'ordinary',build:'old'}]:[];
+      const homes=m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:os.peerHomes?[{machine:m,sessionId:piSessionId(20+machines.indexOf(m)),owner:{pid:2,birth:'prior'},epoch:1,role:'ordinary',build:'old'}]:[];
       const sessions=homes.map(home=>({home,core:'local',kind:'managed',launcher:'herdr-pane',uid:501,createdAt:1,boot:'test',terminal:'t',cwd:'/fixture',file:'/fixture/a',provider:'test',model:'test',thinking:'off'}));
       const sha=hash(m),identity={uid:501,boot:'test',path:'/fixture/node',executable:sha,argvSha256:sha};
       const writers={formerWritersSha256:sha,pins:[...homes.map(h=>({...identity,role:'owner',...h.owner})),{...identity,role:'service',pid:12,birth:'linux:123'}]};
       return {...os.facts(m),restarters:idleRestarters(),writers,rosterSha256:hash(sessions),settingsSha256:hash(m),homes,sessions};
     })})}));
 const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
-const machines=Array.from({length:8},(_,i)=>id(i+1)),hub=machines[0],run=id(10),controller=id(11);
+const machines=Array.from({length:8},(_,i)=>id(i+1)),hub=machines[0],run=id(10),controller=piSessionId(1);
 const hash=(v:unknown)=>createHash('sha256').update(canonicalJson(v)).digest('hex');
 const map=<T>(f:(m:string)=>T)=>Object.fromEntries(machines.map(m=>[m,f(m)]));
 const slot=(m:string)=>`observe-${hash(m).slice(0,32)}`;
@@ -118,7 +119,7 @@ async function setupLaunch(){
 
 async function approvedLaunch(end=Number.MAX_SAFE_INTEGER){
   const {root,base,dir,put,peers,cohort,sha}=await setupLaunch(),window={start:0,end};
-  const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:run,command:sha,successor:null,
+  const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:piSessionId(2),command:sha,successor:null,
     helperManifestSha256:sha,helper:helperPins(machines,sha,'/fixture/node'),policy:sha,release:sha,environment:'isolated',limits:map(()=>({partBytes:1000,planBytes:2000}))};
   const {scopeSha256,contextSha256,environment}=describeCutScope(scope,window),migration={window,scopeSha256,contextSha256,environment,mode:'trial' as const};
   put(join(base,'cut-inputs',`${scopeSha256}.json`),scope);
@@ -238,18 +239,24 @@ test('the owner acknowledges under the launcher lock and a racing launcher canno
   await expect(ownerOperation(root,run)).rejects.toThrow();
 },30000);
 
-test.for(['start','missing','mismatch','restore','complete'])('launch through the enrolled owner: %s',async scenario=>launchScenario(scenario));
-test.each(['success','failed'] as const)('launch and recover a pending %s child before a plan',async outcome=>launchScenario('restore',outcome));
-
-async function launchScenario(scenario:string,outcome?:'success'|'failed'){
-  const {checkout,root,base,dir,put,peers,cohort,sha,window}=await setupLaunch();
+function writeEnrollmentPolicy({root,base,put,peers,sha}:Awaited<ReturnType<typeof setupLaunch>>) {
   const roots={approved:[root],transcripts:[root],formerWriters:[],state:[]};
   const core=(m:string)=>m===hub?'local':peers.find(p=>p.uuid===m)!.core;
   const label=(m:string)=>m===hub?'com.spider.roam.hub-v0':'spider-roam-supervisor-v0.service';
   const policy={v:2 as const,machines:map(m=>({platform:m===hub?'darwin':'linux',arch:m===hub?'arm64':'x64',native:nativeFixture(m===hub),nodePath:'/fixture/node',restarters:idleRestarters(),reserveBytes:10,roots,shim:{path:'/loader',sha256:sha},
     managers:[{kind:m===hub?'launchd':'systemd',id:label(m),owner:501,route:{coreId:core(m),socket:os.socket}}]}))};
   put(join(base,'cut-inputs',`${hash(policy)}.json`),policy);
-  const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:run,command:sha,successor:null,
+  return {policy,roots,core,label};
+}
+
+test.for(['start','missing','mismatch','restore','complete'])('launch through the enrolled owner: %s',async scenario=>launchScenario(scenario));
+test.each(['success','failed'] as const)('launch and recover a pending %s child before a plan',async outcome=>launchScenario('restore',outcome));
+
+async function launchScenario(scenario:string,outcome?:'success'|'failed'){
+  const setup=await setupLaunch();
+  const {checkout,root,base,dir,put,peers,cohort,sha,window}=setup;
+  const {policy,roots,core,label}=writeEnrollmentPolicy(setup);
+  const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:piSessionId(2),command:sha,successor:null,
     helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,sha,'/fixture/node'),policy:hash(policy),release:sha,environment:'isolated',limits:map(()=>({partBytes:1000,planBytes:2000}))};
   const {scopeSha256,contextSha256,environment}=describeCutScope(scope,window),migration={window,scopeSha256,contextSha256,environment,mode:'trial' as const};
   const source=join(root,'scope.json'),file=join(root,'bundle.tgz');put(source,scope);
@@ -521,7 +528,7 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
       async checked(){return files;},
       async confirmCut(open,digest){
         const head=await record.read(),location=decisionFiles(head);
-        const scopeDocument={controller,router:'router',command:sha,helper:helperPins(machines,sha),helperManifestSha256:sha,successor:null,policy:sha,release:sha,environment:cut.environment,
+        const scopeDocument={controller,router:piSessionId(2),command:sha,helper:helperPins(machines,sha),helperManifestSha256:sha,successor:null,policy:sha,release:sha,environment:cut.environment,
           machines:machines.map(id=>({id,build:cut.old[id],core:'local'}))};
         const decision=createCutDecision(fileCutDecisionPorts({...location,now:()=>1500,locked:(r,fn)=>recordIO.locked(r.directory,fn),
           current:async()=>({run,revision:head.revision,mode:'apply',stage:'repeated',scopeDocument,scope:hash(scopeDocument),
@@ -580,7 +587,8 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
 async function joinedApply(fault?:ScanFault){
   const setup=await setupLaunch();
   os.peerHomes=true;
-  await exerciseApplyJoin({...setup,run,hub,controller,machines,os,async start(join:HubJoin){
+  const {policy}=writeEnrollmentPolicy(setup);
+  await exerciseApplyJoin({...setup,policySha256:hash(policy),run,hub,controller,machines,os,async start(join:HubJoin){
     await driveTrial(setup.root,run,setup.dir,hubOwner(setup.root,join),'apply');
   }},fault);
 }

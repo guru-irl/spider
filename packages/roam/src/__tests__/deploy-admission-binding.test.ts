@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {createHash,randomBytes,randomUUID} from "node:crypto";
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import fs from "node:fs/promises";
@@ -11,7 +12,7 @@ import {phaseFence} from "../deploy-phase-fence";
 import type {Request} from "../deploy-wire";
 
 async function fixture(){
-  const root=mkdtempSync(join(tmpdir(),"admission-")),run=randomUUID(),action="a".repeat(64),session=randomUUID();
+  const root=mkdtempSync(join(tmpdir(),"admission-")),run=randomUUID(),action="a".repeat(64),session=piSessionId();
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   mkdirSync(join(root,"roam"),{mode:0o700});writeFileSync(join(root,"roam/config.json"),"{}",{mode:0o600});
   await setAdmission(root,run,"roster");

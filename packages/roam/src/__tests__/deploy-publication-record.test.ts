@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
@@ -41,7 +42,7 @@ it("builds a publication record only from matching approved sidecars", () => {
   const manifest = Buffer.from(JSON.stringify({ version: 1, archiveSha256: oldSha, entries: [] }));
   const platforms = Buffer.from(JSON.stringify({ version: 1, archiveSha256: oldSha, manifestSha256: hash(manifest), platforms: [] }));
   const approval = encode({ version: 1, attempt: run, archiveSha256: oldSha, manifestSha256: hash(manifest),
-    platformsSha256: hash(platforms), hub: "00000000-0000-4000-8000-000000000002", peers: [], controller: "controller" });
+    platformsSha256: hash(platforms), hub: "00000000-0000-4000-8000-000000000002", peers: [], controller: piSessionId(1) });
   const bytes = publicationRecordBytes(run, oldSha, approval, manifest, platforms), parsed = JSON.parse(bytes.toString());
   expect(parsed).toMatchObject({ run, archiveSha256: oldSha, approvalSha256: hash(approval), manifestSha256: hash(manifest),
     manifest: manifest.toString(), platformsSha256: hash(platforms), platforms: platforms.toString() });
@@ -63,7 +64,7 @@ it("publishes the immutable record exclusively and discards only its uncommitted
   const manifest = Buffer.from(JSON.stringify({ version: 1, archiveSha256: oldSha, entries: [] }));
   const platforms = Buffer.from(JSON.stringify({ version: 1, archiveSha256: oldSha, manifestSha256: hash(manifest), platforms: [] }));
   const approval = encode({ version: 1, attempt: run, archiveSha256: oldSha, manifestSha256: hash(manifest),
-    platformsSha256: hash(platforms), hub: "00000000-0000-4000-8000-000000000002", peers: [], controller: "controller" });
+    platformsSha256: hash(platforms), hub: "00000000-0000-4000-8000-000000000002", peers: [], controller: piSessionId(1) });
   const bytes = publicationRecordBytes(run, oldSha, approval, manifest, platforms), files = localPublicationRecord("record", target, bytes);
   expect(await files.read("record")).toBeNull();
   const aborted = await files.prepare("record", null, hash(bytes));

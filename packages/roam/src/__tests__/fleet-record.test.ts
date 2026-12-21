@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { buildLines, presenceBuild, workerFor, workerPins, closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
 import { fixtureBuild } from "./deploy-fakes";
 import { settledRestore } from "./restore-test-support";
@@ -213,33 +214,33 @@ test("terminal replay is read only and cannot switch the outcome", async ({onTes
 
 test("restarts and checks the saved hub owner only after other adoptions", async ({onTestFinished}) => {
   const {dir} = await fixture(onTestFinished);
-  const owner = {sessionId:hub,machine,epoch:null,role:"controller" as const,owner:{pid:7,birth:"x"},build:"old"};
-  const other = {...owner,sessionId:sibling,epoch:0,role:"ordinary" as const,owner:{pid:8,birth:"y"}};
+  const owner = {sessionId:piSessionId(1),machine,epoch:null,role:"controller" as const,owner:{pid:7,birth:"x"},build:"old"};
+  const other = {...owner,sessionId:piSessionId(2),epoch:0,role:"ordinary" as const,owner:{pid:8,birth:"y"}};
   let run = await openRun(dir,{...spec,homes:[owner,other]});
   for (const step of ["preflight","stage","pause","stop","install","verify","resume","health"] as const) run = await succeed(run,machine,step);
-  await expect(succeed(run,machine,"restart",hub)).rejects.toThrow();
-  for (const id of [sibling,hub]) for (const step of ["restart","adoption"] as const) run = await succeed(run,machine,step,id);
+  await expect(succeed(run,machine,"restart",owner.sessionId)).rejects.toThrow();
+  for (const id of [other.sessionId,owner.sessionId]) for (const step of ["restart","adoption"] as const) run = await succeed(run,machine,step,id);
   expect(run.next).toEqual(["finish"]);
 });
 
 for (const reason of ["busy","explicit-failure"] as const) test(`only settled pre-install work may abort: ${reason}`, async ({onTestFinished}) => {
   const {dir} = await fixture(onTestFinished);
-  const home = {sessionId:hub,machine,epoch:0,role:"ordinary" as const,owner:{pid:4,birth:"old"},build:"old"};
+  const home = {sessionId:piSessionId(1),machine,epoch:0,role:"ordinary" as const,owner:{pid:4,birth:"old"},build:"old"};
   let run = await openRun(dir,{...spec,homes:[home]});
   for (const step of ["preflight","stage"] as const) run = await succeed(run,machine,step);
   if (reason !== "busy") run = await succeed(run,machine,"pause");
   const effect = planned(run,machine,reason === "busy" ? "pause":"stop");
   run = await transition(dir,run.revision,{...effect,kind:"intent"});
-  const abort = {...effect,kind:"abort" as const,reason,digest,affected:reason === "busy" ? []:[hub],restore:{action:digest,receiptSha256:digest}};
+  const abort = {...effect,kind:"abort" as const,reason,digest,affected:reason === "busy" ? []:[home.sessionId],restore:{action:digest,receiptSha256:digest}};
   await expect(transition(dir,run.revision,abort)).rejects.toThrow();
   run = await transition(dir,run.revision,{...effect,kind:"failed",reason});
-  const restored=await settledRestore(run,run.targets[0].history.at(-1)!,reason === "busy" ? []:[hub]);
+  const restored=await settledRestore(run,run.targets[0].history.at(-1)!,reason === "busy" ? []:[home.sessionId]);
   run=restored.run;
-  if (reason === "busy") await expect(transition(dir,run.revision,{...restored.event,affected:[hub]})).rejects.toThrow("transition-invalid");
+  if (reason === "busy") await expect(transition(dir,run.revision,{...restored.event,affected:[home.sessionId]})).rejects.toThrow("transition-invalid");
   run = await transition(dir,run.revision,restored.event);
   await expect(succeed(run,machine,"install")).rejects.toThrow();
   run = await succeed(run,machine,"health");
-  if (reason !== "busy") for (const step of ["restart","adoption"] as const) run = await succeed(run,machine,step,hub);
+  if (reason !== "busy") for (const step of ["restart","adoption"] as const) run = await succeed(run,machine,step,home.sessionId);
   expect(run.next).toEqual(["finish"]);
   run = await succeed(run,machine,"finish");
   const outcome = reason === "busy" ? "cancelled":"restored";
@@ -249,7 +250,7 @@ for (const reason of ["busy","explicit-failure"] as const) test(`only settled pr
 
 test("reserves retry capacity, caps unpublished attempts and rejects stale or foreign intents", async ({onTestFinished}) => {
   const {dir} = await fixture(onTestFinished);
-  const homes = Array.from({length:2048},(_,i) => ({sessionId:`00000000-0000-4000-8000-${String(i).padStart(12,"0")}`,machine,epoch:0,role:"ordinary" as const,owner:{pid:i+1,birth:"a"},build:"old"}));
+  const homes = Array.from({length:2048},(_,i) => ({sessionId:piSessionId(i),machine,epoch:0,role:"ordinary" as const,owner:{pid:i+1,birth:"a"},build:"old"}));
   await expect(openRun(dir,{...spec,homes})).rejects.toThrow("record-invalid");
   expect(await readdir(dir)).toEqual([]);
   let run = await openRun(dir,spec);

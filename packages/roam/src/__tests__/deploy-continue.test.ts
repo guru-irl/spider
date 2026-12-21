@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {fixtureLaunchAdapter,stoppedLaunch} from './restore-test-support';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -28,8 +29,8 @@ function fixture() {
   put(join(root,'roam/config.json'),'{}');
   const site:Site = {...deployFakes().site,root,agentDir:join(root,'agent'),runDir:join(root,'roam/deploy/runs')};
   const run = randomUUID(), target = site.machine, workerSha256 = hash('worker'), settings = hash('settings');
-  const home = {machine:target,role:'ordinary' as const,sessionId:randomUUID(),epoch:null,owner:{pid:11,birth:'saved'},build:presenceBuild(fixtureBuild)};
-  const other = {...home,sessionId:randomUUID(),owner:{pid:12,birth:'other'}};
+  const home = {machine:target,role:'ordinary' as const,sessionId:piSessionId(),epoch:null,owner:{pid:11,birth:'saved'},build:presenceBuild(fixtureBuild)};
+  const other = {...home,sessionId:piSessionId(),owner:{pid:12,birth:'other'}};
   const build = ['SPIDER_BUILD_ID=abcdef0@2026-01-01T00:00:00.000Z v1.0.0',`SPIDER_BUILD_COMMIT=abcdef0${'0'.repeat(33)}`];
   const spec = canonicalJson({version:2,run,hub:randomUUID(),machines:[target],workers:{[target]:workerSha256},settings:{[target]:settings},homes:[home,other],build});
   const specSha256 = hash(spec), input = {name:'spec.json',sha256:specSha256,bytes:spec.length};

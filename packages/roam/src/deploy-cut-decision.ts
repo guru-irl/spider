@@ -6,6 +6,7 @@ import type { Digest, FleetRun } from "./fleet-record";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage } from "./deploy-wire";
 import { privateBytes, publishEvidence } from "./fleet-observe";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 
 export type ScopeDocument = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:SyncHelpers;helperManifestSha256:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated"};
 export type CutIdentity = {approval:Digest;scope:Digest;sites:readonly MachineId[];cohort:string;release:Digest;plan:Digest;windowStart:number;expires:number};
@@ -78,7 +79,7 @@ function scopeDocument(v:unknown):v is ScopeDocument {
   return shape(v,["machines","controller","router","command","helper","helperManifestSha256","successor","policy","release","environment"]) &&
     Array.isArray(v.machines) && v.machines.length > 0 && v.machines.length <= 256 &&
     v.machines.every(m => shape(m,["id","core","build"]) && isMachineId(m.id) && text(m.core) && digest(m.build)) &&
-    new Set(v.machines.map(m => m.id)).size === v.machines.length && text(v.controller) && text(v.router) &&
+    new Set(v.machines.map(m => m.id)).size === v.machines.length && isSessionId(v.controller) && isSessionId(v.router) &&
     digest(v.command) && digest(v.helperManifestSha256) && validHelpers(v.helper,v.machines.map(m=>m.id)) && (v.successor === null || digest(v.successor)) && digest(v.policy) && digest(v.release) &&
     (v.environment === "live" || v.environment === "isolated");
 }

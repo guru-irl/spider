@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -239,7 +240,7 @@ describe("sealed Ledger repeat", () => {
 
 function decisionFixture() {
   const run = fixture().d.run;
-  const scopeDocument = {machines:sites.map((id,i) => ({id,core:`core-${i}`,build:digest("9")})),controller:"session-1",router:"session-2",
+  const scopeDocument = {machines:sites.map((id,i) => ({id,core:`core-${i}`,build:digest("9")})),controller:piSessionId(1),router:piSessionId(2),
     command:digest("2"),helperManifestSha256:'a'.repeat(64),helper:helperPins(sites,digest("3")),successor:null,policy:digest("4"),release:digest("e"),environment:"isolated" as const};
   const scope = createHash("sha256").update(canonicalJson(scopeDocument)).digest("hex");
   const binding: CutBinding = {run: run.spec.run, revision: run.revision, approval: digest("8"), scope, scopeDocument,

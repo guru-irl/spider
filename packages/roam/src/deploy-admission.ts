@@ -1,3 +1,4 @@
+import { isSessionId } from './session-id';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -106,7 +107,7 @@ export function admitDeploy(root: string, kind: 'service' | 'session' | 'work' |
     if (!s || s.mode === 'normal') return true;
     if (s.generation !== generation || !id) return false;
     if (kind === 'service') return readServicePermit(root, id) !== null;
-    if (s.mode !== 'roster' || !uuid.test(id)) return false;
+    if (s.mode !== 'roster' || !isSessionId(id)) return false;
     if (kind === 'resume') return false;
     if (kind === 'session') {
       const birth = processStartTime(process.pid);
@@ -128,7 +129,7 @@ const permitName = (session: string) => createHash('sha256').update(session).dig
 function parsePermit(value: unknown): LaunchPermit {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'action,generation,run,session') throw Error('permit-invalid');
   const p = value as LaunchPermit;
-  if (!uuid.test(p.run) || !uuid.test(p.session) || !digest.test(p.action) || !Number.isSafeInteger(p.generation) || p.generation < 0) throw Error('permit-invalid');
+  if (!uuid.test(p.run) || !isSessionId(p.session) || !digest.test(p.action) || !Number.isSafeInteger(p.generation) || p.generation < 0) throw Error('permit-invalid');
   return p;
 }
 function parseGrant(value: unknown): LaunchGrant {
@@ -253,7 +254,7 @@ export function readBoundLaunch(root: string, action: string, purpose:"launch"|"
 /** Read identity evidence after release; this does not authorize a launch. */
 export function readCompletedLaunch(root:string,run:string,generation:number,session:string,action:string):Pick<BoundLaunch,'pid'|'birth'|'permit'|'session'>|null {
   try {
-    if (!uuid.test(run) || !uuid.test(session) || !digest.test(action) || !Number.isSafeInteger(generation) || generation<0 || readPause(root)!==null) return null;
+    if (!uuid.test(run) || !isSessionId(session) || !digest.test(action) || !Number.isSafeInteger(generation) || generation<0 || readPause(root)!==null) return null;
     const first=state(root);
     if (!first || first.mode!=='normal' || first.run!==run || first.generation!==generation || readPauseGeneration(root)!==generation) return null;
     const bound=parseBound(readPrivate(join(checkedPermitDirs(root).bound,action+'.json')));
@@ -335,7 +336,7 @@ export function takeLaunchFile(root: string, file: string, env?:NodeJS.ProcessEn
 }
 export function findBoundLaunch(root:string, run:string, generation:number, session:string):BoundLaunch | null {
   try {
-    if (!uuid.test(run) || !uuid.test(session) || !Number.isSafeInteger(generation) || generation < 0 || readPause(root) !== null) return null;
+    if (!uuid.test(run) || !isSessionId(session) || !Number.isSafeInteger(generation) || generation < 0 || readPause(root) !== null) return null;
     const s = state(root);
     if (!s || s.mode !== 'roster' || s.run !== run || s.generation !== generation || readPauseGeneration(root) !== generation) return null;
     const dirs = checkedPermitDirs(root), names = readdirSync(dirs.bound);
@@ -354,7 +355,7 @@ export function findBoundLaunch(root:string, run:string, generation:number, sess
   } catch { return null; }
 }
 export async function bindLaunch(root: string, session: string, credential: string, identity: { pid: number; birth: string }): Promise<BoundLaunch | null> {
-  if (!deployEnrolled(root) || !uuid.test(session) || typeof credential !== 'string' || !/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(credential)) return null;
+  if (!deployEnrolled(root) || !isSessionId(session) || typeof credential !== 'string' || !/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(credential)) return null;
   const [action, token] = credential.split('.');
   return withMaintenanceLock(root, async () => {
     const s = state(root), generation = readPauseGeneration(root);
@@ -427,7 +428,7 @@ async function consumeLocked(root: string, session: string, secret: Buffer): Pro
   return { permit, token };
 }
 export async function consumeLaunch(root: string, session: string, secret: Buffer): Promise<LaunchClaim | null> {
-  if (!deployEnrolled(root) || !uuid.test(session) || !Buffer.isBuffer(secret) || secret.length !== 32) return null;
+  if (!deployEnrolled(root) || !isSessionId(session) || !Buffer.isBuffer(secret) || secret.length !== 32) return null;
   const held = spawnLock.getStore();
   return held?.active && held.root === root ? consumeLocked(root, session, secret) : withMaintenanceLock(root, () => consumeLocked(root, session, secret));
 }

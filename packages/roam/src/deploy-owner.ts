@@ -75,17 +75,24 @@ async function directory(path:string):Promise<void> {
 }
 
 async function privateBytes(path:string,maximum = 65536):Promise<Buffer> {
-  await directory(dirname(path));
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const before = await file.stat();
-    if (!before.isFile() || before.nlink !== 1 || before.uid !== process.getuid?.() || (before.mode & 0o7777) !== 0o600 || before.size > maximum) throw Error("unsafe-deploy-pointer");
-    const bytes = await file.readFile();
-    const after = await file.stat(), current = await lstat(path);
-    if (bytes.length !== before.size || before.ino !== after.ino || before.dev !== after.dev || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== current.ino || before.dev !== current.dev) throw Error("deploy-pointer-changed");
+  for (let attempt = 0; attempt < 3; attempt++) {
     await directory(dirname(path));
-    return bytes;
-  } finally { await file.close(); }
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await file.stat();
+      if (!before.isFile() || before.nlink > 1 || before.uid !== process.getuid?.() || (before.mode & 0o7777) !== 0o600 || before.size > maximum) throw Error("unsafe-deploy-pointer");
+      // Atomic publication can retire the previous pointer between open and fstat.
+      // Close that descriptor without reading it. Never retry a changed read.
+      if (before.nlink === 0) continue;
+      const bytes = await file.readFile();
+      const after = await file.stat(), current = await lstat(path);
+      if (bytes.length !== before.size || before.ino !== after.ino || before.dev !== after.dev || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== current.ino || before.dev !== current.dev ||
+          after.nlink !== 1 || current.nlink !== 1 || after.mode !== before.mode || current.mode !== before.mode || after.uid !== before.uid || current.uid !== before.uid) throw Error("deploy-pointer-changed");
+      await directory(dirname(path));
+      return bytes;
+    } finally { await file.close(); }
+  }
+  throw Error("deploy-pointer-replaced");
 }
 async function pointer(path:string,maximum = 65536):Promise<unknown> {
   return strictFleetJson(await privateBytes(path,maximum));

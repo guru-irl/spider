@@ -54,6 +54,68 @@ test("owner binds the private active run and its working directory", async ({ on
   await expect(bindOwner(root,run)).rejects.toThrow();
 });
 
+test.each([2,3])("owner binding sees %i consecutive atomic replacements before fstat", async replacements => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "deploy-owner-"))), cwd = process.cwd();
+  const dir = join(root,"roam","deploy","runs",run), active = join(root,"roam","deploy","active.json");
+  onTestFinished(async () => {process.chdir(cwd); await rm(root,{recursive:true,force:true});});
+  await mkdir(dir,{recursive:true,mode:0o700}); process.chdir(dir);
+  await writeFile(active,"obsolete",{mode:0o600});
+  const open = fsPromises.open.bind(fsPromises);
+  const retired:fsPromises.FileHandle[] = [];
+  let opens = 0, staleReads = 0;
+  const spy = vi.spyOn(fsPromises,"open").mockImplementation(async (path,flags,mode) => {
+    const handle = await open(path,flags,mode);
+    if (path === active && ++opens <= replacements) {
+      await writeFile(`${active}.next`,opens === replacements ? JSON.stringify({version:1,run}) : "obsolete",{flag:"wx",mode:0o600});
+      await rename(`${active}.next`,active);
+      retired.push(handle);
+      vi.spyOn(handle,"readFile").mockImplementation(async () => {staleReads++; throw Error("read-retired-pointer");});
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => {spy.mockRestore(); syncBuiltinESMExports();});
+  if (replacements === 2) await expect(bindOwner(root,run)).resolves.toBeUndefined();
+  else await expect(bindOwner(root,run)).rejects.toThrow("deploy-pointer-replaced");
+  expect(opens).toBe(3);
+  expect(staleReads).toBe(0);
+  expect(retired.map(file => file.fd)).toEqual(Array(replacements).fill(-1));
+});
+
+test.each(["hard link","mode","foreign owner","symlink","directory","different inode"])("owner binding refuses %s without reopening", async fault => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "deploy-owner-"))), cwd = process.cwd();
+  const dir = join(root,"roam","deploy","runs",run), active = join(root,"roam","deploy","active.json");
+  onTestFinished(async () => {process.chdir(cwd); await rm(root,{recursive:true,force:true});});
+  await mkdir(dir,{recursive:true,mode:0o700}); process.chdir(dir);
+  const bytes = JSON.stringify({version:1,run});
+  await writeFile(active,bytes,{mode:0o600});
+  if (fault === "hard link") await link(active,`${active}.alias`);
+  if (fault === "mode") await chmod(active,0o644);
+  if (fault === "symlink") {await rename(active,`${active}.target`); await symlink(`${active}.target`,active);}
+  if (fault === "directory") {await unlink(active); await mkdir(active,{mode:0o700});}
+  if (fault === "different inode") await writeFile(`${active}.next`,bytes,{mode:0o600});
+  let opens = 0;
+  const open = fsPromises.open.bind(fsPromises), stat = fsPromises.lstat.bind(fsPromises);
+  const opening = vi.spyOn(fsPromises,"open").mockImplementation(async (path,flags,mode) => {
+    if (path === active) opens++;
+    const handle = await open(path,flags,mode);
+    if (path === active && fault === "foreign owner") {
+      const info = await handle.stat();
+      vi.spyOn(handle,"stat").mockResolvedValueOnce(Object.assign(info,{uid:info.uid+1}));
+    }
+    return handle;
+  });
+  const checking = vi.spyOn(fsPromises,"lstat").mockImplementation((async (path,options) => {
+    if (path === active && fault === "different inode" && opens === 1) await rename(`${active}.next`,active);
+    return stat(path,options);
+  }) as typeof fsPromises.lstat);
+  syncBuiltinESMExports();
+  onTestFinished(() => {opening.mockRestore(); checking.mockRestore(); syncBuiltinESMExports();});
+  if (fault === "symlink") await expect(bindOwner(root,run)).rejects.toMatchObject({code:"ELOOP"});
+  else await expect(bindOwner(root,run)).rejects.toThrow(fault === "different inode" ? "deploy-pointer-changed" : "unsafe-deploy-pointer");
+  expect(opens).toBe(1);
+});
+
 test("test manager overrides stay inside the isolated site", async ({ onTestFinished }) => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "deploy-env-")));
   onTestFinished(async () => { vi.unstubAllEnvs(); await rm(base, { recursive: true, force: true }); });
@@ -351,8 +413,25 @@ test("a saved owner restarts before spec creation and honors route holds", async
   expect(f.getChild().pid).toBe(refused.pid);
   await writeFile(`${saved}.next`,original,{flag:"wx",mode:0o600});
   await rename(`${saved}.next`,saved);
+  // Let the real successor publish its acknowledgement between open and fstat.
+  let starting = false, retiredLinks: number | undefined;
+  f.freezeNext(() => {starting = true;});
+  const open = fsPromises.open.bind(fsPromises);
+  const spy = vi.spyOn(fsPromises,"open").mockImplementation(async (path,flags,mode) => {
+    const handle = await open(path,flags,mode);
+    if (path === ack && starting) {
+      starting = false;
+      await unlink(join(dir,"gate"));
+      await f.waitReady();
+      retiredLinks = (await handle.stat()).nlink;
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => {spy.mockRestore(); syncBuiltinESMExports();});
   expect(await launchDeploy(root,{resume:first.run})).toEqual(first);
   await f.waitReady();
+  expect(retiredLinks).toBe(0);
   expect(f.getChild().pid).not.toBe(old.pid);
   expect((await readFile(log)).length).toBe(1024*1024);
 });

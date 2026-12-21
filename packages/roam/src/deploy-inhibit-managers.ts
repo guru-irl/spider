@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import { relevantManager } from './deploy-manager-relevance';
 import type { ManagerCommandPorts } from "./maintenance-jobs";
@@ -39,7 +39,7 @@ function specs(mac:boolean, config:Buffer|null, root:string) {
   }
   return {targets:[...targets,...extras],tolerate};
 }
-function definition(path:string, uid:number, label?:string, idle=false):string {
+function definitionBytes(path:string, uid:number, label?:string, idle=false):Buffer {
   check(isAbsolute(path) && resolve(path) === path && realpathSync(path) === path);
   const fd = openSync(path,constants.O_NOFOLLOW|constants.O_RDONLY|constants.O_NONBLOCK);
   try {
@@ -53,13 +53,66 @@ function definition(path:string, uid:number, label?:string, idle=false):string {
       if (idle) check(!/<key>\s*(?:KeepAlive|RunAtLoad|StartInterval|StartCalendarInterval|WatchPaths|QueueDirectories|StartOnMount|Sockets|MachServices)\s*<\/key>/.test(text));
       check(labels.length === 1 && labels[0][1] === label && !text.includes("<!--"));
     }
-    return hash(bytes);
+    return bytes;
   } finally { closeSync(fd); }
 }
 function optionalDefinition(path:string,uid:number,id:string) {
   try { lstatSync(path); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return ""; throw e; }
-  return definition(path,uid,id);
+  return hash(definitionBytes(path,uid,id));
 }
+// Enable must recreate exactly the links that disable removes. Do not
+// interpret expansions, continuations or extra install actions ourselves.
+function installTargets(bytes:Buffer,timer:boolean):Set<string> {
+  const text=new TextDecoder('utf8',{fatal:true}).decode(bytes),targets=new Set<string>();
+  check(!text.includes('\0') && !/\r(?!\n)/.test(text));
+  let install=false;
+  for(const raw of text.split(/\r?\n/)){
+    const line=raw.trim();
+    if(!line || /^[#;]/.test(line))continue;
+    if(line.startsWith('[')){
+      check(/^\[[A-Za-z0-9-]+\]$/.test(line));
+      install=line==='[Install]';
+    }else if(install){
+      check(!line.endsWith('\\') && !/^(Also|Alias)\s*=/.test(line));
+      if(!timer)continue;
+      const match=/^WantedBy\s*=\s*(.*)$/.exec(line);
+      check(match);
+      if(!match[1])targets.clear();
+      else for(const target of match[1].split(/\s+/)){
+        check(valid(target) && target.endsWith('.target'));
+        targets.add(target);
+      }
+    }
+  }
+  return targets;
+}
+function timerLinks(directory:string,id:string,fragment:string,enabled:boolean,targets:Set<string>) {
+  check(basename(fragment)===id && (!enabled || targets.size>0));
+  const expected=new Set(enabled?[...targets].map(t=>join(directory,`${t}.wants`,id)):[]);
+  let remaining=4096;
+  function visit(dir:string,depth:number){
+    const before=lstatSync(dir,{bigint:true});
+    check(depth<=16 && before.isDirectory() && realpathSync(dir)===dir);
+    const handle=opendirSync(dir);
+    try {
+      for(let entry; (entry=handle.readSync());){
+        check(--remaining>=0 && !entry.name.includes('\ufffd'));
+        const file=join(dir,entry.name);
+        if(entry.isDirectory())visit(file,depth+1);
+        else if(entry.isSymbolicLink()){
+          const destination=readlinkSync(file);
+          if(entry.name!==id && basename(destination)!==id)continue;
+          check(expected.delete(file) && resolve(dir,destination)===fragment && realpathSync(file)===fragment);
+        }
+      }
+    } finally {handle.closeSync();}
+    const after=lstatSync(dir,{bigint:true});
+    check(before.dev===after.dev && before.ino===after.ino && before.ctimeNs===after.ctimeNs);
+  }
+  visit(directory,0);
+  check(!expected.size);
+}
+class UnsupportedTimerDefinition extends Error {}
 type ManagerBackend = {
   targets:readonly Spec[];
   timer(id:string):Promise<{unit:Managed;target:Managed}>;
@@ -129,7 +182,7 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null, root:s
       } else {
         const f = await show(spec.id,"Id,FragmentPath,DropInPaths,NeedDaemonReload");
         check(!f.DropInPaths && f.NeedDaemonReload==="no");
-        rows.push({...spec,path:f.FragmentPath,sha:definition(f.FragmentPath,manager.uid)});
+        rows.push({...spec,path:f.FragmentPath,sha:hash(definitionBytes(f.FragmentPath,manager.uid))});
       }
     }
     return rows;
@@ -150,11 +203,15 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null, root:s
           pid = Number(fields.get("pid")); check(Number.isSafeInteger(pid) && pid>0);
         } else {
           check(!fields.has("pid") && ["waiting","not running"].includes(fields.get("state") ?? ""));
-          if (!tolerate.some(job=>job.id===id)) check(definition(path,manager.uid,id,true)===sha);
+          if (!tolerate.some(job=>job.id===id)) check(hash(definitionBytes(path,manager.uid,id,true))===sha);
         }
       }
       return {...spec,path,sha,pid,loaded:!!out,active:pid!==null,enabled:"",masked:false};
     }
+    return readSystemd(spec,{afterStop});
+  }
+  async function readSystemd(spec:Spec,{afterStop,timerLabel}:{afterStop?:boolean;timerLabel?:string}):Promise<Managed> {
+    const {id}=spec;
     const timer = spec.kind === "systemd-timer";
     const f = await show(id,"Id,ActiveState,Job,UnitFileState,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,"+(timer ? "Triggers" : "MainPID"));
     // A stopped service can report failed until the next start.
@@ -163,7 +220,14 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null, root:s
     check(!f.DropInPaths && f.NeedDaemonReload === "no" && (loaded || !active && (masked || f.LoadState === "not-found")));
     check(masked ? ["masked-runtime","masked"].includes(f.UnitFileState) : loaded ? ["enabled","enabled-runtime","disabled","static","indirect"].includes(f.UnitFileState) : !f.UnitFileState && !f.FragmentPath);
     const path = f.FragmentPath;
-    const sha = loaded ? definition(path,manager.uid) : "";
+    const bytes = loaded ? definitionBytes(path,manager.uid) : null;
+    if(bytes && timerLabel){
+      try {
+        const targets=installTargets(bytes,timer);
+        if(timer)timerLinks(manager.directory,id,path,f.UnitFileState==='enabled',targets);
+      } catch {throw new UnsupportedTimerDefinition(`timer-definition-unsupported:${timerLabel}`);}
+    }
+    const sha = bytes ? hash(bytes) : "";
     check(timer || /^(0|[1-9][0-9]*)$/.test(f.MainPID));
     const pid = timer ? null : Number(f.MainPID);
     check(timer || Number.isSafeInteger(pid) && (active ? pid!>0 : pid===0));
@@ -231,12 +295,15 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null, root:s
   async function timer(id:string) {
     try {
       check(!mac && valid(id) && id.endsWith('.timer'));
-      const unit=await read({kind:'systemd-timer',id});
+      const unit=await readSystemd({kind:'systemd-timer',id},{timerLabel:id});
       check(unit.loaded && unit.drain && ['enabled','disabled'].includes(unit.enabled));
-      const target=await read({kind:'systemd-service',id:unit.drain});
+      const target=await readSystemd({kind:'systemd-service',id:unit.drain},{timerLabel:id});
       check(target.loaded && !target.active && ['disabled','static'].includes(target.enabled));
       return {unit,target};
-    } catch {throw Error(`timer-drift:${id}`);}
+    } catch (error) {
+      if(error instanceof UnsupportedTimerDefinition)throw error;
+      throw Error(`timer-drift:${id}`);
+    }
   }
   async function setTimer(prior:Managed,target:Managed,enabled:boolean,active:boolean,authorize:()=>Promise<void>) {
     const {id}=prior;

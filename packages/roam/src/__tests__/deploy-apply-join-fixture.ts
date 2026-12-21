@@ -6,8 +6,9 @@ import {spentApproval} from '../deploy-spent';
 import {helperPins} from './deploy-helper-fixture';
 import * as steps from '../fleet-step';
 import {createHash} from 'node:crypto';
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import fs,{mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import * as legacyInput from '@spider/db-core/roam/upgrade-input';
+import {basename,dirname,join} from 'node:path';
 import {expect,onTestFinished,vi} from 'vitest';
 import type {Sha} from '@spider/db-core/roam/upgrade-contracts';
 import {canonicalJson,encodeReceipt,encodeRequest,deployPhases,type DbVerb,type Site} from '../deploy-wire';
@@ -147,6 +148,27 @@ export function preparedJournal(spec:MigrationSpec,ports:MigrationPorts,scope:im
   s.add({kind:'finish',action:parent,pin:summary});
   for(const {event} of s.log.journal)if(event.kind==='proof')event.expiresAt=120000;
   return {seed:s,plan};
+}
+
+// The successful join scans eight sites 19 times. Read each database again,
+// but don't rebuild a private SQLite snapshot for byte-identical fixture data.
+// Changes to the file, its identity, its sidecars or the inspection arguments
+// always go through the original reader. Nothing is shared across tests.
+function fixtureInventories(dir:string){
+  const inspect=legacyInput.inspectLegacyFile;
+  const prior=new Map<string,{key:string;data:Buffer;result:ReturnType<typeof inspect>}>();
+  return vi.spyOn(legacyInput,'inspectLegacyFile').mockImplementation((file,scope,options)=>{
+    if(!file.startsWith(`${dir}/`) || !fs.existsSync(file) || fs.realpathSync(file)!==file ||
+      fs.readdirSync(dirname(file)).some(name=>name.startsWith(`${basename(file)}-`)))return inspect(file,scope,options);
+    const st=fs.lstatSync(file,{bigint:true});
+    if(!st.isFile() || st.nlink!==1n)return inspect(file,scope,options);
+    const key=JSON.stringify([scope,options,String(st.dev),String(st.ino),String(st.ctimeNs),String(st.birthtimeNs)]);
+    const data=readFileSync(file),saved=prior.get(file);
+    if(saved?.key===key && data.equals(saved.data))return structuredClone(saved.result);
+    const result=inspect(file,scope,options);
+    if(result.kind==='present' && result.inventory.file.sha256===createHash('sha256').update(data).digest('hex'))prior.set(file,{key,data,result:structuredClone(result)});
+    return result;
+  });
 }
 
 export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<void>{
@@ -452,9 +474,13 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
     expect(disk.storeDigests()).toEqual(before);
     return;
   }
-  await launchDeploy(root,{resume:run});
+  const inventories=fixtureInventories(dirname(root));
+  try{await launchDeploy(root,{resume:run});}
+  finally{inventories.mockRestore();}
   expect((await record!.read()).outcome).toBe('completed');
   expect(writes).toEqual(order);expect(events).not.toContain('contain');
+  // Initial read, both sides of every write, the latch and the final check.
+  expect(replies).toEqual(Array.from({length:3+2*order.length},()=>machines).flat());
   expect(events.filter(e=>e.startsWith('pins:'))).toHaveLength(16);
   expect(events.filter(e=>e.startsWith('sealed:'))).toHaveLength(16);
   expect(releaseIO.readApproval).not.toHaveBeenCalled();

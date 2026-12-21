@@ -126,7 +126,9 @@ it("does not plan when inspection omits a file impact", async () => {
 });
 
 it("collects format 2 into distinct private action slots and binds the inventory", async () => {
-  const f = fixture("first"), source = f.f.sources[0], saved = f.parts[0];
+  // The original and repeated parts must see the same directory inventory.
+  const f = fixture("first",input=>mkdirSync(join(input.sources[0].globalRoot,"roam/deploy/runs"),{recursive:true,mode:0o700}));
+  const source = f.f.sources[0], saved = f.parts[0];
   const content = JSON.parse(readFileSync(f.paths.get(pinKey(saved))!, "utf8"));
   const inventory: Inventory = { sources: source, stores: content.files.map((file: {path:string}) => file.path), state: [],
     replyBytes: f.scope.limits[source.machine].planBytes, digest: "e".repeat(64) };
@@ -140,6 +142,7 @@ it("collects format 2 into distinct private action slots and binds the inventory
   const first = await collect(f.site, inventory, `ledger-${run}`, "first", one, f.scope);
   expect(coldCalls).toBe(1);
   const repeat = await collectPart(f.site, inventory, `ledger-${run}`, "repeat", two, f.scope);
+  expect(JSON.parse(readFileSync(artifactPath(f.site,run,one.action,one.slot,first.name),'utf8'))).toEqual(content);
   expect(first.sha256).toBe(saved.ref.artifact.sha256);
   expect(repeat.sha256).toBe(first.sha256);
   expect(readFileSync(artifactPath(f.site, run, two.action, two.slot, repeat.name)).length).toBe(repeat.bytes);

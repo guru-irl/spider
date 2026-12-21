@@ -195,7 +195,8 @@
     "fastembed": {},
     "source-map-js": "^1.2.2",
     "minimatch": "^11.0.8",
-    "cross-spawn": "7.1.1"
+    "cross-spawn": "7.1.1",
+    "semver": "7.8.6"
   },
   "dependencies": {
     "better-sqlite3": "^12.9.0",

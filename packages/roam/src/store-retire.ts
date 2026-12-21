@@ -1,3 +1,4 @@
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
 import { userInfo } from "node:os";
@@ -21,7 +22,7 @@ export { parseRetireLsof, parseRetireProcessTable, type RetireOpenFile, type Ret
 export type RetireHolderPort = { inspect(sessionIds: readonly string[], dbPaths: readonly string[], candidates?: readonly string[], transcriptPaths?: readonly {sessionId:string;path:string}[]): Promise<{ sessions: readonly string[]; cwds: readonly string[]; heldPaths?: readonly string[]; otherHuman?: boolean; cwdUnknown?: boolean; trustedUids?: Readonly<Record<string, number>>; otherUids?: Readonly<Record<string, number>>; unknownPaths?: readonly string[]; sidecarAliases?: readonly string[] }> };
 type RetireScan = { rows: readonly RetireOpenFile[]; trustedUids: Readonly<Record<string, number>>; otherUids: Readonly<Record<string, number>>; cwdUnknown?:boolean; unknown?:boolean; unknownPaths?: readonly string[]; sidecarAliases?: readonly string[] };
 export type RetireHolderSources = { scan(candidates?: readonly string[], dbPaths?: readonly string[], sessionIds?:readonly string[], transcriptPaths?:readonly {sessionId:string;path:string}[]): Promise<readonly RetireOpenFile[] | RetireProcessScan>; birth(pid: number): Promise<string | null>; probe?(pid: number): Promise<"live" | "absent" | "unknown">; holders?(paths:readonly string[]):HolderScan };
-function inspectStoreAccess(file: string, uid: number, requirePrivate: boolean): { unknown: boolean; alias: boolean } {
+function inspectStoreAccess(file: string, uid: number): { unknown: boolean; alias: boolean } {
   try {
     const dir = dirname(file), base = basename(file), names = readdirSync(dir), folded = foldPath(base);
     const sidecars = names.filter(name => {
@@ -36,19 +37,22 @@ function inspectStoreAccess(file: string, uid: number, requirePrivate: boolean):
         if (!names.includes(name)) alias = true;
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
-    if (requirePrivate) for (const item of [file, ...sidecars.map(name => join(dir, name))]) {
+    let present = false;
+    for (const item of [file, ...sidecars.map(name => join(dir, name))]) {
       try {
         const st = lstatSync(item);
-        if (!st.isFile() || st.isSymbolicLink() || st.uid !== uid || (st.mode & 0o7777) !== 0o600) unknown = true;
+        present = true;
+        if (!userDataFile(st, uid) || realpathSync(item) !== item) unknown = true;
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
+    if (present && (!userDataDirectory(lstatSync(dir), uid) || realpathSync(dir) !== dir)) unknown = true;
     return { unknown, alias };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { unknown: false, alias: false };
     return { unknown: true, alias: false };
   }
 }
-export async function verifyRetireCoverage(expected: readonly RetireProcess[], observed: readonly number[], probe: (pid: number) => Promise<"live" | "absent" | "unknown">, uid: number, dbPaths: readonly string[], enforcePrivate = true,humanUidMin=501): Promise<{ trustedUids: Record<string, number>; otherUids: Record<string, number>; unknownPaths: string[]; sidecarAliases: string[] }> {
+export async function verifyRetireCoverage(expected: readonly RetireProcess[], observed: readonly number[], probe: (pid: number) => Promise<"live" | "absent" | "unknown">, uid: number, dbPaths: readonly string[], humanUidMin=501): Promise<{ trustedUids: Record<string, number>; otherUids: Record<string, number>; unknownPaths: string[]; sidecarAliases: string[] }> {
   if (!Number.isSafeInteger(humanUidMin) || humanUidMin<1) throw Error('holder-output-invalid');
   const seen = new Set(observed), trustedUids: Record<string, number> = {}, otherUids: Record<string, number> = {};
   for (const row of expected) {
@@ -60,11 +64,10 @@ export async function verifyRetireCoverage(expected: readonly RetireProcess[], o
       counts[row.uid] = (counts[row.uid] ?? 0) + 1;
     }
   }
-  const requirePrivate = enforcePrivate && Object.keys(otherUids).length>0;
   const unknownPaths: string[] = [], sidecarAliases: string[] = [];
   for (const file of new Set(dbPaths)) {
     if (!path(file)) throw Error("holder-path-invalid");
-    const status = inspectStoreAccess(file, uid, requirePrivate);
+    const status = inspectStoreAccess(file, uid);
     if (status.unknown) unknownPaths.push(file);
     if (status.alias) sidecarAliases.push(file);
   }
@@ -213,7 +216,7 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
       if (Array.isArray(scan)) return { rows: scan, trustedUids: {}, otherUids: {} };
       if (!sources.probe) throw Error("holder-unavailable");
       const processScan = scan as RetireProcessScan;
-      const coverage = await verifyRetireCoverage(processScan.processes, processScan.observed, sources.probe, processScan.uid, dbPaths, true,processScan.humanUidMin ?? (processScan.platform==='linux'?1000:501));
+      const coverage = await verifyRetireCoverage(processScan.processes, processScan.observed, sources.probe, processScan.uid, dbPaths, processScan.humanUidMin ?? (processScan.platform==='linux'?1000:501));
       return { rows: processScan.rows, ...coverage, cwdUnknown:processScan.platform==='darwin' && Object.keys(coverage.otherUids).length>0,
         unknown:processScan.unknown || !!processScan.lockFallback && !sources.holders };
     };
@@ -323,7 +326,7 @@ function checkedBytes(file: string, limit: number, privateInput:boolean): Buffer
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile() || before.nlink !== 1n || before.uid !== BigInt(process.getuid?.() ?? -1) ||
+    if (!userDataFile(before) ||
         privateInput && (before.mode & 0o077n) !== 0n || before.size > BigInt(limit)) throw Error("input-unsafe");
     const bytes = readFileSync(fd), after = fstatSync(fd, { bigint: true }), current = lstatSync(file, { bigint: true });
     if (BigInt(bytes.length) !== before.size || before.dev !== after.dev || before.ino !== after.ino ||
@@ -438,12 +441,12 @@ function absenceEvidence(target: string): unknown {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; current = dirname(current); }
   }
   const owner = lstatSync(current);
-  if (!owner.isDirectory() || owner.isSymbolicLink() || comparable(realpathSync(current)) !== comparable(current) || owner.uid !== process.getuid?.() || (owner.mode & 0o022) !== 0) throw Error("ancestor-unsafe");
+  if (!userDataDirectory(owner) || comparable(realpathSync(current)) !== comparable(current)) throw Error("ancestor-unsafe");
   const device = lstatSync(home).dev, chain: Array<{ path: string; dev: number; ino: number; mode: number; uid: number }> = [];
   while (inside(comparable(home), comparable(current))) {
     const st = lstatSync(current);
     if (!st.isDirectory() || st.isSymbolicLink() || st.dev !== device) throw Error("mount-boundary");
-    if (st.uid !== process.getuid?.() || (st.mode & 0o022)) throw Error("ancestor-unsafe");
+    if (!userDataDirectory(st)) throw Error("ancestor-unsafe");
     chain.push({ path: current, dev: st.dev, ino: st.ino, mode: st.mode, uid: st.uid });
     if (comparable(current) === comparable(home)) break;
     current = dirname(current);
@@ -465,11 +468,11 @@ function stubEvidence(root: string, e: Extract<ProjectEntry, { kind: "absent-reg
   if (pathRelations(join(root, "roam", "stores")).contains(e.dbPath)) throw Error("private-store");
   const directories = [...new Set([e.projectKey, e.realPath])].map(p => {
     const st = lstatSync(p);
-    if (!st.isDirectory() || st.isSymbolicLink() || realpathSync(p) !== p || st.uid !== process.getuid?.() || (st.mode & 0o022) !== 0) throw Error("stub-directory-unsafe");
+    if (!userDataDirectory(st) || realpathSync(p) !== p) throw Error("stub-directory-unsafe");
     return { path: p, dev: st.dev, ino: st.ino, mode: st.mode, uid: st.uid };
   });
   const before = lstatSync(e.dbPath), bytes = databaseBytes(e.dbPath, 256 * 1024 * 1024), after = lstatSync(e.dbPath);
-  if (before.dev !== after.dev || before.ino !== after.ino || (before.mode & 0o022) !== 0) throw Error("stub-changed");
+  if (before.dev !== after.dev || before.ino !== after.ino || !userDataFile(before) || !userDataFile(after)) throw Error("stub-changed");
   const db = memoryDb(bytes);
   let storeKey: string | null = null;
   try {

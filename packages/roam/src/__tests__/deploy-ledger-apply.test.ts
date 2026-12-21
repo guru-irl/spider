@@ -149,6 +149,16 @@ test("applies path-based units without conflating equal paths on different machi
   expect(shared.converted).toEqual(["/synthetic/shared","/synthetic/other","/synthetic/shared"]);
 });
 
+test('a home with no later consumer still supplies the committed result for readiness',async()=>{
+  const f=fixture();
+  f.p.repeatLedger=async()=>({plan,units:[
+    {id:'base',machine:box,pass:'base',files:['home','other'],requires:[],proofs:[],exports:[f.homeKey]},
+    {id:'repo',machine:hub,pass:'repo',files:['repo'],requires:[],proofs:[],exports:[]},
+  ]});
+  await f.start();
+  expect(f.effects.filter(v=>v.startsWith('db:export'))).toEqual(['db:export:base']);
+});
+
 test("ordered predecessor IDs use their independently verified home proof",async()=>{
   const f=fixture(), key=homeProofKey(await f.p.checked(plan),proof);
   f.p.repeatLedger=async()=>({plan,units:[

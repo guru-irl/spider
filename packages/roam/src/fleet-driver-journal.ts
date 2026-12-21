@@ -64,7 +64,7 @@ export type DriverJournal = Pick<MigrationJournal,"retirement"|"fleet"|"progress
     stopProofs?(run:FleetRun):Promise<boolean>;
     cold(parent:Digest,site:Site,nonce:string):Promise<Cold & {writers:Pin["ref"]}>;
     restore(run:FleetRun,plan:Pin,parent:Digest):Promise<readonly Pin[]>;
-    intent(child:DriverChild):Promise<{action:Digest;fresh:boolean;ordinal:number}>;
+    intent:MigrationJournal['intent'];
     dispatch(child:DriverChild,action:Digest,site:Site):Promise<void>;
     settle(child:DriverChild,action:Digest,route:DeployRoute|null,ctx:SettleContext):Promise<Pin>;
   };
@@ -224,10 +224,10 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
       await record.append(state.revision,proof);
       return {...cold,writers:proof.writers??proof.observation};
     },
-    async intent(child) {
+    async intent(child,latch) {
       const id = key(child.parent,child.target), prior = selected.get(id);
       if (prior) check(prior.verb===child.verb && prior.pin.ref.artifact.sha256===child.inputsSha256);
-      const grant = await record.intent(child);
+      const grant = await record.intent(child,latch);
       selected.delete(id);
       if (grant.fresh) fresh.add(grant.action);
       return grant;

@@ -19,6 +19,7 @@ export type LocalCut = {site:Site;plan:LedgerPlan;proof?:InhibitionJournal;at:At
 export type LocalPorts = {
   /** Materialize the exact producer-bound artifacts through the deployment driver. */
   materialize(site:Site,plan:LedgerPlan):Promise<{manifest:string;plan:string}>;
+  priorHomes?:readonly HomeProof[];
   order(manifest:Manifest,confirm:string):readonly Unit[];
   /** Authenticate the exact prerequisite exports and their producer actions. */
   proof(site:Site,ref:InhibitionJournal,unit:Unit|undefined,requires:readonly Unit[]):Promise<{
@@ -77,7 +78,7 @@ export function createOrderedLocal(ports:Omit<LocalPorts,"order">):ReturnType<ty
 }
 
 export function createLocal(ports:LocalPorts): {
-  checkLocal(c:LocalCut):Promise<Artifact>;
+  checkLocal(c:LocalCut,u?:Unit):Promise<Artifact>;
   applyUnit(c:LocalCut,u:Unit):Promise<Artifact>;
   observeUnit(c:LocalCut,u:Unit):Promise<Artifact>;
 } {
@@ -117,11 +118,17 @@ export function createLocal(ports:LocalPorts): {
       for (const unit of units) selectLocalUnit(files,unit,ordered);
     }
     if (ordered.some(unit => !machines.has(unit.machine))) throw new Error("Unexpected cohort unit");
+    const all=new Map<string,HomeProof>();
+    for(const home of [...ports.priorHomes??[],...proof.homes]) {
+      const key=homeProofKey(checked,home),prior=all.get(key);
+      if (prior && canonicalJson(prior)!==canonicalJson(home)) throw Error('ledger-home-conflict');
+      all.set(key,home);
+    }
     const files = checked.filter(file => file.machine === c.site.machine);
     if (!files.length || files.some(file => file.globalRoot !== c.site.root)) throw new Error("Wrong local machine");
     const selected = chosen ? selectLocalUnit(files,chosen,ordered) : files;
     pinned(paths.manifest,c.plan.manifest); pinned(paths.plan,c.plan.plan);
-    return {paths,manifest,plan,ordered,proof,requires,chosen,selected,observing};
+    return {paths,manifest,plan,ordered,proof:{...proof,homes:[...all.values()]},requires,chosen,selected,observing};
   }
   function preflight(c:LocalCut, state:Awaited<ReturnType<typeof bind>>) {
     const {paths,manifest,plan,proof,ordered,chosen,requires} = state;
@@ -146,7 +153,7 @@ export function createLocal(ports:LocalPorts): {
     return publish(c,{version:1,machine:c.site.machine,plan:c.plan.confirm,unit:state.chosen?.id ?? null,files});
   }
   return {
-    async checkLocal(c) { return evidence(c,preflight(c,await bind(c))); },
+    async checkLocal(c,u) { return evidence(c,preflight(c,await bind(c,u))); },
     async applyUnit(c,u) {
       const state = preflight(c,await bind(c,u));
       await requireCold(c);

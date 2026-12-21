@@ -1,3 +1,4 @@
+import type { ApplyIntent } from "./deploy-ledger-intent";
 import { validStages, type StageMap, validSnapshots, type SnapshotMap } from "./deploy-snapshot-map";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -36,7 +37,7 @@ export type ChildRequest = {
 };
 type Reservation = ChildRequest & {kind:"reserve";ordinal:number;action:Digest};
 type ChildResult = {kind:"result";action:Digest} & (
-  {outcome:"success";pin:Pin;observation:Ref} | {outcome:"failed"|"unknown"|"unpublished";pin:null;observation:Ref|null}
+  {outcome:"success";pin:Pin;observation:Ref;summary?:import("./deploy-ledger-plan").LedgerPlan} | {outcome:"failed"|"unknown"|"unpublished";pin:null;observation:Ref|null}
 );
 type Proof = {kind:"proof";writers?:Ref;role:"permit"|"cold"|"plan"|"restored";pin:Pin;observation:Ref;expiresAt:number};
 type Begin = {kind:"begin";step:Boundary;target:MachineId;action:Digest};
@@ -45,7 +46,7 @@ type Evidence = {kind:"transfer"|"observation";parent:Digest;source:Pin;pin:Pin}
 type Finish = {kind:"finish";action:Digest;pin:Pin|null};
 export type RecoveryEffect={verb:'catalog:retire'|'db:settle';pin:Pin};
 export type MigrationEvent = {kind:'close';outcome:'trial-restored';effects:readonly RecoveryEffect[]} | FleetEvent | Begin | Finish | Inputs | Evidence | Reservation | ChildResult | Proof |
-  {kind:"child";action:Digest;reservation?:Reservation} | {kind:"permit";pin:Pin} | {kind:"revoke-permits"} | {kind:"close";outcome:"trial-complete"|"completed"};
+  {kind:"child";action:Digest;reservation?:Reservation;first?:ApplyIntent} | {kind:"permit";pin:Pin} | {kind:"revoke-permits"} | {kind:"close";outcome:"trial-complete"|"completed"};
 type Clock = Awaited<ReturnType<typeof recordIO.sample>>;
 type Row = Clock & {event:MigrationEvent;nonce?:string};
 export type MigrationLog = {spec:MigrationSpec;specSha256:Digest;revision:number;start:Clock;journal:Row[]};
@@ -66,7 +67,7 @@ export type MigrationProgress = {cut:Cut;plan:Pin|null;converted:boolean;ready:b
 export type MigrationState = Omit<FleetRun,"spec"|"outcome"> & {
   spec:MigrationSpec;outcome:FleetRun["outcome"]|"trial-complete"|"trial-restored";progress:MigrationProgress;
   roots:readonly Root[];planned:readonly Reservation[];children:readonly Child[];proofs:readonly TrialProof[];events:readonly TrialEvent[];
-  firstApply:Pin|null;pendingInputs:readonly Inputs[];producers:readonly Pin[];transfers:readonly Evidence[];
+  applyIntent?:ApplyIntent;firstApply:Pin|null;pendingInputs:readonly Inputs[];producers:readonly Pin[];transfers:readonly Evidence[];
 };
 export type RevocationRequest = {revision:number;at:number;sites:readonly {machine:MachineId;pause:Digest;generation:number;unchanged?:true}[]};
 export type MigrationPorts = {
@@ -200,6 +201,10 @@ function eligible(state:MigrationState,site:TargetState,now:number):Unit|undefin
     case "verify": return progress.converted ? unit : undefined;
     case "resume": return progress.ready ? unit : undefined;
     case "health": return all("resume") ? unit : undefined;
+    case "restart":
+      if (unit.session && spec.homes.some(h=>h.sessionId===unit.session && h.role==="controller") &&
+          !targets.every(other=>other===site || other.next==="finish" || other.next==="done")) return;
+      return all("health") ? unit : undefined;
     default: return all("health") ? unit : undefined;
   }
 }
@@ -226,7 +231,7 @@ function requireChild(state:MigrationState,r:Reservation,at:number,retirement:bo
   }
   const hub = spec.hub;
   if (has("db:plan",hub)) requireRow(verb==="db:distribute" && spec.cut.mode==="apply");
-  const ordered=retirement && spec.cut.mode==='trial';
+  const ordered=retirement;
   if (ordered && ['db:settle','db:list','catalog:retire'].includes(verb)) requireRow(r.input.ref.from.slot==='inputs' && r.inputsSha256===r.input.ref.artifact.sha256);
   switch (verb) {
     case 'db:list':requireRow(ordered && all('db:settle',0));break;
@@ -334,7 +339,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         if (inputs) requireRow(inputs.verb===e.verb && inputs.pin.ref.artifact.sha256===e.inputsSha256);
         else requireRow(e.inputsSha256===null || e.inputsSha256===e.input.ref.artifact.sha256);
         if (e.input.ref.from.slot==="inputs") requireRow(inputs && same(inputs.pin,e.input));
-        if (cut.mode==='trial' && spec.retirement===1 && (e.verb==='db:settle' || e.verb==='db:list')) {
+        if (spec.retirement===1 && (e.verb==='db:settle' || e.verb==='db:list')) {
           requireRow(inputs && ports.retirement);
           const data=ports.retirement.read(spec,e.target,inputs.pin.ref);
           const expected:import('./deploy-wire').TrialPreparationInput=e.verb==='db:list'?{version:1,verb:e.verb}:
@@ -409,21 +414,39 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           reserve(e.reservation);
         }
         const r = planned[children.length];
-        requireRow(exact(e,e.reservation?["kind","action","reservation"]:["kind","action"]) && r && r.action===e.action);
+        requireRow(exact(e,["kind","action",...(e.reservation?["reservation"]:[]),...(e.first?["first"]:[])]) && r && r.action===e.action);
         requireChild(state,r,at,spec.retirement===1);
         const i = pendingInputs.findIndex(p=>p.parent===r.parent && p.pin.machine===r.target);
         const document = i<0 ? null : pendingInputs.splice(i,1)[0]!.pin;
         const inputs = (document ?? r.input).ref.artifact;
+        if (e.first) {
+          const first=e.first;
+          requireRow(!state.firstApply && e.reservation && document && same(document,r.input) && same(document.ref,first.firstApply) &&
+            exact(first,["child","unit","plan","answer","firstApply"]) && digest(first.plan) && typeof first.unit==="string" && first.unit &&
+            same(first.child,{parent:r.parent,step:"convert",verb:"db:apply",target:r.target,ordinal:r.ordinal,inputsSha256:r.inputsSha256}));
+          checkRef(first.answer,run,r.parent,"act");
+          requireRow(first.answer.artifact.name==="cut-answer.json");
+          state.applyIntent=first;
+        }
         children.push({...r,document,...binding(spec,r.target),intentAt:at,revision,nonce:nonce!,result:null});
         if (r.verb==="db:apply") {
-          requireRow(r.inputsSha256===inputs.sha256);
+          requireRow(r.inputsSha256===inputs.sha256 && (spec.retirement!==1 || state.applyIntent));
           state.firstApply ??= document ?? r.input;
         }
         break;
       }
       case "result": {
         const c = children.at(-1);
-        requireRow(exact(e,["kind","action","outcome","pin","observation"]) && c && !c.result && c.action===e.action);
+        const summary=e.outcome==="success" && e.summary;
+        requireRow(exact(e,["kind","action","outcome","pin","observation",...(summary?["summary"]:[])]) && c && !c.result && c.action===e.action);
+        if (summary) {
+          requireRow(cut.mode==="apply" && c.verb==="db:plan" && c.target===hub && e.pin && summary.cohort===`ledger-${run}` &&
+            summary.release===cut.release && digest(summary.confirm) && hash(summary)===e.pin.ref.artifact.sha256 &&
+            Buffer.byteLength(canonicalJson(summary))===e.pin.ref.artifact.bytes && summary.manifest.name==="manifest.json" && summary.plan.name==="plan.json");
+          for (const artifact of [summary.manifest,summary.plan]) {
+            requireRow(isArtifact(artifact));remember({machine:hub,ref:{from:e.pin.ref.from,artifact}});
+          }
+        } else requireRow(spec.retirement!==1 || cut.mode!=="apply" || c.verb!=="db:plan" || e.outcome!=="success");
         if (e.outcome==="success") {
           checkPin(e.pin,spec,c.target,c.action);
           if (c.verb==="catalog:retire") requireRow(e.pin.ref.artifact.name==="retirement.json");
@@ -492,7 +515,13 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           else requireRow(e.pin.ref.from.action===root.intent.action);
           events.push({kind,pin:e.pin,revision,at});
         } else {
-          requireRow(e.pin===null && state.firstApply);
+          requireRow(state.firstApply);
+          if (spec.retirement===1) {
+            requireRow(state.applyIntent && e.pin && e.pin.ref.artifact.name===`${step}.json`);
+            checkPin(e.pin,spec,hub,e.action);
+            if (step==="convert") requireRow(machines.every(m=>children.some(c=>c.verb==="db:committed" && c.target===m && c.result?.outcome==="success")));
+            remember(e.pin);
+          } else requireRow(e.pin===null);
           if (step==="convert") progress.converted=true;
           else progress.ready=true;
         }
@@ -563,6 +592,10 @@ function dbPlan(r:Reservation):TrialChildPlan {
 }
 
 /** The policy sees extra roots. They must never enter the ordinary wire dispatch queue. */
+export function requireApplyState(state:MigrationState):void {
+  if (!verified.has(state) || state.spec.cut.mode!=="apply" || state.spec.cut.id!=="ledger-v15") throw Error("apply-record-required");
+}
+
 export function trialView(state:MigrationState):Omit<MigrationState,"targets"> & {
   targets:readonly (Omit<TargetState,"history"> & {history:readonly (Entry|Root)[]})[];trial:TrialJournal;
 } {
@@ -613,7 +646,8 @@ export type MigrationJournal = {
   producers(run:FleetRun):readonly Pin[];
   begin(run:FleetRun|MigrationState,phase:Boundary,target?:MachineId):Promise<Digest>;
   finish(parent:Digest,phase:Boundary,plan?:Pin):Promise<void>;
-  intent(request:ChildRequest):Promise<{action:Digest;fresh:boolean;ordinal:number}>;
+  applyState(run:FleetRun):MigrationState;
+  intent(request:ChildRequest,latch?:{revision:number;first:ApplyIntent}):Promise<{action:Digest;fresh:boolean;ordinal:number}>;
   close(run:FleetRun|MigrationState,outcome:"trial-complete"|"trial-restored"|"completed"):Promise<void>;
 };
 
@@ -751,19 +785,20 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
     requireRow(root?.intent.step===phase);
     await append(state.revision,{kind:"finish",action:parent,pin:plan??null});
   }
-  async function intent(request:ChildRequest) {
+  async function intent(request:ChildRequest,latch?:{revision:number;first:ApplyIntent}) {
     const child = structuredClone(request);
     const {parent,target,step,verb,sample} = child;
     const ordinal = migrationOrdinal(step,verb,sample);
     const action = ports.actionId(parent,target,verb,specSha256,ordinal);
     const reservation:Reservation = {...child,kind:"reserve",ordinal,action};
     let {state} = await load();
+    if (latch) requireRow(verb==="db:apply" && state.revision===latch.revision && !state.firstApply && state.planned.length===state.children.length);
     const prior = state.planned.find(r=>r.parent===parent && r.target===target && r.ordinal===ordinal);
     if (prior) {
       requireRow(same(prior,reservation));
       if (state.children.some(c=>c.action===action)) return {action,fresh:false,ordinal};
     } else if (verb==="db:apply") {
-      await append(state.revision,{kind:"child",action,reservation});
+      await append(state.revision,{kind:"child",action,reservation,...(latch?{first:latch.first}:{})});
       return {action,fresh:true,ordinal};
     } else state=await append(state.revision,reservation);
     await append(state.revision,{kind:"child",action});
@@ -773,7 +808,8 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
     const current=checked(run);
     await append(current.revision,outcome==='trial-restored'?{kind:'close',outcome,effects:recoveryEffects(current)}:{kind:'close',outcome});
   }
-  return {retirement:ports.retirement,open,append,revoke,fleet,begin,finish,intent,close,progress:(run:FleetRun|MigrationState)=>checked(run).progress,
+  return {retirement:ports.retirement,open,append,revoke,fleet,begin,finish,intent,close,
+    applyState(run){const state=checked(run);requireApplyState(state);return state;},progress:(run:FleetRun|MigrationState)=>checked(run).progress,
     read:async()=>(await load()).state,
     stopped:(run,at)=>stopBarrier(checked(run),at),trial:run=>trialView(checked(run)),
     async firstApply(run) { checked(run); return (await load()).state.firstApply; },

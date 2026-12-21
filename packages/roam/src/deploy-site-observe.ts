@@ -59,7 +59,7 @@ export function restoreParent(state:MigrationState):string {
 }
 export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScope,sources:LedgerSources,legacy:SiteBootstrap):{
   sample(root:Root,op:RestoreOperation,q:Request,replay?:{recovered:ReadonlyMap<string,Pin>;completed:Pin|null}):Promise<Pin>;
-  migration(root:Root,q:Request,preparing?:boolean):Promise<{census:CensusResult;restarters:{ok:true;strictness:'migration'}}>;
+  migration(root:Root,q:Request,preparing?:boolean):Promise<{census:CensusResult;legacyTree?:import('./deploy-site-physical').VerifiedLegacyTree;restarters:{ok:true;strictness:'migration'}}>;
   observe(root:Root,launches:readonly Pin[]):Promise<Pin>;
   readFresh(pin:Pin):Promise<Buffer|null>;
 }{
@@ -80,7 +80,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
   }
   async function baseline(root:Root){
     await record.current();
-    const {observed,boot}=await legacy.installed();
+    const {observed,boot,legacyTree}=await legacy.installed();
     const a=await readAdmission(site.root);
     requireSite(root.intent.target===machine && root.intent.step==='restore' && root.generation===generation &&
       a.state==='valid' && a.run===run && (a.mode==='roster'||a.mode==='normal') && a.generation===generation,'observation-admission');
@@ -109,7 +109,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     }
     const base={run,machine,generation,cut:sha(encode(approved.cut)),build:observed.treeSha256,install:false,firstApply:null,
       syncRevoked:true,launchesRevoked:true,delivery,unknown:0};
-    return {base,boot,prior,scope,capability,journal,pause,shim:{mode:shim.mode,sha256:shim.sha256},services,jobs,actual,mode:a.mode};
+    return {base,boot,legacyTree,prior,scope,capability,journal,pause,shim:{mode:shim.mode,sha256:shim.sha256},services,jobs,actual,mode:a.mode};
   }
   async function observedOwner(row:Session,bound:Session["home"]["owner"]){
     const sample=await observeProcesses(site,[row]);
@@ -226,8 +226,8 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     requireSite(q.session && (!preparing || pending.has(q.session)),'restart-handoff');
     const snapshot=await inspect(view,rows,adopted,pending.size,preparing?{session:q.session,action:q.action}:undefined);
     await record.current();
-    const census=recoveryCensus(site,{run,action:q.action,slot:'act'},rows,pending,snapshot);
-    return {census,restarters:{ok:true as const,strictness:'migration' as const}};
+    const census=recoveryCensus(site,{run,action:q.action,slot:'act'},rows,pending,snapshot,view.legacyTree);
+    return {census,legacyTree:view.legacyTree,restarters:{ok:true as const,strictness:'migration' as const}};
   }
   async function verify(root:Root,launches:readonly Pin[]){
     const {base,boot,prior,scope,shim,services,jobs,mode,journal}=await baseline(root);

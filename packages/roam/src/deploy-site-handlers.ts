@@ -64,7 +64,8 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   const sources=physicalSources(record),site={...local,[ledgerSources]:sources};
   const basis=await preStopScope(record);
   const legacy=siteBootstrap(record,site,sources,basis);
-  const fence=siteFence(site,record,{basis,legacy:legacy.hooks},()=>{
+  const fence=siteFence(site,record,{basis,legacy:legacy.hooks,
+    readLegacyTree:record.install.legacy?async()=>(await legacy.installed()).legacyTree:undefined},()=>{
     const {pause,inputs}=(mode==='trial'?readTrialRoster:readApplyRoster)(state,site),parent=pause.action;
     requireSite(inputs.proof.from.action===inputs.stage.from.action && inputs.proof.from.slot==='act' &&
       inputs.proof.artifact.name==='legacy-capability.json','legacy-capability-origin');

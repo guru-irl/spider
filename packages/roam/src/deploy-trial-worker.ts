@@ -79,7 +79,7 @@ function inspectionProviders(state:MigrationState,site:Site,route:TrialWorkerIO[
     if(mode==='apply')await current();
     if (q.step!=='stage' || q.role!=='act') return artifacts;
     const capture=mode==='trial'?captureTrialStage:captureApplyStage;
-    const captured=await capture(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.basis,enrollment);
+    const captured=await capture(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.basis,enrollment,await fence.readLegacyTree?.());
     if(mode==='apply')await current();
     return [...artifacts,captured.roster,captured.external,captured.writers];
   },snapshot.installed?.legacy?snapshot.installed.treeSha256:undefined);

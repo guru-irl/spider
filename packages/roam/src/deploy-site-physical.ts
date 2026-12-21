@@ -11,7 +11,7 @@ import {inertNotice,captureLegacyShim} from './deploy-legacy-shim';
 import {canonicalJson,strictFleetJson,type Site} from './deploy-wire';
 import {type ManagerCommandPorts} from './maintenance-jobs';
 import type {SnapshotFacts} from './deploy-snapshot';
-import {isReleaseBuild} from './fleet-record';
+import {isReleaseBuild,presenceBuild} from './fleet-record';
 
 export const sha=(v:Buffer|string):string=>createHash('sha256').update(v).digest('hex');
 export function requireSite(ok:unknown,reason:string):asserts ok {if(!ok) throw Error(`trial-${reason}`);}
@@ -69,7 +69,9 @@ export async function verifyServiceProcess(job:{label:string;pid:number;birth:st
   }
   requireSite(io.birth(job.pid)===job.birth,'process-changed');
 }
-export async function inspectLegacyInstall(site:Site,pin:InstalledPin,snapshot:Pick<SnapshotFacts,'activeBuild'|'activeSha256'|'activeCli'|'loader'|'loaderSha256'|'staticInspection'>,run:string,wrapperSha256?:string):Promise<{treeSha256:string;build:readonly [string,string]}>{
+/** Derived only from the physically reopened, approved pre-publication tree. */
+export type VerifiedLegacyTree={treeSha256:string;build:string};
+export async function inspectLegacyInstall(site:Site,pin:InstalledPin,snapshot:Pick<SnapshotFacts,'activeBuild'|'activeSha256'|'activeCli'|'loader'|'loaderSha256'|'staticInspection'>,run:string,wrapperSha256?:string):Promise<{treeSha256:string;build:readonly [string,string];legacyTree?:VerifiedLegacyTree}>{
   const bundle=join(pin.packageDir,'dist/extension.js');
   const loader=captureLegacyShim(snapshot.loader);
   const expected=loader.bytes.equals(inertNotice(run))?{mode:'inert' as const,run}:
@@ -84,5 +86,6 @@ export async function inspectLegacyInstall(site:Site,pin:InstalledPin,snapshot:P
   requireSite(build.length===2 && isReleaseBuild(build.join('\n')) && snapshot.activeBuild===build.join('\n') &&
     installedBytes(`${bundle}.ready`,4096).toString().trim()===build[0] && sha(bytes)===pin.bundleSha256,'build-mismatch');
   verifyHandler(pin.handler,actual.inspection);
-  return {treeSha256:actual.pin.treeSha256,build:[build[0],build[1]] as const};
+  const treeSha256=actual.pin.treeSha256;
+  return {treeSha256,build:[build[0],build[1]],...(actual.pin.legacy?{legacyTree:{treeSha256,build:presenceBuild(snapshot.activeBuild)}}:{})};
 }

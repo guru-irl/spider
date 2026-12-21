@@ -10,6 +10,7 @@ import { inspectSessionSync } from "./session-file";
 import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Roster, type Session, type Site } from "./deploy-wire";
 import { validJob } from "./fleet-observe";
 import { observeProcesses, type ActivityDetail, type ProcessSnapshot } from "./deploy-processes";
+import type {VerifiedLegacyTree} from './deploy-site-physical';
 import type { Digest, Home } from "./fleet-record";
 
 type Selection = Pick<Session,"provider"|"model"|"thinking">;
@@ -175,7 +176,8 @@ export function stoppedTranscript(row:Session,prior:Pick<Pin,'leaf'|'bytes'|'sha
   return {session:row.home.sessionId,leaf:value.leaf,bytes:value.bytes,sha256:value.sha256};
 }
 
-export type TurnObservation = {session:string;state:"idle"|"busy"|"unknown"|"stopped";ageMs:number|null;seq:number|null;since:number|null;renewedAt:number|null;observedAt:number;boot:string;owner:{pid:number;birth:string}};
+export const unprovenTurn = {state:'unproven',reason:'v14-no-turn-renewal'} as const;
+export type TurnObservation = ({state:"idle"|"busy"|"unknown"|"stopped"}|typeof unprovenTurn) & {session:string;ageMs:number|null;seq:number|null;since:number|null;renewedAt:number|null;observedAt:number;boot:string;owner:{pid:number;birth:string}};
 export type CensusStrictness = 'compatible'|'migration';
 export type CapturedRoster = Roster & {turns:readonly TurnObservation[];strictness:CensusStrictness};
 export type QuietResult = {strictness:CensusStrictness;writers:Artifact};
@@ -199,6 +201,19 @@ function turnReading(session:Session, turn:import("@spider/herdr/sessions/presen
   const valid = turn && typeof turn.active === "boolean" && Number.isSafeInteger(turn.since) && turn.since >= 0 && turn.since <= now && Number.isSafeInteger(turn.seq) && turn.seq >= 0 && Number.isSafeInteger(turn.renewedAt) && turn.renewedAt >= 0 && turn.renewedAt <= now;
   return {session:session.home.sessionId,state:valid ? turn.active ? "busy" : "idle" : "unknown",ageMs:valid ? now-turn.since : null,
     seq:valid ? turn.seq : null,since:valid ? turn.since : null,renewedAt:valid ? turn.renewedAt : null,observedAt:now,boot:session.boot,owner};
+}
+/** The presence label can contradict the tree, but cannot establish it. */
+export function missingLegacyTurn(tree:VerifiedLegacyTree|undefined,session:Session,row:ProcessSnapshot['rows'][number]):boolean {
+  if (!tree || row.presence.turn!==undefined) return false;
+  const {lock,presence}=row,owner=session.home.owner;
+  if (!owner || !presence.build || buildLabel(presence.build)!==tree.build || session.home.build!==tree.build ||
+      !lock || lock.identity.pid!==owner.pid || lock.identity.startIdentity!==owner.birth || lock.bootId!==session.boot ||
+      lock.pendingOperationId!==null || lock.pendingFile!==null || lock.pendingCoreId!==null) invalid();
+  return true;
+}
+function liveTurn(session:Session,row:ProcessSnapshot['rows'][number],now:number,tree?:VerifiedLegacyTree):TurnObservation {
+  const reading=turnReading(session,row.presence.turn,now);
+  return missingLegacyTurn(tree,session,row)?{...reading,...unprovenTurn}:reading;
 }
 function readArtifact(site:Site, from:ActionLocation, ref:Artifact):Buffer {
   const file = artifactPath(site,from.run,from.action,from.slot,ref.name);
@@ -262,7 +277,7 @@ function validDetail(detail:ActivityDetail,snapshot:ProcessSnapshot,known:(sessi
     (detail.kind === "child" ? Number.isSafeInteger(detail.pid) && detail.pid > 0 && !!detail.birth : detail.kind === "write" && /^[A-Za-z0-9_-]{1,128}$/.test(detail.id)) &&
     snapshot.busy.some(activity => activity.session === detail.session && activity.kind === detail.kind && activity.ageMs === detail.ageMs);
 }
-async function collect(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, strict:CensusStrictness, previous?:{roster:Roster;pins:PinnedRoster}, observed?:ProcessSnapshot, controller?:string|null):Promise<CapturedRoster> {
+async function collect(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, strict:CensusStrictness, previous?:{roster:Roster;pins:PinnedRoster}, observed?:ProcessSnapshot, controller?:string|null,legacyTree?:VerifiedLegacyTree):Promise<CapturedRoster> {
   readArtifact(site,from,external);
   const snapshot = observed ?? await observeProcesses(site);
   if (!snapshot.boot || previous && snapshot.boot !== previous.pins.boot || !Number.isSafeInteger(snapshot.uid) || snapshot.uid < 0 || !Number.isSafeInteger(snapshot.unknown) || snapshot.unknown < 0 || strict === 'migration' && snapshot.unknown !== 0 || !snapshot.jobs.every(validJob) || snapshot.rosterProblems?.some(problem => !previous || previous.roster.sessions.some(session => session.home.sessionId === problem.session))) invalid();
@@ -294,7 +309,7 @@ async function collect(site:Site, external:Artifact, from:ActionLocation, at:Act
       ...(terminal.placement ? {placement:terminal.placement} : {})});
     if (old && !isDeepStrictEqual(old,session)) invalid();
     sessions.push(session);
-    const turn = turnReading(session,presence.turn,Date.now());
+    const turn = liveTurn(session,row,Date.now(),legacyTree);
     turns.push(turn);
     if (turn.state === "busy") busy.push({session:presence.sessionId,kind:"turn",ageMs:turn.ageMs!});
     evidence.push({session:presence.sessionId,leaf:saved.leaf,bytes:saved.bytes,sha256:saved.sha256,terminalPid:terminal.pid,terminalBirth:terminal.birth,executable:owner.executable});
@@ -352,14 +367,14 @@ async function strictWriters(observe:WriterObservation) {
   if (!/^[0-9a-f]{64}$/.test(snapshot.coverage) || snapshot.unknownWriters?.length || snapshot.rosterProblems?.length) invalid();
   return snapshot;
 }
-export async function captureLedgerRoster(site:Site,external:Artifact,at:ActionLocation,id:string|null,observe:WriterObservation):Promise<CapturedRoster> {
+export async function captureLedgerRoster(site:Site,external:Artifact,at:ActionLocation,id:string|null,observe:WriterObservation,legacyTree?:VerifiedLegacyTree):Promise<CapturedRoster> {
   if (site.role==='hub' ? !id : id!==null) invalid();
-  return collect(site,external,at,at,'migration',undefined,await strictWriters(observe),id);
+  return collect(site,external,at,at,'migration',undefined,await strictWriters(observe),id,legacyTree);
 }
 /** During recovery, the old stage census cannot represent adopted successors.
  * Record the fresh strict scan, including receipt-backed absences and live turns. */
 export function recoveryCensus(site:Site,at:ActionLocation,rows:readonly Session[],pending:ReadonlySet<string>,
-    snapshot:import('./deploy-ledger-writers').StrictSnapshot):CensusResult {
+    snapshot:import('./deploy-ledger-writers').StrictSnapshot,legacyTree?:VerifiedLegacyTree):CensusResult {
   const observedAt=Date.now(),homes:Home[]=[],turns:TurnObservation[]=[];
   if(snapshot.unknown || snapshot.unknownWriters?.length || snapshot.rosterProblems?.length || !/^[a-f0-9]{64}$/.test(snapshot.coverage))invalid();
   for(const row of rows){
@@ -370,12 +385,13 @@ export function recoveryCensus(site:Site,at:ActionLocation,rows:readonly Session
       homes.push({...row.home,owner:null});turns.push({...turnReading(row,undefined,observedAt),state:'stopped'});
     }else{
       if(live.length!==1 || live[0].presence.pid!==owner.pid || live[0].presence.startIdentity!==owner.birth)invalid();
-      const turn=turnReading(row,live[0].presence.turn,observedAt);
+      const turn=liveTurn(row,live[0],observedAt,legacyTree);
       if(turn.state==='unknown')invalid();
       homes.push(row.home);turns.push(turn);
     }
   }
-  const result={strictness:'migration' as const,valid:true,unknown:0,homes,turns,busy:snapshot.busy};
+  const unknown=turns.filter(turn=>turn.state==='unproven').length;
+  const result={strictness:'migration' as const,valid:unknown===0,unknown,homes,turns,busy:snapshot.busy};
   const writers=writeArtifact(site,at,'recovery-census',{version:1,...result,coverage:snapshot.coverage});
   return {...result,writers};
 }

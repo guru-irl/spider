@@ -17,6 +17,8 @@ function fixture() {
   const sessions = join(agentDir, 'sessions'), sub = join(root, '.spider', 'subagent-sessions');
   const stores = join(root, 'roam', 'stores'), state = join(root, 'herdr', 'jobs');
   const file = join(sessions, 'session.jsonl'), catalog = join(root, 'spider.db'), project = join(root, '.spider/project.db');
+  // The control roots contain launch credentials. Their discovered children are data.
+  for (const name of ['herdr', 'roam']) mkdirSync(join(root, name), { mode: 0o700 });
   for (const dir of [sessions, sub, stores, state]) {
     mkdirSync(dir, { recursive: true }); chmodSync(dir, 0o755);
   }

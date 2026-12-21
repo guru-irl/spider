@@ -1,3 +1,4 @@
+import { userDataFile } from "./user-data-integrity";
 import { isThinkingLevel } from "@spider/db-core/thinking";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
@@ -102,7 +103,7 @@ function transcript(file:string, prior?:Pick<Pin,'leaf'|'bytes'|'sha256'>):Trans
   let header:string|undefined, leaf:string|undefined, size = 0, line = new MetadataLine(), lineStart = 0;
   try {
     const before = fstatSync(fd);
-    if (!before.isFile() || before.nlink !== 1 || process.getuid && before.uid !== process.getuid() || before.size <= 0 || before.size > DEFAULT_LIMITS.sessionBytes) invalid();
+    if (!userDataFile(before) || before.size <= 0 || before.size > DEFAULT_LIMITS.sessionBytes) invalid();
     while (size < before.size) {
       const count = readSync(fd,buffer,0,Math.min(buffer.length,before.size-size),size);
       if (!count) invalid();

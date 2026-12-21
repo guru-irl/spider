@@ -1,3 +1,4 @@
+import { userDataFile } from "./user-data-integrity";
 import {lstatSync,realpathSync,statfsSync} from 'node:fs';
 import {join} from 'node:path';
 import {calculateLegacySpace,type LegacyProbe,type SpaceKind,type SpaceVolume} from './deploy-ledger-bootstrap';
@@ -36,7 +37,7 @@ export function spaceBudget(input:Demand,read:(path:string)=>Reading=volume):Spa
     for(const suffix of path.endsWith('.db')?['','-wal','-shm','-journal']:['']){
       const file=path+suffix,stat=lstatSync(file,{throwIfNoEntry:false});
       if(suffix && !stat)continue;
-      check(stat && stat.isFile() && stat.nlink===1 && stat.uid===process.getuid!() && realpathSync(file)===file && !seen.has(file));
+      check(stat && userDataFile(stat) && realpathSync(file)===file && !seen.has(file));
       seen.add(file);
       bytes+=Math.max(stat.blocks*512,stat.size,stat.blksize);
     }

@@ -601,7 +601,7 @@ async function observePhysicalProcesses(site:Site,saved:readonly Session[],basis
       const unknown = await readFeedWriters(root,uid,{probe:probeLocalProcess,uidOf:localUid,list:base => readFeedWriterRecords(base,uid)},writer => writers.push(writer));
       return {unknown,writers};
     },
-    async pending(root) { const [locks,reservations] = await Promise.all([listPendingIdLocks(join(root,"herdr")),inspectIntentReservations(root)]); return [...locks,...reservations]; },
+    async pending(root) { const [locks,reservations] = await Promise.all([listPendingIdLocks(join(root,"herdr")),inspectIntentReservations(root, "discovery")]); return [...locks,...reservations]; },
     candidates:uid => readRelevantProcesses(uid,{probe:probeLocalProcess,uidOf:localUid,async table(owner) {
       const {stdout} = await execute("/bin/ps",["-ww","-U",String(owner),"-o","pid=,comm=,args="],{encoding:"utf8",timeout:5000,maxBuffer:8*1024*1024,env:{PATH:"/usr/bin:/bin",LC_ALL:"C"}});
       return stdout;

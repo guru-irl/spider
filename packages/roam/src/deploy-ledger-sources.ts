@@ -1,3 +1,4 @@
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import { matchApprovedRoots, recheckApprovedRoots, type RootObservation } from "./deploy-site-producers";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -53,11 +54,11 @@ const inside = (root:string,path:string) => {const r = relative(root,path); retu
 function path(value:unknown):string {return absolute(value) ? value : fail();}
 function directory(value:string):void {
   const s = lstatSync(value);
-  if (!s.isDirectory() || s.isSymbolicLink() || realpathSync(value) !== value || process.getuid && s.uid !== process.getuid()) fail();
+  if (!userDataDirectory(s) || realpathSync(value) !== value) fail();
 }
 function regular(value:string):void {
   const s = lstatSync(value);
-  if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1 || realpathSync(value) !== value || process.getuid && s.uid !== process.getuid()) fail();
+  if (!userDataFile(s) || realpathSync(value) !== value) fail();
 }
 function withSnapshot<T>(file:string, scratchSafe:boolean, fn:(db:Database.Database)=>T):T {
   const names = readdirSync(dirname(file)), name = basename(file);
@@ -138,7 +139,7 @@ const same = (a,b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
   a.uid === b.uid && a.nlink === 1n && b.nlink === 1n && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 for (const file of files) {
   const first = fs.lstatSync(file,{bigint:true});
-  if (!first.isFile() || first.nlink !== 1n || (process.getuid && first.uid !== BigInt(process.getuid())) || fs.realpathSync(file) !== file) process.exit(2);
+  if (!first.isFile() || first.nlink !== 1n || (first.mode & 0o7022n) || (process.getuid && first.uid !== BigInt(process.getuid())) || fs.realpathSync(file) !== file) process.exit(2);
   const fd = fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
   try {
     const before = fs.fstatSync(fd,{bigint:true});
@@ -233,8 +234,7 @@ export function verifyRetiredInventoryFiles(retired:RetiredInventory|undefined,c
       if (!absolute(entry.path) || !covered(entry.path)) fail();
       const before=lstatSync(entry.path,{bigint:true,throwIfNoEntry:false});
       if (entry.kind==='absent-registration') {if (before) fail();continue;}
-      if (!before || !before.isFile() || before.nlink!==1n || String(before.dev)!==entry.dev || String(before.ino)!==entry.ino ||
-          process.getuid && before.uid!==BigInt(process.getuid()) || realpathSync(entry.path)!==entry.path) fail();
+      if (!before || !userDataFile(before) || String(before.dev)!==entry.dev || String(before.ino)!==entry.ino || realpathSync(entry.path)!==entry.path) fail();
       const bytes=databaseBytes(entry.path,CATALOG_BYTES),after=lstatSync(entry.path,{bigint:true});
       if (hash(bytes)!==entry.sha256 || before.dev!==after.dev || before.ino!==after.ino || before.mode!==after.mode ||
           before.uid!==after.uid || before.nlink!==after.nlink || before.size!==after.size || before.mtimeNs!==after.mtimeNs || before.ctimeNs!==after.ctimeNs) fail();
@@ -338,7 +338,7 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
     for (const file of [...candidates].sort(order)) {
       const st=lstatSync(file,{throwIfNoEntry:false});
       if (!st) {absent.push(file);continue;}
-      if (!st.isFile() || st.isSymbolicLink() || st.nlink!==1 || process.getuid && st.uid!==process.getuid() || realpathSync(file)!==file) fail();
+      if (!userDataFile(st) || realpathSync(file)!==file) fail();
       stores.push(file);
     }
     return {version:1,machine:site.machine,root:site.root,stores,absent};

@@ -1,5 +1,8 @@
 import type { PreStopScope } from "./deploy-stop-types";
 export type { PreStopAuthority, PreStopScope } from "./deploy-stop-types";
+import { findBoundLaunch, readCompletedLaunch } from './deploy-admission';
+import { recoveryGrant } from './deploy-recovery-grants';
+import {ownerFiles,stoppingOwner} from './deploy-writer-state';
 import {createHash} from 'node:crypto';
 import type {RetainedSite} from './deploy-site-record';
 import type {SnapshotRef} from './deploy-snapshot-map';
@@ -14,15 +17,47 @@ import {sessionDigest} from './deploy-session-digest';
 
 const writerDigest=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
 
+/** Only a bound successor of this stop can introduce another PID file. */
+function successorFiles(record: RetainedSite, row: Session): string[] {
+  const { site, state, approved, run } = record, session = row.home.sessionId;
+  const history = state.targets.find(t => t.target === site.machine)?.history;
+  if (!history?.some(e => e.intent.step === 'stop' && e.intent.session === session && e.result?.kind === 'success')) return [];
+  const restarts = history.filter(e => e.intent.step === 'restart' && e.intent.session === session &&
+    (!e.result || e.result.kind === 'observe' || e.result.kind === 'success'));
+  const restore = state.roots.find(r => r.intent.step === 'restore' && r.intent.target === site.machine);
+  const action = restore ? recoveryGrant(record, restore, 'restart', session).request.action :
+    restarts.length === 1 ? restarts[0].intent.action : null;
+  if (!action) return [];
+  const generation = approved.generations[site.machine];
+  const bound = findBoundLaunch(site.root, run, generation, session) ?? readCompletedLaunch(site.root, run, generation, session, action);
+  if (!bound || bound.permit.action !== action) return [];
+  return ownerFiles(site, { ...row, home: { ...row.home, owner: { pid: bound.pid, birth: bound.birth } } });
+}
+
 export async function preStopScope(record:RetainedSite):Promise<PreStopScope>{
   const {site,sessions,approved,discovery}=record;
   const snapshot=approved.snapshots?.[site.machine],rosterSha256=sessionDigest(sessions);
   if(!snapshot || snapshot.from.run!==approved.run || rosterSha256!==record.snapshot.rosterSha256) throw Error('trial-snapshot-unbound');
-  const reobserve=()=>{checkDiscoveryScope(discovery);return formerWritersIndependent(site,discovery.roots);};
+  const {formerWritersSha256,ownerFiles:captured=[]}=record.snapshot.writers;
+  const stopped=sessions.filter(row=>stoppingOwner(record.state,site.machine,row.home.sessionId));
+  const releasing=new Set(stopped.flatMap(row=>ownerFiles(site,row)));
+  const prior=captured.filter(path=>releasing.has(path));
+  async function reobserve(){
+    checkDiscoveryScope(discovery);
+    const current=await formerWritersIndependent(site,discovery.roots);
+    // Reconstruct the approved set only to check its digest. Watch the
+    // actual files, including any surviving claims, in both live samples.
+    const state=new Set([...current.state,...prior]);
+    if(writerDigest({...current,state:[...state].sort()})!==formerWritersSha256){
+      for(const row of stopped)for(const path of successorFiles(record,row))if(!releasing.has(path))state.delete(path);
+      if(writerDigest({...current,state:[...state].sort()})!==formerWritersSha256)throw Error('trial-former-writers-unbound');
+    }
+    if(current.machine!==site.machine)throw Error('trial-former-writers-unbound');
+    return current;
+  }
   const former=await reobserve();
   await record.current();
-  if(former.machine!==site.machine || writerDigest(former)!==record.snapshot.writers.formerWritersSha256) throw Error('trial-former-writers-unbound');
-  return {reobserve,authority:{snapshot,rosterSha256,formerWritersSha256:writerDigest(former)},former,
+  return {reobserve,authority:{snapshot,rosterSha256,formerWritersSha256},former,
     roots:discovery.roots,transcriptRoots:discovery.transcriptRoots,sessions};
 }
 

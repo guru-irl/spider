@@ -13,8 +13,9 @@ function check(ok:unknown):asserts ok {if(!ok)throw Error('published-writer-unve
 /** captureWriters classifies the physical tree. Only the bound launches,
  * the ready service and the verified release broker can change identity. */
 export function publishedWriterPins(prior:WriterSnapshot,live:WriterSnapshot,owners:readonly Owner[],service:Owner,
-    marker:unknown,brokerSha256:string):WriterSnapshot['pins']{
-  check(prior.formerWritersSha256===live.formerWritersSha256 && new Set(live.pins.map(p=>p.pid)).size===live.pins.length &&
+    marker:unknown,brokerSha256:string,scope:{former:PreStopScope['former'];authority:Pick<PreStopScope['authority'],'formerWritersSha256'>}):WriterSnapshot['pins']{
+  check(prior.formerWritersSha256===scope.authority.formerWritersSha256 && live.formerWritersSha256===sha(canonicalJson(scope.former)) &&
+    new Set(live.pins.map(p=>p.pid)).size===live.pins.length &&
     live.pins.filter(p=>p.role==='owner').length===owners.length && live.pins.filter(p=>p.role==='service').length===1 &&
     live.pins.filter(p=>p.role==='broker').length<=1 && new Set(owners.map(p=>p.pid)).size===owners.length);
   const matches=(a:Owner,b:Owner)=>a.pid===b.pid && a.birth===b.birth;
@@ -37,6 +38,7 @@ export function publishedWriterPins(prior:WriterSnapshot,live:WriterSnapshot,own
 export async function publishedWriters(record:RetainedSite,site:Site,basis:PreStopScope,rows:Session[],adopted:Session[],job:Job,
     packageDir:string,brokerSha256:string,preparing?:{session:string;action:string}):Promise<StrictSnapshot>{
   const {state,snapshot}=record,owners=adopted.map(s=>{check(s.home.owner);return s.home.owner;});
+  const fresh={...basis,former:await basis.reobserve()};
   const enrollment=journalWriterEnrollment(record.discovery.roots,async(head,target)=>{
     const frame=await record.writers(head,target);
     check(job.active && job.pid && job.birth);
@@ -47,12 +49,12 @@ export async function publishedWriters(record:RetainedSite,site:Site,basis:PreSt
       check(sha(installedBytes(join(packageDir,'dist/intercom/broker.mjs')))===brokerSha256);
       marker=strictFleetJson(privateBytes(join(site.agentDir,'intercom/broker-build.json'),4096));
     }
-    const pins=publishedWriterPins(snapshot.writers,current,owners,job,marker,brokerSha256);
+    const pins=publishedWriterPins(snapshot.writers,current,owners,job,marker,brokerSha256,fresh);
     return {...frame,pins};
   },'apply');
   const io=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:rows.flatMap(s=>s.kind==='resident'?
-    [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
-  const result=await observeLedgerWriters(site,rows,basis,io,{preparing});
+    [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,fresh);
+  const result=await observeLedgerWriters(site,rows,fresh,io,{preparing});
   check(!result.unknown && result.rows.length===adopted.length);
   return result;
 }

@@ -1070,6 +1070,7 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     expect(job.steps.indexOf(pin)).toBeLessThan(job.steps.indexOf(test));
     expect(pin.run).toContain('mktemp -d');
     expect(pin.run).toContain('trustedDirectory');
+    expect(pin.run).toContain('npm-cli.js');
     expect(pin.run).toContain('GITHUB_PATH');
   });
 

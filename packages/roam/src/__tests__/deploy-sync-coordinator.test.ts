@@ -5,6 +5,7 @@ import {dirname,join} from 'node:path';
 import {expect,onTestFinished,test} from 'vitest';
 import {applyCensus} from '../deploy-hub-bindings';
 import {journalParts,planIndex,readPreparationOutput} from '../deploy-preparation-plan';
+import {hubPreparation} from '../deploy-hub-preparation';
 import {physicalDelivery} from '../deploy-hub-delivery';
 import {claimSync} from '../deploy-sync-process';
 import {digest,encode,slot,type HubChannel} from '../deploy-hub-channel';
@@ -137,8 +138,8 @@ test('the locked first apply decision requires all eight current core and keep o
 });
 
 
-test('the planner resolves original parts to the unique hub transfers from the same preparation',()=>{
-  const {state,parent}=fixture(),{machines,hub}=state.spec;
+test('the planner resolves original parts to the unique hub transfers from the same preparation',async()=>{
+  const {state,parent,driver,channel,site}=fixture(),{machines,hub}=state.spec;
   const pairs=machines.map((m,i)=>{
     const artifact={name:'part-first.json',sha256:digest(encode(m)),bytes:1};
     const original={machine:m,ref:{from:{run:state.spec.run,action:digest(encode([m,i])),slot:'act'},artifact}};
@@ -150,6 +151,12 @@ test('the planner resolves original parts to the unique hub transfers from the s
   Object.assign(state,{children,transfers});
   expect(journalParts(state)).toEqual(pairs);
   expect(planIndex(pairs)).not.toBe(planIndex([...pairs].reverse()));
+  const scope={cohort:machines.map(id=>({id,core:id})),limits:Object.fromEntries(machines.map(id=>[id,{planBytes:12,partBytes:20}]))} as unknown as import('../deploy-cut-approval').ScopeDocument;
+  state.spec.cut.scope=digest(encode(scope));
+  const input=hubPreparation(site,channel,scope,async()=>state).inputDocument;
+  const refs=pairs.flatMap(p=>[p.original,p.local]);
+  expect(await input(driver,hub,'db:plan',0,refs)).toEqual({version:1,verb:'db:plan',partsSha256:planIndex(pairs),limit:12});
+  await expect(input(driver,hub,'db:plan',0,[...refs].reverse())).rejects.toThrow();
   transfers[0].parent=digest(encode('other'));
   expect(()=>journalParts(state)).toThrow();
   transfers[0].parent=parent;transfers.push(transfers[0]);

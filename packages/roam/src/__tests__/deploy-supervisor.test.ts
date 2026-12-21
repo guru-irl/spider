@@ -1,7 +1,7 @@
 import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
 import { createServer } from 'node:net';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync, readFileSync as fsRead } from 'node:fs';
+import { chmodSync, statSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync, readFileSync as fsRead } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
@@ -119,6 +119,11 @@ it('holds if the stopped transcript leaf changes, even when its model remains th
     kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd,file,...selection};
   const pin = {session:id,leaf:'c',bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
   expect(() => verifyRestartPin(session,pin,selection)).not.toThrow();
+  chmodSync(file,0o664);
+  expect(() => verifyRestartPin(session,pin,selection)).toThrow('restart-drift');
+  chmodSync(file,0o644);
+  expect(() => verifyRestartPin(session,pin,selection)).not.toThrow();
+  expect(statSync(file).mode & 0o7777).toBe(0o644);
   replaceFixtureFile(file,Buffer.concat([bytes,Buffer.from(JSON.stringify({type:'message',id:'d',parentId:'c',message:{role:'user',content:'more',timestamp:2},timestamp:'2026-01-01T00:00:04.000Z'})+'\n')]));
   expect(() => verifyRestartPin(session,pin,selection)).toThrow();
 });

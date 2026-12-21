@@ -1,3 +1,4 @@
+import { withStartedWorker } from '../deploy-started-worker';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
@@ -395,4 +396,42 @@ it('rejects an owner holding a previously unseen store outside the enrolled root
   const f = fixture(); f.owner(10);
   f.handles.set(10, [{ path: '/retired/project.db-wal', dev: 7n, ino: 50n, deleted: false }]);
   expect((await f.scan()).unknown).toBeGreaterThan(0);
+});
+
+it('checks fresh same-user processes against protected files, ancestry and executable identity',async()=>{
+  const f=fixture(),former=await f.io.former!();
+  f.evidence.pins=[];f.evidence.files=f.evidence.files.filter(x=>x.path!=='/synthetic/config');
+  const run='00000000-0000-4000-8000-000000000020';
+  const basis={former,roots:[f.site.root],transcriptRoots:[],sessions:[],reobserve:f.io.former!,authority:{
+    rosterSha256:digest,formerWritersSha256:digest,snapshot:{artifact:{name:'snapshot.json',bytes:1,sha256:digest},from:{run,action:'snapshot' as const,slot:'act'}}}};
+  let command='editor',path='/bin/editor',held=false;
+  f.io.holders=async()=>new Map(held?[[db,[2]]]:[]);
+  f.io.table=async()=>`2 1 2 501 ${command}`;
+  f.io.argv=async()=>[command];
+  f.io.probe=async()=>({uid:501,boot:f.snap.boot,birth:'p2',executable:digest,path});
+  const scan=async()=>(await observeLedgerWriters(f.site,[],basis,f.io)).unknown;
+  expect(await scan()).toBe(0);
+  f.handles.set(2,[{dev:1n,ino:2n,path:db,deleted:false}]);
+  expect(await scan()).toBe(1);
+  f.handles.clear();held=true;expect(await scan()).toBe(1);
+  held=false;command='pi';expect(await scan()).toBe(1);
+  command='editor';path='/bin/spider';expect(await scan()).toBe(1);
+  path='/bin/editor';command='node /pkg/dist/roam/cli.mjs roam deploy-job';expect(await scan()).toBe(1);
+  const dir=mkdtempSync(join(tmpdir(),'worker-'));
+  onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  f.site.runDir=dir;
+  const slot='act',action=digest,pid=process.pid,birth='worker-birth';
+  const q={run,action,slot,verb:'refresh' as const,inputsSha256:digest} as const;
+  const file=(name:string)=>artifactPath(f.site,run,action,slot,name);
+  mkdirSync(join(dir,run,action,slot),{recursive:true,mode:0o700});
+  writeFileSync(file('request.json'),canonicalJson(q),{mode:0o600});
+  f.io.table=async()=>`${pid} 1 ${pid} 501 ${command}`;
+  f.io.probe=async()=>({uid:501,boot:f.snap.boot,birth,executable:digest,path:'/bin/node'});
+  const worker=()=>withStartedWorker(q,slot,scan);
+  expect(await worker()).toBe(1);
+  writeFileSync(file('started.json'),canonicalJson({pid,birth}),{mode:0o600});
+  expect(await scan()).toBe(1);
+  expect(await worker()).toBe(0);
+  writeFileSync(file('started.json'),canonicalJson({pid,birth:'reused'}));
+  expect(await worker()).toBe(1);
 });

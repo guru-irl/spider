@@ -1,3 +1,4 @@
+import {withStartedWorker} from './deploy-started-worker';
 import { inertNotice } from "./deploy-legacy-shim";
 import { withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { privateDirectory } from './fleet-observe';
@@ -156,7 +157,7 @@ export async function runDeployJob(site:Site,args:readonly string[],stdin:Buffer
       if (plan.release.kind!=="published") selected=restoreBeforePublication;
       else if (q.step==="restart") selected=restoreRestartProvider;
     }
-    const work=()=>execute(site,q,selected,verdict);
+    const work=()=>withStartedWorker(q,slot,()=>execute(site,q,selected,verdict));
     const result = restore ? await withRestoreInputs({...restore,verdict},work) : await work();
     receipt = receiptBound(site,q,boot,writer.success(site,q,result,boot),"success");
     if (canonicalJson(receipt.artifacts) !== canonicalJson(result.artifacts)) throw Error("receipt-conflict");
@@ -371,7 +372,7 @@ async function runControlJob(site:Site,args:readonly string[],stdin:Buffer,io:IO
         return {revoked:true};
       }
       const handler=source.handlers[q.verb] as (site:Site,q:TrialRequest,input:TrialInputs[TrialVerb])=>Promise<TrialOutputs[TrialVerb]>;
-      const result=await handler(site,q,input);
+      const result=await withStartedWorker(q,q.slot,()=>handler(site,q,input));
       requireTrialHead(dir,input.head);
       return result;
     });

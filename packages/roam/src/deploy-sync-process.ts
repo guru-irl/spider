@@ -1,3 +1,4 @@
+import type {SyncRow,SyncStatus} from './deploy-ledger-delivery';
 import type {MigrationState,Pin} from './fleet-migration';
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
@@ -25,6 +26,7 @@ const reader = `
   const helper = loadV14Helper(grant.options);
   let result;
   if (task.kind==='streams') result=helper.readV14Streams(task.copies);
+  else if (task.kind==='statuses') result=helper.readV14Statuses(task.copies,task.windows);
   else if (task.kind==='handler') result=helper.checkV14Handler(task.journal);
   else {
     const {root,catalog,journal,configSha256}=task.evidence;
@@ -41,7 +43,7 @@ const reader = `
 `;
 
 export type CohortEvidence={root:string;catalog:string;journal:string;configSha256:string};
-type Task={kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
+type Task={kind:'statuses';copies:readonly string[];windows:readonly SyncRow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
   {kind:'cohort';evidence:CohortEvidence}|{kind:'sync';evidence:CohortEvidence;output:string};
 function invoke(grant:SyncGrant,task:Task):unknown {
   const {nodePath,nodeSha256}=grant.options;
@@ -54,6 +56,13 @@ function invoke(grant:SyncGrant,task:Task):unknown {
   return strictFleetJson(result.stdout);
 }
 
+export function readPinnedStatuses(grant:SyncGrant,copies:readonly string[],windows:readonly SyncRow[]):SyncStatus[]{
+  const rows=invoke(grant,{kind:'statuses',copies,windows});
+  if(!Array.isArray(rows) || rows.length!==windows.length || rows.some((row,i)=>row?.machine!==windows[i].machine ||
+      row.connected!==true || !Number.isSafeInteger(row.observedAt) || !Number.isSafeInteger(row.lastSyncAt) ||
+      !Number.isSafeInteger(row.backlog) || row.backlog<0))throw Error('delivery-status-invalid');
+  return rows;
+}
 export function readPinnedStreams(grant:SyncGrant,copies:readonly string[]):unknown {
   return invoke(grant,{kind:'streams',copies});
 }

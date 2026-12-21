@@ -29,6 +29,9 @@ function stamp(file:string) {
 
 /** Called in the neutral helper, on a private copy of a settled database. */
 export function readV14Stream(file:string,machine:string):Record<string,unknown>|null {
+  return readCopy(file,machine);
+}
+function readCopy(file:string,machine:string,observations?:Map<string,unknown>) {
   const before=stamp(file), uri=pathToFileURL(file);
   uri.searchParams.set("immutable","1");
   const db=new DatabaseSync(uri.href,{readOnly:true});
@@ -44,12 +47,68 @@ export function readV14Stream(file:string,machine:string):Record<string,unknown>
     if (key===null) return null;
     const changes=db.prepare("SELECT * FROM roam_changes ORDER BY seq LIMIT 1000001").all();
     const receipts=db.prepare("SELECT * FROM roam_receipts ORDER BY peer_machine,peer_stream,after_seq,batch_id LIMIT 1000001").all();
-    const cursors=db.prepare("SELECT peer_machine AS sender,peer_stream AS stream,last_seq AS through FROM roam_cursors ORDER BY peer_machine,peer_stream LIMIT 20001").all();
-    if (changes.length>1000000 || receipts.length>1000000 || cursors.length>20000) throw Error("delivery-limit");
+    const rows=db.prepare("SELECT peer_machine AS sender,peer_stream AS stream,last_seq AS through FROM roam_cursors ORDER BY peer_machine,peer_stream LIMIT 20001").all();
+    if (changes.length>1000000 || receipts.length>1000000 || rows.length>20000) throw Error("delivery-limit");
+    // v14 stores private state under the empty sender. Never send these rows
+    // to the hub as delivery cursors or include them in the history digest.
+    const cursors=rows.filter(row=>{
+      if(row.sender!=='')return true;
+      const match=typeof row.stream==='string' && /^spider-local:([^:]+):(.+)$/s.exec(row.stream);
+      if(!match || row.through!==0)throw Error('delivery-local-invalid');
+      const pair:unknown=JSON.parse(match[2]);
+      if(!Array.isArray(pair) || pair.length!==2 || typeof pair[0]!=='string')throw Error('delivery-local-invalid');
+      if(observations && key==='global' && match[1]==='sync-peer'){
+        if(observations.has(pair[0]))throw Error('delivery-local-invalid');
+        observations.set(pair[0],pair[1]?.observation);
+      }
+      return false;
+    });
     const store={key,stream,head:changes.at(-1)?.seq ?? 0,changes,receipts,cursors};
     return {...store,digests:streamDigests(machine,store)};
   } finally {
     db.close();
     if (stamp(file)!==before) throw Error("delivery-copy-changed");
   }
+}
+
+
+type Window={machine:string;startedAt:number;finishedAt:number;code:number};
+type Position={storeKey:string;stream:string;through:number};
+type Cached={machineId:string;connected:boolean;observedAt:number;lastSyncAt:number;failure?:unknown;cursors:Position[]};
+const uuid=(value:unknown):value is string=>typeof value==='string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+function check(ok:unknown):asserts ok {if(!ok)throw Error('delivery-status-invalid');}
+
+/** Read the v14 peer cache and compute backlog against committed heads. The
+ * cached time is the start of a round; the status time is this separate read. */
+export function readV14Statuses(files:readonly string[],machine:string,windows:readonly Window[]):{
+  machine:string;connected:boolean;lastSyncAt:number;observedAt:number;backlog:number;
+}[]{
+  const cache=new Map<string,unknown>(),heads=new Map<string,{stream:string;head:number}>();
+  for(const file of files){
+    const row=readCopy(file,machine,cache);
+    if(!row)continue;
+    check(typeof row.key==='string' && !heads.has(row.key) && uuid(row.stream) && typeof row.head==='number' && Number.isSafeInteger(row.head) && row.head>=0);
+    heads.set(row.key,{stream:row.stream,head:row.head});
+  }
+  const observedAt=Date.now();
+  check(heads.has('global') && windows.length && new Set(windows.map(w=>w.machine)).size===windows.length);
+  return windows.map(w=>{
+    const row=cache.get(w.machine) as Cached;
+    check(uuid(w.machine) && w.machine!==machine && w.code===0 && Number.isSafeInteger(w.startedAt) && Number.isSafeInteger(w.finishedAt) &&
+      w.startedAt>=0 && w.finishedAt<=observedAt && row && row.machineId===w.machine && row.connected===true && row.failure==null &&
+      Number.isSafeInteger(row.observedAt) && Number.isSafeInteger(row.lastSyncAt) && row.observedAt>=w.startedAt &&
+      row.observedAt<=row.lastSyncAt && row.lastSyncAt<=w.finishedAt && Array.isArray(row.cursors));
+    const positions=new Map<string,number>();
+    for(const c of row.cursors){
+      check(c && typeof c.storeKey==='string' && /^(global|repo:.+|worktree:.+:.+)$/s.test(c.storeKey) && uuid(c.stream) &&
+        Number.isSafeInteger(c.through) && c.through>=0);
+      const id=JSON.stringify([c.storeKey,c.stream]);check(!positions.has(id));positions.set(id,c.through);
+    }
+    let backlog=0;
+    for(const [key,{stream,head}] of heads){
+      const through=positions.get(JSON.stringify([key,stream]));
+      check(through!==undefined && through<=head);backlog+=head-through;check(Number.isSafeInteger(backlog));
+    }
+    return {machine:w.machine,connected:row.connected,lastSyncAt:row.lastSyncAt,observedAt,backlog};
+  });
 }

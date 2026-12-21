@@ -210,9 +210,8 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const permit={machine,ref:put(from.action,'ledger-permit.json',{kind:'permit',pauseLoaderExclusion,strictness:'migration',fence,first,second:{...first,at:first.at+2000},journal,shim:{from:origin,artifact:saved},binding})};
   for(const row of log.journal){const e=row.event;if((e.kind==='permit'||e.kind==='proof' && e.role==='permit') && e.pin.machine===machine)e.pin=permit;}
   const helper=join(stageDir,helperFile);write(helper,Buffer.from('helper'));
-  const delivery={machine,ref:save('delivery.json',{})};
   const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:site.role==='hub'?'darwin':'linux',units:[{id:site.role==='hub'?hubServiceLabel(root,'v0'):'spider-roam-supervisor-v0.service',unitFileState:'disabled',active:false}]},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},
-    installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
+    installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},health:[]};
   Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',node:local.nodePath,nodeSha256:d},shim:{...shim,mode:'active'}});
   fake.snapshot={...structuredClone(documents),native:writeNativeFixture(root,nativeClosureRelPaths(local.platform,local.arch)),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:priorJobs} as unknown as SnapshotFacts;
   if(phase==='partial'){
@@ -278,7 +277,6 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
     if(phase==='settle') {prepare(machine,'db:settle');log.journal.pop();log.revision--;}
     else {
       if(phase==='failed'||phase==='early'||phase==='paused-owner'||phase==='stopped'){
-        delete documents.delivery;
         if(phase==='failed'){
           prepare(machine,'db:settle');
           const row=log.journal.at(-1)!;
@@ -291,13 +289,19 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
         for(const m of all)prepare(m,'db:settle',1);
         for(const m of all)prepare(m,'catalog:retire');
       for(const verb of ['db:inventory','db:backup-a'] as const)for(const m of all)scenario.child(parent,m,verb);
-      scenario.child(parent,hub,'pin:backup-a');scenario.child(parent,hub,'db:sync');
+      scenario.child(parent,hub,'pin:backup-a');const syncAction=scenario.child(parent,hub,'db:sync');
       if(phase==='sync-failed'){
-        delete documents.delivery;
         const row=log.journal.at(-1)!;if(row.event.kind!=='result')throw Error('missing sync');
         row.event={kind:'result',action:row.event.action,outcome:'failed',pin:null,observation:null};
       }else{
       for(const sample of [0,1])for(const m of all)scenario.child(parent,m,'db:streams',sample);
+      const sync=replay().children.find(c=>c.action===syncAction)!.result!.pin!;
+      const source={machine:hub,ref:put(syncAction,'delivery.json',{sync},`observe-${'9'.repeat(32)}`)};
+      scenario.add({kind:'observation',parent,source:sync,pin:source});
+      if(machine!==hub){
+        const pin={machine,ref:put(hash('transfer'),'delivery.json',{sync},'in')};
+        scenario.add({kind:'transfer',parent,source,pin});
+      }
       for(const m of all)scenario.child(parent,m,'db:inventory',1);
       for(const m of all)scenario.child(parent,m,'db:backup-b');
       scenario.child(parent,hub,'pin:backup-b');for(const m of all)scenario.child(parent,m,'db:collect');
@@ -320,10 +324,12 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   }
   const approved={spec,documents};write(join(retained,'approved.json'),approved);
   const doc=writerDocument({machine,specSha256:hash(spec),revision:log.revision,snapshot:authority.snapshot,rosterSha256:authority.rosterSha256,writers:fake.snapshot.writers});
-  const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':doc}};
+  const sync=replay().children.find(child=>child.verb==='db:sync');
+  const evidence={machine,logSha256:hash(log),sync:sync?.result?.outcome==='success'?{action:sync.action,closure:d}:null};
+  const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':doc,'journal-evidence':evidence}};
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
   const bindings={apply:()=>new Map(),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{resources:die},
-    launch:{restart:{},syncRevoked:async()=>true,health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
+    launch:{restart:{},health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
     preparation:()=>({preparation:{readInputs,planIO:{},readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
   const q=(verb:TrialRequest['verb']):TrialRequest=>({run,action:d,slot:'act',verb,inputsSha256:d});
   const handlers=boundJobSource(site,run,bindings).handlers;
@@ -518,9 +524,8 @@ it('requires the first backup and the hub delivery producer before backup B',asy
   const c=state.children.find(row=>row.target===machine && row.verb==='db:backup-b')!;
   const prior=state.children.find(row=>row.target===machine && row.verb==='db:backup-a')!.result!.pin!;
   const sync=state.children.find(row=>row.parent===c.parent && row.verb==='db:sync')!;
-  const source={machine:hub,ref:{from:{run,action:sync.action,slot:`observe-${'9'.repeat(32)}`},artifact:{name:'delivery.json',sha256:d,bytes:1}}};
-  const pin={machine,ref:{...source.ref,from:{run,action:hash('transfer'),slot:'in'}}};
-  const bound={...state,producers:[...state.producers,source,pin],transfers:[{kind:'transfer' as const,parent:c.parent,source,pin}]};
+  const {source,pin}=state.transfers.find(t=>t.parent===c.parent && t.source.ref.artifact.name==='delivery.json')!;
+  const bound=state;
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,pin.ref,prior.ref)).not.toThrow();
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,pin.ref,{...prior.ref,from:source.ref.from})).toThrow('trial-backup-origin');
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,source.ref,prior.ref)).toThrow('trial-delivery-origin');

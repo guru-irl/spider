@@ -1,3 +1,4 @@
+import * as coordinator from '../deploy-hub-delivery';
 import {spawnSync} from 'node:child_process';
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -170,4 +171,22 @@ test('independent preparation readback rejects a substituted output or receipt n
   expect(()=>readPreparationOutput(f.site,f.state,{...child,nonce:f.state.spec.run},'sync.json')).toThrow();
   f.put(f.act('sync.json'),encode([]));
   expect(()=>readPreparationOutput(f.site,f.state,child,'sync.json')).toThrow();
+});
+
+test('restore reopens the revoked sync on the hub, including the original closed claim and drain',async()=>{
+  const f=fixture(),ports=f.open(),d=f.driver;
+  const state=()=>({...f.state,events:[{kind:'revoke-permits' as const,revision:32,at:20}],roots:f.state.roots.map(r=>({...r,result:{}}))} as unknown as MigrationState);
+  const check=()=>coordinator.requireSyncRevoked(f.site,state());
+  expect(check).not.toThrow();
+  const complete=f.start();
+  expect(check).toThrow();
+  complete();
+  expect(check).toThrow();
+  await ports.close(d);
+  expect(check).not.toThrow();
+  f.put(f.act('sync-result.json'),encode([]));
+  expect(check).toThrow('sync-drain');
+  f.put(f.act('sync-result.json'),Buffer.from(JSON.stringify(f.rows)));
+  f.put(f.act('sync-closed.json'),encode({}));
+  expect(check).toThrow('sync-closure');
 });

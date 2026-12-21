@@ -1,3 +1,4 @@
+import {inspectMacSwitch,checkMacSwitch} from '../deploy-mac-driver';
 import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -31,8 +32,8 @@ async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: stri
   const site: Site = { ...fake.site, role: "hub", root, agentDir: join(root, "agent"), runDir: join(root, "roam/deploy/runs") };
   if(legacy){vi.stubEnv('HOME',root);onTestFinished(()=>{vi.unstubAllEnvs();});}
   const parent = legacy?join(root,'.local/share'):join(root, "package"), current = join(parent, "spider"), previous = join(parent, `.spider-prev-${oldSha}`),
-    sibling = join(parent, `.spider-${newSha}`), managerDirectory = join(root, "manager"), cliLink = join(root, "bin/spider");
-  for (const dir of [join(current, "dist/roam"), managerDirectory, join(root, "bin"), join(site.agentDir, "extensions"), join(root, "roam/deploy")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    sibling = join(parent, `.spider-${newSha}`), managerDirectory = join(root, legacy?'Library/LaunchAgents':'manager'), cliLink = join(root, legacy?'.local/bin/spider':'bin/spider');
+  for (const dir of [join(current, "dist/roam"), managerDirectory, join(root, legacy?".local/bin":"bin"), join(site.agentDir, "extensions"), join(root, "roam/deploy")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const oldPackage = Buffer.from("old package"), oldCli = Buffer.from("old cli");
   writeFileSync(join(current, "package.json"), oldPackage, { mode: 0o600 }); writeFileSync(join(current, "dist/roam/cli.mjs"), oldCli, { mode: 0o600 });
   const oldRecord = approved(oldSha, site.machine), newRecord = approved(newSha, site.machine);
@@ -206,9 +207,10 @@ it('requires a site conversion latch and publishes the migration with the run no
 
 it('publishes a sibling for a legacy Mac and leaves the checkout and machine state in place',async()=>{
   const f=await fixture(99,undefined,undefined,true);
+  const macSwitch=inspectMacSwitch(f.site);
   const m=applyFixture(f.site,f.first,f.inputs,f.newShim);
   f.setInputs(m.inputs);
-  Object.assign(m.migration.record.snapshot,{installed:{packageDir:f.current,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.current}}});
+  Object.assign(m.migration.record.snapshot,{macSwitch,installed:{packageDir:f.current,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.current}}});
   const dirs=['.git','.spider'].map(name=>join(f.current,name));
   for(const dir of dirs){mkdirSync(dir,{mode:0o700});writeFileSync(join(dir,'sentinel'),'unchanged');}
   const before=[f.current,...dirs].map(path=>lstatSync(path).ino);
@@ -223,4 +225,49 @@ it('publishes a sibling for a legacy Mac and leaves the checkout and machine sta
   expect(JSON.parse(readFileSync(f.marker,'utf8')).packageDir).toBe(f.sibling);
   expect(readFileSync(join(f.deps.managerDirectory,`${hubServiceLabel(f.root,'v0')}.plist`),'utf8')).toContain(join(f.sibling,'dist/roam/cli.mjs'));
   expect(readFileSync(m.shim)).toEqual(m.bytes);
+});
+
+
+it.each([
+  ['agent/settings.json','{"packages":["ROOT"]}'],
+  ['agent/extensions/other.ts','import "ROOT/dist/extension.js"'],
+  ['Library/LaunchAgents/com.spider.extra.plist','<string>ROOT/job</string>'],
+  ['herdr/config.json','{"command":"ROOT/bin"}'],
+  ['herdr/resume.sh','exec ROOT/resume'],
+  ['.zshrc','source resume.sh "$HOME/.local/share/spider/dist/herdr/cli.mjs"'],
+  ['.config/herdr-app/mods/test/config.json','{"run":"ROOT/bin"}'],
+  ['.config/herdr-app/layouts/.state/Layout.json','{"run":"ROOT/bin"}'],
+  ['.local/state/herdr-core/default/terminals.json','{"argv":["ROOT/dist/herdr/cli.mjs"]}'],
+  ['.local/bin/other',null],
+] as const)('refuses an unlisted Mac reference in %s before publication',async(name,value)=>{
+  const f=await fixture(99,undefined,undefined,true),expected=inspectMacSwitch(f.site);
+  expect(expected.map(row=>row.kind).sort()).toEqual(['cli','shim','unit']);
+  const file=join(f.root,name);
+  mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
+  if(value===null)symlinkSync('spider',file);
+  else writeFileSync(file,value.replace('ROOT',f.current),{mode:0o600});
+  expect(()=>checkMacSwitch(f.site,expected)).toThrow(name);
+  expect(existsSync(f.sibling)).toBe(false);
+});
+
+it('restores every switched external reference byte for byte on a pre-marker hold',async()=>{
+  const f=await fixture(99,undefined,undefined,true),macSwitch=inspectMacSwitch(f.site);
+  const unit=join(f.deps.managerDirectory,`${hubServiceLabel(f.root,'v0')}.plist`);
+  const before={unit:readFileSync(unit),link:readlinkSync(f.cliLink,{encoding:'buffer'})};
+  const m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  Object.assign(m.migration.record.snapshot,{macSwitch,installed:{packageDir:f.current,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.current}}});
+  f.setInputs(m.inputs);
+  let switched=false;
+  const driver=createMacDriver({...f.deps,migration:m.migration,async step(_q,_i,_hash,work){
+    await work();
+    if(readlinkSync(f.cliLink).startsWith(f.sibling) && readFileSync(unit,'utf8').includes(f.sibling)){
+      switched=true;throw Error('switch hold');
+    }
+  }});
+  await expect(publishMac(f.site,f.first,driver)).rejects.toThrow('switch hold');
+  expect(switched).toBe(true);
+  expect(readFileSync(unit)).toEqual(before.unit);
+  expect(readlinkSync(f.cliLink,{encoding:'buffer'})).toEqual(before.link);
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
+  expect(existsSync(f.marker)).toBe(false);
 });

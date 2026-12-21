@@ -1062,6 +1062,17 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     }
   });
 
+  it('runs full CI shards with a checked private Node executable', () => {
+    const job = workflow('ci').jobs.test!;
+    const pin = step(job, 'Prepare trusted Node for deploy tests');
+    const test = step(job, 'Test shard');
+    expect(pin).toBeDefined();
+    expect(job.steps.indexOf(pin)).toBeLessThan(job.steps.indexOf(test));
+    expect(pin.run).toContain('mktemp -d');
+    expect(pin.run).toContain('trustedDirectory');
+    expect(pin.run).toContain('GITHUB_PATH');
+  });
+
   it('matches the shard matrix to the command and saves JSON timing reports from every shard', () => {
     const job = workflow('ci').jobs.test!;
     const matrix = job.strategy!.matrix;

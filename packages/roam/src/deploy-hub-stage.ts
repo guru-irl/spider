@@ -35,11 +35,11 @@ function stageAuthority(root:string,owner:OwnerDeployment,target:Machine) {
   const machines=retained.scope.cohort.map(m=>m.id),policy=reservePolicy(bytes,retained.cut.policy,machines);
   const at:ExtractionTarget={...from,slot:'in',hub,node:stage.node.path,platformsSha256:approval.platformsSha256,platform,pi:release.pi,
     safetyBytes:policy[target],remote:route && peer?{route,peer}:undefined};
-  return {member,at,dir,policy,window:retained.cut.window,identity:{run,target,core:member.core,cutSha256,approvalSha256:retained.cut.approval,stage,policySha256:retained.cut.policy}};
+  return {member,at,dir,policy,policyDocument:bytes.toString('utf8'),window:retained.cut.window,identity:{run,target,core:member.core,cutSha256,approvalSha256:retained.cut.approval,stage,policySha256:retained.cut.policy}};
 }
 
-export async function stageSite(root:string,owner:OwnerDeployment,target:Machine,mode:'start'|'settle'):Promise<{ref:StageRef;policy:Record<Machine,number>;at:ExtractionTarget;result:Extraction}> {
-  const {member,at,dir,identity,policy,window}=stageAuthority(root,owner,target);
+export async function stageSite(root:string,owner:OwnerDeployment,target:Machine,mode:'start'|'settle'):Promise<{ref:StageRef;policy:Record<Machine,number>;policyDocument:string;at:ExtractionTarget;result:Extraction}> {
+  const {member,at,dir,identity,policy,policyDocument,window}=stageAuthority(root,owner,target);
   const {ctx:{site,stage,verify},route,peer}=member,run=identity.run;
   const intent=join(dir,`stage-${target}.json`);
   if (mode==='start' && lstatSync(join(dir,'spec.json'),{throwIfNoEntry:false})) throw Error('spec-changed');
@@ -75,7 +75,7 @@ export async function stageSite(root:string,owner:OwnerDeployment,target:Machine
   requireStage(privateBytes(receipt,65536).equals(ack),'stage-receipt');
   const ref:StageRef={artifact:proof,receipt:artifact('receipt.json',ack),from:{run,action:'stage',slot}};
   requireStage(validStages({[target]:ref},run,[target]),'stage-invalid');
-  return {ref,policy,at,result};
+  return {ref,policy,policyDocument,at,result};
 }
 
 export async function checkedSiteStage(root:string,owner:OwnerDeployment,target:Machine,facts:SnapshotFacts):Promise<{ref:StageRef;stage:import('./deploy-stage').Stage;generation:number}> {

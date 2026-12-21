@@ -19,7 +19,7 @@ function entry(value:unknown,dependency:boolean):Entry {
     typeof value.exec === "boolean" && (!dependency || typeof value.version === "string" && !!value.version));
   return {path:value.path,size:value.size as number,sha256:value.sha256,exec:value.exec};
 }
-async function approvedTree(site:Site):Promise<Buffer> {
+export async function readApprovedPriorTree(site:Site):Promise<Buffer> {
   const published = await readPublishedRecord(site), contents = publicationRecordContents(published.bytes);
   const manifest = strictFleetJson(Buffer.from(contents.manifest)), index = strictFleetJson(Buffer.from(contents.platforms));
   check(object(manifest) && manifest.archiveSha256 === published.sha && Array.isArray(manifest.entries) && manifest.entries.length > 0 && manifest.entries.length <= 20000 &&
@@ -48,12 +48,12 @@ async function approvedTree(site:Site):Promise<Buffer> {
 }
 export async function capturePriorTree(site:Site,at:PriorTreeOrigin):Promise<Artifact> {
   check(at.slot === "act");
-  const bytes = await approvedTree(site), name = "prior-tree.json";
+  const bytes = await readApprovedPriorTree(site), name = "prior-tree.json";
   publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),bytes);
   return {name,bytes:bytes.length,sha256:hash(bytes)};
 }
 export async function verifyPriorTree(site:Site,at:PriorTreeOrigin,ref:Artifact):Promise<void> {
   check(at.slot === "act" && ref.name === "prior-tree.json");
   const bytes = privateBytes(artifactPath(site,at.run,at.action,at.slot,ref.name),1048576);
-  check(bytes.length === ref.bytes && hash(bytes) === ref.sha256 && isDeepStrictEqual(bytes,await approvedTree(site)));
+  check(bytes.length === ref.bytes && hash(bytes) === ref.sha256 && isDeepStrictEqual(bytes,await readApprovedPriorTree(site)));
 }

@@ -4,12 +4,13 @@ import { mkdtempSync, realpathSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, test, vi } from "vitest";
 import * as owner from "../deploy-owner";
 import { actionId, canonicalJson, encodeReceipt, encodeRequest, jobArgv, type Request, type Stage } from "../deploy-wire";
 import * as compose from "../deploy-compose";
 import * as stages from "../deploy-stage";
+import * as hubStage from "../deploy-hub-stage";
 import { workerPins } from "../fleet-record";
 import { parseSnapshot } from "../deploy-wire";
 import { snapshotSite, openDeployRoute } from "../deploy-route";
@@ -631,7 +632,12 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const pins=workerPins(run,{[target]:sha}), hash=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
   const stage={...f.stage,manifest:{artifact:{name:"tree.json",sha256:sha,bytes:100},from:pins.bootstrap[target]}};
   const approval={attempt:run,hub:other,controller:other,archiveSha256:sha};
-  const cut={attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const managerRoute={coreId:"box-core",socket:"/fixture/core.sock"},label="spider-roam-supervisor-v0.service";
+  const section={reserveBytes:10,roots:{approved:["/fixture"],transcripts:[],formerWriters:[],state:[]},
+    managers:[{kind:"systemd",id:label,owner:501,route:managerRoute}],shim:{path:"/loader",sha256:sha}};
+  const policy=canonicalJson({v:2,machines:{[target]:section}});
+  const cut={attempt:run,approval:hash(canonicalJson(approval)),policy:hash(policy),old:{[target]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  vi.spyOn(hubStage,"stageSite").mockResolvedValue({ref:{receipt:{sha256:sha}},policy:{[target]:10},policyDocument:policy} as Awaited<ReturnType<typeof hubStage.stageSite>>);
   const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"}]},context:{router:run}};
   const doc=canonicalJson({approval,cut});
   await writeFile(join(dir,"cut.json"),doc,{mode:0o600});
@@ -648,8 +654,17 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   expect(f.launches).toBe(1);
   const request=[...f.files.keys()].find(file=>file.endsWith("/request.json"))!,q=parseSnapshot(f.files.get(request)!);
   const slot=request.slice(0,-"request.json".length);
-  const facts={homes:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,loader:"/loader",loaderSha256:sha,
-    activeCli:"/active",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),jobs:[],configSha256:sha};
+  const facts={homes:[],sessions:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,deployPolicySha256:cut.policy,loader:"/loader",loaderSha256:sha,
+    activeCli:"/fixture/pkg/dist/roam/cli.mjs",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),configSha256:sha,
+    freeBytes:1000,safetyBytes:10,priorGeneration:0,detachedPath:`${dirname(stage.node.path)}:/bin`,
+    jobs:[{mode:"supervisor-v0",label,definitionSha256:sha,node:"/fixture/node",path:"/bin",active:false,pid:null,birth:null}],
+    managers:{route:managerRoute,owner:null,expected:[]},
+    managerInventory:{platform:"linux",uid:501,route:managerRoute,listed:[label],units:[{id:label,loaded:true,active:false,pid:null,fragment:"/fixture/unit",unitFileState:"enabled"}]},
+    roots:{roots:["/fixture"],transcriptRoots:[],formerWriters:[],state:[]},rootIdentities:[{path:"/fixture",dev:"1",ino:"2"}],
+    installed:{packageDir:"/fixture/pkg",treeSha256:sha,archiveSha256:sha,bundleSha256:sha,handler:{node:"/fixture/node",entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:sha,entrySha256:sha}},
+    staticInspection:{version:"1.2.3",entry:"/fixture/pkg/dist/roam/cli.mjs",entrySha256:sha,node:"/fixture/node",nodeSha256:sha,nodeVersion:"v22.19.0",exit:0,stdoutSha256:hash("v22.19.0\n")},
+    readiness:{fixture:"/fixture/input",sha256:sha,inspection:sha,candidate:"/fixture/candidate",newShim:"/fixture/new-shim",newShimSha256:sha},
+    shim:{mode:"active",path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha}};
   const bytes=Buffer.from(canonicalJson({request:q,boot:other,facts})),artifact={name:"snapshot.json",bytes:bytes.length,sha256:hash(bytes)};
   f.files.set(`${slot}started.json`,Buffer.from(canonicalJson({pid:123,birth:"linux:42"})));
   f.files.set(`${slot}snapshot.json`,bytes);

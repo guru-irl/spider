@@ -1,9 +1,14 @@
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { parseBuildId } from "../../../scripts/build-id.mjs";
+import { isReleaseBuild } from "./fleet-record";
 import { captureLegacyShim } from "./deploy-legacy-shim";
 import type { DiscoveryScope } from "./deploy-ledger-sources";
 import type { LedgerObservation } from "./deploy-ledger-managers";
 import type { PinnedCoreRoute } from "./deploy-inhibit";
 import type { Site } from "./deploy-wire";
+import type { DeployMachinePolicy } from "./deploy-ledger-policy";
+import { matchApprovedRoots, observeApprovedRoots, type ManagerInventoryObservation, type RootObservation, type StaticInspection } from "./deploy-site-producers";
 
 // These shapes are consumed by the site enrollment reader. A partial observation
 // is not enrollment evidence and must never be treated as a completed snapshot.
@@ -11,17 +16,21 @@ export type ManagerEnrollment = Pick<LedgerObservation,"expected"|"owner"> & {ro
 export type InstalledPin = {packageDir:string;treeSha256:string;archiveSha256:string;bundleSha256:string;publishedSha256?:string;
   handler:{node:string;entry:string;nodeSha256:string;entrySha256:string}};
 export type InspectionPin = {fixture:string;sha256:string;inspection:string;candidate:string;newShim:string;newShimSha256:string};
-export type ShimEvidence = {mode:"active"|"inert";path:string;dev:string;ino:string;fileMode:number;sha256:string};
-export type EnrollmentFacts = {managers:ManagerEnrollment;roots:DiscoveryScope;installed:InstalledPin;readiness:InspectionPin;shim:ShimEvidence};
+export type ShimEvidence = {mode:"active"|"inert";path:string;dev:string;ino:string;fileMode:number;sha256:string;tree?:string};
+export type EnrollmentFacts = {managers:ManagerEnrollment;managerInventory:ManagerInventoryObservation;roots:DiscoveryScope;rootIdentities:RootObservation[];installed:InstalledPin;staticInspection:StaticInspection;readiness:InspectionPin;shim:ShimEvidence};
 export type PartialEnrollmentFacts = Partial<Omit<EnrollmentFacts,"shim">> & {shim?:Partial<ShimEvidence>};
 
 // Identity has an existing producer. It does not establish whether the shim is
 // active or inert, so deliberately leave that required property unavailable.
-export function collectSnapshotFacts(site:Site,base:{loader:string;loaderSha256:string}):PartialEnrollmentFacts {
+export function collectSnapshotFacts(site:Site,base:{loader:string;loaderSha256:string},policy?:DeployMachinePolicy):PartialEnrollmentFacts {
   if (base.loader!==join(site.agentDir,"extensions/spider.ts")) throw Error("snapshot-shim");
   const {path,dev,ino,mode,sha256}=captureLegacyShim(base.loader);
   if (sha256!==base.loaderSha256) throw Error("snapshot-shim");
-  return {shim:{path,dev,ino,fileMode:mode,sha256}};
+  const shim={path,dev,ino,fileMode:mode,sha256};
+  if (!policy) return {shim};
+  const roots={roots:policy.roots.approved,transcriptRoots:policy.roots.transcripts,
+    formerWriters:policy.roots.formerWriters,state:policy.roots.state};
+  return {shim,roots,rootIdentities:observeApprovedRoots(policy.roots.approved)};
 }
 
 const object=(v:unknown):v is Record<string,unknown>=>!!v && typeof v==="object" && !Array.isArray(v);
@@ -44,6 +53,7 @@ export function checkEnrollmentFacts(f:unknown,bound:{run:string;core:string}):a
     managers.route.coreId===bound.core && path(managers.route.socket) && Array.isArray(managers.expected) && managers.expected.length<=4096 &&
     (managers.owner===null || shape(managers.owner,"birth,label,pid") && managers.owner.label===`com.spider.deploy.${bound.run}` &&
       positive(managers.owner.pid) && text(managers.owner.birth,256)),"managers");
+  requireField(object(f.managerInventory) && Array.isArray(f.managerInventory.units) && Array.isArray(f.managerInventory.listed),"managers");
   requireField(Array.isArray(f.jobs) && f.jobs.length>0 && f.jobs.length<=32,"managers");
   const jobLabels=new Set<string>();
   for (const job of f.jobs) {
@@ -68,6 +78,7 @@ export function checkEnrollmentFacts(f:unknown,bound:{run:string;core:string}):a
   const roots=f.roots;
   requireField(shape(roots,"formerWriters,roots,state,transcriptRoots") && paths(roots.roots) && roots.roots.length>0 &&
     paths(roots.transcriptRoots) && paths(roots.state) && Array.isArray(roots.formerWriters) && roots.formerWriters.length<=4096,"roots");
+  requireField(matchApprovedRoots(roots.roots,f.rootIdentities),"roots");
   const approvedRoots=roots.roots;
   const covered=(p:string)=>approvedRoots.some(root=>inside(root,p));
   requireField(roots.transcriptRoots.every(covered) && roots.state.every(covered),"roots");
@@ -87,11 +98,20 @@ export function checkEnrollmentFacts(f:unknown,bound:{run:string;core:string}):a
     (managers.owner===null || digest(installed.publishedSha256)) &&
     shape(installed.handler,"entry,entrySha256,node,nodeSha256") && path(installed.handler.entry) && path(installed.handler.node) &&
     digest(installed.handler.entrySha256) && digest(installed.handler.nodeSha256) && f.activeCli===join(installed.packageDir,"dist/roam/cli.mjs"),"installed");
+  const inspection=f.staticInspection;
+  requireField(shape(inspection,"entry,entrySha256,exit,node,nodeSha256,nodeVersion,stdoutSha256,version") &&
+    typeof inspection.version==="string" && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(inspection.version) &&
+    isReleaseBuild(f.activeBuild) && parseBuildId(f.activeBuild.split("\n")[0])?.version===inspection.version &&
+    inspection.entry===installed.handler.entry && inspection.entry===f.activeCli && inspection.entrySha256===installed.handler.entrySha256 &&
+    inspection.entrySha256===f.activeSha256 && inspection.node===installed.handler.node && inspection.nodeSha256===installed.handler.nodeSha256 &&
+    typeof inspection.nodeVersion==="string" && /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(inspection.nodeVersion) && inspection.exit===0 &&
+    inspection.stdoutSha256===createHash("sha256").update(`${inspection.nodeVersion}\n`).digest("hex"),"inspection");
   const readiness=f.readiness;
   requireField(shape(readiness,"candidate,fixture,inspection,newShim,newShimSha256,sha256") && path(readiness.fixture) &&
     path(readiness.candidate) && path(readiness.newShim) && digest(readiness.sha256) && digest(readiness.inspection) && digest(readiness.newShimSha256),"readiness");
   const shim=f.shim;
-  requireField(shape(shim,"dev,fileMode,ino,mode,path,sha256") && (shim.mode==="active" || shim.mode==="inert") &&
+  requireField((shape(shim,"dev,fileMode,ino,mode,path,sha256") || shape(shim,"dev,fileMode,ino,mode,path,sha256,tree") &&
+      typeof shim.tree==="string" && Buffer.byteLength(shim.tree)<=1048576) && (shim.mode==="active" || shim.mode==="inert") &&
     path(shim.path) && shim.path===f.loader && digest(shim.sha256) && shim.sha256===f.loaderSha256 &&
     typeof shim.dev==="string" && /^(0|[1-9][0-9]*)$/.test(shim.dev) && shim.dev.length<=32 &&
     typeof shim.ino==="string" && /^[1-9][0-9]*$/.test(shim.ino) && shim.ino.length<=32 &&

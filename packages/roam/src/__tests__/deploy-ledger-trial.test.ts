@@ -503,14 +503,19 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
     members.set(machine,{core:roster[i].core,peer:null,route:i?route:null,ctx:{site,stage,verify:async()=>({ok:true}),local:i?null:route}});
   }
   const snapshots=map(m=>({from:{run,action:'snapshot' as const,slot:`observe-${m.replaceAll('-','')}`},artifact:{name:'snapshot.json',bytes:1,sha256:hash(m)}}));
-  const facts:Record<string,import('../deploy-snapshot').SnapshotFacts>=map((m,i)=>({homes:[roster[i].home],settingsSha256:hash(m),rosterSha256:sessionDigest([roster[i]]),policySha256:cut.policy,
+  const facts:Record<string,import('../deploy-snapshot').SnapshotFacts>=map((m,i)=>({homes:[roster[i].home],settingsSha256:hash(m),rosterSha256:sessionDigest([roster[i]]),policySha256:cut.policy,deployPolicySha256:cut.policy,
     configSha256:hash('config'),loader:'/loader',loaderSha256:hash('loader'),activeBuild:release.build,activeCli:'/fixture/pkg/dist/roam/cli.mjs',activeSha256:hash('cli'),
     jobs:[i ? {mode:'supervisor-v0' as const,label:'spider-roam-supervisor-v0.service',definitionSha256:hash('unit'),node:'/fixture/node',path:'/bin',active:false as const,pid:null,birth:null}
       : {mode:'hub-v0' as const,label:'com.spider.roam.hub-v0',definitionSha256:hash('unit'),node:'/fixture/node',path:'/bin',active:true as const,pid:12,birth:'birth'}],
     managers:{route:{coreId:roster[i].core,socket:'/fixture/core.sock'},owner:i?null:{label:`com.spider.deploy.${run}`,pid:12,birth:'birth'},expected:[]},
+    managerInventory:{platform:i?'linux':'darwin',uid:501,route:{coreId:roster[i].core,socket:'/fixture/core.sock'},
+      listed:[i?'spider-roam-supervisor-v0.service':'com.spider.roam.hub-v0'],units:[]},
     roots:{roots:['/fixture','/private'],formerWriters:[],transcriptRoots:['/private'],state:[]},
+    rootIdentities:[{path:'/fixture',dev:'1',ino:'2'},{path:'/private',dev:'1',ino:'3'}],
     installed:{packageDir:'/fixture/pkg',treeSha256:cut.old[m],archiveSha256:hash('old'),bundleSha256:hash('bundle'),publishedSha256:hash('publication'),
-      handler:{node:'/fixture/node',entry:'/fixture/handler',nodeSha256:hash('node'),entrySha256:hash('handler')}},
+      handler:{node:'/fixture/node',entry:'/fixture/pkg/dist/roam/cli.mjs',nodeSha256:hash('node'),entrySha256:hash('cli')}},
+    staticInspection:{version:'1.2.3',entry:'/fixture/pkg/dist/roam/cli.mjs',entrySha256:hash('cli'),node:'/fixture/node',nodeSha256:hash('node'),
+      nodeVersion:'v22.19.0',exit:0,stdoutSha256:hash('v22.19.0\n')},
     readiness:{fixture:'/fixture/input',sha256:hash('input'),inspection:hash('inspection'),candidate:'/fixture/candidate',newShim:'/fixture/shim',newShimSha256:hash('shim')},
     shim:{mode:'active',path:'/loader',dev:'1',ino:'2',fileMode:0o600,sha256:hash('loader')},
   }));

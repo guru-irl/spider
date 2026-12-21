@@ -9,6 +9,10 @@ import { lstatSync } from "node:fs";
 import { verifyLocalStage } from "./deploy-stage";
 import { measureSite, captureSnapshot, checkSnapshotFields, snapshotBirth, snapshotLimit, validSnapshots, readSiteSnapshot } from "./deploy-snapshot";
 import { collectSnapshotFacts } from "./deploy-snapshot-facts";
+import { parseDeployPolicy } from "./deploy-ledger-policy";
+import { observeInstalled, observeManagerInventory, observeShimMode, pinnedNodeVersionRunner } from "./deploy-site-producers";
+import { createDeployManagerPorts } from "./maintenance-jobs";
+import { createCoreProbe, proveCoreDirectory } from "./deploy-inhibit";
 import { parseSnapshot, snapshotAction, snapshotArgv, type SnapshotRequest } from "./deploy-wire";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, openSync, unlinkSync, writeFileSync } from "node:fs";
@@ -211,9 +215,22 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
   const base={version:1 as const,run:q.run,action:q.action,nonce:q.nonce,machine:q.target,role:q.role,workerSha256:q.workerSha256,boot};
   let receipt:WireReceipt;
   try {
+    const policyBytes=Buffer.from(q.policy,'utf8'),policy=parseDeployPolicy(policyBytes),section=policy.machines[q.target];
+    if (!section) throw Error('snapshot-policy');
     const captured=await captureSnapshot(site,q,boot);
-    const facts={...captured,...await measureSite(site,q.stage.node.path,q.policy[q.target]),...collectSnapshotFacts(site,captured)};
-    checkSnapshotFields(facts,q.policy[q.target],q.stage.node.path,{run:q.run,core:q.core});
+    const partial=collectSnapshotFacts(site,captured,section);
+    const manager=createDeployManagerPorts(site),route=section.managers[0].route;
+    if (route.coreId!==q.core) throw Error('snapshot-managers');
+    const core=createCoreProbe(route,manager),directory=await proveCoreDirectory(route,core);
+    const managerInventory=await observeManagerInventory(manager.platform,manager.uid,section.managers,route,
+      (argv,timeout)=>manager.run(argv,undefined,timeout));
+    if (await proveCoreDirectory(route,core)!==directory) throw Error('snapshot-managers');
+    const observed=await observeInstalled(site,{node:q.stage.node.path,nodeSha256:q.stage.node.sha256,activeCli:captured.activeCli,activeSha256:captured.activeSha256},
+      pinnedNodeVersionRunner(q.stage.node.sha256));
+    const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
+    const facts={...captured,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
+      installed:observed.pin,staticInspection:observed.inspection,deployPolicySha256:hash(policyBytes)};
+    checkSnapshotFields(facts,section.reserveBytes,q.stage.node.path,{run:q.run,core:q.core});
     const bytes=Buffer.from(canonicalJson({request:q,boot,facts}));
     if (bytes.length>snapshotLimit) throw Error("snapshot-limit");
     const artifact={name:"snapshot.json",bytes:bytes.length,sha256:hash(bytes)};

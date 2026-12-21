@@ -505,7 +505,7 @@ it('preserves a named legacy broker refusal without leaking arbitrary census err
   expect((await f.scan()).unknown).toBeGreaterThan(0);
 });
 
-it.each(['', '-wal', '-shm'])('never excludes a Herdr events listener holding a store%s', async suffix => {
+it.each(['', '-wal', '-shm', '-journal'])('never excludes a Herdr events listener holding a store%s', async suffix => {
   const f=fixture(),owner=f.owner(11),client=join(temporary(),'hc');
   writeFileSync(client,'client',{mode:0o755});
   f.evidence.pins.shift();
@@ -522,5 +522,11 @@ it.each(['', '-wal', '-shm'])('never excludes a Herdr events listener holding a 
   f.io.holders=async()=>new Map();
   expect((await scan()).unknown).toBe(0);
   f.io.holders=async()=>new Map([[db+suffix,[12]]]);
+  expect((await scan()).unknown).toBeGreaterThan(0);
+  f.io.holders=async()=>new Map();
+  const file={path:db+suffix,dev:1n,ino:suffix?77n:2n};
+  if(suffix)f.evidence.files.push(file);
+  expect((await scan()).unknown).toBe(0);
+  f.handles.set(12,[{...file,deleted:false}]);
   expect((await scan()).unknown).toBeGreaterThan(0);
 });

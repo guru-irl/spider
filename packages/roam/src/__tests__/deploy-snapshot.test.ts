@@ -126,6 +126,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
   };
   const triggers=vi.spyOn(draftObservation,'observeRestarterPolicy').mockResolvedValue(idleRestarters());
   const writers={formerWritersSha256:sha,pins:[{role:'service' as const,pid:12,birth:'linux:123',boot:'fixture-boot',uid:501,path:'/fixture/node',executable:sha,argvSha256:sha}]};
+  vi.spyOn(config,'loadHerdrConfig').mockReturnValue({core:{binary:'/fixture/hc'}} as ReturnType<typeof config.loadHerdrConfig>);
   vi.spyOn(writerEnrollment,'captureWriters').mockResolvedValue(writers);
   const capture=vi.spyOn(snapshot,"captureSnapshot").mockResolvedValue(facts);
   const collect=vi.spyOn(enrollmentFacts,"collectSnapshotFacts").mockReturnValue(enrollment);
@@ -165,6 +166,7 @@ test("the staged worker snapshots before a spec with fixed argv and an A08 recei
   expect(await f.invoke(Buffer.from("x"))).toBe(12);
   expect(await f.invoke(Buffer.alloc(0))).not.toBe(0);
   expect(f.capture).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(writerEnrollment.captureWriters).mock.calls[0][1].herdr).toEqual({binary:'/fixture/hc',node:f.stage.node});
   const bytes=readFileSync(join(f.dir,receipt.action,result.from.slot,"snapshot.json"));
   expect(strictFleetJson(bytes)).toMatchObject({facts:f.expected});
   const inputs=await snapshotInputs(f.site.root,run);

@@ -51,7 +51,13 @@ function compareLocks(packages, lock) {
       if (!entry) throw new Error("Missing pnpm workspace");
       const edges = { ...entry.dependencies, ...entry.optionalDependencies, ...(workspace && entry.devDependencies) };
       const deps = { ...pkg.dependencies, ...pkg.optionalDependencies, ...(workspace && pkg.devDependencies) };
-      for (const name of Object.keys(deps)) {
+      // pnpm declares workspace links and the YAML reader explicitly at the
+      // root. npm already resolves them through workspaces or transitive deps.
+      for (const name of new Set([...Object.keys(deps), ...Object.keys(edges)])) {
+        if (!Object.hasOwn(deps, name)) {
+          if (!workspace && Object.hasOwn(lock.packages[id].peerDependencies ?? {}, name)) continue;
+          if (path || (name !== "yaml" && !packages[`node_modules/${name}`]?.link)) throw new Error("Missing release dependency edge");
+        }
         // npm resolves from the nearest node_modules, then walks up to root.
         let from = path, target;
         for (;;) {
@@ -62,11 +68,6 @@ function compareLocks(packages, lock) {
         const ref = workspace ? edges[name]?.version : edges[name];
         const expected = target?.link ? `link:${posix.relative(path || ".", target.resolved)}` : target?.version;
         if (!expected || ref?.split("(")[0] !== expected) throw new Error("Release dependency edge differs from pnpm");
-      }
-      for (const name of Object.keys(edges)) {
-        if (!workspace && !Object.hasOwn(deps, name) && !Object.hasOwn(lock.packages[id].peerDependencies ?? {}, name)) {
-          throw new Error("Missing release dependency edge");
-        }
       }
     }
   }

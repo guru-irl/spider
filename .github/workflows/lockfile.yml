@@ -61,6 +61,9 @@ jobs:
           const manifest = parse(fs.readFileSync(file, 'utf8'));
           manifest.overrides = { ...manifest.overrides, ...overrides };
           fs.writeFileSync(file, stringify(manifest));
+          const root = require('./package.json');
+          root.overrides = { ...root.overrides, ...overrides };
+          fs.writeFileSync('package.json', JSON.stringify(root, null, 2) + '\n');
           NODE
           fi
           read -r -a install_args <<< "$INSTALL"
@@ -85,6 +88,31 @@ jobs:
           if [ "${audit_status:-0}" -gt 1 ]; then exit "$audit_status"; fi
           node -e 'const a = require(process.argv[1]); if (a.error || !a.metadata?.vulnerabilities) process.exit(1)' "$RUNNER_TEMP/lockfile/audit-after.json"
 
+      - name: Refresh the npm release lock outside the pnpm checkout
+        run: |
+          export PROJECT=$(mktemp -d "$RUNNER_TEMP/release-lock.XXXXXX")
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const dest = process.env.PROJECT;
+          const root = require('./package.json');
+          root.workspaces = ['packages/*'];
+          const local = Object.entries(root.devDependencies).filter(([, spec]) => spec.startsWith('workspace:'));
+          for (const [name] of local) delete root.devDependencies[name];
+          fs.writeFileSync(path.join(dest, 'package.json'), JSON.stringify(root));
+          fs.copyFileSync('package-lock.json', path.join(dest, 'package-lock.json'));
+          for (const file of fs.globSync('packages/*/package.json')) {
+            const pkg = JSON.parse(fs.readFileSync(file));
+            for (const [name, spec] of local) {
+              if (pkg.dependencies?.[name] === 'workspace:*') pkg.dependencies[name] = spec.slice('workspace:'.length);
+            }
+            fs.mkdirSync(path.dirname(path.join(dest, file)), { recursive: true });
+            fs.writeFileSync(path.join(dest, file), JSON.stringify(pkg));
+          }
+          NODE
+          (cd "$PROJECT" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
+          cp "$PROJECT/package-lock.json" package-lock.json
+
       - name: Check lockfile sources
         run: node scripts/check-lockfile-registry.mjs
 
@@ -97,7 +125,7 @@ jobs:
           const path = require('node:path');
           const dest = path.join(process.env.RUNNER_TEMP, 'lockfile');
           const changed = execFileSync('git', ['ls-files', '--modified', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' }).split('\0');
-          for (const file of ['pnpm-lock.yaml', 'pnpm-workspace.yaml', ...changed.filter(f => path.basename(f) === 'package.json')]) {
+          for (const file of ['package-lock.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', ...changed.filter(f => path.basename(f) === 'package.json')]) {
             fs.mkdirSync(path.dirname(path.join(dest, file)), { recursive: true });
             fs.copyFileSync(file, path.join(dest, file));
           }

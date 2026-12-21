@@ -1,3 +1,4 @@
+import {loadHerdrConfig} from './host-config';
 import {join} from 'node:path';
 import {privateBytes} from './fleet-observe';
 import {captureWriters,type WriterSnapshot} from './deploy-writer-enrollment';
@@ -23,7 +24,8 @@ export function publishedWriterPins(prior:WriterSnapshot,live:WriterSnapshot,own
   for(const pin of live.pins){
     check(!prior.pins.some(old=>old.pid===pin.pid));
     const old=[...unused].find(p=>p.role===pin.role && p.path===pin.path && p.executable===pin.executable && p.uid===pin.uid && p.boot===pin.boot &&
-      (pin.role!=='child' || p.argvSha256===pin.argvSha256 && p.child && p.child.session===pin.child?.session && p.child.kind===pin.child.kind));
+      (pin.role!=='child' || p.argvSha256===pin.argvSha256 && p.child && p.child.session===pin.child?.session && p.child.kind===pin.child.kind &&
+        (p.child.kind!=='herdr-events' || pin.child.kind==='herdr-events' && p.child.clientSha256===pin.child.clientSha256)));
     check(old && unused.delete(old));
     switch(pin.role){
       case 'owner':check(owners.some(owner=>matches(owner,pin)));break;
@@ -43,7 +45,9 @@ export async function publishedWriters(record:RetainedSite,site:Site,basis:PreSt
     const frame=await record.writers(head,target);
     check(job.active && job.pid && job.birth);
     const service=frame.pins.find(p=>p.role==='service');check(service);
-    const current=await captureWriters(site,{sessions:adopted,jobs:[job],packageDir},record.discovery.roots,service.boot);
+    const {node,nodeSha256}=record.install.handler;
+    const current=await captureWriters(site,{sessions:adopted,jobs:[job],packageDir,
+      herdr:{binary:loadHerdrConfig(site.root).core.binary,node:{path:node,sha256:nodeSha256}}},record.discovery.roots,service.boot);
     let marker:unknown=null;
     if(current.pins.some(p=>p.role==='broker')){
       check(sha(installedBytes(join(packageDir,'dist/intercom/broker.mjs')))===brokerSha256);

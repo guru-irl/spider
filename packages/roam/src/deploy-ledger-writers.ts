@@ -526,7 +526,7 @@ async function freshExclusions(site:Site,input:PreStopScope,table:Map<number,Pro
   check(io.holders);
   const held=await io.holders(input);
   check(held instanceof Map && !held.fallbackProcesses && !held.otherHuman);
-  for(const pids of held.values())for(const pid of pids)check(enrolled.has(pid));
+  for(const pids of held.values())for(const pid of pids)check(enrolled.has(pid) && pins.get(pid)?.child?.kind!=='herdr-events');
   for(const row of table.values()){
     if(enrolled.has(row.pid))continue;
     const seen=new Set([row.pid]);
@@ -762,7 +762,7 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
     }
     const fds = structuredClone(await io.descriptors(pid));
     for (const fd of fds) if (watched(fd, pin.role)) {
-      check(pin.role === 'owner' || pin.role === 'service' || pin.role === 'broker' || pin.role==='child');
+      check(pin.role === 'owner' || pin.role === 'service' || pin.role === 'broker' || pin.role==='child' && pin.child?.kind!=='herdr-events');
       holders.push({ pid, birth: before.birth, path: fd.path });
     }
     check(isDeepStrictEqual(before, await io.probe(pid)));

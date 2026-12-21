@@ -285,7 +285,8 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     collecting='snapshot-shim';
     const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
     collecting='snapshot-writer';
-    const writers=await captureWriters(site,{...captured,packageDir:observed.pin.packageDir},section.roots.approved,boot);
+    const writers=await captureWriters(site,{...captured,packageDir:observed.pin.packageDir,
+      herdr:{binary:loadHerdrConfig(site.root).core.binary,node:q.stage.node}},section.roots.approved,boot);
     collecting='snapshot-publication';
     const publication=q.trial?await capturePublication(site,q.stage,observed.pin.packageDir,captured.jobs,manager.directory):null;
     collecting='snapshot-enrollment';

@@ -1,3 +1,4 @@
+import {matchesEventsClient, type EventsCommand} from './deploy-events-client';
 import {recordPauseHold,recordPauseSwitches} from './deploy-pause-hold';
 import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
@@ -21,11 +22,12 @@ import type { SessionProcessTree } from './relocate/local-process';
 
 type PauseInputs = { roster: Ref; external: Ref; writers: Ref; proof: Ref; stage: Ref; pauseAction: string };
 
-export const knownPiChildKinds = ['broker', 'embedding', 'subagent', 'mcp'] as const;
+export const knownPiChildKinds = ['broker', 'embedding', 'subagent', 'mcp', 'herdr-events'] as const;
 export type KnownPiChildKind = typeof knownPiChildKinds[number];
 type ChildIdentity = { session: string; pid: number; birth: string; argv0: string };
 export type KnownPiChild = ChildIdentity & (
-  { kind: Exclude<KnownPiChildKind, 'mcp'>; argvPrefix: readonly string[] } |
+  EventsCommand |
+  { kind: Exclude<KnownPiChildKind, 'mcp' | 'herdr-events'>; argvPrefix: readonly string[] } |
   { kind: 'mcp'; argvSha256: Digest }
 );
 export type ObservedPiChild = { session: string; pid: number; birth: string; argv: readonly string[] };
@@ -109,6 +111,7 @@ export function identifyPiChild(observed: ObservedPiChild, expected: KnownPiChil
       !Array.isArray(observed.argv) || observed.argv.length > 1024 ||
       !observed.argv.every(arg => typeof arg === 'string' && !arg.includes('\0') && Buffer.byteLength(arg) <= 65536) ||
       observed.argv[0] !== argv0) return null;
+  if (kind === 'herdr-events') return matchesEventsClient(observed.argv, expected) ? structuredClone(expected) : null;
   if (kind === 'mcp') {
     if (!commandName(argv0) || !agentDir || !/^[a-f0-9]{64}$/.test(expected.argvSha256) ||
         childArgvHash(observed.argv) !== expected.argvSha256 ||
@@ -302,7 +305,7 @@ function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet
     pids.add(broker.pid);
   }
   const related = (pid: number, birth: string | null) => rows.some(row => row.presence.pid === pid && row.presence.startIdentity === birth) ||
-    brokers.some(broker => broker.pid === pid && broker.birth === birth) || children.some(child => child.pid === pid && child.birth === birth);
+    brokers.some(broker => broker.pid === pid && broker.birth === birth) || children.some(child => child.kind !== 'herdr-events' && child.pid === pid && child.birth === birth);
   requireProof(snapshot.holders.every(holder => related(holder.pid, holder.birth)) &&
     snapshot.auxiliaries.every(aux => aux.uid === uid && aux.kind === 'broker' && brokers.some(broker => broker.pid === aux.pid && broker.birth === aux.birth)));
   if (!rows.length) requireProof(!brokers.length && !snapshot.holders.length && !snapshot.auxiliaries.length);
@@ -333,7 +336,7 @@ function validReading(value: unknown): value is Reading {
     value.children.every(child => child?.kind === 'mcp' ? fields(child, 'argv0 argvSha256 birth kind pid session') &&
       commandName(child.argv0) && digest(child.argvSha256) && integer(child.pid) && child.pid > 1 &&
       typeof child.birth === 'string' && !!child.birth && typeof child.session === 'string' && !!child.session :
-      fields(child, 'argv0 argvPrefix birth kind pid session') &&
+      fields(child, child?.kind === 'herdr-events' ? 'argv0 argvPrefix birth clientSha256 kind pid session' : 'argv0 argvPrefix birth kind pid session') &&
       !!identifyPiChild({ session: child.session as string, pid: child.pid as number, birth: child.birth as string,
         argv: [child.argv0 as string, ...(Array.isArray(child.argvPrefix) ? child.argvPrefix : [])] }, child as unknown as KnownPiChild)) &&
     Array.isArray(value.brokers) && value.brokers.every(broker => fields(broker, 'birth clients pid') && integer(broker.pid) &&
@@ -602,6 +605,8 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         requireProof(current.kind === 'live' && current.pi && current.startIdentity === owner.birth);
         for (const child of children) if (child.kind === 'mcp') requireProof(mcpCommands(site.agentDir).some(argv =>
           argv[0] === child.argv0 && childArgvHash(argv) === child.argvSha256));
+        for (const child of children) if (child.kind === 'herdr-events')
+          requireProof(matchesEventsClient([child.argv0, ...child.argvPrefix], child));
         deadline(fence, io.now());
         sent = { children, until: Math.min(io.now() + 15000, fence.startedAt + drainBudget) };
         active = undefined;

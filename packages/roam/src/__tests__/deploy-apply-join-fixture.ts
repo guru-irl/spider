@@ -1,3 +1,4 @@
+import {DatabaseSync} from 'node:sqlite';
 import {readConvertedStores} from '../deploy-ledger-observe';
 import {spawnSync} from 'node:child_process';
 import {syncClaim} from '../deploy-sync-process';
@@ -238,6 +239,18 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
         const unit=units.find(u=>u.machine===machine)!;
         expect(result.files).toEqual([{id:unit.id.slice(5),schema:15,generation:result.generation}]);
         expect(result.localUpgradeHolds).toBe(0);
+        if(machine===machines.find(m=>m!==hub)){
+          const db=new DatabaseSync(join(site.root,'spider.db'));
+          const key='["store"]';
+          try{
+            const {v}=db.prepare('SELECT proof AS v FROM roam_ledger_upgrade WHERE k=?').get(key) as {v:string};
+            const changed=JSON.parse(v);changed.binding.hubCut.digest=hash('different hub prefix');
+            const update=db.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?');
+            update.run(canonicalJson(changed),key);
+            try{await expect(readConvertedStores({site,state,scope,current:()=>record.read()})).rejects.toThrow('ledger-readback-unverified');}
+            finally{update.run(v,key);}
+          }finally{db.close();}
+        }
         events.push(`readback:${machine}`);
         const row={version:1,run,specSha256:state.specSha256,revision,nonce:request.nonce,plan:plan.confirm,readback:{...result,doctor:[]}};
         return {kind:'ledger',pin:pin(machine,hash(request),'ledger.json',row,channels.slot(request.nonce))};

@@ -437,7 +437,8 @@ it("hub home counts once and releases a healthy sibling despite a held entry", a
   expect(readRelease(project, key, "a")).toMatchObject({ root: "a", generation });
   expect(() => assertReleased(globalDb, key, "b")).toThrow();
   expect(f.calls.some(c => proof(c.operation)?.kind === "release")).toBe(false);
-  expect(f.calls.filter(c => proof(c.operation)?.kind === "verify")).toHaveLength(1);
+  expect(f.calls.filter(c => proof(c.operation)?.kind === "verify").map(c => c.operation.args.storeKey).sort())
+    .toEqual(["global", key].sort());
 });
 
 it("rejects wrong directional cuts, forged receipts and stale journal identities", async () => {
@@ -466,7 +467,7 @@ it("lost reply and equal heads: returns the committed zero ack without exporting
   f.seed(BOX, "ordinary");
   const attempts: string[] = [];
   f.replyHook((_peer, op, bytes) => {
-    if (proof(op)?.kind === "verify") {
+    if (proof(op)?.kind === "verify" && op.args.storeKey === key) {
       attempts.push(op.id);
       if (attempts.length === 1) return Buffer.from("lost");
     }
@@ -695,4 +696,30 @@ it("does not use an old peer inventory if the hub plan disappears", async () => 
   globalDb.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(JSON.stringify(["plan"]));
   expect(await service.sync()).toContainEqual(expect.objectContaining({ code: 1 }));
   expect(f.calls).toHaveLength(before);
+});
+
+it('a planned sync proves both global holders even without a worktree change',async()=>{
+  const {globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  const outcomes=await service.sync();
+  expect(outcomes.filter(row=>row.code!==0)).toEqual([]);
+  for(const db of [globalDb,box.global.db]){
+    const holder=pin(db);
+    expect(readAck(globalDb,'global',holder.machine)).toMatchObject({generation,manifest,
+      receiver:{kind:'present',instance:holder.instance,store:{machineId:holder.machine,storeKey:'global',stream:holder.stream}},entries:[]});
+  }
+});
+
+it('a lost global proof does not become an acknowledgement at equal stream heads',async()=>{
+  const {f,globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  f.replyHook((_,op,bytes)=>proof(op)?.kind==='verify' && op.args.storeKey==='global'?Buffer.from('lost'):bytes);
+  const outcomes=await service.sync();
+  expect(outcomes.some(row=>row.code!==0)).toBe(true);
+  expect(readAck(globalDb,'global',BOX)).toBeUndefined();
+  const original=readAck(box.global.db,'global',BOX);
+  expect(original).toMatchObject({manifest,generation,entries:[]});
+  f.replyHook(null);
+  expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
+  expect(readAck(globalDb,'global',BOX)).toEqual(original);
 });

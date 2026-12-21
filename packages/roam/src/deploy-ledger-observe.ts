@@ -1,3 +1,5 @@
+import {checkedHubCut} from '@spider/db-core/roam/upgrade-evidence';
+import {checkDelivery} from './ledger-upgrade-sync';
 import {join} from 'node:path';
 import {openDbReadOnly,SCHEMA_VERSION} from '@spider/db-core';
 import {scopedFileIdentity} from '@spider/db-core/roam/scoped-prefix';
@@ -129,6 +131,11 @@ export async function readConvertedStores(record:Pick<RetainedSite,'site'|'state
       const row=db.raw.transaction(()=>{
         const binding=readBinding(db),schema=Number(db.pragma('user_version'));
         readback(binding && binding.generation===f.generation && binding.hub===state.spec.hub && schema===SCHEMA_VERSION);
+        if(machine!==state.spec.hub){
+          const hub=checkedHubCut(f,state.spec.hub);
+          readback(binding.hubCut && canonicalJson(binding.hubCut)===canonicalJson(hub));
+          checkDelivery(db,hub);
+        }
         if(f.inventory.scope==='global')localUpgradeHolds=localLedgerHolds(db,bundle);
         return {id:unitFileId(unit),schema,generation:binding.generation};
       }).deferred();

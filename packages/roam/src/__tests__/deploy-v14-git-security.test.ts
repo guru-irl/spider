@@ -65,8 +65,9 @@ function fixture(kind: "normal" | "raw" | "workspace" | "dynamic" | "external" =
   }
   const node = { sha256: createHash("sha256").update(readFileSync(process.execPath)).digest("hex"),
     version: process.versions.node, abi: process.versions.modules, platform: process.platform, arch: process.arch };
+  const machine = "00000000-0000-4000-8000-000000000001";
   writeFileSync(join(dir, "v14-fleet-pins.json"), JSON.stringify({ version: 1, revision, protocol: 1,
-    installedBuilds: [{ machine: "00000000-0000-4000-8000-000000000001", core: "fixture", tree: "a".repeat(64), handler: "b".repeat(64), node }] }), { mode: 0o600 });
+    installedBuilds: [{ machine, core: "fixture", tree: "a".repeat(64), handler: "b".repeat(64), node }] }), { mode: 0o600 });
   return { dir, source, out, revision, config: join(source, ".git/config") };
 }
 
@@ -189,7 +190,7 @@ it.each([
   ["conditional include", '[includeIf "gitdir:~/example/"]\n path = /nonexistent\n'],
   ["alias", '[alias]\n status = !touch /nonexistent\n'],
   ["text converter", '[diff "example"]\n textconv = false\n'],
-  ["ssh command", '[core]\n sshCommand = false\n'],
+  ["custom transport command", '[core]\n sshCommand = false\n'],
   ["external attributes", '[core]\n attributesFile = /nonexistent\n'],
   ["external diff", '[diff]\n external = false\n'],
   ["credential helper", '[credential]\n helper = !false\n'],

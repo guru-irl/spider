@@ -9,6 +9,7 @@ import { hashNativeClosure, nativeClosureRelPaths } from "../deploy-v14-native-c
 // @ts-expect-error The release script is an untyped JavaScript module.
 import { buildV14Helper } from "../../../../scripts/release/build-v14-sync.mjs";
 
+const OTHER_MACHINE = "00000000-0000-4000-8000-000000000003";
 const PEER = "00000000-0000-4000-8000-000000000002";
 const MACHINE = "00000000-0000-4000-8000-000000000001";
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -153,7 +154,7 @@ it("does not publish an artifact with a static native import", async () => {
 
 it("rejects a node pin belonging to a different machine", async () => {
   const f = fixture(), entry = await built(f);
-  expect(() => entry.loadV14Helper({ ...options(f), machine: "00000000-0000-4000-8000-000000000003" })).toThrow("fleet-pins-required");
+  expect(() => entry.loadV14Helper({ ...options(f), machine: OTHER_MACHINE })).toThrow("fleet-pins-required");
 });
 
 it("rejects a pre-existing SQLite selection", async () => {

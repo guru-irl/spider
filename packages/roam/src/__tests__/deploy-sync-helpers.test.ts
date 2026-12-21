@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {validHelpers,verifySyncHelpers,selectSyncHelpers,type SyncHelpers} from '../deploy-sync-helpers';
 
 const ids=Array.from({length:8},(_,i)=>`00000000-0000-4000-8000-00000000000${i}`);
+const outside='00000000-0000-4000-8000-000000000009';
 const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const js=Buffer.from('neutral helper'),sha256=hash(js);
 const mac={platform:'darwin',arch:'arm64',nodePath:'/opt/mac/node',nativeFrom:'policy'} as const;
@@ -25,7 +26,7 @@ test('selects one policy-qualified neutral helper for eight machines and binds b
 });
 test('rejects ambiguous, unapproved or mismatched targets and legacy native sources',()=>{
   for(const helpers of [[rows[0]],[...rows,linux],[...rows,{...linux,machine:ids[2]}],[{...mac,machine:ids[1]},linux],
-    [...rows,{...linux,machine:'00000000-0000-4000-8000-000000000009'}],[mac,{...linux,nodePath:'/other/node'}],
+    [...rows,{...linux,machine:outside}],[mac,{...linux,nodePath:'/other/node'}],
     [mac,{...linux,nativeFrom:'archive'}],[mac,{...linux,nodeSha256:sha256}]]){
     expect(()=>selectSyncHelpers(bytes({...document,helpers}),pins,ids)).toThrow('sync-helper');
   }

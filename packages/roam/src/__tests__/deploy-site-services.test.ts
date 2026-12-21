@@ -16,9 +16,9 @@ vi.mock('../maintenance-jobs',async original=>({...await original<typeof import(
 vi.mock('../deploy-site-physical',async original=>({...await original<typeof import('../deploy-site-physical')>(),verifyServiceProcess:fixture.verify}));
 vi.mock('../deploy-ledger-managers',async original=>({...await original<typeof import('../deploy-ledger-managers')>(),observeRestarters:fixture.inspect}));
 vi.mock('../deploy-site-fence',async original=>({...await original<typeof import('../deploy-site-fence')>(),readSiteArtifact:()=>Buffer.from(JSON.stringify({inventory:{boot:'boot',core:{},entries:[]}}))}));
-const site={machine:'box',root:'/box',role:'box'} as Site;
+const site={machine:'box.invalid',root:'/box',role:'box'} as Site;
 function sources(){
-  const record={site,run:'run',approved:{generations:{box:2}},managers:{route:{},uid:501,platform:'linux',units:[{id:'unit',active:true,unitFileState:'enabled'}]},current:async()=>{},
+  const record={site,run:'run',approved:{generations:{[site.machine]:2}},managers:{route:{},uid:501,platform:'linux',units:[{id:'unit',active:true,unitFileState:'enabled'}]},current:async()=>{},
     snapshot:{jobs:[{label:'unit',definitionSha256:'definition',pid:1,birth:'old',active:true,path:'/bin',node:'/node'}]}} as unknown as RetainedSite;
   const source=siteSources(record,{sample:async()=>({boot:'boot',core:{},owner:null,triggers:[],coverage:{}}),setKeep:vi.fn(),setTrigger:vi.fn()} as never,{platform:'linux',uid:501} as never);
   return {record,source};

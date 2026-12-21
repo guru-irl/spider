@@ -17,7 +17,7 @@ const reserved=['SPIDER_DEPLOY_LAUNCH_FILE','SPIDER_HERDR_HANDOFF_FILE'] as cons
 export const launchEnvironmentKeys:readonly string[]=['PI_CODING_AGENT_DIR','SPIDER_GLOBAL_ROOT','PI_SUBAGENT_CHILD','TEAMS_ROUTER','SPIDER_ROAM_PI','PI_INTERCOM_STABLE_ID'];
 type Values=Record<string,string>;
 export type AdmissionPaths=Record<typeof reserved[number],string>;
-export type TerminalDefinition={argv:string[];cwd:string;restart_env:Values;labels:Values};
+export type TerminalDefinition={keep:boolean;argv:string[];cwd:string;restart_env:Values;labels:Values};
 export type TerminalIdentity={session:string;file:string;cwd:string;boot:string;pid:number;birth:string;address:string;created_ms:number};
 type Holder={instance:string;pid:number;birth:string};
 type Capture={owner:TerminalIdentity;record:TerminalDefinition;holder:Holder;pi:string;piSha256:string;router:boolean};
@@ -38,12 +38,12 @@ function values(v:unknown):v is Values {
 }
 function definition(raw:unknown):TerminalDefinition {
   const t=raw as TerminalDefinition & {state:string;line?:unknown};
-  check(t && t.state==='live' && t.line==null && Array.isArray(t.argv) && t.argv.length>0 && t.argv.length<=1024 &&
+  check(t && t.state==='live' && typeof t.keep==='boolean' && t.line==null && Array.isArray(t.argv) && t.argv.length>0 && t.argv.length<=1024 &&
     t.argv.every(arg=>typeof arg==='string' && !arg.includes('\0')) && typeof t.cwd==='string' && isAbsolute(t.cwd) && values(t.labels));
   // Herdr omits an empty restart_env on the wire.
   const env=Object.hasOwn(t,'restart_env')?t.restart_env:{};
   check(values(env) && Object.keys(env).every(k=>!k.includes('=')));
-  const record={argv:t.argv,cwd:t.cwd,labels:t.labels,restart_env:env};
+  const record={keep:t.keep,argv:t.argv,cwd:t.cwd,labels:t.labels,restart_env:env};
   check(encode(record).length<=65536);
   return structuredClone(record);
 }
@@ -112,7 +112,10 @@ function checkedEnv(site:Site,owner:TerminalIdentity,record:TerminalDefinition,a
   }
   return {pi,router,piSha256:hash(observedFile(pi,256*1024*1024))};
 }
-export async function readTerminalLaunch(site:Site,route:{coreId:string;socket:string},owner:TerminalIdentity,source:LaunchSource,prior?:Previous):Promise<TerminalLaunch>{
+export async function readTerminalLaunch(site:Site,route:{coreId:string;socket:string},owner:TerminalIdentity,source:LaunchSource,prior?:Previous,
+    inhibited?:{address:string;createdAt:number;pid:number;birth:string;keep:boolean}):Promise<TerminalLaunch>{
+  if(inhibited && (inhibited.address!==owner.address || inhibited.createdAt!==owner.created_ms || inhibited.pid!==owner.pid ||
+      inhibited.birth!==owner.birth || typeof inhibited.keep!=='boolean'))throw Error('terminal-drift');
   try {
     check(isMachineId(owner.session) && route.coreId && route.socket && /^[\w-]{1,64}$/.test(owner.address));
     const live=await source.process(owner.pid);
@@ -122,6 +125,12 @@ export async function readTerminalLaunch(site:Site,route:{coreId:string;socket:s
       live.pi && live.pid===owner.pid && live.birth===owner.birth,'owner');
     const holder=await source.holder(raw.holder);
     check(holder.instance===raw.holder && holder.pid===live.parent && holder.birth && same(live,await source.process(owner.pid)),'holder');
+    // At stop the live switch is off. Only the authenticated pre-pause inventory
+    // supplies the original setting for replay and comparison with the trial.
+    if(inhibited){
+      check(record.keep===false,'stale');
+      record.keep=inhibited.keep;
+    }
     if(prior){
       const {replay}=prior;
       check(prior.session===owner.session && prior.bound.pid===owner.pid && prior.bound.birth===owner.birth && prior.bound.boot===owner.boot &&
@@ -154,17 +163,17 @@ export function loadTerminalLaunch(site:Site,run:string,sha256:string,session:st
   const bytes=privateBytes(file(site,run,sha256),131072);
   check(hash(bytes)===sha256,'stale');
   const body=strictFleetJson(bytes) as Capture;
-  check(body.owner.session===session && body.pi===realpathSync(pi) && same(checkedEnv(site,body.owner,body.record,null),
+  check(typeof body.record.keep==='boolean' && body.owner.session===session && body.pi===realpathSync(pi) && same(checkedEnv(site,body.owner,body.record,null),
     {pi:body.pi,router:body.router,piSha256:body.piSha256}),'stale');
   return {...body,sha256};
 }
-export type ReplayRequest=PiSpawnRequest & {replay?:true};
+export type ReplayRequest=PiSpawnRequest & ({replay:true;keep:boolean}|{replay?:never;keep?:never});
 export function terminalReplay(request:PiSpawnRequest,launch:TerminalLaunch,paths:AdmissionPaths):ReplayRequest {
-  const {argv,cwd,restart_env,labels}=launch.record;
+  const {argv,cwd,restart_env,labels,keep}=launch.record;
   reservedKeys(argv,restart_env);
   check(request.terminal && request.sessionId===launch.owner.session && request.sessionFile===launch.owner.file && request.cwd===cwd &&
     Object.keys(paths).sort().join()===reserved.join() && reserved.every(k=>isAbsolute(paths[k])));
-  return {...request,replay:true,argv,cwd,terminal:{...request.terminal,labels},env:{...restart_env,...paths}};
+  return {...request,replay:true,keep,argv,cwd,terminal:{...request.terminal,labels},env:{...restart_env,...paths}};
 }
 export function spentReceipt(site:Site,run:string,action:string,launch:TerminalLaunch,live:unknown):SpentReceipt {
   const record=definition(live),added=stripped(site,run,action,record);

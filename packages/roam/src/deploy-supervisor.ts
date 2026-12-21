@@ -33,7 +33,7 @@ import { inspectSessionSync } from './session-file';
 export async function deployCoreRun(pin: { socket:string; coreId:string }, request:ReplayRequest): Promise<{terminal:string}> {
   const {socket,coreId} = pin, terminal = request.terminal, file = request.env.SPIDER_DEPLOY_LAUNCH_FILE;
   if (!isAbsolute(socket) || resolve(socket) !== socket || realpathSync(socket) !== socket || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(coreId) ||
-      !terminal || !terminal.background || !terminal.noNotify || !terminal.outliveParent || terminal.parent !== null ||
+      request.replay && typeof request.keep!=='boolean' || !terminal || !terminal.background || !terminal.noNotify || !terminal.outliveParent || terminal.parent !== null ||
       !file || !isAbsolute(file) || resolve(file) !== file || !isAbsolute(request.cwd) || resolve(request.cwd) !== request.cwd ||
       !request.argv.length || request.argv.some(arg => typeof arg !== 'string' || /[\u0000-\u001f\u007f]/.test(arg))) throw Error('launch-unverified');
   const parent = lstatSync(dirname(socket)), before = lstatSync(socket);
@@ -81,7 +81,7 @@ export async function deployCoreRun(pin: { socket:string; coreId:string }, reque
                 !hello.methods.includes('terminal.run') || !sameSocket() || !checkFile()) return finish(Error('launch-pending'));
             stage = 1;
             connection.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'terminal.run',params:{argv:request.argv,cwd:request.cwd,
-              env:request.replay?request.env:{SPIDER_DEPLOY_LAUNCH_FILE:file},labels:terminal.labels,no_parent:true,no_notify:true,outlive_parent:true,keep:false}}) + '\n');
+              env:request.replay?request.env:{SPIDER_DEPLOY_LAUNCH_FILE:file},labels:terminal.labels,no_parent:true,no_notify:true,outlive_parent:true,keep:request.replay?request.keep:false}}) + '\n');
           } else {
             const address = (reply.result as {address?:unknown})?.address;
             if (!sameSocket() || typeof address !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(address)) return finish(Error('launch-pending'));

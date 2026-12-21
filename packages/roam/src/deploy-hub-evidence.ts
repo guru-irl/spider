@@ -129,8 +129,10 @@ export function retainedEvidence(spec:MigrationSpec,hub:Site):{
         case 'inputs':read(e.pin);return true;
         case 'transfer':return read(e.pin).equals(read(e.source));
         case 'observation':read(e.source);read(e.pin);return true;
-        case 'finish':return !!e.pin && !!read(e.pin);
-        case 'close':return (e.outcome==='trial-complete' || e.outcome==='trial-restored' && e.effects.every(effect=>!!read(effect.pin))) && source===null;
+        case 'finish':return e.pin ? !!read(e.pin) : spec.cut.mode==='apply' && !!source && 'intent' in source &&
+          source.intent.action===e.action && (source.intent.step==='convert' || source.intent.step==='ready');
+        case 'close':return source===null && (spec.cut.mode==='apply' ? e.outcome==='completed' :
+          e.outcome==='trial-complete' || e.outcome==='trial-restored' && e.effects.every(effect=>!!read(effect.pin)));
         case 'result': {
           if (e.outcome!=='success') return e.pin===null;
           check(source && 'verb' in source && 'nonce' in source);

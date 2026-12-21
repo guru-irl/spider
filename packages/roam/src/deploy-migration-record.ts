@@ -197,9 +197,10 @@ export function trialBarrier(state:TrialState,run:PolicyRun,now:number):TrialBar
       const attempts = stopAttempts.filter(e => `${e.target}:${e.session}` === key);
       if (attempts.slice(0,-1).some((e,i) => e.result?.kind !== "unpublished" || e.resultAt! > attempts[i+1]!.intentAt)) return "hold";
     }
-    const busy = pause.some(e => e?.result?.kind === "failed" && e.result.reason === "busy");
+    const busyPause = (e:Root|undefined) => (e?.result?.kind === "failed" || e?.result?.kind === "hold") && e.result.reason === "busy";
+    const busy = pause.some(busyPause);
     if (busy && (stopAttempts.length || prepare.length || j.children.length || s.plan)) return "hold";
-    if (roots.some(e => e.result && e.result.kind !== "success" && e.result.kind !== "unpublished" && !(e.step === "pause" && e.result.kind === "failed" && e.result.reason === "busy"))) return "hold";
+    if (roots.some(e => e.result && e.result.kind !== "success" && e.result.kind !== "unpublished" && !(e.step === "pause" && busyPause(e)))) return "hold";
     if (roots.some(e => !e.result && e.step !== "prepare" && e.step !== "restore")) return "hold";
     if (stopAttempts.length && !success(pause)) return "hold";
     const plannedParent = prepare[0];
@@ -252,9 +253,11 @@ export function trialBarrier(state:TrialState,run:PolicyRun,now:number):TrialBar
     const restoring = busy || !!s.plan || now > s.cut.window.end && pause.some(Boolean);
     if (restoring) {
       if (restores.some(e => !e.result)) return "hold";
-      const began = s.plan ? Math.max(planChild!.result!.at,prepare[0]!.resultAt!) : busy ? Math.max(...pause.filter((e):e is Root => !!e && e.result?.kind === "failed").map(e => e.resultAt!)) : s.cut.window.end;
+      const began = s.plan ? Math.max(planChild!.result!.at,prepare[0]!.resultAt!) : busy ? Math.max(...pause.filter((e):e is Root => !!e && busyPause(e)).map(e => e.resultAt!)) : s.cut.window.end;
       if (restores.some(e => e.intentAt < began)) return "hold";
-      const complete = cohort.every(machine => {
+      const changed=cohort.filter((_,i)=>pause[i]?.result?.kind==="success");
+      if (restoreAttempts.some(e=>!changed.includes(e.target)) || s.restored.some(p=>!changed.includes(p.machine))) return "hold";
+      const complete = changed.every(machine => {
         const p = s.restored.find(p => p.machine === machine), root = one("restore",machine);
         const event = j.events.find(e => e.kind === "restored" && p && equal(e.pin,p));
         return !!p && !!root && !!event && root.result?.kind === "success" && root.resultAt! <= event.at && observed(j,p,"restored",event.at,root,root.intentAt,event.revision+1);

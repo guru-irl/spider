@@ -52,18 +52,22 @@ function qualifyGitConfig(source) {
   for (const file of configs) {
     if (!existsSync(file)) continue;
     const data = readData(file, 1024 * 1024);
-    let rows;
+    let names, entries;
     try {
-      rows = execFileSync("git", [...gitOptions, "config", "--no-includes", "--file", "-", "--null", "--name-only", "--list"],
-        { cwd: "/", input: data, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, env: gitEnv });
+      const parse = (...args) => execFileSync("git", [...gitOptions, "config", "--no-includes", "--file", "-", "--null", ...args, "--list"],
+        { cwd: "/", input: data, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, env: gitEnv }).split("\0").filter(Boolean);
+      names = parse("--name-only"); entries = parse();
     } catch { throw new Error("unsafe-git-config"); }
-    for (const row of rows.split("\0").filter(Boolean)) {
-      const key = row.toLowerCase();
+    if (names.length !== entries.length) throw new Error("unsafe-git-config");
+    for (let i = 0; i < names.length; i++) {
+      const row = names[i], key = row.toLowerCase();
+      if (!entries[i].startsWith(`${row}\n`)) throw new Error("unsafe-git-config");
       const allowed = key.startsWith("core.") && core.has(key.slice(5)) ||
         /^(?:user\.(?:name|email)|extensions\.(?:worktreeconfig|objectformat|preciousobjects))$/.test(key) ||
         /^remote\..+\.(?:url|pushurl|fetch|tagopt|prune|prunetags|mirror|skipdefaultupdate|skipfetchall)$/.test(key) ||
         /^branch\..+\.(?:remote|merge|rebase|description|pushremote)$/.test(key);
-      if (!allowed) throw new Error("unsafe-git-config");
+      if (!allowed || /^remote\..+\.(?:url|pushurl)$/.test(key) && /^[a-z][a-z0-9+.-]*::/i.test(entries[i].slice(row.length + 1).trimStart()))
+        throw new Error("unsafe-git-config");
     }
   }
 }

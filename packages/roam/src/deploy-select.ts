@@ -8,7 +8,7 @@ import { canonicalJson, type IO } from "./deploy-wire";
 import { selectRetireCandidates, type RetireCounts, type RetireHolderPort } from "./store-retire";
 
 export type SelectRetirementSummary = { counts: RetireCounts; held: Record<string, number>; expectSha256: string | null; protectSha256: string };
-export type SelectRetirementOptions = { root: string; protectFile: string; outDir: string; holders?: RetireHolderPort };
+export type SelectRetirementOptions = { root: string; protectFile: string; outDir: string; disposablePrefixes?: readonly string[]; holders?: RetireHolderPort };
 const sha=(bytes:Buffer)=>createHash("sha256").update(bytes).digest("hex");
 const canonicalPath=(value:string)=>isAbsolute(value) && resolve(value)===value && !/[\u0000-\u001f\u007f]/.test(value);
 
@@ -26,7 +26,7 @@ export async function selectRetirement(options: SelectRetirementOptions): Promis
     const report=join(outDir,"held.json");
     if (lstatSync(report,{throwIfNoEntry:false})) throw Error("out-exists");
     const protect=privateBytes(protectFile,4*1024*1024);
-    const selection=await selectRetireCandidates(root,protectFile,holders);
+    const selection=await selectRetireCandidates(root,protectFile,holders,options.disposablePrefixes);
     if (!privateBytes(protectFile,4*1024*1024).equals(protect) || canonicalJson(await readAdmission(root))!==canonicalJson(admission)) throw Error("selection-changed");
     const expect=selection.entries.length ? Buffer.from(canonicalJson(selection.entries)) : null;
     if (expect && expect.length>4*1024*1024) throw Error("selection-too-large");

@@ -1,3 +1,4 @@
+import {nativeFixture} from './deploy-native-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import {fixtureBuild} from "./deploy-fakes";
 import {inspectLegacyInstall} from "../deploy-site-physical";
@@ -21,7 +22,7 @@ import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 
 const machine="00000000-0000-4000-8000-000000000002";
 const root="/fixture";
-const section={platform:'linux' as const,arch:'x64' as const,nodePath:'/node',restarters:idleRestarters(),reserveBytes:42,roots:{approved:[root],transcripts:[`${root}/sessions`],formerWriters:[{path:`${root}/repo`,scope:"repo"}],state:[`${root}/state`]},
+const section={platform:'linux' as const,arch:'x64' as const,native:nativeFixture(),nodePath:'/node',restarters:idleRestarters(),reserveBytes:42,roots:{approved:[root],transcripts:[`${root}/sessions`],formerWriters:[{path:`${root}/repo`,scope:"repo"}],state:[`${root}/state`]},
   managers:[{kind:"systemd",id:"spider-roam-supervisor.service",owner:501,route:{coreId:"core",socket:`${root}/core.sock`}}]};
 const document={v:2,machines:{[machine]:section}};
 const bytes=(value:unknown)=>Buffer.from(canonicalJson(value));
@@ -71,7 +72,7 @@ test("collector records the selected root scope and the observed identities",({o
   mkdirSync(join(agentDir,"extensions"),{recursive:true,mode:0o700});
   writeFileSync(loader,"shim",{mode:0o600});
   const site={root:dir,agentDir,runDir:join(dir,"roam/deploy/runs"),machine,role:"hub" as const};
-  const policy:DeployMachinePolicy={platform:'darwin' as const,arch:'arm64' as const,nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,roots:{approved:[dir],transcripts:[],formerWriters:[],state:[]},
+  const policy:DeployMachinePolicy={platform:'darwin' as const,arch:'arm64' as const,native:nativeFixture(true),nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,roots:{approved:[dir],transcripts:[],formerWriters:[],state:[]},
     managers:[{kind:"launchd",id:"com.spider.test",owner:501,route:{coreId:"core",socket:join(dir,"core.sock")}}]};
   const result=collectSnapshotFacts(site,{loader,loaderSha256:sha(Buffer.from("shim"))},policy);
   const st=lstatSync(dir,{bigint:true});

@@ -1,3 +1,4 @@
+import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import { describeCutScope, type Scope } from "../deploy-cut-approval";
@@ -103,7 +104,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
 }};
 function trialInput(root:string, peers:{uuid:string;core:string}[],end=Number.MAX_SAFE_INTEGER) {
   const machines=[{uuid:hub,core:"local"},...peers].map(({uuid:id,core})=>({id,core,build:sha}));
-  const bytes=canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core})=>[id,{platform:id===hub?'darwin':'linux',arch:id===hub?'arm64':'x64',nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,
+  const bytes=canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core})=>[id,{platform:id===hub?'darwin':'linux',arch:id===hub?'arm64':'x64',native:nativeFixture(id===hub),nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,
     roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},managers:[{kind:id===hub?'launchd':'systemd',
       id:id===hub?'com.spider.roam.hub':'spider-roam-supervisor.service',owner:501,route:{coreId:core,socket:'/fixture/socket'}}]}]))});
   const policy=createHash('sha256').update(bytes).digest('hex');

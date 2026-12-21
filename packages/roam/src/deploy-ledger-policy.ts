@@ -1,3 +1,4 @@
+import {nativeClosureRelPaths,type NativePolicy} from './deploy-native-policy';
 import { changedTrialSites, trialSettled, trialView, type MigrationState, type Pin } from './fleet-migration';
 import { canonicalJson, strictFleetJson, type Site } from './deploy-wire';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -10,7 +11,7 @@ export const restarterChannels=['login', 'retry', 'timer', 'target', 'router', '
 export type RestarterChannel=typeof restarterChannels[number];
 export type TriggerPin={id:string;owner:number;definitionSha256:string;action:'inhibit'|'leave'};
 export type RestarterPolicy={channels:Record<RestarterChannel,TriggerPin[]>};
-export type DeployMachinePolicy={platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
+export type DeployMachinePolicy={native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
   formerWriters:{path:string;scope:'worktree'|'repo';project?:string}[];state:string[]};
   managers:DeployManagerPolicy[];shim?:{path:string;sha256:string}};
 export type DeployPolicy={v:2;machines:Record<string,DeployMachinePolicy>};
@@ -32,8 +33,13 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
     Object.keys(doc.machines).length>0 && Object.keys(doc.machines).length<=256 && bytes.equals(Buffer.from(canonicalJson(doc))));
   for(const [machine,value] of Object.entries(doc.machines)) {
     policyCheck(isMachineId(machine) && policyObject(value) &&
-      (policyKeys(value,'arch,managers,nodePath,platform,reserveBytes,restarters,roots') || policyKeys(value,'arch,managers,nodePath,platform,reserveBytes,restarters,roots,shim')) &&
+      (policyKeys(value,'arch,managers,native,nodePath,platform,reserveBytes,restarters,roots') || policyKeys(value,'arch,managers,native,nodePath,platform,reserveBytes,restarters,roots,shim')) &&
       (value.platform==='linux' || value.platform==='darwin') && (value.arch==='x64' || value.arch==='arm64') && policyPath(value.nodePath) && value.nodePath.endsWith('/node') && Number.isSafeInteger(value.reserveBytes) && Number(value.reserveBytes)>0 && policyKeys(value.roots,'approved,formerWriters,state,transcripts'));
+    const native=value.native,wanted=nativeClosureRelPaths(value.platform,value.arch);
+    policyCheck(policyKeys(native,'files,tree') && policyPath(native.tree) && Array.isArray(native.files) &&
+      native.files.length===wanted.length && native.files.every((file,i)=>policyKeys(file,'relPath,sha256,size') &&
+        file.relPath===wanted[i] && policyDigest(file.sha256) && Number.isSafeInteger(file.size) &&
+        Number(file.size)>0 && Number(file.size)<=256*1024*1024));
     const roots=value.roots as Record<string,unknown>;
     policyCheck(policyPaths(roots.approved) && roots.approved.length>0 && policyPaths(roots.transcripts) &&
       policyPaths(roots.state) && Array.isArray(roots.formerWriters) && roots.formerWriters.length<=4096);

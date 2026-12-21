@@ -1,3 +1,5 @@
+import * as nativePolicy from '../deploy-native-policy';
+import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
 import * as draftObservation from '../deploy-policy-observe';
 import {idleRestarters} from './deploy-restarter-fixture';
@@ -72,7 +74,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
   const stage:Stage={archiveSha256:sha,workerSha256:worker,node:{path:process.execPath,sha256:sha},
     manifest:{artifact:{name:"tree.json",bytes:100,sha256:worker},from:pins.bootstrap[hub]}};
   const approval={attempt:run,hub,controller:hub,archiveSha256:sha,platformsSha256:sha};
-  const reserves={v:2,machines:{[hub]:{platform:'darwin' as const,arch:'arm64' as const,nodePath:process.execPath,restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:["/fixture/sessions"],
+  const reserves={v:2,machines:{[hub]:{platform:'darwin' as const,arch:'arm64' as const,native:nativeFixture(true),nodePath:process.execPath,restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:["/fixture/sessions"],
     formerWriters:[{path:"/fixture/repo/store.db",scope:"repo"}],state:["/fixture/state"]},
     managers:[{kind:"launchd",id:"fixture.service",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}},
       {kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}}],
@@ -118,6 +120,9 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
   vi.spyOn(manager,"createDeployManagerPorts").mockReturnValue(managerPorts);
   vi.spyOn(inhibit,"createCoreProbe").mockReturnValue({} as ReturnType<typeof inhibit.createCoreProbe>);
   vi.spyOn(inhibit,"proveCoreDirectory").mockResolvedValue("/fixture");
+  vi.spyOn(nativePolicy,'checkNativePolicy').mockImplementation((actual,tree)=>{
+    if(tree!=='/fixture/pkg' || canonicalJson(actual)!==canonicalJson(nativeFixture(true)))throw Error('snapshot-native');
+  });
   const inventory=vi.spyOn(producers,"observeManagerInventory").mockResolvedValue(enrollment.managerInventory);
   const inspect=vi.spyOn(producers,"observeInstalled").mockResolvedValue({pin:enrollment.installed,inspection:enrollment.staticInspection});
   const shimMode=vi.spyOn(producers,"observeShimMode").mockResolvedValue(enrollment.shim);
@@ -154,7 +159,7 @@ test("the staged worker snapshots before a spec with fixed argv and an A08 recei
   expect(inputs.facts[hub]).toEqual(f.expected);
   expect(f.launch).toHaveBeenCalledTimes(1);
   const cutSha=createHash("sha256").update(readFileSync(join(f.dir,"cut.json"))).digest("hex");
-  expect(snapshot.readSiteSnapshot(f.site,result,cutSha,worker)).toEqual(f.expected);
+  expect(snapshot.readSiteSnapshot(f.site,result,cutSha,worker)).toEqual({...f.expected,native:nativeFixture(true)});
   expect(()=>snapshot.readSiteSnapshot(f.site,result,cutSha,worker,worker)).toThrow('snapshot-readiness');
   expect(()=>snapshot.readSiteSnapshot(f.site,result,sha,worker)).toThrow();
   f.save(join(receipt.action,result.from.slot,"exit.json"),{pid:process.pid,exit:11,digest:sha});

@@ -1,3 +1,4 @@
+import {checkNativePolicy} from './deploy-native-policy';
 import {observeRestarterPolicy} from './deploy-policy-observe';
 import {checkRestarters} from './deploy-restarter-policy';
 import {captureWriters} from './deploy-writer-enrollment';
@@ -239,6 +240,8 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     collecting='snapshot-installed';
     const observed=await observeInstalled(site,{node:q.stage.node.path,nodeSha256:q.stage.node.sha256,activeCli:captured.activeCli,activeSha256:captured.activeSha256},
       pinnedNodeVersionRunner(q.stage.node.sha256),captured.loaderSha256===hash(inertNotice(q.run))?{mode:"inert",run:q.run}:{mode:"active"});
+    collecting='snapshot-native';
+    checkNativePolicy(section.native,observed.pin.packageDir,section.platform,section.arch);
     collecting='snapshot-shim';
     const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
     collecting='snapshot-writer';

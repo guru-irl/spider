@@ -1,3 +1,5 @@
+import {writeNativeFixture} from './deploy-native-fixture';
+import {nativeClosureRelPaths} from '../deploy-native-policy';
 import {syncHelperPath,type SyncHelpers} from '../deploy-sync-helpers';
 import {observeApprovedRoots} from "../deploy-site-producers";
 import {sitePreparation} from '../deploy-site-preparation';
@@ -159,7 +161,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:'linux',units:[{id:'spider-roam-supervisor-v0.service',unitFileState:'disabled',active:false}]},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},
     installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
   Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',nodeSha256:d},shim:{...shim,mode:'active'}});
-  fake.snapshot={...structuredClone(documents),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
+  fake.snapshot={...structuredClone(documents),native:writeNativeFixture(root,nativeClosureRelPaths(local.platform,local.arch)),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
   if(unchanged){
     const result=log.journal[pause.revision];
     if(result.event.kind!=='success')throw Error('pause');
@@ -549,4 +551,12 @@ it('rejects a foreign staged sync companion before granting site work',async()=>
   const {site,bindings,head}=await fixture('paused');
   writeFileSync(bindings.probe.syncHelper,'foreign helper');
   await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('trial-sync-helper');
+});
+
+it('refuses a helper when the installed native dependency no longer matches the approved policy',async()=>{
+  const {site,head,bindings}=await fixture();
+  const file=join(site.root,'node_modules/better-sqlite3/build/Release/better_sqlite3.node');
+  mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
+  writeFileSync(file,'replaced',{mode:0o600});
+  await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('snapshot-native');
 });

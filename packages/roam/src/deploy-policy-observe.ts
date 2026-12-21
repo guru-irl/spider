@@ -1,3 +1,5 @@
+import {readPublishedRecord} from './deploy-publication-record';
+import {nativeClosureRelPaths,hashNativeClosure} from './deploy-native-policy';
 import {createHash} from 'node:crypto';
 import {lstatSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
@@ -115,6 +117,11 @@ export async function observeDraft(root:string,machine:string):Promise<DeployMac
   observeApprovedRoots([...new Set([...approved,...transcripts])]);
   const {path,sha256}=captureLegacyShim(join(site.agentDir,'extensions/spider.ts'));
   const arch=process.arch;check(arch==='x64' || arch==='arm64');
-  return {platform,arch,nodePath:realpathSync(process.execPath),managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
+  const active=await readPublishedRecord(site),base=dirname(dirname(active.path));
+  const tree=site.role==='hub'?base:join(base,'node_modules/@guru-irl/spider');
+  const native={tree,files:hashNativeClosure(tree,nativeClosureRelPaths(platform,arch))};
+  const again=await readPublishedRecord(site);
+  check(again.path===active.path && again.bytes.equals(active.bytes));
+  return {platform,arch,native,nodePath:realpathSync(process.execPath),managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
     roots:{approved:[...approved].sort(),transcripts:[...transcripts].sort(),formerWriters:[],state:[]}};
 }

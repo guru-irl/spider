@@ -1,3 +1,4 @@
+import {checkNativePolicy} from './deploy-native-policy';
 import {realpathSync} from 'node:fs';
 import {verifiedHelperEntries} from './deploy-sync-helpers';
 import {join} from 'node:path';
@@ -36,6 +37,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     path=>installedBytes(join(stage,path),1048576))[site.machine];
   const helper=()=>approvedHelper(stage,manifest,approval.manifestSha256);
   function checkSync(){
+    checkNativePolicy(snapshot.native,install.packageDir,sync.platform,sync.arch);
     requireSite(sync.platform===process.platform && sync.arch===process.arch && sync.nodePath===realpathSync(process.execPath) &&
       sync.nodeSha256===snapshot.staticInspection.nodeSha256 && io.syncHelper===join(stage,sync.file) && sha(installedBytes(io.syncHelper))===sync.sha256,'sync-helper');
   }

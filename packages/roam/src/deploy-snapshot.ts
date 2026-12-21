@@ -209,7 +209,7 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
     activeBuild,activeCli,activeSha256:hash(installed(activeCli,128*snapshotLimit)),jobs:await servicePaths(site)};
 }
 
-export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,workerSha256:string,stageReceiptSha256?:string):SnapshotFacts {
+export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,workerSha256:string,stageReceiptSha256?:string):SnapshotFacts & Pick<DeployMachinePolicy,'native'> {
   const {run,slot}=ref.from;
   if (!validSnapshots({[site.machine]:ref},run,[site.machine])) throw Error("snapshot-invalid");
   const action=snapshotAction(run,site.machine);
@@ -219,12 +219,15 @@ export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,work
   if (stageReceiptSha256!==undefined && q.stageReceiptSha256!==stageReceiptSha256) throw Error("snapshot-readiness");
   if (q.action!==action || q.run!==run || q.target!==site.machine || q.cutSha256!==cutSha256 || q.workerSha256!==workerSha256 ||
       slot!==`observe-${q.nonce.replaceAll("-","")}` || canonicalJson(receipt.artifacts)!==canonicalJson([ref.artifact])) throw Error("snapshot-invalid");
-  return verifySnapshotBytes(q,receipt,privateBytes(file(ref.artifact.name),snapshotLimit));
+  const facts=verifySnapshotBytes(q,receipt,privateBytes(file(ref.artifact.name),snapshotLimit));
+  // Derive from the authenticated request rather than duplicating the policy in snapshot.json.
+  const {native}=parseDeployPolicy(Buffer.from(q.policy)).machines[site.machine];
+  return {...facts,native};
 }
 
 // Only a bounded fact name crosses the site boundary, never probe output or paths.
 export const snapshotReasons:ReadonlySet<string>=new Set(['snapshot-managers','snapshot-roots','snapshot-installed','snapshot-inspection',
-  'snapshot-shim','snapshot-policy','snapshot-node','snapshot-owner','snapshot-loader','snapshot-build','snapshot-identity',
+  'snapshot-shim','snapshot-native','snapshot-policy','snapshot-node','snapshot-owner','snapshot-loader','snapshot-build','snapshot-identity',
   'snapshot-service','snapshot-sessions','snapshot-terminal','snapshot-freeBytes','snapshot-safetyBytes','snapshot-detachedPath',
   'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture','snapshot-writer','argv-ambiguous','snapshot-restarters']);
 export function verifySnapshotHold(q:SnapshotRequest,receipt:WireReceipt,bytes:Buffer):never {
@@ -270,6 +273,7 @@ export function checkObservedPolicy(f:Partial<SiteMeasures>,section:DeployMachin
   const roots={roots:section.roots.approved,transcriptRoots:section.roots.transcripts,formerWriters:section.roots.formerWriters,state:section.roots.state};
   if (canonicalJson(f.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');
   if (canonicalJson(section.restarters)!==canonicalJson((f as SnapshotFacts).restarters)) throw Error('snapshot-restarters');
+  if(section.native.tree!==f.installed.packageDir)throw Error('snapshot-native');
   const {managerInventory}=f;
   if (!matchManagerInventory(section.managers,managerInventory) || f.jobs.some(job=>{
     const unit=managerInventory.units.find(row=>row.id===job.label);

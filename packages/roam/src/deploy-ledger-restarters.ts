@@ -1,3 +1,4 @@
+import {managerTransition} from './deploy-manager-transition';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -49,7 +50,7 @@ async function unchanged(site: Site, prior: Ref, at: At): Promise<Ref> {
 }
 
 type Restore = { journal: Ref; terminals: Readonly<Record<string, string>> };
-function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommandPorts, restore?: Restore): RestarterPorts {
+function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommandPorts, restore?: Restore, pause?:{prior:Ref;at:At}): RestarterPorts {
   let last: Awaited<ReturnType<typeof observeRestarters>> | undefined;
   async function observe(run: string) {
     return observeRestarters(site, run, route, manager, restore?.terminals);
@@ -68,7 +69,10 @@ function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommand
     if (restore) requireFile(site, restore.journal.from, `inhibit-${index}.json`, {
       version: 1, run, generation: fence.generation, id: row.id, definition: row.definition,
     });
-    await changeRestarter(sources(site), fresh, row, undo);
+    if(row.kind==='service'){
+      check(!undo && pause && pause.at.run===run);
+      await managerTransition(site,pause.prior,pause.at,fence.generation).inhibit();
+    }else await changeRestarter(sources(site), fresh, row, undo);
     const after = await observe(run);
     // Reject collateral changes, including a second automatic switch being
     // cleared as a side effect. A10 then independently reads the inventory.
@@ -99,7 +103,11 @@ export function ledgerRestarterPorts(site: Site, route: PinnedCoreRoute, manager
 
 export async function inhibitLedger(site: Site, prior: Ref, route: PinnedCoreRoute, at: At): Promise<{ check: RestarterCheck; journal: Ref | null }> {
   try {
-    const control = createRestarterControl(ledgerRestarterPorts(site, route, sources(site).manager));
+    const fence=await readAdmission(site.root),source=sources(site);
+    check(fence.state==='valid' && fence.mode==='closed' && fence.run===at.run && canonicalJson(source.route)===canonicalJson(route));
+    const transition=managerTransition(site,prior,at,fence.generation);
+    if(transition.pending())return {check:{strictness:'migration',ok:true},journal:await transition.resume()};
+    const control = createRestarterControl(strictPorts(site,route,source.manager,undefined,{prior,at}));
     const result = await control.inhibit(site, prior.artifact, prior.from, at, 'migration');
     const journal = result.journal ? { artifact: result.journal, from: at } : result.check.ok ? await unchanged(site, prior, at) : null;
     return { check: { ...result.check, strictness: 'migration' }, journal };
@@ -110,6 +118,7 @@ export async function checkLedgerInhibition(site: Site, prior: Ref, journal: Ref
   try {
     const fence = await readAdmission(site.root);
     check(fence.state === 'valid' && fence.run === at.run && fence.mode === 'closed');
+    await managerTransition(site,prior,journal.from,fence.generation).checkCold();
     requireFile(site, journal.from, 'inhibit.json', { version: 1, run: at.run, generation: fence.generation, prior: prior.artifact.sha256 });
     const control = createRestarterControl(ledgerRestarterPorts(site, route, sources(site).manager));
     return await control.inhibited(site, prior.artifact, prior.from, journal, at, 'migration');

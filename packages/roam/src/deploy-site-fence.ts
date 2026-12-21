@@ -1,3 +1,4 @@
+import {lstatSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {dirname} from 'node:path';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
@@ -9,7 +10,7 @@ import {replayMigration,trialView,type MigrationLog,type MigrationState,type Pin
 import {replayTrial,trialBarrier} from './deploy-migration-record';
 import {revokeSitePermits,type SiteFenceIO} from './deploy-ledger-site-evidence';
 import type {RetainedSite} from './deploy-site-record';
-import {savePause} from './maintenance-cli';
+import {readSavedPause,savePause} from './maintenance-cli';
 import {readTrialRoster} from './deploy-ledger-site-evidence';
 import {requireSite,sha} from './deploy-site-physical';
 
@@ -64,12 +65,17 @@ export function siteFence(site:Site,record:RetainedSite,
     async close(){
       await current();
       const {roster,inputs,pause:q}=readTrialRoster(state,site);
-      const fence=await local().close();
+      const interrupted=!!lstatSync(artifactPath(site,run,q.action,'act','manager-intent.json'),{throwIfNoEntry:false});
+      const fence=interrupted?await local().checkpoint():await local().close();
       const proof=inputs.proof;
-      await savePause(site.root,{jobs:roster.jobs,phase:'fenced',record:{version:1,run,machine:site.machine,action:q.nonce,
+      const expected={jobs:roster.jobs,phase:'fenced',record:{version:1,run,machine:site.machine,action:q.nonce,
         releaseSha256:spec.releaseSha256,rosterSha256:spec.rosterSha256,authoritySha256:spec.authoritySha256,loadersSha256:record.snapshot.loaderSha256,
         inhibitionSha256:inputs.external.artifact.sha256,observedAt:fence.startedAt,expiresAt:fence.startedAt+spec.drainBudgetMs,
-        preflight:artifactPath(site,run,proof.from.action,proof.from.slot,proof.artifact.name)}},null);
+        preflight:artifactPath(site,run,proof.from.action,proof.from.slot,proof.artifact.name)}} as const;
+      if(interrupted){
+        const saved=await readSavedPause(site.root,run);
+        requireSite(canonicalJson(saved)===canonicalJson(expected),'saved-fence-mismatch');
+      }else await savePause(site.root,expected,null);
       return fence;
     },
     async checkpoint(){
@@ -88,7 +94,9 @@ export function siteFence(site:Site,record:RetainedSite,
       const at=pause();
       requireSite(canonicalJson(ref.from)===canonicalJson(at),'inhibition-origin');
       readSiteArtifact(site,ref);
-      publishEvidence(artifactPath(site,run,at.action,'act','site-inhibition.json'),Buffer.from(canonicalJson(ref)));
+      const path=artifactPath(site,run,at.action,'act','site-inhibition.json'),bytes=Buffer.from(canonicalJson(ref));
+      if(!lstatSync(path,{throwIfNoEntry:false}))publishEvidence(path,bytes);
+      requireSite(privateBytes(path,4096).equals(bytes),'inhibition-mismatch');
     },
     async readback(at){requireSite(at.run===run,'readback-run');return reserveObservation(site,at);},
     async cohort(){

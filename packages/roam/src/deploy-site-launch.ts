@@ -1,3 +1,4 @@
+import {managerTransition} from './deploy-manager-transition';
 import {dirname,join} from 'node:path';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {processStartIdentity} from '@spider/herdr/jobs/handoff';
@@ -128,7 +129,12 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     }},
     async inspectExternal(_,q,plan,terminals){
       const {inventory:prior}=strictFleetJson(readSiteArtifact(site,plan.external)) as {inventory:RestarterInventory};
-      const {inventory}=await observeRestarters(site,run,source.route,source.manager,q.step==='finish'?terminals:undefined);
+      const {inventory,frame,job}=await observeRestarters(site,run,source.route,source.manager,
+        q.step==='finish'?terminals:undefined,q.step==='resume'?'restore':undefined);
+      if(job?.active){
+        requireSite(job.enabled===source.serviceBaseline && frame.service.pid && frame.service.birth,'manager-restore');
+        managerTransition(site,plan.external,plan.journal.from,plan.generation).verifyRestored(frame.service.pid,frame.service.birth);
+      }
       if(inventory.unknown.length || inventory.entries.length!==prior.entries.length || inventory.boot!==prior.boot || !same(inventory.core,prior.core)) return 'unknown';
       let pending=false;
       for(const row of prior.entries){

@@ -1,3 +1,5 @@
+import {managerTransition} from './deploy-manager-transition';
+import {createManagerJobs} from './maintenance-jobs';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -108,6 +110,15 @@ export async function executeTrialActor(state:MigrationState,site:Site,route:Pin
     const verdict=await resolveContinuation(site,q,createContinuationVerifier(io.continuation));
     const bindings:RestoreBindings={settle:io.settle,health:io.health,restart:io.restart,inspectExternal:io.inspectExternal,verdict,
       adapters:{
+        async restoreJobs(root,rows){
+          check(root===site.root && canonicalJson(rows)===canonicalJson(saved.roster.jobs));
+          const transition=managerTransition(site,plan.external,plan.journal.from,plan.generation);
+          await transition.restore(async()=>{
+            const jobs=createManagerJobs(sources(site).manager);
+            check((await jobs.restoreJobs(root,rows)).ok,'trial-manager-start');
+          });
+          return {ok:true};
+        },
         async observePause(s,original){
           const a=await readAdmission(s.root), marker=readPause(s.root);
           const proof=state.proofs.find(p=>p.kind==='permit' && p.pin.machine===s.machine && p.pin.ref.from.action===original.action);

@@ -3,7 +3,8 @@ import type {SyncRow,SyncStatus} from './deploy-ledger-delivery';
 import type {MigrationState,Pin} from './fleet-migration';
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { privateBytes } from './fleet-observe';
+import {artifactPath,type Site} from './deploy-wire';
+import { privateBytes,publishEvidence } from './fleet-observe';
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import { installedBytes, sha } from "./deploy-site-physical";
 import type { SyncGrant } from "./deploy-sync-provision";
@@ -120,4 +121,26 @@ export function syncBackup(state:MigrationState,parent:string,index:Pin['ref'],r
       reading.ref.artifact.name!=='backup-read.json' || result(m,'db:backup-a').ref.artifact.name!=='backup.json')throw Error('sync-backup-readback');
   }
   return result(hub,'db:backup-a').ref;
+}
+
+
+/** Consume the single launch right for this A set before entering the v14
+ * runtime. A later child cannot reopen that right with a different action. */
+export function syncClaim(site:Site,state:MigrationState,parent:string,action:string,index:Pin['ref']):{file:string;bytes:Buffer}{
+  const {run,hub,cut}=state.spec;
+  const children=state.children.filter(c=>c.parent===parent && c.verb==='db:sync');
+  const child=children[0];
+  if(site.role!=='hub' || site.machine!==hub || index.from.run!==run || index.from.slot!=='act' || index.artifact.name!=='backup-index.json' ||
+    children.length!==1 || child.target!==hub || child.action!==action || child.step!=='prepare' || child.sample!==0 ||
+    canonicalJson(child.input)!==canonicalJson({machine:hub,ref:index}) || !state.children.some(c=>c.parent===parent && c.verb==='pin:backup-a' &&
+      c.target===hub && c.result?.outcome==='success' && canonicalJson(c.result.pin)===canonicalJson(child.input)))throw Error('sync-claim-invalid');
+  const file=artifactPath(site,run,index.from.action,'act','sync-claimed.json');
+  return {file,bytes:Buffer.from(canonicalJson({run,parent,action,index,spec:state.specSha256,helper:cut.helper[hub].sha256}))};
+}
+export function claimSync(site:Site,state:MigrationState,parent:string,action:string,index:Pin['ref']):void {
+  const {file,bytes}=syncClaim(site,state,parent,action,index);
+  if(state.outcome!=='active' || !state.roots.some(r=>r.intent.action===parent && r.intent.step==='prepare' && !r.result) ||
+    state.events.some(e=>e.kind==='revoke-permits') || !state.children.some(c=>c.action===action && !c.result))throw Error('sync-claim-invalid');
+  publishEvidence(file,bytes);
+  if(!privateBytes(file,8192).equals(bytes))throw Error('sync-claim-invalid');
 }

@@ -3,7 +3,7 @@ import {macLaunchRoot} from './deploy-mac-pointer';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
 import {listPendingIdLocks} from '@spider/herdr/sessions/id-lock';
 import {inspectIntentReservations} from './intent';
-import {readPinnedReadiness,readPinnedStatuses,checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
+import {claimSync,readPinnedReadiness,readPinnedStatuses,checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
 import {publishedReadiness} from './deploy-published-readiness';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
@@ -109,6 +109,7 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
         const evidence=verifiedSyncCopies(site,backup);
         await current();
         const output=artifactPath(site,run,q.action,'act','sync-result.json');
+        claimSync(site,await current(),q.parent,q.action,index);
         const rows=runPinnedSync(grant,evidence,output);
         await current();
         return publishSitePin(site,{run,action:q.action,slot:'act'},'sync.json',encode(rows)).ref.artifact;

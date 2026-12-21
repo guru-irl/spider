@@ -13,7 +13,7 @@ import {privateDirectory,publishEvidence} from './fleet-observe';
 import {strictFleetJson,artifactPath,type Site} from './deploy-wire';
 import {requireHub,slot,same,digest,encode,type Machine,type HubChannel} from './deploy-hub-channel';
 
-function publish(hub:Site,spec:MigrationSpec,machine:Machine,action:string,nonce:string,name:string,value:unknown):Pin {
+export function publish(hub:Site,spec:MigrationSpec,machine:Machine,action:string,nonce:string,name:string,value:unknown):Pin {
   const location=machine===hub.machine?hub:{...hub,runDir:join(hub.runDir,spec.run,'replicas',machine)};
   const from={run:spec.run,action,slot:slot(nonce)},file=artifactPath(location,from.run,action,from.slot,name),data=encode(value);
   let parent=hub.runDir;
@@ -21,9 +21,10 @@ function publish(hub:Site,spec:MigrationSpec,machine:Machine,action:string,nonce
   publishEvidence(file,data);
   return {machine,ref:{from,artifact:{name,sha256:digest(data),bytes:data.length}}};
 }
-export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,head:()=>Promise<MigrationState>):Omit<TrialCompositionIO,'retirement'> {
-  const {evidence,fresh}=channel;
-  async function cold(state:MigrationState,machine:Machine,nonce:string) {
+export async function readCold(channel:HubChannel,state:MigrationState,machine:Machine,nonce:string):Promise<{
+  proof:Extract<import('./fleet-migration').MigrationEvent,{kind:'proof'}>;cold:{census:CensusResult;restarters:RestarterCheck};
+}>{
+    const {spec}=state,{fresh}=channel;
     const source=state.targets.find(t=>t.target===machine)?.history.at(-1);
     requireHub(source?.result?.kind==='success' && (source.intent.step==='stop' || source.intent.step==='pause' && !spec.homes.some(h=>h.machine===machine)),'cold-origin');
     const action=source.intent.action;
@@ -46,6 +47,9 @@ export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,
     await fresh({machine,ref:writers});
     return {proof:{kind:'proof' as const,role:'cold' as const,pin,observation,expiresAt,writers},cold:{census,restarters}};
   }
+export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,head:()=>Promise<MigrationState>):Omit<TrialCompositionIO,'retirement'> {
+  const {evidence,fresh}=channel;
+  const cold=(state:MigrationState,machine:Machine,nonce:string)=>readCold(channel,state,machine,nonce);
   return {
     verify:evidence.verify,confirmedRevocations:channel.revoked.confirmedRevocations,target:channel.target,
     async stopProof(state,machine,role) {
@@ -120,7 +124,13 @@ export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,
         return sample.pin;
       }));
       requireHub(before.equals(await fresh(source)),'backup-drift');
-      return publish(hub,spec,spec.hub,child.action,nonce,'backup-reads.json',{generation,source,readings});
+      const verified=spec.machines.map(machine=>{
+        const result=state.children.find(c=>c.parent===parent && c.verb===verb && c.target===machine)?.result;
+        requireHub(result?.outcome==='success','backup-missing');
+        return publish(hub,spec,spec.hub,result.pin.ref.from.action,nonce,'backup-verified.json',
+          {version:1,machine,backup:result.pin.ref,verified:true});
+      });
+      return publish(hub,spec,spec.hub,child.action,nonce,'backup-reads.json',{generation,source,readings,verified});
     },
     async plan(state,pin) {
       const child=state.children.find(c=>c.verb==='db:plan' && c.target===spec.hub && c.result?.outcome==='success' && same(c.result.pin,pin));

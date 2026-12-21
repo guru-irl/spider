@@ -386,7 +386,7 @@ test("launchd inventory parses only matching Spider plists and requires the exac
   await expect(observe('')).rejects.toThrow('snapshot-managers');
   const original=fs.lstatSync.bind(fs);
   const spy=vi.spyOn(fs,'lstatSync').mockImplementation(((path:fs.PathLike,...args:unknown[])=>{
-    const info=Reflect.apply(original,fs,[path,...args]);
+    const info=Reflect.apply(original,fs,[path,...args]) as object;
     return String(path)===file && (args[0] as {bigint?:boolean})?.bigint
       ? Object.assign(Object.create(info),{uid:0n}) : info;
   }) as typeof fs.lstatSync);

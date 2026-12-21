@@ -101,10 +101,10 @@ export function productionHolders(paths: readonly string[], options: { platform?
       }
       const match = /^Uid:[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]*$/m.exec(status);
       if (!match || !process.getuid) throw new Error("holder-scan-failed");
-      const uids = match.slice(1).map(Number), uid = uids[0];
+      const uids = match.slice(1).map(Number), uid = uids[0], currentUid=process.getuid();
       if (uids.some(value => !Number.isSafeInteger(value))) throw new Error("holder-scan-failed");
-      const own=uids.includes(process.getuid());
-      const human=uids.some(value=>value>=humanUidMin && value!==process.getuid());
+      const own=uids.includes(currentUid);
+      const human=uids.some(value=>value>=humanUidMin && value!==currentUid);
       if (human) {otherHuman = true;requiresPrivate=true;}
       if (options.allProcesses) processUids.set(name,uids.join(':'));
       if (!own) {

@@ -65,7 +65,7 @@ archive="$base/candidate/roam/deploy/packages/$sha/package.tgz"
 # The Linux deploy ABI is Node 22. Install only the release lock's runtime
 # dependencies in a separate directory, leaving the Node 26 test runner intact.
 cp npm-shrinkwrap.json "$base/runtime/"
-node -p 'JSON.stringify(require("./npm-shrinkwrap.json").packages[""])' > "$base/runtime/package.json"
+node -p 'JSON.stringify({ ...require("./npm-shrinkwrap.json").packages[""], overrides: require("./package.json").overrides })' > "$base/runtime/package.json"
 (
   cd "$base/runtime"
   export PATH="$base/bin:$PATH"

@@ -5,6 +5,14 @@ type Result = { exit: number | null; signal: string | null; stdout: Buffer; hcEr
 const invoke = (Reflect.get(bytes, "invokeExecResult") ?? (async () => { throw Error("missing result client"); })) as
   (binary: string, argv: readonly string[], env: Readonly<NodeJS.ProcessEnv>, options: { timeoutMs: number; maxStdout: number }) => Promise<Result>;
 
+test("timeout releases inherited pipes even after the direct child exits", async()=>{
+  const code=`require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},8000)'],{stdio:'inherit'}).unref()`;
+  const start=Date.now();
+  const result=await invoke(process.execPath,["-e",code],{},{timeoutMs:1500,maxStdout:100});
+  expect(result.hcError).toBe("cli-timeout");
+  expect(Date.now()-start).toBeLessThan(6000);
+},15000);
+
 test("preserves stdout on nonzero exit while draining noisy stderr", async () => {
   const result = await invoke(process.execPath,
     ["-e", "process.stdout.write('receipt\\n');process.stderr.write('x'.repeat(8192));process.exitCode=10"], {},

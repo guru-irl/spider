@@ -122,7 +122,6 @@ export function linuxListeners(text: string, path: string): Listener[] {
     if (name === path) requireRead((state === 'LISTEN' && queue === '0' || state === 'ESTAB') && owners.length === 1);
     if (owners.length === 1) rows.push({ path: name, address, peer, pid: Number(owners[0][1]), listen: state === 'LISTEN' });
   }
-  requireRead(rows.length);
   return listeners(rows, path);
 }
 export function darwinListeners(text: string, files: string, path: string): Listener[] {
@@ -161,7 +160,7 @@ export function ledgerPlatform(platform: NodeJS.Platform): PlatformReads {
       return platform === 'linux' ? linuxDescriptors(`/proc/${pid}`) : darwinDescriptors(await darwinFiles(pid), pid);
     },
     async sockets(path: string) {
-      const result = platform === 'linux' ? linuxListeners(await command('/usr/bin/ss', ['-xapnH']), path) :
+      const result = platform === 'linux' ? linuxListeners((await command('/usr/bin/ss', ['-xapnH'])) || '\n', path) :
         darwinListeners(await command('/usr/sbin/netstat', ['-an', '-f', 'unix']), await command('/usr/sbin/lsof', ['-nP', '-U', '-F0pftDin']), path);
       try {
         const socket = await lstat(path);

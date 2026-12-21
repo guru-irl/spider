@@ -2,7 +2,7 @@ import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeHubLinkDelivery, INTERCOM_LINK_FEATURE,
-  label, type HubLinkDelivery, type LinkLookup, type LinkDelivery, type LinkResult, type LinkOutcome, type PinnedEndpoint, type RosterRow,
+  label, type HubLinkDelivery, type LinkLookup, type LinkRosterRequest, type LinkDelivery, type LinkResult, type LinkOutcome, type PinnedEndpoint, type RosterRow,
 } from "../roam-link.js";
 import { V0_ASK_MAX_MS, V0_INTERCOM_BYTES, V0_INTERCOM_MS, v0TextFits } from "../roam-v0.js";
 import { correlatesSubmission } from "./relay-links.js";
@@ -16,8 +16,9 @@ import {
 type ResidentFenceRequest = ({ kind: "fenceResident" } | { kind: "unfenceResident" }) & { sessionId: string; fenceId: string };
 type DeliveryRequest = { kind: "deliver"; delivery: HubLinkDelivery; relayId?: string };
 type BoxLookupRequest = { kind: "boxLookup"; lookup: LinkLookup; relayId: string };
+type BoxRosterRequest = { kind: "boxRoster"; roster: LinkRosterRequest; relayId: string };
 type LinkGenerationRequest = { kind: "linkGeneration"; hubId: string };
-type SubmitLinkRequest = { kind: "submitLink"; operation: LinkDelivery | LinkLookup; hubId: string; remainingMs: number };
+type SubmitLinkRequest = { kind: "submitLink"; operation: LinkDelivery | LinkLookup | LinkRosterRequest; hubId: string; remainingMs: number };
 export interface LinkThread {
   askId: string;
   asker: PinnedEndpoint;
@@ -31,7 +32,7 @@ type GrantRequest = { kind: "getReplyGrant"; askId: string; recipient: PinnedEnd
 export type LinkAskOutcome = { kind: "no_reply" | "unknown"; id: string }
   | { kind: "replied"; id: string; replyId: string; text: string; originLabel: string };
 export type LinkReplyGrant = Omit<LinkThread, "askId"> & { remainingMs: number };
-type PrivateOperation = ResidentFenceRequest | DeliveryRequest | BoxLookupRequest | LinkGenerationRequest | SubmitLinkRequest | AuthorizeThreadRequest | WaitAskRequest | GrantRequest;
+type PrivateOperation = ResidentFenceRequest | DeliveryRequest | BoxLookupRequest | BoxRosterRequest | LinkGenerationRequest | SubmitLinkRequest | AuthorizeThreadRequest | WaitAskRequest | GrantRequest;
 type PrivateHeader = { type: "roam_link"; requestId: string; deadlineMs: number };
 export type LinkBrokerFrame = DiscoveryFrame | (PrivateOperation & PrivateHeader);
 export type LinkBrokerRequest = DiscoveryRequest | (PrivateOperation & { deadlineMs?: number; expectedBrokerInstanceId?: string });
@@ -87,10 +88,14 @@ export function parsePrivateLinkRequest(value: unknown): LinkBrokerFrame | null 
     return exact(value, [...base, "lookup", "relayId"]) && isLinkIdentifier(value.relayId) &&
       decodeBoxToHubLinkOperation(value.lookup)?.kind === "lookup" ? value as LinkBrokerFrame : null;
   }
+  if (value.kind === "boxRoster") {
+    return exact(value, [...base, "roster", "relayId"]) && isLinkIdentifier(value.relayId) &&
+      decodeBoxToHubLinkOperation(value.roster)?.kind === "roster" ? value as LinkBrokerFrame : null;
+  }
   if (value.kind === "submitLink") {
     const operation = decodeBoxToHubLinkOperation(value.operation);
     return exact(value, [...base, "operation", "hubId", "remainingMs"]) && isLinkIdentifier(value.hubId) &&
-      (operation?.kind === "deliver" || operation?.kind === "lookup") && operation.toMachineId !== operation.from.machineId &&
+      (operation?.kind === "deliver" || operation?.kind === "lookup" || operation?.kind === "roster") && operation.toMachineId !== operation.from.machineId &&
       Number.isSafeInteger(value.remainingMs) && Number(value.remainingMs) > 0 && Number(value.remainingMs) <= V0_INTERCOM_MS &&
       Buffer.byteLength(JSON.stringify(value), "utf8") + 4 <= V0_INTERCOM_BYTES ? value as LinkBrokerFrame : null;
   }
@@ -186,10 +191,14 @@ function checkReply(request: Exclude<LinkBrokerRequest, { kind: "ready" }>, resu
       return result;
     }
     case "rosterPage":
-      if (result.kind !== "page" || !ordered(result.rows, request.cursor)) return incomplete;
-      if (!result.complete && !result.rows.length && request.cursor !== undefined) return incomplete;
+    case "boxRoster": {
+      const cursor = request.kind === "boxRoster" ? request.roster.cursor : request.cursor;
+      if (result.kind !== "page" || !ordered(result.rows, cursor)) return incomplete;
+      if ((request.kind === "boxRoster" || request.details) && result.rows.some(row => !("cwd" in row) || !("model" in row))) return incomplete;
+      if (!result.complete && !result.rows.length && cursor !== undefined) return incomplete;
       if (!result.complete && (result.rows.length ? result.nextCursor !== result.rows.at(-1)!.sessionId : result.nextCursor !== null)) return incomplete;
       return result;
+    }
     default: return incomplete;
   }
 }

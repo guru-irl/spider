@@ -1,4 +1,4 @@
-import type { LinkOutcome, LinkRefusal, LinkRoster } from "./roam-link.js";
+import type { LinkOutcome, LinkRefusal, LinkRoster, LinkRosterOutcome } from "./roam-link.js";
 import type { LinkAskOutcome } from "./broker/roam-link-client.js";
 import type { IntercomTarget, LocalSessionInfo } from "./types.js";
 import type { V0Text, V0ToolOptions } from "./roam-v0.js";
@@ -37,6 +37,7 @@ export type LinkTargetPlan = LinkRefusal | {
 
 export interface LinkSessionPort {
   prepareLinkTarget(selector: string, signal?: AbortSignal): Promise<LinkTargetPlan>;
+  listMachine?(machine: string, signal?: AbortSignal): Promise<LinkRosterOutcome>;
   reply(askId: string, message: V0Text, signal?: AbortSignal): Promise<LinkOutcome>;
 }
 

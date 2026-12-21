@@ -4,7 +4,7 @@ import {
   type V0AgentRequest, type V0Delivery, type V0Endpoint, type V0RelayAskBrokerRequest,
 } from "../roam-v0.js";
 import { parseRelayBrokerRequest, relayRefused, RELAY_BROKER_FEATURE, type RelayBrokerRequest, type RelayTarget } from "../relay-protocol.js";
-import { INTERCOM_LINK_FEATURE, type EndpointPin, type HubLinkDelivery, type LinkOutcome, type LinkRefusal, type PinnedEndpoint, type RosterRow } from "../roam-link.js";
+import { INTERCOM_LINK_FEATURE, type EndpointPin, type HubLinkDelivery, type LinkOutcome, type LinkRefusal, type PinnedEndpoint, type RosterRow, type RosterSessionRow } from "../roam-link.js";
 import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomMachineId, supportsIntercomCatalog } from "./resident-admission.js";
 import { isLinkIdentifier, parseLinkBrokerReply } from "./protocol.js";
 import { linkThreadOf, parsePrivateLinkRequest, samePinnedEndpoint, type LinkThread, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
@@ -1306,6 +1306,14 @@ class IntercomBroker {
         selector: lookup.selector, deadlineMs: request.deadlineMs, requestId: request.requestId }, signal);
       return !expired() && this.isCurrentBoxRequest(relayId, lookup) ? result : { kind: "refused", code: "changed" };
     }
+    if (request.kind === "boxRoster") {
+      const { relayId, roster } = request;
+      if (!this.isCurrentBoxRequest(relayId, roster)) return { kind: "refused", code: "changed" };
+      const result = await this.resolveLinkRequest({ type: "roam_link", kind: "rosterPage", scopeId: roster.from.scopeId,
+        ...(roster.cursor && { cursor: roster.cursor }), details: true, maxBytes: V0_INTERCOM_BYTES - 8192,
+        deadlineMs: request.deadlineMs, requestId: request.requestId }, signal);
+      return !expired() && this.isCurrentBoxRequest(relayId, roster) ? result : { kind: "refused", code: "changed" };
+    }
     if (request.kind === "linkGeneration") {
       const box = this.enrolledPollBox();
       return { kind: "linkGeneration", generation: box?.hubId === request.hubId ? this.relayLinks.currentGeneration(request.hubId) : null };
@@ -1315,7 +1323,7 @@ class IntercomBroker {
       const box = this.enrolledPollBox();
       if (!box || box.hubId !== hubId || box.machineId !== operation.from.machineId) return { kind: "refused", code: "unauthorized" };
       const admitted = await this.withCheckedLinkEndpoint(operation.from, box.machineId, expired, local => {
-        if (operation.kind === "lookup") return operation;
+        if (operation.kind === "lookup" || operation.kind === "roster") return operation;
         const thread = linkThreadOf(operation);
         if (thread) {
           const allowed = this.authorizeThread(thread, local, false);
@@ -1367,7 +1375,7 @@ class IntercomBroker {
       if (candidates[i - 1].info.address!.sessionId === candidates[i].info.address!.sessionId)
         return { kind: "refused", code: "incomplete" };
     }
-    const rows: RosterRow[] = [];
+    const rows: (RosterRow | RosterSessionRow)[] = [];
     if (request.kind === "lookup") {
       for (const candidate of candidates) {
         if (expired()) return { kind: "refused", code: "incomplete" };
@@ -1398,9 +1406,11 @@ class IntercomBroker {
       if (row === "changed") return { kind: "refused", code: "incomplete" };
       if (expired()) return partial();
       if (!row) continue;
-      const tentative = { kind: "page" as const, rows: [...rows, row], nextCursor: row.sessionId, complete: false };
+      const detailed = request.details ? { ...row, cwd: candidate.info.cwd, model: candidate.info.model,
+        ...(candidate.info.status !== undefined && { status: candidate.info.status }) } : row;
+      const tentative = { kind: "page" as const, rows: [...rows, detailed], nextCursor: row.sessionId, complete: false };
       if (!fits(tentative)) return partial();
-      rows.push(row);
+      rows.push(detailed);
     }
     return { kind: "page", rows, nextCursor: null, complete: true };
   }

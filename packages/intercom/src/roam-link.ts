@@ -22,6 +22,11 @@ export interface RosterRow {
   endpointEpoch: string;
   pin: EndpointPin;
 }
+export interface RosterSessionRow extends RosterRow {
+  cwd: string;
+  model: string;
+  status?: string;
+}
 export interface LinkSelector { by: "id" | "name"; value: string }
 export interface LinkMessage { id: string; timestamp: number; text: string }
 export interface LinkRequestHeader { toMachineId: string; generation: LinkGeneration; operationId: string }
@@ -70,7 +75,7 @@ export interface LinkMachineGroup { machineId: string; label: string; rows: Rost
 export type LinkRosterIssueReason = LinkRefusalCode | "topology-unavailable" | "box-route-to-hub";
 export interface LinkRosterIssue { machine: string; reason: LinkRosterIssueReason }
 export interface LinkRoster { groups: LinkMachineGroup[]; issues: LinkRosterIssue[]; partial: boolean }
-export type LinkRosterOutcome = LinkRefusal | { kind: "page"; rows: RosterRow[]; nextCursor: string | null; complete: boolean }
+export type LinkRosterOutcome = LinkRefusal | { kind: "page"; rows: (RosterRow | RosterSessionRow)[]; nextCursor: string | null; complete: boolean; machine?: true }
   | ({ kind: "roster" } & LinkRoster);
 export type LinkFenceOutcome = LinkRefusal | { kind: "ack"; sessionId: string; fenceId: string };
 export type LinkResult = LinkResponseHeader & { kind: "result" } & (
@@ -145,6 +150,13 @@ function rosterRow(value: unknown): value is RosterRow {
     && identifier(value.sessionId) && (!named || identifier(value.name))
     && identifier(value.endpointEpoch) && pin(value.pin);
 }
+function rosterSessionRow(value: unknown): value is RosterSessionRow {
+  if (!record(value)) return false;
+  const { cwd, model, status, ...row } = value;
+  return rosterRow(row) && typeof cwd === "string" && typeof model === "string" &&
+    (status === undefined || typeof status === "string") &&
+    fields(value, ["sessionId", ...(Object.hasOwn(value, "name") ? ["name"] : []), "endpointEpoch", "pin", "cwd", "model", ...(Object.hasOwn(value, "status") ? ["status"] : [])]);
+}
 function rosterGroup(value: unknown): value is LinkMachineGroup {
   return record(value) && fields(value, ["machineId", "label", "rows"]) && identifier(value.machineId)
     && label(value.label) && Array.isArray(value.rows) && value.rows.every(rosterRow);
@@ -205,15 +217,18 @@ function result(value: Record<string, unknown>): value is Record<string, unknown
         && (!hasTarget || record(target) && fields(target, ["machineId", "label", "generation"])
           && identifier(target.machineId) && label(target.label) && identifier(target.generation));
     }
-    case "roster":
-      return refusal(outcome) || outcome.kind === "page" && fields(outcome, ["kind", "rows", "nextCursor", "complete"])
-        && Array.isArray(outcome.rows) && outcome.rows.every(rosterRow)
+    case "roster": {
+      const machine = Object.hasOwn(outcome, "machine");
+      return refusal(outcome) || outcome.kind === "page" && fields(outcome, ["kind", "rows", "nextCursor", "complete", ...(machine ? ["machine"] : [])])
+        && (!machine || outcome.machine === true) && Array.isArray(outcome.rows)
+        && outcome.rows.every(row => machine ? rosterSessionRow(row) : rosterRow(row))
         && (outcome.nextCursor === null || identifier(outcome.nextCursor)) && typeof outcome.complete === "boolean"
         && (!outcome.complete || outcome.nextCursor === null)
         || outcome.kind === "roster" && fields(outcome, ["kind", "groups", "issues", "partial"])
         && Array.isArray(outcome.groups) && outcome.groups.every(rosterGroup)
         && Array.isArray(outcome.issues) && outcome.issues.every(rosterIssue)
         && typeof outcome.partial === "boolean" && (outcome.partial || outcome.issues.length === 0);
+    }
     case "fence":
     case "unfence":
       return refusal(outcome) || outcome.kind === "ack" && fields(outcome, ["kind", "sessionId", "fenceId"])
@@ -299,7 +314,7 @@ export function decodeHubToBoxLinkOperation(raw: unknown): HubToBoxLinkOperation
   const operation = decodeOperationShape(raw);
   if (!operation || operation.kind === "deliver"
       || operation.kind === "result" && (operation.for === "fence" || operation.for === "unfence"
-        || operation.for === "roster" && operation.outcome.kind === "page")) return null;
+        || operation.for === "roster" && operation.outcome.kind === "page" && operation.outcome.machine !== true)) return null;
   return operation;
 }
 /** Validate an operation for the selected direction. The carrier also checks original frame bytes. */

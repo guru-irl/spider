@@ -242,7 +242,11 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     try { live = await options.liveSessions(control.session); }
     catch { return refuse({ code: "home-unavailable", message: "The local session catalog could not be read safely.", nextStep: "Run spider roam doctor to check the local sessions, then retry." }); }
   }
-  let resolved = resolveControlSession(control.session, [...catalog, ...live]);
+  // A verified name in the transcript tail is newer than its catalog entry.
+  const liveNames = new Map(live.filter(row => !row.broken && row.name !== null).map(row => [row.id, row.name]));
+  const effectiveCatalog = catalog.map(row => liveNames.has(row.id) ? { ...row, name: liveNames.get(row.id)! } : row);
+  const candidates = [...effectiveCatalog, ...live];
+  let resolved = resolveControlSession(control.session, candidates);
   // Fresh native sessions have no project row yet. Only a full Pi UUID with
   // one local transcript can bypass the catalog; the hub verifies it again.
   if ("reason" in resolved && !resolved.candidates.length && control.kind === "relocate" && options.hasNativeSession &&
@@ -260,10 +264,10 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   // For a name, an unreadable or truncated transcript remains a possible
   // collision only when the catalog has no name for that live session.
   const idPrefix = resolved.sessionId.startsWith(control.session) &&
-    ![...catalog, ...live].some(row => row.name === control.session);
+    !candidates.some(row => row.name === control.session);
   if (control.session !== resolved.sessionId && live.some(row => row.id !== resolved.sessionId &&
       (row.nameIncomplete || row.broken && row.name === null) &&
-      !catalog.some(entry => entry.id === row.id && entry.name !== null) &&
+      !effectiveCatalog.some(entry => entry.id === row.id && entry.name !== null) &&
       (!idPrefix || row.id.startsWith(control.session)))) return refuse({
     code: "ambiguous-session", message: "A live session name could not be verified within the lookup limit.",
     nextStep: "Retry with the full session ID.",

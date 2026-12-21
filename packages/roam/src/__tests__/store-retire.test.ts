@@ -140,7 +140,8 @@ it("records an unlocated transcript only after proving the stale binding root ab
 });
 
 it.each(['absent-registration','stub-store'] as const)('holds %s cwd-dependent retirement for another macOS human',async kind=>{
-  const f=fixture(kind),uid=501,foreign=502;
+  const f=fixture(kind),uid=process.getuid!(),foreign=uid===501?502:501;
+  if (kind==='stub-store') {chmodSync(f.dbPath,0o600);chmodSync(dirname(f.dbPath),0o700);}
   if (kind==='absent-registration') {
     f.edit('INSERT INTO session_bindings VALUES (?,?,1)','session',f.project);
     writeFileSync(f.expectFile,canonicalJson([f.entry,bindingEntry(f)]),{mode:0o600});
@@ -1869,7 +1870,7 @@ it("ignores irrelevant lsof types and nameless pipes", () => {
 
 it("requires same-user coverage and applies modes only for another human UID", async () => {
   const f = fixture("stub-store"), uid = process.getuid!(), foreign = uid === 999 ? 998 : 999;
-  chmodSync(f.dbPath, 0o600); chmodSync(f.anchor, 0o770);
+  chmodSync(f.dbPath, 0o600); chmodSync(dirname(f.dbPath), 0o700); chmodSync(f.anchor, 0o770);
   const rows = [{ pid: 1, uid: 0 }, { pid: 2, uid: 499 }, { pid: 3, uid: 500 }].filter(row => row.uid !== uid);
   rows.push({ pid: 12, uid }, { pid: 13, uid: foreign });
   const trustedUids = Object.fromEntries(rows.filter(row => row.uid !== uid && row.uid < 501).map(row => [String(row.uid), 1]));
@@ -2086,7 +2087,7 @@ function deniedLinuxRetireFixture() {
     mkdirSync(join(dir, 'fd'), { recursive: true });
     writeFileSync(join(dir, 'stat'), `${pid} (fixture) S 1 1\n`);
     writeFileSync(join(dir, 'status'), `Uid:\t${account}\t${account}\t${account}\t${account}\n`);
-    if (argv) writeFileSync(join(dir, 'cmdline'), `${argv.join('\0')}\0`);
+    if (argv) {writeFileSync(join(dir, 'cmdline'), `${argv.join('\0')}\0`);writeFileSync(join(dir,'comm'),`${basename(argv[0])}\n`);}
     symlinkSync(f.anchor, join(dir, 'cwd'));
     if (options.held) symlinkSync(options.held, join(dir, 'fd', '3'));
     if (options.cwd) denied.add(join(dir, 'cwd'));
@@ -2195,6 +2196,19 @@ it('skips an inaccessible trusted system account', async () => {
   const { f, addProcess, port } = deniedLinuxRetireFixture();
   addProcess(101, null, { uid: 0, cwd: true, fd: true });
   await expect(retireStores({ ...f, holders: port })).resolves.toMatchObject({ entries: [expect.objectContaining({ kind: 'stub-store' })] });
+});
+
+it('reports a private store with an inaccessible other human as cwd-unknown, unless a holder is known', async () => {
+  const { f, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/editor'], { uid: 60000, cwd: true, fd: true });
+  chmodSync(dirname(f.dbPath),0o700);chmodSync(f.dbPath,0o600);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('cwd-unknown');
+  chmodSync(f.dbPath,0o644);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  chmodSync(f.dbPath,0o600);chmodSync(dirname(f.dbPath),0o755);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  addProcess(202, ['/usr/bin/editor'], { held: f.dbPath });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
 });
 
 it('holds an inaccessible other-human process even when its command is not Pi', async () => {

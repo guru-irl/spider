@@ -129,7 +129,7 @@ function inspect(path: string): Candidate {
     if (stat.nlink !== 1) return hold("multi-link");
     if (p === `${path}-wal` && stat.size !== 0) return hold("wal-nonempty");
   }
-  if (!sidecars.length) return { entry: { path, kind: "clean" }, files: [] };
+  if (!sidecars.length) return { entry: { path, kind: "clean" }, files: [path] };
   return { entry: { path, kind: "settle" }, files: [path, ...sidecars] };
 }
 
@@ -217,7 +217,12 @@ function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: Settle
 
 function privateFromOtherUsers(files: readonly string[]): boolean {
   try {
-    return files.every(file => (lstatSync(file).mode & 0o777) === 0o600);
+    const uid=process.getuid?.();
+    return uid!==undefined && files.every(file => {
+      const st=lstatSync(file), directory=dirname(file), parent=lstatSync(directory);
+      return st.isFile() && !st.isSymbolicLink() && st.uid===uid && (st.mode & 0o7777)===0o600 &&
+        parent.isDirectory() && !parent.isSymbolicLink() && parent.uid===uid && (parent.mode & 0o7777)===0o700 && realpathSync(directory)===directory;
+    });
   } catch { return false; }
 }
 
@@ -243,12 +248,12 @@ function planWithEvidence(paths: string[], deps: SettleDeps): PlanEvidence {
       if (error instanceof Error && error.message === "sidecar-changed") return { path: entry.path, kind: "hold", reason: "changed" };
       throw error;
     }
-    if (current.entry.kind !== "settle") return current.entry;
-    if (entry.kind !== "settle" || JSON.stringify(files) !== JSON.stringify(current.files)) return { path: entry.path, kind: "hold", reason: "changed" };
+    if (current.entry.kind === "hold") return current.entry;
+    if (entry.kind !== current.entry.kind || JSON.stringify(files) !== JSON.stringify(current.files)) return { path: entry.path, kind: "hold", reason: "changed" };
     const pids = new Set(files.flatMap(file => holders.get(file) ?? []));
     if (pids.size) return { path: entry.path, kind: "hold", reason: `held:${pids.size}` };
-    if (holders.requiresPrivate && !privateFromOtherUsers(files)) return { path: entry.path, kind: "hold", reason: "holder-unknown" };
-    scannedFiles.set(entry.path, current.files);
+    if (holders.fallbackProcesses || holders.requiresPrivate && !privateFromOtherUsers(files)) return { path: entry.path, kind: "hold", reason: "holder-unknown" };
+    if (current.entry.kind === "settle") scannedFiles.set(entry.path, current.files);
     return current.entry;
   });
   return { entries, skippedUids: holders.skippedUids ?? {}, fallbackProcesses: holders.fallbackProcesses ?? 0, requiresPrivate: holders.requiresPrivate ?? false, otherHuman: holders.otherHuman ?? false, files: scannedFiles };

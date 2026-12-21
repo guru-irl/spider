@@ -97,11 +97,11 @@ it('excludes stray holders and uninhibited restarters before settlement, then cl
   for (const file of [global,journal,stray]) writeFileSync(file,'fixture',{mode:0o600});
   const site={...f.site,root,agentDir:agent},q={run:'run',action:digest,role:'act',verb:'db:settle',step:'prepare',target:site.machine} as Request;
   const former={machine:site.machine,stores:[global,stray],state:[journal],transcripts:[]};
-  let held=false,inhibited=true,incomplete=false,ownerBirth:string|null=null,holderPid=555;const scanned:string[][]=[];
+  let held=false,inhibited=true,incomplete=false,otherHuman=false,ownerBirth:string|null=null,holderPid=555;const scanned:string[][]=[];
   const io={async former(){return former;},async roster(){return {owners:[{session:'saved',pid:71,birth:'old'}],stopped:['saved']};},
     async probe(pid:number){return pid===71?(ownerBirth?{birth:ownerBirth}:null):{birth:'step'};},async step(){return {pid:99,birth:'step'};},
     async restarters(){return inhibited?{strictness:'migration' as const,ok:true as const}:{strictness:'migration' as const,ok:false as const,reason:'unsafe'};},
-    holders(paths:readonly string[]){scanned.push([...paths]);return Object.assign(new Map(held?[[stray,[holderPid]]]:[]),{fallbackProcesses:incomplete?1:0});}};
+    holders(paths:readonly string[]){scanned.push([...paths]);return Object.assign(new Map(held?[[stray,[holderPid]]]:[]),{fallbackProcesses:incomplete?1:0,otherHuman,requiresPrivate:otherHuman});}};
   expect(await excludePreSettlementWriters(site,q,[root],[],io)).toEqual(former);
   expect(scanned[0]).toContain(stray);
   held=true;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
@@ -110,6 +110,14 @@ it('excludes stray holders and uninhibited restarters before settlement, then cl
   ownerBirth='old';await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
   ownerBirth='reused';await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);ownerBirth=null;
   incomplete=true;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');incomplete=false;
+  otherHuman=true;
+  for (const dirPath of [root,roam,agent,join(root,'work'),dir]) chmodSync(dirPath,0o700);
+  await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);
+  chmodSync(stray,0o644);
+  await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
+  chmodSync(stray,0o600);chmodSync(dir,0o755);
+  await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
+  otherHuman=false;
   inhibited=false;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('migration-restarters-required');
   const inventory={...f.inventory,sources:{...f.inventory.sources,machine:site.machine,globalRoot:root,transcriptRoots:[]},stores:[global],state:[journal]};
   expect(()=>requireWriterCoverage(site,inventory,former)).toThrow('ledger-writer-incomplete');

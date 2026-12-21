@@ -221,7 +221,7 @@ export type PreSettlementWriterIO = {
   /** Authenticated action and started record, including this process's birth. */
   step(site:Site,q:Request):Promise<{pid:number;birth:string}>;
   restarters(site:Site,q:Request):Promise<RestarterCheck>;
-  /** An all-process shared holder scan. Any inaccessible process must be reported. */
+  /** A shared holder scan with complete same-user coverage and UID trust evidence. */
   holders(paths:readonly string[]):HolderScan;
 };
 
@@ -303,6 +303,11 @@ export async function excludePreSettlementWriters(site:Site,q:Request,roots:read
           check(file===catalog || file===`${catalog}-journal` || file===`${catalog}-wal` || file===`${catalog}-shm` || file.startsWith(`${catalog}-mj`));
         }
       }
+    }
+    if (holders.requiresPrivate || holders.otherHuman) for (const file of paths) {
+      const info=await lstat(file), directory=dirname(file), parent=await lstat(directory);
+      check(info.isFile() && !info.isSymbolicLink() && info.uid===process.getuid!() && info.nlink===1 && (info.mode & 0o7777)===0o600 &&
+        parent.isDirectory() && !parent.isSymbolicLink() && parent.uid===process.getuid!() && (parent.mode & 0o7777)===0o700 && await realpath(directory)===directory);
     }
     check((await io.probe(own.pid))?.birth===own.birth && canonicalJson({site,q,roots,known})===seal);
     return {former,roster,paths};

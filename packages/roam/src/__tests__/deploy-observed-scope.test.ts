@@ -23,7 +23,7 @@ function site(options: { alias?: string; machineRow?: boolean; collision?: boole
   }));
   const config = { enabled: true, role: "hub", machineId: hub, hubMachineId: hub, coreUnit: "fixture.service", peers,
     ...(options.alias === undefined ? {} : { intercom: { machineAlias: options.alias } }) };
-  const row = { name: "Inventory-Hub", globalRoot: root, runtime: { directory: "/agent", commands: {} } };
+  const row = { name: "inventory-hub.invalid", globalRoot: root, runtime: { directory: "/agent", commands: {} } };
   writeFileSync(join(root, "roam/config.json"), JSON.stringify(config), { mode: 0o600 });
   writeFileSync(join(root, "roam/machine.json"), JSON.stringify({ machineId: hub }), { mode: 0o600 });
   writeFileSync(join(root, "herdr/config.json"), JSON.stringify({ mode: "core-only", core: { binary: "/bin/hc", config: "/core" },
@@ -49,7 +49,7 @@ test("sanitizes and bounds the fallback like self-move", async ({ onTestFinished
 });
 
 test.for([
-  { options: { machineRow: true }, expected: "Inventory-Hub" },
+  { options: { machineRow: true }, expected: "inventory-hub.invalid" },
   { options: { machineRow: true, alias: "Intercom-Hub" }, expected: "Intercom-Hub" },
 ])("prefers configured aliases over the local label: $expected", async ({ options, expected }, { onTestFinished }) => {
   fixture.label = "Hub-Mac";

@@ -242,7 +242,8 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
         inventory:observed(state,machine,'db:inventory','convert'),backup:observed(state,machine,'db:backup-b')};
       return {kind:'conversion',pin:pin(machine,hash(request),'conversion.json',row)};
     };
-    return {refresh,async activateLoaders(state:MigrationState){expect(state.progress.converted).toBe(true);events.push('activation');},log:async()=>seed.log,fresh:async(p:Pin)=>read(p)} as channels.HubChannel;
+    const contain:channels.HubChannel['contain']=async()=>{events.push('contain');throw Error('unexpected containment');};
+    return {refresh,contain,async activateLoaders(state:MigrationState){expect(state.progress.converted).toBe(true);events.push('activation');},log:async()=>seed.log,fresh:async(p:Pin)=>read(p)} as channels.HubChannel;
   });
   vi.spyOn(physical,'physicalBindings').mockReturnValue({
     verify:(_,row,source,boundary)=>{
@@ -354,7 +355,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
       legacy:{},preparation:{inputDocument:unused},adapters:()=>({}),phases:new Map(deployPhases.map(v=>[v,fake.provider]))} as unknown as Awaited<ReturnType<HubJoin['plugin']>>;},
     apply:{
       async pins(_,m){events.push(`pins:${m}`);return {brokerSha256:sha} as unknown as Awaited<ReturnType<NonNullable<HubJoin['apply']>['pins']>>;},
-      async conversion(){return {ready,async contain(){events.push('contain');},
+      async conversion(){return {ready,
         providers:providers(['db:distribute','db:repeat','db:preflight','db:apply','db:export','db:proof','db:committed'])};}},
   };
   os.start=async()=>{

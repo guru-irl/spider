@@ -61,6 +61,21 @@ function state(root: string): State | null {
   if (s.version !== 1 || !uuid.test(s.run) || !Number.isSafeInteger(s.generation) || s.generation < 0 || !['closed', 'services', 'roster', 'normal'].includes(s.mode)) throw Error('admission-invalid');
   return s;
 }
+/** A conversion hold may only narrow admission for its own generation. Do
+ * not adopt a foreign run, reset a generation or invalidate a later grant. */
+export async function recloseAdmission(root:string,run:string,expected:number):Promise<number>{
+  if(!uuid.test(run) || !deployEnrolled(root) || !Number.isSafeInteger(expected) || expected<0)throw Error('containment-conflict');
+  return withMaintenanceLock(root,async()=>{
+    const current=await readAdmission(root);
+    if(current.state!=='valid' || current.run!==run)throw Error('containment-conflict');
+    if(current.mode==='closed' && (current.generation===expected || current.generation===expected+1))return current.generation;
+    if(current.generation!==expected || state(root)?.generation!==expected)throw Error('containment-conflict');
+    await publishNextMaintenanceGeneration(root,generation=>writePrivateJson(stateFile(root),{version:1,run,generation,mode:'closed'}));
+    const after=await readAdmission(root);
+    if(after.state!=='valid' || after.mode!=='closed' || after.run!==run || after.generation!==expected+1)throw Error('containment-conflict');
+    return after.generation;
+  });
+}
 export async function setAdmission(root: string, run: string, mode: Mode): Promise<void> {
   if (!deployEnrolled(root)) throw Error('admission-not-enrolled');
   if (!uuid.test(run) || !['closed', 'services', 'roster', 'normal'].includes(mode)) throw Error('admission-invalid');

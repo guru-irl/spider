@@ -3,7 +3,7 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
-import { canonicalJson, actionId, artifactPath, encodeReceipt, encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, parseSession, type Request, type WireReceipt } from "../deploy-wire";
+import { parseTrialInput, parseTrialResponse, canonicalJson, actionId, artifactPath, encodeReceipt, encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, parseSession, type Request, type WireReceipt } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
 
 const parent = "00000000-0000-4000-8000-000000000001", machine = "00000000-0000-4000-8000-000000000002";
@@ -218,4 +218,15 @@ test("a shared route launch stays in flight until the provider finishes", async 
 
 test.each([["/a=b","/entry"],["/node","/a=b"]])("rejects assignment operands %s and %s", (node,entry) => {
   expect(() => jobArgv(node,entry,q,"/root","act")).toThrow();
+});
+
+test('conversion containment binds an independent nonce to the current journal and conversion root',()=>{
+  const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
+  const request={head:zero,root:action,nonce},response={...request,run:parent,machine,generation:7};
+  expect(parseTrialInput('contain',encode(request))).toEqual(request);
+  expect(parseTrialResponse('contain',encode(response))).toEqual(response);
+  for(const bad of [{...request,root:parent},{head:zero,root:action},{...request,mode:'normal'}])
+    expect(()=>parseTrialInput('contain',encode(bad))).toThrow();
+  for(const bad of [{...response,generation:-1},{...response,head:parent},{...response,machine:zero}])
+    expect(()=>parseTrialResponse('contain',encode(bad))).toThrow();
 });

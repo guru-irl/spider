@@ -31,6 +31,16 @@ export function requireConverted(state:MigrationState,machine:string):void {
     writes.some(c=>c.target===machine && c.verb==='db:committed'));
 }
 
+/** A hold is not a service permit. It is valid only for the in-flight
+ * conversion that already reserved the first database write. */
+export function containmentRoot(state:MigrationState):string {
+  const roots=state.roots.filter(r=>r.intent.step==='convert' && !r.result);
+  requireLatch(state.spec.cut.mode==='apply' && state.outcome==='active' && !state.progress.converted && !state.progress.ready &&
+    state.firstApply && state.applyIntent && roots.length===1 && roots[0].intent.action===state.applyIntent.child.parent &&
+    !state.events.some(e=>e.kind==='revoke-permits'));
+  return roots[0].intent.action;
+}
+
 /** Installation does not issue a second stop receipt. The activation barrier
  * must resample the original stopped set, never an install or verify action. */
 export function coldOrigin(state:MigrationState,machine:string):MigrationState['targets'][number]['history'][number]{

@@ -6,7 +6,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {expect,it,onTestFinished,vi} from "vitest";
 import {deployFakes} from "./deploy-fakes";
-import {bindLaunch,consumeLaunch,grantLaunch,readBoundLaunch,revokePermits,setAdmission} from "../deploy-admission";
+import {bindLaunch,consumeLaunch,grantLaunch,readBoundLaunch,revokePermits,setAdmission,readAdmission,recloseAdmission} from "../deploy-admission";
 import {phaseFence} from "../deploy-phase-fence";
 import type {Request} from "../deploy-wire";
 
@@ -49,4 +49,20 @@ it("admits empty restart evidence only at the roster fence",async()=>{
   expect(await phaseFence(site,{...q,session:f.session},0)).toBe(false);
   await setAdmission(f.root,f.run,"normal");
   expect(await phaseFence(site,q,0)).toBe(false);
+});
+
+it("conversion containment closes only its own generation once and fences the previous launch claim",async()=>{
+  const f=await fixture(),before=await readAdmission(f.root);
+  expect(before).toEqual({state:'valid',mode:'roster',generation:0,run:f.run});
+  await expect(recloseAdmission(f.root,randomUUID(),0)).rejects.toThrow('containment-conflict');
+  await expect(recloseAdmission(f.root,f.run,1)).rejects.toThrow('containment-conflict');
+  expect(await readAdmission(f.root)).toEqual(before);
+  expect(await recloseAdmission(f.root,f.run,0)).toBe(1);
+  expect(await readAdmission(f.root)).toEqual({state:'valid',mode:'closed',generation:1,run:f.run});
+  expect(await recloseAdmission(f.root,f.run,0)).toBe(1);
+  expect(await recloseAdmission(f.root,f.run,1)).toBe(1);
+  expect(await f.bind()).toBeNull();
+  await setAdmission(f.root,f.run,'services');
+  await expect(recloseAdmission(f.root,f.run,0)).rejects.toThrow('containment-conflict');
+  expect(await readAdmission(f.root)).toMatchObject({mode:'services',generation:1});
 });

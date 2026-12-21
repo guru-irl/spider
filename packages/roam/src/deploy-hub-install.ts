@@ -22,14 +22,14 @@ import {parsePreflightInputs,refreshingPreconditions,type SiteReadiness} from '.
 import {hubChannel,requireHub,same,digest,encode,type EnrollmentReader,type Machine,type HubChannel} from './deploy-hub-channel';
 import {hubPreparation} from './deploy-hub-preparation';
 import {conversionSeal,physicalDelivery} from './deploy-hub-delivery';
-import {applyCensus,physicalBindings} from './deploy-hub-bindings';
+import {applyCensus,containConversion,physicalBindings} from './deploy-hub-bindings';
 import type {MigrationJournal} from './fleet-migration';
 import type {DeployOperation} from './deploy-approve';
 
 export type HubJoin={
   apply?:{
     pins(owner:OwnerDeployment,machine:Machine):Promise<Omit<SitePins,'stage'|'priorGeneration'|'preflight'>>;
-    conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'sealed'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,'activateLoaders'>}>;
+    conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'sealed'|'contain'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,'activateLoaders'>}>;
   };
   /** Each new worker process independently opens its enrolled local authority. */
   site(site:Site,run:string):Omit<SiteBindings,'ports'>;
@@ -183,7 +183,8 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
       };
       const io=spec.cut.mode==='apply' && ports.apply?await ports.apply.conversion(owner,trial,connected):undefined;
       const hub=owner.sites.get(spec.hub)!.ctx.site;
-      const conversion=io && {...io,...physicalScan(trial.record,connected),sealed:conversionSeal(hub,connected,()=>trial.record.read()),ready:{...io.ready,
+      const conversion=io && {...io,...physicalScan(trial.record,connected),contain:containConversion(()=>trial.record.read(),connected),
+        sealed:conversionSeal(hub,connected,()=>trial.record.read()),ready:{...io.ready,
         async activateLoaders(){await connected.activateLoaders(await trial.record.read());}}};
       const preparation=hubPreparation(hub,connected,owner.retained.scope,()=>trial.record.read());
       return {services,conversion,plugin:{...plugin,preparation:{...preparation,inputDocument:trialInputDocument(preparation.inputDocument)},

@@ -246,7 +246,9 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
       await guard();
     } catch (error) {
       if (!forward && !(error instanceof ForwardOnly)) throw error;
-      try { await p.contain(d); } finally { throw new ForwardOnly(error); }
+      try { await p.contain(d); }
+      catch { throw new ForwardOnly(Error('ledger-containment-unverified')); }
+      throw new ForwardOnly(error);
     }
   };
 }

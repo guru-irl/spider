@@ -1,4 +1,5 @@
-import {coldOrigin} from './deploy-migration-install';
+import {recloseAdmission} from './deploy-admission';
+import {coldOrigin,containmentRoot} from './deploy-migration-install';
 import {settleInterruptedPause} from './deploy-pause-hold';
 import {macLaunchRoot} from './deploy-mac-pointer';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
@@ -292,6 +293,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
   return {
     confirmNoChange,
     'recover-manager':(site,q,input)=>recoverManagerJob(bindings,site,q,input,'trial'),
+    async contain(){throw Error('trial-containment-forbidden');},
     async activate(site,q,input){
       const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
       const target={...site,[ledgerSources]:physicalSources(record)};
@@ -340,6 +342,13 @@ export function applyJobSource(bindings:SiteBindings,expectedHead:string):Return
   const handlers:ReturnType<typeof siteHandlers>={
     confirmNoChange,activate:siteHandlers(bindings).activate,
     'recover-manager':(site,q,input)=>recoverManagerJob(bindings,site,q,input,'apply'),
+    async contain(site,q,input){
+      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
+      requireSite(containmentRoot(await record.current())===input.root,'containment-origin');
+      const generation=await recloseAdmission(site.root,q.run,record.approved.generations[site.machine]);
+      requireSite(containmentRoot(await record.current())===input.root,'containment-origin');
+      return {...input,run:q.run,machine:site.machine,generation};
+    },
     async refresh(site,q,input){
       const ctx=await physicalApplyGrant(site,q.run,input.head,bindings);
       if(input.kind!=='permit') {

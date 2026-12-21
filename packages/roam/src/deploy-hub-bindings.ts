@@ -1,4 +1,4 @@
-import {coldOrigin} from './deploy-migration-install';
+import {coldOrigin,containmentRoot} from './deploy-migration-install';
 import {checkDeliveryVerdicts} from './deploy-ledger-delivery';
 import {canonicalScopedJson} from '@spider/db-core/roam/scoped-prefix';
 import {parseRoamJson} from '@spider/db-core/roam/codec';
@@ -63,6 +63,22 @@ export function applyCensus(channel:HubChannel,admit:ApplyAdmission):ApplyAdmiss
       requireHub(row.value.proof.expiresAt>now,'apply-census-expired');
     }
     return now>=at && now>=spec.cut.window.start && now<spec.cut.window.end;
+  };
+}
+/** Never terminate a database actor. Reclose the same run on every site,
+ * including when a peer is unreachable. A changed generation stays held. */
+export function containConversion(head:()=>Promise<MigrationState>,channel:HubChannel):import('./deploy-ledger-apply').ApplyPorts['contain'] {
+  return async d=>{
+    const state=await head(),{spec,revision}=state,root=containmentRoot(state);
+    requireHub(state.specSha256===d.run.specSha256 && same(spec.cut,d.cut) && spec.machines.length===8 &&
+      new Set(spec.machines).size===8,'containment-head');
+    const held=await Promise.allSettled(spec.machines.map(async machine=>{
+      const generation=await channel.contain(machine,root,revision);
+      return generation===spec.generations[machine];
+    }));
+    const current=await head();
+    if(held.some(row=>row.status!=='fulfilled' || !row.value) || current.revision!==revision || current.specSha256!==state.specSha256)
+      throw Error('ledger-containment-unverified');
   };
 }
 export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,head:()=>Promise<MigrationState>):Omit<TrialCompositionIO,'retirement'> {

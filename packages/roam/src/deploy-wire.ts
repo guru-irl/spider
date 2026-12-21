@@ -240,7 +240,7 @@ export function snapshotArgv(root:string,q:SnapshotRequest):readonly string[] {
     "roam","deploy-job","--role","observe","--run",q.run,"--action",q.action,"--root",root,"--request",sha,"--slot",`observe-${q.nonce.replaceAll("-","")}`];
 }
 
-export const trialVerbs=['activate','refresh','revoke','roster','settle','dispatch','attest','deliver','recover-manager'] as const;
+export const trialVerbs=['activate','contain','refresh','revoke','roster','settle','dispatch','attest','deliver','recover-manager'] as const;
 export type TrialVerb=typeof trialVerbs[number];
 export type TrialRequest={run:string;action:Digest;slot:'act';verb:TrialVerb;inputsSha256:Digest};
 export type TrialHead={seq:number;prev:Digest|null;digest:Digest};
@@ -248,6 +248,7 @@ type TrialPin=import('./fleet-pin-types').Pin;
 type TrialRef=TrialPin['ref'];
 export type TrialInputs={
   activate:{head:Digest;root:Digest};
+  contain:{head:Digest;root:Digest;nonce:string};
   deliver:{head:TrialHead;approved:string;log:string};
   refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold'|'interrupted-pause';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'backup'|'handler'|'cohort'|'sync-status';source:TrialPin;nonce:string});
   revoke:{head:Digest;unchanged?:Digest};
@@ -259,6 +260,7 @@ export type TrialInputs={
 };
 export type TrialOutputs={
   activate:TrialPin;
+  contain:TrialInputs['contain'] & {run:string;machine:MachineId;generation:number};
   deliver:{head:Digest};
   refresh:{kind:'cold-hold';reason:'herdr-core-restarted'|'terminal-drift'}|{kind:'permit'|'readiness'|'backup'|'conversion'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
@@ -310,6 +312,7 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
     case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
     case 'roster':check(shape(v,'head'));break;
     case 'recover-manager':check(shape(v,'head nonce') && isMachineId(v.nonce));break;
+    case 'contain':check(shape(v,'head root nonce') && digest(v.root) && isMachineId(v.nonce));break;
     case 'activate':case 'settle':check(shape(v,'head root') && digest(v.root));break;
     case 'dispatch':check(shape(v,'head root operation') && digest(v.root) && trialOperation(v.operation));break;
     case 'attest':check(shape(v,'head root receipt data') && digest(v.root) && trialRef(v.receipt) && typeof v.data==='string' && Buffer.byteLength(v.data)===v.receipt.artifact.bytes);break;
@@ -334,6 +337,8 @@ export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):Tri
     case 'recover-manager':check(shape(v,'status') && (v.status==='none'||v.status==='pending'||v.status==='recovered') ||
       shape(v,'status reason') && v.status==='held' && (v.reason==='manager-recovery-after-latch'||v.reason==='manager-recovery-unproven'||v.reason==='keep-recovery-unavailable'));break;
     case 'settle':check(shape(v,'pending syncRevoked launchesRevoked') && uint(v.pending) && typeof v.syncRevoked==='boolean' && typeof v.launchesRevoked==='boolean');break;
+    case 'contain':check(shape(v,'head root nonce run machine generation') && digest(v.head) && digest(v.root) &&
+      isMachineId(v.nonce) && isMachineId(v.run) && isMachineId(v.machine) && uint(v.generation));break;
     case 'activate':case 'dispatch':check(trialPin(v));break;
     case 'attest':check(shape(v,'kind role pin observation expiresAt') && v.kind==='proof' && v.role==='restored' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     default:throw Error('invalid-input');

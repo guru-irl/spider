@@ -1,0 +1,21 @@
+import type { Cut } from "./deploy-cut-types";
+export type { Mode, Cut } from "./deploy-cut-types";
+import type { MachineId } from "@spider/db-core/roam/types";
+import type { Digest, FleetRun } from "./fleet-record";
+import type { Artifact, DbVerb, Provider, Request, Site, Stage } from "./deploy-wire";
+export type { DbVerb } from "./deploy-wire";
+import type { Release } from "./deploy-release";
+import type { InhibitionJournal, RestarterCheck } from "./deploy-inhibit";
+import type { CensusResult } from "./deploy-roster";
+
+export type At = Stage["manifest"]["from"];
+export type Ref = InhibitionJournal;
+export type Pin = {machine:MachineId;ref:Ref};
+export type Cold = (site:Site,at:At)=>Promise<{census:CensusResult;restarters:RestarterCheck}>;
+export type Inputs = <T>(site:Site,q:Request,parse:(v:unknown)=>T)=>T;
+export type PrepareVerb = "db:list"|"db:settle"|"db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";
+export type WriteVerb = "db:apply"|"db:export"|"db:proof"|"db:committed";
+export type Extra = "prepare"|"seal"|"convert"|"ready";
+export type Driver = {run:FleetRun;cut:Cut;sites:readonly MachineId[];effect(target:MachineId,verb:DbVerb,input:Ref,sample?:number):Promise<Ref>;read(target:MachineId,ref:Ref):Promise<Buffer>;transfer(from:MachineId,to:MachineId,ref:Ref):Promise<Ref>;check():Promise<void>};
+export type Hook = (site:Site,q:Request)=>Promise<Artifact>;
+export type Migration<D extends Driver = Driver> = {id:"ledger-v15";preflight:(site:Site,release:Release,at:At)=>Promise<Artifact>;fence:Hook;restoreShim:Hook;prepare:(d:D)=>Promise<Ref>;convert:(d:D,plan:Ref)=>Promise<void>;ready:(d:D)=>Promise<void>;providers:ReadonlyMap<DbVerb,Provider>};

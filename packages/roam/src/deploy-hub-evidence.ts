@@ -129,8 +129,15 @@ export function retainedEvidence(spec:MigrationSpec,hub:Site):{
         case 'inputs':read(e.pin);return true;
         case 'transfer':return read(e.pin).equals(read(e.source));
         case 'observation':read(e.source);read(e.pin);return true;
-        case 'finish':return !!e.pin && !!read(e.pin);
-        case 'close':return (e.outcome==='trial-complete' || e.outcome==='trial-restored' && e.effects.every(effect=>!!read(effect.pin))) && source===null;
+        case 'finish': {
+          if (!e.pin) return false;
+          const bytes=read(e.pin);
+          if (spec.cut.mode!=='apply' || !source || !('intent' in source) || source.intent.step==='prepare')return true;
+          const value=strictFleetJson(bytes) as {run:string;specSha256:string;action:string;step:string;sites:Machine[];plan:string};
+          return bytes.equals(encode(value)) && value.run===spec.run && value.specSha256===specSha256 && value.action===e.action &&
+            value.step===source.intent.step && same(value.sites,spec.machines) && /^[a-f0-9]{64}$/.test(value.plan);
+        }
+        case 'close':return (spec.cut.mode==='apply' && e.outcome==='completed' || e.outcome==='trial-complete' || e.outcome==='trial-restored' && e.effects.every(effect=>!!read(effect.pin))) && source===null;
         case 'result': {
           if (e.outcome!=='success') return e.pin===null;
           check(source && 'verb' in source && 'nonce' in source);

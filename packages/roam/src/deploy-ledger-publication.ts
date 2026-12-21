@@ -132,7 +132,7 @@ export function createLedgerPublication(p:PublicationPorts):{ledgerPublication(s
           requireValid(p.boxRecord);
           const saved=await p.boxRecord(site,q,structuredClone(binding));
           requireValid(saved.sha===binding.archiveSha256 && saved.manifestSha256===binding.manifestSha256 &&
-            saved.path===resolve(binding.packageDir,".spider-deploy/published.json"));
+            saved.path===resolve(binding.packageDir,"../../..",".spider-deploy/published.json"));
         }
         const readback = await p.installed(d,pin,shim.sha256);
         requireValid(readback && readback.machine === pin.machine && readback.shimSha256 === shim.sha256 && readback.checks &&

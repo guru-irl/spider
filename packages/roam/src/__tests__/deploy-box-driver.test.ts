@@ -1,3 +1,5 @@
+import {activateMigrationShim} from '../deploy-migration-adoption';
+import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -84,7 +86,7 @@ async function fixture(crashOrdinal: number) {
   };
   const real = createBoxDriver(deps), driver: PublicationDriver = { ...real,
     async prepare(...args) { const result = await real.prepare(...args); observed = result.replacements; return result; } };
-  return { site, root, outer, inputs, first, second, observerNonce, oldPkg, newPkg, newRoot, pointer, shimPath, newShim, launcher, unitPath, driver,
+  return { deps, site, root, outer, inputs, first, second, observerNonce, oldPkg, newPkg, newRoot, pointer, shimPath, newShim, launcher, unitPath, driver,
     observed: () => observed!, setInputs: (value: InstallInputs) => { bound = value; }, setRunning: () => { running = true; },
     gates: () => gates, reloads: () => reloads, starts: () => starts };
 }
@@ -170,4 +172,43 @@ it.each([2, 4, 5])("continues a real box publication after replacement ordinal %
   expect(claim.name).toBe("publication.json"); expect(JSON.parse(readFileSync(f.pointer, "utf8"))).toBe(f.newPkg);
   expect(readFileSync(f.shimPath)).toEqual(f.newShim); expect(readFileSync(f.unitPath, "utf8")).toContain(join(f.newPkg, "dist/roam/supervisor.mjs"));
   expect(f.gates()).toBe(1); expect(f.reloads()).toBe(1); expect(f.starts()).toBe(0);
+});
+
+it('requires a site conversion latch and publishes the migration with the run notice still inert',async()=>{
+  const f=await fixture(99),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const driver=createBoxDriver({...f.deps,migration:m.migration});
+  const publish=()=>publishBox(f.site,f.first,driver);
+  const latch=m.state.firstApply;
+  m.state.firstApply=null;
+  await expect(publish()).rejects.toThrow('migration-install-latch');
+  m.state.firstApply=latch;m.state.progress.converted=false;
+  await expect(publish()).rejects.toThrow('migration-install-latch');
+  m.state.progress.converted=true;
+  expect(m.calls()).toBe(0);
+  expect((await publish()).name).toBe('publication.json');
+  expect(m.calls()).toBe(1);
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
+});
+
+it('activates only the retained successor at adoption and verifies it again on replay',async()=>{
+  const f=await fixture(99),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
+  const request={...f.first,step:'adoption' as const,verb:'adoption' as const,action:'c'.repeat(64),revision:2};
+  const history=m.state.targets[0].history;
+  Object.assign(history[0],{result:{kind:'success'}});
+  history.push({...history[0],intent:{target:f.site.machine,action:request.action,step:'adoption'},revision:2,result:null});
+  m.state.revision=2;
+  const activate=()=>activateMigrationShim(m.migration.record,request,async()=>f.newShim);
+  await expect(activate()).rejects.toThrow('migration-adoption');
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
+  m.state.progress.ready=true;
+  await activate();
+  expect(readFileSync(m.shim)).toEqual(f.newShim);
+  await activate();
+  expect(readFileSync(m.shim)).toEqual(f.newShim);
+  writeFileSync(m.shim,'unexpected');
+  await expect(activate()).rejects.toThrow('migration-adoption');
+  expect(readFileSync(m.shim,'utf8')).toBe('unexpected');
 });

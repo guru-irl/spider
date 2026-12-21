@@ -1,3 +1,4 @@
+import {inertNotice} from '../deploy-legacy-shim';
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -409,7 +410,8 @@ test("migration plans never downgrade installation or successor evidence to comp
     id: "ledger-v15", mode: "apply", attempt: randomUUID(), approval: d, scope: d, release: d, old: { [f.machine]: d },
     helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
   };
-  expect((await f.plan("install")).inputs).toMatchObject({ publication: { strictness: "migration" } });
+  const inert=createHash('sha256').update(inertNotice(f.run.spec.run)).digest('hex');
+  expect((await f.plan("install")).inputs).toMatchObject({ publication: { strictness: "migration",shimSha256:d },verification:{shim:{sha256:inert}} });
   expect((await f.plan("restart", f.session)).inputs).toMatchObject({ strict: "migration" });
   f.record.launches[f.session] = { ref: f.record.roster, owner: { pid: 2, birth: "new" } };
   expect((await f.plan("adoption", f.session)).inputs).toMatchObject({ strictness: "migration" });

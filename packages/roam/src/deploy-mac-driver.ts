@@ -1,3 +1,4 @@
+import {migrationShim,type MigrationInstall} from './deploy-migration-install';
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -21,6 +22,7 @@ import { canonicalJson, strictFleetJson, type Request, type Site, type Stage } f
 
 export type PeerSlots = { peer: Peer; route: Peer };
 export type MacDriverPorts = {
+  migration?: MigrationInstall;
   readInputs: ReadInstallInputs;
   beforePublish: BeforePublish;
   managerDirectory: string;
@@ -175,7 +177,8 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
     stableConfig = deps.stableConfig ?? verifyMacStableConfig, readPeer = deps.readPeer ?? readVerifiedPeer;
   return { readInputs: deps.readInputs, beforePublish: deps.beforePublish, readStage, materials, verifyStage,
     async prepare(site, q, inputs, stage, material, currentPlan) {
-      if (site.role !== "hub" || !inputs.peers || !inputs.mac || inputs.strictness !== "compatible" || !inputs.inhibition.journal ||
+      const migration=await migrationShim(site,q,inputs,deps.migration);
+      if (site.role !== "hub" || !inputs.peers || !inputs.mac || (!migration && inputs.strictness !== "compatible") || !inputs.inhibition.journal ||
           inputs.before.launcher !== null || inputs.peers.some(peer => peer.outcome === "unknown")) throw Error("peer-outcomes-unverified");
       const artifacts = localReplacementArtifacts(site), prior = currentPlan ?? await priorReplacementPlan(site, q, inputs, artifacts);
       await stableConfig(site, inputs, prior);
@@ -190,7 +193,7 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
         try { return verifyInstalledTree(candidate, material.priorTree as PriorTree, inputs.before.tree) === inputs.before.tree; } catch { return false; }
       });
       if (oldLocations.length !== 1 || !prior && oldLocations[0] !== current) throw Error("installed-tree-unverified");
-      if (!prior) { const active = await publishedRecord(site); if (active.sha !== marker.archiveSha256) throw Error("published-record-unverified"); }
+      if (!prior) { const active = await publishedRecord(site,migration ? {mode:"inert",run:q.run} : undefined); if (active.sha !== marker.archiveSha256) throw Error("published-record-unverified"); }
       if (material.jobs.length !== 1 || material.jobs[0].mode !== "hub-v0" || material.jobs[0].label !== hubServiceLabel(site.root, "v0") ||
           material.jobs[0].definitionSha256 !== inputs.before.unit) throw Error("job-unverified");
       const unitPath = join(deps.managerDirectory, `${material.jobs[0].label}.plist`), shimPath = join(site.agentDir, "extensions/spider.ts");
@@ -199,11 +202,11 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
         unit: { path: unitPath, kind: "file", mode: 0o600, priorModes: [0o600, 0o644] }, link: { path: deps.cliLink, kind: "symlink" } });
       const [shimNow, unitNow, linkNow] = await Promise.all([files.read("shim"), files.read("unit"), files.read("link")]);
       const shimBefore = oldValue("shim", shimNow, prior), unitBefore = oldValue("unit", unitNow, prior),
-        oldShim = pinned(shimBefore, inputs.before.shim), oldUnit = pinned(unitBefore, inputs.before.unit), link = pinned(linkNow, inputs.before.link);
+        oldShim = pinned(shimBefore, migration ? hash(migration.inert) : inputs.before.shim), oldUnit = pinned(unitBefore, inputs.before.unit), link = pinned(linkNow, inputs.before.link);
       if (!oldShim || !oldUnit || !link || resolve(dirname(deps.cliLink), new TextDecoder("utf-8", { fatal: true }).decode(link)) !== join(current, "dist/roam/cli.mjs")) throw Error("link-unverified");
-      const bundle = join(current, "dist/extension.js"); assertShim(oldShim, bundle);
+      const bundle = join(current, "dist/extension.js"); if (!migration) assertShim(oldShim, bundle);
       const observedShim = currentPlan && decode(currentPlan.find(row => row.name === "shim")?.after ?? null);
-      const newShim = currentPlan ? observedShim : await (deps.generateShim ?? generatePinnedShim)(site, stage, bundle, inputs.shimSha256);
+      const newShim = migration ? migration.successor : currentPlan ? observedShim : await (deps.generateShim ?? generatePinnedShim)(site, stage, bundle, inputs.shimSha256);
       if (!newShim || hash(newShim) !== inputs.shimSha256) throw Error("evidence-conflict"); assertShim(newShim, bundle);
       const managed = hubServiceDefinition(site.root, deps.managerDirectory, "v0");
       if (!managed || ![unitBefore, unitNow].includes(b64(Buffer.from(managed.text)))) throw Error("job-unverified");
@@ -238,7 +241,7 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
       }
       const plan: Replacement[] = [
         { name: "copy", before: null, after: stage.workerSha256 }, { name: "record", before: null, after: recordHash },
-        { name: "shim", before: shimBefore, after: b64(newShim) },
+        { name: "shim", before: shimBefore, after: b64(migration?.inert ?? newShim) },
         { name: "rename-old", before: null, after: inputs.before.tree, publication: true },
         { name: "rename-new", before: "pending", after: "done", publication: true },
         { name: "marker", before: markerBefore, after: b64(newMarker) }, { name: "unit", before: unitBefore, after: b64(newUnit) },
@@ -270,7 +273,7 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
       async function checkHeld() {
         for (const peer of held) if (hash(encoded(slots(await readPeer(site, peer.machine)))) !== peer.sha) throw Error("peer-unverified");
       }
-      const replacements: ReplacementPorts = { ...artifacts, step: deps.step,
+      const replacements: ReplacementPorts = { migration: deps.migration, ...artifacts, step: deps.step,
         async gate() { await deps.guard(); await deps.unloaded(site); await stableConfig(site, inputs, plan); await checkHeld(); },
         async read(name) {
           if (name === "copy") return copyState();
@@ -313,7 +316,7 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
       return { plan, replacements, jobPorts,
         async verifyTarget() { if (!newTree(sibling) || await recordState() !== recordHash) throw Error("stage-unverified"); },
         async verifyFinal() {
-          const active = await publishedRecord(site);
+          const active = await publishedRecord(site,migration ? {mode:"inert",run:q.run} : undefined);
           if (active.sha !== stage.archiveSha256 || !newTree(current) || digestTree(previous) !== inputs.before.tree ||
               await files.read("link") !== linkNow) throw Error("evidence-conflict");
           await deps.unloaded(site); await checkHeld();

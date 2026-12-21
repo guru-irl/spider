@@ -1,3 +1,4 @@
+import {migrationShim,type MigrationInstall} from './deploy-migration-install';
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
@@ -283,7 +284,10 @@ export async function executePublicationArtifacts(site: Site, q: Request, driver
     async beforePublish(...args) {
       if (!(await driver.verifyStage(site, stage)).ok) throw Error("stage-unverified");
       await prepared.verifyTarget();
-      await driver.beforePublish(...args);
+      if(inputs.strictness==='migration') {
+        if(!source.migration)throw Error('migration-install-latch');
+        await source.migration.publication.beforePublish(...args);
+      }else await driver.beforePublish(...args);
     },
   };
   const journal = await publishReplacements(site, q, inputs, plan, ports);
@@ -464,6 +468,7 @@ export function localReplacementArtifacts(site: Site): Pick<ReplacementPorts, "s
   };
 }
 export type ReplacementPorts = {
+  migration?: MigrationInstall;
   read(name: string): Promise<string | null>;
   prepare(name: string, before: string | null, after: string | null): Promise<PreparedReplacement>;
   beforePublish?: BeforePublish;
@@ -566,6 +571,12 @@ async function saved(q: Request, name: string, value: unknown, ports: Pick<Repla
 export async function publishReplacements(site: Site, q: Request, raw: InstallInputs, plan: readonly Replacement[], ports: ReplacementPorts): Promise<InstallRef> {
   installRequest(site, q, "act");
   const inputs = parseInstallInputs(structuredClone(raw)); checkOrigins(inputs, q.run); plan = structuredClone(plan); planCheck(plan);
+  const migration=await migrationShim(site,q,inputs,ports.migration);
+  if(migration){
+    const shim=plan.find(row=>row.name==='shim');
+    if(!shim || shim.before!==migration.inert.toString('base64') || shim.after!==shim.before || shim.between!==undefined || !plan.some(row=>row.publication))
+      throw Error('migration-install-shim');
+  }
   const binding = bindingOf(inputs);
   await ports.gate();
   let states = await statesOf(plan, ports);
@@ -600,7 +611,8 @@ export async function publishReplacements(site: Site, q: Request, raw: InstallIn
       try {
         if (row.publication && prepared.wait) throw Error("install-input-invalid");
         if (row.publication && !publicationChecked) {
-          if (inputs.strictness !== "compatible" || !inputs.inhibition.journal || !ports.beforePublish) throw Error("inhibition-unverified");
+          if (!inputs.inhibition.journal || !ports.beforePublish) throw Error("inhibition-unverified");
+          if (migration) await migrationShim(site,q,inputs,ports.migration);
           await ports.beforePublish(site, inputs.inhibition.prior.artifact, inputs.inhibition.prior.from, inputs.inhibition.journal,
             inputs.route, { run: q.run, action: q.action, slot: "act" });
           publicationChecked = true;

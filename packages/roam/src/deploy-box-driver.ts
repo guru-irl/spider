@@ -1,3 +1,4 @@
+import {migrationShim,type MigrationInstall} from './deploy-migration-install';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -11,6 +12,7 @@ import { supervisorServiceDefinition } from "./relocate/service-install";
 import type { Request, Site, Stage } from "./deploy-wire";
 
 export type BoxDriverPorts = {
+  migration?: MigrationInstall;
   readInputs: ReadInstallInputs;
   beforePublish: BeforePublish;
   managerDirectory: string;
@@ -89,7 +91,8 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
   const verifyStage = deps.verifyStage ?? verifyLocalStage;
   return { readInputs: deps.readInputs, beforePublish: deps.beforePublish, readStage, materials, verifyStage,
     async prepare(site, q, inputs, stage, material, currentPlan) {
-      if (site.role !== "box" || inputs.peers !== undefined || inputs.mac !== undefined || inputs.strictness !== "compatible" || !inputs.inhibition.journal) throw Error("install-input-invalid");
+      const migration=await migrationShim(site,q,inputs,deps.migration);
+      if (site.role !== "box" || inputs.peers !== undefined || inputs.mac !== undefined || (!migration && inputs.strictness !== "compatible") || !inputs.inhibition.journal) throw Error("install-input-invalid");
       const artifacts = localReplacementArtifacts(site), prior = currentPlan ?? await priorReplacementPlan(site, q, inputs, artifacts);
       const pointerPath = join(site.root, "roam/active-release.json"), pointerIO = localReplacementFiles({ pointer: { path: pointerPath, kind: "file", mode: 0o600 } });
       const pointerNow = await pointerIO.read("pointer"), pointerBefore = oldValue("pointer", pointerNow, prior);
@@ -100,7 +103,7 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
       const match = /^(\/.*)\/spider-releases\/([a-f0-9]{64})\/node_modules\/@guru-irl\/spider$/.exec(oldPackage);
       if (!match || match[2] === stage.archiveSha256) throw Error("published-record-unverified");
       const prefix = path(match[1]), releases = join(prefix, "spider-releases"), release = join(releases, stage.archiveSha256);
-      const nextPackage = join(release, "node_modules/@guru-irl/spider"), active = await publishedRecord(site);
+      const nextPackage = join(release, "node_modules/@guru-irl/spider"), active = await publishedRecord(site,migration ? {mode:"inert",run:q.run} : undefined);
       if (active.sha !== match[2] && (!prior || active.sha !== stage.archiveSha256)) throw Error("published-record-unverified");
       verifyInstalledTree(oldPackage, material.priorTree as PriorTree, inputs.before.tree);
       if (material.jobs.length !== 1 || material.jobs[0].mode !== "supervisor-v0" ||
@@ -115,17 +118,17 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
       });
       const [shimNow, launcherNow, unitNow, linkNow] = await Promise.all([files.read("shim"), files.read("launcher"), files.read("unit"), files.read("link")]);
       const shimBefore = oldValue("shim", shimNow, prior), launcherBefore = oldValue("launcher", launcherNow, prior), unitBefore = oldValue("unit", unitNow, prior);
-      const oldShim = pinned(shimBefore, inputs.before.shim), oldLauncher = pinned(launcherBefore, inputs.before.launcher), oldUnit = pinned(unitBefore, inputs.before.unit);
+      const oldShim = pinned(shimBefore, migration ? hash(migration.inert) : inputs.before.shim), oldLauncher = pinned(launcherBefore, inputs.before.launcher), oldUnit = pinned(unitBefore, inputs.before.unit);
       pinned(linkNow, inputs.before.link);
       if (!oldShim || !oldUnit) throw Error("evidence-conflict");
-      assertShim(oldShim, join(oldPackage, "dist/extension.js"));
+      if (!migration) assertShim(oldShim, join(oldPackage, "dist/extension.js"));
       if (oldLauncher && text(oldLauncher).split("\n")[1] !== "# Installed by spider roam: `pi` on this box starts the roaming Pi with") throw Error("launcher-unmanaged");
       const launcherState = await deps.launcherState(deps.home);
       if (!(launcherState === "ok" || launcherState === "missing" && oldLauncher === null)) throw Error("launcher-unverified");
       const managed = supervisorServiceDefinition(deps.managerDirectory, site.root, true);
       if (!managed || ![unitBefore, unitNow].includes(b64(Buffer.from(managed.text)))) throw Error("job-unverified");
       const newBundle = join(nextPackage, "dist/extension.js"), observedShim = currentPlan && decode(currentPlan.find(row => row.name === "shim")?.after ?? null);
-      const newShim = currentPlan ? observedShim : await (deps.generateShim ?? generatePinnedShim)(site, stage, newBundle, inputs.shimSha256);
+      const newShim = migration ? migration.successor : currentPlan ? observedShim : await (deps.generateShim ?? generatePinnedShim)(site, stage, newBundle, inputs.shimSha256);
       if (!newShim || hash(newShim) !== inputs.shimSha256) throw Error("evidence-conflict"); assertShim(newShim, newBundle);
       const newLauncher = launcher(site.agentDir, site.root, join(prefix, "bin/pi"), stage.node.path);
       const jobPorts = { async definition() { return text(oldUnit); }, async program() { return join(nextPackage, "dist/roam/supervisor.mjs"); } };
@@ -133,7 +136,7 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
       const record = localPublicationRecord("record", release, material.record), recordHash = hash(material.record), newPointer = Buffer.from(JSON.stringify(nextPackage));
       const unitAfter = b64(newUnit), plan: Replacement[] = [
         { name: "copy", before: null, after: stage.workerSha256 }, { name: "record", before: null, after: recordHash },
-        { name: "shim", before: shimBefore, after: b64(newShim) }, { name: "launcher", before: launcherBefore, after: b64(newLauncher) },
+        { name: "shim", before: shimBefore, after: b64(migration?.inert ?? newShim) }, { name: "launcher", before: launcherBefore, after: b64(newLauncher) },
         { name: "pointer", before: pointerBefore, after: b64(newPointer), publication: true },
         { name: "unit", before: unitBefore, after: unitAfter }, { name: "reload", before: "pending", after: "done" },
       ];
@@ -162,7 +165,7 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
         const state = await deps.reloadState(); if (state === "unsafe") throw Error("job-unverified");
         return state === "clean" ? "done" : "pending";
       }
-      const replacements: ReplacementPorts = { ...artifacts, step: deps.step, async gate() { await deps.guard(); await deps.inactiveRaw(site); },
+      const replacements: ReplacementPorts = { migration: deps.migration, ...artifacts, step: deps.step, async gate() { await deps.guard(); await deps.inactiveRaw(site); },
         async read(name) {
           if (name === "copy") return copyState();
           if (name === "record") return record.read(name);
@@ -193,7 +196,7 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
           if (await copyState() !== stage.workerSha256 || await record.read("record") !== recordHash) throw Error("stage-unverified");
         },
         async verifyFinal() {
-          const installed = await publishedRecord(site);
+          const installed = await publishedRecord(site,migration ? {mode:"inert",run:q.run} : undefined);
           if (installed.sha !== stage.archiveSha256 || await copyState() !== stage.workerSha256 || await record.read("record") !== recordHash ||
               await files.read("link") !== linkNow || await reloadState() !== "done" || await deps.launcherState(deps.home) !== "ok") throw Error("evidence-conflict");
           await deps.inactiveRaw(site);

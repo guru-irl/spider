@@ -1,3 +1,5 @@
+import {activateMigrationShim} from './deploy-migration-adoption';
+import {inertNotice} from './deploy-legacy-shim';
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -304,12 +306,13 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
       ...pins.installed, version: 1, generation: closed, archiveSha256: spec.archiveSha256, workerSha256: stage.workerSha256,
       releaseSha256: spec.releaseSha256, build, homes, manifest: stage.manifest, releaseManifest: pins.manifest, settings, node: stage.node
     };
+    if (ports.cut) observe.shim = { ...observe.shim, sha256: hash(inertNotice(spec.run)) };
     const launchSha256 = hash(json({ launcher: observe.launcher.sha256, service: observe.service.sha256, node: stage.node.sha256, cli: join(observe.installedRoot, "dist/roam/cli.mjs") }));
     const expected = { generation: closed, filesSha256: stage.workerSha256, pointerSha256: observe.pointer.sha256, shimSha256: observe.shim.sha256, launchSha256 };
     const act: InstallInputs = {
       version: 1, archiveSha256: spec.archiveSha256, stage: stage.manifest, node: pins.node, priorTree, approval: pins.approval,
       manifest: pins.manifest, platforms: pins.platforms, roster, inhibition: { prior: external, journal }, strictness, route: preflight.route,
-      shimSha256: observe.shim.sha256, before: pins.before
+      shimSha256: pins.installed.shim.sha256, before: pins.before
     };
     check(priorTree.artifact.sha256 === pins.before.tree);
     if (site.role === "hub") {
@@ -714,6 +717,7 @@ export function cleanupStage(site: Site, run: string): number {
 
 export type ProductionProviderDependencies = {
   install: import("./deploy-install").ProductionInstallDependencies;
+  successor?(input:import('./deploy-box').InstallInputs):Promise<Buffer>;
   pause(site: Site, q: Request): import("./deploy-preflight").PauseBindingDependencies;
   restart: Omit<import("./deploy-supervisor").RestartPorts, "readInputs">;
   health: import("./deploy-health").HealthDependencies;
@@ -723,7 +727,16 @@ export type ProductionProviderDependencies = {
   migrationStop?: Provider;
 };
 export function productionProviders(deps: ProductionProviderDependencies): ReadonlyMap<Phase, Provider> {
-  const verifier = createProductionInstalledVerifier(deps.install.verification).verifyProvider;
+  const migration=deps.install.migration;
+  const verifier = createProductionInstalledVerifier(deps.install.verification,migration?.record.run).verifyProvider;
+  const adoption:Provider=migration ? {
+    async act(site,q){
+      check(deps.successor && same(site,migration.record.site));
+      await activateMigrationShim(migration.record,q,deps.successor);
+      return adoptionProvider.act(site,q);
+    },
+    observe:adoptionProvider.observe,
+  } : adoptionProvider;
   const registry = new Map(providers({
     preflightProvider, pauseProvider, stopProvider, withPauseInputs,
     pauseBindings(site, q) {
@@ -741,7 +754,7 @@ export function productionProviders(deps: ProductionProviderDependencies): Reado
     },
     installProvider: createProductionInstallProvider(deps.install), verifyProvider: verifier,
     restartProvider, restartPorts: { ...deps.restart, readInputs },
-    healthProvider: createProductionHealthProvider(deps.health), adoptionProvider, emptyRestart: adoptionProvider,
+    healthProvider: createProductionHealthProvider(deps.health), adoptionProvider:adoption, emptyRestart: adoptionProvider,
     resumeProvider, finishProvider, finalAdoption: deps.finalAdoption,
     readInputs, parsePauseInputs, assertQuiet, parseRestartInputs, restartArtifacts, migrationCold: deps.migrationCold, migrationStop: deps.migrationStop,
   }));

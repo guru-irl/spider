@@ -14,7 +14,7 @@ function git(source: string, ...args: string[]) {
   } }).trim();
 }
 
-function fixture(kind: "normal" | "raw" | "workspace" = "normal") {
+function fixture(kind: "normal" | "raw" | "workspace" = "normal", setup?: (source: string) => void) {
   const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "pinned-git-"));
   // These cases inspect completed files, not crash durability; skip only fixture flushes.
   const descriptors = new Set<number>();
@@ -47,6 +47,7 @@ function fixture(kind: "normal" | "raw" | "workspace" = "normal") {
   }
   writeFileSync(join(source, "packages/roam/src/local-identity.ts"), "export function readLocalRoamIdentity() {}\n");
   writeFileSync(join(source, "packages/roam/src/provision-input.ts"), "export function parseEnrollmentReservation() {}\n");
+  setup?.(source);
   git(source, "init", "-q");
   git(source, "add", ".");
   git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
@@ -66,6 +67,61 @@ it("accepts a clean pinned synthetic checkout", async () => {
   const { dir, source, out, revision } = fixture();
   expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
   expect(readdirSync(dir).filter(name => name.startsWith(".v14-source-"))).toEqual([]);
+});
+
+function gitInput(source: string, input: string, ...args: string[]) {
+  return execFileSync("git", ["-C", source, ...args], { encoding: "utf8", input, env: {
+    PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: source, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
+  } }).trim();
+}
+
+function replaceObject(source: string, original: string, replacement: string) {
+  const objects = join(source, ".git/objects");
+  const object = (id: string) => join(objects, id.slice(0, 2), id.slice(2));
+  chmodSync(object(original), 0o644);
+  writeFileSync(object(original), readFileSync(object(replacement)));
+}
+
+it("rejects a forged nested tree even when the index and file match it", async () => {
+  const { source, out, revision } = fixture();
+  const path = "packages/roam/src/relocate/runtime.ts";
+  writeFileSync(join(source, path), "export function createV0Runtime() { return 'forged'; }\n");
+  const blob = git(source, "hash-object", "-w", join(source, path));
+  const original = git(source, "rev-parse", `${revision}:packages/roam/src/relocate`);
+  const listing = git(source, "ls-tree", original).split("\n")
+    .map(line => line.endsWith("\truntime.ts") ? `100644 blob ${blob}\truntime.ts` : line).join("\n") + "\n";
+  const forged = gitInput(source, listing, "mktree");
+  expect(forged).not.toBe(original);
+  replaceObject(source, original, forged);
+  git(source, "update-index", "--cacheinfo", `100644,${blob},${path}`);
+  expect(git(source, "rev-parse", "HEAD")).toBe(revision);
+  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("unsafe-pinned-tree");
+  expect(existsSync(out)).toBe(false);
+});
+
+it("rejects a forged commit object", async () => {
+  const { source, out, revision } = fixture();
+  writeFileSync(join(source, "packages/roam/src/relocate/runtime.ts"), "export function createV0Runtime() { return 'forged'; }\n");
+  git(source, "add", "-A");
+  const root = git(source, "write-tree");
+  const commit = git(source, "cat-file", "commit", revision).replace(/^tree [0-9a-f]{40}/, `tree ${root}`) + "\n";
+  const forged = gitInput(source, commit, "hash-object", "-t", "commit", "-w", "--stdin");
+  expect(forged).not.toBe(revision);
+  replaceObject(source, revision, forged);
+  await expect(buildV14Sync(source, out, revision)).rejects.toThrow();
+  expect(existsSync(out)).toBe(false);
+});
+
+it("accepts pinned trees with executable files and Git byte ordering", async () => {
+  const { source, out, revision } = fixture("normal", root => {
+    mkdirSync(join(root, "sort"));
+    writeFileSync(join(root, "sort", "nested"), "nested");
+    writeFileSync(join(root, "sort.c"), "file");
+    writeFileSync(join(root, "sort0"), "file");
+    writeFileSync(join(root, "é-file"), "unicode");
+    writeFileSync(join(root, "executable"), "executable", { mode: 0o755 });
+  });
+  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it("accepts raw imports whose content matches the pinned tree", async () => {

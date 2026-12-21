@@ -237,34 +237,35 @@ test('stamp changes the package version without changing the lockfile', async (t
   const write = (name, value) => writeFileSync(join(cwd, name), `${JSON.stringify(value, null, 2)}\n`);
   const read = name => JSON.parse(readFileSync(join(cwd, name), 'utf8'));
   write('package.json', { version: '0.1.0', dependencies: { widget: '^1.2.0' } });
-  write('package-lock.json', { version: '0.1.0', packages: { '': { version: '0.1.0' }, 'node_modules/widget': { version: '1.2.3' } } });
+  write('pnpm-lock.yaml', { lockfileVersion: '9.0' });
   assert.throws(() => stampPackage('not-a-tag', cwd), /tag/i);
   stampPackage('v0.2.0', cwd);
   stampPackage('v0.2.0', cwd);
   assert.deepEqual(read('package.json'), { version: '0.2.0', dependencies: { widget: '^1.2.0' } });
-  assert.deepEqual(read('package-lock.json'), { version: '0.1.0', packages: { '': { version: '0.1.0' }, 'node_modules/widget': { version: '1.2.3' } } });
+  assert.deepEqual(read('pnpm-lock.yaml'), { lockfileVersion: '9.0' });
 });
 
-test('the release shrinkwrap keeps the tested runtime versions and all platform variants', async () => {
-  const { releaseShrinkwrap } = await import('./runtime-lock.mjs');
-  const manifest = { name: 'extension', version: '2.0.0', dependencies: { widget: '^1.0.0' },
-    peerDependencies: { '@earendil-works/pi-tui': '*' }, devDependencies: { helper: '^1.0.0' }, workspaces: ['parts/*'] };
-  const runtime = {
-    'node_modules/widget': { version: '1.2.0', dependencies: { helper: '^2.0.0' }, optionalDependencies: { 'widget-linux-x64': '1.2.0' } },
-    'node_modules/widget/node_modules/helper': { version: '2.3.0' },
-    'node_modules/widget-linux-x64': { version: '1.2.0', optional: true, os: ['linux'], cpu: ['x64'] },
+const runtimeManifest = { name: 'extension', version: '2.0.0', dependencies: { widget: '^1.0.0' },
+  peerDependencies: { pi: '*' }, devDependencies: { helper: '^1.0.0' } };
+function runtimeLock() {
+  return {
+    importers: { '.': { dependencies: { widget: { version: '1.2.0' } }, devDependencies: { helper: { version: '1.0.0' } } } },
+    packages: Object.fromEntries(['widget@1.2.0', 'helper@2.3.0', 'widget-linux-x64@1.2.0'].map(key =>
+      [key, { resolution: { integrity: 'sha512-' + key } }])),
+    snapshots: {
+      'widget@1.2.0': { dependencies: { helper: '2.3.0' }, optionalDependencies: { 'widget-linux-x64': '1.2.0' } },
+      'helper@2.3.0': {}, 'widget-linux-x64@1.2.0': {},
+    },
   };
-  const sourceLock = { version: '1.0.0', lockfileVersion: 3, packages: {
-    '': { ...manifest, version: '1.0.0' }, ...runtime,
-    'node_modules/helper': { version: '1.0.0', dev: true },
-    'node_modules/@earendil-works/pi-tui': { version: '1.5.2', peer: true },
-    'node_modules/core': { resolved: 'parts/core', link: true }, 'parts/core': { version: '1.0.0' },
-  } };
-  const shrinkwrap = releaseShrinkwrap(manifest, sourceLock);
-  assert.equal(shrinkwrap.version, '2.0.0');
-  assert.deepEqual(shrinkwrap.packages, {
-    '': { name: 'extension', version: '2.0.0', dependencies: { widget: '^1.0.0' } }, ...runtime,
-  });
+}
+
+test('release pins the pnpm runtime closure, including optional platforms but not dev or Pi peers', async () => {
+  const { releaseShrinkwrap } = await import('./runtime-lock.mjs');
+  const { packages } = releaseShrinkwrap(runtimeManifest, runtimeLock());
+  assert.deepEqual(Object.keys(packages).sort(), ['', 'node_modules/helper', 'node_modules/widget', 'node_modules/widget-linux-x64']);
+  assert.equal(packages[''].version, '2.0.0');
+  assert.equal(packages['node_modules/helper'].version, '2.3.0');
+  assert.equal(packages['node_modules/widget-linux-x64'].integrity, 'sha512-widget-linux-x64@1.2.0');
 });
 
 test('release resolution refuses lockfile drift even when the version and URL match', async () => {
@@ -277,15 +278,14 @@ test('release resolution refuses lockfile drift even when the version and URL ma
   } }), /Release dependency resolution differs from CI/);
 });
 
-test('the release shrinkwrap refuses a runtime dependency that resolves to a workspace', async () => {
+test('release refuses workspace links and conflicting runtime versions instead of silently flattening them', async () => {
   const { releaseShrinkwrap } = await import('./runtime-lock.mjs');
-  const manifest = { name: 'extension', version: '2.0.0', dependencies: { widget: '^1.0.0' } };
-  const lock = { lockfileVersion: 3, packages: {
-    'node_modules/widget': { version: '1.2.0', dependencies: { core: '*' } },
-    'node_modules/core': { resolved: 'parts/core', link: true },
-    'parts/core': { version: '1.0.0' },
-  } };
-  assert.throws(() => releaseShrinkwrap(manifest, lock), /No locked runtime package for node_modules\/widget -> core/);
+  const lock = runtimeLock();
+  lock.snapshots['widget@1.2.0'].dependencies.core = 'link:../core';
+  assert.throws(() => releaseShrinkwrap(runtimeManifest, lock), /No locked runtime package/);
+  delete lock.snapshots['widget@1.2.0'].dependencies.core;
+  lock.snapshots['widget-linux-x64@1.2.0'].dependencies = { helper: '1.0.0' };
+  assert.throws(() => releaseShrinkwrap(runtimeManifest, lock), /Conflicting runtime versions/);
 });
 
 test('registry readback waits for the exact release to advertise a boolean true', async () => {

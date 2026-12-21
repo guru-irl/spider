@@ -533,7 +533,7 @@ it("ignores non-UTF-8 padding after a tar header name", async () => {
   await expect(writeDeployManifest(tgz, 123)).resolves.toBeUndefined();
 });
 
-it.each(["complete","missing shim","missing channel","missing launch"])("the packaged CLI checks the production hub before consuming an eight-site approval (%s)", async scenario => {
+it.each(["complete","missing shim","missing channel","missing launch","unlisted Mac reference"])("the packaged CLI checks the production hub before consuming an eight-site approval (%s)", async scenario => {
   const {root,tgz}=fixture();
   await writeDeployManifest(tgz,123);
   const manifest=readFileSync(`${tgz}.deploy.json`), release=parseReleaseManifest(manifest);
@@ -545,6 +545,8 @@ it.each(["complete","missing shim","missing channel","missing launch"])("the pac
   const restarters=idleRestarters();
   if(scenario==="missing channel") Reflect.deleteProperty(restarters.channels,"keep");
   const policy=Buffer.from(canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core},i)=>[id,{
+    ...(scenario==='unlisted Mac reference' && !i ? {legacy:{treeSha256:'1'.repeat(64),version:'1.0.0',nodeVersion:'v22.0.0',
+      nodeSha256:'1'.repeat(64),entrySha256:'1'.repeat(64)}}:{}),
     platform:i?"linux":"darwin",arch:i?"x64":"arm64",nodePath:"/node",native:nativeFixture(!i),reserveBytes:1024,
     ...(scenario!=="missing launch" || i!==7 ? {launches:i<2?[{session:id,sha256:digest(Buffer.from(id)),router:i===1}]:[]} : {}),
     ...(scenario!=="missing shim" || i!==7 ? {shim:{path:join(root,"extensions/spider.ts"),sha256:digest(Buffer.from(id))}} : {}),
@@ -563,18 +565,22 @@ it.each(["complete","missing shim","missing channel","missing launch"])("the pac
   const approval=await saveDeployApproval(root,{hub,peers,controller:hub,operation:"trial",migration,cohort:machines.map(m=>m.core),
     archiveSha256:archive,manifestSha256:digest(manifest),releaseSha256:release.releaseSha256,platformsSha256:digest(readFileSync(`${tgz}.deploy.platforms.json`))});
   const used=join(base,"approval-attempts",`${approval.attempt}.json`);
-  function run(reason:string) {
+  function run(reason:string|RegExp) {
     const result=spawnSync(process.execPath,["dist/roam/cli.mjs","roam","deploy","--release",tgz,"--migration","ledger-v15","--trial",
       "--scope-sha256",scopeSha256,"--context-sha256",contextSha256,"--environment",environment,"--window-start","0","--window-end",String(window.end)],
       {encoding:"utf8",timeout:5000,env:{HOME:root,SPIDER_GLOBAL_ROOT:root}});
     expect(result.status,result.stderr).toBe(1);
-    expect(result.stderr.trim()).toBe(reason);
+    if(typeof reason==="string")expect(result.stderr.trim()).toBe(reason);else expect(result.stderr.trim()).toMatch(reason);
     expect(result.stdout).toBe("");
     expect(existsSync(used)).toBe(false);
     expect(existsSync(join(base,"active.json"))).toBe(false);
   }
   run("trial-policy-invalid");
   writeFileSync(join(base,"cut-inputs",`${scope.policy}.json`),policy,{flag:"wx",mode:0o600});
+  if(scenario==='unlisted Mac reference'){
+    writeFileSync(join(root,'.zshrc'),'source resume.sh "$HOME/.local/share/spider/dist/herdr/cli.mjs"',{mode:0o600});
+    run(/^mac-switch-unverified: .*\.zshrc/);return;
+  }
   if (scenario==="missing shim") {run("trial-shim-missing");return;}
   if (scenario==="missing channel") {run("trial-restarters-missing");return;}
   if (scenario==="missing launch") {run("trial-launch-unavailable");return;}

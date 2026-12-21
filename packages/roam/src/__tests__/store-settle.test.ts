@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { assertVisibleProcMounts, planSettle, productionHolders, runSettleCli, settleDigest, settleOne, settleStores } from "../store-settle";
-import { linuxRetireScan, localRetireScan } from '../store-holders';
+import { linuxRetireScan, productionAllHolders } from '../store-holders';
 import { main } from "../cli";
 import { collectOffline } from "../ledger-upgrade-inventory";
 
@@ -140,8 +140,16 @@ it("binds the other-human flag and held paths, but not holder counts, to settlem
   expect(settleDigest([held, pending], false)).not.toBe(settleDigest([{...held,path:'/store/c'}, pending], false));
 });
 
-it('holds a binding when its transcript path is not authoritatively known',async()=>{
-  await expect(localRetireScan([],[],['session'],[])).rejects.toThrow('holder-unavailable');
+it('reports a deleted Linux cwd even when a session transcript is unlocated',()=>{
+  const root=dirname(fixture()), proc=join(root,'proc'), dir=join(proc,'101'), cwd=join(root,'gone','child');
+  mkdirSync(join(dir,'fd'),{recursive:true});
+  writeFileSync(join(proc,'mounts'),'proc /proc proc rw,relatime 0 0\n');
+  const uid=process.getuid!();
+  writeFileSync(join(dir,'stat'),'101 (test) S 1 1\n');
+  writeFileSync(join(dir,'status'),`Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+  symlinkSync(`${cwd} (deleted)`,join(dir,'cwd'));
+  const scan=linuxRetireScan(proc,['session'],[]);
+  expect(scan.rows).toEqual([{pid:101,fd:'cwd',path:`${cwd} (deleted)`,deleted:true}]);
 });
 
 it('scans Linux cwd and only candidate session descriptors, ignoring zombies',()=>{
@@ -158,6 +166,23 @@ it('scans Linux cwd and only candidate session descriptors, ignoring zombies',()
   const scan=linuxRetireScan(proc,['selected'],[]);
   expect(scan.processes).toEqual([{pid:101,uid}]);expect(scan.observed).toEqual([101]);
   expect(scan.rows.map(row=>row.path).sort()).toEqual([root,selected].sort());
+});
+
+it('includes a foreign user cwd in the Linux retirement scan',()=>{
+  const root=dirname(fixture()),proc=join(root,'proc'),dir=join(proc,'101'),cwd=join(root,'work');
+  mkdirSync(join(dir,'fd'),{recursive:true});mkdirSync(cwd);writeFileSync(join(proc,'mounts'),'proc /proc proc rw,relatime 0 0\n');
+  const uid=process.getuid!()===1001?1002:1001;writeFileSync(join(dir,'stat'),'101 (test) S 1 1\n');
+  writeFileSync(join(dir,'status'),`Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);symlinkSync(cwd,join(dir,'cwd'));
+  expect(linuxRetireScan(proc,[],[],join(proc,'absent-login-defs')).rows).toContainEqual({pid:101,fd:'cwd',path:cwd});
+});
+
+it('finds a located transcript through an inode alias in the Linux scan',()=>{
+  const root=dirname(fixture()),proc=join(root,'proc'),dir=join(proc,'101'),actual=join(root,'actual.txt'),alias=join(root,'alias.txt');
+  mkdirSync(join(dir,'fd'),{recursive:true});writeFileSync(join(proc,'mounts'),'proc /proc proc rw,relatime 0 0\n');
+  const uid=process.getuid!();writeFileSync(join(dir,'stat'),'101 (test) S 1 1\n');
+  writeFileSync(join(dir,'status'),`Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+  writeFileSync(actual,'data');symlinkSync(actual,alias);symlinkSync(root,join(dir,'cwd'));symlinkSync(actual,join(dir,'fd','3'));
+  expect(linuxRetireScan(proc,['session'],[{sessionId:'session',path:alias}]).rows.map(row=>row.path)).toContain(actual);
 });
 
 it("rejects Linux proc mounts that can hide holder processes", () => {
@@ -584,6 +609,34 @@ it("fails closed on malformed lock records", () => {
   expect(() => productionHolders([path], { platform: "linux", procRoot: proc })).toThrow("holder-scan-failed");
 });
 
+it('requires complete macOS process coverage and detects a foreign descriptor',()=>{
+  const path=fixture();writeFileSync(path,'data',{mode:0o600});const info=statSync(path,{bigint:true});
+  let table='101 600 S Thu Dec 20 12:00:00 2026\n',later:string|undefined,psCalls=0,output=Buffer.from(`p101\0fcwd\0tDIR\0n/\0f3r\0tREG\0D0x${info.dev.toString(16)}\0i${info.ino}\0n${path}\0`);
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string)=>command==='/bin/ps'
+    ? {status:0,signal:null,stdout:++psCalls%2===0 && later?later:table,stderr:''}
+    : {status:0,signal:null,stdout:output,stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  expect(productionAllHolders([path],{platform:'darwin'}).get(path)).toEqual([101]);
+  later='101 600 S Thu Dec 20 12:00:01 2026\n';expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow('holder-scan-failed');later=undefined;
+  table+='102 601 S Thu Dec 20 12:00:01 2026\n';expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow('holder-scan-failed');
+  table='101 600 S Thu Dec 20 12:00:00 2026\n';output=Buffer.from('p101\0fcwd\0tDIR\0n/\0f3r\0npermission-denied\0');
+  expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow('holder-scan-failed');
+});
+
+it('detects an open database descriptor owned by another UID in the all-process scan',()=>{
+  const path=fixture();writeFileSync(path,'data',{mode:0o600});const proc=fakeProc();
+  const uid=process.getuid!(),other=uid===1001?1002:1001;procProcess(proc,101,other);
+  const procStat=(birth:string)=>`101 (fixture) S ${Array(18).fill('1').join(' ')} ${birth}\n`;
+  writeFileSync(join(proc,'101','stat'),procStat('12345'));symlinkSync(path,join(proc,'101','fd','3'));
+  const holders=productionAllHolders([path],{platform:'linux',procRoot:proc,loginDefs:join(proc,'no-login-defs')});
+  expect(holders.get(path)).toEqual([101]);expect(holders.fallbackProcesses).toBe(0);
+  const original=fs.readFileSync.bind(fs);let reads=0;
+  const spy=vi.spyOn(fs,'readFileSync').mockImplementation(((file:fs.PathOrFileDescriptor,...args:unknown[])=>
+    String(file)===join(proc,'101','stat') && ++reads===2 ? procStat('67890') : Reflect.apply(original,fs,[file,...args])) as typeof fs.readFileSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  expect(productionAllHolders([path],{platform:'linux',procRoot:proc,loginDefs:join(proc,'no-login-defs')}).fallbackProcesses).toBeGreaterThan(0);
+});
+
 it("uses Linux locks without requiring private file modes for other UIDs", () => {
   const path = fixture(); leftover(path);
   chmodSync(path, 0o644);
@@ -597,7 +650,7 @@ it("uses Linux locks without requiring private file modes for other UIDs", () =>
 it("requires 0600 files on macOS only when another human UID is running", () => {
   const path = fixture(); leftover(path);
   const current = process.getuid!(), other = current === 501 ? 502 : 501;
-  let processes = `0\n499\n${current}\n`;
+  let processes = `0\n499\n500\n${current}\n`;
   const spy = vi.spyOn(childProcess, "spawnSync").mockImplementation(((command: string) => command === "/bin/ps"
     ? { status: 0, signal: null, stdout: processes, stderr: "" }
     : { status: 1, signal: null, stdout: "", stderr: "" }) as typeof childProcess.spawnSync);
@@ -605,7 +658,7 @@ it("requires 0600 files on macOS only when another human UID is running", () => 
   const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "darwin" });
   chmodSync(path, 0o644);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
-  processes += `${current===500?other:500}\n`;
+  processes += `${other}\n`;
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
   chmodSync(path, 0o600); chmodSync(dirname(path), 0o770);
   onTestFinished(() => chmodSync(dirname(path), 0o700));

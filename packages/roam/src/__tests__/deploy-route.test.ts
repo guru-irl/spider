@@ -668,7 +668,13 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const facts={sessions:[],homes:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:cut.policy,loader:"/loader",loaderSha256:sha,
     freeBytes:4096,safetyBytes:1024,priorGeneration:0,detachedPath:"/bin",activeCli:"/fixture/pkg/dist/roam/cli.mjs",
     activeSha256:sha,activeBuild:fixtureBuild.join("\n"),configSha256:sha,jobs:[{mode:"supervisor",label:"spider-roam-supervisor.service",
-      definitionSha256:sha,node:f.peer.node,path:"/bin",active:false,pid:null,birth:null}]};
+      definitionSha256:sha,node:f.peer.node,path:"/bin",active:false,pid:null,birth:null}],
+    managers:{route:{coreId:member.core,socket:"/fixture/core.sock"},owner:null,expected:[]},
+    roots:{roots:["/fixture"],formerWriters:[],transcriptRoots:["/fixture/sessions"],state:["/fixture/state"]},
+    installed:{packageDir:"/fixture/pkg",treeSha256:sha,archiveSha256:sha,bundleSha256:sha,
+      handler:{node:f.peer.node,entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:stage.node.sha256,entrySha256:sha}},
+    readiness:{fixture:"/fixture/inspection.json",sha256:sha,inspection:sha,candidate:"/fixture/candidate",newShim:"/fixture/shim",newShimSha256:sha},
+    shim:{mode:"active",path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha}};
   const bytes=Buffer.from(canonicalJson({request:q,boot:other,facts})),artifact={name:"snapshot.json",bytes:bytes.length,sha256:hash(bytes)};
   f.files.set(`${slot}started.json`,Buffer.from(canonicalJson({pid:123,birth:"linux:42"})));
   f.files.set(`${slot}snapshot.json`,bytes);

@@ -134,7 +134,8 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const delivery={machine,ref:save('delivery.json',{})};
   const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route},roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},
     installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
-  fake.snapshot={activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]};
+  Object.assign(documents,{readiness:{inspection:d},shim:{...shim,mode:'active'}});
+  fake.snapshot={...structuredClone(documents),deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
   if(unchanged){
     const result=log.journal[pause.revision];
     if(result.event.kind!=='success')throw Error('pause');

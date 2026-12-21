@@ -40,10 +40,21 @@ export async function localBootId(readers: {
   readLinuxBootId?: () => Promise<string>;
   readSysctl?: (key: string) => Promise<string>;
 } = {}): Promise<string> {
+  const platform = readers.platform ?? process.platform;
+  if (platform === 'darwin') {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const readSysctl = readers.readSysctl ?? (async key => (await execFileAsync('/usr/sbin/sysctl', ['-n', key],
+        { encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC' }, timeout: 15_000, maxBuffer: 4096, killSignal: 'SIGKILL' })).stdout);
+      const result = await Promise.race([readSysctl('kern.bootsessionuuid'), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error('boot-id-timeout')), 15_000);
+      })]);
+      return result.trim();
+    } catch { const error = Error('boot-id-unavailable'); error.name = 'BootIdUnavailableError'; throw error; }
+    finally { clearTimeout(timer); }
+  }
   try {
-    const platform = readers.platform ?? process.platform;
     if (platform === 'linux') return (await (readers.readLinuxBootId ?? (() => readFile('/proc/sys/kernel/random/boot_id', 'utf8')))()).trim();
-    if (platform === 'darwin') return (await (readers.readSysctl ?? (async key => (await execFileAsync('sysctl', ['-n', key])).stdout))('kern.bootsessionuuid')).trim();
   } catch { /* Treat unavailable boot identity as unknown. */ }
   return '';
 }

@@ -233,7 +233,7 @@ function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet
     pids.add(broker.pid);
   }
   const related = (pid: number, birth: string | null) => rows.some(row => row.presence.pid === pid && row.presence.startIdentity === birth) ||
-    brokers.some(broker => broker.pid === pid && broker.birth === birth);
+    brokers.some(broker => broker.pid === pid && broker.birth === birth) || children.some(child => child.pid === pid && child.birth === birth);
   requireProof(snapshot.holders.every(holder => related(holder.pid, holder.birth)) &&
     snapshot.auxiliaries.every(aux => aux.uid === uid && aux.kind === 'broker' && brokers.some(broker => broker.pid === aux.pid && broker.birth === aux.birth)));
   if (!rows.length) requireProof(!brokers.length && !snapshot.holders.length && !snapshot.auxiliaries.length);

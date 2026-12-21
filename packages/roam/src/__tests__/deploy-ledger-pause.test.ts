@@ -57,7 +57,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const stop: Request = { ...q, ...(empty ? {} : {session}), action: digest('stop'+machine), step: 'stop', verb: 'stop' };
     const children: { session:string; pid:number; birth:string; kind:'broker'|'subagent'; argv0:string; argvPrefix:string[] }[] = [];
     const state = { transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
-      alive: true, childLive: false, childOutlives: false, childWaits: 0, childExitAfterWait: 0, childArgvChanged: false, childMissingCensus: false,
+      alive: true, childLive: false, childOutlives: false, childWaits: 0, childExitAfterWait: 0, childArgvChanged: false, childMissingCensus: false, childHolds: false,
       replace: false, lateChild: false, newShell: false, shell: false, guarded: true, markerCrash: false, coldUnknown: false,
       seq: 1, generation: 1, closes: 0, refreshes: 0, coldReads: 0, journal: false, legacy: false, compatible: false };
     if (empty) state.alive = false;
@@ -104,7 +104,8 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
       }] : [], jobs: [], unknown: state.detached ? 1 : 0,
         busy: state.transaction ? [{ session, kind: 'write', ageMs: 0 }] : state.childLive ? children.map(() => ({session,kind:'child' as const,ageMs:0})) : [],
         details: state.childLive ? children.map(c => ({session,kind:'child' as const,pid:c.pid,birth:c.birth,ageMs:0})) : [],
-        auxiliaries: state.childLive ? children.filter(c => c.kind === 'broker').map(c => ({pid:c.pid,birth:c.birth,uid:row.uid,kind:'broker' as const})) : [], holders: [],
+        auxiliaries: state.childLive ? children.filter(c => c.kind === 'broker').map(c => ({pid:c.pid,birth:c.birth,uid:row.uid,kind:'broker' as const})) : [],
+        holders: state.childLive && state.childHolds ? children.map(c => ({pid:c.pid,birth:c.birth,path:'/work/project.db'})) : [],
         absent: state.alive || empty ? [] : [owner],
         children: state.childLive && !state.childMissingCensus ? children.map(c => ({ session:c.session, pid:c.pid, birth:c.birth,
           argv:state.childArgvChanged ? [c.argv0,'/unexpected'] : [c.argv0,...c.argvPrefix] })) : [],
@@ -315,7 +316,7 @@ it.each(['broker', 'subagent'] as const)('stops only the Pi and waits for its sa
   const f = fleet(), n = f.nodes[0];
   n.children.push({session:n.stop.session!,pid:107,birth:'child-birth',kind,argv0:'/usr/bin/node',
     argvPrefix:kind === 'broker' ? ['/opt/spider/dist/intercom/broker.mjs'] : ['/opt/pi-coding-agent/dist/cli.js','--mode','rpc']});
-  n.state.childLive = true; n.state.childOutlives = true; n.state.childExitAfterWait = 2;
+  n.state.childLive = true; n.state.childOutlives = true; n.state.childExitAfterWait = 2; n.state.childHolds = kind === 'subagent';
   await n.pause();
   const permit = JSON.parse(readFileSync(n.permitFile,'utf8'));
   expect(permit.second.children).toEqual(n.children);

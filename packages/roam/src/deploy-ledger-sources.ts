@@ -588,6 +588,28 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
   } catch {return fail();}
 }
 
+export function checkRetiredInventory(input:Inventory,run:string):void {
+  if (Object.hasOwn(input,"retired") && !input.retired) fail();
+  if (input.retired) {
+    const retired=input.retired, keys=Object.keys(retired).sort().join(',');
+    if (keys!=='action,auditSha256,counts,entries,run' || retired.run!==run || !/^[a-f0-9]{64}$/.test(retired.action) ||
+        !/^[a-f0-9]{64}$/.test(retired.auditSha256) || !Array.isArray(retired.entries) || !validRetireCounts(retired.counts) ||
+        retired.counts.orphanBinding!==0) fail();
+    const seen=new Set<string>(),counts={absent:0,stub:0,legacy:0};
+    for (const entry of retired.entries) {
+      if (!entry || !absolute(entry.path) || seen.has(entry.path) || input.stores.includes(entry.path)) fail();seen.add(entry.path);
+      if (entry.kind==='absent-registration') {
+        if (Object.keys(entry).sort().join(',')!=='kind,path') fail();counts.absent++;
+      } else {
+        if (!['stub-store','legacy-store'].includes(entry.kind) || Object.keys(entry).sort().join(',')!=='dev,ino,kind,path,sha256' ||
+            decimal(entry.dev)!==entry.dev || decimal(entry.ino)!==entry.ino || !/^[a-f0-9]{64}$/.test(entry.sha256) || !input.state.includes(entry.path)) fail();
+        counts[entry.kind==='stub-store'?'stub':'legacy']++;
+      }
+    }
+    if (counts.absent!==retired.counts.absent || counts.stub!==retired.counts.stub || counts.legacy!==retired.counts.legacy ||
+        canonicalJson([...seen].sort(order))!==canonicalJson(retired.entries.map(entry=>entry.path))) fail();
+  }
+}
 export async function inventoryEvidence(site:Site,input:Inventory,at:Stage["manifest"]["from"]):Promise<Artifact> {
   try {
     assertEvidenceBudget(input,64 * 1024 * 1024);
@@ -599,25 +621,7 @@ export async function inventoryEvidence(site:Site,input:Inventory,at:Stage["mani
     const expected = [...new Set([join(site.root,"spider.db"),...input.sources.projects.map(p => p.path),...input.sources.repos.map(p => p.path),...input.sources.additional.map(p => p.path)])].sort(order);
     if (canonicalJson(input.stores) !== canonicalJson(expected) || input.state.some(p => !absolute(p)) ||
         canonicalJson([...new Set(input.state)].sort(order)) !== canonicalJson(input.state)) fail();
-    if (input.retired) {
-      const retired=input.retired, keys=Object.keys(retired).sort().join(',');
-      if (keys!=='action,auditSha256,counts,entries,run' || retired.run!==at.run || !/^[a-f0-9]{64}$/.test(retired.action) ||
-          !/^[a-f0-9]{64}$/.test(retired.auditSha256) || !Array.isArray(retired.entries) || !validRetireCounts(retired.counts) ||
-          retired.counts.orphanBinding!==0) fail();
-      const seen=new Set<string>(),counts={absent:0,stub:0,legacy:0};
-      for (const entry of retired.entries) {
-        if (!entry || !absolute(entry.path) || seen.has(entry.path) || input.stores.includes(entry.path)) fail();seen.add(entry.path);
-        if (entry.kind==='absent-registration') {
-          if (Object.keys(entry).sort().join(',')!=='kind,path') fail();counts.absent++;
-        } else {
-          if (!['stub-store','legacy-store'].includes(entry.kind) || Object.keys(entry).sort().join(',')!=='dev,ino,kind,path,sha256' ||
-              decimal(entry.dev)!==entry.dev || decimal(entry.ino)!==entry.ino || !/^[a-f0-9]{64}$/.test(entry.sha256) || !input.state.includes(entry.path)) fail();
-          counts[entry.kind==='stub-store'?'stub':'legacy']++;
-        }
-      }
-      if (counts.absent!==retired.counts.absent || counts.stub!==retired.counts.stub || counts.legacy!==retired.counts.legacy ||
-          canonicalJson([...seen].sort(order))!==canonicalJson(retired.entries.map(entry=>entry.path))) fail();
-    }
+    checkRetiredInventory(input,at.run);
     const body = {sources:input.sources,stores:input.stores,state:input.state,replyBytes:input.replyBytes,...(input.retired?{retired:input.retired}:{})};
     if (digestInventory(body) !== input.digest) fail();
     const bytes = Buffer.from(canonicalJson(input));

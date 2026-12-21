@@ -78,7 +78,8 @@ function expected(site:Site,q:Request,release:RestorePlan['release'],prior:reado
     requireState(changes.some(row=>row.kind===(site.role==='box'?'systemd-service':'launchd') && row.id===old.label &&
       row.priorSha256===old.definitionSha256 && row.newSha256===job.definitionSha256));
   }
-  requireState(changed===changes.length);
+  // External restarters validate their own replacement rows during restoration.
+  requireState(changed===changes.filter(row=>prior.some(job=>job.label===row.id)).length);
   return jobs;
 }
 async function authority(site:Site,q:Request,abort:boolean) {

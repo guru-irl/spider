@@ -2,7 +2,7 @@ import {readSpent} from './deploy-spent';
 import {writerDocument} from './deploy-writer-enrollment';
 import {trialSuccessors} from './deploy-ledger-trial';
 import {checkObservedPolicy} from './deploy-snapshot';
-import {MissingRestarterChannels,parseDeployPolicy,type DeployPolicy} from './deploy-ledger-policy';
+import {MissingRestarterChannels,QuiesceBudgetExceeded,parseDeployPolicy,type DeployPolicy} from './deploy-ledger-policy';
 import {validSnapshots,validStages} from './deploy-snapshot-map';
 import {canonicalJson,type Site} from './deploy-wire';
 import {sessionDigest} from './deploy-preflight';
@@ -49,7 +49,14 @@ export function scopePolicy(root:string,hub:string,scope:RetainedCut['scope']):D
         row.kind===(id===hub?'launchd':'systemd') && row.owner===managers[0].owner && same(row.route,managers[0].route)),'policy');
     }
     return policy;
-  } catch(error) {throw Error(error instanceof MissingRestarterChannels?'trial-restarters-missing':'trial-policy-invalid');}
+  } catch(error) {
+    if(error instanceof QuiesceBudgetExceeded)throw Error('trial-quiesce-budget');
+    throw Error(error instanceof MissingRestarterChannels?'trial-restarters-missing':'trial-policy-invalid');
+  }
+}
+
+export function quiesceOrder(policy:DeployPolicy,machines:readonly string[]):string[]{
+  return machines.flatMap(m=>policy.machines[m].quiesce?.map(p=>p.session)??[]);
 }
 
 /** snapshotTrial verified the receipts and the stage against these facts before sealing the spec. */
@@ -63,6 +70,7 @@ export function snapshotDocuments(root:string,owner:OwnerDeployment,header:Trial
   requireEnrollment(owner.retained && same(retained,owner.retained) && retained.scope.policy===cut.policy,'approval');
   readSpent(root,approval,retained);
   const policy=enrollmentPolicy(root,spec.hub,retained);
+  requireEnrollment(same(spec.quiesceFirst??[],quiesceOrder(policy,machines)),'quiesce');
   const specSha256=digest(canonicalJson(spec));
   const observed=facts,receipts=stages,references=snapshots;
   function validate(site:Site) {

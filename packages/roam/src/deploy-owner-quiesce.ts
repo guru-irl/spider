@@ -59,16 +59,31 @@ async function run(probe:OwnerQuiesce,uid:number):Promise<Outcome>{
   }catch{return 'unverified';}
 }
 
+type HoldReason='owner-busy'|'owner-quiesce-unverified'|'owner-stop-budget';
+type EvidenceName='owner-quiesce.json'|'owner-stop-budget.json';
 class OwnerHold extends Error {
-  constructor(reason:'owner-busy'|'owner-quiesce-unverified',readonly digest:string,readonly pause:string,readonly fence:Fence){super(reason);}
+  constructor(reason:HoldReason,readonly digest:string,readonly pause:string,readonly fence:Fence,readonly evidence:EvidenceName){super(reason);}
+}
+
+function record(site:Site,q:Request,row:Session,pause:string,fence:Fence,attempts:Outcome[],outcome:'idle'|HoldReason,
+  evidence:EvidenceName='owner-quiesce.json'){
+  const entry={version:1,request:hash(q),session:row.home.sessionId,pause,fence,attempts,outcome};
+  publishEvidence(artifactPath(site,q.run,q.action,'act',evidence),Buffer.from(canonicalJson(entry)));
+  if(outcome!=='idle')throw new OwnerHold(outcome,hash(entry),pause,fence,evidence);
+}
+
+export function requireStopBudget(site:Site,q:Request,row:Session,pause:string,fence:Fence,remaining:number,afterIdle=false):void{
+  // An idle probe already published its immutable result before journal admission.
+  if(remaining<0)record(site,q,row,pause,fence,[],'owner-stop-budget',afterIdle?'owner-stop-budget.json':'owner-quiesce.json');
 }
 
 export async function quiesceOwner(site:Site,q:Request,row:Session,probe:OwnerQuiesce,pause:string,fence:Fence,
   budget:{remaining():number;wait(ms:number):Promise<void>;verify():Promise<void>}):Promise<void>{
   const attempts:Outcome[]=[];
   for(;;){
-    let outcome:'idle'|'owner-busy'|'owner-quiesce-unverified'='owner-quiesce-unverified';
+    let outcome:'idle'|HoldReason='owner-stop-budget';
     if(budget.remaining()>=probe.timeoutMs){
+      outcome='owner-quiesce-unverified';
       const status=await run(probe,row.uid);
       attempts.push(status);
       try {
@@ -78,17 +93,14 @@ export async function quiesceOwner(site:Site,q:Request,row:Session,probe:OwnerQu
             await budget.verify();
             continue;
           }
-          outcome='owner-busy';
+          outcome=attempts.length>probe.maxDefers?'owner-busy':'owner-stop-budget';
         }else if(status==='idle'){
           await budget.verify();
-          if(budget.remaining()>=0)outcome='idle';
+          outcome=budget.remaining()>=0?'idle':'owner-stop-budget';
         }
       }catch{outcome='owner-quiesce-unverified';}
     }
-    const entry={version:1,request:hash(q),session:row.home.sessionId,pause,fence,attempts,outcome};
-    publishEvidence(artifactPath(site,q.run,q.action,'act','owner-quiesce.json'),Buffer.from(canonicalJson(entry)));
-    if(outcome!=='idle')throw new OwnerHold(outcome,hash(entry),pause,fence);
-    return;
+    return record(site,q,row,pause,fence,attempts,outcome);
   }
 }
 
@@ -100,7 +112,7 @@ export async function confirmedOwnerHold(site:Site,q:Request,boot:string,error:u
   const file=(name:string)=>artifactPath(site,q.run,q.action,'act',name);
   try {
     const {generation}=error.fence,admission=await readAdmission(site.root);
-    const entry=strictFleetJson(privateBytes(file('owner-quiesce.json'),8192)) as Record<string,unknown>;
+    const entry=strictFleetJson(privateBytes(file(error.evidence),8192)) as Record<string,unknown>;
     const revoked=artifactPath(site,q.run,error.pause,'act','stop-revoked.json');
     return hash(entry)===error.digest && entry.request===hash(q) && entry.session===q.session && entry.outcome===error.message &&
       admission.state==='valid' && admission.run===q.run && admission.mode==='closed' && admission.generation===generation &&

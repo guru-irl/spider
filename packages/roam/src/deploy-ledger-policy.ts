@@ -14,14 +14,14 @@ export type TriggerPin={id:string;owner:number;definitionSha256:string;action:'i
 export type RestarterPolicy={channels:Record<RestarterChannel,TriggerPin[]>};
 export type LaunchPin={session:string;sha256:string;router:boolean};
 export type OwnerQuiesce={session:string;command:{path:string;argv:string[];sha256:string};timeoutMs:number;deferMs:number;maxDefers:number};
-// One 120 s fence per site, not per owner. Reserve 10 s for closing,
-// sampling and final checks, plus the full 15 s TERM wait for every launch.
-// The snapshot repeats the policy check against the actual roster.
+// Stops are serial within one site fence. Reserve site checks and the next
+// TERM wait, then charge each completed exit by elapsed time, not its limit.
 export const drainBudget=120_000, exitWaitMs=15_000;
-export const probeCost=(p:Pick<OwnerQuiesce,'timeoutMs'|'maxDefers'|'deferMs'>):number=>
-  p.timeoutMs*(p.maxDefers+1)+p.deferMs*p.maxDefers;
-export function fitsProbeBudget(probes:readonly OwnerQuiesce[]|undefined,owners:number):boolean {
-  return !probes?.length || probes.reduce((ms,p)=>ms+probeCost(p),0)+10_000+exitWaitMs*owners<=drainBudget;
+export function stopReservation(probes:readonly OwnerQuiesce[]=[]):number {
+  return probes.reduce((ms,p)=>ms+p.timeoutMs*(p.maxDefers+1)+p.deferMs*p.maxDefers,10_000+exitWaitMs);
+}
+export class QuiesceBudgetExceeded extends Error {
+  constructor(){super('reserve-invalid:quiesce');}
 }
 export type DeployMachinePolicy={quiesce?:OwnerQuiesce[];macSwitch?:import('./deploy-mac-switch').MacSwitch;launches?:LaunchPin[];legacy?:import('./deploy-site-producers').LegacyIdentity;native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
   formerWriters:{path:string;scope:'worktree'|'repo';project?:string}[];state:string[]};
@@ -73,8 +73,7 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
     }
     if(Object.hasOwn(value,'launches'))policyCheck(Array.isArray(value.launches) && value.launches.length<=4096 &&
       value.launches.every(p=>policyKeys(p,'router,session,sha256') && isMachineId(p.session) && policyDigest(p.sha256) && typeof p.router==='boolean'));
-    const {launches,quiesce}=value as Partial<DeployMachinePolicy>;
-    policyCheck(fitsProbeBudget(quiesce,Math.max(launches?.length??0,quiesce?.length??0)));
+    if(stopReservation((value as Partial<DeployMachinePolicy>).quiesce)>drainBudget)throw new QuiesceBudgetExceeded();
     policyCheck(policyKeys(value,fields) &&
       (value.platform==='linux' || value.platform==='darwin') && (value.arch==='x64' || value.arch==='arm64') && policyPath(value.nodePath) && value.nodePath.endsWith('/node') && Number.isSafeInteger(value.reserveBytes) && Number(value.reserveBytes)>0 && policyKeys(value.roots,'approved,formerWriters,state,transcripts'));
     if(Object.hasOwn(value,'legacy')){

@@ -1,4 +1,5 @@
 import {nativeFixture} from './deploy-native-fixture';
+import {scopePolicy} from '../deploy-hub-enrollment';
 import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import * as hubStages from '../deploy-hub-stage';
@@ -26,7 +27,7 @@ import { trialSuccessors, readTrialEvidence, requireTrial, restoreTrial, type Re
 import { trialJournal } from './deploy-ledger-journal-fixture';
 import type { TrialPolicyIO } from '../deploy-ledger-policy';
 import { productionJournalBindings } from '../deploy-ledger-production';
-import { migrationOrdinal, replayMigration, type MigrationSpec, type MigrationPorts } from '../fleet-migration';
+import { migrationActions, migrationOrdinal, replayMigration, type MigrationSpec, type MigrationPorts } from '../fleet-migration';
 import { attestTrialRoot } from '../deploy-ledger-restore';
 import { bindTrialRestore } from '../deploy-ledger-journal-bindings';
 import type { Approval } from '../deploy-release';
@@ -468,6 +469,33 @@ test('eight-site journal replays stops, settlement, backup and lost restore repl
 });
 
 
+test('replay stops probes in policy order, preserves ordinary order and waits for peers before the controller',()=>{
+  const f=fixture(),{sites,cut}=f.driver,{spec:initial}=f.driver.run;
+  const [controller,peer]=initial.homes;
+  const homes=[controller,...[31,32,33,34].map(pid=>({...peer,machine:initial.hub,sessionId:id(pid),owner:{pid,birth:'old'}})),peer];
+  const spec:MigrationSpec={...initial,version:3,cut,homes,quiesceFirst:[id(34),id(32)],
+    cutPin:{attempt:cut.attempt,sha256:digest(cut),bytes:bytes(cut).length},generations:Object.fromEntries(sites.map(m=>[m,2]))};
+  const ports:MigrationPorts={actionId:(...args)=>digest(args),verify:()=>true,beforeIntent:async()=>true};
+  const journal=trialJournal(spec,ports);journal.pause();
+  const observed=structuredClone(homes);
+  function actions(){
+    const state=replayMigration(journal.log,spec,ports);
+    return migrationActions(state,observed,state.lastAt);
+  }
+  function stop(session:string){
+    const next=actions().find(a=>a.session===session)!;
+    expect(next).toMatchObject({step:'stop',session});
+    const effect={step:'stop' as const,session,target:next.target,action:next.operationId};
+    journal.add({kind:'intent',...effect,inputsSha256:spec.releaseSha256});
+    journal.add({kind:'success',...effect,digest:spec.releaseSha256});
+    observed.find(h=>h.sessionId===session)!.owner=null;
+  }
+  for(const n of [34,32,31,33])stop(id(n));
+  expect(actions().map(a=>a.session)).toEqual([peer.sessionId]);
+  stop(peer.sessionId);
+  expect(actions().map(a=>a.session)).toEqual([controller.sessionId]);
+});
+
 test('approved eight-site trial settles a lost child reply and restores once through the composed journal',async()=>{
   const f=fixture('isolated'), {root,roster,approval}=f, {sites,cut}=f.driver, {directory,spec:initial}=f.driver.run;
   const {run,hub}=initial, {peers,controller,archiveSha256,manifestSha256,platformsSha256}=approval;
@@ -477,7 +505,9 @@ test('approved eight-site trial settles a lost child reply and restores once thr
   vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
   const file=join(root,'release.tgz'), source=join(root,'scope.json'), cohort=sites.map((_,i)=>`site-${i}`);
   const entries=[{kind:'absent-registration'}], protect=bytes([]), counts={absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0};
+  const probe={session:roster[1].home.sessionId,command:{path:'/opt/bin/idle',argv:[],sha256:hash('probe')},timeoutMs:5000,deferMs:20000,maxDefers:2};
   const policy={v:2,machines:Object.fromEntries(sites.map((m,i)=>[m,{platform:!i?'darwin':'linux',arch:!i?'arm64':'x64',native:nativeFixture(!i),nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,roots:{approved:[root],transcripts:[],state:[],formerWriters:[]},
+    ...(i===1?{quiesce:[probe]}:{}),
     managers:[{kind:i?'systemd':'launchd',id:i?'spider-roam-supervisor-v0.service':'com.spider.roam.hub-v0',owner:501,route:{coreId:roster[i].core,socket:'/fixture/core.sock'}}]}]))};
   const policyFile=join(root,'roam/deploy/cut-inputs',`${digest(policy)}.json`);
   mkdirSync(dirname(policyFile),{mode:0o700,recursive:true});writeFileSync(policyFile,bytes(policy),{mode:0o600});
@@ -511,6 +541,10 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
   const pins=workerPins(run,initial.workers), members=new Map<string,ComposedSite>();
   const evidence=new Map<string,Buffer>(), receipts=new Map<string,WireReceipt>();
   const put=(name:string,data:Buffer)=>{mkdirSync(dirname(name),{recursive:true,mode:0o700});writeFileSync(name,data,{mode:0o600});};
+  const over=structuredClone(policy);
+  over.machines[sites[1]].quiesce![0].maxDefers=4;
+  put(join(dirname(policyFile),`${digest(over)}.json`),bytes(over));
+  expect(()=>scopePolicy(root,hub,{...retained.scope,policy:digest(over)})).toThrow(/quiesce/);
   const launched:string[]=[],refresh:string[]=[],revoked:string[]=[];
   for (const [i,machine] of sites.entries()) {
     const base=i?join(root,machine):root;
@@ -576,6 +610,8 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
     index:{version:1 as const,archiveSha256,manifestSha256,lockSha256:release.lockSha256,platforms:[],compatibility:[]}};
   await expect(snapshotTrial(root,owner,map(()=>2))).rejects.toThrow('lost snapshot');
   const header=await snapshotTrial(root,owner,map(()=>2)), {spec}=header;
+  expect(spec.quiesceFirst).toEqual([probe.session]);
+  expect(spec.homes).toEqual(roster.map(row=>row.home));
   expect(start).toHaveBeenCalledTimes(8);
   const uploads=bindRetirement(owner,async machine=>{
     expect(machine).toBe(hub);
@@ -622,7 +658,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
   const saveLog=()=>{
     for (const row of log.journal) {
       row.at=row.mono=row.up=1500;
-      if (row.event.kind==='proof') row.event.expiresAt=20000;
+      if (row.event.kind==='proof') row.event.expiresAt=row.event.role==='permit'?cut.window.end:2000;
     }
     put(join(directory,'fleet.json'),bytes(log));
   };

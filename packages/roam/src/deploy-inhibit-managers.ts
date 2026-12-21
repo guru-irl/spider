@@ -100,6 +100,8 @@ function timerLinks(directory:string,id:string,fragment:string,enabled:boolean,t
         const file=join(dir,entry.name);
         if(entry.isDirectory())visit(file,depth+1);
         else if(entry.isSymbolicLink()){
+          // A linked dependency directory cannot be inventoried without following it.
+          check(!/\.(?:wants|requires|upholds)$/.test(entry.name));
           const destination=readlinkSync(file);
           if(entry.name!==id && basename(destination)!==id)continue;
           check(expected.delete(file) && resolve(dir,destination)===fragment && realpathSync(file)===fragment);

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { bindLaunch, consumeLaunch, grantLaunch, setAdmission } from '../deploy-admission';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
-import type { SessionId, Owner } from '@spider/herdr/contracts';
+import type { SessionId, Owner, TerminalAddress } from '@spider/herdr/contracts';
 import { createTerminalRegistry } from '@spider/herdr/sessions/registry';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -32,7 +32,7 @@ async function fixture(withTerminal = false) {
     const birth=`birth-${pid}`, identity={pid,startIdentity:birth};
     writeFileSync(file,'transcript',{mode:0o600});
     const lock=await claimIdLock(herdr,sessionId,identity,async()=>({kind:'absent'}),{bootId:async()=>boot});
-    await presence.record({...identity,sessionId,sessionFile:file,kind:'top-level',sessionName:null,hcAddress:withTerminal && pid===11?'t11':null});
+    await presence.record({...identity,sessionId,sessionFile:file,kind:'top-level',sessionName:null,hcAddress:withTerminal && pid===11?'t11' as TerminalAddress:null});
     const session:Session={home:{sessionId,owner:{pid,birth},machine,role:'ordinary',epoch:1,build:'original'},uid,boot,
       core:'core',terminal:`t${pid}`,cwd:root,file,kind:'managed',launcher:'herdr-pane',createdAt:1,provider:'p',model:'m',thinking:'off'};
     return {session,lock,remove:()=>presence.remove(identity)};
@@ -127,7 +127,7 @@ async function restart(change:'unmapped'|'same'|'new', reply?:string, generation
   const claim=await consumeLaunch(root,sessionId,key);
   const presence=createProcessPresence(herdr),owner={pid:123,startIdentity:'successor'};
   const publish=(startIdentity:string,hcAddress=address)=>presence.record({...owner,startIdentity,sessionId:sessionId as SessionId,
-    sessionFile:first.session.file,kind:'top-level',sessionName:null,hcAddress:change==='unmapped'?null:hcAddress});
+    sessionFile:first.session.file,kind:'top-level',sessionName:null,hcAddress:change==='unmapped'?null:hcAddress as TerminalAddress});
   await publish(owner.startIdentity);
   await expect(read()).rejects.toThrow('trial-former-writers-unbound');
   expect(await bindLaunch(root,sessionId,`${action}.${claim!.token}`,{pid:owner.pid,birth:owner.startIdentity})).not.toBeNull();

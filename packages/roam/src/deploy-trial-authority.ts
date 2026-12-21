@@ -1,3 +1,7 @@
+import {createProcessPresence,type PresenceRecord} from '@spider/herdr/sessions/presence';
+import {createTerminalRegistry,type TerminalAssociation} from '@spider/herdr/sessions/registry';
+import {join} from 'node:path';
+import {terminalReplacement} from './deploy-writer-terminals';
 import { findBoundLaunch, readCompletedLaunch } from './deploy-admission';
 import { recoveryGrant } from './deploy-recovery-grants';
 import {ownerFiles,stoppingOwner} from './deploy-writer-state';
@@ -14,24 +18,27 @@ import {canonicalJson,type Request,type Session,type Site} from './deploy-wire';
 import {sessionDigest} from './deploy-preflight';
 
 export type PreStopAuthority={rosterSha256:string;formerWritersSha256:string;snapshot:SnapshotRef};
-export type PreStopScope={reobserve:()=>Promise<FormerWriters>;authority:PreStopAuthority;former:FormerWriters;roots:readonly string[];transcriptRoots:readonly string[];sessions:readonly Session[]};
+export type PreStopScope={
+  priorTerminals?:(former:FormerWriters,mappings:readonly TerminalAssociation[])=>Promise<Set<string>>;
+  reobserve:()=>Promise<FormerWriters>;authority:PreStopAuthority;former:FormerWriters;roots:readonly string[];transcriptRoots:readonly string[];sessions:readonly Session[]};
 const writerDigest=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
 
 /** Only a bound successor of this stop can introduce another PID file. */
-function successorFiles(record: RetainedSite, row: Session): string[] {
+function successor(record: RetainedSite, row: Session) {
   const { site, state, approved, run } = record, session = row.home.sessionId;
   const history = state.targets.find(t => t.target === site.machine)?.history;
-  if (!history?.some(e => e.intent.step === 'stop' && e.intent.session === session && e.result?.kind === 'success')) return [];
+  if (!history?.some(e => e.intent.step === 'stop' && e.intent.session === session && e.result?.kind === 'success')) return;
   const restarts = history.filter(e => e.intent.step === 'restart' && e.intent.session === session &&
     (!e.result || e.result.kind === 'observe' || e.result.kind === 'success'));
   const restore = state.roots.find(r => r.intent.step === 'restore' && r.intent.target === site.machine);
-  const action = restore ? recoveryGrant(record, restore, 'restart', session).request.action :
-    restarts.length === 1 ? restarts[0].intent.action : null;
-  if (!action) return [];
+  const request = restore ? recoveryGrant(record, restore, 'restart', session).request : undefined;
+  const action = request?.action ?? (restarts.length === 1 ? restarts[0].intent.action : null);
+  if (!action) return;
   const generation = approved.generations[site.machine];
   const bound = findBoundLaunch(site.root, run, generation, session) ?? readCompletedLaunch(site.root, run, generation, session, action);
-  if (!bound || bound.permit.action !== action) return [];
-  return ownerFiles(site, { ...row, home: { ...row.home, owner: { pid: bound.pid, birth: bound.birth } } });
+  if (!bound || bound.permit.action !== action) return;
+  return {run,action,pid:bound.pid,birth:bound.birth,specSha256:state.specSha256,generation,workerSha256:approved.workers[site.machine],
+    inputsSha256:request?.inputsSha256 ?? restarts[0]?.inputsSha256};
 }
 
 export async function preStopScope(record:RetainedSite):Promise<PreStopScope>{
@@ -42,22 +49,45 @@ export async function preStopScope(record:RetainedSite):Promise<PreStopScope>{
   const stopped=sessions.filter(row=>stoppingOwner(record.state,site.machine,row.home.sessionId));
   const releasing=new Set(stopped.flatMap(row=>ownerFiles(site,row)));
   const prior=captured.filter(path=>releasing.has(path));
-  async function reobserve(){
-    checkDiscoveryScope(discovery);
-    const current=await formerWritersIndependent(site,discovery.roots);
+  async function reconcile(current:FormerWriters,mappings?:readonly TerminalAssociation[]){
+    const retained=new Set<string>();
+    let presence:readonly PresenceRecord[]|undefined;
     // Reconstruct the approved set only to check its digest. Watch the
     // actual files, including any surviving claims, in both live samples.
     const state=new Set([...current.state,...prior]);
-    if(writerDigest({...current,state:[...state].sort()})!==formerWritersSha256){
-      for(const row of stopped)for(const path of successorFiles(record,row))if(!releasing.has(path))state.delete(path);
-      if(writerDigest({...current,state:[...state].sort()})!==formerWritersSha256)throw Error('trial-former-writers-unbound');
-    }
+    const matches=()=>writerDigest({...current,state:[...state].sort()})===formerWritersSha256;
     if(current.machine!==site.machine)throw Error('trial-former-writers-unbound');
+    if(matches())return retained;
+    for(const row of stopped){
+      const bound=successor(record,row);
+      if(!bound)continue;
+      const owner={pid:bound.pid,birth:bound.birth};
+      for(const path of ownerFiles(site,{...row,home:{...row.home,owner}}))if(!releasing.has(path))state.delete(path);
+      const pin=record.snapshot.writers.terminals?.find(t=>t.session===row.home.sessionId);
+      if(!pin)continue;
+      if(!bound.inputsSha256)throw Error('trial-former-writers-unbound');
+      mappings??=await createTerminalRegistry(join(site.root,'herdr')).list();
+      presence??=await createProcessPresence(join(site.root,'herdr')).list();
+      const change=await terminalReplacement(site,row,pin,{...bound,inputsSha256:bound.inputsSha256},mappings,presence);
+      for(const path of change.added)if(!state.delete(path))throw Error('trial-former-writers-unbound');
+      for(const path of change.replaced){
+        if(state.has(path))throw Error('trial-former-writers-unbound');
+        state.add(path);
+      }
+      if(change.retained)retained.add(change.retained);
+    }
+    if(!matches())throw Error('trial-former-writers-unbound');
+    return retained;
+  }
+  async function reobserve(){
+    checkDiscoveryScope(discovery);
+    const current=await formerWritersIndependent(site,discovery.roots);
+    await reconcile(current);
     return current;
   }
   const former=await reobserve();
   await record.current();
-  return {reobserve,authority:{snapshot,rosterSha256,formerWritersSha256},former,
+  return {reobserve,priorTerminals:reconcile,authority:{snapshot,rosterSha256,formerWritersSha256},former,
     roots:discovery.roots,transcriptRoots:discovery.transcriptRoots,sessions};
 }
 

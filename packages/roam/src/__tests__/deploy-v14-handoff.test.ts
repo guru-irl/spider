@@ -140,6 +140,23 @@ it("does not assemble a fragment with a changed closure", () => {
   expect(existsSync(join(assembled, "v14-helpers.json"))).toBe(false);
 });
 
+it("rejects a changed closure even if its sidecar was changed to match", () => {
+  const f = fixture();
+  saveList(f, [target]);
+  const built = run(f);
+  expect(built.status, built.stderr).toBe(0);
+  const manifest = JSON.parse(readFileSync(join(f.output, "v14-helpers.json"), "utf8"));
+  const helper = join(f.output, manifest.helpers[0].file), sidecarPath = `${helper}.pins.json`;
+  const sidecar = JSON.parse(readFileSync(sidecarPath, "utf8")), changed = Buffer.from("changed\n");
+  writeFileSync(`${helper}.closure/core.mjs`, changed);
+  const core = sidecar.closure.find((entry: { file: string }) => entry.file === "core.mjs");
+  core.sha256 = digest(changed); core.bytes = changed.length;
+  writeFileSync(sidecarPath, JSON.stringify(sidecar));
+  const assembled = join(f.dir, "assembled");
+  expect(assemble(f, assembled, f.output).status).not.toBe(0);
+  expect(existsSync(join(assembled, "v14-helpers.json"))).toBe(false);
+});
+
 it("does not fabricate a helper for a different platform", () => {
   const f = fixture();
   const platform = process.platform === "darwin" ? "linux" : "darwin";

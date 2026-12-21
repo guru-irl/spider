@@ -19,7 +19,7 @@ function fixture(){
   const site:Site={root,agentDir:root,runDir:join(root,'runs'),machine:hub,role:'hub'};
   const cohort=machines.map((id,i)=>({id,core:`core-${i}`}));
   const cut={helper:helperPins(machines,parent),scope:parent,old:Object.fromEntries(machines.map(m=>[m,parent]))};
-  const spec={machines,hub,run,cut,workers:cut.old,homes:[]};
+  const spec={machines,hub,run,cut,workers:cut.old,homes:[],generations:Object.fromEntries(machines.map(m=>[m,2]))};
   const path=(from:Pin['ref']['from'],name:string)=>artifactPath(site,run,from.action,from.slot,name);
   function put(file:string,data:Buffer){
     mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,data,{mode:0o600});
@@ -45,7 +45,18 @@ function fixture(){
     children:[...inventories.map(p=>child('db:inventory',p)),...backups.map(p=>child('db:backup-a',p)),child('pin:backup-a',publication)],
     producers:[proof()],planned:[],targets:machines.map(target=>({target,history:[{intent:{step:'pause',action:digest(encode(target))},result:{kind:'success'}}]})),
   } as unknown as MigrationState;
-  const channel={fresh:async(p:Pin)=>read(p),evidence:{read}} as unknown as HubChannel;
+  const sessions={busy:'',observed:new Set<string>()};
+  const channel={fresh:async(p:Pin)=>read(p),evidence:{read},async refresh(machine:string,q:{kind:string;nonce:string;action:string},revision:number){
+    expect(q.kind).toBe('cold');expect(revision).toBe(state.revision);
+    const location=slot(q.nonce),writers=pin(machine,'writers.json',{},location,q.action).ref.artifact;
+    const census={strictness:'migration',homes:[],turns:[],valid:true,unknown:0,busy:[],writers},restarters={strictness:'migration',ok:true};
+    const saved=pin(machine,'ledger-cold.json',{kind:'cold',census,restarters},'act',q.action);
+    const at=Date.now(),expiresAt=at+120000;
+    sessions.observed.add(machine);
+    const observation=pin(machine,'cold-read.json',{role:'cold',slot:location,at,expiresAt,machine,generation:2,specSha256:state.specSha256,
+      pin:saved,census:{...census,unknown:machine===sessions.busy?1:0},restarters},location,q.action).ref;
+    return {kind:'cold',pin:saved,observation,expiresAt};
+  }} as unknown as HubChannel;
   const driver={sites:machines,cut,run:state,check:async()=>{}} as unknown as Driver;
   const open=()=>physicalDelivery(channel,state.spec,site,cohort,async()=>state);
   const rows=machines.slice(1).map(machine=>({machine,code:0,startedAt:10,finishedAt:15,reason:'done'}));
@@ -64,7 +75,7 @@ function fixture(){
       put(act('sync-result.json'),Buffer.from(JSON.stringify(rows)));
     };
   }
-  return {driver,site,state,open,readings,proof,publication,parent,act,start,sync,put,read,rows};
+  return {driver,site,state,open,sessions,readings,proof,publication,parent,act,start,sync,put,read,rows};
 }
 
 test('builds stable delivery scope from all eight A observations and refuses pending or unrelated work',async()=>{
@@ -90,4 +101,18 @@ test('the A grant is single-use; a success row cannot replace drain, worker exit
   f.put(f.act('sync-result.json'),encode([]));await expect(ports.close(d)).rejects.toThrow();
   f.put(f.act('sync-result.json'),Buffer.from(JSON.stringify(f.rows)));await ports.close(d);await f.open().close(d);
   f.put(f.act('started.json'),encode({pid:process.pid,birth:'fixture'}));await expect(ports.close(d)).rejects.toThrow();
+});
+
+
+test('a surviving peer handler blocks closure even when the hub drained and exited',async()=>{
+  const f=fixture(),ports=f.open(),d=f.driver;
+  f.start()();f.sessions.busy=d.sites[3];
+  expect(await ports.settle(d)).not.toBe('gone');
+  await expect(ports.close(d)).rejects.toThrow();
+  f.sessions.busy='';await ports.close(d);
+  const proof=await ports.gone(d,d.sites);
+  expect(proof.proof.peersGone).toEqual(d.sites.slice(1));
+  expect(f.read(proof.ref)).toEqual(encode(proof.proof));
+  f.sessions.busy=d.sites[5];
+  await expect(ports.gone(d,d.sites)).rejects.toThrow();
 });

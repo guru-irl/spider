@@ -42,6 +42,13 @@ export function publishSitePin(site:Site,from:Pin['ref']['from'],name:string,dat
   publishEvidence(artifactPath(site,from.run,from.action,from.slot,name),data);
   return {machine:site.machine,ref:{from,artifact:{name,bytes:data.length,sha256:sha(data)}}};
 }
+export function restoreParent(state:MigrationState):string {
+  const targets=changedTrialSites(state);
+  const machine=targets.includes(state.spec.hub)?state.spec.hub:targets[0];
+  const parent=state.roots.find(r=>r.intent.step==='restore' && r.intent.target===machine);
+  requireSite(parent,'arm-root');
+  return parent.intent.action;
+}
 export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScope,sources:LedgerSources,legacy:SiteBootstrap):{
   sample(root:Root,op:RestoreOperation,q:Request):Promise<Pin>;
   observe(root:Root,launches:readonly Pin[]):Promise<Pin>;
@@ -117,12 +124,11 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     const at=reserveObservation(site,{run,action:root.intent.action,slot:'act'});
     if(op.step==='resume'){
       requireSite(mode==='roster','arm-mode');
-      const hub=state.roots.find(r=>r.intent.target===approved.hub && r.intent.step==='restore');
-      requireSite(hub,'arm-root');
+      const parent=restoreParent(state);
       const wrapper=publishSitePin(site,at,'wrapper.mjs',actual.bytes).ref;
       for(const row of prior.roster.sessions)if(!prior.stopped.includes(row.home.sessionId))await original(row);
       const owners=prior.roster.sessions.map(saved=>({saved,transcript:transcript(saved),stopped:prior.stopped.includes(saved.home.sessionId),recovered:null}));
-      return publishSitePin(site,at,'arm.json',encode({...base,approval,core:sources.route.coreId,at:{run,action:hub.intent.action,slot:'act'},plan:state.progress.plan,
+      return publishSitePin(site,at,'arm.json',encode({...base,approval,core:sources.route.coreId,at:{run,action:parent,slot:'act'},plan:state.progress.plan,
         shim,wrapper:{wrapper,wrapperSha256:actual.sha256,originalShimSha256:shim.sha256},capability,journal,permit,completed:null,clean:state.progress.plan!==null,armed:actual.sha256,
         services,admission:mode,owners}));
     }

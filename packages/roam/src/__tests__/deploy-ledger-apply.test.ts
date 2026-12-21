@@ -124,6 +124,7 @@ function fixture(record?:ReturnType<typeof durableRecord>,pathMode:"legacy"|"abs
     async verifyBackupSet(_,untouched){if (untouched.includes(flags.drift)) throw Error("changed B");},
     async verifyRetired(){},async authorize(){if (clock.now()>=2000 && !flags.renewed) throw Error("expired");},
     async prepare(_,__,job){
+      if (job.verb==="db:committed" && job.unit.requires.length) expect(Reflect.get(job,"proof")).toBeDefined();
       if (job.verb==="db:proof") {
         expect(job.proofs).toEqual([refFor(exported)]);
         expect(job.completed).toEqual([{unit:"base",machine:box,ref:refFor(artifact("db:committed"))}]);
@@ -305,6 +306,18 @@ function worker() {
   const providers = (body:unknown=inputs)=>createApplyProviders(ports)((_,__,parse)=>parse(body));
   return {f,request,site,providers,writes,ports,inputs,ref};
 }
+
+test.each(["db:apply","db:committed"] as const)("%s binds the dependent unit and its prerequisite proof",async verb=>{
+  const {request,site,providers,ports,inputs,ref}=worker();
+  const body={...inputs,proof:ref};
+  const bind=ports.bind; let checked=false;
+  ports.bind=async(...args)=>{const v=await bind(...args);return {...v,inputs:body,unit:{...v.unit,requires:["parent"]}};};
+  ports.checkLocal=async(...args)=>{expect(args[0].proof).toEqual(ref);expect(Reflect.get(args,1)?.id).toBe(inputs.unit);checked=true;return artifact("checked");};
+  ports.observeUnit=async(c)=>{expect(c.proof).toEqual(ref);checked=true;return artifact("committed");};
+  const q={...request("act"),verb,inputsSha256:evidenceDigest(body)};
+  await providers(body).get(verb)!.act(site,q);
+  expect(checked).toBe(true);
+});
 
 test("apply observation reopens the unit without a new write grant",async()=>{
   const {f,request,site,providers,writes}=worker();

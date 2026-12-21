@@ -1,3 +1,4 @@
+import {readSpent,spentApproval,spentDigest} from './deploy-spent';
 import {checkLaunchCoverage} from './deploy-terminal-record';
 import {checkLoaderCapabilities,loaderProofFor} from './deploy-loader-capability';
 import {inertTemplatePath} from './deploy-legacy-shim';
@@ -56,7 +57,11 @@ export async function withMigrationApproval<T>(root:string,approval:Approval,wor
       operation:binding.operation,cohort:binding.cohort as string[],migration});
     const marker = join(base,"approval-attempts",`${approval.attempt}.json`), exists = !!lstatSync(marker,{throwIfNoEntry:false});
     const used = exists ? privateBytes(marker,4096) : null;
-    if (used && !used.equals(Buffer.from(canonicalJson({version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256})))) throw Error("approval-invalid");
+    if (used && !used.equals(Buffer.from(canonicalJson({version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256})))) {
+      const retained=retainedRunCut(root,approval),spent=readSpent(root,approval,retained);
+      if(spent.operation!==binding.operation || spent.releaseSha256!==binding.releaseSha256 || spent.aliasesSha256!==spentDigest(binding.cohort))
+        throw Error("approval-invalid");
+    }
     const result = await work({approval:structuredClone(approval),release:binding.releaseSha256,operation:binding.operation,
       scope:migration.scopeSha256,context:migration.contextSha256,environment:migration.environment,window:structuredClone(migration.window),mode:migration.mode,used:exists});
     if (!privateBytes(file,bytes.length).equals(bytes) || (!!lstatSync(marker,{throwIfNoEntry:false})) !== exists ||
@@ -193,7 +198,11 @@ async function retireApproval(root:string,sha:string,operation:DeployOperation,m
   repairApprovalLink(base,sha);
   const approval = await readApproval(root,sha);
   const used = strictFleetJson(privateBytes(join(base,"approval-attempts",`${approval.attempt}.json`),4096)) as Record<string,unknown>;
-  if (!used || used.version !== 1 || used.attempt !== approval.attempt || used.archiveSha256 !== sha) throw Error("approval-active");
+  if (!used || (used.version !== 1 && used.version !== 2) || used.attempt !== approval.attempt || used.archiveSha256 !== sha) throw Error("approval-active");
+  if(used.version===2){
+    const retained=retainedRunCut(root,approval);
+    readSpent(root,approval,retained);
+  }
   const active = strictFleetJson(privateBytes(join(base,"active.json"),1048576)) as {run:string;input:{release:Release;approval:Approval}};
   if (!active || !isMachineId(active.run)) throw Error("approval-active");
   await readRoute(root,active.run);
@@ -341,7 +350,7 @@ export function retainedRunCut(root:string,a:Approval):RetainedCut {
 }
 
 export async function useDeployApproval<T>(root:string,approval:Approval,release:Release,
-  operation:DeployOperation,cohort:readonly string[],launch:()=>Promise<T>,migration?:MigrationApproval,cache?:()=>Promise<void>,enrollment?:EnrolledScope["enrollment"]):Promise<T> {
+  operation:DeployOperation,cohort:readonly string[],launch:(spentSha256?:string)=>Promise<T>,migration?:MigrationApproval,cache?:()=>Promise<void>,enrollment?:EnrolledScope["enrollment"]):Promise<T> {
   const allowed = migrationScope(operation,migration);
   requireMigrationWindow(migration);
   const base = join(root,"roam","deploy");
@@ -374,7 +383,10 @@ export async function useDeployApproval<T>(root:string,approval:Approval,release
     requireMigrationWindow(migration);
     if (canonicalJson(await readApproval(root,release.archiveSha256)) !== canonicalJson(approval) ||
         !privateBytes(join(base,"approval-bindings",`${approval.attempt}.json`),1048576).equals(bytes)) throw Error("approval-changed");
-    const marker = Buffer.from(canonicalJson({version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256}));
+    if(enrollment && !privateBytes(roster,1048576).equals(Buffer.from(canonicalJson({approval,enrollment}))))throw Error("approval-changed");
+    const retained=pin && retainedRunCut(root,approval);
+    const spent=retained && spentApproval(approval,retained,spentDigest(binding.cohort),spentDigest(enrollment??null));
+    const marker = Buffer.from(canonicalJson(spent??{version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256}));
     publishEvidence(used,marker);
     if (pin) await checkCutForLaunch(root,approval,pin,{
       now:Date.now,
@@ -384,7 +396,7 @@ export async function useDeployApproval<T>(root:string,approval:Approval,release
       trial:applyTrial,
       async checkSuccessor(){throw Error("successor-unavailable");},
     });
-    return launch();
+    return launch(spent && spentDigest(spent));
   });
 }
 export type ReleaseCandidate = {release:Release;manifestSha256:string;platformsSha256:string};

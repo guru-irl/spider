@@ -1,3 +1,7 @@
+import {helperPins} from './deploy-helper-fixture';
+import {bindCut,describeCutScope,readCut,retainCut,type Scope} from '../deploy-cut-approval';
+import {spentApproval,spentDigest} from '../deploy-spent';
+import {withProcessLock} from '@spider/herdr/sessions/registry';
 import { workerPins, closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
 import childProcess, { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { bindOwner, deployEnv, launchDeploy } from "../deploy-owner";
-import { actionId, deployPhases } from "../deploy-wire";
+import { actionId, canonicalJson, deployPhases } from "../deploy-wire";
 
 vi.mock("@spider/herdr/sessions/id-lock", async original => ({...await original<typeof import("@spider/herdr/sessions/id-lock")>(),localBootId:async () => "00000000-0000-4000-8000-000000000009"}));
 const paths = vi.hoisted(() => ({ operator: "" }));
@@ -138,7 +142,7 @@ async function launchFixture(onTestFinished:(fn:() => void|Promise<void>) => voi
   await writeFile(join(root,"herdr","config.json"),JSON.stringify({mode:"core-only",core:{binary:hc,config:join(home,"core.toml")},agentDirectory:home,globalRoot:root,shellRc:join(home,"shellrc"),machines:[]}),{mode:0o600});
   const sourceModule = pathToFileURL(resolve("packages/roam/src/deploy-owner.ts")).href;
   const loader = `import {registerHooks} from 'node:module';\nimport {transformSync} from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('rolldown/utils')).href)};\nimport {readFileSync} from 'node:fs';\nregisterHooks({load(u,c,n){if(u.endsWith('?raw'))return {format:'module',source:'export default '+JSON.stringify(readFileSync(new URL(u),'utf8')),shortCircuit:true};if(u.endsWith('.ts'))return {format:'module',source:transformSync(u,readFileSync(new URL(u),'utf8')).code,shortCircuit:true};return n(u,c)},resolve(s,c,n){if(s==='./package-layout')return {url:${JSON.stringify(`data:text/javascript,export function roamingCliEntry(){return ${JSON.stringify(cli)}}`)},shortCircuit:true};try{return n(s,c)}catch(e){if(s.startsWith('./')||s.startsWith('../'))for(const t of [s.replace(/\\.js$/,'.ts'),s+'.ts',s+'/index.ts']){try{return n(t,c)}catch{}}throw e}}});\n`;
-  const operator = `${loader}${routeGuard}import dependency from 'better-sqlite3';\nimport {existsSync,watch} from 'node:fs';\nimport {writeFile,readFile} from 'node:fs/promises';\nif(dependency!=='fixture-dependency')process.exit(2);\nconst {bindOwner,ownDeploy}=await import(${JSON.stringify(sourceModule)});\nconst [a,b,op,id,flag,root]=process.argv.slice(2);\nif(a!=='roam'||b!=='deploy')process.exit(2);\nif(op==='--status'){const p=JSON.parse(await readFile(${JSON.stringify(join(root,"roam","deploy","active.json"))},'utf8'));process.exit(p.run===id?3:1)}\nif(op!=='--own'||flag!=='--root')process.exit(2);\nif(Object.keys(process.env).some(k=>k!=='__CF_USER_TEXT_ENCODING'))throw Error('owner environment not empty');\nObject.assign(process.env,${JSON.stringify({SPIDER_TEST_FIXTURE_CHECKOUT:checkout,SPIDER_TEST_ROAM_LAUNCHCTL:join(bin,"launchctl"),SPIDER_TEST_ROAM_SYSTEMCTL:join(bin,"systemctl"),HC_SOCKET:otherSocket})});\nif(existsSync(process.cwd()+'/gate'))await new Promise(ok=>{const check=()=>{if(!existsSync(process.cwd()+'/gate')){clearInterval(timer);watcher.close();ok()}};const watcher=watch(process.cwd(),check);const timer=setInterval(check,250);check()});\nawait bindOwner(root,id);\nawait ownDeploy(root,id,async dir=>{await writeFile(dir+'/observed-env.json',JSON.stringify(process.env),{mode:0o600});process.stdout.write('x'.repeat(1024*1024+1)+'\\nREADY\\n');const keep=setInterval(()=>{},1000);await new Promise(done=>process.once('SIGTERM',done));clearInterval(keep);});\n`;
+  const operator = `${loader}${routeGuard}import dependency from 'better-sqlite3';\nimport {existsSync,watch} from 'node:fs';\nimport {writeFile,readFile} from 'node:fs/promises';\nif(dependency!=='fixture-dependency')process.exit(2);\nconst {bindOwner,ownDeploy,ownerOperation}=await import(${JSON.stringify(sourceModule)});\nconst [a,b,op,id,flag,root]=process.argv.slice(2);\nif(a!=='roam'||b!=='deploy')process.exit(2);\nif(op==='--status'){const p=JSON.parse(await readFile(${JSON.stringify(join(root,"roam","deploy","active.json"))},'utf8'));process.exit(p.run===id?3:1)}\nif(op!=='--own'||flag!=='--root')process.exit(2);\nif(Object.keys(process.env).some(k=>k!=='__CF_USER_TEXT_ENCODING'))throw Error('owner environment not empty');\nObject.assign(process.env,${JSON.stringify({SPIDER_TEST_FIXTURE_CHECKOUT:checkout,SPIDER_TEST_ROAM_LAUNCHCTL:join(bin,"launchctl"),SPIDER_TEST_ROAM_SYSTEMCTL:join(bin,"systemctl"),HC_SOCKET:otherSocket})});\nif(existsSync(process.cwd()+'/gate'))await new Promise(ok=>{const check=()=>{if(!existsSync(process.cwd()+'/gate')){clearInterval(timer);watcher.close();ok()}};const watcher=watch(process.cwd(),check);const timer=setInterval(check,250);check()});\nawait bindOwner(root,id);\nif(existsSync(process.cwd()+'/cut-pin.json') && await ownerOperation(root,id)!=='migration')throw Error('wrong operation');\nawait ownDeploy(root,id,async dir=>{await writeFile(dir+'/observed-env.json',JSON.stringify(process.env),{mode:0o600});process.stdout.write('x'.repeat(1024*1024+1)+'\\nREADY\\n');const keep=setInterval(()=>{},1000);await new Promise(done=>process.once('SIGTERM',done));clearInterval(keep);});\n`;
   await writeFile(cli,operator,{mode:0o600});
   await writeFile(join(source,"package.json"),JSON.stringify({name:"fixture",dependencies:{"better-sqlite3":"1.0.0"}}),{mode:0o600});
   paths.operator = cli;
@@ -230,6 +234,34 @@ async function launchFixture(onTestFinished:(fn:() => void|Promise<void>) => voi
     freezeAfterAck:(fn:() => void) => {afterAck = fn; afterAckGate = new Promise<void>(ok => {releaseAck = ok;});},
     releaseAck:() => {releaseAck?.(); afterAckGate = undefined;}};
 }
+
+test("the apply owner child acknowledges before the launcher releases the approval lock",async({onTestFinished})=>{
+  const f=await launchFixture(onTestFinished),{hub,root,sha}=f,base=join(root,'roam/deploy'),dir=join(base,'runs',run);
+  const release={...f.release,schema:15};
+  const ids=[hub,...Array.from({length:7},(_,i)=>`00000000-0000-4000-8000-00000000001${i}`)];
+  const peers=ids.slice(1).map((uuid,i)=>({uuid,core:`core-${i}`}));
+  const approval={...f.approval,attempt:run,controller:hub,peers};
+  const machines=[{uuid:hub,core:'core-one'},...peers].map(({uuid:id,core})=>({id,core,build:sha}));
+  const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helperManifestSha256:sha,
+    helper:helperPins(ids,sha),policy:sha,release:sha,environment:'isolated',limits:Object.fromEntries(ids.map(id=>[id,{partBytes:1000,planBytes:2000}]))};
+  const window={start:0,end:Number.MAX_SAFE_INTEGER},desc=describeCutScope(scope,window);
+  for(const path of [dir,join(base,'approvals'),join(base,'approval-attempts')])await mkdir(path,{mode:0o700,recursive:true});
+  const put=(file:string,value:unknown)=>writeFile(file,canonicalJson(value),{mode:0o600,flag:'wx'});
+  const pending=join(base,'approvals',`${sha}.json`);await put(pending,approval);
+  await withProcessLock(base,'approval',async()=>{
+    const pin=await bindCut(root,approval,scope,window,'apply',{withApproval:(_r,_a,work)=>work({approval,release:sha,operation:'migration',
+      scope:desc.scopeSha256,context:desc.contextSha256,environment:scope.environment,used:false}),checkSuccessor:async()=>{throw Error('unexpected successor');}});
+    const cut=await readCut(root,approval,pin);await retainCut(root,approval,pin,run);await put(join(dir,'cut-pin.json'),{pin,cut});
+    const spent=spentApproval(approval,{cut,scope:desc.scope,context:desc.context},spentDigest(ids),spentDigest(null));
+    await put(join(base,'approval-attempts',`${run}.json`),spent);
+    await unlink(pending);
+    const started=await launchDeploy(root,{approval,release},spentDigest(spent));
+    expect(started.run).toBe(run);
+    const ack=JSON.parse(await readFile(join(dir,'owner.json'),'utf8'));
+    expect(ack).toMatchObject({run,pid:f.getChild().pid});
+    expect(existsSync(pending)).toBe(false);
+  });
+},30000);
 
 test("one owner keeps running with a clean environment after the operator moves", async ({onTestFinished}) => {
   const f = await launchFixture(onTestFinished);

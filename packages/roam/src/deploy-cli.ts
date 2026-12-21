@@ -343,9 +343,9 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       const release = checked ?? await (ports.readRelease ?? readRelease)(request.file,root);
       const approval = await readApproval(root,release.archiveSha256);
       if (current.hub !== approval.hub || !peersEqual(current.peers,approval.peers)) throw Error("approval-scope-mismatch");
-      const result = await useDeployApproval(root,approval,release,request.operation,current.cohort,async () => {
+      const result = await useDeployApproval(root,approval,release,request.operation,current.cohort,async spent => {
         requireMigrationWindow(request.migration);
-        return (ports.launchDeploy ?? launchDeploy)(root,{release,approval});
+        return (ports.launchDeploy ?? launchDeploy)(root,{release,approval},spent);
       },request.migration,async () => {
         await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval,undefined,request.operation);
         await ports.prepareOwner?.(request.operation);

@@ -1,3 +1,4 @@
+import {readSpent} from './deploy-spent';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
@@ -28,10 +29,10 @@ function stageAuthority(root:string,owner:OwnerDeployment,target:Machine) {
     from.run===run && from.slot==='in' && encode(from).equals(encode(pins.bootstrap[target])) &&
     (target===hub.machine ? !route && !peer && site.role==='hub' : route && site.role==='box' && peer?.machineId===target && peer.globalRoot===site.root && peer.node===stage.node.path));
   const base=join(root,'roam/deploy'),dir=join(base,'runs',run);
-  const marker=privateBytes(join(base,'approval-attempts',`${run}.json`),4096);
+  readSpent(root,approval,retained);
   const cutSha256=hash(privateBytes(join(dir,'cut.json'),1048576));
   const {pin}=strictFleetJson(privateBytes(join(dir,'cut-pin.json'),1048576)) as {pin:{attempt:string;sha256:string}};
-  requireStage(pin.attempt===run && pin.sha256===cutSha256 && marker.equals(encode({version:1,attempt:run,archiveSha256:approval.archiveSha256})));
+  requireStage(pin.attempt===run && pin.sha256===cutSha256);
   let bytes:Buffer;
   try { bytes=privateBytes(join(base,'cut-inputs',`${retained.cut.policy}.json`),65536); } catch { throw Error('reserve-unavailable'); }
   const machines=retained.scope.cohort.map(m=>m.id),policy=reservePolicy(bytes,retained.cut.policy,machines);

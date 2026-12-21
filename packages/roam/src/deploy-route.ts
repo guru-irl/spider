@@ -1,3 +1,4 @@
+import {readSpent} from './deploy-spent';
 import {childLaunch} from './deploy-hub-launch';
 import { launchLocalTrial } from './deploy-job';
 import { trialAction, trialArgv, trialLimit, deliveryLimit, parseTrialInput, parseTrialOutput, parseTrialRequest, trialNonce,
@@ -493,8 +494,7 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
   const dir=posix.join(root,"roam/deploy/runs",run), intent=posix.join(dir,`snapshot-${target}.json`);
   const cutFile=posix.join(dir,"cut.json"), cutSha256=sha256(privateBytes(cutFile,snapshotLimit));
   const marker=posix.join(root,"roam/deploy/approval-attempts",`${run}.json`);
-  const consumed=Buffer.from(canonicalJson({version:1,attempt:run,archiveSha256:approval.archiveSha256}));
-  if (!privateBytes(marker,4096).equals(consumed)) throw Error("snapshot-authority");
+  const consumed=Buffer.from(canonicalJson(readSpent(root,approval,retained)));
   const saved=strictFleetJson(privateBytes(posix.join(dir,"cut-pin.json"),snapshotLimit)) as {pin:{sha256:string;attempt:string}};
   if (saved.pin.sha256!==cutSha256 || saved.pin.attempt!==run) throw Error("snapshot-authority");
   const approved=await stageSite(root,owner,target,'settle');

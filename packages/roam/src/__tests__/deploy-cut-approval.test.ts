@@ -301,7 +301,7 @@ test("the apply owner reads only the pinned spend while the launcher holds the a
   const release={archiveSha256:a.archiveSha256,releaseSha256:cut.release,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:h('a'),readyAt:1,schema:15};
   const input={approval:a,release},route={socket:join(root,'core.sock'),coreId:machines[0].core};
   const spent={version:2,attempt:run,archiveSha256:a.archiveSha256,releaseSha256:cut.release,operation:'migration',
-    approvalSha256:hash(a),cutSha256:hash(cut),cohortSha256:hash(doc(f.scope,window).cohort),aliasesSha256:hash(machines.map(m=>m.id)),enrollmentSha256:hash(null)};
+    approvalSha256:hash(a),cutSha256:pin.sha256,cohortSha256:hash(doc(f.scope,window).cohort),aliasesSha256:hash(machines.map(m=>m.id)),enrollmentSha256:hash(null)};
   function start(record:unknown){
     const spentSha256=hash(record);
     save(join(base,'active.json'),{version:1,run,input,route,phase:'starting',startedAt:1,launch:id(80),spentSha256,inputSha256:hash({input,route,spentSha256})});

@@ -1,3 +1,4 @@
+import {checkSpent} from './deploy-spent';
 import {verifyWriterDocument,type WriterFrame} from './deploy-writer-enrollment';
 import {join,relative} from 'node:path';
 import {realpathSync} from 'node:fs';
@@ -55,10 +56,11 @@ export async function retainedSite(site:Site,run:string,authority:SiteAuthority,
     same(scope.window,cut.window) && same(scope.cohort.map(m=>m.id).sort(),[...approved.machines].sort()),'scope-mismatch');
   if (cut.mode==='apply') {
     const {trial,marker,migration,operation}=document<import('./deploy-compose').ApplyAuthority>('apply');
+    checkSpent(marker,approval,{cut,scope,context:trial.context});
     const before=trial.cut,prior={...approval,attempt:before.attempt};
     requireSite(operation==='migration' && migration.mode==='apply' && migration.scopeSha256===cut.scope &&
       migration.environment===cut.environment && same(migration.window,cut.window) && sha(canonicalJson(trial.context))===migration.contextSha256 &&
-      same(marker,{version:1,attempt:run,archiveSha256:approved.archiveSha256}) && trial.archive===approved.archiveSha256 &&
+      trial.archive===approved.archiveSha256 &&
       before.mode==='trial' && before.attempt!==run && before.approval===sha(canonicalJson(prior)) && before.environment===cut.environment &&
       before.window.end<=cut.window.start && before.scope===sha(canonicalJson(trial.scope)) && same({...trial.scope,window:cut.window},scope) &&
       trial.receipt.from.run===before.attempt && trial.receipt.from.slot==='act' && trial.receipt.artifact.name==='trial.json' &&

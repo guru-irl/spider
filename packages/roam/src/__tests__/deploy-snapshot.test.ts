@@ -91,7 +91,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
     managers:[{kind:"launchd",id:"fixture.service",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}},
       {kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}}],
     shim:{path:"/loader",sha256:sha}}}};
-  const cut={attempt:run,mode:'trial',helperManifestSha256:sha,helper:{[hub]:{nativeFrom:'policy',sha256:sha,platform:'darwin',arch:'arm64',nodePath:stage.node.path}},policy:digest(reserves),approval:digest(approval),old:{[hub]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const cut={attempt:run,release:sha,mode:'trial',helperManifestSha256:sha,helper:{[hub]:{nativeFrom:'policy',sha256:sha,platform:'darwin',arch:'arm64',nodePath:stage.node.path}},policy:digest(reserves),approval:digest(approval),old:{[hub]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
   const retained={cut,context:{router:run},archive:sha,scope:{cohort:[{id:hub,core:"local"}]}};
   const doc={approval,cut};
   const save=(name:string,value:unknown)=>writeFileSync(join(dir,name),canonicalJson(value),{mode:0o600});
@@ -99,7 +99,8 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
   save(`../../cut-inputs/${cut.policy}.json`,reserves);
   save("cut.json",doc);save("cut-pin.json",{pin:{attempt:run,sha256:digest(doc),bytes:canonicalJson(doc).length},cut});
   const used=join(root,"roam/deploy/approval-attempts");mkdirSync(used,{mode:0o700});
-  writeFileSync(join(used,`${run}.json`),canonicalJson({version:1,attempt:run,archiveSha256:sha}),{mode:0o600});
+  writeFileSync(join(used,`${run}.json`),canonicalJson({version:2,attempt:run,archiveSha256:sha,releaseSha256:sha,operation:'trial',
+    approvalSha256:cut.approval,cutSha256:digest({version:1,approval,cut,scope:retained.scope,context:retained.context}),cohortSha256:digest(retained.scope.cohort),aliasesSha256:sha,enrollmentSha256:sha}),{mode:0o600});
   const member={ctx:{site,stage},route:null,core:"local",peer:null};
   const owner={approval,retained,pins,release:{archiveSha256:sha,pi:'1.0.0'},platforms:new Map([[hub,'darwin-arm64-127']]),sites:new Map([[hub,member]])} as unknown as compose.OwnerDeployment;
   vi.spyOn(compose,'openDeployment').mockResolvedValue(owner);

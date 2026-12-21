@@ -1,5 +1,6 @@
-import { resolveSessionRunProject } from "./session-run-db";
-import { openDb, openDbReadOnly, openGlobalReadOnly, openRepo, openRepoReadOnly, openProject, openProjectReadOnly, type Db, type ProjectInfo } from "@spider/db-core";
+import { preparedForBackgroundWrites, resolveSessionRunProject } from "./session-run-db";
+import { openDb, openDbReadOnly, openForWrite, openGlobalReadOnly, openRepo, openRepoReadOnly, openProject, openProjectReadOnly, type Db, type ProjectInfo } from "@spider/db-core";
+import { existsSync } from "node:fs";
 import {
   resolveEmbedder, drainEmbedQueue, abortableEmbeddingTask, hasEmbeddingWork,
   hasEmbeddingTable, repairStaleVectors, isEmbeddingBusy, onEmbedEnqueued, onEmbeddingDiagnostic,
@@ -98,10 +99,17 @@ export class HostEmbeddingRuntime {
     this.#drainAbort?.abort(new Error("embedding worker stopped"));
     await this.#task;
   }
+  #prepareWrite(scope: "worktree" | "repo"): void {
+    const project = this.#project!;
+    if (!preparedForBackgroundWrites(project)) {
+      openForWrite(project, scope, this.#sessionId === "embedding-runtime" ? undefined : this.#sessionId).close();
+    }
+  }
   #log(message: string): void {
-    if (this.#stopped || this.#paused || !this.#project || this.opts.admitted?.() === false) return;
+    if (this.#stopped || this.#paused || !this.#project || this.opts.admitted?.() === false || !existsSync(this.#project.dbPath)) return;
     let db: Db | undefined;
     try {
+      this.#prepareWrite("worktree");
       db = this.#project.storeKeys ? openProject(this.#project.projectKey, EMBEDDING_OPEN)
         : openDb(this.#project.dbPath, { fileMustExist: true, busyTimeoutMs: 250, checkpointOnClose: false });
       emitLog(db, { sessionId: this.#sessionId, summary: message, payload: { embedding: true } });
@@ -149,6 +157,7 @@ export class HostEmbeddingRuntime {
         try { work = hasEmbeddingWork(snapshot, this.#missingScans); } finally { snapshot.close(); }
         if (!work || signal.aborted || this.opts.admitted?.() === false) continue;
         activity = true;
+        this.#prepareWrite(repo ? "repo" : "worktree");
         db = linked ? (repo ? openRepo(linked, EMBEDDING_OPEN) : openProject(linked.projectKey, EMBEDDING_OPEN))
           : openDb(path, { fileMustExist: true, busyTimeoutMs: 250, checkpointOnClose: false });
         const queued = hasEmbeddingTable(db, "embed_queue") && !!db.prepare("SELECT 1 FROM embed_queue WHERE COALESCE(tries, 0) < 5 LIMIT 1").get();

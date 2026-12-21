@@ -45,7 +45,7 @@ function fixture(bound = false) {
   vi.spyOn(native, "discoverGit").mockReturnValue({ checkedAt: 0, fingerprint: "" });
   const open = sqlite.openSqliteRaw;
   const opens = vi.spyOn(sqlite, "openSqliteRaw").mockImplementation((file, options) => {
-    if (typeof file !== "string" || !file.startsWith(root + sep)) return processAttempt();
+    if (typeof file !== "string" || (file !== ":memory:" && !file.startsWith(root + sep))) return processAttempt();
     const handle = open(file, options);
     handles.push(handle);
     return handle;
@@ -158,15 +158,15 @@ for (const sourceMode of ["hermes-db", "context-db"]) {
   });
 }
 
-it("still registers the bound owner and accounts for a permitted Pi import", async () => {
-  const { execute, state, owner } = fixture(true);
+it("accounts for an empty permitted Pi import without allocating its bound store", async () => {
+  const { execute, state } = fixture(true);
   expect(state().projects).toEqual([]);
   await expect(execute({ action: "import", sourceMode: "pi", sessions: [] })).resolves.toMatchObject({
     isError: false, details: { imported: 0, skipped: 0, perSession: [] },
   });
   const after = state();
-  expect(after.projects).toEqual([{ project_key: owner.projectKey, db_path: owner.dbPath }]);
-  expect(after.files).toEqual([owner.dbPath]);
+  expect(after.projects).toEqual([]);
+  expect(after.files).toEqual([]);
   expect(after.opens).toBeGreaterThan(0);
   expect(after.settings).toBeGreaterThan(0);
   expect(after).toMatchObject({ activations: 1, fallbacks: 1 });

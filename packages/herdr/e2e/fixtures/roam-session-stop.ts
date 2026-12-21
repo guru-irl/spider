@@ -129,7 +129,7 @@ exec ${shellQuote(hubCore)} "$@"
     await suite.evidence(`stop-route-${++partitions}.json`, { at: Date.now(), machine: cores.machine, down });
   };
   await partition(false);
-  const fixture = await relocateFixture(suite, { hubCoreWrapper: wrapper });
+  const fixture = await relocateFixture(suite, { hubCoreWrapper: wrapper, freshSource: true });
   const { hub, box, original } = fixture;
   const { sessionId } = original;
   const close = async () => {

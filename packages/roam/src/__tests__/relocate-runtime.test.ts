@@ -416,6 +416,7 @@ describe("v0 local runtime",()=>{
  });
  it.each([false,true])("does not run a v0 native launch after pause during placement lookup (resume=%s)",async resume=>{
   const {f,local,placement}=await launchGateFixture("new");
+  writeFileSync(join(f.options.root, "roam", "config.json"), "{}", { mode: 0o600 });
   const pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
   vi.stubEnv("SPIDER_ROAM_PI",pi);
   vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
@@ -1337,6 +1338,7 @@ describe("v0 local runtime",()=>{
  it("does not spawn after a pause is published while start awaits its state lock", async () => {
   const f = runtimeFixture();
   mkdirSync(join(f.options.root, "roam"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(f.options.root, "roam", "config.json"), "{}", { mode: 0o600 });
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
   vi.spyOn(process, "kill").mockImplementation(() => true);
   const entered = deferred(), release = deferred(), waiting = deferred();

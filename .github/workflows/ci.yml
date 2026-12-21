@@ -163,6 +163,30 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
+      # Deploy rejects executable ancestry that other users can replace.
+      - name: Prepare trusted Node for deploy tests
+        run: |
+          private="$(mktemp -d "$HOME/.spider-ci-node.XXXXXXXX")"
+          node_bin="$(command -v node)"
+          node_prefix="$(dirname "$(dirname "$node_bin")")"
+          mkdir -p "$private/bin" "$private/lib/node_modules"
+          cp "$node_bin" "$private/bin/node"
+          cp -R "$node_prefix/lib/node_modules/npm" "$private/lib/node_modules/npm"
+          ln -s ../lib/node_modules/npm/bin/npm-cli.js "$private/bin/npm"
+          chmod 700 "$private/bin/node"
+          "$private/bin/node" --input-type=module -e '
+            import { lstatSync, realpathSync } from "node:fs";
+            import { dirname } from "node:path";
+            import { trustedDirectory } from "./packages/roam/src/trusted-directory.ts";
+            const file = process.execPath, stat = lstatSync(file);
+            if (realpathSync(file) !== file || !trustedDirectory(dirname(file)) || !stat.isFile() ||
+                (stat.uid !== 0 && stat.uid !== process.getuid()) || (stat.mode & 0o022) || !(stat.mode & 0o111)) {
+              throw Error("CI Node is not trusted");
+            }
+          '
+          PATH="$private/bin:$PATH" "$private/bin/npm" --version
+          printf '%s\n' "$private/bin" >> "$GITHUB_PATH"
+
       # Tests keep hc sockets inside their own state homes, as on macOS. With
       # XDG_RUNTIME_DIR empty, hc falls back to /run/user/<uid> when it exists,
       # so remove the runner's copy for the rest of the job.

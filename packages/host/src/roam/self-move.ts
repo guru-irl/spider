@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { openDbReadOnly, paths, type Db } from "@spider/db-core";
+import { openDbReadOnly, openForWrite, paths, type Db } from "@spider/db-core";
+import { openSessionRunDb, resolveSessionRunProject } from "../session-run-db";
 import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { listStoreLinks, privateStateRoot } from "@spider/db-core/roam/store-links";
 import type { MachineId } from "@spider/db-core/roam/types";
@@ -240,6 +241,14 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     }
     if (ctx.isIdle() || !sessionMatches(ctx, sessionId, file)) return changed();
     if (pending) return refusal("move-already-requested", "A self-move is already queued or in progress.");
+    if (checked.checkedHome.kind === "unhomed") {
+      try {
+        const project = resolveSessionRunProject(ctx.cwd, sessionId);
+        if (project.storage !== "native") return notLocal;
+        openSessionRunDb(ctx.cwd, sessionId, project, "write", ctx).db.close();
+        openForWrite(project, "repo", sessionId).close();
+      } catch { return unavailable; }
+    }
     pending = { checkedHome: checked.checkedHome, sessionId, sourceMachine: config.machineId, file, destinationMachine, phase: "queued" };
     return { text: `Move to ${control.machine} queued for after this turn.`, details: { queued: true, destinationMachine } };
   };

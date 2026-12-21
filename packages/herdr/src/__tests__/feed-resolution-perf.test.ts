@@ -27,7 +27,7 @@ it('takes twenty git-backed feed snapshots without repeating discovery spawns', 
   execFileSync('git', ['init', '-q', root]); setGlobalDbPathForTests(join(root, 'global.db'));
   const owner: Owner = { cwd: root, sessionId: 'snapshot-session' as Owner['sessionId'], generation: 'snapshot-generation' as Owner['generation'], sessionFile: null, name: null,
     terminal: { coreId: 'fixture' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: join(root, 'core.sock'), sessionNamespace: 'fixture' } };
-  const opened = openSessionRunDb(owner.cwd, owner.sessionId);
+  const opened = openSessionRunDb(owner.cwd, owner.sessionId, undefined, "write");
   try {
     installLedgerSchema(opened.db); installLedgerReviewSchema(opened.db); installLedgerPublicationSchema(opened.db);
     opened.db.prepare('UPDATE roam_meta SET store_key=coalesce(store_key, ?)').run('worktree:fixture:main');
@@ -36,7 +36,7 @@ it('takes twenty git-backed feed snapshots without repeating discovery spawns', 
   } finally { opened.db.close(); }
   let now = Date.now();
   const ledgerOwner = { project: 'worktree:fixture:main', sessionId: owner.sessionId, home: 'native' } as const;
-  const source = createHerdrDataSource({ resolveRunDb: o => ({ ...openSessionRunDb(o.cwd, o.sessionId), ledgerOwner }),
+  const source = createHerdrDataSource({ resolveRunDb: o => ({ ...openSessionRunDb(o.cwd, o.sessionId, undefined, "existing"), ledgerOwner }),
     openApprovalDbs: o => { const project = resolveProject(o.cwd); return { global: openGlobal(), repo: project.repoKey ? { db: openRepo(project.repoKey), repoKey: project.repoKey } : null }; },
     runEvents: bus, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),

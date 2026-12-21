@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { openProject, openRoamingCatalogReadOnly, resolveProject, type ProjectInfo } from "@spider/db-core";
-import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
+import { liveStore, ownsSessionStore } from "../session-run-db";
+import { resolveDecisionProject } from "./project";
 import { cwdOf, sessionIdOf } from "../session-context";
 import type { DecisionChange } from "./actions";
 import { createPullRequestFetcher, PullRequestRefresh, type PullRequestFetcher } from "./pull-request-fetch";
@@ -75,19 +75,9 @@ export class DecisionSession {
   }
 }
 
-/** A local placement owns managed decisions. Ordinary decisions still use
- * the native session directory rather than the memory binding. */
-export function resolveDecisionProject(cwd: string, sessionId: string, mode: "register" | "read-only" = "register"): ProjectInfo {
-  const catalog = openRoamingCatalogReadOnly();
-  let placed: boolean;
-  try { placed = !!catalog && readLocalStorePlacement(catalog, sessionId)?.kind === "linked"; }
-  finally { catalog?.close(); }
-  return resolveProject(cwd, { sessionId, explicitCwd: !placed, mode });
-}
-
-function openSessionStore(cwd: string, sessionId: string): OwnedStore {
+function openSessionStore(cwd: string, sessionId: string, ctx: ExtensionContext): OwnedStore {
   const project = resolveDecisionProject(cwd, sessionId);
-  const db = openProject(project.projectKey);
+  const db = liveStore(project, "worktree", ownsSessionStore(project, cwd, sessionId) ? sessionId : undefined, ctx);
   return { store: openDecisionStore(db, sessionId), close: () => db.close() };
 }
 
@@ -110,7 +100,7 @@ export function registerDecisionSessions(
     const cwd = nativeDecisionCwd(ctx);
     if (!sessionId || !cwd) return;
     try {
-      const ownedStore = (ports.openStore ?? openSessionStore)(cwd, sessionId);
+      const ownedStore = ports.openStore ? ports.openStore(cwd, sessionId) : openSessionStore(cwd, sessionId, ctx);
       current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed, onAnswerSaved, ports.fetchPullRequest);
     } catch { /* Tool calls map database errors to the /doctor refusal. */ }
   });

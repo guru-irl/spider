@@ -37,6 +37,9 @@ export function withRetry<T>(fn: () => T, delays: number[] = [100, 500, 2000]): 
 }
 
 export interface Db {
+  /** Deferred host handles only. Call before the first durable transaction,
+   * never inside it. File-backed writers already have their connection. */
+  openForWrite?(): void;
   prepare(sql: string): BetterSqlite3.Statement;
   exec(sql: string): void;
   /** Queue effects until the outermost Db.transaction commits. Queued callback
@@ -346,10 +349,20 @@ export function openDbReadOnly(dbPath: string, opts: { busyTimeoutMs?: number } 
   };
 }
 
-export function openDb(dbPath: string, opts: { fileMustExist?: boolean; busyTimeoutMs?: number; checkpointOnClose?: boolean; maxCoreSchemaVersion?: number } = {}): Db {
+type DbOptions = { fileMustExist?: boolean; busyTimeoutMs?: number; checkpointOnClose?: boolean; maxCoreSchemaVersion?: number };
+
+export function openDb(dbPath: string, opts: DbOptions = {}): Db {
   assertTestDbPath(dbPath);
   if (!opts.fileMustExist) mkdirSync(dirname(dbPath), { recursive: true });
   const raw = openSqliteRaw(dbPath, { timeout: opts.busyTimeoutMs ?? BUSY_TIMEOUT_MS, fileMustExist: opts.fileMustExist ?? false });
+  return configureDb(raw, opts);
+}
+
+export function openMemoryDb(): Db {
+  return configureDb(openSqliteRaw(":memory:"), { checkpointOnClose: false });
+}
+
+function configureDb(raw: BetterSqlite3.Database, opts: DbOptions): Db {
   try {
     if (opts.maxCoreSchemaVersion !== undefined) {
       const version = Number(raw.pragma("user_version", { simple: true }));

@@ -125,7 +125,8 @@ it.each(['explicit', 'standard'] as const)('starts the production session feed f
     for (const callback of hooks.get('session_start') ?? []) await callback({ reason: 'startup' }, ctx);
     const feedPath = join(config.globalRoot, 'herdr/sessions', h.owner!.sessionId, 'session.json');
     expect(existsSync(feedPath)).toBe(true);
-    expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ sessionId: h.owner!.sessionId, version: 2, ledger: { ready: true }, ipc: { version: 1, sessionId: h.owner!.sessionId } });
+    expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ sessionId: h.owner!.sessionId, version: 2, ledger: { ready: true, active: 0, paused: 0, ended: 0, rows: [] }, ipc: { version: 1, sessionId: h.owner!.sessionId } });
+    expect(existsSync(join(h.directories.local, '.spider/project.db'))).toBe(false);
     ctx.ui.notify = (message: string) => { notifications.push(message); };
     for (const idle of [false, true]) {
       ctx.isIdle = () => idle;
@@ -186,7 +187,8 @@ it.each([
     expect(await f.presence.list()).toEqual([{ version: 1, pid: process.pid, startIdentity: processStartTime(process.pid),
       sessionId: f.h.owner!.sessionId, sessionFile: null, sessionName: null, kind: child ? 'child' : 'top-level', mode,
       extensionArguments: [], hcAddress: f.owner?.terminal.address ?? null,
-      ...(child ? {} : { build: LOADED_BUILD, capabilities: { roamSchema: SCHEMA_VERSION } }),
+      ...(child ? {} : { build: LOADED_BUILD, capabilities: { roamSchema: SCHEMA_VERSION, deploy: 1 },
+        turn: { active: false, since: expect.any(Number), seq: expect.any(Number), renewedAt: 0 } }),
     }]);
     if (child) expect(await f.calls()).toEqual([]);
   }

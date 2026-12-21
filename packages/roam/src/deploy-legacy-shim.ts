@@ -1,0 +1,117 @@
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage } from "./deploy-wire";
+
+type At = Stage["manifest"]["from"];
+export type ShimSnapshot = { path:string; dev:string; ino:string; mode:number; sha256:string; bytes:Buffer };
+type Journal = { version:1; run:string; action:string; slot:string; original:{path:string;dev:string;ino:string;mode:number;sha256:string;content:string}; noticeSha256:string };
+const limit = 256 * 1024;
+const hash = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
+function check(value:unknown):asserts value { if (!value) throw Error("legacy-shim-unverified"); }
+function keys(value:unknown, expected:string):value is Record<string,unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).sort().join(",") === expected;
+}
+function directory(path:string):void {
+  check(isAbsolute(path) && resolve(path) === path && realpathSync(path) === path && process.getuid !== undefined);
+  const st = lstatSync(path);
+  check(st.isDirectory() && st.uid === process.getuid() && !(st.mode & 0o022));
+}
+function syncDirectory(path:string):void {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+function notice(run:string):Buffer {
+  return Buffer.from(`export default function(pi) {\n  pi.on("session_start", (_event, ctx) => {\n    const message = "Spider is paused for deployment ${run}.";\n    if (ctx.hasUI) ctx.ui.notify(message, "warning");\n    else process.stderr.write(message + "\\n");\n  });\n}\n`);
+}
+export function captureLegacyShim(path:string):ShimSnapshot {
+  check(isAbsolute(path) && resolve(path) === path && realpathSync(path) === path);
+  directory(dirname(path));
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd,{bigint:true});
+    check(before.isFile() && before.nlink === 1n && before.uid === BigInt(process.getuid!()) && before.size > 0n &&
+      before.size <= BigInt(limit) && !(before.mode & 0o7022n));
+    const bytes = readFileSync(fd), after = fstatSync(fd,{bigint:true}), named = lstatSync(path,{bigint:true});
+    check(BigInt(bytes.length) === before.size && before.dev === after.dev && before.ino === after.ino &&
+      before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs &&
+      named.isFile() && named.dev === before.dev && named.ino === before.ino && named.ctimeNs === before.ctimeNs && realpathSync(path) === path);
+    return {path,dev:before.dev.toString(),ino:before.ino.toString(),mode:Number(before.mode & 0o7777n),sha256:hash(bytes),bytes};
+  } finally { closeSync(fd); }
+}
+function same(a:ShimSnapshot,b:ShimSnapshot,identity:boolean):boolean {
+  return a.path === b.path && a.mode === b.mode && a.sha256 === b.sha256 && a.bytes.equals(b.bytes) &&
+    (!identity || a.dev === b.dev && a.ino === b.ino);
+}
+function save(path:string,bytes:Buffer,mode:number):void {
+  const parent = dirname(path); directory(parent);
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,mode);
+  try { fchmodSync(fd,mode); writeFileSync(fd,bytes); fsyncSync(fd); } finally { closeSync(fd); }
+  syncDirectory(parent);
+}
+export function saveLegacyFence(site:Site,at:At,snapshot:ShimSnapshot):Artifact {
+  check(at.slot === "act" && same(snapshot,captureLegacyShim(snapshot.path),true));
+  const original = {path:snapshot.path,dev:snapshot.dev,ino:snapshot.ino,mode:snapshot.mode,sha256:snapshot.sha256,content:snapshot.bytes.toString("base64")};
+  const journal:Journal = {version:1,run:at.run,action:at.action,slot:at.slot,original,noticeSha256:hash(notice(at.run))};
+  const bytes = Buffer.from(canonicalJson(journal)), name = "legacy-shim.json";
+  check(bytes.length <= limit * 2);
+  const path = artifactPath(site,at.run,at.action,at.slot,name);
+  save(path,bytes,0o600);
+  return {name,sha256:hash(bytes),bytes:bytes.length};
+}
+function load(site:Site,from:At,ref:Artifact):{journal:Journal;original:ShimSnapshot} {
+  check(from.slot === "act" && ref.name === "legacy-shim.json" && /^[a-f0-9]{64}$/.test(ref.sha256) &&
+    Number.isSafeInteger(ref.bytes) && ref.bytes > 0 && ref.bytes <= limit * 2);
+  const path = artifactPath(site,from.run,from.action,from.slot,ref.name), fd = openSync(path,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let bytes:Buffer;
+  try {
+    const before = fstatSync(fd,{bigint:true});
+    check(before.isFile() && before.nlink === 1n && before.uid === BigInt(process.getuid!()) && (before.mode & 0o7777n) === 0o600n && before.size === BigInt(ref.bytes));
+    bytes = readFileSync(fd);
+    const after = fstatSync(fd,{bigint:true}), named = lstatSync(path,{bigint:true});
+    check(before.dev === after.dev && before.ino === after.ino && before.size === after.size && before.ctimeNs === after.ctimeNs &&
+      named.dev === before.dev && named.ino === before.ino && named.ctimeNs === before.ctimeNs && hash(bytes) === ref.sha256);
+  } finally { closeSync(fd); }
+  const value = strictFleetJson(bytes);
+  check(keys(value,"action,noticeSha256,original,run,slot,version") && value.version === 1 && value.run === from.run && value.action === from.action && value.slot === from.slot &&
+    value.noticeSha256 === hash(notice(from.run)) && keys(value.original,"content,dev,ino,mode,path,sha256"));
+  const row = value.original;
+  check(typeof row.path === "string" && typeof row.dev === "string" && /^\d+$/.test(row.dev) && typeof row.ino === "string" && /^\d+$/.test(row.ino) &&
+    Number.isInteger(row.mode) && (row.mode as number) >= 0 && (row.mode as number) <= 0o777 && !((row.mode as number) & 0o022) &&
+    typeof row.sha256 === "string" && /^[a-f0-9]{64}$/.test(row.sha256) && typeof row.content === "string");
+  const content = Buffer.from(row.content,"base64");
+  check(content.length > 0 && content.length <= limit && content.toString("base64") === row.content && hash(content) === row.sha256 &&
+    Buffer.from(canonicalJson(value)).equals(bytes));
+  const original:ShimSnapshot = {path:row.path,dev:row.dev,ino:row.ino,mode:row.mode as number,sha256:row.sha256,bytes:content};
+  return {journal:value as Journal,original};
+}
+export function observeLegacyFence(site:Site,from:At,ref:Artifact):"before"|"after"|"unknown" {
+  try {
+    const {original} = load(site,from,ref), current = captureLegacyShim(original.path);
+    if (same(current,original,true)) return "before";
+    if (current.mode === original.mode && current.bytes.equals(notice(from.run))) return "after";
+    return "unknown";
+  } catch { return "unknown"; }
+}
+async function replace(site:Site,from:At,ref:Artifact,guard:()=>Promise<void>,direction:"fence"|"restore"):Promise<void> {
+  const {original} = load(site,from,ref);
+  const expected = direction === "fence" ? "before" : "after";
+  await guard();
+  check(observeLegacyFence(site,from,ref) === expected);
+  const parent = dirname(original.path), bytes = direction === "fence" ? notice(from.run) : original.bytes;
+  const temp = join(parent,`.spider-fence-${randomBytes(16).toString("hex")}.tmp`);
+  save(temp,bytes,original.mode);
+  await guard();
+  check(observeLegacyFence(site,from,ref) === expected);
+  directory(parent);
+  renameSync(temp,original.path);
+  syncDirectory(parent);
+  const current = captureLegacyShim(original.path);
+  check(current.mode === original.mode && current.bytes.equals(bytes));
+}
+export async function installLegacyFence(site:Site,from:At,ref:Artifact,guard:()=>Promise<void>):Promise<void> {
+  return replace(site,from,ref,guard,"fence");
+}
+export async function recoverLegacyShim(site:Site,from:At,ref:Artifact,guard:()=>Promise<void>):Promise<void> {
+  return replace(site,from,ref,guard,"restore");
+}

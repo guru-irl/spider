@@ -35,7 +35,7 @@ it("dispatches resume and holds without independent authorization", async () => 
 it("dispatches fleet parsing without accessing a live run", async () => {
   const f = fixture();
   expect(await main(["roam", "fleet", "start"], f.io)).toBe(2);
-  expect(f.errors.join("")).toBe("usage\n");
+  expect(f.errors.join("")).toBe("Use spider roam fleet status --run-dir <dir>.\n");
 });
 
 it.each(["preflight", "maintenance", "fleet"])("does not allow private root for %s", async family => {

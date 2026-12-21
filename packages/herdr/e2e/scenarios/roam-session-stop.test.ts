@@ -173,8 +173,13 @@ const poll = setInterval(() => {
     const disconnectedProof = await proof('disconnected');
     expect(disconnectedProof).toMatchObject({ hub: { home: { state: 'stopped' } }, box: { home: { state: 'running' } },
       liveOwnerCount: 1, owner: latestOwner });
-    // The running Pi has its own broker and event-stream processes.
-    expect(new Set(disconnectedProof.liveOwned)).toEqual(new Set(beforeCut.liveOwned));
+    // Transient owner descendants can appear between snapshots. The same verified
+    // session owner, lock and lease must survive the cut; the final proof still
+    // requires every tracked descendant to have exited after reconciliation.
+    expect(beforeCut.owner).toEqual(latestOwner);
+    expect(disconnectedProof.owner).toEqual(beforeCut.owner);
+    expect(disconnectedProof.box.lock).toEqual(beforeCut.box.lock);
+    expect(disconnectedProof.box.lease).toEqual(beforeCut.box.lease);
     expect(disconnectedProof.box.home).toEqual(beforeCut.box.home);
     expect(disconnectedProof.hub.home?.epoch).toBe((beforeCut.hub.home?.epoch ?? 0) + 1);
 

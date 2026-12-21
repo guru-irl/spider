@@ -15,19 +15,22 @@ import { readLedgerScreen } from "../ledger/screen-read";
 import { registerStructuredTools, type AdapterTool } from "../structured-results";
 import { fixture, sessionId, add, machine } from "./ledger-parent-fixture";
 
-it("registers a new parent before its first add and closes the worktree on shutdown", async () => {
+it("registers a new parent on its first add and closes the worktree on shutdown", async () => {
   const f = fixture(15, false, false, true);
   expect(f.db.prepare("SELECT id FROM sessions").all()).toEqual([]);
   await f.start();
-  expect(f.db.prepare("SELECT id, reason FROM sessions").all()).toEqual([{ id: sessionId, reason: "startup" }]);
+  expect(f.db.prepare("SELECT id FROM sessions").all()).toEqual([]);
   const created = await f.execute(add, "first");
   expect(created.details.rows).toHaveLength(1);
+  expect(f.db.prepare("SELECT id FROM sessions").pluck().all()).toEqual([sessionId]);
   expect(await f.execute(add, "first")).toEqual(created);
+  const previous = f.opened.at(-1)!;
   await f.start();
-  expect(f.opened[0].raw.open).toBe(false);
+  expect(previous.raw.open).toBe(false);
   expect((await f.execute({ action: "ledger", op: "list" })).details.rows).toHaveLength(1);
+  const current = f.opened.at(-1)!;
   await f.stop();
-  expect(f.opened[1].raw.open).toBe(false);
+  expect(current.raw.open).toBe(false);
 });
 
 it("replays the Pi call ID and continues one bounded field on the admitted connection", async () => {

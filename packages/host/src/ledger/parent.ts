@@ -1,4 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { parseLedger } from "@spider/ledger";
+import { existsSync } from "node:fs";
 import { SCHEMA_VERSION, openGlobal, type Db, type ProjectInfo } from "@spider/db-core";
 import { upgradeDiagnostic } from "@spider/db-core/roam/upgrade-diagnostic";
 import { LedgerUpgradeHold, type UpgradeHold } from "@spider/db-core/roam/upgrade-state";
@@ -9,8 +11,9 @@ import type { SpiderArgs } from "../dispatch";
 import { ordinaryWorkAllowed } from "../roam/activation";
 import type { AdmissionGate } from "../roam/admission";
 import { cwdOf, sessionIdOf } from "../session-context";
-import { openSessionHistoryDb, openSessionRunDb } from "../session-run-db";
+import { openSessionHistoryDb, openSessionRunDb, preparedForBackgroundWrites } from "../session-run-db";
 import { createLedgerAuthority, type LedgerGrant, type LedgerHostSession } from "./authority";
+import { emptyStatus, startsReport } from "./status-action";
 import { createReportRuntime, type ReportRuntime } from "./report-runtime";
 import { createReportPreferences, type ReportPreferenceStore } from "./report-preferences";
 import { createLedgerRunRuntime, type LedgerRunRuntime } from "./run-runtime";
@@ -38,6 +41,8 @@ export interface ParentLedger {
   readonly project: ProjectInfo | undefined;
   readonly reportTable: boolean;
   matches(ctx: unknown): boolean;
+  empty(ctx: unknown): boolean;
+  prepare(ctx: unknown, args: SpiderArgs, toolCallId: string): Promise<void>;
   hold(ctx: unknown): string | undefined;
   status(ctx: unknown, args: SpiderArgs, toolCallId: string): ReturnType<ReportRuntime["status"]> | undefined;
   refresh(): Promise<void>;
@@ -49,7 +54,7 @@ export interface ParentLedger {
 
 function openStores(cwd: string, sessionId: string): Stores {
   const globalDb = openGlobal();
-  try { return { ...openSessionRunDb(cwd, sessionId), globalDb }; }
+  try { return { ...openSessionRunDb(cwd, sessionId, undefined, "deferred"), globalDb }; }
   catch (error) { globalDb.close(); throw error; }
 }
 
@@ -74,6 +79,9 @@ export function createParentLedger(
   onBindingChange?: () => void,
 ): ParentLedger {
   let active: Activation | undefined;
+  // An absent native store is not a grant. Keep its selection only until
+  // the first write; activation still has to pass every authority check.
+  let missing: Pick<Activation, "ctx" | "sessionId" | "cwd" | "project"> | undefined;
   let paused = true, disposed = false;
   let startReason: string | null = null;
   let generation = 0;
@@ -111,6 +119,31 @@ export function createParentLedger(
       return !!active && active.ctx === context() && active.sessionId === sessionIdOf(ctx) && active.cwd === cwdOf(ctx);
     } catch { return false; } // Pi can retire a tool context during replacement.
   }
+  function empty(ctx: unknown): boolean {
+    return !!missing && missing.ctx === context() && missing.sessionId === sessionIdOf(ctx) &&
+      missing.cwd === cwdOf(ctx) && ordinaryWorkAllowed(gate.inspect());
+  }
+  async function prepare(ctx: unknown, args: SpiderArgs, toolCallId: string) {
+    let write = args.action === "status" && startsReport(args, toolCallId);
+    if (args.action === "ledger") {
+      try { write = !["list", "view", "steps", "history", "evidence", "field", "search"].includes(parseLedger(args, toolCallId).op); }
+      catch { return; }
+    }
+    if (active && matches(ctx)) {
+      if (write) {
+        const grant = current();
+        if (!grant) return;
+        grant.assertCanWrite();
+        active.db.openForWrite?.();
+      }
+      return;
+    }
+    if (!missing || !empty(ctx)) return;
+    const { project, cwd, sessionId } = missing;
+    if (write && (args.action !== "ledger" || args.op === "add")) openSessionRunDb(cwd, sessionId, project, "write", ctx).db.close();
+    else if (!existsSync(project.dbPath)) return;
+    await refresh();
+  }
   function liveLedgerSession(): LedgerHostSession | undefined {
     const admission = gate.inspect();
     if (!active || active.lifetime.signal.aborted || !ordinaryWorkAllowed(admission) || !matches(active.ctx)) return;
@@ -140,6 +173,7 @@ export function createParentLedger(
 
   function retire() {
     generation++;
+    missing = undefined;
     const previous = active;
     active = undefined;
     current();
@@ -164,8 +198,22 @@ export function createParentLedger(
       const sessionId = sessionIdOf(ctx), cwd = cwdOf(ctx);
       if (!sessionId || !cwd) return;
       stores = (ports.open ?? openStores)(cwd, sessionId);
-      if (!stores || Number(stores.db.pragma("user_version")) !== SCHEMA_VERSION) return;
-      upsertSession(stores.db, sessionId, ctx, startReason);
+      if (!stores) return;
+      if (stores.db.raw.memory) {
+        if (!gate.inspect().home && !stores.project.catalogUnavailable && stores.project.storage === "native" && !stores.project.storeKeys) {
+          missing = { ctx, sessionId, cwd, project: stores.project };
+        }
+        return;
+      }
+      if (Number(stores.db.pragma("user_version")) !== SCHEMA_VERSION) return;
+      if (preparedForBackgroundWrites(stores.project)) {
+        upsertSession(stores.db, sessionId, ctx, startReason);
+      } else if (!stores.db.prepare("SELECT 1 FROM sessions WHERE id=?").get(sessionId)) {
+        if (!gate.inspect().home && !stores.project.catalogUnavailable && stores.project.storage === "native" && !stores.project.storeKeys) {
+          missing = { ctx, sessionId, cwd, project: stores.project };
+        }
+        return;
+      }
       active = { ...stores, ctx, sessionId, cwd, lifetime: new AbortController() };
       stores = undefined;
       if (!current()) { retire(); return; }
@@ -200,8 +248,10 @@ export function createParentLedger(
     runs.recover();
   }
   return {
-    current, runs, matches, hold, refresh, recover,
+    current, runs, matches, empty, prepare, hold, refresh, recover,
     status(ctx, args, toolCallId) {
+      if (missing && empty(ctx)) return emptyStatus(args,
+        ports.appendEntry && createReportPreferences({ appendEntry: ports.appendEntry }, missing.ctx));
       if (!active || !matches(ctx)) return;
       return active.reports?.status(args, { sessionId: active.sessionId, toolCallId });
     },

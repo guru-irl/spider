@@ -60,7 +60,7 @@ test.each(['cwd', 'bound'] as const)('the viewer reads the actual transcript of 
   setGlobalDbPathForTests(scratchDbPath('viewer-dispatch')); const global = openGlobal(); cleanups.push(() => global.close());
   f.owner.cwd = ownerRepo;
   if (dispatch === 'bound') bindSession(global, f.owner.sessionId, childRepo);
-  const ownerDb = openSessionRunDb(ownerRepo, f.owner.sessionId); cleanups.push(() => ownerDb.db.close());
+  const ownerDb = openSessionRunDb(ownerRepo, f.owner.sessionId, undefined, "write"); cleanups.push(() => ownerDb.db.close());
   const project = resolveProject(dispatch === 'cwd' ? childRepo : ownerRepo, { sessionId: f.owner.sessionId, explicitCwd: dispatch === 'cwd' });
   const tailer = new RunEventTailer(ownerDb.db); cleanups.push(() => tailer.stop());
   let spawned: ChildSpawnSpec | undefined; let complete!: (value: { exitCode: number; result: string }) => void;
@@ -95,7 +95,7 @@ test('repository resolution is cached while live binding changes still end the o
   const globalRoot = join(f.root, 'global'); mkdirSync(globalRoot); vi.stubEnv('SPIDER_GLOBAL_ROOT', globalRoot);
   setGlobalDbPathForTests(scratchDbPath('viewer-binding')); const global = openGlobal(); cleanups.push(() => global.close());
   bindSession(global, f.owner.sessionId, repos[1]); f.owner.cwd = repos[0];
-  const opened = openSessionRunDb(f.owner.cwd, f.owner.sessionId); cleanups.push(() => opened.db.close());
+  const opened = openSessionRunDb(f.owner.cwd, f.owner.sessionId, undefined, "write"); cleanups.push(() => opened.db.close());
   const store = new RunStore(opened.db); const id = store.create({ sessionId: f.owner.sessionId, agent: 'worker' }).id as RunId; store.start(id);
   const file = join(paths.scratch('project', repos[1]), 'subagent-sessions', id, 'child.jsonl'); mkdirSync(join(file, '..'), { recursive: true }); writeFileSync(file, JSON.stringify({ type: 'message', message: { content: 'bound text' } }) + '\n');
   let roots = 0;

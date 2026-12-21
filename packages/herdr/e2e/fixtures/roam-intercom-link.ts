@@ -20,7 +20,7 @@ import { configureMachine, launchFixturePi, previousIntercomBuild, stageMachine,
   type RelayEndpoint, type V0FixtureMachine } from './roam-relays.js';
 import { HarnessError } from '../harness/environment.js';
 import type { HcResult } from '../harness/hc.js';
-import type { PackedBuild } from '../harness/pack.js';
+import type { IntercomBuild } from '../harness/pack.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
 import type { Suite } from '../harness/suite.js';
@@ -45,7 +45,7 @@ export interface LinkFixture {
   hub: V0FixtureMachine;
   box: V0FixtureMachine;
   peer: Peer;
-  builds: Record<Side, PackedBuild>;
+  builds: Record<Side, IntercomBuild>;
   broker: Record<Side, OwnedProcess>;
   timingFile: string;
   launch(machine: V0FixtureMachine, session: Pick<LinkEndpoint, 'id' | 'file' | 'cwd'>, name: string): Promise<LinkEndpoint>;
@@ -184,7 +184,7 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
   });
   const current = suite.packed;
   const previous = options.hub === 'previous' || options.box === 'previous' ? await previousIntercomBuild(suite) : undefined;
-  const build: Record<Side, PackedBuild> = { hub: options.hub === 'previous' ? previous! : current, box: options.box === 'previous' ? previous! : current };
+  const build: Record<Side, IntercomBuild> = { hub: options.hub === 'previous' ? previous! : current, box: options.box === 'previous' ? previous! : current };
   const [hub, box] = await Promise.all([
     stageMachine(suite, local, randomUUID(), 'hub.invalid', machineDirs[0], build.hub),
     stageMachine(suite, dest, randomUUID(), boxAlias, machineDirs[1], build.box),

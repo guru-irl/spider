@@ -15,7 +15,7 @@ const keys: Record<Scope, StoreKey> = {
 };
 
 /** Historical seed tests must not follow the current migration target. */
-export function createReplica(scope: Scope, machineId: MachineId): ReplicaFixture {
+export function createReplica(scope: Scope, machineId: MachineId, registerCleanup: (close: () => void) => void = onTestFinished): ReplicaFixture {
   const parent = process.env.SPIDER_GLOBAL_ROOT;
   if (!process.env.VITEST || !parent) throw new Error("Expected Vitest scratch setup");
   const prefix = join(parent, "replica-v14-");
@@ -50,7 +50,7 @@ export function createReplica(scope: Scope, machineId: MachineId): ReplicaFixtur
       db.exec("PRAGMA user_version = 14");
       db.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(storeKey);
     })();
-    onTestFinished(close);
+    registerCleanup(close);
     return { root, db, storeKey, machineId, close };
   } catch (error) {
     close();

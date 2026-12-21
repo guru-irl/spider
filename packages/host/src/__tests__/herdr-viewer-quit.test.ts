@@ -64,7 +64,7 @@ async function fixture(failQuitDisposal: boolean) {
   await mkdir(join(configPath, '..'), { recursive: true }); await writeFile(configPath, JSON.stringify(config));
   execFileSync('git', ['init', '-q', h.directories.local]);
   setGlobalDbPathForTests(join(h.directories.global, 'global.db')); const global = openGlobal();
-  const opened = openSessionRunDb(h.directories.local, h.owner!.sessionId); const store = new RunStore(opened.db);
+  const opened = openSessionRunDb(h.directories.local, h.owner!.sessionId, undefined, "write"); const store = new RunStore(opened.db);
   const hooks = new Map<string, Set<Function>>();
   const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); },
     getSessionName() { return undefined; }, registerTool() {}, registerCommand() {}, registerShortcut() {}, sendMessage() {} };

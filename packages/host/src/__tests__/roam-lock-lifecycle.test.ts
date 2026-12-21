@@ -1,9 +1,9 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { openDbAt, paths, SCHEMA_VERSION, setGlobalDbPathForTests } from "@spider/db-core";
+import { openDbAt, openForWrite, paths, resolveProject, SCHEMA_VERSION, setGlobalDbPathForTests } from "@spider/db-core";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { createProcessPresence } from "@spider/herdr/sessions/presence";
 import { claimIdLock } from "@spider/herdr/sessions/id-lock";
@@ -41,7 +41,9 @@ it("retains both locks through reload and releases them on quit", async () => {
   paths.globalRoot = globalRoot; vi.stubEnv("SPIDER_GLOBAL_ROOT", globalRoot); setGlobalDbPathForTests(join(globalRoot, "spider.db"));
   const global = openDbAt(join(globalRoot, "spider.db"), "global");
   const machine = (global.prepare("SELECT machine_id FROM roam_meta WHERE id = 1").get() as { machine_id: string }).machine_id;
-  const worktree = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  const project = resolveProject(cwd, { mode: "read-only" });
+  const worktree = openForWrite(project, "worktree");
+  onTestFinished(() => { if (worktree.raw.open) worktree.close(); if (global.raw.open) global.close(); });
   worktree.prepare("UPDATE roam_meta SET store_key = ?, capture_enabled = 1 WHERE id = 1").run("worktree:fixture:current");
   worktree.prepare("INSERT INTO sessions(id, reason, started_at, origin_machine) VALUES (?, ?, ?, ?)").run("session-1", "fixture", 1, machine);
   worktree.prepare("INSERT INTO roam_sessions(session_id, epoch, state) VALUES (?, ?, ?)").run("session-1", 1, "active");

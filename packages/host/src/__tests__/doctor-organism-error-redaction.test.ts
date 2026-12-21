@@ -78,6 +78,8 @@ describe("doctor's organism-diagnostics fallback lines redact credentials (A-M4)
     const args = { action: "control", command: "doctor", cwd: dir } as SpiderArgs;
     const probe = buildActionCtx({} as never, args, "redact-session", dir);
     probeHandles.push(probe.db, probe.repoDb, probe.globalDb);
+    probe.db.openForWrite?.();
+    probe.repoDb.openForWrite?.();
     assertPostOpenIsolation(probe, EXPECTED, { requireRepoKey: true });
 
     const pi = fakePi();

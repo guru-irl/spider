@@ -1,24 +1,34 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 
-const lockSync = vi.hoisted(() => ({ enabled: false }));
+const lockSync = vi.hoisted(() => ({ enabled: false, root: "" }));
 vi.mock("node:fs/promises", async importOriginal => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   const { fixtureLockOpen } = await import("./fixture-lock-sync");
-  return { ...real, open: fixtureLockOpen(real.open, () => lockSync.enabled) };
+  const open = fixtureLockOpen(real.open, () => lockSync.enabled);
+  return { ...real, open: async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args), file = args[0];
+    if (!lockSync.enabled || !lockSync.root || typeof file !== "string" || !(file === lockSync.root || file.startsWith(`${lockSync.root}/`))) return handle;
+    return new Proxy(handle, { get(target, key) {
+      if (key === "sync") return async () => {};
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  } };
 });
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { main } from "../cli";
 import { provisionIntercomEnrollment } from "../intercom-enrollment";
 import { createProductionIntercomEnrollmentPorts } from "../intercom-production";
 import { createIntercomRegistry } from "../intercom-registry";
 import { pairResources } from "../intercom-pair-resources";
+import { runLocalDoctor } from "../local-diagnostics";
 import { cleanupPairScenarios, scenario } from "./intercom-pair-fixture";
 
-const predecessorFenceCase = "keeps a predecessor fence recoverable after revoke, re-enrollment, core change, and cancel";
-beforeEach(context => { lockSync.enabled = context.task.name === predecessorFenceCase; });
-afterEach(() => { lockSync.enabled = false; vi.restoreAllMocks(); vi.unstubAllEnvs(); cleanupPairScenarios(); });
+beforeEach(context => { lockSync.enabled = context.task.name.startsWith("keeps a predecessor fence"); });
+afterEach(() => { lockSync.enabled = false; lockSync.root = ""; vi.restoreAllMocks(); vi.unstubAllEnvs(); cleanupPairScenarios(); });
 async function fixture() {
   const f = await scenario(), machineId = f.request.operation.machineId;
   mkdirSync(join(f.root, "roam"), { recursive: true, mode: 0o700 });
@@ -63,8 +73,20 @@ it("names revocation after a core change once the pair is bound", async () => {
   expect(await provisionIntercomEnrollment(f.request, f.enrollment)).toMatchObject({ reason: "core-changed", repairCommand: "spider roam intercom revoke pair-1" });
 }, 10000);
 
-it(predecessorFenceCase, async () => {
+async function cancelledPredecessor() {
   const f = await fixture(), root = f.source.globalRoot, machineId = f.source.machineId;
+  lockSync.root = f.root;
+  // This case inspects completed files, not durability across an OS crash.
+  const descriptors = new Set<number>(), open = fs.openSync, close = fs.closeSync, flush = fs.fsyncSync;
+  const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    const fd = Reflect.apply(open, fs, [file, ...args]);
+    if (typeof file === "string" && (file === f.root || file.startsWith(`${f.root}/`))) descriptors.add(fd);
+    return fd;
+  }) as typeof fs.openSync);
+  const closeSpy = vi.spyOn(fs, "closeSync").mockImplementation(fd => { descriptors.delete(fd); return close(fd); });
+  const syncSpy = vi.spyOn(fs, "fsyncSync").mockImplementation(fd => { if (!descriptors.has(fd)) return flush(fd); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { openSpy.mockRestore(); closeSpy.mockRestore(); syncSpy.mockRestore(); syncBuiltinESMExports(); });
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   const request = f.request;
   const ports = (request: typeof f.request) => createProductionIntercomEnrollmentPorts({ root, journal: f.journal, request, transport: f.transport,
@@ -87,11 +109,19 @@ it(predecessorFenceCase, async () => {
   expect(await registry.get("pair-1")).toMatchObject({ state: "cancelled", fenceId: fence.fenceId });
   expect(f.queues.get(machineId)!.pairFence(f.target.machineId)).toEqual(fence);
   expect(await registry.revocationPending("pair-1")).toBe(false);
-  const { runLocalDoctor } = await import("../local-diagnostics");
+  return { f, root, machineId, request, next, fence, registry, ports, changed };
+}
+
+it("keeps a predecessor fence recoverable after cancel", async () => {
+  const { root, request, fence, registry } = await cancelledPredecessor();
   const health = await runLocalDoctor({ root });
   expect(health.diagnostics.filter(row => row.reason.startsWith("intercom-fence-mismatch") || row.reason.startsWith("intercom-revocation-unconfirmed"))).toEqual([]);
   await expect(registry.register(request.pairs[0], "old-epoch", "b".repeat(64))).rejects.toThrow("revocation-pending");
   expect(await registry.get("pair-1")).toMatchObject({ state: "cancelled", fenceId: fence.fenceId });
+}, 10000);
+
+it("keeps a predecessor fence until fresh enrollment succeeds", async () => {
+  const { f, machineId, next, registry, ports, changed } = await cancelledPredecessor();
   changed.mockRestore();
   const fresh = { ...next, operation: { ...next.operation, id: "third-enrollment" }, pairs: next.pairs.map(pair => ({ ...pair, edgeEpoch: "edge-3" })) };
   expect(await provisionIntercomEnrollment(fresh, ports(fresh)), f.errors()).toMatchObject({ code: 0 });

@@ -31,7 +31,7 @@ function fixture(piVersion?: string) {
   vi.stubEnv("SPIDER_GLOBAL_ROOT", global);
   vi.stubEnv("PI_CODING_AGENT_DIR", join(root, "agent"));
   vi.stubEnv("PI_SUBAGENT_CHILD", "1");
-  const { db } = openSessionRunDb(root, "shim-session");
+  const { db } = openSessionRunDb(root, "shim-session", undefined, "write");
   db.prepare("INSERT INTO runs (id, session_id, agent, name, status, step_count, token_count, started_at) VALUES ('r1','shim-session','worker','one','running',1,0,1)").run();
   db.close();
 

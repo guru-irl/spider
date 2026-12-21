@@ -18,6 +18,7 @@ export { sanitizeQuery, sanitizeTrigramQuery, STOPWORDS } from "./fts-query";
 export { CONVERSATIONS_SCHEMA, DECISIONS_SCHEMA, GLOBAL_SCHEMA, REPO_SCHEMA, WORKTREE_SCHEMA } from "./schema";
 export { isPullRequestNumber, parsePullRequest, type PullRequestRef } from "./pull-request-ref";
 export {
+  openForWrite, openExistingStore, openExistingRepo, openEmptyStore,
   resolveProject, resolveProjectReadOnlyIn, resolveRegisteredProject, openProjectReadOnly, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openRepo, openRepoReadOnly, openDbAt, openDbReadOnlyAt, openProjectByPath, setGlobalDbPathForTests, readLocalRoamMachineRole, repoRoot as repoRootFromRegistry,
 } from "./registry";
 export type { ProjectInfo, ResolveProjectOptions } from "./registry";

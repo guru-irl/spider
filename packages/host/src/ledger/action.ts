@@ -1,6 +1,6 @@
 import type { UsageSinkFactory } from "@spider/models";
 import {
-  makeLedger,
+  makeLedger, parseLedger,
   type LedgerAccess,
   type LedgerWrites,
   fitReply,
@@ -16,6 +16,7 @@ export interface LedgerActionHost {
    * Omit the synchronous, throwing guard for a read-only grant. */
   authorize(): (Pick<LedgerAccess, "db" | "reader"> & { assertCanWrite?: () => void }) | undefined;
   project?: ConfigProject;
+  emptySessionId?: string;
   registry?: unknown;
   usage?: UsageSinkFactory;
 }
@@ -35,6 +36,13 @@ export async function executeLedger(
   try {
     signal?.throwIfAborted();
     const grant = host.authorize();
+    if (!grant && host.emptySessionId) {
+      const request = parseLedger(input, toolCallId);
+      if (request.op === "list" && request.cursor === undefined &&
+          (request.sessionId === undefined || request.sessionId === host.emptySessionId)) {
+        return { content: [{ type: "text", text: "" }], details: { rows: [] } };
+      }
+    }
     if (!grant) return fitReply({ error: "Ledger access unavailable." });
     const { db, reader, assertCanWrite } = grant;
     let writes: LedgerWrites | undefined;

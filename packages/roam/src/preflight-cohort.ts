@@ -1,3 +1,5 @@
+import type { Check } from "./maintenance-jobs";
+export type { Check } from "./maintenance-jobs";
 import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
@@ -9,7 +11,6 @@ import type { PartsPorts } from "./preflight-parts";
 import type { InventoryBundle } from "./ledger-upgrade-contracts";
 
 type IO = { out(text: string): void; err(text: string): void };
-type Check = { ok: true } | { ok: false; reason: string };
 type Site = { globalRoot: string; machineId: MachineId; peers: readonly Peer[] };
 type Ports = {
   site: Site;

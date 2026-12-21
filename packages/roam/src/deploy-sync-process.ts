@@ -27,7 +27,8 @@ const reader = `
   hook.deregister();
   const helper = loadV14Helper(grant.options);
   let result;
-  if (task.kind==='streams') result=helper.readV14Streams(task.copies);
+  if (task.kind==='health') result=helper.readV14Health(task.root,task.hub);
+  else if (task.kind==='streams') result=helper.readV14Streams(task.copies);
   else if (task.kind==='changes') result=task.pairs.map(({before,after})=>helper.classifyV14Changes(before,after));
   else if (task.kind==='readiness') result=helper.readV14Readiness(task.copies,task.journal);
   else if (task.kind==='statuses') result=helper.readV14Statuses(task.copies,task.windows);
@@ -48,7 +49,7 @@ const reader = `
 
 export type CohortEvidence={root:string;catalog:string;journal:string;configSha256:string};
 type Pair={before:string;after:string};
-type Task={kind:'changes';pairs:readonly Pair[]}|{kind:'readiness';copies:readonly string[];journal:string}|{kind:'statuses';copies:readonly string[];windows:readonly SyncRow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
+type Task={kind:'health';root:string;hub:string}|{kind:'changes';pairs:readonly Pair[]}|{kind:'readiness';copies:readonly string[];journal:string}|{kind:'statuses';copies:readonly string[];windows:readonly SyncRow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
   {kind:'cohort';evidence:CohortEvidence}|{kind:'sync';evidence:CohortEvidence;output:string};
 function invoke(grant:SyncGrant,task:Task):unknown {
   const {nodePath,nodeSha256}=grant.options;
@@ -68,6 +69,16 @@ export function checkPinnedChanges(grant:SyncGrant,pairs:readonly Pair[]):string
     row.tables.some((table:{changed:boolean;allowed:boolean})=>table.changed!==false && table.allowed!==true)))
     throw Error('sync-changes-unverified');
   return sha(Buffer.from(canonicalJson(rows)));
+}
+type Health={machine:string;connected:string[];backlog:number};
+export function readPinnedHealth(grant:SyncGrant,root:string,hub:string):Health {
+  const value=invoke(grant,{kind:'health',root,hub}) as Health;
+  const {machine,installedBuilds}=grant.options;
+  const peers=machine===hub?installedBuilds.map(row=>row.machine).filter(id=>id!==hub):[];
+  if(!installedBuilds.some(row=>row.machine===hub) || value?.machine!==machine || value.backlog!==0 ||
+    !Array.isArray(value.connected) || value.connected.length!==peers.length || !peers.every(id=>value.connected.includes(id)))
+    throw Error('trial-health-mismatch');
+  return value;
 }
 export function readPinnedReadiness(grant:SyncGrant,copies:readonly string[],journal:string):V14Readiness{
   const row=invoke(grant,{kind:'readiness',copies,journal}) as V14Readiness;

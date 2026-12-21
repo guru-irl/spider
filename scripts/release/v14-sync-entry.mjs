@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { SCHEMA_VERSION } from "@v14/schema";
 import { createV0Runtime } from "@v14/runtime";
+import { runLocalStatus } from "@v14/diagnostics";
 import { readLocalRoamIdentity } from "@v14/identity";
 import { parseEnrollmentReservation } from "@v14/enrollment";
 import { currentV14Context } from "./v14-neutral-context.mjs";
@@ -207,6 +208,29 @@ export function checkV14Handler(journal) {
 }
 
 /** Validate the approved scope using the v14 config and checkpointed A copies. */
+/** Read the old runtime's local status without starting a peer or a sync.
+ * Return no session records, paths or diagnostic text to the caller. */
+export function readV14Health(root, machine, hub) {
+  verifyNode(); privateDirectory(root);
+  const configFile = join(root, "roam/config.json"), identityFile = join(root, "roam/machine.json");
+  const before = stamp(configFile), identity = stamp(identityFile), config = readLocalRoamIdentity(root);
+  const fleet = currentV14Context().installedBuilds.map(row => row.machine);
+  const peers = machine === hub ? fleet.filter(id => id !== hub) : [];
+  const exact = (rows) => Array.isArray(rows) && rows.length === peers.length &&
+    peers.every(id => rows.filter(row => row.machineId === id).length === 1);
+  if (!fleet.includes(hub) || !fleet.includes(machine) || !config.enabled || config.machineId !== machine ||
+      config.hubMachineId !== hub || config.role !== (hub === machine ? "hub" : "box") || !exact(config.peers))
+    throw Error("health-cohort");
+  const status = runLocalStatus({ root }), now = Date.now();
+  if (!status.enabled || !status.cached || !status.available || !status.complete || !exact(status.peers) ||
+      status.homeConflicts.length || status.diagnostics.some(row => row.severity === "block") ||
+      status.peers.some(peer => peer.connected !== true || peer.failure !== null || peer.backlog !== 0 ||
+        !Number.isSafeInteger(peer.observationAgeMs) || peer.observationAgeMs < 0 || peer.observationAgeMs > 120000 ||
+        !Number.isSafeInteger(peer.lastSyncAt) || peer.lastSyncAt > now || now - peer.lastSyncAt > 120000) ||
+      !sameFile(before, stamp(configFile)) || !sameFile(identity, stamp(identityFile))) throw Error("health-unverified");
+  return { machine, connected: status.peers.map(peer => peer.machineId), backlog: status.peers.reduce((n, peer) => n + peer.backlog, 0) };
+}
+
 export function checkV14Cohort(root, catalog, journal, approved) {
   try {
     verifyNode(); privateDirectory(root);

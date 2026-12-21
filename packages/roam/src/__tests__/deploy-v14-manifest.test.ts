@@ -21,6 +21,7 @@ function fixture() {
   writeFileSync(join(source, "package.json"), '{"type":"module"}');
   writeFileSync(join(source, "packages/db-core/src/index.ts"), "export const SCHEMA_VERSION = 14;\n");
   writeFileSync(join(source, "packages/roam/src/relocate/runtime.ts"), "export function createV0Runtime() {}\n");
+  writeFileSync(join(source, "packages/roam/src/local-diagnostics.ts"), "export function runLocalStatus() {}\n");
   writeFileSync(join(source, "packages/roam/src/local-identity.ts"), "export function readLocalRoamIdentity() {}\n");
   writeFileSync(join(source, "packages/roam/src/provision-input.ts"), "export function parseEnrollmentReservation() {}\n");
   git(source, "init", "-q"); git(source, "add", ".");

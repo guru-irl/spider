@@ -51,7 +51,6 @@ export function reserveLaunch(site:Site,q:Request,spec:Buffer,inputs:Buffer):voi
 }
 export type LaunchIO={
   restart:Omit<NonNullable<TrialActorIO['restart']>,'expectedWorker'|'snapshot'|'clock'|'terminalRun'|'migration'>;
-  health(site:Site,run:string):Promise<{machine:string;run:string;boot:string;backlog:number;connected:readonly string[]}>;
   exited(pid:number,birth:string):Promise<boolean>;
 };
 export function launchBindings(record:RetainedSite,site:Site,source:LedgerSources,legacy:SiteBootstrap,io:LaunchIO,
@@ -109,11 +108,10 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     return value;
   }
   async function health(){
-    const status=await io.health(site,run),boot=await localBootId(),view=sameJobs(snapshot.jobs,await jobs());
-    const peers=record.document<string[]>('health');
-    requireSite(status && status.machine===site.machine && status.run===run && status.boot===boot && status.backlog===0 &&
-      same([...status.connected].sort(),[...peers].sort()) && !view.drift && !view.pending.length,'health-mismatch');
-    await legacy.installed();
+    const boot=await localBootId(),status=await legacy.health(),view=sameJobs(snapshot.jobs,await jobs());
+    const peers=site.role==='hub'?approved.machines.filter(machine=>machine!==site.machine):[];
+    requireSite(boot && status.machine===site.machine && status.backlog===0 && same([...status.connected].sort(),peers.sort()) &&
+      !view.drift && !view.pending.length && (await legacy.installed()).boot===boot,'health-mismatch');
     return {ok:true as const};
   }
   const actor:TrialActorIO={

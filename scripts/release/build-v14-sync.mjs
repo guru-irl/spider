@@ -185,6 +185,7 @@ export async function buildV14Helper(source, out, revision) {
         if (id === "@v14/runtime") return runtime;
         if (id === "@v14/schema") return schema;
         if (id === "@v14/identity") return identity;
+        if (id === "@v14/diagnostics") return join(snapshot, "packages/roam/src/local-diagnostics.ts");
         if (id === "@v14/enrollment") return enrollment;
         if (!id.startsWith("@spider/")) return null;
         const name = id.split("/")[1];

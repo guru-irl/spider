@@ -109,6 +109,14 @@ vi.mock('../fleet-observe',async original=>{
     actual.publishEvidence(file,data);
   }};
 });
+vi.mock('../deploy-site-bootstrap',async original=>{
+  const actual=await original<typeof import('../deploy-site-bootstrap')>();
+  return {...actual,siteBootstrap(...args:Parameters<typeof actual.siteBootstrap>){
+    const [record]=args;
+    return {...actual.siteBootstrap(...args),async health(){return {machine:record.site.machine,connected:record.site.role==='hub'?
+      record.approved.machines.filter(m=>m!==record.site.machine):[],backlog:0};}};
+  }};
+});
 vi.mock('../deploy-site-physical',async original=>({...await original<typeof import('../deploy-site-physical')>(),inspectLegacyInstall:(_site:Site,pin:{treeSha256:string})=>({build:fixtureBuild,treeSha256:pin.treeSha256})}));
 const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
 const encoded=(v:unknown)=>Buffer.from(canonicalJson(v));
@@ -211,7 +219,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   for(const row of log.journal){const e=row.event;if((e.kind==='permit'||e.kind==='proof' && e.role==='permit') && e.pin.machine===machine)e.pin=permit;}
   const helper=join(stageDir,helperFile);write(helper,Buffer.from('helper'));
   const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:site.role==='hub'?'darwin':'linux',units:[{id:site.role==='hub'?hubServiceLabel(root,'v0'):'spider-roam-supervisor-v0.service',unitFileState:'disabled',active:false}]},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},
-    installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},health:[]};
+    installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}}};
   Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',node:local.nodePath,nodeSha256:d},shim:{...shim,mode:'active'}});
   fake.snapshot={...structuredClone(documents),native:writeNativeFixture(root,nativeClosureRelPaths(local.platform,local.arch)),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:priorJobs} as unknown as SnapshotFacts;
   if(phase==='partial'){
@@ -329,7 +337,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':doc,'journal-evidence':evidence}};
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
   const bindings={apply:()=>new Map(),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{resources:die},
-    launch:{restart:{},health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
+    launch:{restart:{},exited:die},barrier:die,
     preparation:()=>({preparation:{readInputs,planIO:{},readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
   const q=(verb:TrialRequest['verb']):TrialRequest=>({run,action:d,slot:'act',verb,inputsSha256:d});
   const handlers=boundJobSource(site,run,bindings).handlers;

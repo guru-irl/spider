@@ -1,3 +1,5 @@
+import {readPinnedHealth} from './deploy-sync-process';
+import {readLocalRoamIdentity} from './local-identity';
 import {checkNativePolicy} from './deploy-native-policy';
 import {realpathSync} from 'node:fs';
 import {provisionSyncHelper,type InstalledBuild,type SyncGrant} from './deploy-sync-provision';
@@ -168,7 +170,16 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
       nodeSha256:install.handler.nodeSha256,native:snapshot.native,installedBuilds});
     await record.current();return grant;
   }
-  return {hooks,inspect,installed,release,readiness,provision,async arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>){
+  async function health(){
+    const grant=await provision();
+    const config=()=>sha(canonicalJson(readLocalRoamIdentity(site.root)));
+    requireSite(grant.options.machine===site.machine && config()===snapshot.configSha256,'health-config');
+    const status=readPinnedHealth(grant,site.root,approved.hub);
+    requireSite(config()===snapshot.configSha256,'health-config');
+    await record.current();
+    return status;
+  }
+  return {hooks,inspect,installed,release,readiness,provision,health,async arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>){
     return legacyHooks({...ports,async wrapper(){return {...grant,stage,manifest,manifestSha256:approval.manifestSha256,
       binding:{run,root:site.root,generation:approved.generations[site.machine],wrapper:wrapper().sha256,bundle:join(install.packageDir,'dist/extension.js'),
         sha256:install.bundleSha256,node:install.handler.nodeSha256,...helper(),sessions:sessions.map(s=>({id:s.home.sessionId,file:s.file,cwd:s.cwd}))}};}}).restoreShim(site,q);
@@ -179,5 +190,6 @@ export type SiteBootstrap={
   installed():Promise<{boot:string;observed:Awaited<ReturnType<typeof inspectLegacyInstall>>;publication:'not-started'}>;
   readiness():Promise<SiteReadiness>;
   provision():Promise<SyncGrant>;
+  health():Promise<ReturnType<typeof readPinnedHealth>>;
   arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>):ReturnType<ReturnType<typeof legacyHooks>['restoreShim']>;
 };

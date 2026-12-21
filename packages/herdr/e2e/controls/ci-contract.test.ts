@@ -875,6 +875,23 @@ describe('CI acceptance contract', () => {
     for (const item of afterCheck.filter(item => item !== legacy)) expect(item.if).toBe("steps.inputs.outputs.root == 'true'");
   });
 
+  it('preserves isolated Herdr story evidence when a named test fails', () => {
+    const herdr = workflow('test-files').jobs.herdr!;
+    const run = step(herdr, 'Run test files');
+    const archive = step(herdr, 'Archive failed Herdr fixtures');
+    const upload = step(herdr, 'Upload failed Herdr fixtures');
+    expect(run.id).toBe('herdr_tests');
+    expect(archive.if).toBe("failure() && steps.herdr_tests.outcome == 'failure'");
+    expect(archive.run).toContain('tar -czf');
+    expect(archive.run).toContain("--exclude='e2/_pack'");
+    expect(archive.run).toContain('-C .spider/scratch e2');
+    expect(upload.if).toBe("failure() && steps.herdr_tests.outcome == 'failure'");
+    expect(upload.uses).toBe('actions/upload-artifact@v4');
+    expect(upload.with).toMatchObject({ name: 'named-herdr-failures', path: '${{ runner.temp }}/named-herdr-failures.tar.gz', 'if-no-files-found': 'error' });
+    expect(herdr.steps.indexOf(archive)).toBeGreaterThan(herdr.steps.indexOf(run));
+    expect(herdr.steps.indexOf(upload)).toBeGreaterThan(herdr.steps.indexOf(archive));
+  });
+
   it('validates all named files before choosing either runner', () => {
     const scratch = join(process.cwd(), '.spider/scratch');
     mkdirSync(scratch, { recursive: true });

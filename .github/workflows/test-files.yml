@@ -157,6 +157,7 @@ jobs:
         run: bash scripts/ci/install-herdr-core.sh
 
       - name: Run test files
+        id: herdr_tests
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
@@ -173,3 +174,16 @@ jobs:
             echo "::endgroup::"
           done
           exit "$status"
+
+      - name: Archive failed Herdr fixtures
+        if: failure() && steps.herdr_tests.outcome == 'failure'
+        run: tar -czf "$RUNNER_TEMP/named-herdr-failures.tar.gz" --exclude='e2/_pack' --exclude='*/node_modules' -C .spider/scratch e2
+
+      - name: Upload failed Herdr fixtures
+        if: failure() && steps.herdr_tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: named-herdr-failures
+          path: ${{ runner.temp }}/named-herdr-failures.tar.gz
+          if-no-files-found: error
+          retention-days: 3

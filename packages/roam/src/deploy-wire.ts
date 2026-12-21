@@ -1,3 +1,4 @@
+import {namedRestarterHold,timerHold,type RestarterHold,type TimerHold} from './deploy-restarter-check';
 import { isThinkingLevel, type ThinkingLevel } from "@spider/db-core/thinking";
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
@@ -264,13 +265,13 @@ export type TrialOutputs={
   services:TrialInputs['services'] & {run:string;machine:MachineId;generation:number;start:import('./deploy-manager-transition').RestrictedStart};
   contain:TrialInputs['contain'] & {run:string;machine:MachineId;generation:number};
   deliver:{head:Digest};
-  refresh:{kind:'cold-hold';reason:'herdr-core-restarted'|'terminal-drift'}|{kind:'permit'|'readiness'|'backup'|'conversion'|'ledger'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  refresh:{kind:'cold-hold';reason:RestarterHold}|{kind:'permit'|'readiness'|'backup'|'conversion'|'ledger'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
   roster:{sessions:readonly Session[]};
   settle:{pending:number;syncRevoked:boolean;launchesRevoked:boolean};
   dispatch:TrialPin;
   attest:{kind:'proof';role:'restored';pin:TrialPin;observation:TrialRef;expiresAt:number};
-  'recover-manager':{status:'none'|'pending'|'recovered'}|{status:'held';reason:'manager-recovery-after-latch'|'manager-recovery-unproven'|'keep-recovery-unavailable'};
+  'recover-manager':{status:'none'|'pending'|'recovered'}|{status:'held';reason:'manager-recovery-after-latch'|'manager-recovery-unproven'|'keep-recovery-unavailable'|TimerHold};
 };
 export type TrialHandlers={ [V in TrialVerb]:(site:Site,q:TrialRequest,input:TrialInputs[V])=>Promise<TrialOutputs[V]> };
 export const trialLimit=1048576;
@@ -327,22 +328,22 @@ const brokerHolds=['v14-broker-birth','v14-broker-duplicate','v14-broker-hash','
   'v14-broker-protocol','v14-broker-silent','v14-broker-socket','v14-broker-unverified'] as const;
 export function brokerHold(reason:unknown):reason is typeof brokerHolds[number]{return brokerHolds.some(r=>r===reason);}
 const serviceHolds=['restricted-service-exited','restricted-service-replaced','restricted-service-conflict','restricted-service-unsettled',
-  'restricted-service-start-failed','restricted-service-unverified','herdr-core-restarted','terminal-drift'] as const;
-export function serviceHold(reason:unknown):reason is typeof serviceHolds[number]{return serviceHolds.some(r=>r===reason);}
-export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V]|{kind:'broker-hold';reason:typeof brokerHolds[number]}|{kind:'service-hold';reason:typeof serviceHolds[number]} {
+  'restricted-service-start-failed','restricted-service-unverified'] as const;
+export function serviceHold(reason:unknown):reason is typeof serviceHolds[number]|RestarterHold{return namedRestarterHold(reason)||serviceHolds.some(r=>r===reason);}
+export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V]|{kind:'broker-hold';reason:typeof brokerHolds[number]}|{kind:'service-hold';reason:typeof serviceHolds[number]|RestarterHold} {
   const v=trialObject(bytes,trialLimit);
   if(verb==='services' && shape(v,'kind reason') && v.kind==='service-hold' && serviceHold(v.reason))return {kind:'service-hold',reason:v.reason};
   if((verb==='dispatch'||verb==='attest') && shape(v,'kind reason') && v.kind==='broker-hold' && brokerHold(v.reason))
     return {kind:'broker-hold',reason:v.reason};
   switch(verb) {
     case 'deliver':check(shape(v,'head') && digest(v.head));break;
-    case 'refresh':check(shape(v,'kind reason') && v.kind==='cold-hold' && (v.reason==='herdr-core-restarted'||v.reason==='terminal-drift') ||
+    case 'refresh':check(shape(v,'kind reason') && v.kind==='cold-hold' && namedRestarterHold(v.reason) ||
       shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion'||v.kind==='ledger'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status'||v.kind==='interrupted-pause') && trialPin(v.pin) ||
       shape(v,'kind pin observation expiresAt') && v.kind==='cold' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
     case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;
     case 'recover-manager':check(shape(v,'status') && (v.status==='none'||v.status==='pending'||v.status==='recovered') ||
-      shape(v,'status reason') && v.status==='held' && (v.reason==='manager-recovery-after-latch'||v.reason==='manager-recovery-unproven'||v.reason==='keep-recovery-unavailable'));break;
+      shape(v,'status reason') && v.status==='held' && (v.reason==='manager-recovery-after-latch'||v.reason==='manager-recovery-unproven'||v.reason==='keep-recovery-unavailable'||timerHold(v.reason)));break;
     case 'settle':check(shape(v,'pending syncRevoked launchesRevoked') && uint(v.pending) && typeof v.syncRevoked==='boolean' && typeof v.launchesRevoked==='boolean');break;
     case 'services':check(shape(v,'head root operation nonce run machine generation start') && digest(v.head) && digest(v.root) &&
       (v.operation==='start'||v.operation==='verify') && isMachineId(v.nonce) && isMachineId(v.run) && isMachineId(v.machine) && uint(v.generation) &&

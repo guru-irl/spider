@@ -7,7 +7,7 @@ import { journalStep, readInputs } from './deploy-action';
 import { grantService, readAdmission, readServicePermit, revokePermits, setAdmission } from './deploy-admission';
 import { createAbortAuthorizer, pinClosedPause, pinContinuation, type AbortProof, type ContinuationVerdict, type Ref } from './deploy-continue';
 import { adoptionSelectionDigest, checkAdoption, parseLaunchEvidence, type RestartEvidence } from './deploy-health';
-import { restoreExternal, type PinnedCoreRoute, type RestarterStrictness } from './deploy-inhibit';
+import { namedRestarterHold, restoreExternal, type PinnedCoreRoute, type RestarterStrictness } from './deploy-inhibit';
 import { parseRestartInputs, restartProvider, type RestartPorts } from './deploy-supervisor';
 import { observePause, withPauseInputs, type PauseBindings } from './deploy-pause';
 import { parseReplacements } from './deploy-replacements';
@@ -195,6 +195,7 @@ async function external(c:Context,terminals:Record<string,string>,artifacts:Arti
   await c.fence(verified?'normal':'services');
   const result=await io.restoreExternal(site,plan.external.artifact,plan.external.from,plan.journal,verified,plan.route,at,plan.strict,
     terminals,plan.release.kind==='published'?plan.release.replacements:null,verified?'deferred':'services');
+  if(!result.ok && namedRestarterHold(result.reason))throw Error(result.reason);
   requireState(result.ok && result.strictness===plan.strict && !result.warnings?.length && await inspect()==='after','unknown-effect');
   const data=privateBytes(artifactPath(site,q.run,q.action,'act','restore.json'),1048576);
   const row=strictFleetJson(data) as Record<string,unknown>;

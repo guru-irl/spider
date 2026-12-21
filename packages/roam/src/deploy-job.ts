@@ -1,5 +1,6 @@
 import {confirmedOwnerHold} from './deploy-owner-quiesce';
 import {capturePublication} from './deploy-publication-pins';
+import {namedRestarterHold} from './deploy-restarter-check';
 import {confirmedPauseHold} from './deploy-pause-hold';
 import {checkNativePolicy} from './deploy-native-policy';
 import {observeRestarterPolicy} from './deploy-policy-observe';
@@ -432,7 +433,7 @@ async function runControlJob(site:Site,args:readonly string[],stdin:Buffer,io:IO
         if(q.verb==='services' && error instanceof Error && serviceHold(error.message))return {kind:'service-hold',reason:error.message};
         if((q.verb==='dispatch' || q.verb==='attest') && error instanceof Error && brokerHold(error.message))return {kind:'broker-hold',reason:error.message};
         if(q.verb==='refresh' && 'kind' in input && input.kind==='cold' && error instanceof Error &&
-          (error.message==='herdr-core-restarted' || error.message==='terminal-drift'))return {kind:'cold-hold',reason:error.message};
+          namedRestarterHold(error.message))return {kind:'cold-hold',reason:error.message};
         throw error;
       });
       requireTrialHead(dir,input.head);

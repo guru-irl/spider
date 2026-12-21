@@ -1,3 +1,4 @@
+import {timerHold} from './deploy-restarter-check';
 import {lstatSync} from 'node:fs';
 import {join} from 'node:path';
 import {canonicalJson,strictFleetJson} from './deploy-wire';
@@ -18,14 +19,14 @@ export function readRecoveryHold(state:MigrationState):string|null {
   if(!eligible(state) || !lstatSync(path(state),{throwIfNoEntry:false}))return null;
   try {
     const bytes=privateBytes(path(state),4096),row=strictFleetJson(bytes) as {specSha256:string;revision:number;reason:string};
-    if(row.specSha256!==state.specSha256 || row.revision!==state.revision || !reasons.has(row.reason) ||
+    if(row.specSha256!==state.specSha256 || row.revision!==state.revision || !(reasons.has(row.reason) || timerHold(row.reason)) ||
       !bytes.equals(encode({specSha256:state.specSha256,revision:state.revision,reason:row.reason})))throw Error('invalid');
     return row.reason;
   } catch {throw Error('recovery-hold-invalid');}
 }
 export function persistRecoveryHold(state:MigrationState,error:unknown):void {
   if(!eligible(state))return;
-  const known=error instanceof Error && reasons.has(error.message) ? error.message : null;
+  const known=error instanceof Error && (reasons.has(error.message) || timerHold(error.message)) ? error.message : null;
   const failed=state.targets.some(target=>target.history.some(entry=>entry.intent.step==='pause' && entry.result?.kind==='failed'));
   const reason=known ?? (failed?'pause-recovery-unverified':null);
   if(!reason)return;

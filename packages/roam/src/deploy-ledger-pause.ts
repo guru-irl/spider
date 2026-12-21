@@ -12,7 +12,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import type { MachineId } from '@spider/db-core/roam/types';
-import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
+import { namedRestarterHold, requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
 import type { ProcessSnapshot } from './deploy-processes';
 import type { Release } from './deploy-release';
 import { missingLegacyTurn, unprovenTurn, requireMigrationQuiet, type CensusResult } from './deploy-roster';
@@ -471,6 +471,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     const inertSha256=inertDigest(q.run);
     recordPauseSwitches(site,q,{binding,fence,shimAction:legacy.action});
     const { check, journal } = await p.inhibit(site, external, b.route, at);
+    if (!journal) requireMigrationRestarters(check);
     if (journal) await b.journal(journal);
     requireProof(journal && same(journal.from, at));
     async function exclusion():Promise<PauseLoaderExclusion>{
@@ -507,7 +508,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       // A published permit or an unproven closed fence is never an explicit failure.
       if (lstatSync(artifactPath(site,q.run,q.action,'act','ledger-permit.json'),{throwIfNoEntry:false}) || !b.checkpoint || !same(await b.checkpoint(),fence)) throw error;
       let recorded:Error;
-      try {recorded=recordPauseHold(site,q,{binding,fence,journal,shimAction:legacy.action},error instanceof Error && error.message==='busy'?'busy':undefined);}
+      try {recorded=recordPauseHold(site,q,{binding,fence,journal,shimAction:legacy.action},error instanceof Error && (error.message==='busy' || namedRestarterHold(error.message))?error.message:undefined);}
       catch {throw error;}
       throw recorded;
     }

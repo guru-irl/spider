@@ -33,7 +33,7 @@ async function checkLocal(root:string,file:string,migration:MigrationApproval) {
     const policy=scopePolicy(root,approval.hub,scope);
     checkLoaderCapabilities(scope.cohort.map(m=>m.id),policy,migration.mode,loaderProofFor,approval,manifest,template);
     checkLaunchCoverage(policy,approval.hub,context);
-    for(const section of Object.values(policy.machines))checkTriggerSupport(section.restarters);
+    for(const section of Object.values(policy.machines))checkTriggerSupport(section.restarters,section.platform);
     const hub=policy.machines[approval.hub];
     if(hub.legacy)checkMacSwitch({root,agentDir:dirname(dirname(hub.shim!.path))},hub.macSwitch);
     const admission=await readAdmission(root);

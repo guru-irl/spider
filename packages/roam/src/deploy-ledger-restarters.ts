@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { readAdmission, withDeployAdmission } from './deploy-admission';
-import { namedRestarterHold, createRestarterControl, type InhibitionJournal as Ref, type PinnedCoreRoute, type RestarterCheck, type RestarterPorts, type RestarterRecord } from './deploy-inhibit';
+import { ledgerTimer, namedRestarterHold, createRestarterControl, type InhibitionJournal as Ref, type PinnedCoreRoute, type RestarterCheck, type RestarterPorts, type RestarterRecord } from './deploy-inhibit';
 import { changeRestarter, observeRestarters, sources } from './deploy-ledger-managers';
 import { artifactPath, canonicalJson, type Site, type Stage } from './deploy-wire';
 import type { ManagerCommandPorts } from './maintenance-jobs';
@@ -66,7 +66,9 @@ function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommand
     const ordered = [...fresh.inventory.entries].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const index = ordered.findIndex(r => r.id === row.id);
     const before = ordered[index];
-    check(before && canonicalJson(before) === canonicalJson(undo ? { ...row, enabled: false, recovery: false, active: row.kind === 'timer' ? false : row.active } : row));
+    // A10 checks this action's restore intent before resuming after enable.
+    const enabled=undo && ledgerTimer(row) && row.enabled && row.active && before?.enabled;
+    check(before && canonicalJson(before) === canonicalJson(undo ? { ...row, enabled, recovery:enabled, active: row.kind === 'timer' ? false : row.active } : row));
     const fence = await readAdmission(site.root);
     check(fence.state === 'valid' && fence.run === run && fence.mode === (undo ? 'normal' : 'closed'));
     if (restore) requireFile(site, restore.journal.from, `inhibit-${index}.json`, {

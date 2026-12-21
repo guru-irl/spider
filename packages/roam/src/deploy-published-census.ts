@@ -11,7 +11,7 @@ import {publishedLaunch,publishedAction,type ServiceReceipt} from './deploy-publ
 import type {StrictSnapshot} from './deploy-ledger-writers';
 import {publishedWriters} from './deploy-published-writers';
 import {requireConverted} from './deploy-migration-install';
-import {readRestarterInventory,checkCoreEpoch} from './deploy-inhibit';
+import {ledgerTimer,readRestarterInventory,checkCoreEpoch} from './deploy-inhibit';
 import {observeProcesses} from './deploy-processes';
 import {recoveryCensus,type CensusResult} from './deploy-roster';
 import {sha,installedBytes} from './deploy-site-physical';
@@ -105,6 +105,8 @@ async function samplePublished(record:RetainedSite,site:Site,basis:PreStopScope,
     for(const row of prior.entries){
       const live=inventory.entries.find(t=>t.id===row.id);
       const restored=normal || row.kind==='service' || row.kind==='terminal' && adopted.some(s=>s.home.sessionId===row.session);
+      if(ledgerTimer(row) && (!live || live.identity!==row.identity || live.queued || live.active!==(restored && row.active) ||
+        live.enabled!==(restored && row.enabled)))throw Error(`timer-drift:${row.label}`);
       check(live && live.kind===row.kind && live.identity===row.identity && !live.queued && live.enabled===(restored && row.enabled));
     }
     return {...roster.jobs[0],active:true as const,pid,birth,definitionSha256:job.sha};

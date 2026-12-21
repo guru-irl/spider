@@ -1,3 +1,4 @@
+import {timerHold} from './deploy-restarter-check';
 import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {join} from 'node:path';
@@ -16,10 +17,10 @@ import {privateBytes,validJob} from './fleet-observe';
 import {endPause,readPause,readPauseGeneration} from './maintenance';
 import {readSavedPause,savePause} from './maintenance-cli';
 import {createManagerJobs} from './maintenance-jobs';
-import {artifactPath,canonicalJson,encodeRequest,strictFleetJson,type Request,type Site} from './deploy-wire';
+import {artifactPath,canonicalJson,encodeRequest,strictFleetJson,type Request,type Site,type TrialOutputs} from './deploy-wire';
 import type {RetainedSite} from './deploy-site-record';
 
-type Result={status:'none'|'pending'|'recovered'}|{status:'held';reason:'manager-recovery-after-latch'|'manager-recovery-unproven'|'keep-recovery-unavailable'};
+type Result=TrialOutputs['recover-manager'];
 const encode=(value:unknown)=>Buffer.from(canonicalJson(value));
 const hash=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
@@ -169,6 +170,6 @@ export async function recoverFailedSiteManager(record:RetainedSite,site:Site & {
       }});
     check(receipt);await authorize();return {status:'recovered'};
   } catch(error) {
-    return {status:'held',reason:error instanceof Error && (error.message==='manager-recovery-after-latch' || error.message==='keep-recovery-unavailable') ? error.message : 'manager-recovery-unproven'};
+    return {status:'held',reason:error instanceof Error && (error.message==='manager-recovery-after-latch' || error.message==='keep-recovery-unavailable' || timerHold(error.message)) ? error.message : 'manager-recovery-unproven'};
   }
 }

@@ -1,5 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
-import { linkSync, lstatSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import type { Job } from "./maintenance-jobs";
+export type { Job } from "./maintenance-jobs";
+import { createHash } from "node:crypto";
+import { publishEvidence } from "./fleet-observe";
+import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
@@ -10,8 +13,6 @@ import type { LaunchCheck, LaunchInput } from "./preflight-launch";
 import type { ProbeFileRoute, ProbeSlot, TransferProbeResult } from "./preflight-transfer";
 import { readPrivateProvisionJson } from "./provision-input";
 
-export type Job = { mode: "hub" | "hub-v0" | "supervisor" | "supervisor-v0"; label: string; definitionSha256: string; node: string; path: string } &
-  ({ active: true; pid: number; birth: string } | { active: false; pid: null; birth: null });
 export type Binding = { version: 1; run: string; machine: MachineId; releaseSha256: string; rosterSha256: string; observedAt: number; expiresAt: number };
 export type PreflightProof = Binding & { mode: "compatible"; stageSha256: string; jobs: readonly Job[]; launchSha256: string; transferSha256: string; result: "pass" };
 export type PreflightPorts = {
@@ -63,9 +64,7 @@ function sameStage(a: LaunchInput, b: LaunchInput, path: string, sha: string, ro
 }
 function publish(dir: string, name: string, value: unknown): void {
   privateDir(dir);
-  const temp = join(dir, `.record-${randomUUID()}`), target = join(dir, name);
-  try { writeFileSync(temp, JSON.stringify(value), { mode: 0o600, flag: "wx" }); linkSync(temp, target); }
-  finally { try { unlinkSync(temp); } catch { /* No temporary file was created. */ } }
+  publishEvidence(join(dir,name),Buffer.from(JSON.stringify(value)));
 }
 
 /** Only a joined caller with independent observation, route and cleanup ports can pass. */
@@ -88,7 +87,7 @@ export async function runPreflight(args: readonly string[], io: IO, ports?: Pref
     run = request.run;
     const runRoot = join(roam, "preflight"), runDir = join(runRoot, run), dir = join(runDir, machine);
     for (const d of [runRoot, runDir, dir]) privateDir(d);
-    if (args[1] !== join(dir, "request.json")) return refuse("request-invalid");
+    if (args[1] !== join(dir, "request.json") || ["probe.json","proof.json"].some(name=>lstatSync(join(dir,name),{throwIfNoEntry:false}))) return refuse("request-invalid");
     const stage = request.release.path, stageSha = request.release.sha256;
     const window = await ports.window(run, stageSha), now = ports.now();
     if (!Number.isSafeInteger(window.observedAt) || !Number.isSafeInteger(window.expiresAt) || !Number.isSafeInteger(now) ||
@@ -101,30 +100,42 @@ export async function runPreflight(args: readonly string[], io: IO, ports?: Pref
     const jobs = jobsChecked(await ports.observeJobs(root), config.role), inputs = await ports.launchInputs(stage, stageSha, config.role);
     if (!sameStage(inputs.service, inputs.detached, stage, stageSha, config.role)) return refuse("binding-mismatch");
     const evidence: LaunchCheck[] = [];
-    for (const input of [...jobs.filter(j => j.active).map(j => ({ ...inputs.service, node: j.node, path: j.path })), inputs.detached]) {
+    for (const input of [...jobs.filter(j => j.active || inputs.service.deployPin).map(j => ({ ...inputs.service, node: j.node, path: j.path })), inputs.detached]) {
       const check = await ports.launch(input); if (!check.ok) return refuse(reasons.has(check.reason) ? check.reason : "unavailable");
       if (evidence.length && JSON.stringify(check) !== JSON.stringify(evidence[0])) return refuse("stage-digest");
       evidence.push(check);
     }
     phase = "transfer";
-    const finishes: unknown[] = [];
-    for (const peer of roster) {
+    const transfer = async (peer:Peer) => {
       const scratchRoot = posix.join(peer.globalRoot, "roam", "preflight");
       const slot = { run, machine: peer.machineId, directory: posix.join(scratchRoot, run, peer.machineId) };
       const reservation = await ports.reserve(peer, slot);
-      if (reservation.scratchRoot !== scratchRoot) return refuse("transfer-slot");
       let result: TransferProbeResult;
-      try { result = await ports.transfer(reservation.route, peer, slot, scratchRoot); }
+      try {
+        if (reservation.scratchRoot !== scratchRoot) return refuse("transfer-slot");
+        result = await ports.transfer(reservation.route, peer, slot, scratchRoot);
+      }
       finally { await reservation.settle(); }
       if (!result.cleanup) return refuse(result.ok ? "cleanup-unproved" : result.reason);
       const c = result.cleanup;
+      if (c.removed !== true) return refuse("cleanup-unproved");
       if (c.run !== run || c.machine !== peer.machineId || c.path !== posix.join(slot.directory, "nonce") || !digest.test(c.token)) return refuse("binding-mismatch");
       if (await reservation.route.resolve() !== peer.machineId) return refuse("transfer-route");
       const absent = await ports.confirmAbsent(reservation.route, c.path);
       if (await reservation.route.resolve() !== peer.machineId) return refuse("transfer-route");
       if (!absent.ok) return refuse("cleanup-unproved");
       if (!result.ok) return refuse(result.reason);
-      finishes.push({ run, machine: peer.machineId, slot, token: c.token, settled: true, absent: true, checkedAt: ports.now() });
+      return { run, machine: peer.machineId, slot, token: c.token, settled: true, absent: true, checkedAt: ports.now() };
+    };
+    const finishes = [];
+    const width = config.limits.peerConcurrency;
+    if (!Number.isSafeInteger(width) || width < 1) return refuse("request-invalid");
+    for (let start=0;start<roster.length;start+=width) {
+      const results = await Promise.allSettled(roster.slice(start,start+width).map(transfer));
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+        finishes.push(result.value);
+      }
     }
     phase = "aggregate";
     if (JSON.stringify(jobs) !== JSON.stringify(jobsChecked(await ports.observeJobs(root), config.role))) return refuse("job-drift");

@@ -31,6 +31,7 @@ function fixture(failed?: "authority" | "loaderCapability" | "externalInhibition
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
   vi.spyOn(process, "kill").mockImplementation(() => true);
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   const file = join(root, "roam", "record.json");
   const record = { version: 1 as const, run, machine, action: run, releaseSha256: digest, rosterSha256: digest,
     observedAt: Date.now() - 1000, expiresAt: Date.now() + 60000, preflight: join(root, "roam", "preflight", run, machine, "proof.json"),
@@ -356,6 +357,7 @@ it("does not drain if the roaming root changes during a capability check", async
   const ports = { ...f.ports, loaderCapability: async () => {
     renameSync(join(f.root, "roam"), join(f.root, "old-roam"));
     mkdirSync(join(f.root, "roam"), { mode: 0o700 });
+    writeFileSync(join(f.root, "roam", "config.json"), "{}", { mode: 0o600 });
     return ok;
   }, drainJobs: async () => { drains++; return ok; } };
   expect(await runMaintenanceWithPorts(f.root, ["pause", "--run", run, "--record", f.file], f.io, ports)).toBe(1);

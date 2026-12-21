@@ -61,7 +61,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
         : { ...reply(''), code: 113, stderr: Buffer.from(`Could not find service "${hub}" in domain for user gui: ${manager.uid}`) };
       changes.push(argv.join(' '));
       if (argv[1] === 'disable' || argv[2]==='disable') state.login = false;
-      else if (argv[1] === 'enable') state.login = true;
+      else if (argv[1] === 'enable' || argv[2] === 'enable') state.login = true;
       else if (argv[2] === 'stop' || argv[1] === 'bootout') state.active = state.stuck;
       else throw Error('unexpected manager action');
       if(state.lostAfter===argv[1]) throw Error('lost reply');
@@ -125,7 +125,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
   const restoreService=async(grant:boolean)=>{
     await setAdmission(root,run,'services');
     const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
-    if(grant)await grantService(root,{run,generation:a.generation,label:hub,mode:'hub-v0',definitionSha256:definition});
+    if(grant)await grantService(root,{run,generation:a.generation,label:options.mac?hub:supervisor,mode:options.mac?'hub-v0':'supervisor-v0',definitionSha256:definition});
     await managerTransition(site,prior,pause,a.generation).restore(async()=>{
       changes.push('start');state.active=true;state.pid=23;state.birth='successor';
     });
@@ -335,6 +335,45 @@ it('restores only its own disable under a service permit and starts once',async(
   expect(f.state.login && f.state.active).toBe(true);
   expect(f.changes.map(row=>row.split(' ')[1]??row)).toEqual(['t1:false','disable','bootout','enable','start']);
 });
+it.each(['disable','bootout'])('restores an interrupted %s from its manager intent without restarting the original',async phase=>{
+  const f=await fixture({mac:true,running:true});
+  if(phase==='disable')f.state.lostAfter='disable';else f.state.stuck=true;
+  expect((await f.attempt()).check.ok).toBe(false);
+  expect(f.state.active).toBe(true);expect(f.state.login).toBe(false);
+  await expect(f.restoreService(false)).rejects.toThrow();
+  f.state.lostAfter='';await f.restoreService(true);await f.restoreService(true);
+  expect(f.state.active && f.state.login).toBe(true);
+  expect(f.state.pid).toBe(22);expect(f.state.birth).toBe('22');
+  expect(f.changes.filter(row=>row==='start')).toHaveLength(0);
+  expect(f.changes.filter(row=>row.includes('bootout'))).toHaveLength(phase==='bootout'?1:0);
+  await f.verifyRestored();
+});
+
+it('resumes partial recovery after a lost manager enable reply',async()=>{
+  const f=await fixture({mac:true,running:true});f.state.stuck=true;
+  expect((await f.attempt()).check.ok).toBe(false);
+  f.state.lostAfter='enable';await expect(f.restoreService(true)).rejects.toThrow();
+  expect(f.state.login && f.state.active).toBe(true);
+  f.state.lostAfter='';await f.restoreService(true);await f.verifyRestored();
+  expect(f.changes.filter(row=>row.includes('enable'))).toHaveLength(1);
+  expect(f.changes).not.toContain('start');
+});
+
+it('restores an interrupted systemd disable with the original process still live',async()=>{
+  const f=await fixture({linuxEnabled:true,running:true,cold:true});f.state.stuck=true;
+  expect((await f.attempt()).check.ok).toBe(false);
+  await f.restoreService(true);await f.verifyRestored();
+  expect(f.state.login && f.state.active).toBe(true);
+  expect(f.changes).toEqual(['disable','stop','enable'].map(verb=>`/usr/bin/systemctl --user ${verb} ${supervisor}`));
+});
+
+it('refuses partial manager recovery if the original process birth changed',async()=>{
+  const f=await fixture({mac:true,running:true});f.state.stuck=true;
+  expect((await f.attempt()).check.ok).toBe(false);f.state.birth='replacement';
+  await expect(f.restoreService(true)).rejects.toThrow();
+  expect(f.state.login).toBe(false);
+});
+
 it('does not restore a missing manager receipt',async()=>{
   const f=await fixture({mac:true,running:true});await f.inhibit();unlinkSync(f.file('manager-receipt.json'));
   await expect(f.restoreService(true)).rejects.toThrow();

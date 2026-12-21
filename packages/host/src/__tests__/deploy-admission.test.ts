@@ -688,7 +688,8 @@ it('fails closed if a bound-owner move is interrupted', async () => {
   onTestFinished(() => { move.mockRestore(); syncBuiltinESMExports(); });
   const credential = `${action}.${claim.token}`, identity = { pid: process.pid, birth: 'fixture-birth' };
   await expect(bindLaunch(root, session, credential, identity)).rejects.toThrow('fixture move failed');
-  await expect(bindLaunch(root, session, credential, identity)).rejects.toThrow('permit-invalid');
+  expect(await bindLaunch(root, session, credential, identity)).toBeNull();
+  expect(JSON.parse(readFileSync(join(root,'roam/deploy-admission/consumed',action+'.json'),'utf8')).revoked).toBe(true);
   expect(readBoundLaunch(root, action)).toBeNull();
   expect(admitDeploy(root, 'session', session)).toBe(false);
   const stored = readFileSync(join(root, 'roam', 'deploy-admission', 'consumed', action + '.json'), 'utf8');

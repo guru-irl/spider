@@ -1,3 +1,4 @@
+import {spentApproval} from '../deploy-spent';
 import {helperPins} from './deploy-helper-fixture';
 import * as steps from '../fleet-step';
 import {createHash} from 'node:crypto';
@@ -172,6 +173,11 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   const cut={id:'ledger-v15' as const,mode:'apply' as const,attempt:run,approval:hash(approval),release:sha,scope:scopeSha256,policy:sha,
     old:map(hash),helper:helperPins(machines,sha),helperManifestSha256:sha,environment:policy.environment,window};
   const retained={scope,context,cut,archive:sha};
+  const spent=spentApproval(approval,retained,hash(machines),hash(null));
+  const document={version:1,approval,cut,scope,context};
+  const cutPin={attempt:run,sha256:hash(document),bytes:bytes(document).length};
+  const used=join(base,'approval-attempts',`${run}.json`);
+  put(used,spent);put(join(dir,'cut.json'),document);put(join(dir,'cut-pin.json'),{pin:cutPin,cut});
   function pin(machine:string,action:string,name:string,value:unknown,location='act'):Pin {
     const data=bytes(value);os.inputs.set(hash(value),data);
     return {machine,ref:{from:{run,action,slot:location},artifact:{name,sha256:hash(value),bytes:data.length}}};
@@ -182,7 +188,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   const trial={...retained,scope:oldScope,receipt:{...receipt,from:{...receipt.from,run:previous}},cut:{...cut,
     approval:hash({...approval,attempt:previous}),scope:hash(oldScope),window:oldScope.window,mode:'trial' as const,attempt:previous}};
   const owner:compose.OwnerDeployment={approval,release,retained,archive:join(root,'archive'),pins,platforms:new Map(),index:{compatibility:{}} as compose.OwnerDeployment['index'],
-    apply:{trial,operation:'migration',migration:{mode:'apply',environment:policy.environment,window,scopeSha256,contextSha256},marker:{}},
+    apply:{trial,operation:'migration',migration:{mode:'apply',environment:policy.environment,window,scopeSha256,contextSha256},marker:spent},
     sites:new Map(machines.map(machine=>{
       const local=machine===hub,site:Site={root,agentDir:root,runDir:join(base,'runs'),machine,role:local?'hub':'box'};
       const member={core:policy.machines.find(m=>m.id===machine)!.core,peer:null,route:local?null:fake.route,
@@ -200,7 +206,6 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
     if(row?.outcome!=='success')throw Error(`missing ${verb}`);return row.pin.ref;
   };
   vi.spyOn(compose,'openDeployment').mockResolvedValue(owner);
-  vi.spyOn(approvals,'retainedRunCut').mockReturnValue(retained);
   vi.spyOn(approvals,'applyTrial').mockResolvedValue(trial);
   vi.spyOn(releaseIO,'readApproval').mockResolvedValue(approval);
   vi.spyOn(records,'readFleetRecordAny').mockImplementation(async()=>({v:3,run:await record.read()}));
@@ -332,14 +337,12 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
         async authorize(_,candidate,answer){expect(candidate.confirm).toBe(sha);expect(answer.artifact.name).toBe('cut-answer.json');},
         providers:providers(['db:distribute','db:repeat','db:preflight','db:apply','db:export','db:proof','db:committed'])};}},
   };
-  let launch=0;
   os.start=async()=>{
-    if(!launch++)put(join(dir,'cut-pin.json'),{pin:{attempt:run,sha256:sha,bytes:1}});
     await setup.start(injected);
     const active=JSON.parse(readFileSync(join(base,'active.json'),'utf8'));
     put(join(dir,'owner.json'),{version:1,run,launch:active.launch,pid:2147483600,birth:'synthetic'});os.running=true;
   };
-  await expect(launchDeploy(root,{approval,release})).rejects.toThrow('waiting-for-plan-decision');
+  await expect(launchDeploy(root,{approval,release},hash(spent))).rejects.toThrow('waiting-for-plan-decision');
   const state=await record!.read(),location=decisionFiles(state);
   const decision=parseCutRequest(readFileSync(location.request));
   expect(decision.binding.scopeDocument.helperManifestSha256).toBe(state.spec.cut.helperManifestSha256);
@@ -351,7 +354,8 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   expect(writes).toEqual(order);expect(events).not.toContain('contain');
   expect(events.filter(e=>e.startsWith('pins:'))).toHaveLength(16);
   expect(events.filter(e=>e.startsWith('sealed:'))).toHaveLength(16);
-  expect(events).toContain('admit:child');
+  expect(releaseIO.readApproval).not.toHaveBeenCalled();
+  expect(readFileSync(used)).toEqual(bytes(spent));
   expect(events.filter(e=>e.startsWith('latch:')).sort()).toEqual(machines.map(m=>`latch:${m}`).sort());
   expect(events.filter(e=>!e.includes(':'))).toEqual(['publication','activation','services','restricted','healthy','sync','delivery']);
   expect(events.filter(e=>e.startsWith('adoption:'))).toEqual(order.map(m=>`adoption:${m}`));

@@ -134,6 +134,10 @@ test('the locked first apply decision requires all eight current core and keep o
   expect(await authorize(state,event,Date.now())).toBe(true);
   expect(sessions.observed.size).toBe(8);
   sessions.observed.clear();
+  const unchanged=applyCensus(channel,async()=>!sessions.observed.size);
+  expect(await unchanged(state,event,Date.now())).toBe(false);
+  expect(sessions.observed.size).toBe(8);
+  sessions.observed.clear();
   expect(await applyCensus(channel,async()=>false)(state,event,Date.now())).toBe(false);
   expect(sessions.observed.size).toBe(0);
 });

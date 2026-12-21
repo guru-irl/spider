@@ -26,7 +26,7 @@ export type RestorePlan = {
   pause:Request; generation:number; external:Ref; journal:Ref; closed?:Ref;
   route:PinnedCoreRoute; strict:RestarterStrictness; sessions:readonly Session[]; successors:readonly RestartEvidence[];
   release:{kind:'published'; publication:'success'; install:string; replacements:Ref; jobs:readonly Job[]} |
-    {kind:'abort'|'trial'; publicationIntent:false};
+    {kind:'abort'|'trial'|'apply-restore'; publicationIntent:false};
 };
 type Adapters = Pick<ReturnType<typeof createManagerJobs>,'observeJobs'|'restoreJobs'> & {
   observePause:typeof observePause; restoreExternal:typeof restoreExternal; checkAdoption:typeof checkAdoption;
@@ -100,7 +100,8 @@ async function authority(site:Site,q:Request,abort:boolean) {
   if (plan.release.kind!=='published') {
     const proof=await ports.abortProof(site,q);
     requireState(plan.release.publicationIntent===false && proof && same(proof.request,q) && proof.publication==='not-started' &&
-      proof.generation===plan.generation && proof.kind===plan.release.kind && proof.kind===(plan.strict==='migration'?'trial':'abort') &&
+      proof.generation===plan.generation && proof.kind===plan.release.kind &&
+      (plan.strict==='migration' ? proof.kind==='trial' || proof.kind==='apply-restore' : proof.kind==='abort') &&
       same(proof.pin,proof.observed) && /^[a-f0-9]{64}$/.test(proof.pin.treeSha256) && proof.boot);
     oldPin=structuredClone(proof.pin);
     build=presenceBuild(proof.pin.build);

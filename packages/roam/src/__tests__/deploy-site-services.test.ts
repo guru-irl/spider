@@ -8,7 +8,7 @@ import type {Site} from '../deploy-wire';
 const fixture=vi.hoisted(()=>({pid:null as null|number,mode:'normal',generation:2,path:'',verify:vi.fn(),inspect:vi.fn(),receipt:vi.fn()}));
 vi.mock('@spider/herdr/sessions/id-lock',async original=>({...await original<typeof import('@spider/herdr/sessions/id-lock')>(),localBootId:async()=>'boot'}));
 vi.mock('../deploy-admission',async original=>({...await original<typeof import('../deploy-admission')>(),hasServicePermit:async()=>false,readAdmission:async()=>({state:'valid',mode:fixture.mode,generation:fixture.generation,run:'run'})}));
-vi.mock('../deploy-ledger-site-evidence',()=>({readTrialRoster:()=>({pause:{action:'pause'},inputs:{external:{}}})}));
+vi.mock('../deploy-ledger-site-evidence',()=>({readMigrationRoster:()=>({pause:{action:'pause'},inputs:{external:{}}})}));
 vi.mock('../deploy-manager-transition',()=>({managerTransition:()=>({verifyRestored:fixture.receipt})}));
 vi.mock('../deploy-inhibit-managers',async original=>({...await original<typeof import('../deploy-inhibit-managers')>(),managers:()=>({targets:[{id:'unit'}],read:async()=>({id:'unit',sha:'definition',pid:fixture.pid})})}));
 vi.mock('../maintenance-jobs',async original=>({...await original<typeof import('../maintenance-jobs')>(),createManagerJobs:()=>({observeJobs:async()=>[{label:'unit',definitionSha256:'definition',pid:fixture.pid,

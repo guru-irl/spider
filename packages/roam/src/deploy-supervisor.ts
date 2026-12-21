@@ -14,6 +14,7 @@ import { exactLaunchArgv } from '@spider/herdr/sessions/launch-limits';
 import { launchHandoffPath } from '@spider/herdr/sessions/launch-handoff';
 import { artifactPath, canonicalJson, encodeRequest, parseRequest, parseSession, strictFleetJson, type Artifact, type Check, type Roster, type Request, type Session, type Site } from './deploy-wire';
 import { restartScope, type AbortAuthorizer } from './deploy-continue';
+import { requireRecoveryCensus } from './deploy-recovery-roster';
 import { privateBytes, publishEvidence } from './fleet-observe';
 import { findBoundLaunch, grantLaunch, publishLaunchFile, readAdmission, withDeploySpawn } from './deploy-admission';
 import { createExactLaunchAdapter } from './launcher';
@@ -146,7 +147,7 @@ export function verifyRestartPin(input:Session, pin:RestartPin, selection:Restar
       actual.provider !== selection.provider || actual.model !== selection.model || actual.thinking !== selection.thinking) throw Error('restart-drift');
 }
 
-export function readRestartCensus(site:Site, ref:RestartReference, saved:readonly Session[], strict:'compatible'|'migration'):RestartPin[] {
+export function readRestartCensus(site:Site, ref:RestartReference, saved:readonly Session[], strict:'compatible'|'migration',target?:string):RestartPin[] {
   if (!validReference(ref) || !/^census-[0-9a-f]{16}\.json$/.test(ref.artifact.name)) throw Error('restart-census-invalid');
   const bytes = privateBytes(artifactPath(site,ref.from.run,ref.from.action,ref.from.slot,ref.artifact.name),1048576);
   if (bytes.length !== ref.artifact.bytes || createHash('sha256').update(bytes).digest('hex') !== ref.artifact.sha256) throw Error('restart-census-invalid');
@@ -154,9 +155,11 @@ export function readRestartCensus(site:Site, ref:RestartReference, saved:readonl
   if (!shape(census,['version','strictness','unknown','unknownSessions','unknownWriters','homes','turns','busy','details','auxiliaries','holders','tiedBrokers','final','writers']) ||
       census.version !== 1 || census.strictness !== strict || !Number.isSafeInteger(census.unknown) || (census.unknown as number) < 0 ||
       !Array.isArray(census.homes) || !Array.isArray(census.turns) || !Array.isArray(census.busy) || !Array.isArray(census.tiedBrokers) || census.tiedBrokers.length ||
-      !Array.isArray(census.final) || census.homes.length !== saved.length || census.final.length !== saved.length || census.turns.length !== saved.length ||
-      strict === 'migration' && (census.unknown !== 0 || census.busy.length !== 0)) throw Error('restart-census-invalid');
-  const sessions = saved.map(parseSession), pins:RestartPin[] = [];
+      !Array.isArray(census.final) || strict === 'migration' && (census.unknown !== 0 || census.busy.length !== 0)) throw Error('restart-census-invalid');
+  const all=saved.map(parseSession), scoped=target && census.homes.length===1 ? all.filter(s=>s.home.sessionId===target) : all;
+  if ((target && !all.some(s=>s.home.sessionId===target)) || census.homes.length!==scoped.length ||
+      census.final.length!==scoped.length || census.turns.length!==scoped.length) throw Error('restart-census-invalid');
+  const sessions = scoped, pins:RestartPin[] = [];
   if (new Set(sessions.map(s => s.home.sessionId)).size !== sessions.length) throw Error('restart-census-invalid');
   for (const session of sessions) {
     if (session.home.machine !== site.machine) throw Error('restart-census-invalid');
@@ -344,12 +347,8 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   const scope = verifySpec(site,q,inputs,ports);
   const session = inputs.sessions.find(item => item.home.sessionId === q.session)!;
   if (!session.placement) throw Error('placement-unverified');
-  const pins = readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict), pin = pins.find(item => item.session === q.session);
+  const pins = readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict,scope.recovery?q.session:undefined), pin = pins.find(item => item.session === q.session);
   if (!pin) throw Error('restart-census-invalid');
-  if (inputs.strict === 'migration') {
-    if (!ports.migration) throw Error('migration-quiet-required');
-    const proof = await ports.migration(site,q); requireMigrationQuiet(proof.census); requireMigrationRestarters(proof.restarters);
-  }
   const admission = await readAdmission(site.root);
   if (admission.state !== 'valid' || admission.mode !== 'roster' || admission.run !== q.run || admission.generation !== inputs.generation) throw Error('admission-refused');
   const checkEnvironment = async () => {
@@ -360,6 +359,16 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
     verifyPi(inputs.pi);
   };
   let view = await rosterView(site,q,inputs,ports), captured:readonly string[]|undefined, replyTerminal:string|undefined;
+  const migration=async(current:typeof view)=>{
+    if(inputs.strict!=='migration')return;
+    if(!ports.migration)throw Error('migration-quiet-required');
+    const proof=await ports.migration(site,q);
+    if(scope.recovery)requireRecoveryCensus(proof.census,[...current.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),!!current.owner);
+    else requireMigrationQuiet(proof.census);
+    requireMigrationRestarters(proof.restarters);
+  };
+  if(scope.recovery)await scope.check();
+  await migration(view);
   if (!view.owner) {
     await checkEnvironment(); verifyRestartPin(session,pin,inputs.selection);
     const exact = await ports.exact(site,inputs), base = exact.base;
@@ -376,7 +385,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
         await checkEnvironment(); verifyRestartPin(session,pin,inputs.selection);
         const last = await rosterView(site,q,inputs,ports,'prepared');
         if (last.owner) throw Error('restart-unverified');
-        await scope.check();
+        await scope.check();await migration(last);
         verifyPi(inputs.pi);
         const path = publishLaunchFile(site.root,claim);
         captured = [...request.argv];
@@ -478,7 +487,7 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       const inputs = ports.readInputs(site,q,parseRestartInputs);
       const scope = verifySpec(site,q,inputs,ports);
       if (!inputs.sessions.find(item => item.home.sessionId === q.session)?.placement) throw Error('placement-unverified');
-      readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict);
+      readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict,scope.recovery?q.session:undefined);
       const admission = await readAdmission(site.root);
       if (admission.state !== 'valid' || admission.mode !== 'roster' || admission.run !== q.run || admission.generation !== inputs.generation ||
           !await ports.verifyCore(site,q,inputs.core)) throw Error('admission-refused');
@@ -499,6 +508,12 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       const map = privateBytes(artifactPath(site,q.run,q.action,'act','terminals.json'),1048576);
       if (!launch.equals(Buffer.from(canonicalJson(expected))) || !map.equals(Buffer.from(canonicalJson({version:1,run:q.run,action:q.action,terminals})))) throw Error('restart-evidence-conflict');
       await scope.check();
+      if(scope.recovery){
+        if(!ports.migration)throw Error('migration-quiet-required');
+        const proof=await ports.migration(site,q);
+        requireRecoveryCensus(proof.census,[...view.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),true);
+        requireMigrationRestarters(proof.restarters);
+      }
       const stable = restartFacts(q,inputs,[...view.homes,...scope.unchanged]);
       if (!privateBytes(artifactPath(site,q.run,q.action,'act','claim.json'),1048576).equals(Buffer.from(canonicalJson(stable)+'\n'))) throw Error('restart-evidence-conflict');
       const facts = {...stable,censusAt:Date.now()}, at = Date.now();

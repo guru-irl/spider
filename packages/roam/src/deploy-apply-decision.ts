@@ -1,3 +1,4 @@
+import {PlanDecisionPending} from './deploy-ledger-intent';
 import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {dirname,join} from 'node:path';
@@ -105,7 +106,7 @@ export async function confirmPlan(run:FleetRun,plan:string):Promise<Ref> {
   const decision=createCutDecision(fileCutDecisionPorts({...files,now:Date.now,
     current:async()=>binding(await current(run.directory)),locked:(r,work)=>recordIO.locked(r.directory,work)}));
   if (!lstatSync(files.request,{throwIfNoEntry:false})) await decision.requestCut(run,plan);
-  if (!lstatSync(files.answer,{throwIfNoEntry:false})) throw Error('waiting-for-plan-decision');
+  if (!lstatSync(files.answer,{throwIfNoEntry:false})) throw new PlanDecisionPending();
   if (!lstatSync(files.used,{throwIfNoEntry:false})) await decision.confirmCut(run,plan);
   return verifyDecision(state,plan);
 }

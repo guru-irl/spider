@@ -9,11 +9,11 @@ import { privateDirectory } from './fleet-observe';
 import { validMigrationSpec, type MigrationLog, type MigrationSpec } from './fleet-migration';
 import { deliveryLimit, trialLimit, trialNonce, trialAction, trialArgv, parseTrialInput, parseTrialOutput, parseTrialRequest, isTrialHead,
   type TrialHead, type TrialInputs, type TrialOutputs, type TrialHandlers, type TrialVerb, type TrialRequest, type Stage } from './deploy-wire';
-import { withTrialWorker, type TrialGrant } from "./deploy-trial-worker";
+import { withApplyStopWorker, withTrialWorker, type ApplyStopWorker, type TrialGrant } from "./deploy-trial-worker";
 import { spawn } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { verifyLocalStage } from "./deploy-stage";
-import { snapshotReasons, measureSite, captureSnapshot, checkSnapshotFields, snapshotBirth, snapshotLimit, validSnapshots, readSiteSnapshot } from "./deploy-snapshot";
+import { snapshotReasons, measureSite, captureSnapshot, checkSnapshotFields, snapshotBirth, snapshotLimit, validSnapshots, readSiteSnapshot, type SnapshotFacts, type SnapshotRef } from "./deploy-snapshot";
 import { collectSnapshotFacts } from "./deploy-snapshot-facts";
 import { parseDeployPolicy } from "./deploy-ledger-policy";
 import { matchManagerInventory, observeInstalled, observeManagerInventory, observeShimMode, pinnedNodeVersionRunner } from "./deploy-site-producers";
@@ -53,6 +53,10 @@ export type JobBindings = {
   restore?(site:Site,q:Request,verdict?:ContinuationVerdict):Promise<RestoreBindings | null>;
 };
 export type ProductionJobBindings = JobBindings & {providers:ProductionProviderDependencies; migration?:ReadonlyMap<Verb,Provider>};
+
+export function withMigrationStopWorker<T>(site:Site,grant:TrialGrant,work:(worker:ApplyStopWorker)=>Promise<T>):Promise<T> {
+  return grant.approved.cut.mode==='apply' ? withApplyStopWorker(site,grant,work) : withTrialWorker(site,grant,work);
+}
 
 export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffer = Buffer.alloc(0),writer:ReceiptWriter = receiptWriter,bindings?:ProductionJobBindings | TrialJobSource):Promise<number> {
   if (args.length !== 12 || args[0] !== "--role" || !["act","observe"].includes(args[1]) || args[2] !== "--run" ||
@@ -108,6 +112,9 @@ export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffe
           return output;
         }};
       }
+      const operation=parseRequest(privateBytes(artifactPath(site,args[3],args[5],args[11],'request.json'),65536));
+      if (['preflight','stage','pause','stop'].includes(operation.step))
+        return await withMigrationStopWorker(site,grant,worker=>runDeployJob(site,args,stdin,io,worker.providers(),writer));
       return await withTrialWorker(site,grant,worker=>runDeployJob(site,args,stdin,io,worker.providers(),writer));
     }
     const registry = bindings ? new Map<Verb,Provider>(productionProviders(bindings.providers)) : undefined;
@@ -352,7 +359,8 @@ export function retainTrialDelivery(dir:string,input:Delivery,checkpoint?:(step:
 }
 export type TrialJobSource={trial(site:Site,run:string):Promise<TrialGrant>;handlers?:Omit<TrialHandlers,'deliver'> & {confirmNoChange?(site:Site,run:string,pause:{head:string;action:string}):Promise<import('./fleet-migration').Pin>}};
 
-function priorSnapshot(site:Site,run:string) {
+type DeliveryPrior={snapshot:SnapshotRequest;ref:SnapshotRef;facts:SnapshotFacts};
+function priorSnapshot(site:Site,run:string):DeliveryPrior {
   const action=snapshotAction(run,site.machine);
   const {slot}=strictFleetJson(privateBytes(join(site.runDir,run,action,'snapshot-started.json'),4096)) as {slot:string};
   const file=(name:string)=>artifactPath(site,run,action,slot,name);
@@ -362,7 +370,7 @@ function priorSnapshot(site:Site,run:string) {
   const facts=readSiteSnapshot(site,ref,snapshot.cutSha256,snapshot.workerSha256);
   return {snapshot,ref,facts};
 }
-function approvedDelivery(site:Site,run:string,input:Delivery,prior:ReturnType<typeof priorSnapshot>) {
+export function approvedDelivery(site:Site,run:string,input:Delivery,prior:DeliveryPrior):void {
   const bytes=Buffer.from(input.approved);
   const {spec}=document(bytes,'documents,spec') as {spec:MigrationSpec};
   const {snapshot,ref,facts}=prior,m=site.machine;

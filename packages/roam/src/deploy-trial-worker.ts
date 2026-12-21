@@ -9,14 +9,14 @@ import { ledgerSources, type LedgerSources } from './deploy-ledger-managers';
 import { bindPreparationPorts, parsePreparationInputs, preparationProviders, type PreparationJoinPorts, type SettlementBinding } from './deploy-ledger-prepare';
 import { productionWriterExclusion } from './deploy-ledger-production';
 import { attestTrialRoot, executeTrialActor, type TrialActorIO, type TrialRestoreIO, type RestoreOperation } from './deploy-ledger-restore';
-import { captureTrialStage, journalWriterEnrollment, readTrialRoster, refreshSitePermit, revokeSitePermits, trialFenceProviders, type SiteFenceIO } from './deploy-ledger-site-evidence';
+import { applyFenceProviders, captureApplyStage, captureTrialStage, journalWriterEnrollment, readApplyRoster, readTrialRoster, refreshSitePermit, revokeSitePermits, trialFenceProviders, type SiteFenceIO, type WriterEnrollment } from './deploy-ledger-site-evidence';
 import { createPreflightProvider, sessionDigest, type TrialInspection } from './deploy-preflight';
 import { retirementProvider, type RetirementProviderPorts } from './deploy-retirement';
 import { readSiteSnapshot } from './deploy-snapshot';
 import { createHash } from 'node:crypto';
 import { canonicalJson, type Provider, type Request, type Session, type Site, type Verb } from './deploy-wire';
 import type { ScopeDocument } from './deploy-cut-approval';
-import { trialView,requireApplyState, type MigrationPorts, type MigrationSpec, type MigrationState, type Pin } from './fleet-migration';
+import { applyRestoreSettled, requireApplyState, requireApplyFence, requireApplyUnlatched, trialView, type MigrationPorts, type MigrationSpec, type MigrationState, type Pin } from './fleet-migration';
 
 export function bindRetirementWriterExclusion(site:Site,early:Pick<NonNullable<SettlementBinding['early']>,'exclusion'>|undefined):RetirementProviderPorts['exclusion'] {
   return async (target,q)=>{
@@ -62,6 +62,36 @@ export type TrialWorkerIO = {
 export type WorkerTrial = TargetTrial & {providers():ReadonlyMap<Verb,Provider>};
 export type TrialGrant = {raw:unknown;approved:MigrationSpec;ports:MigrationPorts;io:TrialWorkerIO};
 
+function inspectionProviders(state:MigrationState,site:Site,route:TrialWorkerIO['sources']['route'],io:TrialWorkerIO,
+    fence:SiteFenceIO,enrollment:WriterEnrollment,snapshot:ReturnType<typeof readSiteSnapshot>,current:()=>Promise<MigrationState>,mode:'trial'|'apply') {
+  const {spec}=state,m=site.machine;
+  const preflight=createPreflightProvider(async (_,q,inputs)=>{
+    const entry=state.targets.find(t=>t.target===m)?.history.at(-1);
+    if (!entry || entry.intent.action!==q.action || entry.intent.step!==q.step || q.parent!==q.run ||
+        entry.ordinal!==q.ordinal || entry.revision!==q.revision || entry.intentAt!==q.intentAt ||
+        entry.inputsSha256!==q.inputsSha256 || (q.role==='act'?entry.nonce!==q.nonce:entry.nonce===q.nonce) ||
+        entry.result && entry.result.kind!=='observe') throw Error('trial-inspection-grant-missing');
+    if (canonicalJson(route)!==canonicalJson(inputs.route) || inputs.roster[m]!==snapshot.rosterSha256 ||
+        snapshot.settingsSha256!==spec.settings[m] || sessionDigest(io.enrolled)!==snapshot.rosterSha256) throw Error('trial-snapshot-drift');
+    if(mode==='apply')await current();
+    const artifacts=await io.inspect(site,q,inputs);
+    if(mode==='apply')await current();
+    if (q.step!=='stage' || q.role!=='act') return artifacts;
+    const capture=mode==='trial'?captureTrialStage:captureApplyStage;
+    const captured=await capture(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.basis,enrollment);
+    if(mode==='apply')await current();
+    return [...artifacts,captured.roster,captured.external,captured.writers];
+  });
+  const stage:Provider={...preflight,async act(target,q){
+    const result=await preflight.act(target,q);
+    if(!io.completeStage)throw Error('trial-capability-unavailable');
+    await current();
+    const capability=await io.completeStage(q);
+    return {...result,artifacts:[...result.artifacts??[],capability]};
+  }};
+  return {preflight,stage};
+}
+
 export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:WorkerTrial)=>Promise<T>):Promise<T> {
   return withMigrationRecord(grant.raw,grant.approved,grant.ports,async state=>{
     if (state.spec.cut.mode==='trial') trialView(state);else requireApplyState(state);
@@ -72,7 +102,7 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
         !io.scope.cohort.some(row=>row.id===m && row.core===route.coreId) || (site.role==='hub')!==(spec.hub===m))
       throw Error('trial-worker-unavailable');
     const snapshot=readSiteSnapshot(site,spec.snapshots[m],spec.cutPin.sha256,spec.workers[m]);
-    const enrollment=journalWriterEnrollment(io.roots,io.authority), fence=Object.assign(Object.create(io.fence) as SiteFenceIO,{enrollment});
+    const enrollment=journalWriterEnrollment(io.roots,io.authority,spec.cut.mode), fence=Object.assign(Object.create(io.fence) as SiteFenceIO,{enrollment});
     async function current() {
       const head=await io.current(site);
       if (spec.cut.mode==='trial') trialView(head);else requireApplyState(head);
@@ -106,30 +136,11 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
           cut:spec.cut,generation:saved.generation,expiresAt:Date.now()+120000},pin=>io.readFresh(pin));
       },
       providers() {
-        const preflight=createPreflightProvider(async (_,q,inputs)=>{
-          const entry=state.targets.find(t=>t.target===m)?.history.at(-1);
-          if (!entry || entry.intent.action!==q.action || entry.intent.step!==q.step || q.parent!==q.run ||
-              entry.ordinal!==q.ordinal || entry.revision!==q.revision || entry.intentAt!==q.intentAt ||
-              entry.inputsSha256!==q.inputsSha256 || (q.role==='act'?entry.nonce!==q.nonce:entry.nonce===q.nonce) ||
-              entry.result && entry.result.kind!=='observe') throw Error('trial-inspection-grant-missing');
-          if (canonicalJson(route)!==canonicalJson(inputs.route) || inputs.roster[m]!==snapshot.rosterSha256 ||
-              snapshot.settingsSha256!==spec.settings[m] || sessionDigest(io.enrolled)!==snapshot.rosterSha256) throw Error('trial-snapshot-drift');
-          const artifacts=await io.inspect(site,q,inputs);
-          if (q.step!=='stage' || q.role!=='act') return artifacts;
-          const captured=await captureTrialStage(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.basis,enrollment);
-          return [...artifacts,captured.roster,captured.external,captured.writers];
-        });
+        const {preflight,stage}=inspectionProviders(state,site,route,io,fence,enrollment,snapshot,current,'trial');
         const fenced=(step:'pause'|'stop'):Provider=>({
           act:(_,q)=>trialFenceProviders(state,site,route,fence)[step].act(site,q),
           observe:(_,q,nonce)=>trialFenceProviders(state,site,route,fence)[step].observe(site,q,nonce),
         });
-        const stage:Provider={...preflight,async act(target,q){
-          const result=await preflight.act(target,q);
-          if(!io.completeStage)throw Error('trial-capability-unavailable');
-          await current();
-          const capability=await io.completeStage(q);
-          return {...result,artifacts:[...result.artifacts??[],capability]};
-        }};
         function guarded(verb:Verb,provider:Provider):Provider {
           async function check(target:Site,q:Request){
             if (canonicalJson(target)!==canonicalJson(site) || q.target!==m || q.verb!==verb || q.step!=='prepare') throw Error('invalid-input');
@@ -181,6 +192,90 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
           }
         }
         return providers;
+      },
+    });
+  });
+}
+
+export type ApplyRestoreWorker = Pick<TargetTrial,'settle'|'dispatch'|'attest'>;
+
+/** No restore operation is admitted after the reservation of the first write. */
+export function withApplyRestoreWorker<T>(local:Site,grant:TrialGrant,work:(worker:ApplyRestoreWorker)=>Promise<T>):Promise<T> {
+  return withMigrationRecord(grant.raw,grant.approved,grant.ports,async state=>{
+    const {io}=grant,{spec}=state,site={...local,[ledgerSources]:io.sources},route=io.sources.route,m=site.machine;
+    function permitted(head:MigrationState){
+      requireApplyUnlatched(head);
+      if (head.outcome!=='active' || !applyRestoreSettled(head) || !head.events.some(e=>e.kind==='revoke-permits'))
+        throw Error('apply-restore-not-authorized');
+    }
+    permitted(state);
+    if (spec.retirement!==1 || !spec.snapshots || createHash('sha256').update(canonicalJson(io.scope)).digest('hex')!==spec.cut.scope ||
+        !io.scope.cohort.some(row=>row.id===m && row.core===route.coreId) || (site.role==='hub')!==(spec.hub===m))
+      throw Error('apply-worker-unavailable');
+    readSiteSnapshot(site,spec.snapshots[m],spec.cutPin.sha256,spec.workers[m]);
+    const seal=canonicalJson(state);
+    async function current(){
+      const head=await io.current(site);permitted(head);
+      if(canonicalJson(head)!==seal)throw Error('apply-journal-stale');
+      return head;
+    }
+    function rootFor(root:Root){
+      const saved=state.roots.find(r=>r.intent.target===m && r.intent.step==='restore');
+      if(!saved || saved.result || canonicalJson(saved)!==canonicalJson(root))throw Error('apply-root-mismatch');
+      return saved;
+    }
+    await current();
+    return work({
+      settle:async root=>{await current();return io.settle(state,rootFor(root));},
+      async dispatch(root,op){
+        const saved=rootFor(root);await current();
+        if(op.step==='verify')return io.observe(saved,op.launches);
+        return io.launch(saved,op,async q=>{
+          await current();
+          if(q.step!==op.step || q.session!==(op.step==='restart'?op.row.home.sessionId:undefined))throw Error('apply-operation-mismatch');
+          return executeTrialActor(state,site,route,q,io.actor);
+        });
+      },
+      attest(root,receipt,data){
+        const saved=rootFor(root);
+        return attestTrialRoot({site,action:saved.intent.action,receipt,data,run:spec.run,specSha256:state.specSha256,
+          cut:spec.cut,generation:saved.generation,expiresAt:Date.now()+120000},pin=>io.readFresh(pin));
+      },
+    });
+  });
+}
+
+export type ApplyStopWorker = Pick<TargetTrial,'refresh'|'revoke'|'roster'> & {providers():ReadonlyMap<Verb,Provider>};
+
+/** The apply worker exposes only pre-write inspection and per-session stopping. */
+export function withApplyStopWorker<T>(local:Site,grant:TrialGrant,work:(worker:ApplyStopWorker)=>Promise<T>):Promise<T> {
+  return withMigrationRecord(grant.raw,grant.approved,grant.ports,async state=>{
+    requireApplyFence(state);
+    const {io}=grant,{spec}=state,site={...local,[ledgerSources]:io.sources},route=io.sources.route,m=site.machine;
+    if (spec.retirement!==1 || !spec.snapshots || createHash('sha256').update(canonicalJson(io.scope)).digest('hex')!==spec.cut.scope ||
+        !io.scope.cohort.some(row=>row.id===m && row.core===route.coreId) || (site.role==='hub')!==(spec.hub===m))
+      throw Error('apply-worker-unavailable');
+    const snapshot=readSiteSnapshot(site,spec.snapshots[m],spec.cutPin.sha256,spec.workers[m]);
+    const enrollment=journalWriterEnrollment(io.roots,io.authority,'apply'),fence=Object.assign(Object.create(io.fence) as SiteFenceIO,{enrollment});
+    const seal=canonicalJson(state);
+    async function current(){
+      const head=await io.current(site);
+      requireApplyFence(head);
+      if(canonicalJson(head)!==seal)throw Error('apply-journal-stale');
+      return head;
+    }
+    await current();
+    return work({
+      async refresh(pin){return refreshSitePermit(await current(),site,route,fence,pin,'apply');},
+      async revoke(){return revokeSitePermits(await current(),site,'apply');},
+      async roster(){return readApplyRoster(await current(),site).roster.sessions;},
+      providers(){
+        const {preflight,stage}=inspectionProviders(state,site,route,io,fence,enrollment,snapshot,current,'apply');
+        const fenced=(step:'pause'|'stop'):Provider=>({
+          act:(target,q)=>applyFenceProviders(state,site,route,fence,current)[step].act(target,q),
+          observe:(target,q,nonce)=>applyFenceProviders(state,site,route,fence,current)[step].observe(target,q,nonce),
+        });
+        return new Map<Verb,Provider>([['preflight',preflight],['stage',stage],['pause',fenced('pause')],['stop',fenced('stop')]]);
       },
     });
   });

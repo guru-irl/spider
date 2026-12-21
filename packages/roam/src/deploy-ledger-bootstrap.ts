@@ -165,7 +165,7 @@ export async function fenceLegacy(site:Site,q:Request,p:LegacyPorts,recheck?:()=
 }
 export async function restoreShim(site:Site,q:Request,p:LegacyPorts):Promise<Artifact> {
   if (!p.wrapper) throw Error("legacy-wrapper-unavailable");
-  hold(q.target===site.machine && q.role==='act' && q.step==='resume' && p.cut.mode==='trial' && p.cut.attempt===q.run);
+  hold(q.target===site.machine && q.role==='act' && q.step==='resume' && (p.cut.mode==='trial' || p.cut.mode==='apply') && p.cut.attempt===q.run);
   const grant=await p.wrapper(site,q), {capability:ref,journal}=grant;
   hold(ref.from.run===q.run && ref.from.slot==='act' && ref.artifact.name==='legacy-capability.json' && journal.from.run===q.run);
   const prior=parseCapability(readArtifact(site,ref.from,ref.artifact));

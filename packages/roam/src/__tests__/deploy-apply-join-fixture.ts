@@ -101,7 +101,7 @@ function store(directory:string,s:ReturnType<typeof trialJournal>,ports:Migratio
 }
 
 export function preparedJournal(spec:MigrationSpec,ports:MigrationPorts,scope:import('../deploy-cut-approval').ScopeDocument,
-  pin:(machine:string,action:string,name:string,value:unknown,location?:string)=>Pin){
+  pin:(machine:string,action:string,name:string,value:unknown,location?:string)=>Pin):{seed:ReturnType<typeof trialJournal>;plan:LedgerPlan}{
   const {hub,run,machines,releaseSha256:sha}=spec;
   const map=<T>(f:(m:string)=>T)=>Object.fromEntries(machines.map(m=>[m,f(m)]));
   let plan:LedgerPlan;

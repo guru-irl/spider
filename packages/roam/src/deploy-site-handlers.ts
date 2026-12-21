@@ -14,13 +14,13 @@ import {dirname} from 'node:path';
 import {lstatSync} from 'node:fs';
 import {ledgerSources} from './deploy-ledger-managers';
 import {preStopScope} from './deploy-trial-authority';
-import {journalWriterEnrollment,productionSiteFence,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
+import {journalWriterEnrollment,productionSiteFence,readApplyRoster,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
 import {verifyBackupSet} from './deploy-ledger-backup';
 import {requireMigrationQuiet} from './deploy-roster';
 import {requireMigrationRestarters} from './deploy-inhibit';
 import {actionId,artifactPath,canonicalJson,parseRequest,strictFleetJson,type Site} from './deploy-wire';
 import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
-import {withTrialWorker,type TrialGrant,type TrialWorkerIO,type WorkerTrial} from './deploy-trial-worker';
+import {withApplyRestoreWorker,withApplyStopWorker,withTrialWorker,type TrialGrant,type TrialWorkerIO,type WorkerTrial} from './deploy-trial-worker';
 import type {MigrationPorts,MigrationState,Pin} from './fleet-migration';
 import {retainedSite,type RetainedSite} from './deploy-site-record';
 import {siteSources,type TriggerIO} from './deploy-site-managers';
@@ -41,14 +41,14 @@ export type SiteBindings={
   barrier(state:MigrationState):Promise<readonly Pin[]>;
 };
 const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
-export async function physicalTrialGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings):Promise<{grant:TrialGrant;record:RetainedSite;site:Site;legacy:ReturnType<typeof siteBootstrap>}>{
-  const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run)});
+async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings,mode:'trial'|'apply'):Promise<{grant:TrialGrant;record:RetainedSite;site:Site;legacy:ReturnType<typeof siteBootstrap>}>{
+  const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run)},'work',mode);
   const {state,current,discovery,approved,raw,ports,scope,sessions:enrolled,writers:authority}=record;
   const sources=siteSources(record,bindings.triggers),site={...local,[ledgerSources]:sources};
   const basis=await preStopScope(record);
   const legacy=siteBootstrap(record,site,sources,basis,bindings.probe);
   const fence=siteFence(site,record,{basis,legacy:legacy.hooks},()=>{
-    const {pause,inputs}=readTrialRoster(state,site),parent=pause.action;
+    const {pause,inputs}=(mode==='trial'?readTrialRoster:readApplyRoster)(state,site),parent=pause.action;
     requireSite(inputs.proof.from.action===inputs.stage.from.action && inputs.proof.from.slot==='act' &&
       inputs.proof.artifact.name==='legacy-capability.json','legacy-capability-origin');
     readSiteArtifact(site,inputs.proof);
@@ -63,11 +63,11 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
     }
     requireSite(privateBytes(file,1048576).equals(bytes),'legacy-input-mismatch');
     return parseRequest(encode({...pause,action,parent,ordinal:0,inputsSha256:sha(bytes)}));
-  },bindings.barrier);
-  const enrollment=journalWriterEnrollment(discovery.roots,authority);
+  },bindings.barrier,mode);
+  const enrollment=journalWriterEnrollment(discovery.roots,authority,mode);
   const cold:TrialWorkerIO['preparation']['cold']=async (_,at)=>{
     await current();
-    const proof=await productionSiteFence(state,site,sources.route,{...fence,enrollment}).cold(site,at);
+    const proof=await productionSiteFence(state,site,sources.route,{...fence,enrollment},mode).cold(site,at);
     requireSite(proof?.census?.writers && proof.restarters,'cold-read-missing');
     requireMigrationQuiet(proof.census);requireMigrationRestarters(proof.restarters);
     await current();return proof;
@@ -82,6 +82,12 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
     preparation:{...preparation,...sitePreparation(record,cold),cold,backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
   return {grant,record,site,legacy};
+}
+export function physicalTrialGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings):ReturnType<typeof physicalGrant> {
+  return physicalGrant(local,run,expectedHead,bindings,'trial');
+}
+export function physicalApplyGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings):ReturnType<typeof physicalGrant> {
+  return physicalGrant(local,run,expectedHead,bindings,'apply');
 }
 
 function rootFor(state:MigrationState,site:Site,action:string){
@@ -107,9 +113,9 @@ export async function readinessForHead(record:RetainedSite,legacy:()=>Promise<Si
     row.authoritySha256===spec.authoritySha256 && row.scopeSha256===spec.scopeSha256,'apply-readiness-mismatch');
   return row;
 }
-async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker:WorkerTrial,q:TrialRequest,input:TrialInputs['refresh'],bindings:SiteBindings):ReturnType<TrialHandlers['refresh']>{
+async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker:Pick<WorkerTrial,'refresh'>|null,q:TrialRequest,input:TrialInputs['refresh'],bindings:SiteBindings):ReturnType<TrialHandlers['refresh']>{
   const {site,record,legacy,grant}=ctx,{state,approved,run}=record,machine=site.machine;
-  if(input.kind==='permit')return {kind:'permit',pin:await worker.refresh(input.pin)};
+  if(input.kind==='permit'){requireSite(worker,'permit-missing');return {kind:'permit',pin:await worker.refresh(input.pin)};}
   const action=input.kind==='cold'?input.action:q.action;
   const at={run,action,slot:`observe-${input.nonce.replaceAll('-','')}`};
   const dir=dirname(artifactPath(site,run,action,at.slot,'read.json'));
@@ -164,7 +170,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
   return {
     confirmNoChange,
     async activate(site,q,input){
-      const record=await retained(site,q,input.head);
+      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'work','apply');
       const target={...site,[ledgerSources]:siteSources(record,bindings.triggers)};
       const from={run:q.run,action:q.action,slot:q.slot};
       const artifact=await activateMigrationShim(record,q,input.root,async(publication,action)=>{
@@ -184,7 +190,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
     async revoke(site,q,input){
       if(input.unchanged)await confirmNoChange(site,q.run,{head:input.head,action:input.unchanged});
       else {
-        const record=await retained(site,q,input.head);
+        const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'revoke');
         await preStopScope(record);
         await revokeSitePermits(record.state,site);await record.current();
       }
@@ -193,7 +199,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
     settle:(site,q,input)=>run(site,q,input.head,({record},worker)=>worker.settle(rootFor(record.state,site,input.root))),
     dispatch:(site,q,input)=>run(site,q,input.head,({record},worker)=>worker.dispatch(rootFor(record.state,site,input.root),input.operation)),
     attest:(site,q,input)=>run(site,q,input.head,async({record},worker)=>{
-      requireSite(record.state.roots.some(r=>r.intent.step==='restore' && r.intent.target===record.approved.hub &&
+      requireSite(record.state.roots.some(r=>r.intent.step==='restore' && (!record.state.progress.plan || r.intent.target===record.approved.hub) &&
         r.intent.action===input.receipt.from.action),'attestation-origin');
       const proof=await worker.attest(rootFor(record.state,site,input.root),input.receipt,Buffer.from(input.data));
       requireSite(proof.role==='restored','attestation-role');
@@ -203,4 +209,56 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
 }
 export function trialJobSource(bindings:SiteBindings,expectedHead:string):{handlers:ReturnType<typeof siteHandlers>;trial(site:Site,run:string):Promise<TrialGrant>}{
   return {handlers:siteHandlers(bindings),async trial(site:Site,run:string){return (await physicalTrialGrant(site,run,expectedHead,bindings)).grant;}};
+}
+
+/** Apply recovery requires an unlatched journal and a separate, revoked restore grant. */
+export function applyJobSource(bindings:SiteBindings,expectedHead:string):ReturnType<typeof trialJobSource> {
+  const confirmNoChange=noChangeHandler(bindings.ports,'apply');
+  const handlers:ReturnType<typeof siteHandlers>={
+    confirmNoChange,activate:siteHandlers(bindings).activate,
+    async refresh(site,q,input){
+      const ctx=await physicalApplyGrant(site,q.run,input.head,bindings);
+      if(input.kind!=='permit') {
+        const result=await refresh(ctx,null,q,input,bindings);
+        await ctx.record.current();return result;
+      }
+      return withApplyStopWorker(site,ctx.grant,async worker=>{
+        const result=await refresh(ctx,worker,q,input,bindings);await ctx.record.current();return result;
+      });
+    },
+    async roster(site,q,input){
+      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'work','apply');
+      return {sessions:readApplyRoster(record.state,site).roster.sessions};
+    },
+    async revoke(site,q,input){
+      if(input.unchanged)await confirmNoChange(site,q.run,{head:input.head,action:input.unchanged});
+      else {
+        const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'revoke','apply');
+        await preStopScope(record);await revokeSitePermits(record.state,site,'apply');await record.current();
+      }
+      return {revoked:true};
+    },
+    async settle(site,q,input){
+      const ctx=await physicalApplyGrant(site,q.run,input.head,bindings);
+      return withApplyRestoreWorker(site,ctx.grant,async worker=>{
+        const result=await worker.settle(rootFor(ctx.record.state,site,input.root));await ctx.record.current();return result;
+      });
+    },
+    async dispatch(site,q,input){
+      const ctx=await physicalApplyGrant(site,q.run,input.head,bindings);
+      return withApplyRestoreWorker(site,ctx.grant,async worker=>{
+        const result=await worker.dispatch(rootFor(ctx.record.state,site,input.root),input.operation);await ctx.record.current();return result;
+      });
+    },
+    async attest(site,q,input){
+      const ctx=await physicalApplyGrant(site,q.run,input.head,bindings),{record}=ctx;
+      requireSite(record.state.roots.some(r=>r.intent.step==='restore' && (!record.state.progress.plan || r.intent.target===record.approved.hub) &&
+        r.intent.action===input.receipt.from.action),'attestation-origin');
+      return withApplyRestoreWorker(site,ctx.grant,async worker=>{
+        const proof=await worker.attest(rootFor(record.state,site,input.root),input.receipt,Buffer.from(input.data));
+        requireSite(proof.role==='restored','attestation-role');await record.current();return {...proof,role:proof.role};
+      });
+    },
+  };
+  return {handlers,async trial(site,run){return (await physicalApplyGrant(site,run,expectedHead,bindings)).grant;}};
 }

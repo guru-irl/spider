@@ -6,12 +6,12 @@ import {readAdmission,setAdmission} from './deploy-admission';
 import {beginPause,readPause} from './maintenance';
 import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
 import {artifactPath,canonicalJson,strictFleetJson,type Request,type Site,type Stage} from './deploy-wire';
-import {replayMigration,trialView,requireApplyState,type MigrationLog,type MigrationState,type Pin} from './fleet-migration';
+import {allowApplyStop,replayMigration,trialView,type MigrationLog,type MigrationState,type Pin} from './fleet-migration';
 import {replayTrial,trialBarrier} from './deploy-migration-record';
 import {revokeSitePermits,type SiteFenceIO} from './deploy-ledger-site-evidence';
 import type {RetainedSite} from './deploy-site-record';
 import {readSavedPause,savePause} from './maintenance-cli';
-import {readTrialRoster} from './deploy-ledger-site-evidence';
+import {readApplyRoster,readTrialRoster} from './deploy-ledger-site-evidence';
 import {requireSite,sha} from './deploy-site-physical';
 
 type At=Stage['manifest']['from'];
@@ -53,7 +53,7 @@ export function localCheckpoint(site:Site,at:At,generation:number,boot:()=>Promi
   }};
 }
 export function siteFence(site:Site,record:RetainedSite,
-  input:Pick<SiteFenceIO,'basis'|'legacy'>,legacy:()=>Request,barrier:(head:MigrationState)=>Promise<readonly Pin[]>):Omit<SiteFenceIO,'enrollment'>{
+  input:Pick<SiteFenceIO,'basis'|'legacy'>,legacy:()=>Request,barrier:(head:MigrationState)=>Promise<readonly Pin[]>,mode:'trial'|'apply'='trial'):Omit<SiteFenceIO,'enrollment'>{
   const {state,current}=record,{spec}=state,run=spec.run;
   function pause(){
     const row=state.targets.find(t=>t.target===site.machine)?.history.findLast(e=>e.intent.step==='pause');
@@ -64,7 +64,7 @@ export function siteFence(site:Site,record:RetainedSite,
   return {...input,get legacyRequest(){return legacy();},
     async close(){
       await current();
-      const {roster,inputs,pause:q}=readTrialRoster(state,site);
+      const {roster,inputs,pause:q}=(mode==='trial'?readTrialRoster:readApplyRoster)(state,site);
       const interrupted=!!lstatSync(artifactPath(site,run,q.action,'act','manager-intent.json'),{throwIfNoEntry:false});
       const fence=interrupted?await local().checkpoint():await local().close();
       const proof=inputs.proof;
@@ -105,14 +105,12 @@ export function siteFence(site:Site,record:RetainedSite,
       const log=record.raw as MigrationLog;
       const prior=replayMigration({...log,journal:log.journal.slice(0,-1),revision:log.revision-1},spec,record.ports);
       const pins=await barrier(head),now=Date.now();
-      if (spec.cut.mode==='trial') {
+      if(mode==='trial') {
         const view=trialView(prior),trial=replayTrial(view.trial.cut,view.trial.events);
-        requireSite(trialBarrier(trial,view,now)==='stop','trial-barrier-mismatch');
+        requireSite(trialBarrier(trial,view,now)==='stop','barrier-mismatch');
       } else {
-        requireApplyState(prior);
-        requireSite(!prior.roots.length && !prior.firstApply && prior.outcome==='active' && now>=spec.cut.window.start && now<spec.cut.window.end &&
-          prior.targets.every(t=>t.history.some(h=>h.intent.step==='pause' && h.result?.kind==='success')) &&
-          prior.events.every(e=>e.kind==='permit'),'apply-barrier-mismatch');
+        requireSite(pending.intent.session,'stop-intent');
+        allowApplyStop(prior,site.machine,pending.intent.session,now);
       }
       requireSite(pins.length===spec.machines.length && spec.machines.every(machine=>{
         const proof=head.proofs.find(p=>p.kind==='permit' && p.pin.machine===machine);
@@ -120,6 +118,6 @@ export function siteFence(site:Site,record:RetainedSite,
       }),'barrier-mismatch');
       await current();
     },
-    revoke:()=>revokeSitePermits(state,site),
+    revoke:()=>revokeSitePermits(state,site,mode),
   };
 }

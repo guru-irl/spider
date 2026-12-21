@@ -7,7 +7,7 @@ import {canonicalJson,parseSession,type Site} from './deploy-wire';
 import {readSiteSnapshot} from './deploy-snapshot';
 import {sessionDigest} from './deploy-preflight';
 import {readSiteDocument,requireSite,sha} from './deploy-site-physical';
-import {replayMigration,trialView,requireApplyState,validMigrationSpec,type MigrationPorts,type MigrationState} from './fleet-migration';
+import {replayMigration,trialView,requireApplyState,requireApplyUnlatched,validMigrationSpec,type MigrationPorts,type MigrationState} from './fleet-migration';
 import {checkDiscoveryScope,type DiscoveryScope} from './deploy-ledger-sources';
 import type {InstalledPin,EnrollmentFacts} from './deploy-snapshot-facts';
 
@@ -32,14 +32,15 @@ export function siteAuthority(site:Site,run:string,expectedHead:string):{approve
   return {approved:approved.spec,log:body.log,seq:body.seq,digest,document};
 }
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
-export async function retainedSite(site:Site,run:string,authority:SiteAuthority,purpose:'work'|'no-change'='work'):Promise<RetainedSite>{
+export async function retainedSite(site:Site,run:string,authority:SiteAuthority,purpose:'work'|'no-change'|'revoke'='work',mode:'trial'|'apply'='trial'):Promise<RetainedSite>{
   const head=siteAuthority(site,run,authority.expectedHead),{approved,document}=head;
-  requireSite(validMigrationSpec(approved) && approved.run===run && approved.cut.attempt===run && approved.snapshots && approved.stages &&
+  requireSite(validMigrationSpec(approved) && approved.run===run && approved.cut.attempt===run && approved.cut.mode===mode && approved.snapshots && approved.stages &&
     approved.retirement===1 && approved.machines.includes(site.machine) && (approved.hub===site.machine)===(site.role==='hub'),'approved-invalid');
   const raw=head.log,ports=authority.ports;
   const state=replayMigration(raw,approved,ports);
   if (approved.cut.mode==='trial') trialView(state);else requireApplyState(state);
-  requireSite((state.outcome==='active' || purpose==='no-change' && !state.roots.length) && (!state.firstApply || state.applyIntent && purpose==='work'),'journal-stale');
+  if(mode==='apply' && purpose!=='work')requireApplyUnlatched(state);
+  requireSite((state.outcome==='active' || purpose==='no-change' && !state.roots.length || purpose==='revoke' && state.outcome==='blocked') && (!state.firstApply || state.applyIntent && purpose==='work'),'journal-stale');
   async function current(){
     checkDiscoveryScope(discovery);
     const fresh=siteAuthority(site,run,head.digest);

@@ -93,7 +93,7 @@ class MetadataLine {
 type Pin = {session:string;leaf:string;bytes:number;sha256:string;terminalPid:number;terminalBirth:string;executable:string};
 type BrokerOwner = {session:string;pid:number;birth:string};
 type PinnedRoster = {boot:string;bySession:Map<string,Pin>;brokers:BrokerOwner[]};
-function transcript(file:string, prior?:Pin):Transcript {
+function transcript(file:string, prior?:Pick<Pin,'leaf'|'bytes'|'sha256'>):Transcript {
   if (!isAbsolute(file) || resolve(file) !== file || realpathSync(file) !== file) invalid();
   const fd = openSync(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const entries = new Map<string,Entry>();
@@ -165,6 +165,13 @@ function selectedSelection(recorded:Partial<Selection>, live?:Readonly<{provider
   return {provider:chosen.provider,model:chosen.model,thinking:chosen.thinking as Selection['thinking']};
 }
 export function readSelection(file:string, live?:Selection):Selection { return selectedSelection(transcript(file).selection,live); }
+
+export function stoppedTranscript(row:Session,prior:Pick<Pin,'leaf'|'bytes'|'sha256'>):{session:string;leaf:string;bytes:number;sha256:string} {
+  const value=transcript(row.file,prior),inspected=inspectSessionSync(row.file,row.home.sessionId);
+  selectedSelection(value.selection,row);
+  if(inspected.cwd!==row.cwd || inspected.leaf!==value.leaf || inspected.size!==value.bytes || inspected.sha256!==value.sha256)invalid();
+  return {session:row.home.sessionId,leaf:value.leaf,bytes:value.bytes,sha256:value.sha256};
+}
 
 export type TurnObservation = {session:string;state:"idle"|"busy"|"unknown"|"stopped";ageMs:number|null;seq:number|null;since:number|null;renewedAt:number|null;observedAt:number;boot:string;owner:{pid:number;birth:string}};
 export type CensusStrictness = 'compatible'|'migration';
@@ -300,7 +307,11 @@ async function collect(site:Site, external:Artifact, from:ActionLocation, at:Act
   for (const auxiliary of snapshot.auxiliaries) if (!Number.isSafeInteger(auxiliary.pid) || auxiliary.pid <= 0 || !auxiliary.birth || auxiliary.uid !== snapshot.uid || !["broker","supervisor"].includes(auxiliary.kind)) invalid();
   for (const holder of snapshot.holders) if (!Number.isSafeInteger(holder.pid) || holder.pid <= 0 || !holder.birth || !isAbsolute(holder.path) || resolve(holder.path) !== holder.path) invalid();
   const brokers = snapshot.details.flatMap(detail => detail.kind === 'child' && snapshot.auxiliaries.some(item => item.kind === 'broker' && item.pid === detail.pid && item.birth === detail.birth) ? [{session:detail.session,pid:detail.pid,birth:detail.birth}] : []);
-  const children=(snapshot as import('./deploy-ledger-writers').StrictSnapshot).childPins;
+  const {childPins:children,brokers:connected}=snapshot as import('./deploy-ledger-writers').StrictSnapshot;
+  if(strict==='migration')for(const {pid,birth,clients} of connected??[]){
+    if(!clients.length || clients.some(id=>!seen.has(id)) || !snapshot.auxiliaries.some(a=>a.kind==='broker' && a.pid===pid && a.birth===birth))invalid();
+    if(!brokers.some(item=>item.pid===pid && item.birth===birth))brokers.push({pid,birth,session:clients[0]});
+  }
   const writers = writeArtifact(site,at,"writers",{version:1,...(children?{children}:{}),strictness:strict,unknown:snapshot.unknown,unknownWriters:snapshot.unknownWriters ?? [],boot:snapshot.boot,sessions:evidence,busy,turns,details:snapshot.details,auxiliaries:snapshot.auxiliaries,holders:snapshot.holders,brokers});
   return {sessions,jobs:snapshot.jobs,external,writers,busy,turns,strictness:strict};
 }
@@ -342,6 +353,27 @@ async function strictWriters(observe:WriterObservation) {
 export async function captureLedgerRoster(site:Site,external:Artifact,at:ActionLocation,id:string|null,observe:WriterObservation):Promise<CapturedRoster> {
   if (site.role==='hub' ? !id : id!==null) invalid();
   return collect(site,external,at,at,'migration',undefined,await strictWriters(observe),id);
+}
+/** During recovery, the old stage census cannot represent adopted successors.
+ * Record the fresh strict scan, including receipt-backed absences and live turns. */
+export function recoveryCensus(site:Site,at:ActionLocation,rows:readonly Session[],pending:ReadonlySet<string>,
+    snapshot:import('./deploy-ledger-writers').StrictSnapshot):CensusResult {
+  const observedAt=Date.now(),homes:Home[]=[],turns:TurnObservation[]=[];
+  if(snapshot.unknown || snapshot.unknownWriters?.length || snapshot.rosterProblems?.length || !/^[a-f0-9]{64}$/.test(snapshot.coverage))invalid();
+  for(const row of rows){
+    const session=row.home.sessionId,owner=row.home.owner,live=snapshot.rows.filter(r=>r.presence.sessionId===session);
+    if(!owner || row.boot!==snapshot.boot || row.uid!==snapshot.uid)invalid();
+    if(pending.has(session)){
+      if(live.length || !snapshot.absent.some(proof=>isDeepStrictEqual(proof,owner)))invalid();
+      homes.push({...row.home,owner:null});turns.push({...turnReading(row,undefined,observedAt),state:'stopped'});
+    }else{
+      if(live.length!==1 || live[0].presence.pid!==owner.pid || live[0].presence.startIdentity!==owner.birth)invalid();
+      homes.push(row.home);turns.push(turnReading(row,live[0].presence.turn,observedAt));
+    }
+  }
+  const result={strictness:'migration' as const,valid:true,unknown:0,homes,turns,busy:snapshot.busy};
+  const writers=writeArtifact(site,at,'recovery-census',{version:1,...result,coverage:snapshot.coverage});
+  return {...result,writers};
 }
 export async function ledgerCensus(site:Site,saved:Roster,from:RosterSources,at:ActionLocation,observe:WriterObservation):Promise<CensusResult> {
   return sampleCensus(site,saved,from,at,'migration',()=>strictWriters(observe));

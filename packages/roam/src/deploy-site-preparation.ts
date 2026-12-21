@@ -1,7 +1,7 @@
 import {privateBytes} from './fleet-observe';
 import {artifactPath,canonicalJson,parseRequest,strictFleetJson,type Request,type Site,type Artifact} from './deploy-wire';
 import {requireChildIntent} from './deploy-ledger-grant';
-import {readTrialRoster} from './deploy-ledger-site-evidence';
+import {readMigrationRoster} from './deploy-ledger-site-evidence';
 import {bindPreSettlementWriterExclusion} from './deploy-ledger-writers';
 import {readJournaledSettlementList,readJournaledWriterCensus,type PreparationJoinPorts} from './deploy-ledger-prepare';
 import {productionHolders} from './store-holders';
@@ -33,7 +33,7 @@ export function sitePreparation(record:RetainedSite,cold:PreparationJoinPorts['c
     async roots(target,q){await authorized(target,q);return discovery.roots;},
     async roster(target,q){
       await authorized(target,q);
-      const {roster,stopped}=readTrialRoster(state,site);
+      const {roster,stopped}=readMigrationRoster(state,site);
       requireSite(canonicalJson(roster.sessions)===canonicalJson(record.sessions),'early-roster');
       const owners=roster.sessions.map(({home})=>{
         requireSite(home.owner,'stop-owner-missing');

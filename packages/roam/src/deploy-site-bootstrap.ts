@@ -30,7 +30,7 @@ export type ProbeIO={
 export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
   const {cut}=approved,run=approved.run;
-  const release=parseReleaseManifest(manifest),enrollment=journalWriterEnrollment(record.discovery.roots,record.writers);
+  const release=parseReleaseManifest(manifest),enrollment=journalWriterEnrollment(record.discovery.roots,record.writers,cut.mode);
   requireSite(release.archiveSha256===approved.archiveSha256 && release.releaseSha256===cut.release && release.schema===15,'release-mismatch');
   const wrapper=()=>approvedWrapper(stage,manifest,approval.manifestSha256);
   const sync=verifiedHelperEntries(cut.helper,approved.machines,manifest,approval.manifestSha256,cut.helperManifestSha256,

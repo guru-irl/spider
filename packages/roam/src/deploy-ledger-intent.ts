@@ -3,6 +3,10 @@ import type { InhibitionJournal as Ref } from "./deploy-inhibit";
 import { canonicalJson } from "./deploy-wire";
 import type { Digest, FleetRun } from "./fleet-record";
 
+export class PlanDecisionPending extends Error {
+  constructor(){super('waiting-for-plan-decision');}
+}
+
 export type ApplyIntent = {
   child: {parent:Digest; step:"convert"; verb:"db:apply"; target:MachineId; ordinal:number; inputsSha256:Digest};
   unit:string; plan:Digest; answer:Ref; firstApply:Ref;

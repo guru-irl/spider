@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {basename,join} from 'node:path';
-import {canonicalJson,type Job,type Session,type Site} from './deploy-wire';
+import {privateBytes} from './fleet-observe';
+import {canonicalJson,strictFleetJson,type Job,type Session,type Site} from './deploy-wire';
 import {parseProcessCandidates} from './deploy-processes';
 import {formerWritersIndependent,parseWriterTable,type LedgerEvidence,type WriterIO} from './deploy-ledger-writers';
 import {configuredMcpChild,identifyPiChild,type KnownPiChild,type ObservedPiChild} from './deploy-ledger-pause';
@@ -108,4 +109,45 @@ export function checkWriterSnapshot(value:WriterSnapshot,input:Input,boot:string
     }
   }
   requireWriter(!owners.size && !services.size);
+}
+
+/** A restart can replace a process identity, not enroll a new command. The
+ * independent writer scan still verifies ancestry, sockets, clients and FDs. */
+export async function recoverDescendants(site:Site,pins:readonly Identity[],owners:readonly {session:string;pid:number;birth:string}[],
+    brokerSha256:string,io:Pick<Reads,'probe'|'table'|'argv'>={...ledgerPlatform(process.platform),argv:processArguments},
+    brokerBuild:()=>unknown=()=>strictFleetJson(privateBytes(join(site.agentDir,'intercom','broker-build.json'),4096))):Promise<Identity[]>{
+  const result=structuredClone([...pins]);
+  if(!owners.length)return result;
+  const table=parseWriterTable(await io.table()),bound=new Map(owners.map(owner=>[owner.pid,owner.session]));
+  for(const {pid,birth} of owners)requireWriter(table.has(pid) && (await io.probe(pid))?.birth===birth);
+  const replaced=new Set<number>();
+  for(const {pid,parent,command,uid} of table.values()){
+    let ancestor=parent;
+    const seen=new Set([pid]);
+    while(table.has(ancestor) && !bound.has(ancestor)){
+      requireWriter(!seen.has(ancestor));seen.add(ancestor);ancestor=table.get(ancestor)!.parent;
+    }
+    const session=bound.get(ancestor),broker=parseProcessCandidates(`${pid} ${command}`)[0]?.kind==='broker';
+    if(!session && (!broker || pins.some(pin=>pin.pid===pid)))continue;
+    const live=await io.probe(pid),argv=await io.argv(pid),digest=hash(argv);
+    requireWriter(live && live.uid===uid && !pins.some(pin=>pin.pid===pid));
+    const matches=pins.filter(pin=>pin.uid===uid && pin.boot===live.boot && pin.executable===live.executable && pin.path===live.path &&
+      pin.argvSha256===digest && (broker?pin.role==='broker':pin.role==='child' && pin.child?.session===session));
+    const old=matches[0];
+    requireWriter(matches.length===1 && !replaced.has(old.pid) && !table.has(old.pid) && await io.probe(old.pid)===null);
+    replaced.add(old.pid);
+    const birth=live.birth,next={...old,pid,birth};
+    if(broker){
+      requireWriter(/^[a-f0-9]{64}$/.test(brokerSha256) && canonicalJson(brokerBuild())===canonicalJson({version:1,pid,birth,boot:old.boot,sha256:brokerSha256}));
+    }
+    if(session){
+      const expected=old.child??{kind:'broker' as const,argv0:argv[0],argvPrefix:[argv[1]]};
+      const child=identifyPiChild({session,pid,birth,argv},{...expected,session,pid,birth},site.agentDir);
+      requireWriter(child && broker===(child.kind==='broker'));next.child=child;
+    }else{
+      requireWriter(broker && !old.child);
+    }
+    result[pins.indexOf(old)]=next;
+  }
+  return result;
 }

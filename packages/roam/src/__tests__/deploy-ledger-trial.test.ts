@@ -11,7 +11,7 @@ import { recordIO } from '../fleet-record';
 import * as routes from '../deploy-route';
 import { bindRetirement, composeTrial, snapshotTrial, type TrialCompositionIO } from '../deploy-trial-compose';
 import type { ComposedSite } from '../deploy-compose';
-import { artifactPath, type WireReceipt, type Site } from '../deploy-wire';
+import { actionId, artifactPath, type WireReceipt, type Site } from '../deploy-wire';
 import { retireStep } from '../deploy-retirement';
 import type { Driver as JournalDriver } from '../deploy-driver';
 import { createHash } from 'node:crypto';
@@ -110,7 +110,8 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
   const transcript = {leaf:'leaf',bytes:42,sha256:hash('file')};
   const wrapper = hash('wrapper');
   function evidence(i:number,name:string) {
-    return {artifact:{name,sha256:name==='wrapper.js'?wrapper:hash(name+i),bytes:123},from:{run,action:hash(name+i),slot:'act'}};
+    return {artifact:{name,sha256:name==='wrapper.js'?wrapper:hash(name+i),bytes:123},from:{run,action:hash(name+i),
+      slot:name==='wrapper.js' && fault.drift==='wrapper-origin'?`observe-${'a'.repeat(32)}`:'act'}};
   }
   const base = (i:number) => ({run,machine:sites[i],generation:2,cut:digest(cut),build:old[sites[i]],install:false,firstApply:fault.drift==='intent'?hash('apply'):null,
     syncRevoked:true,launchesRevoked:true,delivery:hash([...delivered].join()),unknown:0});
@@ -209,6 +210,36 @@ test('trial stops at first plan and restores the controller last',async()=>{
   expect(evidence.receipt).toEqual(artifact);
   expect(evidence.cut.mode).toBe('trial');
   expect(evidence.scope.window).toEqual({start:1,end:2000});
+});
+
+test('unlatched apply recovery shares partial restoration but cannot issue a trial certificate',async()=>{
+  const f=fixture(),cut=f.driver.cut;
+  cut.mode='apply';
+  const header:MigrationSpec={...f.driver.run.spec,version:3,cut,cutPin:{attempt:cut.attempt,sha256:hash('cut'),bytes:1},
+    generations:Object.fromEntries(f.driver.sites.map(site=>[site,2]))};
+  const ports:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>digest({parent,machine,verb,inputSha256,ordinal}),
+    verify:()=>true,beforeIntent:async()=>true,confirmedRevocations:()=>f.driver.sites};
+  const journal=trialJournal(header,ports);journal.pause();
+  const stopped=f.roster[2].home,action=actionId(header.run,stopped.machine,'stop',digest(header),3),effect={target:stopped.machine,step:'stop' as const,session:stopped.sessionId,action};
+  journal.add({kind:'intent',...effect,inputsSha256:header.releaseSha256});journal.add({kind:'success',...effect,digest:header.releaseSha256});
+  journal.add({kind:'revoke-permits'});
+  const state=replayMigration(journal.log,header,ports,f.driver.run.directory);
+  f.driver.run=state as unknown as typeof f.driver.run;f.stopped.clear();f.stopped.add(2);
+  const ref=await f.restore(false);
+  expect(ref.artifact.name).toBe('apply-restore.json');
+  expect([...f.launched.keys()]).toEqual([2]);
+  const body=JSON.parse(readFileSync(join(f.driver.run.directory,f.at.action,'act','apply-restore.json'),'utf8'));
+  expect(body.recovery.outcome).toBe('apply-restored');
+  f.select(ref);await expect(f.checkTrial()).rejects.toThrow();
+});
+
+test('replay rejects changing the kind of wrapper evidence',async()=>{
+  const f=fixture(),first=await f.restore();
+  f.fault.drift='wrapper-origin';
+  await expect(f.restore()).rejects.toThrow('trial-evidence-invalid');
+  f.fault.drift='';
+  expect(await f.restore()).toEqual(first);
+  expect(f.launched.size).toBe(8);
 });
 
 test('lost launch reply never creates a duplicate',async()=>{

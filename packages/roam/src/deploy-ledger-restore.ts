@@ -5,16 +5,18 @@ import { lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { artifactPath, canonicalJson, strictFleetJson, type Request, type Session, type Site } from './deploy-wire';
 import { privateBytes, privateDirectory, publishEvidence } from './fleet-observe';
-import { changedTrialSites, trialSettled, trialView, type MigrationState, type Pin, type Cut } from './fleet-migration';
+import { applyRestoreSettled, changedTrialSites, requireApplyUnlatched, trialSettled, trialView, type MigrationState, type Pin, type Cut } from './fleet-migration';
 import { execute, resolveContinuation } from './deploy-action';
-import { withTrialRecord } from './deploy-ledger-grant';
+import { withRestoreRecord } from './deploy-ledger-grant';
 import { createContinuationVerifier, type AbortProof, type ContinuationPorts } from './deploy-continue';
 import { restoreBeforePublication, withRestoreInputs, type RestoreBindings, type RestorePlan } from './deploy-restore';
 import type { TrialRestoreBindings } from './deploy-ledger-journal-bindings';
 import { createRestarterControl, type PinnedCoreRoute } from './deploy-inhibit';
 import { ledgerRestarterPorts, undoLedgerInhibition } from './deploy-ledger-restarters';
 import { sources } from './deploy-ledger-managers';
-import { readTrialRoster } from './deploy-ledger-site-evidence';
+import { readMigrationRoster } from './deploy-ledger-site-evidence';
+import { recoveryRoster } from './deploy-recovery-roster';
+import { observeProcesses, type ProcessSnapshot } from './deploy-processes';
 import { captureLegacyShim } from './deploy-legacy-shim';
 import { parseLaunchEvidence } from './deploy-health';
 import { readAdmission, findBoundLaunch } from './deploy-admission';
@@ -37,7 +39,7 @@ export type RootAttestation={site:Site;action:string;receipt:Ref;data:Buffer;run
 /** Read the actual final site observation again, independently of the aggregate receipt. */
 export async function attestTrialRoot(args:RootAttestation,read:(pin:Pin)=>Promise<Buffer|null>):ReturnType<TrialRestoreBindings['attest']> {
   const {site,action,receipt,data,run,specSha256,cut,generation,expiresAt}=args, machine=site.machine;
-  check(receipt.artifact.name==='trial.json' && receipt.from.run===run && receipt.from.slot==='act');
+  check(receipt.artifact.name===(cut.mode==='trial'?'trial.json':'apply-restore.json') && receipt.from.run===run && receipt.from.slot==='act');
   const body=checked(data,receipt) as {version:number;cut:Cut;from:Ref['from'];restored:{prior:{machine:Machine;generation:number};observation:Pin}[]};
   check(body.version===1 && canonicalJson(body.cut)===canonicalJson(cut) && canonicalJson(body.from)===canonicalJson(receipt.from));
   const rows=body.restored.filter(r=>r.prior.machine===machine), row=rows[0];
@@ -65,10 +67,11 @@ export async function attestTrialRoot(args:RootAttestation,read:(pin:Pin)=>Promi
 }
 
 function restoring(state:MigrationState,machine:Machine) {
-  trialView(state);
+  if (state.spec.cut.mode==='trial') trialView(state); else requireApplyUnlatched(state);
   const root=state.roots.find(r=>r.intent.step==='restore' && r.intent.target===machine);
-  check(root && trialSettled(state) && changedTrialSites(state).includes(machine) && state.events.some(e=>e.kind==='revoke-permits') &&
-    (!state.progress.plan || !state.pendingInputs.length && state.children.every(c=>c.result?.outcome==='success')) &&
+  const settled=state.spec.cut.mode==='trial' ? trialSettled(state) : applyRestoreSettled(state);
+  check(root && settled && changedTrialSites(state).includes(machine) && state.events.some(e=>e.kind==='revoke-permits') &&
+    (state.spec.cut.mode==='apply' || !state.progress.plan || !state.pendingInputs.length && state.children.every(c=>c.result?.outcome==='success')) &&
     state.targets.every(t=>t.history.every(e=>!['install','verify'].includes(e.intent.step))));
   return root;
 }
@@ -77,6 +80,7 @@ export type TrialActorIO=Pick<RestoreBindings,'settle'|'health'|'restart'|'inspe
   continuation:ContinuationPorts;
   grant(root:Root,q:Request):Promise<{request:Request;plan:Omit<RestorePlan,'release'|'strict'>;pin:AbortProof['pin']}|null>;
   installed(site:Site):Promise<Pick<AbortProof,'boot'|'observed'|'publication'>>;
+  observe?(site:Site,rows:readonly Session[]):Promise<ProcessSnapshot>;
 };
 /** A21 owns admission and delegates the one-use restart to A18 and its abort authorizer. */
 export async function executeTrialActor(state:MigrationState,site:Site,route:PinnedCoreRoute,q:Request,io:TrialActorIO):ReturnType<typeof execute> {
@@ -91,7 +95,7 @@ export async function executeTrialActor(state:MigrationState,site:Site,route:Pin
   check(pause && plan.pause.action===pause.intent.action && plan.pause.nonce===pause.nonce && plan.pause.inputsSha256===pause.inputsSha256 &&
     plan.pause.specSha256===q.specSha256 && plan.generation===root.generation && pin.treeSha256===spec.cut.old[site.machine] &&
     canonicalJson(plan.route)===canonicalJson(route) && plan.sessions.every(s=>s.core===route.coreId));
-  const saved=readTrialRoster(state,site);
+  const saved=readMigrationRoster(state,site);
   check(canonicalJson(saved.pause)===canonicalJson(plan.pause) && canonicalJson(saved.inputs.external)===canonicalJson(plan.external) &&
     canonicalJson(saved.roster.sessions)===canonicalJson(plan.sessions),'trial-actor-roster-drift');
   const capability=saved.inputs.proof;
@@ -103,13 +107,10 @@ export async function executeTrialActor(state:MigrationState,site:Site,route:Pin
     check(captureLegacyShim(legacy.shim.path).sha256===legacy.wrapper,'trial-wrapper-unproven');
   }
   wrapper();
-  const stopped=plan.sessions.filter(s=>saved.stopped.includes(s.home.sessionId));
-  const affected=stopped.map(s=>s.home.sessionId);
-  const unaffected=plan.sessions.filter(s=>!saved.stopped.includes(s.home.sessionId)).map(s=>s.home);
-  if(q.step==='restart')check(q.session && affected.includes(q.session),'trial-launch-missing');
-  check(affected.every(id=>state.targets.some(t=>t.target===site.machine && t.history.some(e=>e.intent.step==='stop' &&
-    e.intent.session===id && e.result?.kind==='success'))));
-  return withTrialRecord(state,async()=>{
+  const scope=await recoveryRoster(state,site,plan.sessions,io.observe??observeProcesses);
+  const affected=scope.stopped.map(s=>s.home.sessionId), release=state.spec.cut.mode==='trial'?'trial':'apply-restore';
+  if (q.step==='restart') check(q.session && affected.includes(q.session),'trial-restart-not-stopped');
+  return withRestoreRecord(state,async()=>{
     const verdict=await resolveContinuation(site,q,createContinuationVerifier(io.continuation));
     const bindings:RestoreBindings={settle:io.settle,health:io.health,restart:io.restart,inspectExternal:io.inspectExternal,verdict,
       adapters:{
@@ -144,18 +145,20 @@ export async function executeTrialActor(state:MigrationState,site:Site,route:Pin
           return control.restoreExternal(s,prior,from,journal,false,at,strict,terminals,null,'services');
         },
       },
-      async authorize(){return {...plan,request:grant.request,strict:'migration',release:{kind:'trial',publicationIntent:false}};},
+      async authorize(){return {...plan,request:grant.request,strict:'migration',release:{kind:release,publicationIntent:false}};},
       async abortProof(s,r){
+        if (!(await io.settle(s,r)).ok) return null;
+        const fresh=await recoveryRoster(state,s,plan.sessions,io.observe??observeProcesses);
         const current=await io.installed(s);
         wrapper();
         if (!current || current.publication!=='not-started' || canonicalJson(current.observed)!==canonicalJson(pin) ||
-            canonicalJson(r)!==canonicalJson(grant.request)) return null;
-        return {...current,pin,request:r,kind:'trial',generation:root.generation,affected,unaffected};
+            canonicalJson(r)!==canonicalJson(grant.request) || canonicalJson(fresh.stopped)!==canonicalJson(scope.stopped)) return null;
+        return {...current,pin,request:r,kind:release,generation:root.generation,affected,unaffected:fresh.unchanged.map(row=>row.home)};
       }};
     const result=await withRestoreInputs(bindings,()=>execute(site,q,restoreBeforePublication,verdict));
     if (q.step==='restart') {
       check(q.session,'trial-launch-missing');
-      const index=affected.indexOf(q.session), row=stopped[index];
+      const index=affected.indexOf(q.session), row=scope.stopped[index];
       const bound=findBoundLaunch(site.root,q.run,root.generation,q.session);
       check(row && bound && bound.permit.action===q.action && bound.session===q.session,'trial-launch-binding-missing');
       const launch=parseLaunchEvidence(strictFleetJson(privateBytes(artifactPath(site,q.run,q.action,'act',`launch-${index}.json`),1048576)));

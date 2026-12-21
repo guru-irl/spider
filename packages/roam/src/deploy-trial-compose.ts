@@ -1,7 +1,6 @@
 import {blockTrial,blockedTrial} from './deploy-owner';
 import {bindConversion,type ConversionIO} from './deploy-ledger-conversion';
 import {verifyDecision} from './deploy-apply-decision';
-import {checkStopSet} from './deploy-ledger-pause';
 import {requireApplyState} from './fleet-migration';
 import { drive } from './deploy-driver';
 import { bindSitePorts, deploySite, type SiteAdapters, type SitePins } from './deploy-site';
@@ -17,7 +16,9 @@ import { join } from 'node:path';
 import { localChildProbe, recoverOutcome, settleMigrationChild } from './deploy-action';
 import { composeDriver, composeJournal, openDeployment, type ComposedSite, type JournalBindings, type OwnerDeployment } from './deploy-compose';
 import { withMigrationRecord } from './deploy-ledger-grant';
-import { productionJournalBindings } from './deploy-ledger-production';
+import type {TrialPolicyIO} from './deploy-ledger-policy';
+import type {TrialRestoreIO} from './deploy-ledger-restore';
+import { productionApplyStopBindings, productionJournalBindings } from './deploy-ledger-production';
 import { sessionDigest } from './deploy-preflight';
 import { childProbe, snapshotInputs, snapshotSite } from './deploy-route';
 import { withSnapshots } from './deploy-snapshot';
@@ -97,12 +98,13 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
   };
   const revoke=async(m:Machine,state:MigrationState)=>(await target(state,m)).revoke();
   const denied=async():Promise<never>=>{throw Error('trial-restore-read-only');};
-  const bindings=productionJournalBindings({verify:io.verify,retirement:io.retirement,confirmedRevocations:io.confirmedRevocations,
-    actionId:(parent,machine,verb,inputSha256,ordinal)=>digest({parent,machine,verb,inputSha256,ordinal})},
-  {
+  const base:Omit<MigrationPorts,'beforeIntent'>={verify:io.verify,retirement:io.retirement,confirmedRevocations:io.confirmedRevocations,
+    actionId:(parent,machine,verb,inputSha256,ordinal)=>digest({parent,machine,verb,inputSha256,ordinal})};
+  const policy:TrialPolicyIO={
     current:()=>currentHead(record),now:async()=>Date.now(),revoke,revokeJournal:state=>revokeJournal(record,state),
     refresh:async(state,pin)=>(await target(state,pin.machine)).refresh(pin),
-  },{
+  };
+  const restore:TrialRestoreIO={
     async driver(state,parent) {
       requireTrial(state.outcome==='active');
       const run={...state,outcome:'active' as const};
@@ -127,9 +129,8 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
     settle:async(state,root)=>(await target(state,root.intent.target)).settle(root),
     dispatch:async(state,root,op)=>(await target(state,root.intent.target)).dispatch(root,op),
     attest:async(state,root,receipt)=>(await target(state,root.intent.target)).attest(root,receipt,await read({machine:spec.hub,ref:receipt})),
-  });
+  };
   const beforeIntent:ApplyAdmission=async(state,event,at)=>{
-    if (state.spec.cut.mode==='trial') return bindings.ports.beforeIntent(state,event,at);
     requireApplyState(state);
     const admission=io.applyAdmission;
     if (!admission || state.outcome!=='active' || state.events.some(e=>e.kind==='revoke-permits') ||
@@ -139,27 +140,13 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
       requireTrial(!head.revoked && head.specSha256===state.specSha256 && head.revision===state.revision &&
         now>=at && now<spec.cut.window.end && await admission(state,event,at)===true);
     };
-    if (event.kind==='intent' && event.step==='stop') {
-      const permits=state.events.flatMap(e=>e.kind==='permit'?[e.pin]:[]);
-      requireTrial(event.session && !state.firstApply && !state.roots.length);
-      await checkStopSet({run:state,sites:spec.machines,check,stopSet:{
-        async refresh(pin){
-          const proof=state.proofs.findLast(p=>p.kind==='permit' && canonicalJson(p.pin)===canonicalJson(pin));
-          requireTrial(proof && proof.expiresAt>=Date.now());
-          const actual=await (await target(state,pin.machine)).refresh(pin);
-          requireTrial(proof.expiresAt>=Date.now());return actual;
-        },
-        async revoke(){
-          const stopped=await Promise.allSettled(spec.machines.map(m=>revoke(m,state)));
-          if (stopped.some(s=>s.status==='rejected')) throw Error('apply-stop-revocation-unconfirmed');
-        },
-      }},permits);
-    }
     const intent=event.kind==='child' && event.first || state.applyIntent;
     if (intent) verifyDecision(state,intent.plan,intent.answer);
     await check();return true;
   };
-  const journal=composeJournal(spec,members,{...io,...bindings.ports,beforeIntent,restore:bindings.restore,
+  const bindings=spec.cut.mode==='trial'?productionJournalBindings(base,policy,restore):
+    productionApplyStopBindings({...base,beforeIntent},policy,restore);
+  const journal=composeJournal(spec,members,{...io,...bindings.ports,restore:bindings.restore,
     async revoke(state) {
       const attempts=await Promise.allSettled(trialRestoreTargets(state).map(m=>revoke(m,state)));
       requireTrial(attempts.every(a=>a.status==='fulfilled'));
@@ -306,5 +293,5 @@ export async function driveTrial(root:string,run:string,directory:string,io:Tria
     return deploySite(initial,member,{...pins,preflight:{...pins.preflight,roster:header.roster}},bindSitePorts({...adapters,cut}));
   },{journal,cut,migration});
   const result=await drive(directory,ports);
-  if (mode==='apply'?result.outcome!=='completed':result.outcome!=='trial-complete' && result.outcome!=='trial-restored') throw Error('trial-incomplete');
+  if (mode==='apply'?result.outcome!=='completed' && result.outcome!=='apply-restored':result.outcome!=='trial-complete' && result.outcome!=='trial-restored') throw Error('trial-incomplete');
 }

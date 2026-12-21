@@ -13,10 +13,19 @@ import { captureReadback, pinReadback } from "../fleet-observe";
 import { pinnedRequest } from "../fleet-step";
 import { bindMigrationJournal, driverJournal, type DriverEffects } from "../fleet-driver-journal";
 import { bindTrialPolicy } from "../deploy-ledger-journal-bindings";
+import * as journalBindings from '../deploy-ledger-journal-bindings';
+import * as ledgerPolicy from '../deploy-ledger-policy';
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { actionId, canonicalJson, strictFleetJson, type Phase } from "../deploy-wire";
 import { eligible as compatibleGrant, openRun, transition, workerPins, type FleetSpec } from "../fleet-record";
 import { nextActions } from "../fleet-order";
+import * as migration from '../fleet-migration';
+import * as recovery from '../deploy-recovery-roster';
+import * as siteEvidence from '../deploy-ledger-site-evidence';
+import { withApplyRestoreWorker } from '../deploy-trial-worker';
+import { recoveryRoster } from '../deploy-recovery-roster';
+import type { ProcessSnapshot } from '../deploy-processes';
+import type { Session, Site } from '../deploy-wire';
 import { backupProducers, currentHead, migrationJournal, migrationOrdinal, replayMigration, revokeJournal, trialView, validMigrationSpec,
   type MigrationSpec, type MigrationLog, type MigrationEvent, type MigrationPorts, type ChildVerb, type Pin } from "../fleet-migration";
 
@@ -868,6 +877,246 @@ for (const failure of ['partial pause','busy pause','refused stop','timeout','pr
     s.begin('prepare');expect(()=>replayMigration(s.log,spec,recovery)).toThrow();
   });
 }
+test('production apply stop policy binds refresh and revocation to the live journal head',async()=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode:'apply'}},s=scenario(header);s.pause();
+  const state=replayMigration(s.log,header,ports),now=state.lastAt+1;let revoked=false;const sites:string[]=[];
+  const make=(ledgerPolicy as unknown as {productionApplyStopPolicy?:(io:ledgerPolicy.TrialPolicyIO)=>Parameters<typeof bindTrialPolicy>[1]}).productionApplyStopPolicy;
+  expect(make,'production apply stop policy').toBeTypeOf('function');
+  const policy=make!({current:async()=>({revision:state.revision,specSha256:state.specSha256,revoked}),now:async()=>now,
+    refresh:async(_state,pin)=>pin,revoke:async machine=>{sites.push(machine);},revokeJournal:async()=>{revoked=true;}});
+  const driver=await policy.stopDriver(state),pin=state.proofs.find(p=>p.kind==='permit')!.pin;
+  expect(await driver.stopSet!.refresh(pin)).toEqual(pin);
+  await driver.stopSet!.revoke();
+  expect(sites.sort()).toEqual([...machines].sort());expect(revoked).toBe(true);
+  await expect(driver.stopSet!.refresh(pin)).rejects.toThrow();
+});
+
+test('apply stop policy refreshes all permits and delegates unrelated intents',async()=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode:'apply'}},s=scenario(header);s.pause();
+  for(const row of s.log.journal){const e=row.event;if(e.kind==='permit' || e.kind==='proof' && e.role==='permit')e.pin.ref.artifact.name='ledger-permit.json';}
+  const state=replayMigration(s.log,header,ports),checked:string[]=[];let revoked=0,delegated=0;
+  const bind=(journalBindings as unknown as {bindApplyStopPolicy?:(base:MigrationPorts,policy:Parameters<typeof bindTrialPolicy>[1])=>MigrationPorts}).bindApplyStopPolicy;
+  expect(bind,'apply stop intent policy').toBeTypeOf('function');
+  const policy={async stopDriver(){return {run:state,sites:machines,async check(){},stopSet:{async refresh(pin:Pin){checked.push(pin.machine);return pin;},async revoke(){revoked++;}}};},
+    async authorize(){return true;},async authorizePin(){return false;}};
+  const bound=bind!({...ports,async beforeIntent(){delegated++;return true;}},policy);
+  const event={kind:'intent' as const,target:hub,step:'stop' as const,session:base.homes[0].sessionId,action:sha('stop'),inputsSha256:digest};
+  expect(await bound.beforeIntent(state,event,state.lastAt)).toBe(true);
+  expect(checked.sort()).toEqual([...machines].sort());expect(revoked).toBe(0);
+  expect(await bound.beforeIntent(state,{kind:'begin',target:hub,step:'convert',action:sha('convert')},state.lastAt)).toBe(true);
+  expect(delegated).toBe(1);
+});
+
+test.each(['trial','apply'] as const)('%s revokes the cohort when a stop permit cannot be refreshed',async mode=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode}},s=scenario(header);s.pause();
+  for(const row of s.log.journal){const e=row.event;if(e.kind==='permit' || e.kind==='proof' && e.role==='permit')e.pin.ref.artifact.name='ledger-permit.json';}
+  const state=replayMigration(s.log,header,ports);let revoked=0;
+  const policy={async stopDriver(){return {run:state,sites:machines,async check(){},stopSet:{async refresh():Promise<Pin>{throw Error('lost permit');},async revoke(){revoked++;}}};},
+    async authorize(){return true;},async authorizePin(){return true;}};
+  const bound=mode==='trial'?bindTrialPolicy(ports,policy):journalBindings.bindApplyStopPolicy(ports,policy);
+  const event={kind:'intent' as const,target:hub,step:'stop' as const,session:base.homes[0].sessionId,action:sha('stop'),inputsSha256:digest};
+  expect(await bound.beforeIntent(state,event,state.lastAt)).toBe(false);expect(revoked).toBe(1);
+});
+
+test('apply stop eligibility is tied to the next roster session and unrevoked permits',()=>{
+  const apply:MigrationSpec={...spec,cut:{...spec.cut,mode:'apply'}},s=scenario(apply);s.pause();
+  const state=replayMigration(s.log,apply,ports);
+  const allow=migration.allowApplyStop;
+  expect(allow,'apply stop policy').toBeTypeOf('function');
+  expect(()=>allow!(state,hub,base.homes[0].sessionId,state.lastAt)).not.toThrow();
+  expect(()=>allow!(state,hub,base.homes[1].sessionId,state.lastAt)).toThrow();
+  expect(()=>allow!(structuredClone(state),hub,base.homes[0].sessionId,state.lastAt)).toThrow();
+});
+
+test.each(['trial','apply'] as const)('%s writer enrollment rebinds only a receipt-backed successor',mode=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode}},s=scenario(header);s.pause();
+  const [stopped,unchanged]=base.homes.filter(h=>h.machine===hub);
+  s.root(hub,'stop',stopped.sessionId);s.root(hub,'stop',unchanged.sessionId);
+  const busy=s.log.journal.at(-1)!,success=busy.event as Extract<MigrationEvent,{kind:'success'}>;
+  const {kind:_,digest:ignored,...effect}=success;busy.event={...effect,kind:'hold',reason:'busy'};
+  s.add({kind:'revoke-permits'});s.begin('restore',hub);
+  const state=replayMigration(s.log,header,ports),pins=[stopped,unchanged].map(home=>({role:'owner' as const,pid:home.owner!.pid,birth:home.owner!.birth,uid:1,boot:'boot',executable:digest,path:'/node'}));
+  const change={session:stopped.sessionId,pid:77,birth:'successor'};
+  const rebind=siteEvidence.recoveryWriterPins;
+  expect(rebind,'receipt-backed writer enrollment').toBeTypeOf('function');
+  expect(rebind!(state,hub,pins,[change])).toEqual([{...pins[0],pid:77,birth:'successor'},pins[1]]);
+  expect(()=>rebind!(state,hub,pins,[{...change,session:unchanged.sessionId}])).toThrow();
+  expect(()=>rebind!(state,hub,pins,[change,change])).toThrow();
+  expect(()=>rebind!(state,hub,[pins[1]],[change])).toThrow();
+  const service={...pins[0],role:'service' as const,pid:55,birth:'old-service'};
+  const services=[{prior:{pid:55,birth:'old-service'},current:{pid:88,birth:'new-service'}}];
+  expect(rebind(state,hub,[...pins,service],[change],services)).toEqual([{...pins[0],pid:77,birth:'successor'},pins[1],{...service,pid:88,birth:'new-service'}]);
+  expect(()=>rebind(state,hub,[...pins,service],[change],[...services,...services])).toThrow();
+});
+
+test('recovery census allows a verified busy unchanged owner but not an unresolved stopped writer',()=>{
+  const stopped={...base.homes[0],owner:null},live=base.homes[1],homes=[stopped,live];
+  const census={strictness:'migration',valid:true,unknown:0,homes,writers:{name:'writers.json',sha256:digest,bytes:1},
+    turns:[{session:stopped.sessionId,state:'stopped'},{session:live.sessionId,state:'busy'}],busy:[{session:live.sessionId,kind:'turn',ageMs:1}]};
+  const check=(recovery as unknown as {requireRecoveryCensus?:(value:unknown,roster:typeof homes,target:string,unchanged:readonly string[])=>void}).requireRecoveryCensus;
+  expect(check,'recovery census').toBeTypeOf('function');
+  expect(()=>check!(census,homes,stopped.sessionId,[live.sessionId])).not.toThrow();
+  expect(()=>check!(census,homes,stopped.sessionId,[])).toThrow(live.sessionId);
+  expect(()=>check!({...census,unknown:1},homes,stopped.sessionId,[live.sessionId])).toThrow();
+  expect(()=>check!({...census,busy:[...census.busy,{session:stopped.sessionId,kind:'write',ageMs:1}]},homes,stopped.sessionId,[live.sessionId])).toThrow(stopped.sessionId);
+  expect(()=>check!({...census,homes:[{...stopped,owner:{pid:5,birth:'survivor'}},live]},homes,stopped.sessionId,[live.sessionId])).toThrow();
+});
+
+test.each(['trial','apply'] as const)('%s partial recovery restarts only a settled stop and verifies the busy owner',async mode=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode}},s=scenario(header);s.pause();
+  const homes=base.homes.filter(h=>h.machine===hub);
+  s.root(hub,'stop',homes[0].sessionId);s.root(hub,'stop',homes[1].sessionId);
+  const busy=s.log.journal.at(-1)!,success=busy.event as Extract<MigrationEvent,{kind:'success'}>;
+  const {kind:_,digest:ignored,...effect}=success;busy.event={...effect,kind:'hold',reason:'busy'};
+  const state=replayMigration(s.log,header,ports);
+  const rows:Session[]=homes.map((home,i)=>({home,kind:'managed',launcher:'herdr-pane',uid:1,createdAt:100,boot:'boot',core:'core',
+    terminal:`terminal${i}`,cwd:'/work',file:`/work/${i}`,provider:'p',model:'m',thinking:'high'}));
+  const site={machine:hub} as Site,checked:string[]=[];
+  const observe=async (_site:Site,[row]:readonly Session[])=>{
+    checked.push(row.home.sessionId);
+    return {boot:row.boot,uid:row.uid,unknown:0,rosterProblems:[],rows:[{home:row.home,
+      presence:{sessionId:row.home.sessionId,pid:row.home.owner!.pid,startIdentity:row.home.owner!.birth},
+      process:{kind:'live',pi:true,uid:row.uid,...row.home.owner},
+      terminal:{id:row.terminal,core:row.core,cwd:row.cwd,createdAt:row.createdAt}}]} as unknown as ProcessSnapshot;
+  };
+  const scope=await recoveryRoster(state,site,rows,observe);
+  expect(scope.stopped.map(row=>row.home.sessionId)).toEqual([homes[0].sessionId]);
+  expect(scope.unchanged.map(row=>row.home.sessionId)).toEqual([homes[1].sessionId]);
+  expect(checked).toEqual([homes[1].sessionId]);
+  await expect(recoveryRoster(state,site,rows,async()=>({boot:'boot',uid:1,unknown:0,rows:[]} as unknown as ProcessSnapshot)))
+    .rejects.toThrow(homes[1].sessionId);
+});
+
+test.each(['trial','apply'] as const)('%s recovery holds the named session when stop outcome is unknown',async mode=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode}},s=scenario(header);s.pause();
+  s.root(hub,'stop',base.homes[0].sessionId);
+  const row=s.log.journal.at(-1)!,success=row.event as Extract<MigrationEvent,{kind:'success'}>;
+  const {kind:_,digest:ignored,...effect}=success;row.event={...effect,kind:'observe',reason:'missing-reply'};
+  const state=replayMigration(s.log,header,ports);
+  const rows=base.homes.filter(h=>h.machine===hub).map((home,i)=>({home,kind:'managed',launcher:'herdr-pane',uid:1,createdAt:100,
+    boot:'boot',core:'core',terminal:`terminal${i}`,cwd:'/work',file:`/work/${i}`,provider:'p',model:'m',thinking:'high'})) as Session[];
+  const observe=vi.fn();
+  await expect(recoveryRoster(state,{machine:hub} as Site,rows,observe)).rejects.toThrow(base.homes[0].sessionId);
+  expect(observe).not.toHaveBeenCalled();
+});
+
+test.each(['trial','apply'] as const)('%s driver holds by session name on an unresolved stop',async mode=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode}},s=scenario(header);s.pause();s.root(hub,'stop',base.homes[0].sessionId);
+  const last=s.log.journal.at(-1)!,success=last.event as Extract<MigrationEvent,{kind:'success'}>;
+  const {kind:_,digest:ignored,...effect}=success;last.event={...effect,kind:'observe',reason:'missing-reply'};
+  const dir=await mkdtemp(join(tmpdir(),'unresolved-stop-'));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  await seed(dir,s.log);const journal=migrationJournal(dir,header,ports),restore=vi.fn(),revoke=vi.fn(async()=>{});
+  const driver=driverJournal(journal,{...effects,restore,revoke}),run=await driver.fleet.openRun(dir);
+  const recover=mode==='trial'?driver.recoverTrial:driver.recoverApply;
+  await expect(recover!(run,new Map())).rejects.toThrow(base.homes[0].sessionId);
+  expect(restore).not.toHaveBeenCalled();expect(revoke).toHaveBeenCalledTimes(1);
+  expect((await journal.read()).events.some(e=>e.kind==='revoke-permits')).toBe(true);
+});
+
+test.each(['trial','apply'] as const)('%s driver recovers a partial stop and replays without another restore',async(mode)=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode}},s=scenario(header);s.pause();
+  s.root(hub,'stop',base.homes[0].sessionId);s.root(hub,'stop',base.homes[1].sessionId);
+  const busy=s.log.journal.at(-1)!,success=busy.event as Extract<MigrationEvent,{kind:'success'}>;
+  const {kind:_,digest:ignored,...effect}=success;busy.event={...effect,kind:'hold',reason:'busy'};
+  const dir=await mkdtemp(join(tmpdir(),'partial-recovery-'));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  await seed(dir,s.log);
+  const journal=migrationJournal(dir,header,ports);let calls=0;
+  const driver=driverJournal(journal,{...effects,async revoke(){},async restore(state){
+    calls++;
+    return state.roots.filter(r=>r.intent.step==='restore' && !r.result).map(({intent:{target,action}})=>
+      ({kind:'proof',role:'restored',pin:pin(target,action),observation:observation(target,action,'3'),expiresAt:Number.MAX_SAFE_INTEGER}));
+  }});
+  const run=await driver.fleet.openRun(dir);
+  const recover=mode==='trial'?driver.recoverTrial:driver.recoverApply;
+  expect(recover,'recovery driver').toBeTypeOf('function');
+  expect(await recover!(run,new Map())).toBe(`${mode}-restored`);
+  expect((await journal.read()).outcome).toBe(`${mode}-restored`);
+  expect(await recover!(await driver.fleet.openRun(dir),new Map())).toBe(`${mode}-restored`);
+  expect(calls).toBe(1);
+});
+
+test.each(['input','reservation'] as const)('apply recovery discards a provably unlaunched pre-write %s',async kind=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode:'apply'}},s=scenario(header);s.prepare();
+  const parent=s.begin('convert');
+  if(kind==='input'){
+    const pending=pin(hub,sha('pending-input'),'inputs');pending.ref.artifact.name='inputs.json';
+    s.add({kind:'inputs',parent,verb:'db:repeat',pin:pending});
+  }else{
+    s.child(parent,hub,'db:inventory',0,'convert');s.log.journal.splice(-2);s.log.revision-=2;
+  }
+  const before=replayMigration(s.log,header,ports);expect(before.firstApply).toBeNull();
+  const dir=await mkdtemp(join(tmpdir(),'prewrite-recovery-'));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  await seed(dir,s.log);const journal=migrationJournal(dir,header,ports);
+  const driver=driverJournal(journal,{...effects,async revoke(){},async restore(state){
+    return state.roots.filter(r=>r.intent.step==='restore' && !r.result).map(({intent:{target,action}})=>
+      ({kind:'proof',role:'restored',pin:pin(target,action),observation:observation(target,action,'3'),expiresAt:Number.MAX_SAFE_INTEGER}));
+  }});
+  const unlatched=await driver.fleet.openRun(dir);
+  expect(await (driver as unknown as {canRecoverApply?:(run:typeof unlatched)=>Promise<boolean>}).canRecoverApply?.(unlatched)).toBe(true);
+  expect(await driver.recoverApply!(unlatched,new Map())).toBe('apply-restored');
+  const after=await journal.read();expect(after.pendingInputs).toHaveLength(0);expect(after.planned).toHaveLength(after.children.length);
+});
+
+test('apply can revoke permits and restore the affected sites before a latch',()=>{
+  const apply:MigrationSpec={...spec,cut:{...spec.cut,mode:'apply'}};
+  const s=scenario(apply);s.pause();s.root(hub,'stop',base.homes[0].sessionId);
+  s.add({kind:'revoke-permits'});
+  const recovery={...ports,confirmedRevocations:(_:MigrationSpec,request:import('../fleet-migration').RevocationRequest)=>request.sites.map(row=>row.machine)};
+  expect(replayMigration(s.log,apply,recovery).events.at(-1)?.kind).toBe('revoke-permits');
+  for(const machine of machines){
+    const action=s.begin('restore',machine), p=pin(machine,action);
+    s.add({kind:'proof',role:'restored',pin:p,observation:observation(machine,action,'3'),expiresAt:Number.MAX_SAFE_INTEGER});
+    s.add({kind:'finish',action,pin:p});
+  }
+  s.add({kind:'close',outcome:'apply-restored',effects:[]} as unknown as MigrationEvent);
+  const result=replayMigration(s.log,apply,recovery);
+  expect(result.outcome).toBe('apply-restored');
+  expect(result.firstApply).toBeNull();
+  expect(result.roots.filter(r=>r.intent.step==='restore').map(r=>r.intent.target)).toEqual(machines);
+});
+
+test.each(['reserved','durable'] as const)('apply %s latch prevents a journaled restore',async kind=>{
+  const apply:MigrationSpec={...spec,cut:{...spec.cut,mode:'apply'}};
+  const s=scenario(apply);s.prepare();
+  const parent=s.begin('convert');
+  for(const [i,m] of machines.entries())s.child(parent,m,'db:inventory',i,'convert');
+  for(const [i,m] of machines.entries())s.child(parent,m,'db:repeat',i,'convert');
+  s.child(parent,hub,'db:repeat',8,'convert');
+  for(const [i,m] of machines.entries())s.child(parent,m,'db:preflight',i,'convert');
+  s.child(parent,hub,'db:apply',0,'convert');
+  if(kind==='reserved'){s.log.journal.splice(-2);s.log.revision-=2;}
+  const recovery={...ports,confirmedRevocations:(_:MigrationSpec,request:import('../fleet-migration').RevocationRequest)=>request.sites.map(row=>row.machine)};
+  const latched=replayMigration(s.log,apply,recovery);
+  expect(()=>migration.requireApplyUnlatched(latched)).toThrow('transition-invalid');
+  const dir=await mkdtemp(join(tmpdir(),'latched-recovery-'));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  await seed(dir,s.log);const driver=driverJournal(migrationJournal(dir,apply,ports),effects),runState=await driver.fleet.openRun(dir);
+  expect(await (driver as unknown as {canRecoverApply?:(run:typeof runState)=>Promise<boolean>}).canRecoverApply?.(runState)).toBe(false);
+  const local={machine:hub,role:'hub',root:'/synthetic',agentDir:'/synthetic',runDir:'/synthetic/runs'} as Site;
+  const grant={raw:s.log,approved:apply,ports:recovery,io:{sources:{route:{}}}} as unknown as Parameters<typeof withApplyRestoreWorker>[1];
+  const launch=vi.fn();await expect(withApplyRestoreWorker(local,grant,launch)).rejects.toThrow('transition-invalid');expect(launch).not.toHaveBeenCalled();
+  s.add({kind:'revoke-permits'});
+  expect(()=>replayMigration(s.log,apply,recovery)).toThrow('record-invalid');
+  const malicious=structuredClone(s.log),revision=++malicious.revision;
+  malicious.journal.push({...clock(1000+revision),event:{kind:'discard-prewrite',reservation:latched.planned.at(-1)?.action??null,inputs:latched.pendingInputs}});
+  expect(()=>replayMigration(malicious,apply,recovery)).toThrow('record-invalid');
+  s.begin('restore');
+  expect(()=>replayMigration(s.log,apply,recovery)).toThrow('record-invalid');
+});
+
+test.each(['trial','apply'] as const)('%s revokes permits when a child outcome is unknown',async mode=>{
+  const header:MigrationSpec={...spec,cut:{...spec.cut,mode}},s=scenario(header);s.stop();
+  const parent=s.begin('prepare'),action=s.child(parent,hub,'db:settle');s.log.journal.pop();s.log.revision--;
+  const dir=await mkdtemp(join(tmpdir(),'unknown-writer-'));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  await seed(dir,s.log);const journal=migrationJournal(dir,header,ports),revoked:string[]=[];
+  let settled=0;
+  const driver=driverJournal(journal,{...effects,async revoke(){revoked.push('cohort');},
+    async settle(){settled++;return {kind:'result',action,outcome:'unknown',pin:null,observation:null};}});
+  const fleet=await driver.fleet.openRun(dir);
+  const sites=new Map([[hub,{ctx:{local:{readReceipt:async()=>null}},route:null}]]) as unknown as Parameters<NonNullable<typeof driver.recoverTrial>>[1];
+  await expect(mode==='trial'?driver.recoverTrial!(fleet,sites):driver.recoverApply!(fleet,sites)).rejects.toThrow();
+  expect(settled).toBe(1);expect(revoked).toEqual(['cohort']);expect((await journal.read()).events.some(event=>event.kind==='revoke-permits')).toBe(true);
+});
+
 test('an unsettled child blocks plan-free recovery and apply never enters trial recovery',()=>{
   const s=scenario();s.stop();const parent=s.begin('prepare');
   const action=s.child(parent,hub,'db:settle');

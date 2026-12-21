@@ -1,14 +1,26 @@
+import {helperPins} from './deploy-helper-fixture';
 import {inertNotice} from '../deploy-legacy-shim';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { SessionId, TerminalAddress } from '@spider/herdr/contracts';
-import { afterEach, expect, it, vi } from 'vitest';
-import { deployFakes } from './deploy-fakes';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
+import * as admission from '../deploy-admission';
+import { journalStep } from '../deploy-action';
+import { withMigrationRecord } from '../deploy-ledger-grant';
+import { deployFakes, fixtureBuild } from './deploy-fakes';
+import { trialJournal } from './deploy-ledger-journal-fixture';
+import { replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
+import { workerPins } from '../fleet-record';
+import * as applyStop from '../deploy-ledger-pause';
 import { drainRoster } from '../deploy-drain';
-import { canonicalJson, type Artifact, type Request, type Session } from '../deploy-wire';
+import { actionId, artifactPath, canonicalJson, encodeReceipt, encodeRequest, type Artifact, type Provider, type Request, type Session, type Site } from '../deploy-wire';
+import { stoppedCensus } from '../deploy-recovery-census';
 import { journalFenceProviders, refreshStopPermit, migrationPause, checkStopSet, identifyPiChild, configuredMcpChild, type FencePorts, type StopDriver, type KnownPiChild } from '../deploy-ledger-pause';
+
+vi.mock('@spider/herdr/sessions/id-lock',async original=>({...await original<typeof import('@spider/herdr/sessions/id-lock')>(),localBootId:async()=> 'boot-1'}));
+vi.mock('@spider/herdr/jobs/handoff',async original=>({...await original<typeof import('@spider/herdr/jobs/handoff')>(),processStartIdentity:()=> 'fixture'}));
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -143,6 +155,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
           journal: async () => { state.journal = true; },
           readback: async at => ({ ...at, slot: 'observe-' + digest(String(ordinal++)).slice(0,32) }),
           permit: async () => pin && { artifact: pin, from: { run, action: pauseAction, slot: 'act' } },
+          pinStopped:async row=>({session:row.home.sessionId,leaf:'leaf',bytes:12,sha256:digest(row.file)}),
           cohort: async () => checkStopSet(driver, pins()),
           drain: async (_s, roster, p) => {
             if (!p) throw Error();
@@ -516,6 +529,189 @@ it('permit refresh reads the saved permit and samples the current owners again',
   await expect(refreshStopPermit(n.ports,n.site,n.q,pin)).resolves.toEqual(pin);
   n.state.busy=true;
   await expect(refreshStopPermit(n.ports,n.site,n.q,pin)).rejects.toThrow();
+});
+
+type ApplyFactory = (state:MigrationState,site:Site,ports:FencePorts,current:()=>Promise<MigrationState>)=>{pause:Provider;stop:Provider};
+// The inert fallback makes missing apply support fail through the provider boundary.
+const applyFactory = (applyStop as unknown as {journalApplyFenceProviders?:ApplyFactory}).journalApplyFenceProviders ?? (()=>{
+  const unavailable:Provider={async act(){throw Error('apply-stop-unavailable');},async observe(){throw Error('apply-stop-unavailable');}};
+  return {pause:unavailable,stop:unavailable};
+});
+async function applyFleet() {
+  const f=fleet(2), [one,two]=f.nodes;
+  one.site.role='hub';one.clock.advance(500000);
+  const first=await one.ports.local!.authorize(one.site,one.q,one.inputs);
+  const second=await two.ports.local!.authorize(two.site,two.q,two.inputs);
+  const rows=[first.roster.sessions[0],{...second.roster.sessions[0],home:{...second.roster.sessions[0].home,machine:one.machine}}];
+  const machines=Array.from({length:8},(_,i)=>id(i+1)), hub=one.machine;
+  const workers=Object.fromEntries(machines.map(m=>[m,digest(m)])), settings=Object.fromEntries(machines.map(m=>[m,digest('settings')]));
+  const release=digest('inputs');
+  const spec:MigrationSpec={version:3,run,hub,machines,homes:rows.map(r=>r.home),schema:15,readyAt:1000,releaseSha256:release,
+    archiveSha256:release,runtime:'node',build:fixtureBuild,rosterSha256:release,drainBudgetMs:120000,scopeSha256:release,authoritySha256:release,
+    settings,...workerPins(run,workers),generations:Object.fromEntries(machines.map(m=>[m,1])),cutPin:{attempt:run,sha256:release,bytes:1},
+    cut:{id:'ledger-v15',mode:'apply',attempt:run,approval:release,scope:release,release,old:workers,helper:helperPins(machines,release),helperManifestSha256:release,policy:release,
+      window:{start:1000,end:999999999},environment:'isolated'}};
+  const policy:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>digest(canonicalJson({parent,machine,verb,inputSha256,ordinal})),
+    verify:()=>true,beforeIntent:async()=>true,confirmedRevocations:()=>machines};
+  const journal=trialJournal(spec,policy);journal.pause();
+  const replay=(count=journal.log.revision)=>replayMigration({...journal.log,revision:count,journal:journal.log.journal.slice(0,count)},spec,policy);
+  const complete=replay(), pauseEntry=complete.targets.find(t=>t.target===hub)!.history.find(e=>e.intent.step==='pause')!;
+  const inputs={...one.inputs,pauseAction:pauseEntry.intent.action}, inputHash=digest(canonicalJson(inputs));
+  const pauseIntent=journal.log.journal[pauseEntry.revision-1].event;
+  if(pauseIntent.kind!=='intent')throw Error('missing pause intent');
+  pauseIntent.inputsSha256=inputHash;
+  let current=replay(pauseEntry.revision);
+  const request=(entry:typeof pauseEntry):Request=>({version:1,role:'act',run,parent:run,target:hub,step:entry.intent.step,verb:entry.intent.step,
+    ...(entry.intent.session?{session:entry.intent.session}:{}),action:entry.intent.action,ordinal:entry.ordinal,revision:entry.revision,nonce:entry.nonce,
+    intentAt:entry.intentAt,specSha256:current.specSha256,workerSha256:workers[hub],inputsSha256:entry.inputsSha256??null,
+    input:{name:'spec.json',sha256:current.specSha256,bytes:Buffer.byteLength(canonicalJson(spec))}});
+  const pause=request(current.targets.find(t=>t.target===hub)!.history.at(-1)!);
+  const shim={...pause,action:digest('apply-shim')};
+  let savedPermit:Artifact|undefined, crash=false, realIntent=false;
+  const refreshed:string[]=[];
+  const ports:FencePorts={...one.ports,
+    readInputs:(_site,q,parse)=>parse(q.action===shim.action?{capability:inputs.proof}:inputs),
+    inhibit:async()=>({check:{ok:true,strictness:'migration'},journal:{artifact:ref('journal.json').artifact,from:{run,action:pause.action,slot:'act'}}}),
+    async snapshot(site){
+      const a=await one.ports.snapshot(site,[]),b=await two.ports.snapshot(site,[]);
+      return {...a,rows:[...a.rows,...b.rows.map(row=>({...row,home:row.home && {...row.home,machine:hub}}))],
+        busy:[...a.busy,...b.busy],details:[...a.details,...b.details],holders:[...a.holders,...b.holders],
+        auxiliaries:[...a.auxiliaries,...b.auxiliaries],absent:[...a.absent,...b.absent],brokers:[...a.brokers,...b.brokers],children:[...a.children??[],...b.children??[]],
+        unknown:a.unknown+b.unknown};
+    },
+    async cold(site,at){
+      const a=await one.ports.cold(site,at),b=await two.ports.cold(site,at);
+      return {...a,census:{...a.census,homes:[...a.census.homes,...b.census.homes.map(h=>({...h,machine:hub}))],turns:[...a.census.turns,...b.census.turns]}};
+    },
+    local:{parsePauseInputs:()=>inputs,revoke:one.ports.local!.revoke,async authorize(_site,q){
+      const a=await one.ports.local!.authorize(one.site,one.q,one.inputs),b=await two.ports.local!.authorize(two.site,two.q,two.inputs);
+      const stopped=current.targets.find(t=>t.target===hub)!.history.flatMap(e=>e.intent.step==='stop' && e.result?.kind==='success' && e.intent.session?[e.intent.session]:[]);
+      const process={...a.process,wait:async(ms:number)=>{await a.process.wait(ms);await b.process.wait(ms);},
+        tree:(pid:number)=>pid===rows[0].home.owner!.pid?a.process.tree(pid):b.process.tree(pid),
+        probe:(pid:number)=>pid===rows[0].home.owner!.pid || one.children.some(c=>c.pid===pid)?a.process.probe(pid):b.process.probe(pid),
+        released:(row:Session)=>row.home.sessionId===rows[0].home.sessionId?a.process.released(row):b.process.released(row),
+        async intent(_row:Session,work:()=>Promise<void>){
+          if(realIntent)return journalStep(one.site,q,0,digest(canonicalJson(_row)),work);
+          // This fake keeps the exclusive, never-replayed intent contract of journalStep.
+          writeFileSync(join(one.site.runDir,run,q.action,'act','stop-intent.json'),'intent',{flag:'wx',mode:0o600});
+          await work();
+        },
+        async signal(pid:number,signal:NodeJS.Signals){
+          if(signal!=='SIGTERM' && signal!=='SIGKILL')throw Error('unexpected signal');
+          await (pid===rows[0].home.owner!.pid?a.process.signal(pid,signal):b.process.signal(pid,signal));
+          if(crash)throw Error('lost reply');
+        }};
+      return {...a,stopped,children:[...one.children,...two.children],roster:{...a.roster,sessions:rows},
+        owners:new Map([...a.owners,...b.owners]),legacyRequest:shim,
+        permit:async()=>savedPermit && {artifact:savedPermit,from:{run,action:pause.action,slot:'act'}},process,drain:drainRoster,
+        async cohort(){
+          const permits=current.events.flatMap(e=>e.kind==='permit'?[e.pin]:[]);
+          await checkStopSet({run:current,sites:machines,async check(){},stopSet:{async revoke(){await one.ports.local!.revoke();},
+            async refresh(pin){refreshed.push(pin.machine);return pin;}}},permits);
+        }};
+    }},
+  };
+  const bind=()=>applyFactory(current,one.site,ports,async()=>current);
+  async function pauseSite(){
+    one.slot(pause,'act');
+    const claim=await bind().pause.act(one.site,pause);
+    savedPermit=claim.artifacts!.find(a=>a.name==='ledger-permit.json')!;
+    const pin={machine:hub,ref:{artifact:savedPermit,from:{run,action:pause.action,slot:'act'}}};
+    for(const row of journal.log.journal){const e=row.event;if((e.kind==='permit'||e.kind==='proof' && e.role==='permit') && e.pin.machine===hub)e.pin=pin;}
+    current=replay();
+  }
+  function stop(index:number){
+    const session=rows[index].home.sessionId,ordinal=current.targets.find(t=>t.target===hub)!.history.length;
+    const action=actionId(run,hub,'stop',current.specSha256,ordinal);
+    journal.add({kind:'intent',target:hub,step:'stop',session,action,inputsSha256:inputHash});current=replay();
+    const entry=current.targets.find(t=>t.target===hub)!.history.at(-1)!;
+    const q=request(entry);one.slot(q,'act');
+    return q;
+  }
+  function completeStop(q:Request,resultDigest=release){
+    journal.add({kind:'success',target:hub,step:'stop',session:q.session,action:q.action,digest:resultDigest});current=replay();
+  }
+  function prepareRealIntent(q:Request){
+    const write=(file:string,data:Buffer)=>{mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,data,{mode:0o600});};
+    for(const ref of [inputs.roster,inputs.external,inputs.writers,inputs.proof,inputs.stage])
+      write(artifactPath(one.site,run,ref.from.action,ref.from.slot,ref.artifact.name),Buffer.from(ref.artifact.name));
+    write(artifactPath(one.site,run,q.action,'inputs','inputs.json'),Buffer.from(canonicalJson(inputs)));
+    write(artifactPath(one.site,run,q.action,'in','spec.json'),Buffer.from(canonicalJson(spec)));
+    write(artifactPath(one.site,run,q.action,'act','request.json'),encodeRequest(q));
+    const owner={pid:process.pid,birth:'fixture'}, a={state:'valid',mode:'closed',run,generation:1};
+    write(artifactPath(one.site,run,q.action,'act','started.json'),Buffer.from(canonicalJson(owner)));
+    write(artifactPath(one.site,run,q.action,'act','prepared.json'),Buffer.from(canonicalJson({request:q,owner,boot:'boot-1',admission:a})));
+    const read=vi.spyOn(admission,'readAdmission').mockResolvedValue(a as Awaited<ReturnType<typeof admission.readAdmission>>);
+    onTestFinished(()=>read.mockRestore());
+    realIntent=true;
+  }
+  return {f,one,two,rows,ports,bind,pauseSite,stop,completeStop,refreshed,getCurrent:()=>current,setCurrent:(v:MigrationState)=>{current=v;},
+    setCrash:(v:boolean)=>{crash=v;},prepareRealIntent,withRecord:<T>(work:()=>T)=>withMigrationRecord(journal.log,spec,policy,work)};
+}
+
+it('apply stops one journal-bound session at a time and records the remaining writer',async()=>{
+  const x=await applyFleet();await x.pauseSite();
+  const first=x.stop(0), claim=await x.bind().stop.act(x.one.site,first);
+  expect(x.f.signals).toEqual([32]);
+  expect(claim.artifacts?.map(a=>a.name)).toContain('ledger-live.json');
+  const census=claim.artifacts?.find(a=>/^census-[0-9a-f]{16}\.json$/.test(a.name));
+  expect(census,'stopped session census').toBeDefined();
+  const data=readFileSync(artifactPath(x.one.site,run,first.action,'act',census!.name));
+  expect(digest(data.toString())).toBe(census!.sha256);
+  expect(JSON.parse(data.toString())).toMatchObject({strictness:'migration',unknown:0,homes:[{...x.rows[0].home,owner:null}],
+    final:[{session:x.rows[0].home.sessionId}],busy:[]});
+  expect(x.two.state.alive).toBe(true);
+  expect(new Set(x.refreshed).size).toBe(8);
+  const receipt={version:1 as const,run,action:first.action,role:'act' as const,nonce:first.nonce,machine:x.one.machine,boot:x.rows[0].boot,
+    workerSha256:first.workerSha256,outcome:'success' as const,effectSha256:claim.sha256,artifacts:[{name:claim.name,bytes:claim.bytes,sha256:claim.sha256},...claim.artifacts!]};
+  writeFileSync(artifactPath(x.one.site,run,first.action,'act','receipt.json'),encodeReceipt(receipt),{mode:0o600,flag:'wx'});
+  x.completeStop(first,claim.sha256);
+  const pinned=stoppedCensus(x.getCurrent(),x.one.site,x.rows[0]);
+  expect(pinned.ref).toEqual({from:{run,action:first.action,slot:'act'},artifact:census});
+  expect(pinned.pin.session).toBe(x.rows[0].home.sessionId);
+  const file=artifactPath(x.one.site,run,first.action,'act','receipt.json'),original=readFileSync(file);
+  const replacement=`${file}.next`;
+  writeFileSync(replacement,encodeReceipt({...receipt,effectSha256:digest('different')}),{mode:0o600});renameSync(replacement,file);
+  expect(()=>stoppedCensus(x.getCurrent(),x.one.site,x.rows[0])).toThrow(x.rows[0].home.sessionId);
+  writeFileSync(replacement,original,{mode:0o600});renameSync(replacement,file);
+  const second=x.stop(1), last=await x.bind().stop.act(x.one.site,second);
+  expect(x.f.signals).toEqual([32,33]);
+  expect(x.f.signalKinds).toEqual(['SIGTERM','SIGTERM']);
+  expect(last.artifacts?.map(a=>a.name)).toContain('ledger-cold.json');
+});
+
+it('apply holds a busy session and revokes before any stop',async()=>{
+  const x=await applyFleet();x.two.state.busy=true;
+  await expect(x.pauseSite()).rejects.toThrow('busy');
+  expect(x.f.signals).toEqual([]);expect(x.f.revoked()).toBe(true);
+});
+
+it('apply holds a surviving identified descendant after signalling only Pi',async()=>{
+  const x=await applyFleet();
+  x.one.children.push({session:x.rows[0].home.sessionId,pid:107,birth:'birth',kind:'broker',argv0:'/usr/bin/node',argvPrefix:['/opt/spider/dist/intercom/broker.mjs']});
+  x.one.state.childLive=true;x.one.state.childOutlives=true;
+  await x.pauseSite();const q=x.stop(0);
+  await expect(x.bind().stop.act(x.one.site,q)).rejects.toThrow();
+  expect(x.f.signals).toEqual([32]);expect(x.f.signalKinds).toEqual(['SIGTERM']);expect(x.f.revoked()).toBe(true);
+});
+
+it('apply never repeats the signal when a stop crashes after its journaled intent',async()=>{
+  const x=await applyFleet();await x.pauseSite();const q=x.stop(0);x.prepareRealIntent(q);x.setCrash(true);
+  await expect(x.withRecord(()=>x.bind().stop.act(x.one.site,q))).rejects.toThrow('lost reply');
+  expect(readFileSync(artifactPath(x.one.site,run,q.action,'act','step-0.json'),'utf8')).toContain('expectedSha256');
+  // SIGTERM may have been delivered while Pi remains alive.
+  x.one.state.alive=true;x.setCrash(false);
+  await expect(x.withRecord(()=>x.bind().stop.act(x.one.site,q))).rejects.toThrow();
+  expect(x.f.signals).toEqual([32]);
+});
+
+it('apply refuses a different session, action or unverified journal before signalling',async()=>{
+  const x=await applyFleet();await x.pauseSite();const q=x.stop(0),saved=x.getCurrent();
+  await expect(x.bind().stop.act(x.one.site,{...q,session:x.rows[1].home.sessionId})).rejects.toThrow();
+  await expect(x.bind().stop.act(x.one.site,{...q,action:digest('different')})).rejects.toThrow();
+  x.setCurrent(structuredClone(saved));
+  expect(()=>x.bind()).toThrow();
+  expect(x.f.signals).toEqual([]);
 });
 
 it('the action claim and fresh stop readback agree without reusing the cold observation',async()=>{

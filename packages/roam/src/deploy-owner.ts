@@ -550,7 +550,7 @@ export async function blockTrial(root:string,approval:Approval,error:unknown):Pr
   if(await blockedTrial(root,run,approval)!==error.message) throw error;
 }
 
-type Terminal = "blocked"|"trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
+type Terminal = "blocked"|"apply-restored"|"trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
 async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   if(await blockedTrial(root,a.run,a.input.approval)) return "blocked";
   const fleet = join(runPath(root,a.run),"fleet.json");
@@ -561,7 +561,7 @@ async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
       spec.releaseSha256 !== release.releaseSha256 || spec.schema !== release.schema || spec.build.join("\n") !== release.build ||
       spec.machines.length !== machines.size || spec.machines.some(machine => !machines.has(machine))) throw Error("active-invalid");
   if (spec.version===3 && (spec.cut.approval!==hash(canonicalJson(approval)) || spec.cut.attempt!==a.run)) throw Error('active-invalid');
-  return state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
+  return state.outcome === 'apply-restored' || state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
 }
 export async function planCommand(root:string,run:string):Promise<string> {
   if (!uuid(run)) throw Error('operator-unverified');

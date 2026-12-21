@@ -1,5 +1,5 @@
 import {managerTransition} from './deploy-manager-transition';
-import {readTrialRoster} from './deploy-ledger-site-evidence';
+import {readMigrationRoster} from './deploy-ledger-site-evidence';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {createDeployManagerPorts,createManagerJobs,type ManagerCommandPorts} from './maintenance-jobs';
 import {managers} from './deploy-inhibit-managers';
@@ -40,7 +40,7 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
     if(job.active && original && !authorized && (job.pid!==original.pid || job.birth!==original.birth)){
       const a=await readAdmission(site.root);
       requireSite(a.state==='valid' && a.run===run && a.generation===generation && a.mode==='normal','manager-admission');
-      const {pause,inputs}=readTrialRoster(record.state,target);
+      const {pause,inputs}=readMigrationRoster(record.state,target);
       managerTransition(target,inputs.external,{run,action:pause.action,slot:'act'},generation).verifyRestored(job.pid,job.birth);
       authorized=true;
     }

@@ -208,6 +208,19 @@ test("a snapshot with unavailable enrollment facts never publishes success",asyn
   expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"unknown",artifacts:[]});
 });
 
+async function identityProbeHolds(ctx:TestContext,kind:"boot"|"birth") {
+  const f=fixture(ctx,true);
+  if (kind==="boot") vi.mocked(locks.localBootId).mockRejectedValueOnce(Error("boot-id-unavailable"));
+  else vi.mocked(snapshot.snapshotBirth).mockImplementationOnce(()=>{throw Error("owner-unavailable");});
+  await expect(f.start()).rejects.toThrow();
+  expect(f.code()).toBe(12);
+  const q=f.launch.mock.calls[0][1],slot=`observe-${q.nonce.replaceAll("-","")}`;
+  expect(existsSync(join(f.dir,q.action,slot,"snapshot.json"))).toBe(false);
+  expect(existsSync(join(f.dir,q.action,slot,"receipt.json"))).toBe(false);
+}
+test("snapshot holds when the boot probe fails",ctx=>identityProbeHolds(ctx,"boot"));
+test("snapshot holds when the birth probe fails",ctx=>identityProbeHolds(ctx,"birth"));
+
 test("a changed consumption marker closes the gate even after the owner has opened",async ctx=>{
   const f=fixture(ctx);
   f.save(`../../approval-attempts/${run}.json`,{version:1,attempt:run,archiveSha256:worker});

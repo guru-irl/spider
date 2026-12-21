@@ -96,8 +96,10 @@ export function snapshotBirth(pid:number):string {
     const stat=readFileSync(`/proc/${pid}/stat`,"utf8"),fields=stat.slice(stat.lastIndexOf(")")+2).split(" ");
     if (fields[0]!=="Z" && /^[0-9]+$/.test(fields[19])) return `linux:${fields[19]}`;
   } else if (process.platform==="darwin") {
-    const start=execFileSync("/bin/ps",["-p",String(pid),"-o","lstart="],{encoding:"utf8",env:{LC_ALL:"C",TZ:"UTC"},maxBuffer:4096}).trim();
-    if (start) return `posix:${start}`;
+    try {
+      const start=execFileSync("/bin/ps",["-p",String(pid),"-o","lstart="],{encoding:"utf8",env:{LC_ALL:"C",TZ:"UTC"},maxBuffer:4096,timeout:15_000,killSignal:"SIGKILL"}).trim();
+      if (start) return `posix:${start}`;
+    } catch {const error=new Error("owner-unavailable");error.name="SnapshotBirthError";throw error;}
   }
   throw Error("owner-unavailable");
 }

@@ -307,6 +307,9 @@ test("resume follows the last entry's branch rather than a sibling or assistant 
   writeFileSync(file, rows.map(row => JSON.stringify(row)).join("\n")+"\n",{mode:0o600});
   chmodSync(file,0o644);
   expect(readSelection(file)).toEqual({provider:"fixture",model:"router",thinking:"high"});
+  chmodSync(dir,0o775);
+  expect(()=>readSelection(file)).toThrow('invalid-session');
+  chmodSync(dir,0o755);
   chmodSync(file,0o666);
   expect(()=>readSelection(file)).toThrow('invalid-session');
 });

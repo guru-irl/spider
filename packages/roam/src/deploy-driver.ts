@@ -29,7 +29,7 @@ export type Driver = MigrationDriver & {
   inputs(target: MachineId, verb: DbVerb | "pin:backup-a" | "pin:backup-b", doc: unknown): Promise<Ref>;
   cold(target: MachineId): Promise<{ census: CensusResult; restarters: RestarterCheck }>;
   hubAct(verb: "pin:backup-a" | "pin:backup-b", input: Ref): Promise<Ref>;
-  observe(target: MachineId, ref: Ref): Promise<Ref>;
+  observe(target: MachineId, ref: Ref, delivery?:import('./deploy-ledger-delivery').DeliveryProof): Promise<Ref>;
 };
 export type Cold = (site: Site, at: Ref["from"]) => ReturnType<Driver["cold"]>;
 export type Migration = MigrationPlugin<Driver> & {
@@ -263,10 +263,10 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
       authorized(verb === "pin:backup-a" || verb === "pin:backup-b");
       return effect(hub, verb, input);
     },
-    async observe(target, ref) {
+    async observe(target, ref, delivery) {
       await check();
       const source = locate(target, ref), nonce = randomUUID();
-      const pin = await journal.observe(parent, source, nonce, site(target));
+      const pin = await journal.observe(parent, source, nonce, site(target), delivery);
       return output(pin, target, `observe-${nonce.replaceAll("-", "")}`, source.ref.from.action);
     },
     async read(target, ref) {

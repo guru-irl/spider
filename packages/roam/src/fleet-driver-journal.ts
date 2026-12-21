@@ -55,7 +55,7 @@ export type DriverEffects = {
   copy(source:Pin,to:MachineId,parent:Digest):Promise<Pin>;
   inputs(parent:Digest,target:MachineId,verb:ChildVerb,bytes:Buffer):Promise<Pin>;
   cold(parent:Digest,site:Site,nonce:string):Promise<{cold:Cold;proof:Proof}>;
-  observe(parent:Digest,source:Pin,nonce:string,site:Site):Promise<Pin>;
+  observe(parent:Digest,source:Pin,nonce:string,site:Site,delivery?:import('./deploy-ledger-delivery').DeliveryProof):Promise<Pin>;
   dispatch(child:Saved,site:Site):Promise<void>;
   settle(child:Saved,route:DeployRoute|null,ctx:SettleContext):Promise<Result>;
 };
@@ -244,9 +244,9 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
       await record.append(state.revision,{kind:"transfer",parent,source,pin});
       return pin;
     },
-    async observe(parent,source,nonce,site) {
+    async observe(parent,source,nonce,site,delivery) {
       const state = await record.read();
-      const pin = await effects.observe(parent,source,nonce,site);
+      const pin = await effects.observe(parent,source,nonce,site,delivery);
       check(pin.ref.from.slot===slot(nonce));
       await record.append(state.revision,{kind:"observation",parent,source,pin});
       return pin;

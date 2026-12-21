@@ -65,6 +65,8 @@ export function requireDeliveryInputs(state:MigrationState,site:Site,parent:stri
     /^observe-[a-f0-9]{32}$/.test(p.ref.from.slot) && p.ref.artifact.name==='delivery.json');
   if(sources.length!==1)throw Error('trial-delivery-origin');
   const source=sources[0];
+  const sync=state.children.find(c=>c.parent===parent && c.target===state.spec.hub && c.verb==='db:sync' && c.action===source.ref.from.action);
+  if(sync?.result?.outcome!=='success')throw Error('trial-delivery-origin');
   const local=site.machine===state.spec.hub?source:state.transfers.find(t=>t.kind==='transfer' && t.parent===parent &&
     t.pin.machine===site.machine && same(t.source,source))?.pin;
   if(!local || !same(local.ref,delivery))throw Error('trial-delivery-origin');

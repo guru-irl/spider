@@ -78,8 +78,30 @@ export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,
       requireHub(state.roots.some(r=>r.intent.action===parent && (r.intent.step==='prepare' || spec.cut.mode==='apply' && r.intent.step==='convert') && !r.result),'cold-parent');
       return cold(state,site.ctx.site.machine,nonce);
     },
-    async observe(parent,source,nonce) {
+    async observe(parent,source,nonce,_site,delivery) {
       const state=await head(),child=state.children.find(c=>c.parent===parent && c.action===source.ref.from.action);
+      if(delivery){
+        const proof=structuredClone(delivery),{context,sync,windows,samples}=proof;
+        requireHub(state.roots.some(r=>r.intent.step==='prepare' && r.intent.action===parent && !r.result) &&
+          child?.step==='prepare' && child.verb==='db:sync' && child.target===spec.hub && child.result?.outcome==='success' &&
+          same(source,child.result.pin) && same(sync,source) && same(child.input,{machine:spec.hub,ref:context.backupA}) &&
+          context.hub===spec.hub && context.scope===spec.cut.scope && !state.producers.some(p=>p.ref.artifact.name==='delivery.json') &&
+          (await fresh(sync)).equals(encode(windows)),'delivery-sync');
+        requireHub(samples.length===2 && context.sites.length===spec.machines.length,'delivery-sites');
+        for(const [sample,group] of samples.entries()){
+          requireHub(group.length===spec.machines.length,'delivery-samples');
+          for(const machine of spec.machines){
+            const pin=group.find(p=>p.machine===machine),site=context.sites.find(s=>s.machine===machine);
+            const stream=state.children.find(c=>c.parent===parent && c.target===machine && c.step==='prepare' &&
+              c.verb==='db:streams' && c.sample===sample);
+            requireHub(pin && site && stream?.result?.outcome==='success' && stream.action===pin.ref.from.action &&
+              same(stream.result.pin,pin) && same(stream.input,site.inventory),'delivery-origin');
+            await fresh(pin);
+          }
+        }
+        requireHub(same(proof,delivery),'delivery-drift');
+        return publish(hub,spec,spec.hub,child.action,nonce,'delivery.json',proof);
+      }
       requireHub(source.machine===spec.hub && child?.result?.outcome==='success' && same(source,child.result.pin) &&
         (child.verb==='pin:backup-a'||child.verb==='pin:backup-b'),'backup-publication');
       const generation=child.verb==='pin:backup-a'?'A':'B',verb=generation==='A'?'db:backup-a':'db:backup-b';

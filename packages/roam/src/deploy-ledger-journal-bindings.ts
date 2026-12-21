@@ -34,7 +34,17 @@ export function bindJournalPreparation(d:Driver,ports:JournalPreparationPorts):P
     },
     async input(target,verb,sample,refs,scope) {
       const seal=canonicalJson({refs,scope:scope??null});
-      const document=await inputDocument(d,target,verb,sample,refs,scope);
+      let document:unknown;
+      if(verb==='db:inventory' && sample===1 || verb==='db:backup-b'){
+        const source=refs.at(-1);
+        if(!source || source.machine!==hub || source.ref.artifact.name!=='delivery.json' ||
+          !/^observe-[a-f0-9]{32}$/.test(source.ref.from.slot) || refs.length!==(verb==='db:inventory'?1:3) ||
+          refs.slice(0,-1).some(p=>p.machine!==target))throw Error('trial-delivery-origin');
+        // journal.copy reuses the first transfer for backup B and on resume.
+        const delivery=target===hub?source.ref:await d.transfer(hub,target,source.ref);
+        document=verb==='db:inventory'?{version:1,verb,pass:'after',delivery}:
+          {version:1,verb,inventory:refs[0].ref,previous:refs[1].ref,delivery};
+      }else document=await inputDocument(d,target,verb,sample,refs,scope);
       if (canonicalJson({refs,scope:scope??null})!==seal) throw Error('evidence-conflict');
       return d.inputs(target,verb,document);
     },
@@ -159,7 +169,7 @@ export type JournalTrialPorts = {
   legacy: Pick<Migration,'preflight'|'fence'|'restoreShim'>;
   providers: ReadonlyMap<DbVerb,Provider>;
   preparation: Omit<JournalPreparationPorts,'delivery'>;
-  delivery: DeliveryPorts;
+  delivery: Omit<DeliveryPorts,'publish'>;
 };
 
 /** A28 owns the root and restoration; this plugin only executes the first plan. */
@@ -188,7 +198,9 @@ export function preparationPlugin(ports:JournalTrialPorts,mode:'apply'|'trial'):
             await d.inputs(target,verb,document);
             return driver.effect(target,verb,input,sample);
           }};
-          const ref=await withDeliveryPorts(ports.delivery,()=>finalSync(deliveryDriver,backups[0].publication.ref));
+          const ref=await withDeliveryPorts({...ports.delivery,
+            publish:(_,proof)=>d.observe(d.run.spec.hub,proof.sync.ref,proof),
+          },()=>finalSync(deliveryDriver,backups[0].publication.ref));
           return {machine:d.run.spec.hub,ref};
         }});
       return prepareLedger(d,bindings);

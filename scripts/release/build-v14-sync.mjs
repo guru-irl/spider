@@ -118,7 +118,10 @@ function verifyTree(source, tracked) {
     const file = join(dir, "package.json");
     if (existsSync(file) && !tracked.has(relative(source, file))) throw new Error("untracked-v14-manifest");
   }
-  for (const [name, pin] of tracked) readPinnedFile(source, name, pin);
+  const files = [];
+  for (const [name, pin] of tracked) files.push([name, pin.mode, hash(readPinnedFile(source, name, pin))]);
+  files.sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return hash(Buffer.from(JSON.stringify(files)));
 }
 function snapshotSource(source, tracked, parent) {
   const root = mkdtempSync(join(parent, ".v14-source-"));
@@ -276,8 +279,17 @@ export function checkV14Handler(...args){verify();return entry.checkV14Handler(.
 export function classifyV14Changes(...args){verify();return entry.classifyV14Changes(...args);}\n`;
 }
 
+/** Build an inert platform-neutral core. A separately qualified loader must supply runtime pins. */
+export async function buildV14Core(source, out, revision) {
+  return buildV14(source, out, revision, true);
+}
+
 /** Build from a local clean source tree. Runtime dependencies need a separate archive qualification. */
 export async function buildV14Sync(source, out, revision) {
+  return buildV14(source, out, revision, false);
+}
+
+async function buildV14(source, out, revision, neutral) {
   if (typeof revision !== "string" || !/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid-revision");
   if (typeof source !== "string" || !isAbsolute(source) || resolve(source) !== source || realpathSync(source) !== source)
     throw new Error("source-revision-mismatch");
@@ -286,14 +298,14 @@ export async function buildV14Sync(source, out, revision) {
   if (top !== source || head !== revision || !/^[a-f0-9]{40}$/.test(tree) || extra.length) throw new Error("source-revision-mismatch");
   const tracked = pinnedTree(source, tree);
   verifyIndex(source, tracked);
-  verifyTree(source, tracked);
+  const treeSha256 = verifyTree(source, tracked);
   if (typeof out !== "string" || !isAbsolute(out) || resolve(out) !== out || realpathSync(dirname(out)) !== dirname(out))
     throw new Error("unsafe-build-output");
   const directory = lstatSync(dirname(out));
   if (!directory.isDirectory() || (directory.mode & 0o077) !== 0 ||
       typeof process.getuid === "function" && directory.uid !== process.getuid() || existsSync(out) || existsSync(`${out}.pins.json`))
     throw new Error("unsafe-build-output");
-  const fleet = fleetPins(out, revision);
+  const fleet = neutral ? null : fleetPins(out, revision);
   const snapshot = snapshotSource(source, tracked, dirname(out));
   try {
     const inputs = new Map(), externalModules = new Set();
@@ -304,11 +316,12 @@ export async function buildV14Sync(source, out, revision) {
     const enrollment = join(snapshot, "packages/roam/src/provision-input.ts");
     const builtins = new Set(builtinModules.flatMap(name => [name, `node:${name}`]));
     const native = new Set(["better-sqlite3", "sqlite-vec"]);
-    const nodePath = realpathSync(process.execPath);
-    const node = { path: nodePath, sha256: hash(readFileSync(nodePath)), version: process.versions.node,
+    const nodePath = neutral ? null : realpathSync(process.execPath);
+    const node = neutral ? null : { path: nodePath, sha256: hash(readFileSync(nodePath)), version: process.versions.node,
       abi: process.versions.modules, platform: process.platform, arch: process.arch };
     const result = await build({ configFile: false, root: snapshot, logLevel: "silent", define: {
-      __V14_NODE_PIN__: JSON.stringify(node), __V14_FLEET_PINS__: JSON.stringify(fleet.installedBuilds) },
+      __V14_NODE_PIN__: neutral ? "__v14Context.node" : JSON.stringify(node),
+      __V14_FLEET_PINS__: neutral ? "__v14Context.installedBuilds" : JSON.stringify(fleet.installedBuilds) },
       plugins: [{ name: "pinned-v14-source", enforce: "pre", async resolveId(id, importer) {
         if (id === "@v14/runtime") return runtime;
         if (id === "@v14/schema") return schema;
@@ -361,7 +374,7 @@ export async function buildV14Sync(source, out, revision) {
         }
       }, generateBundle() {
         for (const id of this.getModuleIds()) if (this.getModuleInfo(id)?.isExternal) externalModules.add(id);
-      } }], ssr: { target: "node", noExternal: true }, build: { ssr: ownEntry, target: "node22", write: false, minify: false,
+      } }], ssr: { target: "node", noExternal: true }, build: { ssr: ownEntry, target: "node22", write: false, minify: neutral,
         rollupOptions: { external: id => builtins.has(id) || native.has(id), output: { format: "es", codeSplitting: false } } } });
     const builds = Array.isArray(result) ? result : [result];
     const chunks = builds.flatMap(item => item.output).filter(item => item.type === "chunk");
@@ -377,12 +390,20 @@ export async function buildV14Sync(source, out, revision) {
     if (inputs.has("packages/db-core/src/db.ts") || inputs.has("packages/db-core/src/sqlite-native.ts")) {
       externals.add("better-sqlite3"); externals.add("sqlite-vec");
     }
-    const packages = packageClosure(source, [...externals]);
+    const packages = neutral ? null : packageClosure(source, [...externals]);
     qualifyGitConfig(source);
     if (git(source, "rev-parse", "HEAD") !== revision) throw new Error("v14-source-changed");
     verifyIndex(source, tracked);
-    verifyTree(source, tracked);
+    if (verifyTree(source, tracked) !== treeSha256) throw new Error("v14-source-changed");
     for (const [file, digest] of inputs) if (hash(readFileSync(join(source, file))) !== digest) throw new Error("v14-source-changed");
+    if (neutral) {
+      // A string export is inert: it cannot load native code until a loader qualifies it.
+      const bytes = Buffer.from(`export const v14NeutralCore = ${JSON.stringify(chunks[0].code)};\n`);
+      exclusive(out, bytes);
+      const dir = openSync(dirname(out), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      try { fsyncSync(dir); } finally { closeSync(dir); }
+      return { sha256: hash(bytes), size: bytes.length, treeSha256 };
+    }
     const closure = `${out}.closure`;
     mkdirSync(closure, { mode: 0o700 });
     const core = Buffer.from(chunks[0].code);

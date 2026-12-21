@@ -4,9 +4,10 @@ import nodeFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 // @ts-expect-error The release script is an untyped JavaScript module.
-import { buildV14Sync } from "../../../../scripts/release/build-v14-sync.mjs";
+import { buildV14Core, buildV14Sync } from "../../../../scripts/release/build-v14-sync.mjs";
 
 function git(source: string, ...args: string[]) {
   return execFileSync("git", ["-C", source, ...args], { encoding: "utf8", env: {
@@ -64,6 +65,34 @@ function fixture(kind: "normal" | "raw" | "workspace" | "dynamic" | "external" =
     installedBuilds: [{ machine: "00000000-0000-4000-8000-000000000001", core: "fixture", tree: "a".repeat(64), handler: "b".repeat(64), node }] }), { mode: 0o600 });
   return { dir, source, out, revision, config: join(source, ".git/config") };
 }
+
+it("produces a reproducible neutral core without embedding this machine's Node pin", async () => {
+  const { dir, source, revision } = fixture("dynamic");
+  const first = join(dir, "neutral-a.mjs"), second = join(dir, "neutral-b.mjs");
+  rmSync(join(dir, "v14-fleet-pins.json"));
+  const a = await buildV14Core(source, first, revision);
+  const b = await buildV14Core(source, second, revision);
+  expect(a).toEqual(b);
+  expect(a.sha256).toMatch(/^[a-f0-9]{64}$/);
+  expect(a.treeSha256).toMatch(/^[a-f0-9]{64}$/);
+  const bytes = readFileSync(first);
+  expect(bytes).toEqual(readFileSync(second));
+  expect(a.size).toBe(bytes.length);
+  expect(createHash("sha256").update(bytes).digest("hex")).toBe(a.sha256);
+  expect(bytes.toString()).not.toContain(process.execPath);
+  expect(bytes.toString()).not.toContain(createHash("sha256").update(readFileSync(process.execPath)).digest("hex"));
+  expect(existsSync(`${first}.closure`)).toBe(false);
+  const inert = await import(pathToFileURL(first).href);
+  expect(typeof inert.v14NeutralCore).toBe("string");
+});
+
+it("rejects a changed source tree when producing a neutral core", async () => {
+  const { dir, source, revision } = fixture();
+  appendFileSync(join(source, "packages/db-core/src/index.ts"), "// changed\n");
+  const out = join(dir, "neutral.mjs");
+  await expect(buildV14Core(source, out, revision)).rejects.toThrow("source-tree-mismatch");
+  expect(existsSync(out)).toBe(false);
+});
 
 it("accepts a clean pinned synthetic checkout", async () => {
   const { dir, source, out, revision } = fixture();

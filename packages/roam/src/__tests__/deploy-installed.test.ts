@@ -1,3 +1,4 @@
+import {verifiedBox} from '../deploy-publication-peers';
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -174,4 +175,28 @@ test("correct pointer with an old native module holds before any restart", async
   if (result === "continue") f.restart();
   expect(result).toBe("hold");
   expect(f.restarts).toBe(0);
+});
+
+test('hub publication derives a route only from the successful box verification claim and its pinned inputs',()=>{
+  const {site,q,input}=fixture(),{run,target,action,workerSha256,specSha256}=q;
+  const hub={...site,role:'hub' as const,machine:'00000000-0000-4000-8000-000000000009'};
+  const installedRoot=join(site.root,'spider-releases',input.archiveSha256,'node_modules/@guru-irl/spider');
+  const cli=join(installedRoot,'dist/roam/cli.mjs');
+  const data=canonicalJson({...input,installedRoot,cli:{path:cli}});
+  const launchSha256=hash(canonicalJson({launcher:input.launcher.sha256,service:input.service.sha256,node:input.node.sha256,cli}));
+  const claim=canonicalJson({run,step:'verify',revision:q.revision,specSha256,filesSha256:workerSha256,launchSha256,
+    settingsSha256:input.settings.sha256,generation:input.generation,releaseSha256:input.releaseSha256,shimSha256:input.shim.sha256,
+    pointerSha256:input.pointer.sha256,native:{ok:true,launchSha256}})+'\n';
+  const document=join(site.runDir,run,`${action}.inputs`),file=join(site.runDir,run,'evidence',action,'act','claim.json');
+  mkdirSync(dirname(file),{recursive:true,mode:0o700});replace(file,claim);replace(document,data);
+  const row={revision:q.revision,intent:{step:'verify',target,action},inputsSha256:hash(data),result:{kind:'success',digest:hash(claim)}};
+  const spec={run,hub:hub.machine,archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,cut:{mode:'apply'},
+    workers:{[target]:workerSha256},generations:{[target]:input.generation},settings:{[target]:input.settings.sha256}};
+  const state={spec,specSha256,targets:[{target,history:[row]}]} as unknown as import('../fleet-migration').MigrationState;
+  const peer={machineId:target,alias:'remote',core:'pinned',node:input.node.path,pi:'/bin/pi',globalRoot:site.root,cli:'/old'};
+  const check=()=>verifiedBox(hub,state,target,{peer,route:peer});
+  expect(check()).toEqual({after:{peer:{...peer,cli},route:{...peer,cli}},proof:{from:{run,action,slot:'act'},artifact:{name:'claim.json',bytes:Buffer.byteLength(claim),sha256:hash(claim)}}});
+  replace(document,data+' ');expect(check).toThrow('peer-unverified');replace(document,data);
+  replace(file,claim+' ');expect(check).toThrow('peer-unverified');replace(file,claim);
+  row.result.kind='failed';expect(check).toThrow('peer-unverified');
 });

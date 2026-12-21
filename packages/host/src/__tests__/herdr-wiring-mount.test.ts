@@ -186,7 +186,8 @@ it.each([
     expect(await f.presence.list()).toEqual([{ version: 1, pid: process.pid, startIdentity: processStartTime(process.pid),
       sessionId: f.h.owner!.sessionId, sessionFile: null, sessionName: null, kind: child ? 'child' : 'top-level', mode,
       extensionArguments: [], hcAddress: f.owner?.terminal.address ?? null,
-      ...(child ? {} : { build: LOADED_BUILD, capabilities: { roamSchema: SCHEMA_VERSION } }),
+      ...(child ? {} : { build: LOADED_BUILD, capabilities: { roamSchema: SCHEMA_VERSION, deploy: 1 },
+        turn: { active: false, since: expect.any(Number), seq: expect.any(Number), renewedAt: 0 } }),
     }]);
     if (child) expect(await f.calls()).toEqual([]);
   }

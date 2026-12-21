@@ -95,7 +95,7 @@ describe('session ownership', () => {
 });
 it('shutdown, signals and session switches stay resumable until a shell prompt returns', async () => {
   const entry = fileURLToPath(new URL('./fixtures/resume-shutdown-process.ts', import.meta.url));
-  await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/command-env.ts', import.meta.url)) } }, build: { ssr: entry, outDir: root, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'shutdown-process.mjs' } } } });
+  await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/index.ts', import.meta.url)) } }, build: { ssr: entry, outDir: root, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'shutdown-process.mjs' } } } });
   for (const reason of ['quit', 'SIGTERM', 'SIGHUP', 'SIGKILL', 'reload', 'new', 'resume', 'fork', 'core-loss'] as const) {
     const state = join(root, reason); await mkdir(state, { mode: 0o700 });
     await writeFile(join(state, 's1.jsonl'), JSON.stringify({ type: 'session', version: 3, id: 's1', cwd: state }) + '\n');
@@ -132,7 +132,7 @@ it('shutdown, signals and session switches stay resumable until a shell prompt r
 
 it('RPC startup preserves default SIGTERM behavior before pi installs handlers', async () => {
   const entry = fileURLToPath(new URL('./fixtures/resume-shutdown-process.ts', import.meta.url));
-  await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/command-env.ts', import.meta.url)) } }, build: { ssr: entry, outDir: root, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'shutdown-process.mjs' } } } });
+  await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/index.ts', import.meta.url)) } }, build: { ssr: entry, outDir: root, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'shutdown-process.mjs' } } } });
   await session();
   const child = spawn(process.execPath, [join(root, 'shutdown-process.mjs'), root, 'rpc', 'hold'], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
   const exited = new Promise<NodeJS.Signals | null>((resolveExit, reject) => { child.once('error', reject); child.once('exit', (_code, signal) => resolveExit(signal)); });
@@ -353,7 +353,7 @@ it('inactive registration observes a reused PID without refusing ordinary pi sta
 it.each(['absent', 'reused'] as const)('reclaims a crashed lock owner only on proof: %s', async proof => {
   const source = join(root, 'crash.ts');
   await writeFile(source, `import { withProcessLock } from ${JSON.stringify(fileURLToPath(new URL('../sessions/registry.ts', import.meta.url)))}; await withProcessLock(${JSON.stringify(root)},'crash',async()=>process.exit(77));`);
-  await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/command-env.ts', import.meta.url)) } }, build: { ssr: source, outDir: root, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'crash.mjs' } } } });
+  await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/index.ts', import.meta.url)) } }, build: { ssr: source, outDir: root, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'crash.mjs' } } } });
   const child = spawn(process.execPath, [join(root, 'crash.mjs')], { env: { ...process.env, HOME: root, TMPDIR: root, SPIDER_GLOBAL_ROOT: join(root, 'global') }, stdio: 'ignore' });
   const code = await new Promise<number | null>((resolveRun, reject) => { child.once('error', reject); child.once('close', resolveRun); }); expect(code).toBe(77);
   const directory = join(root, 'locks', hash('crash')); expect(await jsonFiles(directory)).toHaveLength(1);

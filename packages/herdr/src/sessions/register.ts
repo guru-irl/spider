@@ -47,7 +47,7 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
   let turn: PresenceMetadata['turn'];
   let context: ExtensionContext | undefined;
   let renewing = false, agentActive = false, bashPending = false;
-  const settled = (ctx: ExtensionContext) => !agentActive && ctx.isIdle() && !ctx.hasPendingMessages();
+  const settled = (ctx: ExtensionContext) => !agentActive && ctx.isIdle?.() === true && ctx.hasPendingMessages?.() === false;
   function bashRunning(ctx: ExtensionContext): boolean {
     const probe = turnGlobal[BASH_PROBE]?.get(ctx.sessionManager);
     return probe ? probe(ctx) : bashPending;
@@ -109,7 +109,7 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
     context = ctx;
     const current = ports.currentSession(ctx);
     const { selection: _selection, turn: _turn, ...metadata } = ports.metadata?.() ?? {};
-    const selection = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id, thinking: pi.getThinkingLevel() } : undefined;
+    const selection = ctx.model && typeof pi.getThinkingLevel === 'function' ? { provider: ctx.model.provider, model: ctx.model.id, thinking: pi.getThinkingLevel() } : undefined;
     const sessionId = ctx.sessionManager.getSessionId() as SessionId;
     const currentTurn = renewal?.turn ?? turn;
     const pending = activationTail.then(() => activation(ctx, started, startup, current, { ...metadata, ...(selection ? { selection } : {}), ...(currentTurn ? { turn: currentTurn } : {}) }, sessionId, presenceOnly, renewal?.canPublish));
@@ -123,7 +123,8 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
     // The disk lease survives teardown; the same process claims it in the destination runtime.
     held.clear(); await ports.presence.remove(ports.processIdentity);
   }
-  const renewalTimer = setInterval(() => {
+  let renewalTimer: ReturnType<typeof setInterval> | undefined;
+  function renew(): void {
     try {
       const ctx = context, current = turn;
       if (disposed || stopping || !ctx || !current) return;
@@ -136,21 +137,22 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
       }
       if (renewing || current.active) return;
       const pause = readPause(dirname(ports.leases.root));
-      if (!pause || 'closed' in pause || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+      if (!pause || 'closed' in pause || !settled(ctx)) return;
       const canPublish = () => {
         const now = readPause(dirname(ports.leases.root));
         return !disposed && !stopping && context === ctx && turn?.seq === current.seq && !turn.active &&
-          !!now && !('closed' in now) && now.run === pause.run && ctx.isIdle() && !ctx.hasPendingMessages();
+          !!now && !('closed' in now) && now.run === pause.run && settled(ctx);
       };
       renewing = true;
       void startActivation(ctx, false, false, true, { turn: { ...current, renewedAt: Date.now() }, canPublish })
         .catch(() => {})
         .finally(() => { renewing = false; });
     } catch { renewing = false; /* Do not publish idle if its state cannot be checked. */ }
-  }, 2000);
-  renewalTimer.unref?.();
+  }
   const unsubscribe = [
     pi.on('session_start', async (event, ctx) => {
+      renewalTimer ??= setInterval(renew, 2000);
+      renewalTimer.unref?.();
       agentActive = false;
       bashPending = event.reason === 'reload' && bashRunning(ctx);
       updateTurn(bashPending);
@@ -177,6 +179,7 @@ export function registerHerdrSessions(pi: ExtensionAPI, ports: SessionRegistrati
     pi.on('session_before_switch', async event => { if (ports.admitted?.() === false || !event.targetSessionFile) return; try { await reserve(event.targetSessionFile); } catch (error) { if (!active()) return; warn(herdrErrorNotice(error)); return { cancel: true }; } }),
     pi.on('session_shutdown', async (event, ctx) => {
       stopping = true; context = undefined;
+      clearInterval(renewalTimer); renewalTimer = undefined;
       await Promise.allSettled([...pendingActivations]);
       try { await cleanup(event.reason === 'reload' ? ctx.sessionManager?.getSessionFile?.() : event.reason === 'resume' || event.reason === 'new' ? event.targetSessionFile : undefined); }
       finally { stopping = false; }

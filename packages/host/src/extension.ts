@@ -1433,10 +1433,11 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     } : undefined;
     if (!v0Configured) registerRoamIntercom(pi as unknown as ExtensionAPI, createHostIntercomPorts(admission));
     const broker: IntercomBrokerPort = connect => withMaintenanceLock(paths.globalRoot, async () => {
-      if (!hostWorkAllowed(admission)) throw Error('maintenance-paused');
+      if (deployEnrolled(paths.globalRoot) && !hostWorkAllowed(admission)) throw Error('maintenance-paused');
       await (ports.intercomBroker ?? (start => start()))(connect);
     });
-    intercom = registerIntercomOnce(withIntercomCards(pi as unknown as ExtensionAPI, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
+    const mailbox = protectAdmissionApi(delivery.pi, admission, 'intercom');
+    intercom = registerIntercomOnce(withIntercomCards(mailbox, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
       if (remote === true) return undefined;
       const own = ownSession;
       // List rows marked [self] supply a disambiguated prefix rather than a full ID.
@@ -2162,7 +2163,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   }
 
   try {
-    herdr = mountHerdr(pi as unknown as ExtensionAPI, {
+    herdr = mountHerdr(protectAdmissionApi(delivery.pi, admission, 'herdr'), {
       ...(process.env.PI_SUBAGENT_CHILD === '1' ? { reportError: (error: unknown, notice?: string) => { process.stderr.write((notice ?? herdrErrorNotice(error)) + '\n'); } } : {}),
       packageRoot: herdrPackageRoot,
       admitted: sessionPresenceAllowed,

@@ -7,6 +7,9 @@ import { storeScope } from "@spider/db-core/roam/codec";
 import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { inspectSession } from "../session-file";
+import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import { bootIdChanged, inspectIdLock, listIdLockOwners, localBootId } from "@spider/herdr/sessions/id-lock";
+import { readSessionMetadata } from "@spider/herdr/spaces/discovery";
 import { parseLegacyPlacement, parseNativeOrigin, parsePlacementV1 } from "./journal";
 import { nativeOriginRecord } from "./local-records";
 import { refusal } from "./remote";
@@ -69,6 +72,40 @@ async function nativeTranscripts(id: SessionId): Promise<string[]> {
     }
   }
   return files;
+}
+
+/** Read running IDs from Herdr's ownership locks without registering a project. */
+export async function liveNativeSessions(root: string, sessionBytes: number): Promise<Array<{ id: string; name: string | null }>> {
+  const lockRoot = join(root, "herdr"), owners = await listIdLockOwners(lockRoot);
+  if (!owners.length) return [];
+  const boot = await localBootId();
+  if (!boot) throw new Error("Session owner boot identity unavailable");
+  const sessions: Array<{ id: string; name: string | null }> = [];
+  for (const owner of owners) {
+    const lock = await inspectIdLock(lockRoot, owner.sessionId);
+    if (!lock) continue;
+    if (processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) continue;
+    if (!lock.bootId || lock.bootId !== boot && !bootIdChanged(lock.bootId, boot)) throw new Error("Session owner boot identity unavailable");
+    if (bootIdChanged(lock.bootId, boot)) continue;
+    const files = await nativeTranscripts(owner.sessionId as SessionId).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    if (files.length > 1) throw new Error("Ambiguous native session transcript");
+    let name: string | null = null;
+    if (files.length === 1) {
+      const file = files[0], stat = await lstat(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > sessionBytes || await realpath(file) !== file) throw new Error("Invalid native session transcript");
+      const metadata = await readSessionMetadata(file);
+      if (metadata.sessionId !== owner.sessionId || await realpath(metadata.cwd) !== metadata.cwd) throw new Error("Invalid native session metadata");
+      name = metadata.name;
+    }
+    const current = await inspectIdLock(lockRoot, owner.sessionId);
+    if (!current || !isDeepStrictEqual(current, lock) || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity)
+      throw new Error("Session owner changed during discovery");
+    sessions.push({ id: owner.sessionId, name });
+  }
+  return sessions;
 }
 
 export async function hasNativeSessionTranscript(id: SessionId): Promise<boolean> {

@@ -1,3 +1,4 @@
+import { matchApprovedRoots, recheckApprovedRoots, type RootObservation } from "./deploy-site-producers";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
@@ -17,7 +18,12 @@ import type { Digest } from "./fleet-record";
 import { formerWriters, requireWriterCoverage, type FormerWriters } from "./deploy-ledger-writers";
 
 // The caller binds this to the approved, independently obtained site scope.
+export function checkDiscoveryScope(scope:DiscoveryScope):void {
+  if (!scope || !matchApprovedRoots(scope.roots,scope.rootIdentities)) throw Error('snapshot-roots');
+  recheckApprovedRoots(scope.rootIdentities);
+}
 export type DiscoveryScope = {
+  rootIdentities: readonly RootObservation[];
   roots: readonly string[];
   formerWriters: readonly {path:string;scope:"worktree"|"repo";project?:string}[];
   transcriptRoots: readonly string[];
@@ -235,6 +241,7 @@ function settlementRoots(site:Site,scope:DiscoveryScope):string[] {
 
 /** Fixed global databases are settled before reading the catalog. */
 export function globalSettlementStores(site:Site,scope:DiscoveryScope):string[] {
+  checkDiscoveryScope(scope);
   try {
     const roots=settlementRoots(site,scope), covered=(p:string)=>roots.some(root=>inside(root,p));
     const required=[join(site.root,'spider.db'),join(site.root,'roam','journal.db')];
@@ -248,6 +255,7 @@ export function globalSettlementStores(site:Site,scope:DiscoveryScope):string[] 
 
 /** Read the settled catalog immutably, then lstat candidates; absent registrations are evidence, not an error. */
 export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementStoreList {
+  checkDiscoveryScope(scope);
   try {
     const roots=settlementRoots(site,scope), globals=new Set(globalSettlementStores(site,scope));
     if (!Array.isArray(scope.formerWriters) || scope.formerWriters.length>LIMIT) fail();
@@ -320,6 +328,7 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
 }
 
 export async function discoverEnrolledSources(site:Site, scope:DiscoveryScope, proof?:RetirementInventoryProof, preSettlement?:FormerWriters):Promise<Inventory> {
+  checkDiscoveryScope(scope);
   if (!scope) return fail();
   const target = structuredClone(site), approved = structuredClone(scope), retired=proof && retiredInventoryFromProof(target,proof);
   const unchanged = () => canonicalJson(site) === canonicalJson(target) && canonicalJson(scope) === canonicalJson(approved) &&
@@ -338,6 +347,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     if (!scope || !Array.isArray(scope.roots) || !scope.roots.length || !Array.isArray(scope.formerWriters) ||
         !Array.isArray(scope.transcriptRoots) || !Array.isArray(scope.state) ||
         [scope.roots,scope.formerWriters,scope.transcriptRoots,scope.state].some(v => v.length > LIMIT)) fail();
+    checkDiscoveryScope(scope);
     const roots = [...new Set(scope.roots.map(path))].sort(order);
     for (const root of roots) directory(root);
     const top = roots.filter(root => !roots.some(other => other !== root && inside(other,root)));

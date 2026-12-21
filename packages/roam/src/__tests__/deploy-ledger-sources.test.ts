@@ -1,3 +1,4 @@
+import { observeApprovedRoots } from "../deploy-site-producers";
 import { createHash } from "node:crypto";
 import nodeFs, { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -32,7 +33,7 @@ function fixture(registerCleanup:(close:()=>void)=>void = onTestFinished) {
   const journal = openSqliteRaw(join(root,"roam","journal.db"));
   journal.exec("CREATE TABLE fixture(id INTEGER)"); journal.close();
   const site = {...deployFakes().site,root,agentDir,runDir};
-  const scope:DiscoveryScope = {roots:[base],formerWriters:[],transcriptRoots:[],state:[]};
+  const scope:DiscoveryScope = {roots:[base],rootIdentities:observeApprovedRoots([base]),formerWriters:[],transcriptRoots:[],state:[]};
   return {base,root,agentDir,catalog,site,scope};
 }
 
@@ -295,9 +296,9 @@ it("refuses a configured discovery root outside the approved walk", async () => 
   const config = join(f.root,"roam","config.json"), next = `${config}.next`;
   const value = JSON.parse(readFileSync(config,"utf8")) as Record<string,unknown>;
   writeFileSync(next,JSON.stringify({...value,discoveryRoots:[extra]}),{mode:0o600}); renameSync(next,config);
-  const scope:DiscoveryScope = {...f.scope,roots:[f.root,f.agentDir]};
+  const scope:DiscoveryScope = {...f.scope,roots:[f.root,f.agentDir],rootIdentities:observeApprovedRoots([f.root,f.agentDir])};
   await expect(discoverSources(f.site,scope)).rejects.toThrow("inventory-incomplete");
-  expect((await discoverSources(f.site,{...scope,roots:[...scope.roots,extra]})).stores).toEqual([f.catalog]);
+  expect((await discoverSources(f.site,{...scope,roots:[...scope.roots,extra],rootIdentities:observeApprovedRoots([...scope.roots,extra])})).stores).toEqual([f.catalog]);
 });
 
 it("does not accept an invalid linked repository as an observed source", async () => {
@@ -375,4 +376,14 @@ it("writes and reads a digest-bound private inventory artifact", async () => {
   await expect(inventoryEvidence(f.site,inventory,{run,action,slot})).rejects.toThrow("inventory-incomplete");
   await expect(inventoryEvidence(f.site,{...inventory,replyBytes:1},{run,action,slot})).rejects.toThrow("inventory-incomplete");
   await expect(discoverSources(f.site)).rejects.toThrow("inventory-incomplete");
+});
+
+it('rejects a replaced approved directory before listing, settlement or inventory',async()=>{
+  const f=fixture(),root=join(f.base,'extra');mkdirSync(root);
+  const roots=[f.base,root],scope={...f.scope,roots,rootIdentities:observeApprovedRoots(roots)};
+  expect(globalSettlementStores(f.site,scope)).toContain(f.catalog);
+  renameSync(root,join(f.base,'prior'));mkdirSync(root);
+  expect(()=>globalSettlementStores(f.site,scope)).toThrow('snapshot-roots');
+  expect(()=>listSettlementStores(f.site,scope)).toThrow('snapshot-roots');
+  await expect(discoverSources(f.site,scope)).rejects.toThrow();
 });

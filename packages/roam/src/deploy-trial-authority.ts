@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import type {RetainedSite} from './deploy-site-record';
 import type {SnapshotRef} from './deploy-snapshot-map';
 import {formerWritersIndependent,requireWriterCoverage,type FormerWriters} from './deploy-ledger-writers';
-import {globalSettlementStores,type Inventory} from './deploy-ledger-sources';
+import {checkDiscoveryScope,globalSettlementStores,type Inventory} from './deploy-ledger-sources';
 import {readJournaledSettlementList} from './deploy-ledger-prepare';
 import {verifyRetirementInputs,type RetirementInput} from './deploy-retirement-inputs';
 import {pendingChild} from './deploy-ledger-grant';
@@ -18,7 +18,7 @@ export async function preStopScope(record:RetainedSite):Promise<PreStopScope>{
   const {site,sessions,approved,discovery}=record;
   const snapshot=approved.snapshots?.[site.machine],rosterSha256=sessionDigest(sessions);
   if(!snapshot || snapshot.from.run!==approved.run || rosterSha256!==record.snapshot.rosterSha256) throw Error('trial-snapshot-unbound');
-  const reobserve=()=>formerWritersIndependent(site,discovery.roots);
+  const reobserve=()=>{checkDiscoveryScope(discovery);return formerWritersIndependent(site,discovery.roots);};
   const former=await reobserve();
   await record.current();
   if(former.machine!==site.machine) throw Error('trial-former-writers-unbound');
@@ -41,6 +41,7 @@ export function preparationGrant(record:RetainedSite,state:MigrationState,q:Requ
   const {site,discovery,ports}=record;
   if(q.run!==record.run || q.target!==site.machine || q.specSha256!==state.specSha256 || state.specSha256!==record.state.specSha256 ||
     state.spec.cut.mode!=='trial' || state.spec.retirement!==1 || q.step!=='prepare' || state.events.some(e=>e.kind==='revoke-permits'))throw Error('trial-grant-unbound');
+  checkDiscoveryScope(discovery);
   const child=pendingChild(state,q);
   if(child.verb==='db:settle' && child.sample===0)return {kind:'global',paths:globalSettlementStores(site,discovery)};
   if(child.verb==='db:list')return {kind:'list',roots:discovery.roots,globalRoot:site.root};

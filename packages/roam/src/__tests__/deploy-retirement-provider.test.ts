@@ -1,3 +1,4 @@
+import { observeApprovedRoots } from "../deploy-site-producers";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -73,7 +74,7 @@ function prepareInventory(f:Awaited<ReturnType<typeof fixture>>) {
   const journal=openSqliteRaw(join(f.root,'roam','journal.db'));
   journal.exec('CREATE TABLE roam_operations(result_json TEXT);CREATE TABLE roam_operation_actions(result_json TEXT)');journal.close();
   chmodSync(join(f.root,'roam','journal.db'),0o600);chmodSync(join(f.root,'spider.db'),0o600);
-  return {roots:[f.root],formerWriters:[{path:f.dbPath,scope:'worktree' as const,project:f.project}],transcriptRoots:[],state:[]};
+  return {roots:[f.root],rootIdentities:observeApprovedRoots([f.root]),formerWriters:[{path:f.dbPath,scope:'worktree' as const,project:f.project}],transcriptRoots:[],state:[]};
 }
 
 test('settles catalog sidecars and listed stores before catalog retirement',async()=>{

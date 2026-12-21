@@ -1,6 +1,6 @@
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { expect, it, onTestFinished } from "vitest";
@@ -11,7 +11,7 @@ import { collectToFile } from "../ledger-upgrade-inventory";
 import { main as roamMain } from "../cli";
 import { captureLegacyShim, installLegacyFence, observeLegacyFence, recoverLegacyShim, saveLegacyFence } from "../deploy-legacy-shim";
 import { assertLegacyBuildEvidence, assertLegacyLoaderEvidence, calculateLegacySpace, legacyHooks, type LegacyBuildEvidence, type LegacyPorts, type LoaderEvidence } from "../deploy-ledger-bootstrap";
-import { actionId, canonicalJson, type Artifact, type Request } from "../deploy-wire";
+import { actionId, artifactPath, canonicalJson, type Artifact, type Request } from "../deploy-wire";
 // @ts-expect-error Release utility is JavaScript and has no separate declaration.
 import { registerLegacySelectionProbe } from "../../../../scripts/release/legacy-selection-probe.mjs";
 // @ts-expect-error Release utility is JavaScript and has no separate declaration.
@@ -84,6 +84,29 @@ it.each([false,true])('inert loader only notifies, without store, service, DB or
   await installLegacyFence(site,at,journal,async()=>{});
   expect(captureLegacyShim(shim).sha256).toBe('af9632e98c559169a0059c3f585bf6690d515ec4bc2354e781929a3725ac810b');
   load();expect(effects).toEqual(before);expect(notices).toEqual([expect.stringContaining(run)]);
+});
+
+it('reuses an exact fence journal and inert shim after an interrupted write',async()=>{
+  const {site,shim}=fixture(),original=captureLegacyShim(shim);
+  const journal=saveLegacyFence(site,at,original);
+  expect(saveLegacyFence(site,at,original)).toEqual(journal);
+  const file=artifactPath(site,at.run,at.action,at.slot,journal.name),saved=readFileSync(file);
+  writeFileSync(file,'conflict');
+  expect(()=>saveLegacyFence(site,at,original)).toThrow();
+  expect(readFileSync(file,'utf8')).toBe('conflict');
+  writeFileSync(file,saved);
+  let guards=0;
+  await installLegacyFence(site,at,journal,async()=>{guards++;});
+  await installLegacyFence(site,at,journal,async()=>{guards++;});
+  expect(guards).toBe(3);
+  expect(observeLegacyFence(site,at,journal)).toBe('after');
+});
+
+it('cleans the fence temporary file if a later guard fails',async()=>{
+  const {site,shim}=fixture(),journal=saveLegacyFence(site,at,captureLegacyShim(shim));let calls=0;
+  await expect(installLegacyFence(site,at,journal,async()=>{if(++calls===2)throw Error('guard');})).rejects.toThrow('guard');
+  expect(observeLegacyFence(site,at,journal)).toBe('before');
+  expect(readdirSync(join(site.agentDir,'extensions')).filter(name=>name.startsWith('.spider-fence-'))).toEqual([]);
 });
 
 it("worker dies after inert rename: a fresh observation permits exact old bytes and mode to be recovered", async () => {
@@ -250,9 +273,14 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   const fence = request("pause",0,inputs); mkdirSync(join(site.runDir,run,fence.action,"act"),{recursive:true,mode:0o700});
   await expect(hooks.fence(site,fence)).rejects.toThrow('legacy-capability-unverified');
   let guards=0;
+  const original=captureLegacyShim(shim),fenceAt={run,action:fence.action,slot:'act'};
+  const prepared=saveLegacyFence(site,fenceAt,original);
   const journal = await hooks.fence(site,fence,async()=>{guards++;});
+  expect(journal).toEqual(prepared);
   expect(guards).toBe(2);
   expect(startPi(shim).opens).toBe(0);
+  expect(await hooks.fence(site,fence,async()=>{guards++;})).toEqual(journal);
+  expect(guards).toBe(3);
   inputs = {journal:{artifact:journal,from:{run,action:fence.action,slot:"act"}}};
   const restore = request("restart",0,inputs); mkdirSync(join(site.runDir,run,restore.action,"act"),{recursive:true,mode:0o700});
   await expect(hooks.restoreShim(site,restore)).rejects.toThrow("legacy-wrapper-unavailable");

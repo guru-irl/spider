@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage } from "./deploy-wire";
+import { privateBytes } from "./fleet-observe";
 
 type At = Stage["manifest"]["from"];
 export type ShimSnapshot = { path:string; dev:string; ino:string; mode:number; sha256:string; bytes:Buffer };
@@ -50,7 +51,9 @@ function same(a:ShimSnapshot,b:ShimSnapshot,identity:boolean):boolean {
 function save(path:string,bytes:Buffer,mode:number):void {
   const parent = dirname(path); directory(parent);
   const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,mode);
-  try { fchmodSync(fd,mode); writeFileSync(fd,bytes); fsyncSync(fd); } finally { closeSync(fd); }
+  let complete=false;
+  try { fchmodSync(fd,mode); writeFileSync(fd,bytes); fsyncSync(fd); complete=true; }
+  finally { closeSync(fd); if(!complete){unlinkSync(path);syncDirectory(parent);} }
   syncDirectory(parent);
 }
 export function saveLegacyFence(site:Site,at:At,snapshot:ShimSnapshot):Artifact {
@@ -59,9 +62,13 @@ export function saveLegacyFence(site:Site,at:At,snapshot:ShimSnapshot):Artifact 
   const journal:Journal = {version:1,run:at.run,action:at.action,slot:at.slot,original,noticeSha256:hash(inertNotice(at.run))};
   const bytes = Buffer.from(canonicalJson(journal)), name = "legacy-shim.json";
   check(bytes.length <= limit * 2);
-  const path = artifactPath(site,at.run,at.action,at.slot,name);
-  save(path,bytes,0o600);
-  return {name,sha256:hash(bytes),bytes:bytes.length};
+  const path = artifactPath(site,at.run,at.action,at.slot,name), ref={name,sha256:hash(bytes),bytes:bytes.length};
+  try { save(path,bytes,0o600); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    check(same(load(site,at,ref).original,snapshot,true));
+  }
+  return ref;
 }
 function load(site:Site,from:At,ref:Artifact):{journal:Journal;original:ShimSnapshot} {
   check(from.slot === "act" && ref.name === "legacy-shim.json" && /^[a-f0-9]{64}$/.test(ref.sha256) &&
@@ -89,6 +96,19 @@ function load(site:Site,from:At,ref:Artifact):{journal:Journal;original:ShimSnap
   const original:ShimSnapshot = {path:row.path,dev:row.dev,ino:row.ino,mode:row.mode as number,sha256:row.sha256,bytes:content};
   return {journal:value as Journal,original};
 }
+export function legacyFenceOriginal(site:Site,from:At,ref:Artifact):ShimSnapshot {
+  return load(site,from,ref).original;
+}
+export function existingLegacyFence(site:Site,from:At,expected:Omit<ShimSnapshot,'bytes'>):Artifact|null {
+  const name='legacy-shim.json',path=artifactPath(site,from.run,from.action,from.slot,name);
+  let bytes:Buffer;
+  try { bytes=privateBytes(path,limit*2); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code==='ENOENT') return null; throw error; }
+  const ref={name,sha256:hash(bytes),bytes:bytes.length},original=legacyFenceOriginal(site,from,ref);
+  check(original.path===expected.path && original.dev===expected.dev && original.ino===expected.ino &&
+    original.mode===expected.mode && original.sha256===expected.sha256);
+  return ref;
+}
 export function observeLegacyFence(site:Site,from:At,ref:Artifact):"before"|"after"|"unknown" {
   try {
     const {original,journal} = load(site,from,ref), current = captureLegacyShim(original.path);
@@ -101,17 +121,22 @@ async function replace(site:Site,from:At,ref:Artifact,guard:()=>Promise<void>,di
   const {original,journal} = load(site,from,ref);
   const expected = direction === "fence" ? "before" : "after";
   await guard();
-  check(observeLegacyFence(site,from,ref) === expected);
+  const observed=observeLegacyFence(site,from,ref);
+  if (direction==='fence' && observed==='after') return;
+  check(observed === expected);
   const parent = dirname(original.path), bytes = direction === "fence" ? inertNotice(from.run) : original.bytes;
   const temp = join(parent,`.spider-fence-${randomBytes(16).toString("hex")}.tmp`);
-  save(temp,bytes,original.mode);
-  await guard();
-  check(observeLegacyFence(site,from,ref) === expected);
-  directory(parent);
-  renameSync(temp,original.path);
-  syncDirectory(parent);
-  const current = captureLegacyShim(original.path);
-  check(current.mode === original.mode && current.sha256 === (direction === "fence" ? journal.noticeSha256 : original.sha256) && current.bytes.equals(bytes));
+  let created=false;
+  try {
+    save(temp,bytes,original.mode);created=true;
+    await guard();
+    check(observeLegacyFence(site,from,ref) === expected);
+    directory(parent);
+    renameSync(temp,original.path);created=false;
+    syncDirectory(parent);
+    const current = captureLegacyShim(original.path);
+    check(current.mode === original.mode && current.sha256 === (direction === "fence" ? journal.noticeSha256 : original.sha256) && current.bytes.equals(bytes));
+  } finally { if(created){unlinkSync(temp);syncDirectory(parent);} }
 }
 export async function installLegacyFence(site:Site,from:At,ref:Artifact,guard:()=>Promise<void>):Promise<void> {
   return replace(site,from,ref,guard,"fence");

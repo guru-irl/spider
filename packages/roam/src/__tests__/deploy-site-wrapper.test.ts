@@ -1,11 +1,14 @@
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
-import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {expect,it,onTestFinished} from 'vitest';
-import {grantLaunch,publishLaunchFile,readBoundLaunch,setAdmission,withDeploySpawn} from '../deploy-admission';
+import {grantLaunch,publishLaunchFile,readAdmission,readBoundLaunch,setAdmission,withDeploySpawn} from '../deploy-admission';
 import {bindLegacyFile} from '../deploy-site-legacy-wrapper';
-import {approvedWrapper} from '../deploy-site-wrapper';
+import {approvedWrapper,installGuardedWrapper,type WrapperGrant} from '../deploy-site-wrapper';
+import {captureLegacyShim,installLegacyFence,legacyFenceOriginal,observeLegacyFence,saveLegacyFence} from '../deploy-legacy-shim';
+import {legacyHooks,type LegacyPorts} from '../deploy-ledger-bootstrap';
+import {canonicalJson,type Request,type Site} from '../deploy-wire';
 import {completedBinding} from '../deploy-site-observe';
 
 const hash=(v:Buffer)=>createHash('sha256').update(v).digest('hex');
@@ -14,6 +17,67 @@ function fixture(){
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   return root;
 }
+async function wrapperFixture(){
+  const root=fixture(),run=randomUUID(),action='e'.repeat(64),stage=join(root,'stage'),shim=join(root,'extensions/shim.ts');
+  const site:Site={root,runDir:join(root,'roam/deploy/runs'),agentDir:root,machine:randomUUID(),role:'box'};
+  mkdirSync(join(site.runDir,run,action,'act'),{recursive:true,mode:0o700});
+  mkdirSync(join(root,'extensions'),{mode:0o700});
+  writeFileSync(join(root,'roam/config.json'),'{}',{mode:0o600});
+  writeFileSync(shim,'original',{mode:0o600});
+  const from={run,action,slot:'act'},journal=saveLegacyFence(site,from,captureLegacyShim(shim));
+  await installLegacyFence(site,from,journal,async()=>{});
+  await setAdmission(root,run,'closed');
+  const admission=await readAdmission(root);if(admission.state!=='valid')throw Error('admission');
+  const paths=['scripts/release/legacy-wrapper.mjs','dist/roam/legacy-binding.mjs'];
+  const entries=paths.map(path=>{const bytes=Buffer.from(path);mkdirSync(join(stage,path,'..'),{recursive:true,mode:0o700});
+    writeFileSync(join(stage,path),bytes,{mode:0o600});return {path,size:bytes.length,sha256:hash(bytes)};});
+  const manifest=Buffer.from(JSON.stringify({entries})),expected=entries[0].sha256;
+  const binding={root,run,generation:admission.generation,wrapper:expected,bundle:'/bundle',sha256:'a'.repeat(64),node:'b'.repeat(64),
+    helper:join(stage,paths[1]),helperSha256:entries[1].sha256,sessions:[]};
+  const grant:WrapperGrant={stage,manifest,manifestSha256:hash(manifest),binding,capability:{from,artifact:journal},journal:{from,artifact:journal},authorize:async()=>{}};
+  return {site,shim,grant,expected,from,journal};
+}
+
+it('retries a wrapper binding interrupted before rename and adopts a completed wrapper',async()=>{
+  const {site,shim,grant,expected}=await wrapperFixture();let calls=0;
+  grant.authorize=async()=>{if(++calls===2)throw Error('interrupted');};
+  await expect(installGuardedWrapper(site,grant,shim,expected)).rejects.toThrow('interrupted');
+  expect(readFileSync(`${shim}.binding.json`).length).toBeGreaterThan(0);
+  expect(readdirSync(join(site.root,'extensions')).filter(name=>name.startsWith('.guard-'))).toEqual([]);
+  grant.authorize=async()=>{};
+  const proof=await installGuardedWrapper(site,grant,shim,expected);
+  expect(hash(readFileSync(shim))).toBe(expected);
+  expect(await installGuardedWrapper(site,grant,shim,expected)).toEqual(proof);
+});
+
+it('replays the restore hook after publishing its wrapper receipt',async()=>{
+  const {site,grant,expected,from,journal}=await wrapperFixture(),original=legacyFenceOriginal(site,from,journal);
+  const cut={id:'ledger-v15',mode:'trial',attempt:from.run,release:'d'.repeat(64)} as LegacyPorts['cut'];
+  const release={schema:15,archiveSha256:'a'.repeat(64),releaseSha256:cut.release,lockSha256:'b'.repeat(64),build:'build',pi:'1.0',readyAt:1};
+  const {bytes:_,...shim}=original;
+  const cap=Buffer.from(canonicalJson({version:1,run:from.run,machine:site.machine,cut:hash(Buffer.from(canonicalJson(cut))),release,inventory:null,
+    shim,stage:{name:'stage.json',sha256:'c'.repeat(64),bytes:1},wrapper:expected,readiness:'e'.repeat(64)}));
+  writeFileSync(join(site.runDir,from.run,from.action,'act','legacy-capability.json'),cap,{mode:0o600});
+  grant.capability={from,artifact:{name:'legacy-capability.json',sha256:hash(cap),bytes:cap.length}};
+  const ports={cut,wrapper:async()=>grant} as unknown as LegacyPorts;
+  const action='f'.repeat(64);mkdirSync(join(site.runDir,from.run,action,'act'),{recursive:true,mode:0o700});
+  const request={run:from.run,action,target:site.machine,role:'act',step:'resume'} as Request;
+  const first=await legacyHooks(ports).restoreShim(site,request);
+  expect(await legacyHooks(ports).restoreShim(site,request)).toEqual(first);
+  const receipt=join(site.runDir,from.run,action,'act','guarded-wrapper.json');
+  writeFileSync(receipt,'conflict');
+  await expect(legacyHooks(ports).restoreShim(site,request)).rejects.toThrow();
+  expect(readFileSync(receipt,'utf8')).toBe('conflict');
+});
+
+it('does not replace a conflicting wrapper binding',async()=>{
+  const {site,shim,grant,expected,from,journal}=await wrapperFixture();
+  writeFileSync(`${shim}.binding.json`,'conflict',{mode:0o600});
+  await expect(installGuardedWrapper(site,grant,shim,expected)).rejects.toThrow();
+  expect(readFileSync(`${shim}.binding.json`,'utf8')).toBe('conflict');
+  expect(observeLegacyFence(site,from,journal)).toBe('after');
+});
+
 it('requires the exact release-approved wrapper bytes',()=>{
   const root=fixture(), path='scripts/release/legacy-wrapper.mjs', bytes=Buffer.from('approved');
   mkdirSync(join(root,'scripts/release'),{recursive:true,mode:0o700});

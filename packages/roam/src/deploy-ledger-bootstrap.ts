@@ -3,7 +3,7 @@ import { installGuardedWrapper, type WrapperGrant } from './deploy-site-wrapper'
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { captureLegacyShim, installLegacyFence, saveLegacyFence, type ShimSnapshot } from "./deploy-legacy-shim";
+import { captureLegacyShim, existingLegacyFence, installLegacyFence, legacyFenceOriginal, observeLegacyFence, saveLegacyFence, type ShimSnapshot } from "./deploy-legacy-shim";
 import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Check, type Request, type Session, type Site, type Stage } from "./deploy-wire";
 import type { Release } from "./deploy-release";
 import { parseSourceList } from "./ledger-upgrade-inventory";
@@ -155,6 +155,16 @@ export async function fenceLegacy(site:Site,q:Request,p:LegacyPorts,recheck?:()=
   const ref = inputs(site,q,p,"capability"), prior = parseCapability(readArtifact(site,ref.from,ref.artifact));
   hold(ref.artifact.name === "legacy-capability.json" && prior.run === q.run && prior.machine === site.machine && prior.cut === sha256(Buffer.from(canonicalJson(p.cut))));
   const at:At = {run:q.run,action:q.action,slot:"act"};
+  const existing=existingLegacyFence(site,at,prior.shim);
+  if(existing){
+    const state=observeLegacyFence(site,at,existing);
+    if(state==='after'){
+      await recheck();
+      hold(observeLegacyFence(site,at,existing)==='after');
+      return existing;
+    }
+    hold(state==='before');
+  }
   const fresh = await qualify(site,prior.release,p,at);
   hold(canonicalJson(fresh) === canonicalJson(prior));
   const snapshot = captureLegacyShim(prior.shim.path);
@@ -171,10 +181,17 @@ export async function restoreShim(site:Site,q:Request,p:LegacyPorts):Promise<Art
   const prior=parseCapability(readArtifact(site,ref.from,ref.artifact));
   hold(prior.run===q.run && prior.machine===site.machine && prior.release.releaseSha256===p.cut.release &&
     prior.cut===sha256(Buffer.from(canonicalJson(p.cut))) && prior.wrapper!==prior.shim.sha256);
-  const saved=strictFleetJson(readArtifact(site,journal.from,journal.artifact)) as {original:typeof prior.shim};
-  hold(saved.original.path===prior.shim.path && saved.original.sha256===prior.shim.sha256 && saved.original.ino===prior.shim.ino && saved.original.dev===prior.shim.dev);
+  const saved=legacyFenceOriginal(site,journal.from,journal.artifact);
+  hold(saved.path===prior.shim.path && saved.sha256===prior.shim.sha256 && saved.ino===prior.shim.ino && saved.dev===prior.shim.dev && saved.mode===prior.shim.mode);
   const proof=await installGuardedWrapper(site,grant,prior.shim.path,prior.wrapper);
-  return writeArtifact(site,{run:q.run,action:q.action,slot:'act'},'guarded-wrapper.json',proof);
+  const at:At={run:q.run,action:q.action,slot:'act'},name='guarded-wrapper.json';
+  try { return writeArtifact(site,at,name,proof); }
+  catch(error) {
+    if((error as NodeJS.ErrnoException).code!=='EEXIST') throw error;
+    const bytes=Buffer.from(canonicalJson(proof)),ref={name,sha256:sha256(bytes),bytes:bytes.length};
+    hold(readArtifact(site,at,ref).equals(bytes));
+    return ref;
+  }
 }
 export type LegacyHooks = {preflight:(site:Site,release:Release,at:At)=>Promise<Artifact>;
   fence:(site:Site,q:Request,recheck?:()=>Promise<void>)=>Promise<Artifact>;restoreShim:(site:Site,q:Request)=>Promise<Artifact>};

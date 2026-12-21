@@ -17,7 +17,7 @@ import { createSessionLeases } from '@spider/herdr/sessions/lease';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import { readLaunchHandoff, removeLaunchHandoff } from '@spider/herdr/sessions/launch-handoff';
-import { deployCoreRun, parseRestartInputs, verifyRestartPin, readRestartCensus, verifyRestartedOwner, restoreRoster, restartProvider, restartArtifacts, type RestartPorts } from '../deploy-supervisor';
+import { deployCoreRun, parseRestartInputs, verifyRestartPin, readRestartCensus, verifyRestartedOwner, restoreRoster, restartProvider, restartArtifacts, setVerifiedPlacementLabels, type RestartPorts } from '../deploy-supervisor';
 import type { ProcessSnapshot } from '../deploy-processes';
 import type { Journal } from '../contracts';
 import type { JsonObject } from '@spider/db-core/roam/types';
@@ -59,6 +59,24 @@ it('sends only the launch-file path to the pinned core without putting it in arg
   expect(JSON.stringify((calls[1] as {params:{argv:string[]}}).params.argv)).not.toContain(launchFile);
 });
 
+it('refuses a label write if the addressed terminal or its placement was replaced', async () => {
+  const pin = {socket:'/fixture/core.sock',coreId:'core-1'}, session = 'session-1', action = 'a'.repeat(64);
+  let labels:Record<string,string> = {'spider.session':session,'spider.roam.operation':action};
+  let writes = 0;
+  const hc = {identity:async()=>({coreId:'core-1',socket:pin.socket,sessionNamespace:'test'}),
+    get:async()=>({address:'t2',state:'live',labels:{...labels}}),
+    setLabels:async(_address:string,values:Readonly<Record<string,string|null>>)=>{writes++; for (const [k,v] of Object.entries(values)) { if (v === null) delete labels[k]; else labels[k]=v; }} };
+  const desired = {'herdr.space':'space-1','herdr.tab':'tab-2'};
+  const apply = () => setVerifiedPlacementLabels(hc as never,pin,'t2',session,action,desired);
+  labels['spider.roam.operation'] = 'foreign';
+  await expect(apply()).rejects.toThrow('restart-unverified'); expect(writes).toBe(0);
+  labels['spider.roam.operation'] = action; labels['herdr.tab'] = 'tampered';
+  await expect(apply()).rejects.toThrow('placement-mismatch'); expect(writes).toBe(0);
+  delete labels['herdr.tab'];
+  await expect(apply()).resolves.toBeUndefined();
+  expect(labels).toMatchObject(desired); expect(writes).toBe(1);
+});
+
 it('requires a unique saved roster, exact selection and a pinned census reference', () => {
   const machine = deployFakes().site.machine;
   const session = {home:{sessionId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',machine,epoch:null,owner:{pid:3,birth:'old-birth'},role:'router',build:'old-build'},
@@ -70,6 +88,10 @@ it('requires a unique saved roster, exact selection and a pinned census referenc
     pi:{path:'/fixture/pi',sha256:'d'.repeat(64)},core:{socket:'/fixture/core.sock',coreId:'core-1'},
     expectedBuild:'new-build',settingsSha256:'e'.repeat(64),selectionSha256:'f'.repeat(64),strict:'compatible'};
   expect(parseRestartInputs(inputs)).toEqual(inputs);
+  const placed = {...session,placement:{space:'space-1',tab:'tab-2'}};
+  expect(parseRestartInputs({...inputs,sessions:[placed]}).sessions[0]).toEqual(placed);
+  expect(() => parseRestartInputs({...inputs,sessions:[{...placed,placement:{space:'space-1',tab:'tab-2',other:'bad'}}]})).toThrow();
+  expect(() => parseRestartInputs({...inputs,sessions:[{...placed,placement:{space:'space-1',tab:'bad\nlabel'}}]})).toThrow();
   const other = {...session,home:{...session.home,sessionId:'dddddddd-dddd-4ddd-8ddd-dddddddddddd'},core:'another-core'};
   expect(parseRestartInputs({...inputs,sessions:[session,other]}).sessions).toHaveLength(2);
   expect(() => parseRestartInputs({...inputs,sessions:[session,session]})).toThrow();
@@ -139,7 +161,7 @@ it('accepts only a bound new owner with matching live router selection', () => {
   expect(() => verifyRestartedOwner(session,snapshot,{...bound,permit:{...bound.permit,generation:1}},buildLabel,run,action,2)).toThrow();
 });
 
-it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds an interrupted resident launch (%s)', async scenario => {
+it.each(['success','unplaced','unbound-absent','unbound-live'] as const)('restarts or holds an interrupted resident launch (%s)', async scenario => {
   const root = mkdtempSync(join(tmpdir(),'d18-'));
   const identity = vi.spyOn(processIdentity,'processStartTime').mockReturnValue('launcher-birth');
   let childLock:Awaited<ReturnType<typeof claimIdLock>> | undefined;
@@ -163,7 +185,7 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
   const transcript = Buffer.from(lines.map(row => JSON.stringify(row)).join('\n')+'\n'); writeFileSync(file,transcript,{mode:0o600});
   const old = {pid:21,birth:'old-birth'}, child = {pid:102,startIdentity:'child-birth'}, launcher = {pid:process.pid,startIdentity:'launcher-birth'};
   const home = {sessionId:id,machine:site.machine,epoch:null,owner:old,role:'router' as const,build:'old-build'};
-  const saved = {home,kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd,file,...selection};
+  const saved = {home,kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd,file,...selection,placement:scenario === 'unplaced' ? {space:null,tab:null} : {space:'space-1',tab:'tab-2'}};
   const build = {sha:'abcdef0',builtAt:'2026-01-01T00:00:00.000Z',version:'1.0.0',dirty:false};
   const buildLabel = 'abcdef0@2026-01-01T00:00:00.000Z v1.0.0';
   const settings = 'e'.repeat(64), worker = 'f'.repeat(64);
@@ -192,6 +214,7 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
   const journal:Journal = {begin(operation) {if(rows.has(operation.id)) return {kind:'pending',result:null}; rows.set(operation.id,[]);return {kind:'new',result:null};},
     record(op,name,result) {rows.get(op)!.push({action:name,result});}, read(op) {return rows.get(op) ?? [];}};
   let live = false, terminalAlive = false, started = 0, actualArgv:readonly string[] = [], actualCwd = '', absenceChecks = 0, checkedAt = 0;
+  let labels:Record<string,string|null> = {}, launchLabels:Readonly<Record<string,string>> = {}, labelWrites = 0;
   let observedSelection = selection, settlingReads = 1, settlingObserved = false;
   let unknownWriters = [{kind:'lock',session:id,pid:999,birth:'foreign'}];
   let wake!:()=>void; const ready = new Promise<void>(done => {wake=done;}); let now = 100;
@@ -204,20 +227,22 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
       unknownWriters:settling ? [...unknownWriters,transient] : unknownWriters,rosterProblems:settling ? [transient] : [],absent:[old],rows:live && !settling ? [{
     presence:{version:1,sessionId:id as SessionId,pid:child.pid,startIdentity:child.startIdentity,sessionFile:file,sessionName:null,kind:'top-level',mode:'tui',extensionArguments:[],hcAddress:'t2' as TerminalAddress,selection:observedSelection,build},
     lock:{identity:child,bootId:'boot',pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:action},process:{kind:'live',pid:child.pid,birth:child.startIdentity,uid:saved.uid,pi:true,executable:pi},
-    terminal:{id:'t2',address:'t2',core:'core',createdAt:2,pid:child.pid,birth:child.startIdentity,cwd,members:[]},
+    terminal:{id:'t2',address:'t2',core:'core',createdAt:2,pid:child.pid,birth:child.startIdentity,cwd,placement:{space:labels['herdr.space'] ?? null,tab:labels['herdr.tab'] ?? null},members:[]},
     home:{...home,role:'ordinary',owner:{pid:child.pid,birth:child.startIdentity},build:buildLabel}}] : []};
   };
-  const hc = {async coreId(){return 'core';},async terminals(){return {complete:true,terminals:terminalAlive ? [{id:'t2',state:'live' as const}] : []};},async run(){throw Error('unexpected ordinary transport');}};
+  const hc = {async coreId(){return 'core';},async terminals(){return {complete:true,terminals:terminalAlive ? [{id:'t2',state:'live' as const}] : []};},
+    async placementLabels(){return {'herdr.space':'wrong-space','herdr.tab':'wrong-tab'};},async run(){throw Error('unexpected ordinary transport');}};
   const ports:RestartPorts = {readInputs:<T,>(_site:unknown,_q:unknown,parse:(v:unknown)=>T):T=>parse(inputs),expectedWorker:()=>worker,
     verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,snapshot:async()=>snapshot(),clock,
     exact:async()=>({journal,hc,clock,base:{leases,processInventory:inventory,processIdentity:launcher,env:{SPIDER_GLOBAL_ROOT:root,PI_CODING_AGENT_DIR:site.agentDir},
       bootId:async()=> 'boot',limits:async()=>({soft:1024,hard:100000}),shell:'/bin/sh',machineId:site.machine,core:{session:'fixture',socket:inputs.core.socket,coreId:'core'},
-      launchMs:1000,reconcileMs:1000,now:clock.now,wait:clock.wait}}),
+      launchMs:1000,reconcileMs:1000,now:clock.now,wait:clock.wait,placementFallback:()=>({'herdr.space':'wrong-space','herdr.tab':'wrong-tab'})}}),
     terminalInfo:async()=>({core:'core',terminal:'t2',live:terminalAlive,cwd,session:id,operation:action,pid:child.pid,argv:actualArgv}),
+    setLabels:async(_site,_core,terminal,values)=>{expect(terminal).toBe('t2'); labelWrites++; labels={...labels,...values};},
     observeUnbound:async()=>{absenceChecks++; checkedAt=now; return terminalAlive || live ? 'present' as const : 'absent' as const;},
     terminalRun:async(_pin:unknown, request:PiSpawnRequest)=>{
-      started++; actualArgv=request.argv; actualCwd=request.cwd; terminalAlive=true;
-      if (scenario !== 'success') {terminalAlive=scenario === 'unbound-live'; wake(); return {terminal:'t2'};}
+      started++; actualArgv=request.argv; actualCwd=request.cwd; launchLabels=request.terminal!.labels; terminalAlive=true;
+      if (scenario !== 'success' && scenario !== 'unplaced') {terminalAlive=scenario === 'unbound-live'; wake(); return {terminal:'t2'};}
       const launchFile=request.env.SPIDER_DEPLOY_LAUNCH_FILE!;
       childWork = (async()=>{
         const credential=takeLaunchFile(root,launchFile);
@@ -247,7 +272,7 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
   await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('restart-drift');
   replaceFixtureFile(file,transcript);
   expect(started).toBe(0);
-  if (scenario !== 'success') {
+  if (scenario !== 'success' && scenario !== 'unplaced') {
     await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow(scenario === 'unbound-absent' ? 'restart-unbound-absent' : 'restart-unbound-unknown');
     expect(absenceChecks).toBe(1); expect(checkedAt).toBeGreaterThanOrEqual(1100);
     await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow();
@@ -257,6 +282,13 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
   const result = await restoreRoster(site,roster,{q,ports});
   await childWork;
   expect(started).toBe(1); expect(settlingObserved).toBe(true); expect(actualCwd).toBe(cwd);
+  if (scenario === 'unplaced') {
+    expect(labels).toEqual({}); expect(labelWrites).toBe(0);
+    expect(launchLabels['herdr.space']).toBeUndefined(); expect(launchLabels['herdr.tab']).toBeUndefined();
+  } else {
+    expect(labels).toEqual({'herdr.space':'space-1','herdr.tab':'tab-2'}); expect(labelWrites).toBe(1);
+    expect(launchLabels).toMatchObject({'herdr.space':'space-1','herdr.tab':'tab-2'});
+  }
   expect(actualArgv.slice(-9)).toEqual([pi,'--session',file,'--provider','virtual','--model','router/model','--thinking','high']);
   expect(result.terminalMap).toEqual({t1:'t2'});
   expect(restartArtifacts(site,q,[saved])).toEqual(result.artifacts);
@@ -286,6 +318,13 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
   expect(observed.facts.censusAt).toEqual(expect.any(Number));
   expect(effectDigest(observed.facts)).toBe(claim.sha256);
   expect(started).toBe(1);
+  if (scenario === 'success') {
+    labels['herdr.tab'] = 'tampered';
+    await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('placement-mismatch');
+    await expect(provider.observe(site,observeQ,observeQ.nonce)).rejects.toThrow('placement-mismatch');
+    expect(labelWrites).toBe(1);
+    labels['herdr.tab'] = 'tab-2';
+  }
   observedSelection = {...selection,model:'physical'};
   await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('restart-unverified');
   await expect(provider.observe(site,observeQ,observeQ.nonce)).rejects.toThrow('restart-unverified');

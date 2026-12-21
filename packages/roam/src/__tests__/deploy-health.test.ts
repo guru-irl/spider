@@ -352,6 +352,27 @@ test("compatible adoption records an unknown non-roster process without blocking
   expect(evidence.extraOwners).toContainEqual({session:extra.presence.sessionId,pid:extra.presence.pid,birth:extra.presence.startIdentity});
 });
 
+test("adoption reports a placement mismatch in either census sample", async () => {
+  const f = adoptionFixture();
+  Object.assign(f.row,{placement:{space:'space-1',tab:'tab-2'}});
+  Object.assign(f.live.terminal,{placement:{space:'space-1',tab:'tab-2'}});
+  const bytes = Buffer.from(canonicalJson({sessions:[f.row],jobs:[],external:{name:'external.json',sha256:'d'.repeat(64),bytes:0},writers:f.writers.artifact,busy:[]}));
+  replace(artifactPath(f.site,f.roster.from.run,f.roster.from.action,f.roster.from.slot,f.roster.artifact.name),bytes);
+  f.roster.artifact.bytes = bytes.length; f.roster.artifact.sha256 = createHash('sha256').update(bytes).digest('hex');
+  await expect(f.observe()).resolves.toBeDefined();
+  Object.assign(f.live.terminal,{placement:{space:'space-1',tab:null}});
+  await expect(f.observe()).rejects.toThrow('placement-mismatch');
+  Object.assign(f.live.terminal,{placement:{space:'space-1',tab:'tab-2'}});
+  let calls = 0;
+  f.ports.census = async () => {
+    calls++;
+    const sample = structuredClone(f.snapshot);
+    if (calls === 2) Object.assign(sample.rows[0].terminal,{placement:{space:'space-1',tab:'wrong'}});
+    return sample as unknown as import('../deploy-processes').ProcessSnapshot;
+  };
+  await expect(f.observe()).rejects.toThrow('placement-mismatch');
+});
+
 test("adoption rejects two live owners for a saved session", async () => {
   const f = adoptionFixture(); f.snapshot.rows.push(structuredClone(f.live));
   await expect(f.observe()).rejects.toThrow();
@@ -427,6 +448,23 @@ test.each([
   const {site,row,build,live,restart} = fixture();
   live.presence.selection[key] = value;
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:false,reason:"owner-drift"});
+});
+
+test("adoption requires the saved space and tab labels on the successor", async () => {
+  const {site,row,build,live,restart} = fixture();
+  const placed = {...row,placement:{space:'space-1',tab:'tab-2'}};
+  Object.assign(live.terminal,{placement:{space:'space-1',tab:'tab-2'}});
+  expect(await checkAdoption(site,placed,build,restart)).toEqual({ok:true});
+  Object.assign(live.terminal,{placement:{space:'space-1',tab:null}});
+  expect(await checkAdoption(site,placed,build,restart)).toEqual({ok:false,reason:'placement-mismatch'});
+  Object.assign(live.terminal,{placement:{space:'space-1',tab:'tab-3'}});
+  expect(await checkAdoption(site,placed,build,restart)).toEqual({ok:false,reason:'placement-mismatch'});
+});
+
+test("adoption accepts an originally unplaced session", async () => {
+  const {site,row,build,live,restart} = fixture();
+  Object.assign(live.terminal,{placement:{space:null,tab:null}});
+  expect(await checkAdoption(site,{...row,placement:{space:null,tab:null}},build,restart)).toEqual({ok:true});
 });
 
 test("a successor in a different working directory cannot be adopted", async () => {

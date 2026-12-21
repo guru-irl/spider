@@ -257,6 +257,14 @@ test('owner drift holds before normal admission and keep',async()=>{
   expect(await readAdmission(f.root)).toMatchObject({mode:'roster'});
   expect(f.effects).not.toContain('keep');
 });
+test('finish reports a successor placement mismatch by name',async()=>{
+  const f=await fixture(1);
+  await f.runJob(f.resume);
+  await setAdmission(f.root,f.run,'roster');
+  f.ports.adapters!.checkAdoption=async()=>({ok:false,reason:'placement-mismatch'});
+  await expect(f.runJob(f.finish())).rejects.toThrow('placement-mismatch');
+});
+
 test('a warning from keep never becomes a successful finish receipt',async()=>{
   const f=await fixture(); await f.runJob(f.resume);
   f.ports.adapters!.restoreExternal=async()=>({ok:true,strictness:'compatible',warnings:['keep not restored: terminal replaced']});

@@ -64,3 +64,9 @@ it.each(['subcommand','extra','unknown script','alias','foreign uid','reused own
     if(change==='writable client')chmodSync(binary,0o777);
     await expect(f.capture()).rejects.toThrow();
   });
+
+it('refuses the native listener when identical bytes run from a different path',async()=>{
+  const f=fixture();
+  writeFileSync(f.state.exe=f.binary+'.other','client',{mode:0o755});
+  await expect(f.capture()).rejects.toThrow('snapshot-writer');
+});

@@ -724,9 +724,9 @@ it('settles a paused site before planning even when the original owner did not s
   await handlers.revoke(site,q('revoke'),{head});
   expect(await handlers.settle(site,q('settle'),{head,root})).toEqual({pending:0,syncRevoked:true,launchesRevoked:true});
 });
-it.each(['observing','stopped'] as const)('drops only the absent owner of the authenticated stop: %s',async phase=>{
+it.each(['before','observing','stopped'] as const)('drops only the absent owner of the authenticated stop: %s',async phase=>{
   const {site,replay,spec,scenario,ports}=await fixture('stopped'),done=replay();
-  const revision=done.targets.find(t=>t.target===machine)!.history.find(e=>e.intent.step==='stop')!.revision;
+  const revision=done.targets.find(t=>t.target===machine)!.history.find(e=>e.intent.step==='stop')!.revision-(phase==='before'?1:0);
   const state=phase==='stopped'?done:replayMigration({...scenario.log,revision,journal:scenario.log.journal.slice(0,revision)},spec,ports);
   const platform=descriptors.ledgerPlatform(process.platform);
   const spy=vi.spyOn(descriptors,'ledgerPlatform').mockReturnValue({...platform,probe:async()=>null});
@@ -738,7 +738,8 @@ it.each(['observing','stopped'] as const)('drops only the absent owner of the au
     return enrollment.pins(state,site,fake.inventory);
   }
   await expect(pins('other')).rejects.toThrow();
-  await expect(pins('prior')).resolves.toEqual([]);
+  if(phase==='before')await expect(pins('prior')).rejects.toThrow('trial-roster-unproven');
+  else await expect(pins('prior')).resolves.toEqual([]);
 });
 it.each(['failed','early'] as const)('restores a stopped site before planning after %s',async phase=>{
   const {handlers,site,q,head,replay}=await fixture(phase);

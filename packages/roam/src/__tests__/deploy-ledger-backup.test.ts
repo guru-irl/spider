@@ -412,3 +412,37 @@ it.each([false,true])('selects only changed stores for table validation, transcr
   expect(()=>verifiedSyncChanges(f.site,after,before)).toThrow();
   writeFileSync(pairs[0].before,'substitution');expect(changed).toThrow();
 });
+
+
+it.each(['copy','slot'])('rejects a readable but non-private backup %s',async kind=>{
+  const f=fixture(),db=new Database(f.file);db.exec('CREATE TABLE item(id INTEGER)');db.close();
+  const at=f.action('a'),artifact=await backup(f.site,f.inventory,'A',f.p,at);
+  const row=manifest(f.site,at,artifact).files.find(entry=>entry.source===f.transcript)!;
+  const copy=artifactPath(f.site,at.run,at.action,at.slot,row.name);
+  await verifyBackupSet(f.site,{artifact,from:at},[f.state],f.p,f.action('b'));
+  if(kind==='copy')chmodSync(copy,0o644);else chmodSync(dirname(copy),0o755);
+  await expect(verifyBackupSet(f.site,{artifact,from:at},[f.state],f.p,f.action('c'))).rejects.toThrow('backup-held');
+});
+
+
+// The temporary validation copy is not a wire artifact. It needs the same
+// output protection even without the independent artifact path check.
+it.each(['file','directory'])('holds a non-private validation %s before pinning',async kind=>{
+  const f=fixture(),db=new Database(f.file);db.exec('CREATE TABLE item(id INTEGER)');db.close();
+  const at=f.action('a'),make=fs.mkdtempSync,chmod=fs.fchmodSync;
+  let validation:string|undefined;
+  const directory=vi.spyOn(fs,'mkdtempSync').mockImplementation(((prefix:string)=>{
+    const dir=make(prefix);
+    if(prefix.endsWith('.validate-')){
+      validation=dir;
+      if(kind==='directory')chmodSync(dir,0o755);
+    }
+    return dir;
+  }) as typeof fs.mkdtempSync);
+  const file=vi.spyOn(fs,'fchmodSync').mockImplementation((fd,mode)=>{
+    if(validation && kind==='file'){validation=undefined;chmod(fd,0o644);}else chmod(fd,mode);
+  });
+  onTestFinished(()=>{directory.mockRestore();file.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
+  await expect(backup(f.site,f.inventory,'A',f.p,at)).rejects.toThrow('backup-held');
+  expect(f.pins.size).toBe(0);
+});

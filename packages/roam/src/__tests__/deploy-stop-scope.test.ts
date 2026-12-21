@@ -172,3 +172,13 @@ it.each(['wrong pid','wrong birth','wrong file','wrong cwd','wrong core','wrong 
     }
     await expect(read()).rejects.toThrow(/trial-former-writers-unbound|ledger-former-writers-incomplete/);
   });
+
+
+it('does not excuse an absent lock when a pending stop is not the latest entry',async()=>{
+  const f=await fixture();
+  f.history.push(f.stop);
+  await f.first.lock.release();
+  await expect(f.read()).resolves.toBeDefined();
+  f.history.push({intent:{...f.stop.intent,session:f.second.session.home.sessionId},result:{kind:'success'}});
+  await expect(f.read()).rejects.toThrow('trial-former-writers-unbound');
+});

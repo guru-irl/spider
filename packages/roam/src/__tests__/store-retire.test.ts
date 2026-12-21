@@ -2361,3 +2361,13 @@ it('refuses an unmapped holder observation for a disposable store',async()=>{
   const f=populatedDisposable(),port={inspect:async()=>({sessions:[],cwds:[],heldPaths:[join(f.root,'unmapped.db')]})};
   await expect(selectRetireCandidates(f.root,f.protectFile,port,[f.anchor])).rejects.toThrow('holder-unavailable');
 });
+
+
+it.each(['','-wal'])('marks a hard-linked retirement candidate or sidecar unknown: %s',async suffix=>{
+  const f=fixture('stub-store'),uid=process.getuid!(),file=f.dbPath+suffix;
+  if(suffix)writeFileSync(file,'sidecar',{mode:0o600});
+  const coverage=()=>verifyRetireCoverage([{pid:12,uid}],[12],async()=>'unknown',uid,[f.dbPath]);
+  expect((await coverage()).unknownPaths).toEqual([]);
+  linkSync(file,join(f.root,'other-name'));
+  expect((await coverage()).unknownPaths).toEqual([f.dbPath]);
+});

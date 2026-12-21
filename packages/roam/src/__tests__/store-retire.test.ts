@@ -24,7 +24,7 @@ it.skipIf(process.platform !== 'linux')('diagnoses real Linux holder scan', asyn
     const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
     if (!match || !/^[A-Z0-9]+$/.test(code)) return;
     let uid = 'unknown';
-    try { uid = /^Uid:\s+(\d+)/m.exec(originalRead(`/proc/${match[1]}/status`, 'utf8'))?.[1] ?? uid; } catch {}
+    try { uid = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(originalRead(`/proc/${match[1]}/status`, 'utf8'))?.slice(1).join(',') ?? uid; } catch {}
     console.log(`HOLDER_DIAG stage=${stage} op=${operation} pid=${match[1]} uid=${uid} errno=${code} class=${match[2]}`);
   };
   const read = fs.readFileSync, readdir = fs.readdirSync, readlink = fs.readlinkSync, stat = fs.statSync;
@@ -34,6 +34,12 @@ it.skipIf(process.platform !== 'linux')('diagnoses real Linux holder scan', asyn
   vi.spyOn(fs, 'statSync').mockImplementation(((...args: any[]) => { try { return (stat as any)(...args); } catch (error) { report('stat', args[0], error); throw error; } }) as typeof fs.statSync);
   syncBuiltinESMExports();
   onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  console.log(`HOLDER_DIAG stage=identity uid=${process.getuid?.() ?? 'unknown'}`);
+  stage = 'inventory';
+  for (const pid of fs.readdirSync('/proc').filter(name => /^[1-9][0-9]*$/.test(name))) {
+    try { fs.readlinkSync(`/proc/${pid}/cwd`); } catch {}
+    try { fs.readdirSync(`/proc/${pid}/fd`); } catch {}
+  }
   for (const [label, scan] of [
     ['holders', () => productionHolders([])],
     ['retire', () => linuxRetireScan('/proc', [], [])],

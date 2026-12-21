@@ -12,6 +12,7 @@ import { deployEnrolled, readAdmission } from "./deploy-admission";
 import { withMaintenanceLock } from "./maintenance";
 import { disposableTables, validDisposablePrefixes, type DisposableTable, type RetireScope } from "./deploy-cut-approval";
 import { retirementCounts, withinDisposable, validateDisposable, type DisposableEntry, type DisposableStore } from "./deploy-retirement-inputs";
+import { planSettle } from "./store-settle";
 import { databaseBytes } from "./ledger-upgrade-inventory";
 import { probeLocalProcess } from "./relocate/local";
 import { productionHolders, localRetireScan, type HolderScan, type RetireOpenFile, type RetireProcessScan, type RetireProcess } from "./store-holders";
@@ -292,12 +293,15 @@ function path(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 4096 && isAbsolute(value) && resolve(value) === value && !/[\u0000-\u001f\u007f]/.test(value);
 }
 function readInput(file: string, limit: number): Buffer {
+  return checkedBytes(file,limit,true);
+}
+function checkedBytes(file: string, limit: number, privateInput:boolean): Buffer {
   if (!path(file) || realpathSync(file) !== file) throw Error("input-invalid");
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n || before.uid !== BigInt(process.getuid?.() ?? -1) ||
-        (before.mode & 0o077n) !== 0n || before.size > BigInt(limit)) throw Error("input-unsafe");
+        privateInput && (before.mode & 0o077n) !== 0n || before.size > BigInt(limit)) throw Error("input-unsafe");
     const bytes = readFileSync(fd), after = fstatSync(fd, { bigint: true }), current = lstatSync(file, { bigint: true });
     if (BigInt(bytes.length) !== before.size || before.dev !== after.dev || before.ino !== after.ino ||
         before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
@@ -576,6 +580,7 @@ function checkPrefixes(prefixes:readonly string[]):void {
 }
 
 type DisposableRow = {entry:DisposableEntry;saved:SavedRow;keys:string[];files:string[];session?:string};
+const identityKey=(dev:unknown,ino:unknown)=>`identity:${process.platform==="darwin"?"":dev}:${ino}`;
 function registration(table:DisposableTable,saved:SavedRow):DisposableRow {
   const {row,id}=saved, keys:string[]=[], files:string[]=[], paths:string[]=[];
   const add=(p:unknown)=>{if (!path(p)) throw Error("catalog-path-invalid");paths.push(p);return p;};
@@ -589,7 +594,8 @@ function registration(table:DisposableTable,saved:SavedRow):DisposableRow {
         files.push(join(project,".spider","repo.db"));
       break;
     }
-    case "session_bindings": add(row.worktree_root);session=key(row.session_id);break;
+    case "session_bindings":
+      files.push(join(add(row.worktree_root),".spider","project.db"));session=key(row.session_id);break;
     case "run_routes": files.push(add(row.db_path));session=key(row.session_id);break;
     case "roam_store_links": files.push(add(row.file));keys.push(key(row.store_key));break;
     case "roam_folder_associations": add(row.path);keys.push(key(row.worktree_key),key(row.repo_key));break;
@@ -598,13 +604,22 @@ function registration(table:DisposableTable,saved:SavedRow):DisposableRow {
       keys.push(`worktree:${key(row.repo_key)}:${key(row.workspace_id)}`);break;
     case "roam_repo_maps": add(row.path);keys.push(`repo:${key(row.repo_key)}`);break;
   }
+  if (table==="roam_store_links" || table==="roam_folder_associations") keys.push(identityKey(row.dev,row.ino));
   if (session) keys.push(`session:${session}`);
   return {entry:{kind:"disposable-registration",id,table,rowDigest:digest(row),paths:[...new Set(paths)],stores:[]},saved,keys,files,session};
 }
 
 function coldCounts(file:string):{store:DisposableStore;key?:string}|undefined {
   if (!lstatSync(file,{throwIfNoEntry:false})) return;
-  const bytes=databaseBytes(file,256*1024*1024), db=memoryDb(bytes);
+  // Holders were checked together. A zero-frame WAL leaves the whole image in the main file.
+  const check=()=>{
+    const [entry]=planSettle([file],{holders:()=>new Map()});
+    if (entry.kind==="hold") throw Error(entry.reason);
+    return entry.kind;
+  };
+  const before=check(), bytes=checkedBytes(file,256*1024*1024,false);
+  if (before!==check()) throw Error("sidecar-changed");
+  const db=memoryDb(bytes);
   try {
     const names=new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as {name:string}[]).map(t=>t.name.toLowerCase()));
     const count=(name:string,where="")=>names.has(name) ? db.prepare(`SELECT count(*) FROM "${name}" ${where}`).pluck().get() as number : 0;
@@ -672,6 +687,8 @@ async function disposableRows(root:string,catalog:Record<string,Table>,prefixes:
       for (const p of [...item.entry.paths,...item.files]) {
         if (!matches(p) || canonicalCandidate(p).canonical!==p) throw Error("disposable-path-invalid");
         if (protectedPaths.some(protectedPath=>protectedPath.overlaps(p))) throw Error("protected-path");
+        const stat=lstatSync(p,{bigint:true,throwIfNoEntry:false});
+        if (stat) item.keys.push(identityKey(stat.dev,stat.ino));
         const relation=pathRelations(p);
         if (live.cwds.some(c=>relation.contains(c))) throw Error("live-cwd-protected");
         if (live.unknownPaths?.includes(p)) throw Error("holder-unknown");

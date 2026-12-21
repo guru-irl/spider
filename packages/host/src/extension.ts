@@ -1433,7 +1433,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     } : undefined;
     if (!v0Configured) registerRoamIntercom(pi as unknown as ExtensionAPI, createHostIntercomPorts(admission));
     const broker: IntercomBrokerPort = connect => withMaintenanceLock(paths.globalRoot, async () => {
-      if (deployEnrolled(paths.globalRoot) && !hostWorkAllowed(admission)) throw Error('maintenance-paused');
+      if (!hostWorkAllowed(admission)) throw Error('maintenance-paused');
       await (ports.intercomBroker ?? (start => start()))(connect);
     });
     const mailbox = protectAdmissionApi(delivery.pi, admission, 'intercom');
@@ -1446,6 +1446,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     }), broker, link,
       (ctx, text) => backgroundWarning(ctx, text, "intercom"), {
         compacting: delivery.blocked, expireDeferred: delivery.expireIntercom,
+        inboundAllowed: () => hostWorkAllowed(admission),
         accent: ctx => sessionAccent(ctx.sessionManager)?.hex,
         onPeerSession: session => intercomSessionNames?.observe(session),
       }, sessionHistory);

@@ -82,6 +82,32 @@ function pinnedTree(source, tree) {
     tracked.set(match[3], { mode: match[1], blob: match[2] });
   }
   if (!tracked.size) throw new Error("unsafe-pinned-tree");
+  // ls-tree does not authenticate nested tree objects. Reconstruct them from
+  // the listing and bind every blob ID and mode to the pinned root tree.
+  const root = new Map();
+  for (const [path, pin] of tracked) {
+    const parts = path.split("/");
+    let dir = root;
+    for (const part of parts.slice(0, -1)) {
+      if (!dir.has(part)) dir.set(part, new Map());
+      dir = dir.get(part);
+      if (!(dir instanceof Map)) throw new Error("unsafe-pinned-tree");
+    }
+    const name = parts[parts.length - 1];
+    if (dir.has(name)) throw new Error("unsafe-pinned-tree");
+    dir.set(name, pin);
+  }
+  function treeId(dir) {
+    const entries = [...dir].sort(([a, x], [b, y]) => Buffer.compare(
+      Buffer.from(a + (x instanceof Map ? "/" : "")), Buffer.from(b + (y instanceof Map ? "/" : ""))));
+    const data = Buffer.concat(entries.flatMap(([name, value]) => {
+      const directory = value instanceof Map;
+      return [Buffer.from(`${directory ? "40000" : value.mode} ${name}\0`),
+        Buffer.from(directory ? treeId(value) : value.blob, "hex")];
+    }));
+    return createHash("sha1").update(`tree ${data.length}\0`).update(data).digest("hex");
+  }
+  if (treeId(root) !== tree) throw new Error("unsafe-pinned-tree");
   return tracked;
 }
 function verifyIndex(source, tracked) {

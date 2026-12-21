@@ -42,7 +42,7 @@ it("refuses output below a writable ancestor before reserving a file",()=>{
   expect(existsSync(file)).toBe(false);
 });
 
-it.skipIf(process.platform !== "darwin" && process.platform !== "linux")("reserves output in the opened directory even if its path is replaced", () => {
+it("reserves output in the opened directory even if its path is replaced", () => {
   const path = fixture(), root = dirname(path), dir = join(root, "out"), moved = join(root, "original"), input = join(root, "paths.txt"), output = join(dir, "plan.json");
   mkdirSync(dir, { mode: 0o700 });
   writeFileSync(input, `${path}\n`, { mode: 0o600 });
@@ -68,7 +68,8 @@ it.skipIf(process.platform !== "darwin" && process.platform !== "linux")("reserv
   expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err() {} }, noHolders)).toBe(1);
   expect(swapped).toBe(true);
   expect(existsSync(output)).toBe(false);
-  expect(readFileSync(join(moved, "plan.json"), "utf8")).toBe("");
+  if (process.platform === "linux" || process.platform === "darwin") expect(readFileSync(join(moved, "plan.json"), "utf8")).toBe("");
+  else expect(existsSync(join(moved, "plan.json"))).toBe(false);
 });
 
 it("loads the standalone source with native TypeScript stripping", () => {

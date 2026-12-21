@@ -1065,13 +1065,14 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
         audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; },binding,preparedPost);
       } finally { copy.close(); }
     }
-    // A cold writer census must not see our own SQLite transaction. Keep
-    // admission locked and rebuild the catalog and holder evidence afterwards.
-    if (options.beforeCommit) await options.beforeCommit();
-    const snapshot = catalogSnapshot(file), before = snapshot.stat;
-    const db = openSqliteRaw(file, { fileMustExist: true });
+    let db: ReturnType<typeof openSqliteRaw> | undefined;
     let transaction = false, post:AuditPost|undefined;
     try {
+      // A cold writer census must not see our own SQLite transaction. Keep
+      // admission locked and rebuild the catalog and holder evidence afterwards.
+      if (options.beforeCommit) await options.beforeCommit();
+      const snapshot = catalogSnapshot(file), before = snapshot.stat;
+      db = openSqliteRaw(file, { fileMustExist: true });
       const after = lstatSync(file, { bigint: true });
       if (after.dev !== before.dev || after.ino !== before.ino || after.nlink !== 1n) throw Error("catalog-changed");
       db.pragma("foreign_keys = ON");
@@ -1109,17 +1110,15 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       db.exec("COMMIT"); transaction = false;
       return { entries: p.entries, plan: p, digest: currentDigest, audit: auditFile };
     } catch (error) {
-      if (transaction) {
-        db.exec("ROLLBACK"); transaction = false;
-        if (preparedFile && preparedPlan && preparedDigest) {
-          try { audit(options.root, preparedPlan, preparedDigest, "rolled-back", preparedFile,undefined,binding,preparedPost ?? post); }
-          catch { throw Error("rollback-audit-failed", { cause: error }); }
-        }
+      if (transaction) { db!.exec("ROLLBACK"); transaction = false; }
+      if (preparedFile && preparedPlan && preparedDigest) {
+        try { audit(options.root, preparedPlan, preparedDigest, "rolled-back", preparedFile,undefined,binding,preparedPost ?? post); }
+        catch { throw Error("rollback-audit-failed", { cause: error }); }
       }
       throw error;
     } finally {
-      if (transaction) db.exec("ROLLBACK");
-      db.close();
+      if (transaction) db!.exec("ROLLBACK");
+      db?.close();
     }
   });
 }

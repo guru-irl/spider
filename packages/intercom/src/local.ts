@@ -698,6 +698,8 @@ export interface IntercomAccentOptions {
   /** The host defers delivery until Pi can start a turn again. */
   compacting?(): boolean;
   expireDeferred?(id: string): void;
+  /** Whether the host may accept a new inbound message now. */
+  inboundAllowed?(): boolean;
   accent?(ctx: ExtensionContext): string | undefined;
   onPeerSession?(session: SessionInfo): void;
 }
@@ -1669,6 +1671,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const messageGeneration = runtimeGeneration;
     const liveContext = getLiveContext(ctx, messageGeneration);
     if (!liveContext) {
+      return;
+    }
+    let admitted = false;
+    try { admitted = accentOptions?.inboundAllowed?.() ?? true; } catch { /* Fail closed if admission is unavailable. */ }
+    if (!admitted) {
+      emitMessageReceipt(message.id, "unknown", "Session admission is closed.");
       return;
     }
     if (historyMode === "unknown") {

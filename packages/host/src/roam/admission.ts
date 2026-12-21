@@ -787,9 +787,9 @@ export function hostTurnAllowed(gate: AdmissionGate, root: string = paths.global
 
 /** Pi dispatches extension commands before input hooks, so host-owned commands need the same gate. */
 export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: AdmissionGate, surface: 'host' | 'intercom' | 'herdr' = 'host'): T {
-  // Without deployment, refused sessions still report process presence and receive
-  // local mail. Herdr checks admission separately before reserving the session file.
-  const localOnly = () => surface !== 'host' && !deployEnrolled(paths.globalRoot);
+  // Herdr may report process presence without deploy enrollment. It checks
+  // admission separately before reserving the session file.
+  const localOnly = () => surface === 'herdr' && !deployEnrolled(paths.globalRoot);
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(gate.inspect());
   return new Proxy(pi, { get(target, key) {
     const value = Reflect.get(target, key, target);
@@ -831,8 +831,7 @@ export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: Admissi
       ? value.apply(target, args) : Promise.reject(new Error(ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY));
     if (key === "sendMessage") return (...args: unknown[]) => {
       const opts = args[1] as { triggerTurn?: boolean } | undefined;
-      const mailbox = surface === 'intercom' && localOnly();
-      if (!mailbox && !(opts?.triggerTurn ? hostWorkAllowed(gate) : hostTurnAllowed(gate))) throw new AdmissionClosedError(ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY);
+      if (!(opts?.triggerTurn ? hostWorkAllowed(gate) : hostTurnAllowed(gate))) throw new AdmissionClosedError(ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY);
       return value.apply(target, args);
     };
     if (key === "sendUserMessage") return (...args: unknown[]) => hostWorkAllowed(gate) ? value.apply(target, args) : undefined;

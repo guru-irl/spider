@@ -801,6 +801,12 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
   }
   expect(await restoreTrial(aggregate.driver,null,rows,aggregate.ports)).toEqual(receipt);
   expect(simulation.launches).toEqual(expected);
+  const changed=simulation.actions.get(expected[0])!,slot=join(f.site.runDir,run,changed,'act');
+  const reply=readdirSync(slot).filter(name=>/^exact-[0-9]+[.]json$/.test(name)).find(name=>JSON.parse(readFileSync(join(slot,name),'utf8')).action==='exact-terminal')!;
+  const path=join(slot,reply),saved=JSON.parse(readFileSync(path,'utf8'));
+  f.write(path,{...saved,result:{terminalId:'t999'}});
+  await expect(restoreTrial(aggregate.driver,null,rows,aggregate.ports)).rejects.toThrow('launch-unsettled');
+  expect(simulation.launches).toEqual(expected);
   expect(simulation.servicesRestored()).toBe(true);
 });
 it.each(['writer','restarter'])('holds before a protected launch when the fresh %s census fails',async problem=>{

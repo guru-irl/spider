@@ -232,7 +232,7 @@ export type RestartPorts = {
   verifyHome(site:Site,session:Session):Promise<boolean>;
   modelAvailable(site:Site,selection:RestartSelection):Promise<boolean>;
   snapshot(site:Site,sessions:readonly Session[]):Promise<ProcessSnapshot>;
-  exact(site:Site,inputs:RestartInputs):Promise<Parameters<typeof createExactLaunchAdapter>[0]>;
+  exact(site:Site,inputs:RestartInputs,q:Request):Promise<Parameters<typeof createExactLaunchAdapter>[0]>;
   replayInfo?(site:Site,core:RestartInputs['core'],terminal:string):Promise<unknown>;
   terminalInfo(site:Site,core:RestartInputs['core'],terminal:string):Promise<RestartTerminal>;
   setLabels?(site:Site,core:RestartInputs['core'],terminal:string,labels:Readonly<Record<string,string|null>>,session:string,action:string):Promise<void>;
@@ -407,7 +407,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   await migration(view);
   if (!view.owner) {
     await checkEnvironment(); verifyRestartPin(session,pin,inputs.selection);
-    const exact = await ports.exact(site,inputs), base = exact.base;
+    const exact = await ports.exact(site,inputs,q), base = exact.base;
     if (base.env.SPIDER_GLOBAL_ROOT !== site.root || base.env.PI_CODING_AGENT_DIR !== site.agentDir || base.machineId !== site.machine ||
         base.core.coreId !== inputs.core.coreId || base.core.socket !== inputs.core.socket || base.processIdentity.pid !== process.pid ||
         base.processIdentity.startIdentity !== processStartTime(process.pid)) throw Error('restart-unverified');

@@ -1,3 +1,5 @@
+import {recoveryJournal} from './deploy-recovery-journal';
+import {parseLaunchEvidence} from './deploy-health';
 import {restoreSyncRevoked} from './deploy-worker-evidence';
 import {restoreMacPointer} from './deploy-mac-pointer';
 import type {LegacyMacTree} from './deploy-mac';
@@ -49,8 +51,12 @@ export function reserveLaunch(site:Site,q:Request,spec:Buffer,inputs:Buffer):voi
   }
   publishEvidence(join(act,'started.json'),encode({pid:process.pid,birth}));
 }
+type RecoveryRestart=NonNullable<TrialActorIO['restart']>;
+type Exact=RecoveryRestart['exact'];
 export type LaunchIO={
-  restart:Omit<NonNullable<TrialActorIO['restart']>,'expectedWorker'|'snapshot'|'clock'|'terminalRun'|'migration'>;
+  restart:Omit<RecoveryRestart,'expectedWorker'|'snapshot'|'clock'|'terminalRun'|'migration'|'exact'> & {
+    exact(...args:Parameters<Exact>):Promise<Omit<Awaited<ReturnType<Exact>>,'journal'>>;
+  };
   exited(pid:number,birth:string):Promise<boolean>;
 };
 export function launchBindings(record:RetainedSite,site:Site,source:LedgerSources,legacy:SiteBootstrap,io:LaunchIO,
@@ -76,6 +82,13 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
   function grant(root:Root,step:Request['step'],session?:string){
     return recoveryGrant(record,root,step,session);
   }
+  function checkReply(q:Request,inputs:unknown){
+    if(q.step!=='restart')return;
+    const parsed=parseRestartInputs(inputs),index=parsed.sessions.findIndex(s=>s.home.sessionId===q.session);
+    const rows=recoveryJournal(site,q,parsed).read(q.action);
+    const launch=parseLaunchEvidence(strictFleetJson(privateBytes(artifactPath(site,q.run,q.action,'act',`launch-${index}.json`),1048576)));
+    requireSite(launch.session===q.session && launch.action===q.action && rows.length===3 && rows[2].result.terminalId===launch.terminal.new,'launch-journal');
+  }
   async function existing(q:Request,inputs:unknown):Promise<boolean>{
     const dir=dirname(dirname(artifactPath(site,run,q.action,'act','request.json')));
     if(!lstatSync(dir,{throwIfNoEntry:false}))return false;
@@ -91,6 +104,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
         {primary:Artifact;artifacts:Artifact[];owner:{pid:number;birth:string};boot:string};
       requireSite(receipt.outcome==='success' && result.boot===await localBootId() && same(result.owner,started) &&
         same(successReceipt(site,q,{...result.primary,artifacts:result.artifacts},result.boot),receipt),'launch-unsettled');
+      checkReply(q,inputs);
       return true;
     } catch {throw Error(`launch-unsettled:${q.session??q.step}`);}
   }
@@ -139,7 +153,10 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
       requireSite(settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits') && restoreSyncRevoked(record),'settlement-missing');
       return {ok:true};
     },
-    restart:{...io.restart,async migration(target,q,preparing){
+    restart:{...io.restart,async exact(target,inputs,q){
+      requireSite(same(target,site),'launch-mismatch');
+      return {...await io.restart.exact(site,inputs,q),journal:recoveryJournal(site,q,inputs)};
+    },async migration(target,q,preparing){
       const root=state.roots.find(row=>row.intent.step==='restore' && row.intent.target===site.machine && !row.result);
       requireSite(root && same(target,site) && same(grant(root,'restart',q.session).request,q),'restart-grant');
       await settled(root);
@@ -255,6 +272,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
       const expected=approvedWrapper(record.stage,record.manifest,record.approval.manifestSha256);
       requireSite(captureLegacyShim(snapshot.loader).sha256===expected.sha256,'wrapper-mismatch');
       const result=await execute(q);
+      checkReply(q,inputs);
       if(q.step==='resume'){
         await health();
         const a=await readAdmission(site.root);

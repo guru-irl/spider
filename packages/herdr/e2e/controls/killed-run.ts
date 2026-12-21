@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, constants, statSync, existsSync, readFileSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { userInfo } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createSuite, type Suite } from '../harness/suite.js';
@@ -38,7 +38,16 @@ export async function holdCleanupFixture(suite: Suite, runnerRoot: string, phase
 }
 
 export function cleanupRunnerEnv(fenced: Suite['env'], searchPath = process.env.PATH ?? ''): Record<string, string> {
-  return { ...fenced };
+  // This runner packs the checkout again. Keep the ordinary fixture PATH unchanged.
+  for (const dir of searchPath.split(':')) {
+    if (!isAbsolute(dir)) continue;
+    const command = join(dir, 'pnpm');
+    try {
+      accessSync(command, constants.X_OK);
+      if (statSync(command).isFile()) return { ...fenced, PATH: `${fenced.PATH}:${dir}` };
+    } catch { continue; }
+  }
+  throw new Error('The cleanup runner needs pnpm on PATH');
 }
 
 async function startVictim(suite: Suite, label: string, phase: 'daemon' | 'destination'): Promise<{ process: OwnedProcess; ready: Ready; log: string }> {

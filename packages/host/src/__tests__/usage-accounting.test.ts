@@ -26,6 +26,21 @@ import { windowedHistory } from "./fixtures/windowed-session.js";
 import { testScratchPath } from "./testutil.js";
 import { v0SessionCatalog } from "../../../roam/src/relocate/session-catalog";
 
+const probeFailures = vi.hoisted(() => ({ poll: false, injection: false }));
+vi.mock("@spider/subagents", async original => {
+  const actual = await original<typeof import("@spider/subagents")>();
+  return { ...actual, pollPendingMessages: (...args: Parameters<typeof actual.pollPendingMessages>) => {
+    if (probeFailures.poll) throw new Error("probe-poll-failure");
+    return actual.pollPendingMessages(...args);
+  } };
+});
+vi.mock("../injection-snapshot", async original => {
+  const actual = await original<typeof import("../injection-snapshot")>();
+  return { ...actual, readInjectionSnapshot: (...args: Parameters<typeof actual.readInjectionSnapshot>) => {
+    if (probeFailures.injection) throw new Error("probe-injection-failure");
+    return actual.readInjectionSnapshot(...args);
+  } };
+});
 const projectResolutions = vi.hoisted(() => vi.fn());
 vi.mock("@spider/db-core", async original => {
   const actual = await original<typeof import("@spider/db-core")>();
@@ -70,6 +85,50 @@ function stores(cwd: string) {
   } finally { global.close(); }
 }
 const empty = { project: false, repo: false, registrations: [] };
+
+it("organism startup leaves an existing unregistered worktree schema unchanged", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root();
+  controlConfig("set", cwd, "organism.enabled", true);
+  const project = resolveProject(cwd, { mode: "read-only" });
+  const db = openDbAt(project.dbPath, "worktree");
+  try {
+    const schema = () => db.prepare("SELECT name FROM sqlite_schema ORDER BY name").pluck().all();
+    const before = schema();
+    const f = setup(cwd);
+    await f.emit("session_start", { reason: "startup" });
+    expect(schema()).toEqual(before);
+    expect(stores(cwd)).toEqual({ project: true, repo: false, registrations: [] });
+  } finally { db.close(); }
+});
+
+it("startup poll failure does not write an unregistered store", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root();
+  const project = resolveProject(cwd, { mode: "read-only" });
+  const db = openDbAt(project.dbPath, "worktree");
+  try {
+    const f = setup(cwd);
+    probeFailures.poll = true;
+    try { await f.emit("session_start", { reason: "startup" }); } finally { probeFailures.poll = false; }
+    expect(db.prepare("SELECT description FROM events").all()).toEqual([]);
+    expect(stores(cwd)).toEqual({ project: true, repo: false, registrations: [] });
+  } finally { db.close(); }
+});
+
+it("child injection failure does not write an unregistered store", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  const cwd = root();
+  const project = resolveProject(cwd, { mode: "read-only", explicitCwd: true });
+  const db = openDbAt(project.dbPath, "worktree");
+  try {
+    const f = setup(cwd);
+    probeFailures.injection = true;
+    try { await f.emit("before_agent_start", { prompt: "hi", systemPromptOptions: { sections: {} } }); } finally { probeFailures.injection = false; }
+    expect(db.prepare("SELECT description FROM events").all()).toEqual([]);
+    expect(stores(cwd)).toEqual({ project: true, repo: false, registrations: [] });
+  } finally { db.close(); }
+});
 
 it("a first worktree write creates both native stores and the owning session", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");

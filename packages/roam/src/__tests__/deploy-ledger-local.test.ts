@@ -240,6 +240,13 @@ it("home committed and repo still v14", async () => {
   const repo = await local.applyUnit(repoCut,f.units[1]);
   expect(f.read(repoCut,repo).files).toEqual([{path:f.repoPath,status:"committed"}]);
   expect([f.version(f.f.workFiles[0]),f.version(f.repoPath)]).toEqual([15,15]);
+  // A retry of the base pass must still authenticate the committed repo.
+  const reopened=createLocal({...f.ports,committedProof:async (_cut:LocalCut,unit:Unit)=>{
+    expect(unit.id).toBe("repo");return proof;
+  }});
+  const retry=f.cut();
+  const checked=await reopened.checkLocal(retry,f.units[0]);
+  expect(f.read(retry,checked).files.every((file:{status:string})=>file.status==="committed")).toBe(true);
   const home = openDbReadOnly(f.f.workFiles[0])!;
   try {
     expect(home.prepare("SELECT goal FROM ledger_work ORDER BY display_number").pluck().all()).toEqual(["B","Repo original"]);

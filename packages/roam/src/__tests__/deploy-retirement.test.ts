@@ -58,3 +58,23 @@ test("an absent per-site retirement is an explicit authenticated skip",()=>{
   const wrong={...scope,retire:{}};
   expect(()=>verifyRetirementInputs(spec,other,f.document,{...f.auth,scope:()=>wrong})).toThrow();
 });
+
+test("replay recomputes disposable table and content totals from pinned entries",()=>{
+  const content={openTodos:1,todos:2,decisions:3,runs:4,sessions:5};
+  const entry={kind:"disposable-registration",table:"projects",id:1,rowDigest:h("e"),paths:["/trees/a","/trees/a/store.db"],
+    stores:[{path:"/trees/a/store.db",sha256:h("f"),counts:content}]};
+  const expected=bytes([entry]),expectRef=ref("expect.json",expected,"in",h("a"));
+  const doc=ref("inputs.json",bytes({version:1,verb:"catalog:retire",mode:"retire",expect:expectRef,protect:protectRef}),"inputs",h("c"));
+  const files=new Map([[canonicalJson(doc),bytes({version:1,verb:"catalog:retire",mode:"retire",expect:expectRef,protect:protectRef})],
+    [canonicalJson(expectRef),expected],[canonicalJson(protectRef),protectBytes]]);
+  const verify=(runs:number,prefix:string)=>{
+    const approved={...retire,expectSha256:hash(expected),disposablePrefixes:[prefix],counts:{...retire.counts,absent:0,legacy:0,
+      disposable:1,tables:{projects:1},content:{...content,stores:1,runs}}};
+    const scoped={...scope,retire:{[machine]:approved}};
+    return verifyRetirementInputs({...spec,cut:{scope:hash(bytes(scoped))}},machine,doc,
+      {scope:()=>scoped,read:(_spec,_target,pin)=>files.get(canonicalJson(pin))!});
+  };
+  expect(verify(4,"/trees")).toMatchObject({mode:"retire"});
+  expect(()=>verify(5,"/trees")).toThrow();
+  expect(()=>verify(4,"/tree")).toThrow();
+});

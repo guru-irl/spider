@@ -53,15 +53,17 @@ test("selects exact approval bytes and separates orphan bindings without changin
   expect(JSON.stringify(result)).not.toContain(f.root);
 });
 
-test("selected stale binding passes approval, retireStep and replay on the same bytes",async()=>{
+test.each([false,true])("selected binding passes approval, retireStep and replay (disposable: %s)",async disposable=>{
   const f=fixture();await setAdmission(f.root,run,"closed");
-  const selected=await selectRetirement(f), expected=readFileSync(join(f.root,"roam/deploy/cut-inputs",`${selected.expectSha256}.json`)),
+  const extra=disposable?{disposablePrefixes:[f.project]}:{};
+  const selected=await selectRetirement({...f,...extra}), expected=readFileSync(join(f.root,"roam/deploy/cut-inputs",`${selected.expectSha256}.json`)),
     protection=readFileSync(join(f.root,"roam/deploy/cut-inputs",`${selected.protectSha256}.txt`));
+  if(disposable) expect(selected.counts).toMatchObject({disposable:2,tables:{projects:1,session_bindings:1}});
   const machines=[machine,...Array.from({length:7},(_,i)=>`00000000-0000-4000-8000-${String(i+1).padStart(12,"0")}`)],
     digest="a".repeat(64),workers=Object.fromEntries(machines.map(id=>[id,digest])), window={start:1,end:Number.MAX_SAFE_INTEGER};
   const scope:Scope={machines:machines.map((id,i)=>({id,core:`core-${i}`,build:digest})),controller:machine,router:machine,command:digest,successor:null,
     helper:digest,policy:digest,release:digest,environment:"isolated",limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1234,planBytes:5678}])),
-    retire:{[machine]:{expectSha256:selected.expectSha256!,protectSha256:selected.protectSha256,counts:selected.counts}}};
+    retire:{[machine]:{...extra,expectSha256:selected.expectSha256!,protectSha256:selected.protectSha256,counts:selected.counts}}};
   const described=describeCutScope(scope,window),scopeFile=join(f.root,"scope.json");writeFileSync(scopeFile,canonicalJson(scope),{mode:0o600});
   saveCutInput(f.root,scopeFile,{scopeSha256:described.scopeSha256,contextSha256:described.contextSha256,environment:"isolated",window,mode:"trial"});
   const base:FleetSpec={version:2,run,hub:machine,machines,readyAt:1,archiveSha256:digest,releaseSha256:digest,schema:15,runtime:"node",
@@ -100,7 +102,9 @@ test("selected stale binding passes approval, retireStep and replay on the same 
     expectSha256:sha(expected),protectSha256:sha(protection)}});
   const observation=await provider.observe(site,{...q!,role:"observe",nonce:"33333333-3333-4333-8333-333333333333"},"33333333-3333-4333-8333-333333333333");
   expect(observation.action).toBe(action);
-  expect(JSON.parse(readFileSync(artifactPath(site,run,action,"act","retire-audit.json"),"utf8")).plan.observations)
+  const audit=JSON.parse(readFileSync(artifactPath(site,run,action,"act","retire-audit.json"),"utf8"));
+  if(disposable) expect(audit.plan.removed.session_bindings[0].row.session_id).toBe("session");
+  else expect(audit.plan.observations)
     .toContainEqual(expect.objectContaining({entry:expect.objectContaining({sessionId:"session"}),liveness:expect.objectContaining({transcript:"transcript-unlocated"})}));
 });
 

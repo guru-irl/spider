@@ -1,4 +1,4 @@
-import { readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
+import { readPinnedStatuses, readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
 import {provisionSyncHelper} from '../deploy-sync-provision';
 import Database from "better-sqlite3";
 import { getLoadablePath } from "sqlite-vec";
@@ -616,6 +616,9 @@ it('provisions the shared helper with the installed policy, not a bundled native
     env:{},encoding:'utf8',timeout:10000});
   expect(result.status,result.stderr).toBe(0);expect(result.stdout).toBe('function');
   const store=join(root,'stream.db'),db=new Database(store);
+  const cached={machineId:PEER,observedAt:101,connected:true,lastSyncAt:115,failure:null,
+    cursors:[{storeKey:'global',stream:PEER,through:0}]};
+  const localValue=(observation:unknown)=>`spider-local:sync-peer:${JSON.stringify([PEER,{observation}])}`;
   try {
     db.exec(`PRAGMA user_version=14;
       CREATE TABLE roam_meta(id INTEGER, machine_id TEXT, stream_id TEXT, store_key TEXT);
@@ -624,6 +627,8 @@ it('provisions the shared helper with the installed policy, not a bundled native
       CREATE TABLE roam_receipts(peer_machine TEXT,peer_stream TEXT,after_seq INTEGER,batch_id TEXT);`);
     db.prepare('INSERT INTO roam_meta VALUES (1,?,?,?)').run(HUB,PEER,'global');
     db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run(PEER,HUB,0);
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run('',localValue(cached),0);
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run('','spider-local:other:["private",42]',0);
   } finally {db.close();}
   chmodSync(store,0o600);
   const before=readFileSync(store);
@@ -634,7 +639,19 @@ it('provisions the shared helper with the installed policy, not a bundled native
     changesSha256:empty,receiptsSha256:empty,originsSha256:empty,historySha256:expect.stringMatching(/^[0-9a-f]{64}$/),
     cursorsSha256:createHash('sha256').update(JSON.stringify(cursors)).digest('hex'),
   }}]);
+  const status=()=>readPinnedStatuses(local,[store],[{machine:PEER,startedAt:100,finishedAt:120,code:0,reason:'complete'}]);
+  expect(status()).toEqual([{machine:PEER,lastSyncAt:115,connected:true,backlog:0,observedAt:expect.any(Number)}]);
   expect(readFileSync(store)).toEqual(before);
+  const change=(sql:string,...values:unknown[])=>{const copy=new Database(store);try{copy.prepare(sql).run(...values);}finally{copy.close();}};
+  change('INSERT INTO roam_changes VALUES (?)',1);
+  expect(status()[0].backlog).toBe(1);
+  for(const row of [{...cached,observedAt:90},{...cached,connected:false},{...cached,lastSyncAt:130},{...cached,cursors:[]},
+    {...cached,cursors:[...cached.cursors,...cached.cursors]},{...cached,cursors:[{...cached.cursors[0],through:2}]}]){
+    change("UPDATE roam_cursors SET peer_stream=? WHERE peer_machine='' AND peer_stream LIKE 'spider-local:sync-peer:%'",localValue(row));
+    expect(status).toThrow('delivery-reader-failed');
+  }
+  change('INSERT INTO roam_cursors VALUES (?,?,?)','','not-local',0);
+  expect(child).toThrow('delivery-reader-failed');
   writeFileSync(`${store}-wal`,'unsettled',{mode:0o600});
   expect(child).toThrow();
   unlinkSync(`${store}-wal`);

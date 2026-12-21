@@ -144,7 +144,9 @@ export function preparedJournal(spec:MigrationSpec,ports:MigrationPorts,scope:im
   return {seed:s,plan};
 }
 
-export async function exerciseApplyJoin(setup:Setup):Promise<void>{
+export type ScanFault='replaced backup B'|'owner before read'|'owner after read'|'journal changed during read'|
+  'changed distributed plan'|'wrong local plan member'|'foreign backup reply';
+export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<void>{
   const {hub,run,controller,root,dir,base,peers,sha,machines,os,put}=setup;
   const window={start:500,end:setup.window.end};
   const map=<T>(f:(m:string)=>T)=>Object.fromEntries(machines.map(m=>[m,f(m)]));
@@ -370,6 +372,23 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   expect(decision.binding.scopeDocument.helper).toEqual(state.spec.cut.helper);
   expect(waitingForPlan(state)).toBe(sha);expect(writes).toEqual([]);
   writeFileSync(location.answer,encodePlanAnswer(readFileSync(location.request),'approve'),{flag:'wx',mode:0o600});
+  if(fault){
+    const reasons:Record<ScanFault,string>={
+      'replaced backup B':'backup-held',
+      'owner before read':'migration-quiet-required',
+      'owner after read':'migration-quiet-required',
+      'journal changed during read':'Journal changed before writing',
+      'changed distributed plan':'evidence-mismatch',
+      'wrong local plan member':'apply-scan-unverified',
+      'foreign backup reply':'apply-scan-unverified',
+    };
+    await expect(launchDeploy(root,{resume:run})).rejects.toThrow(reasons[fault]);
+    const held=await record!.read();
+    expect(held.firstApply).toBeNull();
+    expect(held.children.some(c=>c.verb==='db:apply')).toBe(false);
+    expect(writes).toEqual([]);
+    return;
+  }
   await launchDeploy(root,{resume:run});
   expect((await record!.read()).outcome).toBe('completed');
   expect(writes).toEqual(order);expect(events).not.toContain('contain');

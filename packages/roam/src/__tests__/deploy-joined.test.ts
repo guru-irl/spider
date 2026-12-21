@@ -2,7 +2,7 @@ import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import * as composition from '../deploy-compose';
-import {exerciseApplyJoin,preparedJournal} from './deploy-apply-join-fixture';
+import {exerciseApplyJoin,preparedJournal,type ScanFault} from './deploy-apply-join-fixture';
 import {installHubJoin,hubOwner,installedOwner,type HubJoin} from '../deploy-hub-install';
 import {decisionFiles,verifyDecision,waitingForPlan} from '../deploy-apply-decision';
 import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts} from '../deploy-cut-decision';
@@ -526,14 +526,21 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
 });
 
 
-test('the injected HubJoin carries a saved apply from launch through the plan wait to all eight adoptions',async()=>{
+async function joinedApply(fault?:ScanFault){
   const setup=await setupLaunch();
   os.peerHomes=true;
   await exerciseApplyJoin({...setup,run,hub,controller,machines,os,async start(join:HubJoin){
     await driveTrial(setup.root,run,setup.dir,hubOwner(setup.root,join),'apply');
-  }});
+  }},fault);
+}
+
+test('the injected HubJoin carries a saved apply from launch through the plan wait to all eight adoptions',async()=>{
+  await joinedApply();
 });
 
+test.each(['replaced backup B','owner before read','owner after read','journal changed during read',
+  'changed distributed plan','wrong local plan member','foreign backup reply'] as const)(
+  'joined conversion holds before the first write: %s',async fault=>{await joinedApply(fault);});
 
 test('unregistered apply refuses before looking up or consuming an approval',async()=>{
   const {root,base,sha,window}=await setupLaunch();

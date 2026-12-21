@@ -342,6 +342,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   if (q.role !== 'act' || !isDeepStrictEqual(roster.sessions,inputs.sessions) || ports.expectedWorker(site,q) !== q.workerSha256) throw Error('restart-input-invalid');
   const scope = verifySpec(site,q,inputs,ports);
   const session = inputs.sessions.find(item => item.home.sessionId === q.session)!;
+  if (!session.placement) throw Error('placement-unverified');
   const pins = readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict), pin = pins.find(item => item.session === q.session);
   if (!pin) throw Error('restart-census-invalid');
   if (inputs.strict === 'migration') {
@@ -474,6 +475,7 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       if (q.role !== 'observe' || nonce !== q.nonce || ports.expectedWorker(site,q) !== q.workerSha256) throw Error('restart-input-invalid');
       const inputs = ports.readInputs(site,q,parseRestartInputs);
       const scope = verifySpec(site,q,inputs,ports);
+      if (!inputs.sessions.find(item => item.home.sessionId === q.session)?.placement) throw Error('placement-unverified');
       readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict);
       const admission = await readAdmission(site.root);
       if (admission.state !== 'valid' || admission.mode !== 'roster' || admission.run !== q.run || admission.generation !== inputs.generation ||

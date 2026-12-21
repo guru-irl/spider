@@ -198,7 +198,7 @@ export function createAdoptionProvider(ports:AdoptionPorts):AdoptionProvider {
       const launch = readLaunch(site,proof);
       healthAssert(launch.session === session.home.sessionId);
       const checked = await checkAdoption(site,session,input.build,proof);
-      if (!checked.ok && checked.reason === 'placement-mismatch') throw Error('placement-mismatch');
+      if (!checked.ok && (checked.reason === 'placement-mismatch' || checked.reason === 'placement-unverified')) throw Error(checked.reason);
       healthAssert(checked.ok);
       launches.set(session.home.sessionId,launch);
     }
@@ -323,6 +323,7 @@ function readLaunch(site:Site,proof:RestartEvidence):LaunchEvidence {
 export async function checkAdoption(site: Site, saved: Session, build: string, restart?: RestartEvidence): Promise<Check> {
   try {
     const row = parseSession(saved), original = row.home.owner;
+    if (!row.placement) return fail('placement-unverified');
     if (!original || row.home.machine !== site.machine || !buildPattern.test(build) || !restart || !restart.launch ||
         typeof restart.pi !== "string" || !isAbsolute(restart.pi) || resolve(restart.pi) !== restart.pi || !/^[a-f0-9]{64}$/.test(restart.brokerSha256) || !Array.isArray(restart.previousBrokers) ||
         restart.previousBrokers.some(broker => !broker || !Number.isSafeInteger(broker.pid) || broker.pid <= 0 || typeof broker.birth !== "string" || !broker.birth)) return fail("owner-drift");

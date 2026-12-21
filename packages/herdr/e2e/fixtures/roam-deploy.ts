@@ -58,7 +58,7 @@ function stamp(bytes: Buffer) {
 
 // Keep manager processes in the same ledger as the cores. A bootstrap cannot
 // reply until spawnOwned has recorded both the detached PID and its birth.
-async function manager(suite: Suite, site: Site, target: Site) {
+async function manager(suite: Suite, site: Site, target: Site, sites: readonly Site[]) {
   const socket = assertSocketPath(suite.root, join(site.ports, 'm.s'));
   const domain = `gui/${process.getuid!()}`;
   const children = new Map<string, OwnedProcess>();
@@ -132,7 +132,7 @@ async function manager(suite: Suite, site: Site, target: Site) {
   for (const file of [site.launchctl, site.systemctl, site.hc])
     await writeFile(file, `#!${process.execPath}\n${program}`, { mode: 0o700, flag: 'wx' });
   await publish(join(site.ports, 'ports.json'), { socket, core: suite.cores!.wrapper, target: target.alias,
-    targetPorts: target.ports, route: { HC_SESSION: site.core.namespace, HC_SOCKET: site.core.socket,
+    targetPorts: target.ports, roots: Object.fromEntries(sites.map(s => [s.alias, s.root])), route: { HC_SESSION: site.core.namespace, HC_SOCKET: site.core.socket,
       XDG_STATE_HOME: site.env.XDG_STATE_HOME, XDG_CONFIG_HOME: site.env.XDG_CONFIG_HOME, HOME: site.home, TMPDIR: site.env.TMPDIR } });
   const server = createServer(client => {
     connections.add(client);
@@ -317,7 +317,7 @@ export async function deployFixture(suite: Suite, options: { boxes: number; lega
     const sites = await stageSites(suite, options.boxes, options.legacy ?? false);
     const [hub, target] = sites;
     for (const site of sites) {
-      managers.push(await manager(suite, site, target));
+      managers.push(await manager(suite, site, target, sites));
       validateManagers(site);
       const args = [site.cli, 'roam', 'status', '--json'];
       const result = site === hub ? await suite.invoke(process.execPath, args, site.env, site.home) :

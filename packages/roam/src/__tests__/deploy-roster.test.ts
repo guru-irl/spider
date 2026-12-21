@@ -305,7 +305,10 @@ test("resume follows the last entry's branch rather than a sibling or assistant 
     {type:"message",id:"d",parentId:"b",timestamp:"2026-01-01T00:00:04.000Z",message:{role:"assistant",provider:"physical",model:"physical-model",content:[],timestamp:1}},
   ];
   writeFileSync(file, rows.map(row => JSON.stringify(row)).join("\n")+"\n",{mode:0o600});
+  chmodSync(file,0o644);
   expect(readSelection(file)).toEqual({provider:"fixture",model:"router",thinking:"high"});
+  chmodSync(file,0o666);
+  expect(()=>readSelection(file)).toThrow('invalid-session');
 });
 
 test('pins the stopped transcript only if the saved leaf and bytes remain in its history',()=>{

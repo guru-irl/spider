@@ -226,7 +226,17 @@ it('reclaims a dead holder after its identity was cached while waiting', async (
   child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); await once(child, 'spawn');
   const pid = child.pid!, startIdentity = processStartTime(pid)!;
   await writePrivateJson(join(root!, 'locks', hash('dies'), 'holder.json'), { version: 1, pid, startIdentity, number: 1 });
+  // Killing the holder during the first identity read can make ownership uncertain.
+  const readStart = processIdentity.processStartTime;
+  const observed = new Promise<string>(resolve => {
+    vi.spyOn(processIdentity, 'processStartTime').mockImplementation(target => {
+      const identity = readStart(target);
+      if (target === pid && identity === startIdentity) resolve('observed');
+      return identity;
+    });
+  });
   const waiting = withProcessLock(root!, 'dies', async () => 'acquired');
+  expect(await Promise.race([observed, waiting])).toBe('observed');
   const closed = once(child, 'close'); child.kill(); await closed; child = undefined;
   expect(await waiting).toBe('acquired');
   expect(await readdir(join(root!, 'locks', hash('dies')))).toEqual([]);

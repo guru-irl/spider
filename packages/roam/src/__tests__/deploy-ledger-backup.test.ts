@@ -8,7 +8,7 @@ import Database from "better-sqlite3";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { artifactPath, type Artifact, type Site, type Stage } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
-import { backup, verifyBackupSet, type BackupPorts, type Inventory } from "../deploy-ledger-backup";
+import { backup, verifiedSyncCopies, verifyBackupSet, type BackupPorts, type Inventory } from "../deploy-ledger-backup";
 
 type At = Stage["manifest"]["from"];
 const run = "00000000-0000-4000-8000-000000000001";
@@ -324,4 +324,25 @@ it("does not publish when the source changes while its pin is recorded", async (
   await expect(backup(f.site, f.inventory, "A", p, at)).rejects.toThrow();
   expect(readFileSync(f.transcript, "utf8")).toBe("two\n");
   expect(readdirSync(dirname(artifactPath(f.site, at.run, at.action, at.slot, "backup.json")))).not.toContain("backup.json");
+});
+
+
+it('sync reads the exact A copies, never a replacement file or the live catalog',async()=>{
+  const f=fixture(),at=f.action('a');
+  const catalog=join(f.root,'spider.db'),journal=join(f.root,'roam/journal.db'),config=join(f.root,'roam/config.json');
+  mkdirSync(dirname(journal),{mode:0o700});
+  for(const file of [catalog,journal]){
+    const db=new Database(file);db.exec('CREATE TABLE item (id INTEGER)');db.close();chmodSync(file,0o600);
+  }
+  writeFileSync(config,'{}',{mode:0o600});
+  const inventory={...f.inventory,stores:[catalog,journal],state:[...f.inventory.state,config]};
+  const ref={from:at,artifact:await backup(f.site,inventory,'A',f.p,at)};
+  const copies=verifiedSyncCopies(f.site,ref);
+  expect(copies.catalog).not.toBe(catalog);
+  expect(copies.journal).not.toBe(journal);
+  expect(readFileSync(copies.catalog)).toEqual(readFileSync(catalog));
+  expect(readFileSync(copies.journal)).toEqual(readFileSync(journal));
+  expect(copies.configSha256).toBe(hash(Buffer.from('{}')));
+  writeFileSync(copies.journal,'changed');
+  expect(()=>verifiedSyncCopies(f.site,ref)).toThrow('backup-held');
 });

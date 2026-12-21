@@ -12,7 +12,7 @@ import {readCold} from './deploy-hub-bindings';
 import {readBound} from './deploy-ledger-receipts';
 import {reopenPlan} from './deploy-ledger-write-worker';
 import type {LedgerPlan} from './deploy-ledger-plan';
-import {ledgerReaders,type Driver,type ReadyPorts,type Pin} from './deploy-ledger';
+import {confirmedHubCuts,ledgerReaders,type Driver,type ReadyPorts,type Pin} from './deploy-ledger';
 import type {SiteReadiness} from './deploy-preflight';
 import type {HubChannel} from './deploy-hub-channel';
 import type {MigrationJournal} from './fleet-migration';
@@ -111,7 +111,8 @@ export function physicalReady(hub:Site,journal:Pick<MigrationJournal,'read'>,cha
     async withHub(d,expected,verify){
       const files=await planFiles(d),global=files.filter(f=>f.machine===hub.machine && f.inventory.scope==='global');
       check(global.length===1 && global[0].manifest===expected.manifest && global[0].inventory.file.path===join(hub.root,'spider.db'));
-      withStore(global[0],db=>verify(ledgerReaders(db)));
+      const cuts=confirmedHubCuts(files,hub.machine);
+      withStore(global[0],db=>verify(ledgerReaders(db,cuts)));
     },
     async verifyDelivery(d,store){
       const files=(await planFiles(d)).filter(f=>f.inventory.storeKey===store.key);

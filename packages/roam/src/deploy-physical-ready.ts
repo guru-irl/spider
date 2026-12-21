@@ -12,7 +12,7 @@ import {readCold} from './deploy-hub-bindings';
 import {readBound} from './deploy-ledger-receipts';
 import {reopenPlan} from './deploy-ledger-write-worker';
 import type {LedgerPlan} from './deploy-ledger-plan';
-import {ledgerReaders,type Driver,type ReadyPorts,type Pin} from './deploy-ledger';
+import {confirmedHubCuts,ledgerReaders,type Driver,type ReadyPorts,type Pin} from './deploy-ledger';
 import type {SiteReadiness} from './deploy-preflight';
 import type {HubChannel} from './deploy-hub-channel';
 import type {MigrationJournal} from './fleet-migration';
@@ -87,10 +87,13 @@ export function physicalReady(hub:Site,journal:Pick<MigrationJournal,'read'>,cha
           const began=Date.now(),result=await channel.refresh(machine,{kind:'readiness',nonce:randomUUID()},state.revision);
           check(result.kind==='readiness' && result.pin.machine===machine && result.pin.ref.artifact.name==='readiness.json');
           const row=readBound(result.pin.ref,await channel.fresh(result.pin)) as SiteReadiness;
+          const stopped=spec.homes.filter(h=>h.machine===machine).map(h=>({...h,owner:null}));
           check(row.revision===state.revision && row.machine===machine && row.specSha256===state.specSha256 &&
-            row.workerSha256===spec.workers[machine] && row.settingsSha256===spec.settings[machine] && row.compatible && row.reserved &&
-            'inhibited' in row && row.inhibited && row.routerHandoff && row.reloadDrain && !row.homes.length && !row.busy.length &&
-            row.at>=began && row.at<=Date.now() && Date.now()-row.at<=120000);
+            row.authoritySha256===spec.authoritySha256 && row.scopeSha256===spec.scopeSha256 &&
+            row.workerSha256===spec.workers[machine] && row.settingsSha256===spec.settings[machine] && row.compatible===true && row.reserved===true &&
+            'inhibited' in row && row.inhibited===true && row.routerHandoff===true && row.reloadDrain===true &&
+            canonicalJson(row.homes)===canonicalJson(stopped) && Array.isArray(row.busy) && !row.busy.length &&
+            Number.isSafeInteger(row.at) && row.at>=began && row.at<=Date.now() && Date.now()-row.at<=120000);
         }
       }
     },
@@ -108,7 +111,8 @@ export function physicalReady(hub:Site,journal:Pick<MigrationJournal,'read'>,cha
     async withHub(d,expected,verify){
       const files=await planFiles(d),global=files.filter(f=>f.machine===hub.machine && f.inventory.scope==='global');
       check(global.length===1 && global[0].manifest===expected.manifest && global[0].inventory.file.path===join(hub.root,'spider.db'));
-      withStore(global[0],db=>verify(ledgerReaders(db)));
+      const cuts=confirmedHubCuts(files,hub.machine);
+      withStore(global[0],db=>verify(ledgerReaders(db,cuts)));
     },
     async verifyDelivery(d,store){
       const files=(await planFiles(d)).filter(f=>f.inventory.storeKey===store.key);

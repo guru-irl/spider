@@ -251,6 +251,9 @@ it('binds the replacement service to its own converted install and rechecks the 
   await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
   expect(hash(readFileSync(f.unitPath))).toBe(planned);
   expect(installedService(record)).toEqual({label:f.job.label,prior:f.job.definitionSha256,successor:planned});
+  // Keep the entire receipt chain intact. Only the approved successor differs.
+  const changed={...record,snapshot:{...record.snapshot,publication:{...record.snapshot.publication!,serviceSha256:oldSha}}};
+  expect(()=>installedService(changed)).toThrow('trial-manager-replacement');
   const latch=m.state.firstApply;m.state.firstApply=null;
   expect(()=>installedService(record)).toThrow();m.state.firstApply=latch;
   const entry=m.state.targets[0].history[0],before=entry.inputsSha256;
@@ -270,23 +273,29 @@ it('reloads the pinned disabled supervisor only after the new unit is present an
     coreUnit:'spider-core.service',globalRoot:f.site.root,mode:'v0'})));
   Object.assign(record.snapshot,{installed:{packageDir:f.oldPkg,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.oldPkg}},
     jobs:[f.job],publication:{directory:f.deps.managerDirectory,serviceSha256:planned,home:f.deps.home}});
+  const original=readFileSync(f.unitPath);
   const mutations:string[]=[];
-  let fault='',reloaded=false;
+  let fault='',reloaded=false,dirtyPrior=false,revertUnit=false;
   const manager:ManagerCommandPorts={platform:'linux',directory:f.deps.managerDirectory,uid:process.getuid!(),async run(argv){
     const reply=(text:string)=>({code:0,stdout:Buffer.from(text),stderr:Buffer.alloc(0)});
     expect(argv.slice(0,2)).toEqual(['/usr/bin/systemctl','--user']);
     const changed=hash(readFileSync(f.unitPath))===planned;
     if(argv[2]==='daemon-reload'){
       expect(argv).toHaveLength(3);expect(changed).toBe(true);expect(fault).toBe('');
-      mutations.push('reload');await new Promise<void>(resolve=>setImmediate(resolve));reloaded=true;return reply('');
+      mutations.push('reload');await new Promise<void>(resolve=>setImmediate(resolve));
+      if(revertUnit)writeFileSync(f.unitPath,original);
+      reloaded=true;return reply('');
     }
     expect(argv.slice(2,4)).toEqual(['show',f.job.label]);
     const fields:Record<string,string>={Id:f.job.label,LoadState:'loaded',ActiveState:'inactive',MainPID:'0',Job:'',UnitFileState:'disabled',
-      FragmentPath:f.unitPath,DropInPaths:'',Transient:'no',NeedDaemonReload:changed && !reloaded?'yes':'no'};
+      FragmentPath:f.unitPath,DropInPaths:'',Transient:'no',NeedDaemonReload:dirtyPrior || changed && !reloaded?'yes':'no'};
     if(fault)fields[fault]='unexpected';
     return reply(Object.entries(fields).map(([key,value])=>`${key}=${value}\n`).join(''));
   }};
   const commands=supervisorPublication(record,manager);
+  dirtyPrior=true;
+  await expect(commands.inactiveRaw(f.site)).rejects.toThrow('publication-manager');
+  dirtyPrior=false;
   await expect(commands.reload()).rejects.toThrow('publication-manager');
   for(fault of ['Id','LoadState','MainPID','ActiveState','Job','Transient','DropInPaths','UnitFileState','FragmentPath','NeedDaemonReload']){
     await expect(commands.inactiveRaw(f.site)).rejects.toThrow('publication-manager');
@@ -297,4 +306,9 @@ it('reloads the pinned disabled supervisor only after the new unit is present an
   expect(reloaded).toBe(true);expect(mutations).toEqual(['reload']);
   await expect(commands.reload()).rejects.toThrow('publication-manager');
   expect(mutations).toEqual(['reload']);
+  // The manager reports clean, but it restored the old, valid unit.
+  reloaded=false;revertUnit=true;
+  await expect(commands.reload()).rejects.toThrow('publication-manager');
+  expect(mutations).toEqual(['reload','reload']);
+  expect(readFileSync(f.unitPath)).toEqual(original);
 });

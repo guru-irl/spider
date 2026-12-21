@@ -1,10 +1,11 @@
+import { checkedHubCut } from '@spider/db-core/roam/upgrade-evidence';
 import type { At, Pin, Cut, PrepareVerb, WriteVerb, DbVerb, Driver, Hook, Migration } from './deploy-migration';
 export type { At, Pin, Cut, PrepareVerb, WriteVerb, DbVerb, Driver, Hook, Migration } from './deploy-migration';
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@spider/db-core";
 import { readAck, readBinding } from "@spider/db-core/roam/upgrade-state";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
-import type { Plan, Release as LedgerRelease, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
+import type { Plan, Release as LedgerRelease, Sha, StoreAck, Cut as StoreCut, CheckedFile } from "@spider/db-core/roam/upgrade-contracts";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 import { requireMigrationRestarters, type RestarterCheck } from "./deploy-inhibit";
 import { assertReleased, upgradePlan } from "./ledger-upgrade-sync";
@@ -112,13 +113,40 @@ export function verifyLedgerReleases(expected:LedgerExpectations,readers:LedgerR
   requireReady(verified);
 }
 
+type StorePrefixes = { hub: StoreCut; homes: readonly StoreCut[] };
+export type HubCuts = ReadonlyMap<StoreKey, StorePrefixes>;
+export function confirmedHubCuts(files: readonly CheckedFile[], hub: MachineId): HubCuts {
+  const cuts = new Map<StoreKey, StorePrefixes>();
+  for (const file of files) if (file.machine === hub) {
+    const cut = checkedHubCut(file, hub), homes = new Map<MachineId, StoreCut>();
+    requireReady(!cuts.has(cut.key));
+    for (const root of file.roots) {
+      requireReady(root.kind !== "native" && root.home.key === cut.key);
+      const prior = homes.get(root.home.machine);
+      requireReady(!prior || isDeepStrictEqual(prior, root.home));
+      homes.set(root.home.machine, root.home);
+    }
+    cuts.set(cut.key, { hub: cut, homes: [...homes.values()].sort((a, b) => a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0) });
+  }
+  return cuts;
+}
+
+/** The hub receives each original home stream once. A box receives only
+ * the hub stream, even for an empty store or its own original home. */
+export function readLedgerAck(db: Db, key: StoreKey, machine: MachineId, cuts: HubCuts): StoreAck | undefined {
+  const expected = cuts.get(key), ack = readAck(db, key, machine);
+  if (!expected || expected.hub.key !== key || ack && !isDeepStrictEqual(ack.cuts,
+      machine === expected.hub.machine ? expected.homes : [expected.hub])) throw Error("ledger-ack-cut");
+  return ack;
+}
+
 /** Real readback; this adapter neither starts sync nor opens a remote path. */
-export function ledgerReaders(db:Db):LedgerReaders {
+export function ledgerReaders(db:Db,cuts:HubCuts):LedgerReaders {
   return {
     snapshot:read=>{db.raw.transaction(read).deferred();},
     upgradePlan:()=>upgradePlan(db),
     generation:()=>readBinding(db)?.generation,
-    readAck:(key,machine)=>readAck(db,key,machine),
+    readAck:(key,machine)=>readLedgerAck(db,key,machine,cuts),
     assertReleased:(key,root)=>assertReleased(db,key,root),
   };
 }

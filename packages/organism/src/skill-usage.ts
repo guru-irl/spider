@@ -210,6 +210,7 @@ export class SkillStore {
   }): SkillRow {
     const now = Date.now();
     const existing = this.get(s.name);
+    this.db.openForWrite?.();
     if (existing === undefined) {
       this.db
         .prepare(
@@ -266,6 +267,8 @@ export class SkillStore {
   }
 
   touch(name: string, kind: "use" | "view" | "patch"): void {
+    if (!this.get(name)) return;
+    this.db.openForWrite?.();
     const now = Date.now();
     const col =
       kind === "use" ? "use_count" : kind === "view" ? "view_count" : "patch_count";
@@ -277,12 +280,16 @@ export class SkillStore {
   }
 
   setState(name: string, state: SkillState): void {
+    if (!this.get(name)) return;
+    this.db.openForWrite?.();
     this.db
       .prepare("UPDATE skills SET state = ?, updated_at = ? WHERE name = ?")
       .run(state, Date.now(), name);
   }
 
   setPinned(name: string, pinned: boolean): void {
+    if (!this.get(name)) return;
+    this.db.openForWrite?.();
     this.db
       .prepare("UPDATE skills SET pinned = ?, updated_at = ? WHERE name = ?")
       .run(pinned ? 1 : 0, Date.now(), name);
@@ -308,6 +315,7 @@ export class SkillStore {
       }
     }
     const now = Date.now();
+    this.db.openForWrite?.();
     const related = c.related !== undefined ? JSON.stringify(c.related) : null;
     if (existing === undefined) {
       this.db
@@ -368,6 +376,7 @@ export class SkillStore {
       return { ok: false, error: `skill "${name}" has no staged content to approve` };
     }
 
+    this.db.openForWrite?.();
     let skillFile: string;
     if (typeof project !== "string" && project.storage === "private") {
       try {
@@ -424,6 +433,7 @@ export class SkillStore {
   rejectCandidate(name: string): SkillRow | undefined {
     const existing = this.get(name);
     if (existing === undefined) return undefined;
+    this.db.openForWrite?.();
     this.db
       .prepare("UPDATE skills SET status = 'rejected', updated_at = ? WHERE name = ?")
       .run(Date.now(), name);

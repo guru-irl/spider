@@ -90,6 +90,33 @@ function directDraft(args: SpiderArgs): ParentDraft {
   return { revision: ownerRevision, parts: draft, corrects };
 }
 
+/** Validate a first publication before allocating its store. */
+export function startsReport(args: SpiderArgs, toolCallId: string): boolean {
+  if (!nonempty(toolCallId)) return false;
+  if (args.op === "refresh") return only(args, "action", "op");
+  if (args.op === "preferences") {
+    const patch = parsePreferencePatch(args);
+    return !!patch && (patch.instructions !== undefined || patch.table !== undefined);
+  }
+  if (args.op !== "set") return false;
+  try { directDraft(args); return true; } catch { return false; }
+}
+
+export function emptyStatus(args: SpiderArgs, preferences?: ReportPreferenceStore): Reply {
+  if (args.op === "preferences" && preferences && only(args, "action", "op")) {
+    const known = preferences.readKnown();
+    if (known) return { text: JSON.stringify(known), details: { rows: [] } };
+  }
+  if (args.cursor === undefined && ((args.op === "history" && only(args, "action", "op")) ||
+      (args.op === "view" && only(args, "action", "op", "version", "reportId", "sectionId")))) {
+    try {
+      selector(args);
+      return { text: "No matching published report.", details: { rows: [] } };
+    } catch { /* Invalid selector. */ }
+  }
+  return failure("Cannot access status. Check the request and current session.");
+}
+
 /** Bind once per parent activation with its original flow. Resolve a fresh
  * reader on every call so an index change invalidates outstanding cursors. */
 export function makeStatusAction(

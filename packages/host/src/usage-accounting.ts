@@ -88,17 +88,20 @@ export class UsageAccounting {
         AND NOT EXISTS (SELECT 1 FROM run_events WHERE run_id=r.id AND type='spider_usage_reported') AND ${local}`)
       .all(sessionId) as Array<RunRow & { has_usage: number }>).filter(row => !getShared(row.id));
     const legacy = candidates.filter(row => !row.has_usage);
-    if (legacy.length) db.transaction(() => {
-      // Recheck under the write lock: another host may have added usage or markers
-      // since classification. Newly priced runs stay unmarked for the next pass.
-      const insert = db.prepare(`INSERT INTO run_events (run_id, session_id, ts, type)
-        SELECT r.id, r.session_id, ?, 'spider_usage_reported' FROM runs r
-        WHERE r.id IN (SELECT value FROM json_each(?)) AND ${local}
-          AND NOT EXISTS (SELECT 1 FROM run_events WHERE run_id=r.id
-            AND type IN ('spider_usage','spider_usage_reported'))`);
-      const ts = Date.now(), ids = JSON.stringify(legacy.map(row => row.id));
-      db.withRetry(() => insert.run(ts, ids));
-    })();
+    if (legacy.length) {
+      db.openForWrite?.();
+      db.transaction(() => {
+        // Recheck under the write lock: another host may have added usage or markers
+        // since classification. Newly priced runs stay unmarked for the next pass.
+        const insert = db.prepare(`INSERT INTO run_events (run_id, session_id, ts, type)
+          SELECT r.id, r.session_id, ?, 'spider_usage_reported' FROM runs r
+          WHERE r.id IN (SELECT value FROM json_each(?)) AND ${local}
+            AND NOT EXISTS (SELECT 1 FROM run_events WHERE run_id=r.id
+              AND type IN ('spider_usage','spider_usage_reported'))`);
+        const ts = Date.now(), ids = JSON.stringify(legacy.map(row => row.id));
+        db.withRetry(() => insert.run(ts, ids));
+      })();
+    }
     return candidates.filter(row => row.has_usage);
   }
 

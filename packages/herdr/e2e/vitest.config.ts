@@ -11,7 +11,7 @@ const config: ViteUserConfig = defineConfig({
     setupFiles: ['./packages/herdr/e2e/setup.ts'],
     include: invocation
       ? ['packages/herdr/e2e/scenarios/runner-stories.test.ts', ...(options.harness ? harnessIncludes : [])]
-      : harnessIncludes,
+      : [...harnessIncludes, ...(process.env.SPIDER_HERDR_E2E_DIRECT_SCENARIOS === '1' ? ['packages/herdr/e2e/scenarios/*.test.ts'] : [])],
     // An exclude list replaces Vitest's defaults, so keep them.
     ...(pending.length ? { exclude: [...configDefaults.exclude, ...pending] } : {}),
     pool: 'forks',

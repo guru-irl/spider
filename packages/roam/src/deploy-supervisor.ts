@@ -1,3 +1,4 @@
+import { userDataFile } from "./user-data-integrity";
 import {loadTerminalLaunch,terminalReplay,spentReceipt,verifySpentReceipt,validReplay,type ReplayRequest,type SpentReceipt} from './deploy-terminal-record';
 import {terminalSource} from './deploy-terminal-source';
 import { trustedDirectory } from "./trusted-directory";
@@ -153,7 +154,7 @@ export function verifyRestartPin(input:Session, pin:RestartPin, selection:Restar
       session.provider !== selection.provider || session.model !== selection.model || session.thinking !== selection.thinking ||
       realpathSync(session.cwd) !== session.cwd || realpathSync(session.file) !== session.file) throw Error('restart-drift');
   const st = lstatSync(session.file);
-  if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || st.uid !== session.uid || (st.mode & 0o7777) !== 0o600) throw Error('restart-drift');
+  if (!userDataFile(st) || st.uid !== session.uid) throw Error('restart-drift');
   const first = inspectSessionSync(session.file, session.home.sessionId), actual = readSelection(session.file,selection);
   const last = inspectSessionSync(session.file, session.home.sessionId);
   if (first.leaf !== pin.leaf || first.size !== pin.bytes || first.sha256 !== pin.sha256 || first.cwd !== session.cwd ||

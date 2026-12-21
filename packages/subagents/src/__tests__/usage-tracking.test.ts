@@ -1,10 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { openDbAt, type Db } from "@spider/db-core";
+import { openDbAt, openForWrite, resolveProject, type Db } from "@spider/db-core";
 import { Runner } from "../runner";
 import type { ChildSpawnSpec } from "../pi-args";
 import { RunStore } from "../run-store";
@@ -38,10 +37,14 @@ const message = { type: "message_end", message: { role: "assistant", provider: "
   api: "openai-responses", content: [{ type: "text", text: "report" }], stopReason: "stop", timestamp: 1, usage } };
 const dbs: Db[] = [], files: string[] = [];
 const streams: PassThrough[] = [];
-afterEach(() => { usageWriteFailure.compaction = false; usageWriteFailure.disposal = false; teardownAll(); resetSharedRegistryForTests(); for (const s of streams.splice(0)) s.destroy(); for (const db of dbs.splice(0)) if (db.raw.open) db.close(); vi.restoreAllMocks(); for (const path of files.splice(0)) rmSync(path, { force: true }); });
+afterEach(() => { usageWriteFailure.compaction = false; usageWriteFailure.disposal = false; teardownAll(); resetSharedRegistryForTests(); for (const s of streams.splice(0)) s.destroy(); for (const db of dbs.splice(0)) if (db.raw.open) db.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const path of files.splice(0)) rmSync(path, { recursive: true, force: true }); });
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 function fixture(mode: "rpc" | "print" = "rpc", failLaunch = false, failAccounting = false) {
-  const path = testScratchPath(`usage-${randomUUID()}.db`), db = openDbAt(path, "project"); dbs.push(db); files.push(path);
+  mkdirSync(testScratchPath("."), { recursive: true });
+  const cwd = mkdtempSync(testScratchPath("usage-")); files.push(cwd);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", testScratchPath("."));
+  const project = resolveProject(cwd, { mode: "read-only" }), path = project.dbPath;
+  const db = openForWrite(project, "worktree"); dbs.push(db);
   const store = new RunStore(db), reports: any[] = [], completions: string[] = [];
   let finish!: (v: { exitCode: number; result?: string }) => void;
   const exit = new Promise<{ exitCode: number; result?: string }>(r => { finish = r; });

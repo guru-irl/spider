@@ -1,10 +1,11 @@
 import {checkedHubCut} from '@spider/db-core/roam/upgrade-evidence';
-import {checkDelivery} from './ledger-upgrade-sync';
+import type {Pin as Holder,Plan,Sha,HomeCut} from '@spider/db-core/roam/upgrade-contracts';
+import {assertReleased,checkDelivery} from './ledger-upgrade-sync';
 import {join} from 'node:path';
-import {openDbReadOnly,SCHEMA_VERSION} from '@spider/db-core';
-import {scopedFileIdentity} from '@spider/db-core/roam/scoped-prefix';
-import {readBinding} from '@spider/db-core/roam/upgrade-state';
-import {localLedgerHolds,type ReadyPorts,type SiteReadback} from './deploy-ledger';
+import {openDbReadOnly,SCHEMA_VERSION,type Db} from '@spider/db-core';
+import {readScopedStoreIdentity,scopedFileIdentity} from '@spider/db-core/roam/scoped-prefix';
+import {readBinding,readPlan,readRoot} from '@spider/db-core/roam/upgrade-state';
+import {confirmedHubCuts,readLedgerAck,type HubCuts,localLedgerHolds,type ReadyPorts,type SiteReadback} from './deploy-ledger';
 import {requireConverted} from './deploy-migration-install';
 import {unitFileId} from './deploy-hub-committed';
 import {randomUUID} from 'node:crypto';
@@ -99,15 +100,41 @@ export function physicalScan(record:MigrationJournal,channel:HubChannel):Pick<Ap
 }
 
 function readback(ok:unknown):asserts ok {if(!ok)throw Error('ledger-readback-unverified');}
+
+/** Reopen the receiver's own proof on every site. The hub global database
+ * also retains the copy from each planned holder, including empty stores. */
+export function checkHealthReceipts(db:Db,plan:Plan,local:Holder,manifest:Sha,generation:Sha,roots:readonly HomeCut[],cuts:HubCuts):void{
+  const identity=({machine,key,instance,stream}:Holder)=>({kind:'present',instance,store:{machineId:machine,storeKey:key,stream}});
+  const catalog=local.machine===plan.hub && local.key==='global';
+  readback(same(readScopedStoreIdentity(db),identity(local)) && plan.holders.some(h=>same(h,local)) && (!catalog || same(readPlan(db),plan)));
+  for(const holder of catalog?plan.holders:[local]){
+    const {key,machine}=holder,ack=readLedgerAck(db,key,machine,cuts);
+    const expected=roots.filter(r=>r.project===key);
+    readback(ack && same(ack.receiver,identity(holder)) && ack.manifest===manifest && ack.generation===generation &&
+      ack.entries.length===expected.length);
+    for(const {root} of expected){
+      const entry=ack.entries.find(e=>e.root===root);
+      readback(entry?.kind==='verified');
+      if(catalog){
+        const release=assertReleased(db,key,root);
+        readback(release.generation===generation && release.result===entry.result);
+      }else{
+        const proof=readRoot(db,key,root);
+        const value=proof.kind==='home'?proof.value:proof.kind==='waiting'?proof.expected:null;
+        readback(value && value.result===entry.result && value.rows===entry.rows);
+      }
+    }
+  }
+}
 /** Reopen only the local members of the distributed plan. The path and
  * identity must agree before SQLite sees the file and again after close. */
-export async function readConvertedStores(record:Pick<RetainedSite,'site'|'state'|'scope'|'current'>):Promise<Omit<SiteReadback,'doctor'>>{
+export async function readConvertedStores(record:Pick<RetainedSite,'site'|'state'|'scope'|'current'>,phase:'ready'|'published'='ready'):Promise<Omit<SiteReadback,'doctor'>>{
   const {site,state,scope}=record,{machine}=site;
   async function current(){
     const head=await record.current();
     requireConverted(head,machine);
     readback(head.revision===state.revision && head.specSha256===state.specSha256 &&
-      head.roots.some(r=>r.intent.step==='ready' && !r.result) && !head.events.some(e=>e.kind==='revoke-permits'));
+      head.roots.some(r=>r.intent.step==='ready' && (phase==='ready'?!r.result:head.progress.ready && r.result?.kind==='success')) && !head.events.some(e=>e.kind==='revoke-permits'));
   }
   await current();
   const {plan}=sealedPlan(state,scope);
@@ -123,6 +150,8 @@ export async function readConvertedStores(record:Pick<RetainedSite,'site'|'state
   }
   for(const f of local)identity(f);
   let localUpgradeHolds:number|undefined;
+  const holders=files.find(f=>f.plan)?.plan,roots=local.flatMap(f=>f.roots);
+  const cuts=phase==='published'?confirmedHubCuts(files,state.spec.hub):undefined;
   const observed=local.map(f=>{
     const path=f.inventory.file.path,unit=own.find(u=>u.files.includes(path));readback(unit);
     identity(f);
@@ -135,6 +164,11 @@ export async function readConvertedStores(record:Pick<RetainedSite,'site'|'state
           const hub=checkedHubCut(f,state.spec.hub);
           readback(binding.hubCut && canonicalJson(binding.hubCut)===canonicalJson(hub));
           checkDelivery(db,hub);
+        }
+        if(cuts){
+          const holder=holders?.holders.find(h=>h.machine===machine && h.instance===f.inventory.file.instance);
+          readback(holders && holders.hub===state.spec.hub && holder && holder.key===f.inventory.storeKey);
+          checkHealthReceipts(db,holders,holder,f.manifest,f.generation,roots,cuts);
         }
         if(f.inventory.scope==='global')localUpgradeHolds=localLedgerHolds(db,bundle);
         return {id:unitFileId(unit),schema,generation:binding.generation};

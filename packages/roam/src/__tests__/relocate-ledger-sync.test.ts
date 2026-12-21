@@ -17,16 +17,17 @@ import { writeLocal } from "@spider/db-core/roam/local-state";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkDelivery, checkedCut, confirmedCut, evidenceDigest, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
-import { assertBoundUpgrade, assertLedgerReady, putPlan, readAck, readBinding, readPlan, readRelease, readRoot } from "@spider/db-core/roam/upgrade-state";
+import { assertBoundUpgrade, assertLedgerReady, putPlan, readUpgrade, readAck, readBinding, readPlan, readRelease, readRoot } from "@spider/db-core/roam/upgrade-state";
 import { nativeInput, roamingInput } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { verifyV14Archive } from "../../../db-core/src/__tests__/fixtures/v14-archive";
 import { openJournal } from "../journal";
 import { collectOffline } from "../ledger-upgrade-inventory";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, prepareConfirmedBackups, releaseDigest, runLedgerUpgradeCli, upgradeLocal } from "../ledger-upgrade";
-import { assertReleased } from "../ledger-upgrade-sync";
+import { assertReleased, upgradePlan } from "../ledger-upgrade-sync";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
+import { confirmedHubCuts, readLedgerAck } from "../deploy-ledger";
 import type { Clock, Peer, Transport } from "../contracts";
 import { assertLedgerArrival, createLedgerGate, ledgerMoveCut, withLedgerOperation, type LedgerAccess } from "../relocate/ledger-gate";
 import { setHome } from "../relocate/set-home";
@@ -202,7 +203,8 @@ function connect(base: string, lose = true) {
 const head = (db: Db) => db.prepare("SELECT max(seq) FROM roam_changes").pluck().get();
 const matrix = ["hub", "box"].flatMap(first => modes.map(mode => ({ first, mode })));
 it.each(matrix)("delivers $mode through mapped v0 and replays a lost reply, $first first", async ({ first, mode }) => {
-  const { base, apply, originals } = cohort(mode);
+  const { base, apply, originals, confirmed } = cohort(mode);
+  const cuts = confirmedHubCuts(confirmed(hub), hub);
   for (const machine of first === "hub" ? [hub, box] : [box, hub]) apply(machine);
   const { source, target, sync, steps, imports } = connect(base);
   const through = mode === "empty" ? 3 : 7;
@@ -249,6 +251,12 @@ it.each(matrix)("delivers $mode through mapped v0 and replays a lost reply, $fir
   const released = assertReleased(source.globalDb, key, root);
   expect(readRelease(source.db, key, root)).toEqual(released);
   expect(readRelease(target.db, key, root)).toBeUndefined();
+  for (const holder of readPlan(source.globalDb).holders) {
+    const local = holder.machine === hub ? source : target;
+    const ack = readLedgerAck(source.globalDb, holder.key, holder.machine, cuts);
+    expect(ack).toBeDefined();
+    expect(readLedgerAck(local.stores.openStore(holder.key).db, holder.key, holder.machine, cuts)).toEqual(ack);
+  }
   expect(readAck(source.globalDb, key, hub)).toEqual(readAck(source.db, key, hub));
   expect(readAck(source.globalDb, key, box)).toEqual(receipt);
   expect(readAck(target.db, key, box)).toEqual(receipt);
@@ -614,6 +622,32 @@ function convertedNative(empty: boolean) {
   expect(() => assertBoundUpgrade(globalDb, db, root)).not.toThrow();
   return { globalDb, db, directory, projectKey };
 }
+
+it("syncs a native hub with only a global holder without inventing a roaming cut", async () => {
+  const { globalDb, directory } = convertedNative(true);
+  const { store, instance } = readScopedStoreIdentity(globalDb);
+  const holders = [{ machine: hub, key: store.storeKey, stream: store.stream, instance }];
+  const plan = { hub, digest: evidenceDigest(holders), holders };
+  globalDb.raw.transaction(() => {
+    putPlan(globalDb, plan);
+    globalDb.exec("UPDATE roam_meta SET capture_enabled=1");
+  }).immediate();
+  expect(readUpgrade(globalDb)).toMatchObject({ kind: "native", cut: null });
+  expect(upgradePlan(globalDb)).toEqual(plan);
+  const roam = join(directory, "roam");
+  writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: true, machineId: hub,
+    hubMachineId: hub, role: "hub", peers: [], coreUnit: "fixture.service" }), { mode: 0o600 });
+  const config = readLocalIdentity(directory), stagingRoot = join(roam, "staging");
+  const stores = createStorePort(config, globalDb, { stagingRoot });
+  onTestFinished(() => stores.close());
+  const unexpected = (): never => { throw new Error("A sole native holder needs no remote read"); };
+  const service = createSync({ globalDb, config, stores, stagingRoot, journal: openJournal(join(roam, "journal.db")),
+    clock: { now: Date.now, later: unexpected }, transport: { resolve: unexpected, bootstrapProbe: unexpected,
+      exec: unexpected, run: unexpected, read: unexpected, write: unexpected } });
+  onTestFinished(() => service.stop());
+  expect(await service.sync()).toEqual([]);
+  expect(readAck(globalDb, "global", hub)).toBeUndefined();
+});
 
 it("admits a new local session after automatic native conversion but never reconstructs a lost cut root", () => {
   const { db, globalDb, projectKey } = convertedNative(false);

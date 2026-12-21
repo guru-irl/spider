@@ -1,7 +1,9 @@
 // packages/db-core/src/registry.ts
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { join, dirname, isAbsolute, resolve } from "node:path";
-import { openDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
+import { isDeepStrictEqual } from "node:util";
+import { openDb, openMemoryDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
+import { REPO_SCHEMA, WORKTREE_SCHEMA_V15 } from "./schema";
 import { migrate, SCHEMA_VERSION } from "./migrate";
 import { discoverGit } from "./native-paths";
 import { paths, type Scope } from "./paths";
@@ -217,17 +219,22 @@ function assertNativeStoresUnfenced(catalog: Db | undefined, options: StoreOpenO
   }
 }
 
-function openWithCatalogFence(scope: "worktree" | "repo", locate: (catalog?: Db) => StoreLocator, options: StoreOpenOptions = {}): Db {
+type Locate = (catalog?: Db) => StoreLocator;
+function openWithCatalogFence(scope: "worktree" | "repo", locate: Locate, options?: StoreOpenOptions): Db;
+function openWithCatalogFence(scope: "worktree" | "repo", locate: Locate, options: StoreOpenOptions, existingOnly: true): Db | undefined;
+function openWithCatalogFence(scope: "worktree" | "repo", locate: Locate, options: StoreOpenOptions = {}, existingOnly = false): Db | undefined {
   const native = readCatalog(catalog => {
     const { file, link } = locate(catalog);
+    if (existingOnly && !link && !lstatSync(file, { throwIfNoEntry: false })) return null;
     const linkedCatalog = catalog !== undefined && hasStoreLinkSchema(catalog);
     // Open an existing unlinked file in the read snapshot without taking a
     // writer lock. Fence creation once the catalog can publish associations.
     if (link || (linkedCatalog && !existsSync(file))) return undefined;
     assertNativeStoresUnfenced(catalog, options, file);
-    return openUnmigratedDbAt(file, { fileMustExist: linkedCatalog, busyTimeoutMs: options.busyTimeoutMs,
+    return openUnmigratedDbAt(file, { fileMustExist: existingOnly || linkedCatalog, busyTimeoutMs: options.busyTimeoutMs,
       checkpointOnClose: options.busyTimeoutMs === undefined ? undefined : false });
   }, options);
+  if (native === null) return;
   if (native) return migrateOpened(native, scope, options);
   const path = globalDbPath();
   const identity = statSync(path);
@@ -243,7 +250,7 @@ function openWithCatalogFence(scope: "worktree" | "repo", locate: (catalog?: Db)
       if (!link) assertNativeStoresUnfenced(catalog, options, file);
       return link ? openLinkedStore(catalog, link, file => openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION,
         busyTimeoutMs: options.busyTimeoutMs, checkpointOnClose: options.busyTimeoutMs === undefined ? undefined : false }))
-        : openUnmigratedDbAt(file, { busyTimeoutMs: options.busyTimeoutMs,
+        : openUnmigratedDbAt(file, { fileMustExist: existingOnly, busyTimeoutMs: options.busyTimeoutMs,
           checkpointOnClose: options.busyTimeoutMs === undefined ? undefined : false });
     });
   }
@@ -532,6 +539,144 @@ export function resolveRegisteredProject(catalog: Db, row: {
   }).deferred();
 }
 
+/** Open an already selected store for work such as reaping runs or marking
+ * usage. Neither registration nor file creation is part of this operation.
+ * Check for absence first, then require the file at SQLite open as well. */
+export function openExistingStore(project: ProjectInfo, scope: "worktree" | "repo"): Db | undefined {
+  const file = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  return withGitDiscovery(discover => openWithCatalogFence(scope, catalog => {
+    if (scope === "repo") {
+      const target = repoLocator(catalog, project, discover);
+      if (!target) throw new StoreProofError("Missing repo store");
+      return target;
+    }
+    if (!project.storeKeys) {
+      if (catalog && isPrivateStorePath(catalog, file)) throw new StoreProofError("Missing project store link");
+      return { file };
+    }
+    const link = catalog && readStoreLink(catalog, project.storeKeys.worktree);
+    if (!link || link.file !== file || link.storage !== project.storage) throw new StoreProofError("Project database changed since project resolution");
+    return { file, link };
+  }, {}, true));
+}
+
+/** Publish a native project only after both stores and its owner are ready.
+ * Recheck bindings and store links under the short catalog publication lock. */
+export function openForWrite(project: ProjectInfo, scope: "worktree" | "repo", sessionId?: string, existing?: Db, sessionName?: string | null): Db {
+  if (existing && (existing.raw.readonly || existing.raw.name !== (scope === "worktree" ? project.dbPath : project.repoDbPath))) {
+    throw new StoreProofError("Unexpected store for write");
+  }
+  const catalog = openGlobal();
+  const prepared = withGitDiscovery(discover => catalog.withRetry(() => {
+    let worktree: Db | undefined, repo: Db | undefined;
+    const cwd = sessionId ? project.cwd : project.realPath;
+    const native = project.storage === "native" && !project.storeKeys;
+    const select = () => {
+      const selected = selectSessionProject(catalog, cwd, sessionId, undefined, discover, false);
+      if (selected.projectKey !== project.projectKey || selected.dbPath !== project.dbPath || selected.repoDbPath !== project.repoDbPath ||
+          selected.storeKeys?.worktree !== project.storeKeys?.worktree || selected.storeKeys?.repo !== project.storeKeys?.repo) {
+        throw new StoreProofError("Project changed since resolution");
+      }
+      const registration = catalog.prepare("SELECT db_path FROM projects WHERE project_key=?").get(project.projectKey) as { db_path: string } | undefined;
+      if (native && registration && registration.db_path !== project.dbPath)
+        throw new StoreProofError("Project registration does not match the native store");
+      return registration !== undefined;
+    };
+    const nativeStats = () => [project.dbPath, project.repoDbPath].map(file => {
+      const stat = lstatSync(file, { throwIfNoEntry: false });
+      if (stat && !stat.isFile()) throw new StoreProofError("Native store is not a regular file");
+      return stat;
+    });
+    try {
+      const plan = catalog.raw.transaction(() => {
+        const registered = select();
+        const stats = native ? nativeStats() : [];
+        const pair = native && (!registered || stats.some(stat => !stat));
+        const repoTarget = pair ? repoLocator(catalog, project, discover) : undefined;
+        if (pair && !repoTarget) throw new StoreProofError("Missing repo store");
+        const machine = pair ? catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() : undefined;
+        return { registered, pair, repoTarget, machine, stats };
+      }).deferred();
+
+      if (plan.pair) {
+        const openTarget = (target: StoreLocator, kind: "worktree" | "repo") => {
+          const present = lstatSync(target.file, { throwIfNoEntry: false }) !== undefined;
+          const raw = existing && scope === kind ? existing : target.link
+            ? openLinkedStore(catalog, target.link, file => openUnmigratedDbAt(file, { fileMustExist: true }))
+            : openUnmigratedDbAt(target.file);
+          try {
+            if (plan.registered && present && !target.link && raw.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_meta'").get()) {
+              const machine = raw.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get();
+              if (machine && plan.machine && machine !== plan.machine) throw new StoreProofError("Native store identity does not match the registration");
+            }
+            return raw === existing ? raw : migrateOpened(raw, kind);
+          } catch (error) {
+            if (raw !== existing && raw.raw.open) raw.close();
+            throw error;
+          }
+        };
+        // Validate existing files before creating a missing sibling.
+        const targets: Array<["worktree" | "repo", StoreLocator]> = [["worktree", { file: project.dbPath }], ["repo", plan.repoTarget!]];
+        nativeStats();
+        targets.sort((a, b) => Number(existsSync(b[1].file)) - Number(existsSync(a[1].file)));
+        for (const [kind, target] of targets) {
+          const opened = openTarget(target, kind);
+          if (kind === "worktree") worktree = opened; else repo = opened;
+        }
+      } else if (native && sessionId) {
+        worktree = scope === "worktree" && existing ? existing : migrateOpened(openUnmigratedDbAt(project.dbPath, { fileMustExist: true }), "worktree");
+      }
+      if (worktree && sessionId) worktree.raw.transaction(() => {
+        if (worktree!.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM))
+          throw new NativeStoreFenceError(project.dbPath);
+        worktree!.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)")
+          .run(sessionId, sessionName?.trim() || null, "first-write", Date.now());
+      }).immediate();
+      const preparedStats = native ? nativeStats() : [];
+      if (native && preparedStats.some(stat => !stat)) throw new StoreProofError("Native store disappeared during preparation");
+      if (plan.stats.some((stat, index) => stat && (stat.dev !== preparedStats[index]?.dev || stat.ino !== preparedStats[index]?.ino)))
+        throw new StoreProofError("Native store changed during preparation");
+
+      catalog.raw.transaction(() => {
+        select();
+        if (plan.pair && (!isDeepStrictEqual(repoLocator(catalog, project, discover), plan.repoTarget) ||
+            catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() !== plan.machine)) {
+          throw new StoreProofError("Project changed since resolution");
+        }
+        if (native && nativeStats().some((stat, index) => !stat || stat.dev !== preparedStats[index]?.dev || stat.ino !== preparedStats[index]?.ino))
+          throw new StoreProofError("Native store changed during preparation");
+        selectSessionProject(catalog, cwd, sessionId, undefined, discover, true);
+      }).immediate();
+      const result = scope === "worktree" ? worktree : repo;
+      if (worktree && worktree !== result && worktree !== existing) worktree.close();
+      if (repo && repo !== result && repo !== existing) repo.close();
+      return result;
+    } catch (error) {
+      if (worktree && worktree !== existing) worktree.close();
+      if (repo && repo !== existing) repo.close();
+      throw error;
+    }
+  }));
+  if (prepared) return prepared;
+  if (existing) return existing;
+  if (scope === "repo") return openRepo(project);
+  const db = openProject(project.projectKey);
+  if (db.raw.name === project.dbPath) return db;
+  db.close();
+  throw new StoreProofError("Project database changed since session resolution");
+}
+
+/** A private empty schema lets ordinary queries keep their exact result
+ * shapes when the project has never been written. No file or registry row. */
+export function openEmptyStore(scope: "worktree" | "repo"): Db {
+  const db = openMemoryDb();
+  try {
+    db.exec(scope === "worktree" ? WORKTREE_SCHEMA_V15 : REPO_SCHEMA);
+    db.pragma("query_only = ON");
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
 /** An existing project snapshot. A linked file is re-proved at open. */
 export function openProjectReadOnly(project: ProjectInfo, options: StoreOpenOptions = {}): Db | undefined {
   return readCatalog(catalog => {
@@ -583,6 +728,15 @@ export function openRepo(repo: ProjectInfo | string, options: StoreOpenOptions =
     if (!target) throw new Error(`openRepo: invalid or unknown repo identity ${repo}`);
     return target;
   }, options));
+}
+
+/** Open and migrate an existing repo for a repo-only write, without creating it. */
+export function openExistingRepo(repo: ProjectInfo | string, options: StoreOpenOptions = {}): Db | undefined {
+  return withGitDiscovery(discover => openWithCatalogFence("repo", catalog => {
+    const target = repoLocator(catalog, repo, discover, options);
+    if (!target) throw new Error(`openExistingRepo: invalid or unknown repo identity ${repo}`);
+    return target;
+  }, options, true));
 }
 
 export function openRepoReadOnly(repo: ProjectInfo | string, options: StoreOpenOptions = {}): Db | undefined {

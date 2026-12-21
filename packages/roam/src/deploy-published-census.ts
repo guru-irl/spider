@@ -8,6 +8,7 @@ import {observeRestarters,sources} from './deploy-ledger-managers';
 import {readApplyRoster} from './deploy-ledger-site-evidence';
 import {readSiteArtifact,reserveObservation} from './deploy-site-fence';
 import {publishedLaunch,publishedAction,type ServiceReceipt} from './deploy-published-action';
+import type {StrictSnapshot} from './deploy-ledger-writers';
 import {publishedWriters} from './deploy-published-writers';
 import {requireConverted} from './deploy-migration-install';
 import {readRestarterInventory,checkCoreEpoch} from './deploy-inhibit';
@@ -21,16 +22,31 @@ import type {Pin} from './fleet-migration';
 
 function check(ok:unknown):asserts ok {if(!ok)throw Error('published-census-unverified');}
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
-export type PublishedView={census:CensusResult;restarters:{ok:true;strictness:'migration'};terminals:Record<string,string>;
+export type PublishedView={snapshot:StrictSnapshot;census:CensusResult;restarters:{ok:true;strictness:'migration'};terminals:Record<string,string>;
   journal:Pin['ref'];external:Pin['ref'];receipt:ServiceReceipt};
 export async function publishedCensus(record:RetainedSite,site:Site,basis:PreStopScope,q:Request,preparing=false,normal=false):Promise<PublishedView>{
+  return samplePublished(record,site,basis,{kind:'action',q,preparing,normal});
+}
+
+/** Scheduling does not issue an action or grant a launch. It must see the
+ * same restricted manager, restarters, permits and writers as the actor. */
+export function publishedRoster(record:RetainedSite,basis:PreStopScope):Promise<PublishedView>{
+  return samplePublished(record,record.site,basis,{kind:'schedule'});
+}
+
+type Purpose={kind:'schedule'}|{kind:'action';q:Request;preparing:boolean;normal:boolean};
+async function samplePublished(record:RetainedSite,site:Site,basis:PreStopScope,purpose:Purpose):Promise<PublishedView>{
+  const {q,preparing,normal}=purpose.kind==='action'?purpose:{q:undefined,preparing:false,normal:false};
   const {state,run}=record,{spec}=state,{machine}=site,generation=spec.generations[machine],source=sources(site);
   async function current(){
     const head=await record.current();requireConverted(head,machine);
-    publishedAction(head,machine,q,Date.now());
+    if(purpose.kind==='action')publishedAction(head,machine,purpose.q,Date.now());
+    else check(head.progress.ready && !head.events.some(e=>e.kind==='revoke-permits') && Date.now()>=spec.cut.window.start &&
+      Date.now()<spec.cut.window.end && spec.machines.every(m=>head.targets.find(t=>t.target===m)?.history.some(e=>
+        e.intent.step==='health' && e.result?.kind==='success')));
     const fence=await readAdmission(site.root);
     check(head.revision===state.revision && head.specSha256===state.specSha256 && fence.state==='valid' && fence.run===run &&
-      fence.mode===(normal?'normal':'roster') && fence.generation===generation && (!normal || q.step==='finish'));
+      fence.mode===(normal?'normal':'roster') && fence.generation===generation && (!normal || q?.step==='finish'));
   }
   await current();
   const {inputs,roster,writers,pause}=readApplyRoster(state,site);
@@ -51,7 +67,10 @@ export async function publishedCensus(record:RetainedSite,site:Site,basis:PreSto
   const {installed}=pins;
   for(const pin of [installed.shim,installed.launcher,installed.service,material.stage.node])check(sha(installedBytes(pin.path))===pin.sha256);
   const sample=await observeProcesses(site,roster.sessions),rows:Session[]=[],adopted:Session[]=[],pending=new Set<string>();
-  check(sample.boot===writers.boot);
+  // The strict writer pass below uses the live successor identities. Keep
+  // the independent same-boot absence proof for every original owner.
+  check(sample.boot===writers.boot && roster.sessions.every(({home:{owner}})=>owner &&
+    sample.absent.some(p=>p.pid===owner.pid && p.birth===owner.birth)));
   const terminals:Record<string,string>=Object.create(null);
   for(const saved of roster.sessions){
     const id=saved.home.sessionId,action=state.targets.find(t=>t.target===machine)?.history.find(e=>e.intent.step==='restart' && e.intent.session===id &&
@@ -59,7 +78,8 @@ export async function publishedCensus(record:RetainedSite,site:Site,basis:PreSto
     const bound=normal && action?readCompletedLaunch(site.root,run,generation,id,action):findBoundLaunch(site.root,run,generation,id);
     const live=sample.rows.filter(row=>row.presence.sessionId===id);
     if(!bound){
-      check(!live.length && q.step!=='finish' && (!action || q.step==='restart' && q.session===id && q.action===action));
+      check(!live.length && q?.step!=='finish' && (!action || q && q.step==='restart' && q.session===id && q.action===action ||
+        purpose.kind==='schedule' && state.targets.find(t=>t.target===machine)?.history.some(e=>e.intent.action===action && !e.result)));
       pending.add(id);rows.push(saved);continue;
     }
     const current=live[0],owner={pid:bound.pid,birth:bound.birth};
@@ -70,7 +90,7 @@ export async function publishedCensus(record:RetainedSite,site:Site,basis:PreSto
     const updated=parseSession({...saved,home:{...current.home,role:saved.home.role},terminal:current.terminal.id,createdAt:current.terminal.createdAt});
     rows.push(updated);adopted.push(updated);terminals[saved.terminal]=updated.terminal;
   }
-  check(new Set(Object.values(terminals)).size===adopted.length && (!preparing || q.session && pending.has(q.session)));
+  check(new Set(Object.values(terminals)).size===adopted.length && (!preparing || q?.session && pending.has(q.session)));
   async function observed(){
     const {inventory,frame,job}=await observeRestarters(site,run,source.route,source.manager,terminals);
     checkCoreEpoch(prior.core,inventory.core);
@@ -91,10 +111,11 @@ export async function publishedCensus(record:RetainedSite,site:Site,basis:PreSto
   }
   const job=await observed();
   const snapshot=await publishedWriters(record,site,basis,rows,adopted,job,installed.installedRoot,pins.brokerSha256,
-    preparing?{session:q.session!,action:q.action}:undefined);
+    preparing && q?{session:q.session!,action:q.action}:undefined);
   check(same(job,await observed()));await current();
-  const at=reserveObservation(site,{run,action:q.action,slot:'act'});
+  const at=reserveObservation(site,{run,action:q?.action??resume.intent.action,slot:'act'});
   const census=recoveryCensus(site,at,rows,pending,snapshot);
   check(!census.busy.length && !census.turns.some(t=>t.state==='busy'));
-  return {census,restarters:{ok:true,strictness:'migration'},terminals,external,journal,receipt};
+  check(snapshot.boot===sample.boot && snapshot.uid===sample.uid);
+  return {snapshot:{...snapshot,absent:sample.absent},census,restarters:{ok:true,strictness:'migration'},terminals,external,journal,receipt};
 }

@@ -1,12 +1,12 @@
 import {helperPins} from './deploy-helper-fixture';
 import Database from "better-sqlite3";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
-import { openDbReadOnly } from "@spider/db-core";
+import { openDbReadOnly, paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { decisionApprovalText, isAgentCommand, readDeployDecision, saveDeployApproval, saveCutInput, useDeployApproval, withMigrationApproval, readReleaseCandidate, cacheDeployInputs, approveRelease, type DecisionScope, type MigrationApproval, type ReleaseCandidate } from "../deploy-approve";
 import { describeCutScope, type Scope } from "../deploy-cut-approval";
 import type { EnrolledScope } from "../deploy-cli";
@@ -237,6 +237,20 @@ test("the approval command binds an answered decision to its one trial attempt",
   await expect(useDeployApproval(root,approval,release,"migration",scope.cohort,async()=>++starts)).rejects.toThrow();
   expect(starts).toBe(0);
   expect(await useDeployApproval(root,approval,release,"trial",scope.cohort,async()=>++starts,migration)).toBe(1);
+});
+
+test("deploy decision lookup leaves an absent project and catalog untouched", async ({onTestFinished}) => {
+  const root=mkdtempSync(join(tmpdir(),"deploy-empty-decision-")), project=join(root,"project"), global=join(root,"global");
+  mkdirSync(project);
+  const oldRoot=paths.globalRoot, cwd=vi.spyOn(process,"cwd").mockReturnValue(project);
+  paths.globalRoot=global; setGlobalDbPathForTests(join(global,"spider.db"));
+  vi.stubEnv("PI_SPIDER_TOP_SESSION_ID",session); vi.stubEnv("GIT_CEILING_DIRECTORIES",root);
+  onTestFinished(()=>{cwd.mockRestore(); paths.globalRoot=oldRoot; setGlobalDbPathForTests(null); vi.unstubAllEnvs(); rmSync(root,{recursive:true,force:true});});
+  const release={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:123,schema:14};
+  const ports={candidate:async()=>({release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)}),enrollment:async()=>({hub:session,peers:[],cohort:scope.cohort})};
+  await expect(approveRelease(join(root,"release.tgz"),root,{out:()=>{},err:()=>{}},{decision:"D173",ports})).rejects.toThrow("decision-unavailable");
+  expect(existsSync(join(project,".spider"))).toBe(false);
+  expect(existsSync(global)).toBe(false);
 });
 
 test("TTY approval rejects noninteractive and agent environments", async ({onTestFinished}) => {

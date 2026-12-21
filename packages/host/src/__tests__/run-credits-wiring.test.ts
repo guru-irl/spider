@@ -34,6 +34,8 @@ function fixture() {
   spiderExtension(withPiEvents(pi), { ...hostUnitPorts, piVersion: hostPi.VERSION, runView: { components: { ...hostPi, ...hostTui } } });
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const ctx = buildActionCtx(pi, { action: "run" }, "owner", root); handles.push(ctx.db, ctx.repoDb, ctx.globalDb);
+  ctx.db.openForWrite?.();
+  ctx.repoDb.openForWrite?.();
   assertPostOpenIsolation(ctx, { worktree: root, repo: root, global: root });
   const runs = new RunStore(ctx.db), { id } = runs.create({ sessionId: "owner", agent: "worker" });
   recordRunUsage(ctx.db, id, { provider: "github-copilot", model: "fixture", usage });

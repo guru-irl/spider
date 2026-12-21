@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { openDbAt, type Db } from "@spider/db-core";
+import { openDbAt, openForWrite, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { makeMessageHandler } from "../actions/message";
 import { registerChild, teardownAll } from "../coordinators";
 import { RunStore } from "../run-store";
 import { SUBAGENT_RESULT_INTERCOM_EVENT, SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT } from "../intercom";
 const dbs: Db[] = [], roots: string[] = [];
-afterEach(() => { vi.useRealTimers(); teardownAll(); for (const db of dbs.splice(0)) db.close(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); teardownAll(); for (const db of dbs.splice(0)) db.close(); setGlobalDbPathForTests(null); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(mode: "rpc" | "print" = "rpc", intercom = false) {
   const scratch = resolve(".spider/scratch/rpc-message"); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, "case-")); roots.push(root);
@@ -174,15 +175,73 @@ describe("steerable child message routing", () => {
     expect(f.routed.map(r => r.to)).toEqual(["task-child-unique"]);
     expect(result.details).toMatchObject({ delivery: "broker-accepted", delivered: false, recipientAcknowledged: false, runId: f.id, runName: "task" });
   });
+  it.each([false, true])("prepares a registered single-store route only when a steer event is written (terminal: %s)", async terminal => {
+    const f = fixture("rpc", true);
+    setGlobalDbPathForTests(join(f.root, "global.db"));
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", f.root);
+    const cwd = join(f.root, "routed"); mkdirSync(cwd);
+    const project = resolveProject(cwd, { mode: "register" });
+    const routedDb = openDbAt(project.dbPath, "worktree"); dbs.push(routedDb);
+    const store = new RunStore(routedDb);
+    const { id } = store.create({ sessionId: "owner", agent: "worker", name: "routed" });
+    store.start(id); store.setLaunch(id, { childMode: "rpc", intercomSession: "task-child-unique" });
+    if (terminal) routedDb.prepare("UPDATE runs SET status='done' WHERE id=?").run(id);
+    f.globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(id, "owner", project.dbPath);
+    const result = await makeMessageHandler()({ to: id, message: "Check the manifest" }, { ...f, sessionId: "peer" });
+    expect(result.isError).toBe(terminal);
+    expect(existsSync(project.repoDbPath)).toBe(!terminal);
+    expect(!!f.globalDb.prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey)).toBe(true);
+    expect(routedDb.prepare("SELECT type FROM run_events WHERE run_id=? AND type='steer'").all(id)).toHaveLength(terminal ? 0 : 1);
+  });
+
+  it("routes through the registered Git root when the last registered subdirectory is removed", async () => {
+    const f = fixture("rpc", true);
+    setGlobalDbPathForTests(join(f.root, "global.db"));
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", f.root);
+    const repo = join(f.root, "routed"), nested = join(repo, "nested");
+    mkdirSync(nested, { recursive: true });
+    execFileSync("git", ["init", "--quiet", repo]);
+    const project = resolveProject(nested, { mode: "register" });
+    expect(project.projectKey).toBe(repo);
+    const routedDb = openDbAt(project.dbPath, "worktree"); dbs.push(routedDb);
+    const store = new RunStore(routedDb);
+    const { id } = store.create({ sessionId: "owner", agent: "worker", name: "routed" });
+    store.start(id); store.setLaunch(id, { childMode: "rpc", intercomSession: "task-child-unique" });
+    f.globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(id, "owner", project.dbPath);
+    rmSync(nested, { recursive: true });
+
+    const result = await makeMessageHandler()({ to: id, message: "Check the manifest" }, { ...f, sessionId: "peer" });
+    expect(result.isError).toBe(false);
+    expect(result.details.delivery).toBe("broker-accepted");
+    expect(routedDb.prepare("SELECT type FROM run_events WHERE run_id=? AND type='steer'").all(id)).toHaveLength(1);
+    expect(existsSync(nested)).toBe(false);
+  });
+
   it("routes a run from another worktree through its owner's persisted capability", async () => {
     const f = fixture("rpc", true);
-    f.globalDb.exec("CREATE TABLE IF NOT EXISTS run_routes (run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, db_path TEXT NOT NULL)");
-    f.globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(f.id, "owner", f.dbPath);
-    const peerDb = openDbAt(join(f.root, "peer.db"), "worktree"); dbs.push(peerDb);
-    const result = await makeMessageHandler()({ to: f.id, message: "cross-worktree correction" }, { ...f, db: peerDb, sessionId: "peer" });
+    setGlobalDbPathForTests(join(f.root, "global.db"));
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", f.root);
+    const cwd = join(f.root, "registered"); mkdirSync(cwd);
+    const project = resolveProject(cwd, { mode: "read-only" });
+    const routedDb = openForWrite(project, "worktree"); dbs.push(routedDb);
+    const store = new RunStore(routedDb);
+    const { id } = store.create({ sessionId: "owner", agent: "worker", name: "routed" });
+    store.start(id); store.setLaunch(id, { childMode: "rpc", intercomSession: "task-child-unique" });
+    f.globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(id, "owner", project.dbPath);
+    const result = await makeMessageHandler()({ to: id, message: "cross-worktree correction" }, { ...f, sessionId: "peer" });
     expect(result.isError).toBe(false);
     expect(f.routed.map(r => r.to)).toEqual(["task-child-unique"]);
-    expect(f.db.prepare("SELECT type FROM run_events WHERE run_id=? AND type='steer'").all(f.id)).toHaveLength(1);
+    expect(routedDb.prepare("SELECT type FROM run_events WHERE run_id=? AND type='steer'").all(id)).toHaveLength(1);
+  });
+
+  it("refuses a routed run whose owning project cannot be proved", async () => {
+    const f = fixture("rpc", true);
+    f.globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(f.id, "owner", f.dbPath);
+    const peerDb = openDbAt(join(f.root, "peer.db"), "worktree"); dbs.push(peerDb);
+    const result = await makeMessageHandler()({ to: f.id, message: "correction" }, { ...f, db: peerDb, sessionId: "peer" });
+    expect(result).toMatchObject({ isError: true, content: expect.stringMatching(/owning project cannot be verified/) });
+    expect(f.routed).toEqual([]);
+    expect(f.db.prepare("SELECT type FROM run_events WHERE run_id=? AND type='steer'").all(f.id)).toEqual([]);
   });
   it("reports a broker-rejected foreign steer as not delivered, not a deferred success", async () => {
     const f = fixture("rpc", true);

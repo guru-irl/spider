@@ -1,6 +1,6 @@
 import type { SiteBootstrap } from "./deploy-bootstrap-types";
 export type { SiteBootstrap } from "./deploy-bootstrap-types";
-import {readinessHomes} from './deploy-ready-homes';
+import {enrolledWriters,readinessHomes,type ReadinessSample} from './deploy-ready-homes';
 import {requireConverted} from './deploy-migration-install';
 import {siteLoaders} from './deploy-site-loaders';
 import {stagedBytes} from './deploy-stage';
@@ -28,19 +28,22 @@ import {privateBytes} from './fleet-observe';
 import {approvedHelper,approvedWrapper,type WrapperGrant} from './deploy-site-wrapper';
 import {installedBytes,inspectLegacyInstall,requireSite,sha} from './deploy-site-physical';
 import type {RetainedSite} from './deploy-site-record';
-import {journalWriterEnrollment,readMigrationRoster} from './deploy-ledger-site-evidence';
-import {observeTrialProcesses} from './deploy-processes';
-import {observeLedgerWriters,writerIO} from './deploy-ledger-writers';
+import {readMigrationRoster} from './deploy-ledger-site-evidence';
 import {observeRestarters} from './deploy-ledger-managers';
 import type {LedgerSources} from './deploy-ledger-managers';
 import type {PreStopScope} from './deploy-trial-authority';
 import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {parseReleaseManifest} from './deploy-release';
 
+export async function trialReadinessSample(record:RetainedSite,site:Site,basis:PreStopScope):Promise<ReadinessSample>{
+  const sample=await enrolledWriters(record,site,basis);
+  return {sample,homes:readinessHomes(record,sample)};
+}
+
 export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
   const {cut}=approved,run=approved.run;
-  const release=parseReleaseManifest(manifest),enrollment=journalWriterEnrollment(record.discovery.roots,record.writers,cut.mode);
+  const release=parseReleaseManifest(manifest);
   requireSite(release.archiveSha256===approved.archiveSha256 && release.releaseSha256===cut.release && release.schema===15,'release-mismatch');
   const wrapper=()=>approvedWrapper(stage,manifest,approval.manifestSha256);
   const sync=verifiedHelperEntries(cut.helper,approved.machines,manifest,approval.manifestSha256,cut.helperManifestSha256,
@@ -73,9 +76,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   }
   async function census(){
     const os=ledgerPlatform(process.platform);
-    const reader=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:sessions.flatMap(s=>s.kind==='resident'?
-      [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
-    const sample=await observeLedgerWriters(site,sessions,basis,reader);
+    const sample=await enrolledWriters(record,site,basis);
     requireSite(sample.unknown===0 && sample.rows.length===sessions.length,'writer-unknown');
     const owners=await Promise.all(sample.rows.map(async row=>{
       const process=row.process;
@@ -162,7 +163,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     await installed();stageReceipt();
     const evidence=await resources(),budget=calculateLegacySpace(evidence.space);
     const reserved=evidence.reservations.length===budget.length && budget.every(row=>evidence.reservations.some(r=>r.device===row.device && r.bytes===row.bytes && r.verified));
-    const sample=await observeTrialProcesses(site,sessions,basis),machine=site.machine;
+    const {sample,homes}=await trialReadinessSample(record,site,basis),machine=site.machine;
     const entry=state.targets.find(t=>t.target===machine)?.history.find(e=>e.intent.step==='stage' && e.result?.kind==='success');
     let stageProof:SiteReadiness['stage']=null;
     if(entry?.result?.kind==='success'){
@@ -172,7 +173,6 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
       stageProof={at:proof.proof.observedAt,expiresAt:proof.proof.expiresAt,digest:entry.result.digest};
     }
     const settingsSha256=sha(privateBytes(join(site.agentDir,'settings.json'),4*1024*1024));
-    const homes=readinessHomes(record,sample);
     return {machine,specSha256:state.specSha256,workerSha256:approved.workers[machine],settingsSha256,authoritySha256:approved.authoritySha256,
       scopeSha256:cut.scope,at:Date.now(),revision:state.revision,stage:stageProof,homes,busy:sample.busy,compatible:!sample.rosterProblems?.length,
       reserved,...await loaderReadiness()};

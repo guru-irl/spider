@@ -1,3 +1,4 @@
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import type {MigrationState,Pin} from './fleet-migration';
 import {privateBytes,publishEvidence} from './fleet-observe';
 import type { At, Cold } from './deploy-migration';
@@ -46,16 +47,14 @@ function same(a: Stamp, b: Stamp): boolean {
 function secureDir(path: string, output = false): Stamp {
   check(absolute(path) && realpathSync(path) === path);
   const st = stamp(path);
-  check(typeof process.getuid === "function" && st.isDirectory() && st.uid === BigInt(process.getuid()) &&
-    (output ? (st.mode & 0o7777n) === 0o700n : (st.mode & 0o022n) === 0n));
+  check(userDataDirectory(st) && (!output || (st.mode & 0o7777n) === 0o700n));
   assertNotPlantable([{ path, kind: "source-dir" }]);
   return st;
 }
 function secureFile(path: string, output = false): Stamp {
   check(absolute(path) && realpathSync(path) === path);
   const st = stamp(path);
-  check(typeof process.getuid === "function" && st.isFile() && st.uid === BigInt(process.getuid()) && st.nlink === 1n &&
-    (output ? (st.mode & 0o7777n) === 0o600n : (st.mode & 0o022n) === 0n) && st.size <= BigInt(Number.MAX_SAFE_INTEGER));
+  check(userDataFile(st) && (!output || (st.mode & 0o7777n) === 0o600n) && st.size <= BigInt(Number.MAX_SAFE_INTEGER));
   assertNotPlantable([{ path, kind: "source-file" }]);
   return st;
 }

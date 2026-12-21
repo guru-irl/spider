@@ -1,8 +1,7 @@
-import { openDb } from "@spider/db-core";
 import type { SessionId } from "../../../herdr/src/contracts.js";
 import { cleanNotificationText } from "../notifications/action.js";
 import { storeNotification } from "../notifications/store.js";
-import { openSessionHistoryDb } from "../session-run-db";
+import { openExistingSessionHistoryWriter } from "../session-run-db";
 import type { DecisionChange } from "./actions";
 import type { DecisionStore } from "./store";
 
@@ -30,10 +29,7 @@ export function publishDecisionNotification(change: DecisionChange, store: Decis
     source: "decision" as const, urgency: "attention" as const, message: "",
     title: decisionNoticeTitle(name, store.list().filter(row => row.state === "open").length),
   };
-  const history = openSessionHistoryDb(cwd, sessionId);
-  const dbPath = history.dbPath;
-  history.db.close();
-  const db = openDb(dbPath, { fileMustExist: true });
+  const db = openExistingSessionHistoryWriter(cwd, sessionId, sessionName);
   try { storeNotification(db, { sessionId: sessionId as SessionId, runId: null }, toolCallId, input, Date.now()); }
   finally { db.close(); }
   return true;

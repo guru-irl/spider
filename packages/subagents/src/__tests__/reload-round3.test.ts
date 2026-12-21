@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { buildFixture } from "../../../../scripts/test-bundle";
-import { appendRunEvent, openDbAt, type Db } from "@spider/db-core";
+import { appendRunEvent, openDbAt, openForWrite, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { RunStore } from "../run-store";
 import { adoptReloadedChildren } from "../actions/run";
 import { detachShared, disposeSessionRegistries, getShared, registerShared, resetSharedRegistryForTests, sweepDetachedOnExit } from "../child-registry";
@@ -16,16 +16,20 @@ beforeEach(() => {
   const base = resolve(".spider/scratch/reload-survival/tests-round3");
   mkdirSync(base, { recursive: true });
   root = mkdtempSync(join(base, "case-"));
+  setGlobalDbPathForTests(join(root, "global.db"));
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
   resetSharedRegistryForTests();
 });
 afterEach(() => {
   teardownAll(); resetSharedRegistryForTests(); vi.useRealTimers(); vi.restoreAllMocks();
   for (const db of dbs.splice(0)) db.close();
+  setGlobalDbPathForTests(null); vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
 function database(name: string) {
-  const path = join(root, name, "project.db");
-  const db = openDbAt(path, "worktree"); dbs.push(db);
+  const cwd = join(root, name); mkdirSync(cwd);
+  const project = resolveProject(cwd, { mode: "read-only" }), path = project.dbPath;
+  const db = openForWrite(project, "worktree"); dbs.push(db);
   return { path, db, store: new RunStore(db) };
 }
 function child(r: ReturnType<typeof database>) {
@@ -174,15 +178,15 @@ it("never-adopted finalization merges persisted and buffered steer outcomes by r
 });
 
 it.skipIf(process.platform === "win32")("m6: parking installs the production exit hook, which SIGTERMs a real child and cancels its row on natural node exit", async () => {
-  const entry = join(root, "host.mjs"), dbPath = join(root, "exit.db"), marker = join(root, "sigterm"), pidFile = join(root, "pid");
+  const entry = join(root, "host.mjs"), dbPath = join(root, ".spider", "project.db"), marker = join(root, "sigterm"), pidFile = join(root, "pid");
   const source = `
     import { spawn } from 'node:child_process';
     import { writeFileSync } from 'node:fs';
-    import { openDbAt } from '@spider/db-core';
+    import { openForWrite, resolveProject } from '@spider/db-core';
     import { RunStore } from ${JSON.stringify(resolve("packages/subagents/src/run-store.ts"))};
     import { registerShared, parkSession } from ${JSON.stringify(resolve("packages/subagents/src/child-registry.ts"))};
     import { processStartTime } from ${JSON.stringify(resolve("packages/subagents/src/process-identity.ts"))};
-    const db = openDbAt(${JSON.stringify(dbPath)}, 'worktree');
+    const db = openForWrite(resolveProject(${JSON.stringify(root)}, { mode: 'read-only' }), 'worktree');
     const store = new RunStore(db); const { id } = store.create({ sessionId: 's', agent: 'worker', task: 't' }); store.start(id);
     const program = "const fs = require('node:fs'); process.on('SIGTERM', () => { fs.writeFileSync(process.argv[1], 'SIGTERM'); process.exit(0); }); setInterval(() => {}, 1000); process.stdout.write('ready');";
     const child = spawn(process.execPath, ['-e', program, ${JSON.stringify(marker)}], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -199,7 +203,7 @@ it.skipIf(process.platform === "win32")("m6: parking installs the production exi
   try {
     await buildFixture({ stdin: { contents: source, resolveDir: process.cwd(), sourcefile: "exit-fixture.ts", loader: "ts" }, bundle: true, platform: "node", format: "esm",
       external: ["better-sqlite3", "sqlite-vec"], outfile: entry });
-    const env = { ...process.env, SPIDER_GLOBAL_ROOT: join(root, "global"), TMPDIR: root };
+    const env = { ...process.env, SPIDER_GLOBAL_ROOT: join(root, "global"), GIT_CEILING_DIRECTORIES: dirname(root), TMPDIR: root };
     for (const key of Object.keys(env)) if (key.startsWith("PI_")) delete (env as Record<string, string | undefined>)[key];
     const host = spawnSync(process.execPath, [entry], { env, cwd: root, encoding: "utf8", timeout: 10_000 });
     expect(host.status, host.stderr).toBe(0);

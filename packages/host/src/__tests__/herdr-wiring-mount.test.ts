@@ -125,7 +125,8 @@ it.each(['explicit', 'standard'] as const)('starts the production session feed f
     for (const callback of hooks.get('session_start') ?? []) await callback({ reason: 'startup' }, ctx);
     const feedPath = join(config.globalRoot, 'herdr/sessions', h.owner!.sessionId, 'session.json');
     expect(existsSync(feedPath)).toBe(true);
-    expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ sessionId: h.owner!.sessionId, version: 2, ledger: { ready: true }, ipc: { version: 1, sessionId: h.owner!.sessionId } });
+    expect(JSON.parse(await readFile(feedPath, 'utf8'))).toMatchObject({ sessionId: h.owner!.sessionId, version: 2, ledger: { ready: true, active: 0, paused: 0, ended: 0, rows: [] }, ipc: { version: 1, sessionId: h.owner!.sessionId } });
+    expect(existsSync(join(h.directories.local, '.spider/project.db'))).toBe(false);
     ctx.ui.notify = (message: string) => { notifications.push(message); };
     for (const idle of [false, true]) {
       ctx.isIdle = () => idle;

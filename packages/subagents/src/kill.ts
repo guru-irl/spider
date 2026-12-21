@@ -87,6 +87,7 @@ export async function killRun(deps: KillDeps, sessionId: string, run: RunRow): P
   if (TERMINAL.has(run.status)) {
     return { runId: run.id, name, outcome: "already-finished", via: "none" };
   }
+  deps.db.openForWrite?.();
 
   const lastActivity = lastActivityOf(deps.db, run.id);
   const child = (deps.getChild ?? getChild)(sessionId, run.id);

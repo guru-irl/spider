@@ -10,8 +10,9 @@ import { readLedgerSummary } from '../ledger/summary.js';
 
 /** Called inside the run-store transaction. Never infer a roaming home from a replica. */
 export function readLedgerFeed(db: Db, sessionId: Owner['sessionId'], grant: LedgerOwner | null | undefined,
-  now: number, preview: (key: string, text: string) => string): { ledger: SessionFeed['ledger']; nextDue: number; publication?: SessionNeeds['status'] } {
+  now: number, preview: (key: string, text: string) => string, empty = false): { ledger: SessionFeed['ledger']; nextDue: number; publication?: SessionNeeds['status'] } {
   const unavailable = { ledger: { ready: false }, nextDue: now } as const;
+  if (empty && db.raw.memory) return { ledger: ledgerFeed({ rows: [], staleReport: false }, { active: 0, paused: 0, ended: 0, due: 0, review: 0 }), nextDue: Infinity };
   try {
     if (!grant || grant.sessionId !== sessionId) return unavailable;
     const page = readPage(db, { kind: 'parent', owner: grant, indexRevision: 0 }, { op: 'list', limit: LEDGER_ROWS });

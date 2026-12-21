@@ -281,7 +281,7 @@ it("waits for the real /ledger overlay until the user closes it", async () => {
 it("waits for the real /agents table until escape closes it", async () => {
   const { commands, hooks } = hostForCommand({ piVersion: "1.2.0" });
   const cwd = hostDirectory();
-  const { db } = openSessionRunDb(cwd, "agents-overlay");
+  const { db } = openSessionRunDb(cwd, "agents-overlay", undefined, "write");
   try {
     db.prepare(`INSERT INTO runs (id, session_id, agent, status, step_count, token_count, started_at)
                 VALUES ('agents-run','agents-overlay','worker','running',1,0,0)`).run();

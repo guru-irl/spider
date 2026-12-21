@@ -34,7 +34,7 @@ function errorResult(message: string) {
 }
 
 export interface OverrideDeps {
-  db: Db;
+  db: Db | undefined;
   getSessionId: () => string;
   getCwd: () => string;
   makeEditDelegate?: (cwd: string) => { execute: Function };

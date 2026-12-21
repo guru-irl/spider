@@ -2,11 +2,14 @@ import { createHash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
-import { SCHEMA_VERSION, getBinding, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
+import { SCHEMA_VERSION, getBinding, openForWrite, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { inspectSession } from "../session-file";
+import { inspectSession, inspectSessionWithName } from "../session-file";
+import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import { bootIdChanged, inspectIdLock, listIdLockOwners, localBootId } from "@spider/herdr/sessions/id-lock";
+import { readSessionMetadata } from "@spider/herdr/spaces/discovery";
 import { parseLegacyPlacement, parseNativeOrigin, parsePlacementV1 } from "./journal";
 import { nativeOriginRecord } from "./local-records";
 import { refusal } from "./remote";
@@ -71,6 +74,49 @@ async function nativeTranscripts(id: SessionId): Promise<string[]> {
   return files;
 }
 
+/** Read running IDs without registering projects or scanning full transcripts. */
+export async function liveNativeSessions(root: string, sessionBytes: number, selector?: string): Promise<Array<{ id: string; name: string | null; broken?: true; nameIncomplete?: true }>> {
+  const lockRoot = join(root, "herdr"), owners = await listIdLockOwners(lockRoot);
+  if (!owners.length) return [];
+  const boot = await localBootId();
+  if (!boot) throw new Error("Session owner boot identity unavailable");
+  const sessions: Array<{ id: string; name: string | null; broken?: true; nameIncomplete?: true }> = [];
+  const exactId = selector && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selector);
+  for (const owner of owners) {
+    const entry: { id: string; name: string | null; broken?: true; nameIncomplete?: true } = { id: owner.sessionId, name: null };
+    try {
+      const lock = await inspectIdLock(lockRoot, owner.sessionId);
+      if (!lock || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) continue;
+      if (!lock.bootId || lock.bootId !== boot && !bootIdChanged(lock.bootId, boot)) throw new Error("Session owner boot identity unavailable");
+      if (bootIdChanged(lock.bootId, boot)) continue;
+      // An exact ID cannot collide with another session's name or prefix.
+      if (exactId && owner.sessionId !== selector) { sessions.push(entry); continue; }
+      const files = await nativeTranscripts(owner.sessionId as SessionId);
+      if (files.length !== 1) throw new Error("Invalid native session transcript count");
+      const file = files[0], stat = await lstat(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > sessionBytes || await realpath(file) !== file) throw new Error("Invalid native session transcript");
+      // A suffix gives the latest name when it is present without reading long histories.
+      const metadata = await readSessionMetadata(file, 4 * 1024 * 1024);
+      entry.name = metadata.name;
+      if (metadata.name === null && stat.size > 4 * 1024 * 1024) entry.nameIncomplete = true;
+      if (metadata.sessionId !== owner.sessionId || await realpath(metadata.cwd) !== metadata.cwd) throw new Error("Invalid native session metadata");
+      const current = await inspectIdLock(lockRoot, owner.sessionId);
+      if (!current || !isDeepStrictEqual(current, lock) || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity)
+        throw new Error("Session owner changed during discovery");
+    } catch { entry.broken = true; }
+    sessions.push(entry);
+  }
+  return sessions;
+}
+
+export async function hasNativeSessionTranscript(id: SessionId): Promise<boolean> {
+  try { return (await nativeTranscripts(id)).length === 1; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export { nativeOriginRecord };
 
 export function nativeReturnLogicalPath(id: SessionId, options: RelocateAdapterOptions): NativeMoveSource["logicalPath"] | undefined {
@@ -96,8 +142,10 @@ export function verifiedHubProjectPath(project: ProjectInfo): NativeMoveSource["
   catch (error) { if (!(error instanceof MoveRefusal) || error.code !== "source-outside-home") throw error; }
 }
 
-/** First contact proves the current effective binding, not merely a row found by scanning DBs. */
-export async function inspectNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeMoveSource>> {
+type NativeCandidate = Pick<NativeMoveSource, "project" | "origin" | "logicalPath"> & { name: string | null };
+
+/** Resolve a unique canonical transcript and its current effective project. */
+async function nativeCandidate(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeCandidate>> {
   const { globalDb, config } = options;
   if (config.machineId !== config.hubMachineId || readRoamMachineRole(globalDb, options.root) !== "hub")
     return refusal("session-not-found", "No native hub source is available.");
@@ -109,31 +157,94 @@ export async function inspectNativeMoveSource(id: SessionId, options: RelocateAd
     if (files.length !== 1) return refusal(files.length ? "ambiguous-session" : "session-not-found", "The session needs exactly one native transcript.");
     const file = files[0];
     if (await realpath(file) !== file) return bindingUnproved();
-    const session = await inspectSession(file, id, undefined, options.limits);
+    const { session, name } = inspectSessionWithName(file, id, options.limits);
     const cwd = await realpath(session.cwd);
     const folder = await lstat(cwd, { bigint: true });
     if (session.cwd !== cwd || !folder.isDirectory() || folder.ino === 0n) return bindingUnproved();
     const logicalPath = nativeLogicalPath(cwd, homedir());
     const binding = getBinding(globalDb, id);
     const project = resolveProjectReadOnlyIn(globalDb, cwd, id);
+    if (project.storage !== "native" || binding && await realpath(binding) !== binding) return bindingUnproved();
+    const origin: NativeOrigin = { machineId: config.machineId, folder: { path: cwd, dev: String(folder.dev), ino: String(folder.ino) }, file };
+    return { ok: true, value: { project, origin, logicalPath, name } };
+  } catch (error) {
+    return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message) : bindingUnproved();
+  }
+}
+
+/** A relocation is a durable write, but never initializes linked or unproved sources. */
+export async function prepareNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<void>> {
+  const candidate = await nativeCandidate(id, options);
+  if (!candidate.ok) return candidate;
+  const { project } = candidate.value, { globalDb, config } = options;
+  try {
+    if (!config.enabled) return bindingUnproved();
+    if (project.storeKeys) return { ok: true, value: undefined };
     const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
-    if (project.storage !== "native" || registered !== project.dbPath || binding && await realpath(binding) !== binding)
-      return bindingUnproved();
+    const binding = getBinding(globalDb, id);
+    if (registered !== undefined && registered !== project.dbPath || binding && registered !== project.dbPath) return bindingUnproved();
     for (const [file, scope] of [[project.dbPath, "worktree"], [project.repoDbPath, "repo"]] as const) {
+      const present = await lstat(file).then(() => true, error => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
+      });
+      if (!present) continue;
+      const valid = readAvailableProjectDb(file, db => {
+        const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
+        const session = scope === "worktree" ? db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(id) as { origin_machine: string } | undefined : undefined;
+        return Number(db.pragma("user_version")) === SCHEMA_VERSION && meta?.machine_id === config.machineId &&
+          (meta.store_key === null || storeScope(meta.store_key) === scope) && (!session || session.origin_machine === config.machineId) &&
+          (registered !== undefined || scope !== "worktree" || meta.store_key === null);
+      });
+      if (!valid) return bindingUnproved();
+      if (scope === "worktree" && registered === undefined) return refusal("source-binding-unproved",
+        "The source project database is not registered.", "Make a durable write in this session, such as indexing content, then retry relocation.");
+    }
+    const db = openForWrite(project, "worktree", id, undefined, candidate.value.name);
+    try {
+      db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)").run(id, candidate.value.name, "first-write", Date.now());
+    } finally { db.close(); }
+    openForWrite(project, "repo", id).close();
+    return { ok: true, value: undefined };
+  } catch { return bindingUnproved(); }
+}
+
+/** First contact proves the current effective binding, not merely a row found by scanning DBs. */
+export async function inspectNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeMoveSource>> {
+  const candidate = await nativeCandidate(id, options);
+  if (!candidate.ok) return candidate;
+  const { project, origin, logicalPath } = candidate.value, { globalDb, config } = options;
+  try {
+    const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
+    if (registered !== project.dbPath) return bindingUnproved();
+    let present = 0, worktreePresent = false;
+    for (const [file, scope] of [[project.dbPath, "worktree"], [project.repoDbPath, "repo"]] as const) {
+      const stat = await lstat(file).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!stat) {
+        if (project.storeKeys) return bindingUnproved();
+        continue;
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) return bindingUnproved();
       const valid = readAvailableProjectDb(file, db => {
         const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
         return Number(db.pragma("user_version")) === SCHEMA_VERSION && meta?.machine_id === config.machineId &&
           (meta.store_key === null || storeScope(meta.store_key) === scope);
       });
       if (!valid) return bindingUnproved();
+      present++;
+      if (scope === "worktree") worktreePresent = true;
     }
-    const match = readAvailableProjectDb(project.dbPath, db => ({
+    if (!present) return bindingUnproved();
+    const match = worktreePresent ? readAvailableProjectDb(project.dbPath, db => ({
       session: db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(id),
       member: db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id) as NativeMoveSource["member"],
-    }));
-    if (!match || match.session !== config.machineId) return bindingUnproved();
-    const origin: NativeOrigin = { machineId: config.machineId, folder: { path: cwd, dev: String(folder.dev), ino: String(folder.ino) }, file };
-    return { ok: true, value: { project, origin, logicalPath, verifiedHubProject: verifiedHubProjectPath(project), member: match.member } };
+    })) : undefined;
+    if (worktreePresent && (!match || match.session !== undefined && match.session !== config.machineId ||
+        match.session === undefined && (present === 2 || project.storeKeys))) return bindingUnproved();
+    return { ok: true, value: { project, origin, logicalPath, verifiedHubProject: verifiedHubProjectPath(project), member: match?.member } };
   } catch (error) {
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message) : bindingUnproved();
   }

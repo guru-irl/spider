@@ -8,6 +8,7 @@ import { makeRunHandler, teardownCoordinators, type ChildSpawnSpec } from "@spid
 import spiderExtension, { buildActionCtx, openSessionRunDb } from "../extension";
 import { dispatch, registerAction, type SpiderArgs } from "../dispatch";
 import { HostOrganismRuntime } from "../organism-runtime";
+import { registerDecisionSessions } from "../decisions/session";
 import { assertPreflightIsolation } from "./fixture-safety";
 
 const scratch = resolve(".spider/scratch/run-session-db-test");
@@ -95,7 +96,9 @@ describe("session-owned run records with an explicit child cwd", () => {
       const f = fixture();
       await f.invoke({ action: "run", cwd: f.repoB, ...options });
       expect(f.rows(f.repoA)).toHaveLength(1);
-      expect(f.rows(f.repoB)).toHaveLength(0);
+      expect(existsSync(join(f.repoB, ".spider", "project.db"))).toBe(false);
+      expect(existsSync(join(f.repoB, ".git", "spider", "repo.db"))).toBe(false);
+      expect(openGlobal().prepare("SELECT project_key FROM projects").pluck().all()).toEqual([f.repoA]);
       expect(f.specs).toHaveLength(1);
       expect(f.specs[0].cwd).toBe(f.repoB);
       expect(f.specs[0].env.PI_SPIDER_DB_PATH).toBe(join(f.repoA, ".spider", "project.db"));
@@ -133,7 +136,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     const f = fixture();
     const sub = join(f.repoA, "sub"); mkdirSync(sub);
     await f.invoke({ action: "run", cwd: f.repoB, agent: "worker", task: "inspect" }, sub);
-    const mount = openSessionRunDb(sub, f.sessionId); handles.push(mount.db);
+    const mount = openSessionRunDb(sub, f.sessionId, undefined, "write"); handles.push(mount.db);
     const dbFile = (db: Db) => (db.raw.pragma("database_list") as Array<{ file: string }>)[0].file;
     expect(f.specs[0].env.PI_SPIDER_DB_PATH).toBe(join(f.repoA, ".spider", "project.db"));
     expect(dbFile(mount.db)).toBe(join(f.repoA, ".spider", "project.db"));
@@ -209,7 +212,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     const f = fixture();
     const globalDb = openGlobal(); handles.push(globalDb);
     bindSession(globalDb, f.sessionId, f.repoC);
-    const mountDb = openSessionRunDb(f.repoA, f.sessionId); handles.push(mountDb.db);
+    const mountDb = openSessionRunDb(f.repoA, f.sessionId, undefined, "write"); handles.push(mountDb.db);
     const args: SpiderArgs = { action: "run", cwd: f.repoB, agent: "worker", task: "inspect" };
     const actionCtx = buildActionCtx(f.pi as never, args, f.sessionId, f.repoA);
     handles.push(actionCtx.db, actionCtx.repoDb, actionCtx.globalDb);
@@ -239,13 +242,13 @@ describe("session-owned run records with an explicit child cwd", () => {
     expect(f.rows(f.repoB)).toHaveLength(0);
   });
 
-  it("a bound session's explicit skill cwd writes its organism row only in the target repo", async () => {
+  it("listing skills in an explicit cwd does not write a session or change the binding", async () => {
     const f = fixture();
     const globalDb = openGlobal(); handles.push(globalDb);
     bindSession(globalDb, f.sessionId, f.repoC);
     const before = getBinding(globalDb, f.sessionId);
     await f.invoke({ action: "skill", op: "list", cwd: f.repoB });
-    expect(f.sessionRows(f.repoB)).toEqual([{ id: f.sessionId }]);
+    expect(existsSync(join(f.repoB, ".spider", "project.db"))).toBe(false);
     expect(f.sessionRows(f.repoC)).toEqual([]);
     expect(getBinding(globalDb, f.sessionId)).toEqual(before);
     for (const fn of f.hooks.session_shutdown ?? []) await fn({ reason: 'quit' });
@@ -258,7 +261,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     const globalDb = openGlobal(); handles.push(globalDb);
     expect(getBinding(globalDb, f.sessionId)).toBeUndefined();
     await f.invoke({ action: "skill", op: "list", cwd: loose });
-    expect(f.sessionRows(loose)).toEqual([{ id: f.sessionId }]);
+    expect(existsSync(join(loose, ".spider", "project.db"))).toBe(false);
     expect(f.sessionRows(f.repoA)).toEqual([]);
     expect(getBinding(globalDb, f.sessionId)).toBeUndefined();
     await f.invoke({ action: "run", cwd: f.repoB, agent: "worker", task: "inspect" });
@@ -286,13 +289,54 @@ describe("session-owned run records with an explicit child cwd", () => {
     organism.dispose();
   });
 
+  it("uses the current session name on the first organism drain and setup failure", async () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const f = fixture();
+    let name = "Before";
+    const ctx = { cwd: f.repoA, sessionManager: { getSessionId: () => f.sessionId, getSessionName: () => name } } as never;
+    const organism = new HostOrganismRuntime(async () => null);
+    try {
+      const worker = organism.fromContext(ctx).worker;
+      expect(existsSync(join(f.repoA, ".spider", "project.db"))).toBe(false);
+      name = "At drain";
+      await worker.runDrain(f.sessionId, "before_compact", { transcript: [{ role: "user", content: "A first conversation" }] });
+      const db = openDbAt(join(f.repoA, ".spider", "project.db"), "worktree");
+      try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.sessionId)).toBe("At drain"); }
+      finally { db.close(); }
+    } finally { organism.dispose(); }
+    const other = new HostOrganismRuntime(async () => null);
+    try {
+      other.recordSetupFailure("resolve", new Error("fixture failure"), {
+        cwd: f.repoB, sessionManager: { getSessionId: () => "failure-session", getSessionName: () => "Failure name" },
+      } as never);
+      const db = openDbAt(join(f.repoB, ".spider", "project.db"), "worktree");
+      try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get("failure-session")).toBe("Failure name"); }
+      finally { db.close(); }
+    } finally { other.dispose(); }
+  });
+
+  it("uses the current session name on the first decision write", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const f = fixture(), hooks: Record<string, Function> = {};
+    let name = "Before";
+    const ctx = { cwd: f.repoA, sessionManager: { getSessionId: () => f.sessionId, getSessionName: () => name, getCwd: () => f.repoA } };
+    const sessions = registerDecisionSessions({ on: (event: string, handler: Function) => { hooks[event] = handler; }, sendMessage() {} } as never, () => true);
+    hooks.session_start({}, ctx);
+    expect(existsSync(join(f.repoA, ".spider", "project.db"))).toBe(false);
+    name = "At decision";
+    sessions.active()!.store.post({ title: "Choose", why: "The result depends on the choice.", question: "Which?", options: [{ label: "One", effect: "Choose the first option." }, { label: "Two", effect: "Choose the second option." }], multiSelect: false, waiting: false });
+    const db = openDbAt(join(f.repoA, ".spider", "project.db"), "worktree");
+    try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.sessionId)).toBe("At decision"); }
+    finally { db.close(); hooks.session_shutdown(); }
+  });
+
   it("does not repeat the cause's error type when reporting a session run DB open failure", () => {
     const f = fixture();
     const dbPath = join(f.repoA, ".spider", "project.db");
     mkdirSync(join(f.repoA, ".spider"));
     writeFileSync(dbPath, "not a sqlite database");
     let message = "";
-    try { openSessionRunDb(f.repoA, f.sessionId); }
+    try { openSessionRunDb(f.repoA, f.sessionId, undefined, "write"); }
     catch (error) { message = (error as Error).message; }
     expect(message).toBe(`cannot open session run DB (${dbPath}): file is not a database`);
   });

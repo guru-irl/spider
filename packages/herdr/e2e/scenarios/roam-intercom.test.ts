@@ -18,10 +18,11 @@ import { enrollPair, preparePair, type PairFixture } from '../fixtures/roam-pair
 import { runHc } from '../harness/hc.js';
 import { identityOf } from '../harness/resources.js';
 import type { ScriptFile } from '../fixtures/scripted-provider.js';
-import { held, mark, parentTurns, scripts, text } from '../fixtures/child-scripts.js';
+import { held, mark, parentTurns, scripts, text, tool } from '../fixtures/child-scripts.js';
 import { adoption } from './intercom-fork.test.js';
 
 const intercom = (id: string, args: Record<string, string>) => ({ steps: [{ tool: { id, name: 'intercom', arguments: args } }] });
+const ready = () => parentTurns(tool('store-init', { action: 'index', source: 'fixture', content: 'intercom session' }));
 const result = (event: ObservedEvent) => event.result as { content: { text?: string }[]; details: Record<string, unknown> };
 const received = (event: ObservedEvent, body: string) => event.type === 'message_end' && event.customType === 'intercom_message' && JSON.stringify(event.content).includes(body);
 // A model answers an ask from another machine in a later turn by copying the prompt's reply hint.
@@ -53,6 +54,7 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine
   const replies = { 'box-local-first': 'ordinary local reply', 'box-local-second': 'another ordinary local reply' };
   await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { ...values,
     ...Object.fromEntries(Object.entries(replies).map(([key, reply]) => [key, parentTurns(text(reply))])),
+    'box-local-index': parentTurns(tool('box-local-index', { action: 'index', source: 'fixture', content: 'ordinary box session' })),
   } });
   // Use RPC to count the actual UI notifications, not the terminal redraws.
   // Unlike launchMachinePi, this launch must not link the fresh folder.
@@ -60,6 +62,7 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine
     extraEnv: { ...box.env, GIT_CEILING_DIRECTORIES: suite.root } }) as RpcDriver;
   try {
     expect(await pi.waitEvent('session_start', () => true, deadline(30_000))).toMatchObject({ sessionId: id, sessionFile: file });
+    expect(openDbReadOnly(join(cwd, '.spider', 'project.db'))).toBeUndefined();
     for (const [marker, reply] of Object.entries(replies)) {
       const limit = deadline(60_000);
       await pi.rpc({ type: 'prompt', message: mark(marker) }, limit);
@@ -70,6 +73,15 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine
         return answer >= 0 && rows.slice(answer + 1).some(row => row.type === 'agent_settled');
       }, limit, { reconcileMs: 250 });
     }
+    expect(openDbReadOnly(join(cwd, '.spider', 'project.db'))).toBeUndefined();
+    const assertNotVisible = async () => {
+      const move = await suite.invoke(process.execPath, [suite.packed.roamCli, 'roam', 'relocate', id, 'mac', '--json'], hub.env);
+      expect(move.exitCode, move.stderr).toBe(1);
+      expect(JSON.parse(move.stdout)).toMatchObject({ ok: false, refusal: { code: 'session-not-found' } });
+    };
+    await assertNotVisible();
+    await pi.rpc({ type: 'prompt', message: mark('box-local-index') }, deadline(60_000));
+    expect(await pi.toolResult('box-local-index', deadline(60_000))).toMatchObject({ isError: false });
     const notices = pi.records().filter(row => row.type === 'extension_ui_request' && row.method === 'notify' &&
       String(row.message).includes('participant-store-mapping-failed'));
     await suite.evidence('R11-unlinked-box.json', { sessionId: id, notices });
@@ -78,16 +90,14 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine
     let project: ReturnType<typeof openDbReadOnly>;
     try {
       project = openDbReadOnly(join(cwd, '.spider', 'project.db'));
-      if (!catalog || !project) throw new Error('ordinary box startup did not register a native project');
+      if (!catalog || !project) throw new Error('ordinary box write did not create its native project');
       expect(readFolderAssociation(catalog, cwd)).toBeUndefined();
       expect(catalog.prepare('SELECT 1 FROM session_homes WHERE session_id=?').get(id)).toBeUndefined();
       expect(catalog.prepare('SELECT 1 FROM roam_locations WHERE session_id=?').get(id)).toBeUndefined();
       expect(project.prepare('SELECT 1 FROM sessions WHERE id=?').get(id)).toBeDefined();
       expect(project.prepare('SELECT 1 FROM roam_sessions WHERE session_id=?').get(id)).toBeUndefined();
     } finally { project?.close(); catalog?.close(); }
-    const move = await suite.invoke(process.execPath, [suite.packed.roamCli, 'roam', 'relocate', id, 'mac', '--json'], hub.env);
-    expect(move.exitCode, move.stderr).toBe(1);
-    expect(JSON.parse(move.stdout)).toMatchObject({ ok: false, refusal: { code: 'session-not-found' } });
+    await assertNotVisible();
   } finally { await pi.close(); }
 }
 
@@ -119,7 +129,7 @@ async function actions(suite: Suite): Promise<void> {
   suite.ledger.update(ledger => { ledger.terminals.push({ side: 'local', address }); });
   const terminalBefore = await suite.hc(['get', address, '--json']);
   expect(terminalBefore.json).toMatchObject({ state: 'live' });
-  const values: ScriptFile['scripts'] = { ready: parentTurns(text('ready')) };
+  const values: ScriptFile['scripts'] = { ready: ready() };
   const gates = await scripts(suite, values);
   const network = await intercomNetwork(suite);
   const sessions: InteractiveDriver[] = [], ids: string[] = [];
@@ -136,6 +146,7 @@ async function actions(suite: Suite): Promise<void> {
       const before = Date.now();
       await session.prompt(mark('ready'));
       await session.waitEvent('agent_settled', event => event.at >= before, deadline(30_000));
+      expect(await session.toolResult('store-init', deadline(30_000))).toMatchObject({ isError: false });
     }
     await syncOrigins(suite, network);
     await resumeFederation(network);
@@ -363,7 +374,7 @@ function copy(machine: Machine, id: string, direction: 'outbound' | 'inbound' = 
 
 async function outages(suite: Suite): Promise<void> {
   const values: ScriptFile['scripts'] = {
-    ready: parentTurns(text('ready')),
+    ready: ready(),
     ask: parentTurns(intercom('outage-ask', { action: 'ask', to: 'box-1.invalid/helper', message: 'outage question' })),
     knownDown: parentTurns(intercom('knownDown', { action: 'ask', to: 'box-1.invalid/helper', message: 'known-down question' })),
     restartSend: parentTurns(intercom('restartSend', { action: 'send', to: 'box-1.invalid/helper', message: 'queued across host restart' })),
@@ -387,6 +398,7 @@ async function outages(suite: Suite): Promise<void> {
       const start = await session.waitEvent('session_start', () => true, deadline(30_000)); ids.push(String(start.sessionId));
       const before = Date.now(); await session.prompt(mark('ready'));
       await session.waitEvent('agent_settled', event => event.at >= before, deadline(30_000));
+      expect(await session.toolResult('store-init', deadline(30_000))).toMatchObject({ isError: false });
     }
     const [hub, box] = network.machines;
     await syncOrigins(suite, network);
@@ -538,7 +550,7 @@ async function topology(suite: Suite): Promise<void> {
   const phase = (name: string) => console.info(JSON.stringify({ story: suite.story, phase: name, elapsedMs: Date.now() - phaseStarted }));
   phase('scripts');
   const values: ScriptFile['scripts'] = {
-    ready: parentTurns(text('ready')),
+    ready: ready(),
     relayA: parentTurns(intercom('relayA', { action: 'send', to: 'box-2.invalid/beta', message: 'hub relay A to B' })),
     relayB: parentTurns(intercom('relayB', { action: 'send', to: 'box-1.invalid/alpha', message: 'hub relay B to A' })),
     hubHeld: parentTurns(intercom('hubHeld', { action: 'send', to: 'box-2.invalid/beta', message: 'hub custody before transition' })),
@@ -574,6 +586,7 @@ async function topology(suite: Suite): Promise<void> {
       sessionIds.push(String((await session.waitEvent('session_start', () => true, deadline(30_000))).sessionId));
       const before = Date.now(); await session.prompt(mark('ready'));
       await session.waitEvent('agent_settled', event => event.at >= before, deadline(30_000));
+      expect(await session.toolResult('store-init', deadline(30_000))).toMatchObject({ isError: false });
     }
     phase('initial-origin-sync');
     const [hub, source, target] = network.machines;
@@ -767,6 +780,7 @@ async function topology(suite: Suite): Promise<void> {
       freshSessionIds.push(String((await session.waitEvent('session_start', () => true, deadline(30_000))).sessionId));
       const before = Date.now(); await session.prompt(mark('ready'));
       await session.waitEvent('agent_settled', event => event.at >= before, deadline(30_000));
+      expect(await session.toolResult('store-init', deadline(30_000))).toMatchObject({ isError: false });
     }
     await waitFor('unsynced peer sessions are refused remotely with presence-origin-unknown', async () => ({
       lists: await Promise.all([source.probe.listSessions(), target.probe.listSessions()]),

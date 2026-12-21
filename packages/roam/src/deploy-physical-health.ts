@@ -1,3 +1,4 @@
+import {readConvertedStores} from './deploy-ledger-observe';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {runLocalDoctor,runLocalStatus} from './local-diagnostics';
@@ -13,21 +14,27 @@ import type {RoamStatus} from './diagnostics';
 
 function check(ok:unknown):asserts ok {if(!ok)throw Error('ledger-health-unverified');}
 export function checkPublishedHealth(doctor:Pick<Awaited<ReturnType<typeof runLocalDoctor>>,'enabled'|'diagnostics'>,
-    status:RoamStatus,eligible:readonly string[],now:number):void{
-  check(doctor.enabled && !doctor.diagnostics.some(row=>row.severity==='block') && status.enabled && status.available && status.complete &&
+    status:RoamStatus,eligible:readonly string[],now:number,since:number):void{
+  check(Number.isSafeInteger(since) && since>0 && since<=now && !status.warnings.length && doctor.enabled && !doctor.diagnostics.some(row=>row.severity==='block') && status.enabled && status.available && status.complete &&
     !status.homeConflicts.length && !status.diagnostics.some(row=>row.severity==='block') && !status.suspensions.length &&
     status.incompleteOperations?.length===0 && status.sourceCleanups?.length===0 && status.peers.length===eligible.length &&
     new Set(status.peers.map(row=>row.machineId)).size===eligible.length && status.peers.every(row=>eligible.includes(row.machineId) &&
-      row.connected && !row.failure && row.backlog===0 && row.lastSyncAt!==null && row.lastSyncAt<=now && now-row.lastSyncAt<=120000 &&
-      row.observationAgeMs!==null && row.observationAgeMs>=0 && row.observationAgeMs<=120000));
+      row.connected && !row.failure && row.backlog===0 && row.lastSyncAt!==null && row.lastSyncAt>=since && row.lastSyncAt<=now && now-row.lastSyncAt<=120000 &&
+      row.observationAgeMs!==null && row.observationAgeMs>=0 && row.observationAgeMs<=120000 && now-row.observationAgeMs<=row.lastSyncAt));
 }
 
 export async function checkLocalHealth(record:RetainedSite):Promise<void>{
-  const {site,approved}=record,source=successorSource(record);
+  const {site,approved,state}=record,source=successorSource(record);
+  const health=state.targets.find(t=>t.target===site.machine)?.history.filter(e=>e.intent.step==='health' &&
+    (!e.result || e.result.kind==='observe' || e.result.kind==='success'));
+  check(health?.length===1);
+  // A box has no configured outbound peers. Its proof is the local receiver's
+  // durable acknowledgement, not an empty list of cached observations.
+  check((await readConvertedStores(record,'published')).localUpgradeHolds===0);
   const pins=publicationPins(site,source.stage,source.approval,source.manifest,source.platforms,source.facts,source.facts.publication!.piVersion);
   const doctor=await runLocalDoctor({root:site.root,bundleUrl:pathToFileURL(join(pins.installed.installedRoot,'dist/extension.js')),loginShell:false});
-  const status=runLocalStatus({root:site.root});
-  checkPublishedHealth(doctor,status,site.role==='hub'?approved.machines.filter(m=>m!==site.machine):[],Date.now());
+  const now=Date.now(),status=runLocalStatus({root:site.root,now});
+  checkPublishedHealth(doctor,status,site.role==='hub'?approved.machines.filter(m=>m!==site.machine):[],now,health[0].intentAt);
 }
 
 export function physicalHealth(record:RetainedSite,site:Site):Provider{

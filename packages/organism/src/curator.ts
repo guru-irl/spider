@@ -100,6 +100,7 @@ export function runCuratorDecay(
   cfg: CuratorConfig,
   project: ProjectInfo | string = process.cwd(),
 ): DecayResult {
+  db.openForWrite?.();
   const rows = db
     .prepare(
       "SELECT name, state, path, pinned, protected, use_count, " +

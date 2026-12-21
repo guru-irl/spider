@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { afterEach, expect, test, vi } from 'vitest';
-import { freshDb, testScratchPath } from './helpers/testutil';
+import { freshDb, registeredDb, testScratchPath } from './helpers/testutil';
 import { Runner } from '../runner';
 import { RunStore } from '../run-store';
 import { RunEventTailer } from '../event-tailer';
@@ -11,19 +11,22 @@ import { appendRunEvent } from '@spider/db-core';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-afterEach(() => teardownAllAsync());
+let cleanup: (() => void) | undefined;
+afterEach(async () => { await teardownAllAsync(); cleanup?.(); cleanup = undefined; vi.unstubAllEnvs(); });
 test('handing over a durable chain stage stops its old continuation but delivers the real stage result', async () => {
-  const db = freshDb(), store = new RunStore(db), tailer = new RunEventTailer(db);
+  const fixture = registeredDb();
+  cleanup = () => { if (fixture.db.raw.open) fixture.db.close(); fixture.cleanup(); };
+  const db = fixture.db, store = new RunStore(db), tailer = new RunEventTailer(db);
   let finish!: (value: { exitCode: number; result: string }) => void;
   const exited = new Promise<{ exitCode: number; result: string }>(r => { finish = r; });
   let launches = 0;
-  const runner = new Runner(db, 'planner', process.cwd(), { store, tailer, dbPath: db.raw.name, scratchRoot: testScratchPath('chain'),
+  const runner = new Runner(db, 'planner', fixture.cwd, { store, tailer, dbPath: db.raw.name, scratchRoot: testScratchPath('chain'),
     spawn: () => { launches++; return { durable: true, wait: () => exited, kill() {}, detach() {}, unbindEvents() {}, bindEvents() {} }; } });
   const chain = runChain(runner, [{ agent: 'worker', name: 'compile', task: 'first' }, { agent: 'worker', name: 'check', task: 'must not start' }, { agent: 'worker', name: 'summarize', task: 'must not start either' }], { task: '', context: 'fresh' }).catch(error => error);
   const first = store.listActive('planner')[0]!;
   await detachForReload('planner');
   const notices: any[] = [];
-  adoptReloadedChildren({ db, sessionId: 'planner', cwd: process.cwd(), runDbPath: db.raw.name, pi: { sendMessage: (m: any) => notices.push(m) } });
+  adoptReloadedChildren({ db, sessionId: 'planner', cwd: fixture.cwd, runDbPath: db.raw.name, pi: { sendMessage: (m: any) => notices.push(m) } });
   finish({ exitCode: 0, result: 'First stage finished' });
   await vi.waitFor(() => expect(notices).toHaveLength(1), { timeout: 10000 });
   expect(launches).toBe(1);

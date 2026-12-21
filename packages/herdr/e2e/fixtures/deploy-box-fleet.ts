@@ -160,21 +160,43 @@ export async function observeBox(suite: Suite, packages: BoxPackages, box: Box):
     tree: pin.treeSha256, shim: shim.sha256, native: pin.legacy!.nativeSha256, build: live.build!.sha, terminal };
 }
 
-// Read the failing process before closing the RPC Pi. Never dump stat's command
-// field or retry an incomplete scan: the original failure must reach the runner.
+// Never dump stat's command field or retry an incomplete scan.
+function procState(pid: number) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const [state, parent] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return { pid, state, parent: Number(parent), uid: lstatSync(`/proc/${pid}`, { throwIfNoEntry: false })?.uid };
+  } catch (failure) { return { pid, state: (failure as NodeJS.ErrnoException).code }; }
+}
+
 function descriptorFailure(error: NodeJS.ErrnoException): never {
   const match = error.code === 'EACCES' && /^\/proc\/(\d+)\/fd(?:\/\d+)?$/.exec(error.path ?? '');
-  if (match) {
-    const pid = Number(match[1]);
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const [state, parent] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      console.log('R26-box: descriptor denial', JSON.stringify({ pid, state, parent: Number(parent), uid: lstatSync(`/proc/${pid}`).uid }));
-    } catch (failure) {
-      console.log('R26-box: descriptor denial', JSON.stringify({ pid, state: (failure as NodeJS.ErrnoException).code }));
-    }
-  }
+  if (match) console.log('R26-box: descriptor denial', JSON.stringify(procState(Number(match[1]))));
   throw error;
+}
+
+// Forward the complete table and probe unchanged. Only report a failed probe,
+// including the original parent even when /proc has already lost the child.
+function writerReads(boot: string, binary: string) {
+  const platform = ledgerPlatform(process.platform);
+  let table: ReturnType<typeof parseWriterTable>;
+  return {
+    argv: processArguments, former: formerWritersIndependent,
+    async table() {
+      const text = await platform.table();
+      table = parseWriterTable(text);
+      return text;
+    },
+    async probe(pid: number) {
+      const row = table.get(pid), before = procState(pid);
+      const live = await platform.probe(pid);
+      if (!live?.path || live.boot !== boot || live.uid !== row?.uid) {
+        console.log('R26-box: writer probe failed', JSON.stringify({ pid, parent: row?.parent, uid: row?.uid,
+          events: row?.command.includes(`${binary} events --json`), before, after: procState(pid), missing: !live }));
+      }
+      return live;
+    },
+  };
 }
 
 /** Observe the live v14 session and capture physical pins, not a writer grant. */
@@ -260,7 +282,7 @@ export async function observeWriters(suite: Suite, packages: BoxPackages, box: B
     const restored = await observeProcesses(site, input.sessions).catch(descriptorFailure);
     expect(restored.unknownWriters).toEqual(unknownWriters);
     expect(restored.unknown).toBe(unknown);
-    const writers = await captureWriters(site, input, roots, boot);
+    const writers = await captureWriters(site, input, roots, boot, writerReads(boot, binary));
     checkWriterSnapshot(writers, input, boot, uid);
     expect(writers.formerWritersSha256).toBe(sha(canonicalJson(former)));
     const [listener] = listeners;

@@ -2,10 +2,13 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, test, vi } from 'vitest';
 import { join } from 'node:path';
+import { createServer, type Socket } from 'node:net';
+import { readFile } from 'node:fs/promises';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import * as transport from '../../../herdr/src/client/cli-transport.js';
 import type { MachineName, TerminalAddress } from '../../../herdr/src/contracts.js';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
+import { writeRecordedHc } from './herdr-recorded-hc.testutil.js';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -98,6 +101,83 @@ test('the fast core transport matches lifecycle replies and hinted errors', asyn
   }
   expect(await h.remainingOwnedResources()).toEqual([]);
 });
+
+test('bounded recorded requests preserve remote writes, failures and cancellation', async ({ onTestFinished }) => {
+  const h = await createHerdrHarness('fake');
+  const signal = new AbortController();
+  const state: { connection?: Socket; gate?: ReturnType<typeof createServer> } = {};
+  let restore = () => {}, closed = false;
+  onTestFinished(async () => {
+    if (closed) return;
+    signal.abort(); state.connection?.end();
+    if (state.gate?.listening) await new Promise<void>((resolve, reject) => state.gate!.close(error => error ? reject(error) : resolve()));
+    await h.scenario({}); restore(); await h.close();
+  });
+  try {
+    await h.start();
+    const recorded = await writeRecordedHc(h, 'recorded-hc');
+    const output = join(h.directories.remote, 'bounded-write');
+    const argv = ['file', 'write', '--json', '--on', 'remote.invalid', output];
+    const original = transport.invokeCli;
+    await original(recorded.binary, argv, h.localEnv, undefined, Buffer.from('original'), { timeoutMs: 15000 });
+    expect(await readFile(output, 'utf8')).toBe('original');
+    restore = installFastCoreTransport(h, { boundedBinary: recorded.binary });
+    await transport.invokeCli(recorded.binary, argv, h.localEnv, undefined, Buffer.from('bounded'), { timeoutMs: 1000, signal: signal.signal });
+    expect(await readFile(output, 'utf8')).toBe('bounded');
+    const calls = await h.calls();
+    expect(calls.some(call => call.argv[0] === 'file' && call.argv.at(-1) === output && 'pid' in call && call.pid === process.pid)).toBe(true);
+    expect((await recorded.calls()).filter(call => call.argv.at(-1) === output)).toHaveLength(2);
+    await expect(transport.invokeCli(recorded.binary, ['get', 't-missing', '--json'], h.localEnv, undefined, undefined, { timeoutMs: 1000, signal: signal.signal })).rejects.toMatchObject({ code: 'not_found' });
+
+    let entered!: () => void;
+    const connected = new Promise<void>(resolve => { entered = resolve; });
+    const gate = state.gate = createServer(socket => { state.connection = socket; entered(); });
+    const gatePath = join(h.directories.local, 'gate.sock');
+    await new Promise<void>((resolve, reject) => { gate.once('error', reject); gate.listen(gatePath, resolve); });
+    try {
+      await h.scenario({ steps: [{ argvPrefix: ['machine', 'ls'], waitSocket: gatePath }] });
+      const waiting = transport.invokeCli(recorded.binary, ['machine', 'ls', '--json'], h.localEnv, undefined, undefined, { timeoutMs: 1000, signal: signal.signal });
+      void waiting.catch(() => {});
+      await Promise.race([connected, waiting.then(() => { throw new Error('Request returned before reaching the gate'); })]);
+      signal.abort();
+      await expect(waiting).rejects.toMatchObject({ code: 'cli-aborted' });
+    } finally {
+      state.connection?.end();
+      await new Promise<void>((resolve, reject) => gate.close(error => error ? reject(error) : resolve()));
+      await h.scenario({});
+    }
+  } finally {
+    try { restore(); } finally { await h.close(); closed = true; }
+  }
+  expect(await h.remainingOwnedResources()).toEqual([]);
+}, 30000);
+
+test('a bounded recorded request times out when the fake core stalls', async ({ onTestFinished }) => {
+  const h = await createHerdrHarness('fake');
+  let restore = () => {};
+  const state: { connection?: Socket } = {};
+  let entered!: () => void;
+  const connected = new Promise<void>(resolve => { entered = resolve; });
+  const gate = createServer(socket => { state.connection = socket; entered(); });
+  const abort = new AbortController();
+  onTestFinished(async () => {
+    vi.useRealTimers(); abort.abort(); state.connection?.end();
+    if (gate.listening) await new Promise<void>((resolve, reject) => gate.close(error => error ? reject(error) : resolve()));
+    await h.scenario({}); restore(); await h.close();
+  });
+  await h.start();
+  const recorded = await writeRecordedHc(h, 'recorded-hc');
+  restore = installFastCoreTransport(h, { boundedBinary: recorded.binary });
+  const gatePath = join(h.directories.local, 'gate.sock');
+  await new Promise<void>((resolve, reject) => { gate.once('error', reject); gate.listen(gatePath, resolve); });
+  await h.scenario({ steps: [{ argvPrefix: ['machine', 'ls'], waitSocket: gatePath }] });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const waiting = transport.invokeCli(recorded.binary, ['machine', 'ls', '--json'], h.localEnv, undefined, undefined, { timeoutMs: 1000, signal: abort.signal });
+  void waiting.catch(() => {});
+  await Promise.race([connected, waiting.then(() => { throw new Error('Request returned before reaching the gate'); })]);
+  await vi.advanceTimersByTimeAsync(1000);
+  await expect(waiting).rejects.toMatchObject({ code: 'cli-timeout' });
+}, 30000);
 
 test('the fast core transport can be installed before the isolated cores start', async () => {
   const h = await createHerdrHarness('fake');

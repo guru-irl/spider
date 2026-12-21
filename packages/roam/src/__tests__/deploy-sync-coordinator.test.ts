@@ -136,8 +136,10 @@ test('status counts only the stores shared with each of seven peers, even with a
   await expect(status()).resolves.toEqual([1,3,3,3,3,3,3]);
   cache([global,repo]);
   await expect(status()).resolves.toEqual([1,3,3,3,3,3,3]);
-  cache([global,{...repo,through:-1}]);
-  await expect(status()).rejects.toThrow('delivery-status-invalid');
+  for(const through of [-1,4]){
+    cache([global,{...repo,through}]);
+    await expect(status()).rejects.toThrow('delivery-status-invalid');
+  }
   cache([global]);
   f.readings[1].readiness.keys.push('repo:main');Object.assign(state,{producers:[f.proof()]});
   await expect(status()).rejects.toThrow('delivery-status-invalid');

@@ -112,13 +112,14 @@ export function readV14Readiness(files:readonly string[],machine:string,journal:
   return {keys:keys.sort(),pending};
 }
 
-type Window={machine:string;startedAt:number;finishedAt:number;code:number};
+type Window={machine:string;startedAt:number;finishedAt:number;code:number;common:readonly string[]};
 type Position={storeKey:string;stream:string;through:number};
 type Cached={machineId:string;connected:boolean;observedAt:number;lastSyncAt:number;failure?:unknown;cursors:Position[]};
 const uuid=(value:unknown):value is string=>typeof value==='string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+const storeKey=(value:unknown):value is string=>typeof value==='string' && /^(global|repo:.+|worktree:.+:.+)$/s.test(value);
 function check(ok:unknown):asserts ok {if(!ok)throw Error('delivery-status-invalid');}
 
-/** Read the v14 peer cache and compute backlog against committed heads. The
+/** Read the v14 peer cache and compute backlog against shared heads. The
  * cached time is the start of a round; the status time is this separate read. */
 export function readV14Statuses(files:readonly string[],machine:string,windows:readonly Window[]):{
   machine:string;connected:boolean;lastSyncAt:number;observedAt:number;backlog:number;
@@ -127,7 +128,7 @@ export function readV14Statuses(files:readonly string[],machine:string,windows:r
   for(const file of files){
     const row=readCopy(file,machine,cache);
     if(!row)continue;
-    check(typeof row.key==='string' && !heads.has(row.key) && uuid(row.stream) && typeof row.head==='number' && Number.isSafeInteger(row.head) && row.head>=0);
+    check(storeKey(row.key) && !heads.has(row.key) && uuid(row.stream) && typeof row.head==='number' && Number.isSafeInteger(row.head) && row.head>=0);
     heads.set(row.key,{stream:row.stream,head:row.head});
   }
   const observedAt=Date.now();
@@ -140,14 +141,19 @@ export function readV14Statuses(files:readonly string[],machine:string,windows:r
       row.observedAt<=row.lastSyncAt && row.lastSyncAt<=w.finishedAt && Array.isArray(row.cursors));
     const positions=new Map<string,number>();
     for(const c of row.cursors){
-      check(c && typeof c.storeKey==='string' && /^(global|repo:.+|worktree:.+:.+)$/s.test(c.storeKey) && uuid(c.stream) &&
+      check(c && storeKey(c.storeKey) && uuid(c.stream) &&
         Number.isSafeInteger(c.through) && c.through>=0);
+      const source=heads.get(c.storeKey);
+      if(source?.stream===c.stream)check(c.through<=source.head);
       const id=JSON.stringify([c.storeKey,c.stream]);check(!positions.has(id));positions.set(id,c.through);
     }
+    check(Array.isArray(w.common) && w.common.includes('global') && new Set(w.common).size===w.common.length);
     let backlog=0;
-    for(const [key,{stream,head}] of heads){
+    for(const key of w.common){
+      const source=heads.get(key);check(source);
+      const {stream,head}=source;
       const through=positions.get(JSON.stringify([key,stream]));
-      check(through!==undefined && through<=head);backlog+=head-through;check(Number.isSafeInteger(backlog));
+      check(through!==undefined);backlog+=head-through;check(Number.isSafeInteger(backlog));
     }
     return {machine:w.machine,connected:row.connected,lastSyncAt:row.lastSyncAt,observedAt,backlog};
   });

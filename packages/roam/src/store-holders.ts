@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { lstatSync, statSync, readFileSync, readlinkSync, readdirSync } from "node:fs";
 import { join, isAbsolute, basename } from "node:path";
 
-export type HolderScan = Map<string, readonly number[]> & { skippedUids?: Record<string, number>; fallbackProcesses?: number; requiresPrivate?: boolean; otherHuman?: boolean };
+export type HolderScan = Map<string, readonly number[]> & { skippedUids?: Record<string, number>; fallbackProcesses?: number; requiresPrivate?: boolean; otherHuman?: boolean; linux?: boolean };
 
 export function parseLinuxUidMin(text:string):number {
   const lines=text.split('\n').map(line=>line.replace(/#.*/, '').trim()).filter(line=>/^UID_MIN(?:\s|$)/.test(line));
@@ -49,6 +49,7 @@ export function productionHolders(paths: readonly string[], options: { platform?
     const pids = found.get(path) ?? new Set<number>();
     pids.add(pid); found.set(path, pids);
   };
+  try {
   if ((options.platform ?? process.platform) === "darwin") {
     if (!process.getuid) throw new Error("holder-scan-failed");
     const uid = process.getuid();
@@ -197,12 +198,18 @@ export function productionHolders(paths: readonly string[], options: { platform?
       for (const file of inodes.get(key) ?? []) add(file, pid);
     }
   } else throw new Error("holder-scan-unsupported");
-  return Object.assign(new Map([...found].map(([path, pids]) => [path, [...pids].sort((a, b) => a - b)])), { skippedUids, fallbackProcesses, requiresPrivate, otherHuman });
+  } catch (error) {
+    if ((options.platform ?? process.platform)==='linux' && error instanceof Error && found.size) Object.defineProperty(error, 'partialHolderPaths', {value:[...found.keys()]});
+    throw error;
+  }
+  const result=Object.assign(new Map([...found].map(([path, pids]) => [path, [...pids].sort((a, b) => a - b)])), { skippedUids, fallbackProcesses, requiresPrivate, otherHuman });
+  if ((options.platform ?? process.platform)==='linux') Object.defineProperty(result,'linux',{value:true});
+  return result;
 }
 
 
 export type RetireOpenFile = { pid: number; fd: string; path: string; dev?: string; ino?: string; kind?: "directory" | "unknown"; deleted?: boolean };
-export type RetireProcessScan = { rows: readonly RetireOpenFile[]; processes: readonly RetireProcess[]; observed: readonly number[]; uid: number; platform?:'darwin'|'linux';humanUidMin?:number };
+export type RetireProcessScan = { rows: readonly RetireOpenFile[]; processes: readonly RetireProcess[]; observed: readonly number[]; uid: number; platform?:'darwin'|'linux';humanUidMin?:number; lockFallback?:boolean; unknown?:boolean };
 export type RetireProcess = { pid: number; uid: number };
 export function parseRetireProcessTable(output: string): RetireProcess[] {
   const result: RetireProcess[] = [], seen = new Set<number>();
@@ -341,6 +348,17 @@ export function productionAllHolders(paths:readonly string[],options:{platform?:
   return Object.assign(new Map([...found].map(([file,pids])=>[file,[...pids].sort((a,b)=>a-b)])),{fallbackProcesses:0});
 }
 
+function nonSpiderCommand(dir:string):boolean {
+  try {
+    const data=readFileSync(join(dir,'cmdline'));
+    if (!data.length || data.length>1024*1024 || data[data.length-1]!==0) return false;
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(data.subarray(0,-1));
+    const args=text.split('\0');
+    if (args.some(arg=>!arg || /[\u0000-\u001f\u007f]/.test(arg))) return false;
+    return !args.some(arg=>/spider|deploy|(^|[^a-z0-9])pi([^a-z0-9]|$)/i.test(arg));
+  } catch {return false;}
+}
+
 /** Linux supplemental cwd and candidate-transcript scan; file holders use productionHolders. */
 export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcriptPaths:readonly {sessionId:string;path:string}[],loginDefs?:string):RetireProcessScan {
   const uid=process.getuid?.();
@@ -349,6 +367,8 @@ export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcr
   try { assertVisibleProcMounts(readFileSync(join(proc,"mounts"),"utf8"));names=readdirSync(proc); }
   catch { throw Error("holder-unavailable"); }
   const processes:RetireProcess[]=[], rows:RetireOpenFile[]=[], observed:number[]=[];
+  const humanUidMin=linuxUidMin(loginDefs);
+  let lockFallback=false, unknown=false;
   const vanished=(error:unknown)=>["ENOENT","ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
   const transcriptInodes=new Set<string>();
   for (const transcript of transcriptPaths) {
@@ -360,37 +380,42 @@ export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcr
     if (!/^[1-9][0-9]*$/.test(name)) continue;
     const dir=join(proc,name), pid=Number(name);
     let stat:string,status:string;
-    try {stat=readFileSync(join(dir,"stat"),"utf8");status=readFileSync(join(dir,"status"),"utf8");}
-    catch (error) {if (vanished(error)) continue;throw Error("holder-unavailable");}
+    try {stat=readFileSync(join(dir,"stat"),"utf8");}
+    catch (error) {if (vanished(error)) continue;if (denied(error)) {unknown=true;continue;}throw Error("holder-unavailable");}
     const state=/^\d+ \([\s\S]*\) ([A-Za-z]) /.exec(stat)?.[1];
-    const match=/^Uid:[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]*$/m.exec(status);
-    if (!state || !match) throw Error("holder-unavailable");
+    if (!state) throw Error("holder-unavailable");
     if (["Z","X","x"].includes(state)) continue;
+    try {status=readFileSync(join(dir,"status"),"utf8");}
+    catch (error) {if (vanished(error)) continue;if (denied(error)) {unknown=true;continue;}throw Error("holder-unavailable");}
+    const match=/^Uid:[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]*$/m.exec(status);
+    if (!match) throw Error("holder-unavailable");
     const uids=match.slice(1).map(Number), real=uids[0];
     if (!uids.every(Number.isSafeInteger) || !Number.isSafeInteger(pid)) throw Error("holder-unavailable");
     processes.push({pid,uid:real});
-    let cwd:string;
+    if (!uids.includes(uid) && uids.every(value=>value<humanUidMin)) continue;
+    let cwd:string|undefined, incomplete=false;
     try {cwd=readlinkSync(join(dir,"cwd"));}
-    catch (error) {if (vanished(error)) continue;throw Error("holder-unavailable");}
-    if (!isAbsolute(cwd)) throw Error("holder-unavailable");
-    if (cwd.endsWith(" (deleted)")) {
-      let named:ReturnType<typeof lstatSync>|undefined;
-      try {named=lstatSync(cwd);} catch (error) {if (!vanished(error)) throw Error("holder-unavailable");}
-      let deleted=true;
-      if (named) {
-        try {const actual=statSync(join(dir,"cwd"));deleted=actual.dev!==named.dev || actual.ino!==named.ino;}
-        catch {throw Error("holder-unavailable");}
-      }
-      rows.push({pid,fd:"cwd",path:cwd,deleted});
-    } else rows.push({pid,fd:"cwd",path:cwd});
-    observed.push(pid);
-    if (!uids.includes(uid) && !sessionIds.length && !transcriptPaths.length) continue;
-    let fds:string[];
-    try {fds=readdirSync(join(dir,"fd"));}
+    catch (error) {if (vanished(error)) continue;if (denied(error)) incomplete=true;else throw Error("holder-unavailable");}
+    if (cwd!==undefined) {
+      if (!isAbsolute(cwd)) throw Error("holder-unavailable");
+      if (cwd.endsWith(" (deleted)")) {
+        let named:ReturnType<typeof lstatSync>|undefined;
+        try {named=lstatSync(cwd);} catch (error) {if (!vanished(error)) throw Error("holder-unavailable");}
+        let deleted=true;
+        if (named) {
+          try {const actual=statSync(join(dir,"cwd"));deleted=actual.dev!==named.dev || actual.ino!==named.ino;}
+          catch {throw Error("holder-unavailable");}
+        }
+        rows.push({pid,fd:"cwd",path:cwd,deleted});
+      } else rows.push({pid,fd:"cwd",path:cwd});
+      observed.push(pid);
+    }
+    let fds:string[]=[];
+    if (uids.includes(uid) || sessionIds.length || transcriptPaths.length) try {fds=readdirSync(join(dir,"fd"));}
     catch (error) {
       if (vanished(error)) continue;
-      if (denied(error) && !sessionIds.length) continue;
-      throw Error("holder-unavailable");
+      if (denied(error)) incomplete=true;
+      else throw Error("holder-unavailable");
     }
     for (const fd of fds) {
       if (!/^[0-9]+$/.test(fd)) continue;
@@ -398,7 +423,7 @@ export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcr
       try {file=readlinkSync(join(dir,"fd",fd));}
       catch (error) {
         if (vanished(error)) continue;
-        if (denied(error) && !sessionIds.length) continue;
+        if (denied(error)) {incomplete=true;continue;}
         throw Error("holder-unavailable");
       }
       const plain=file.replace(/ \(deleted\)$/,"");
@@ -409,10 +434,19 @@ export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcr
         if (!named && (!identity.isFile() || !transcriptInodes.has(`${identity.dev}:${identity.ino}`))) continue;
         if (file!==plain || !isAbsolute(file) || !identity.isFile()) throw Error("holder-unavailable");
         rows.push({pid,fd,path:file,dev:String(identity.dev),ino:String(identity.ino)});
-      } catch (error) {if (vanished(error)) continue;throw Error("holder-unavailable");}
+      } catch (error) {if (vanished(error)) continue;if (denied(error)) {incomplete=true;continue;}throw Error("holder-unavailable");}
+    }
+    if (incomplete) {
+      // A non-Pi same-UID process can hold an unlocked descriptor that locks miss.
+      // Deploy stops Pi/Spider writers and descendants first; SQLite writes lock.
+      // Settlement rehashes the main file and stops on main-changed, holds changed
+      // sidecars, and inventory rechecks its sources.
+      lockFallback=true;
+      if (cwd===undefined) observed.push(pid);
+      if (real!==uid || !nonSpiderCommand(dir)) unknown=true;
     }
   }
-  return {rows,processes,observed,uid,platform:'linux',humanUidMin:linuxUidMin(loginDefs)};
+  return {rows,processes,observed,uid,platform:'linux',humanUidMin,lockFallback,unknown};
 }
 
 const executeHolder = promisify(execFile);

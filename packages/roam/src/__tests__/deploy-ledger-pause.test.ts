@@ -664,8 +664,9 @@ async function applyFleet(mode:'apply'|'trial'='apply',quiesceFirst?:string[]) {
         tree:(pid:number)=>pid===rows[0].home.owner!.pid?a.process.tree(pid):b.process.tree(pid),
         probe:(pid:number)=>pid===rows[0].home.owner!.pid || one.children.some(c=>c.pid===pid)?a.process.probe(pid):b.process.probe(pid),
         released:(row:Session)=>row.home.sessionId===rows[0].home.sessionId?a.process.released(row):b.process.released(row),
-        async intent(_row:Session,work:()=>Promise<void>){
-          if(realIntent)return journalStep(one.site,q,0,digest(canonicalJson(_row)),work);
+        async intent(_row:Session,work:()=>Promise<void>,beforePublish?:()=>void){
+          if(realIntent)return journalStep(one.site,q,0,digest(canonicalJson(_row)),work,undefined,beforePublish);
+          beforePublish?.();
           // This fake keeps the exclusive, never-replayed intent contract of journalStep.
           writeFileSync(join(one.site.runDir,run,q.action,'act','stop-intent.json'),'intent',{flag:'wx',mode:0o600});
           await work();
@@ -705,7 +706,7 @@ async function applyFleet(mode:'apply'|'trial'='apply',quiesceFirst?:string[]) {
   function completeStop(q:Request,resultDigest=release){
     journal.add({kind:'success',target:hub,step:'stop',session:q.session,action:q.action,digest:resultDigest});current=replay();
   }
-  function prepareRealIntent(q:Request,job=false){
+  function prepareRealIntent(q:Request,job=false,onAdmission?:()=>void){
     const write=(file:string,data:Buffer)=>{mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,data,{mode:0o600});};
     for(const ref of [inputs.roster,inputs.external,inputs.writers,inputs.proof,inputs.stage])
       write(artifactPath(one.site,run,ref.from.action,ref.from.slot,ref.artifact.name),Buffer.from(ref.artifact.name));
@@ -715,7 +716,10 @@ async function applyFleet(mode:'apply'|'trial'='apply',quiesceFirst?:string[]) {
     const owner={pid:process.pid,birth:'fixture'}, a={state:'valid',mode:'closed',run,generation:1};
     if(!job)write(artifactPath(one.site,run,q.action,'act','started.json'),Buffer.from(canonicalJson(owner)));
     if(!job)write(artifactPath(one.site,run,q.action,'act','prepared.json'),Buffer.from(canonicalJson({request:q,owner,boot:'boot-1',admission:a})));
-    const read=vi.spyOn(admission,'readAdmission').mockResolvedValue(a as Awaited<ReturnType<typeof admission.readAdmission>>);
+    const read=vi.spyOn(admission,'readAdmission').mockImplementation(async()=>{
+      onAdmission?.();
+      return a as Awaited<ReturnType<typeof admission.readAdmission>>;
+    });
     onTestFinished(()=>read.mockRestore());
     realIntent=true;
   }
@@ -1011,7 +1015,17 @@ it('reserves the full cost of later probes before stopping the first owner',asyn
   expect(existsSync(artifactPath(site,run,q.action,'act','stop-intent.json'))).toBe(false);
 });
 
-it.each(['busy','unverified','no time','slow exit','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
+it.each([25000,24999,0])('checks a stop without a probe with %i ms remaining on the fence',async available=>{
+  const f=fleet(),n=f.nodes[0];
+  await n.pause();
+  n.clock.advance(n.state.startedAt+120000-n.clock.now()-available);
+  if(available===25000)await n.halt();
+  else await expect(n.halt()).rejects.toThrow('owner-stop-budget');
+  expect(f.intents).toEqual(available===25000?[n.machine]:[]);
+  expect(f.signalKinds).toEqual(available===25000?['SIGTERM']:[]);
+});
+
+it.each(['busy','unverified','no time','slow exit','late admission','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
   const x=await applyFleet(),site=x.one.site,root=site.runDir;
   Object.assign(site,{root,runDir:join(root,'roam/deploy/runs')});
   await x.pauseSite();
@@ -1027,9 +1041,16 @@ it.each(['busy','unverified','no time','slow exit','missing revocation','started
     x.completeStop(first,(await x.bind().stop.act(site,first)).sha256);
     local.authorize=authorize;
   }
-  const q=x.stop(kind==='slow exit'?1:0);x.prepareRealIntent(q,true);
+  const q=x.stop(kind==='slow exit'?1:0),idle=artifactPath(site,run,q.action,'act','owner-quiesce.json');
+  let delayed=false;
+  x.prepareRealIntent(q,true,()=>{
+    if(kind==='late admission' && !delayed && existsSync(idle)){
+      delayed=true;
+      x.one.clock.advance(94000);x.two.clock.advance(94000);
+    }
+  });
   if(kind!=='slow exit'){
-    const script='#!/bin/sh\nexit 75\n',file=join(root,'probe');
+    const script=`#!/bin/sh\nexit ${kind==='late admission'?0:75}\n`,file=join(root,'probe');
     if(kind!=='unverified')writeFileSync(file,script,{mode:0o700});
     if(kind==='no time'){x.one.clock.advance(100000);x.two.clock.advance(100000);}
     const probe={session:q.session!,command:{path:file,argv:[],sha256:digest(script)},timeoutMs:3000,deferMs:20,maxDefers:0};
@@ -1043,11 +1064,12 @@ it.each(['busy','unverified','no time','slow exit','missing revocation','started
   const args=jobArgv('/node','/entry',q,root,'act').slice(4);
   const code=await x.withRecord(()=>runDeployJob(site,args,Buffer.alloc(0),{out(){},err(){}},new Map([['stop',x.bind().stop]])));
   expect(x.f.signals).toEqual(kind==='slow exit'?[32]:[]);
-  const confirmed=kind==='busy'||kind==='unverified'||kind==='no time'||kind==='slow exit';
-  if(kind==='no time'||kind==='slow exit'){
+  const confirmed=kind!=='missing revocation' && kind!=='started step';
+  if(kind==='no time'||kind==='slow exit'||kind==='late admission'){
     expect(existsSync(artifactPath(site,run,q.action,'act','step-0.json'))).toBe(false);
-    expect(JSON.parse(readFileSync(artifactPath(site,run,q.action,'act','owner-quiesce.json'),'utf8')))
-      .toMatchObject({attempts:[],outcome:'owner-stop-budget'});
+    if(kind==='late admission')expect(JSON.parse(readFileSync(idle,'utf8')).outcome).toBe('idle');
+    const hold=kind==='late admission'?artifactPath(site,run,q.action,'act','owner-stop-budget.json'):idle;
+    expect(JSON.parse(readFileSync(hold,'utf8'))).toMatchObject({attempts:[],outcome:'owner-stop-budget'});
   }
   expect(code).toBe(confirmed?jobExit.failed:jobExit.unknown);
   const receipt=parseReceipt(readFileSync(artifactPath(site,run,q.action,'act','receipt.json')));

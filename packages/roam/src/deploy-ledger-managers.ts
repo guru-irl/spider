@@ -30,7 +30,7 @@ export interface LedgerSources {
   route: PinnedCoreRoute;
   observe(site: Site, run: string): Promise<LedgerObservation>;
   setKeep(frame: LedgerObservation, pane: Pane & Pin, enabled: boolean): Promise<void>;
-  setTrigger(frame: LedgerObservation, trigger: Switch & Pin, enabled: boolean): Promise<void>;
+  setTrigger(frame: LedgerObservation, trigger: Switch & Pin, enabled: boolean, active: boolean): Promise<void>;
 }
 export const ledgerSources: unique symbol = Symbol('ledger-restarters');
 export function sources(site: Site & { [ledgerSources]?: LedgerSources }): LedgerSources {
@@ -67,7 +67,7 @@ async function reconcile(backend: ReturnType<typeof managers>, frame: LedgerObse
     } else requireProof(t.label.endsWith('.service'));
     const unit = await backend.read(timer ? { kind: 'systemd-timer', id: t.label, drain: t.target } :
       { kind: 'systemd-service', id: t.label });
-    requireProof(unit.sha === t.definition && unit.loaded && (!unit.active || timer && t.enabled) &&
+    requireProof(unit.sha === t.definition && unit.loaded && unit.active === t.active && (!unit.active || timer) &&
       (t.enabled ? unit.enabled === 'enabled' : ['static', 'disabled'].includes(unit.enabled)));
   }
 }
@@ -94,9 +94,9 @@ async function managed(root:string, manager: ManagerCommandPorts, frame: LedgerO
 
 // Each row represents one activation switch, not a process to be launched. Running
 // services arm their retry switch; only A21 can return them to that state.
-function record(label: string, key: string, definition: string, enabled: boolean, kind: RestarterRecord['kind'], session: string | null = null): RestarterRecord {
+function record(label: string, key: string, definition: string, enabled: boolean, kind: RestarterRecord['kind'], session: string | null = null, active = false): RestarterRecord {
   return { id: key, label, definition, identity: createHash('sha256').update(definition).digest('hex'), kind,
-    owned: true, session, enabled, loaded: false, active: false, masked: false, queued: false, recovery: enabled, pid: null, birth: null };
+    owned: true, session, enabled, loaded: false, active, masked: false, queued: false, recovery: enabled || active, pid: null, birth: null };
 }
 
 export async function observeRestarters(site: Site, run: string, route: PinnedCoreRoute, manager: ManagerCommandPorts,
@@ -129,7 +129,8 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
       excluded.push(canonicalJson(t));
       continue;
     }
-    requireProof('owned' in pin && pin.owned === true && t.queued === false && t.active === false && t.persistent === true && typeof t.enabled === 'boolean');
+    requireProof('owned' in pin && pin.owned === true && t.queued === false && typeof t.active === 'boolean' &&
+      (!t.active || t.channel === 'timer') && t.persistent === true && typeof t.enabled === 'boolean');
     if (t.channel === 'keep') {
       const target = terminals && Object.hasOwn(terminals, t.label) ? terminals[t.label] : t.label;
       requireProof(registryId(target) && registryId(t.label) && !targets.has(target) && typeof t.session === 'string' && !sessions.has(t.session));
@@ -145,7 +146,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
     } else {
       // Live dispatches, cron edits and service starts are never switch operations.
       if (['login', 'retry', 'target', 'recovery', 'cron'].includes(t.channel)) requireProof(!t.enabled);
-      entries.push(record(t.label, id(t), t.definition, t.enabled, t.channel === 'cron' ? 'cron' : 'timer'));
+      entries.push(record(t.label, id(t), t.definition, t.enabled, t.channel === 'cron' ? 'cron' : 'timer', null, t.active));
     }
   }
   if (terminals) requireProof(Object.keys(terminals).every(key => panes.has(key)));
@@ -160,7 +161,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
 
 export async function changeRestarter(source: LedgerSources, observation: Awaited<ReturnType<typeof observeRestarters>>, prior: RestarterRecord, restore: boolean): Promise<void> {
   const { frame, job } = observation;
-  requireProof(prior.enabled);
+  requireProof(prior.enabled || prior.kind === 'timer' && prior.active);
   if (prior.kind === 'service') {
     requireProof(!restore && job.active && job.id === prior.label);
     const manager = source.manager;
@@ -171,13 +172,13 @@ export async function changeRestarter(source: LedgerSources, observation: Awaite
     return;
   }
   const trigger = frame.triggers.find(t => id(t) === prior.id);
-  requireProof(trigger && !('unrelated' in trigger) && trigger.enabled !== restore);
+  requireProof(trigger && !('unrelated' in trigger) && (trigger.enabled !== (restore && prior.enabled) || trigger.active !== (restore && prior.active)));
   switch (trigger.channel) {
     case 'keep':
       requireProof(trigger.holder);
       return source.setKeep(frame, trigger, restore);
     case 'timer': case 'router': case 'watchdog': case 'shell': case 'resume': case 'side':
-      return source.setTrigger(frame, trigger, restore);
+      return source.setTrigger(frame, trigger, restore && prior.enabled, restore && prior.active);
     default: throw Error('ledger-trigger-not-owned');
   }
 }

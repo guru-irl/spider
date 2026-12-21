@@ -42,9 +42,9 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
   },async setKeep(frame,pane,enabled){
     requireSite(canonicalJson(await source.observe(site,run))===canonicalJson(frame),'holder-drift');
     await triggers.setKeep(frame,pane,enabled);
-  },async setTrigger(frame,trigger,enabled){
+  },async setTrigger(frame,trigger,enabled,active){
     requireSite(canonicalJson(await source.observe(site,run))===canonicalJson(frame),'trigger-drift');
-    await triggers.setTrigger(frame,trigger,enabled);
+    await triggers.setTrigger(frame,trigger,enabled,active);
   }};
   return source;
 }

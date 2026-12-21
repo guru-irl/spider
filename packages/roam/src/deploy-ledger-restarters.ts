@@ -62,7 +62,7 @@ function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommand
     const ordered = [...fresh.inventory.entries].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const index = ordered.findIndex(r => r.id === row.id);
     const before = ordered[index];
-    check(before && canonicalJson(before) === canonicalJson({ ...row, enabled: !undo, recovery: !undo }));
+    check(before && canonicalJson(before) === canonicalJson(undo ? { ...row, enabled: false, recovery: false, active: row.kind === 'timer' ? false : row.active } : row));
     const fence = await readAdmission(site.root);
     check(fence.state === 'valid' && fence.run === run && fence.mode === (undo ? 'normal' : 'closed'));
     if (restore) requireFile(site, restore.journal.from, `inhibit-${index}.json`, {
@@ -72,17 +72,21 @@ function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommand
     const after = await observe(run);
     // Reject collateral changes, including a second automatic switch being
     // cleared as a side effect. A10 then independently reads the inventory.
-    before.enabled = before.recovery = undo;
+    before.enabled = undo && row.enabled;
+    if (row.kind === 'timer') before.active = undo && row.active;
+    before.recovery = before.enabled || (row.kind === 'timer' && before.active);
     if (row.kind !== 'service') {
       const trigger = fresh.frame.triggers.find(t => `${t.channel}:${t.label}` === row.id);
       check(trigger && 'enabled' in trigger);
-      trigger.enabled = undo;
+      trigger.enabled = undo && row.enabled;
+      if (trigger.channel === 'timer') trigger.active = undo && row.active;
       check(canonicalJson(after.frame) === canonicalJson(fresh.frame));
     }
     check(canonicalJson(after.inventory) === canonicalJson(fresh.inventory));
     last = after;
   }
   return {
+    exactTimerState: true,
     async inventory(target, run) {
       check(site === target);
       last = await observe(run);

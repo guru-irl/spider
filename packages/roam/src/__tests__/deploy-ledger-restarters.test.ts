@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { scratchDbPath } from '@spider/db-core/testutil';
@@ -17,7 +17,7 @@ const supervisor = 'spider-roam-supervisor-v0.service';
 const terminals = { t1: 't2' };
 
 import { hubServiceLabel } from '../launchd';
-async function fixture(options: { armed?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean } = {}) {
+async function fixture(options: { armed?:boolean; timerActive?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean } = {}) {
   const root = mkdtempSync(join(dirname(scratchDbPath('ledger-restarts')), 'ledger-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'roam'), { mode: 0o700 });
@@ -31,7 +31,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
   const route: PinnedCoreRoute = { socket: join(root, 'core.sock'), coreId: 'first' };
   const state = { keep: !options.cold, login: false, queued: false, shell: !!options.shell, crash: false,
     active: !!options.running, core: 'first', boot: 'boot', lost: false, replacement: false, authorized: true,
-    coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: !!options.armed };
+    coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: options.timerActive ?? !!options.armed };
   const changes: string[] = [];
   const hub = hubServiceLabel(root,'v0');
   const path = join(root, options.mac ? `${hub}.plist` : supervisor);
@@ -71,7 +71,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
         { ...idle, channel: 'keep', label: 't1', original, session, enabled: state.keep, authorized: state.authorized,
           finished: state.finished, holder: state.lost ? null : state.replacement ? { address: 't2', createdAt: 20, pid: 8, birth: 'eight' } : original },
         { ...idle, channel: 'shell', label: 'hook', enabled: state.shell },
-        { ...idle, channel: 'timer', label: 'start.timer', target: 'start.service', enabled:state.armed, queued: state.queued },
+        { ...idle, channel: 'timer', label: 'start.timer', target: 'start.service', enabled:state.armed, active:state.timerActive, queued: state.queued },
         { ...idle, channel: 'target', label: 'start.service', active: state.dispatched },
         { ...idle, channel: 'retry', label: 'internal', enabled: state.retry },
         { ...idle, channel: 'resume', label: 'report', enabled: state.resume },
@@ -93,9 +93,9 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
       if (!state.ignored) state.keep = enabled;
       if (state.crash && !enabled) throw Error('lost');
     },
-    async setTrigger(_frame, trigger, enabled) {
+    async setTrigger(_frame, trigger, enabled, active) {
       changes.push(`${trigger.label}:${enabled}`);
-      if(trigger.channel==='timer'){state.timerActive=state.armed=enabled;return;}
+      if(trigger.channel==='timer'){state.armed=enabled;state.timerActive=active;return;}
       if (trigger.channel !== 'shell') throw Error('wrong trigger');
       state.shell = enabled;
     },
@@ -115,13 +115,24 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
   const check = (journal: InhibitionJournal, key = 'c') => checkLedgerInhibition(site, prior, journal, route, at(key));
   const restore = (journal: InhibitionJournal, key: string, verified = true, map:Record<string,string> = terminals) =>
     undoLedgerInhibition(site, prior, journal, verified, map, at(key));
-  return { root, state, changes, attempt, inhibit, check, restore };
+  return { root, state, changes, attempt, inhibit, check, restore, prior, site };
 }
 
 it('disarms a waiting enabled timer before checking cold state',async()=>{
   const f=await fixture({armed:true});
   expect((await f.inhibit()).check.ok).toBe(true);
   expect(f.state.timerActive).toBe(false);
+});
+it.each([[true,true],[true,false],[false,true]])('restores a timer with enabled %s and active %s',async (enabled,active)=>{
+  const f=await fixture({armed:enabled,timerActive:active,cold:true});
+  const saved=JSON.parse(readFileSync(join(f.site.runDir,run,f.prior.from.action,f.prior.from.slot,f.prior.artifact.name),'utf8'));
+  expect(saved.inventory.entries.find((row:{id:string})=>row.id==='timer:start.timer')).toMatchObject({enabled,active});
+  const {check,journal}=await f.inhibit();
+  expect(check.ok).toBe(true);
+  expect([f.state.armed,f.state.timerActive]).toEqual([false,false]);
+  await setAdmission(f.root,run,'normal');
+  expect((await f.restore(journal,'c',true,{})).ok).toBe(true);
+  expect([f.state.armed,f.state.timerActive]).toEqual([enabled,active]);
 });
 it('accepts a finished disabled terminal without a replacement',async()=>{
   const f=await fixture({cold:true}),{journal}=await f.inhibit();

@@ -785,6 +785,7 @@ export function createRestarterControl(ports:RestarterPorts) {
   };
 }
 export interface RestarterPorts {
+  exactTimerState?: boolean;
   compatible?(site:Site,protectedJobs?:ReadonlySet<string>):ReturnType<typeof compatibleControl>;
   inventory(site:Site, run:string):Promise<RestarterInventory>;
   inhibit(site:Site, prior:RestarterRecord):Promise<void>;
@@ -896,8 +897,8 @@ function sameScope(prior:RestarterInventory, current:RestarterInventory):boolean
     return a.id === b.id && a.label === b.label && a.kind === b.kind && a.definition === b.definition && a.identity === b.identity && a.owned === b.owned && a.session === b.session;
   });
 }
-function sameRestored(a:RestarterRecord, b:RestarterRecord):boolean {
-  return a.enabled === b.enabled && a.loaded === b.loaded && (a.kind === "timer" || a.active === b.active && a.recovery === b.recovery) && a.masked === b.masked && !a.queued && !b.queued;
+function sameRestored(a:RestarterRecord, b:RestarterRecord, exactTimerState = false):boolean {
+  return a.enabled === b.enabled && a.loaded === b.loaded && (a.kind === "timer" && !exactTimerState || a.active === b.active && a.recovery === b.recovery) && a.masked === b.masked && !a.queued && !b.queued;
 }
 function ownerEntry(inventory:RestarterInventory, row:RestarterRecord):boolean {
   return !!inventory.owner && row.label === inventory.owner.label && row.kind === "service" && row.pid === inventory.owner.pid && row.birth === inventory.owner.birth;
@@ -1017,24 +1018,24 @@ function migrationControl(ports:RestarterPorts): {
             continue;
           }
           if (phase==="deferred" && !deferred) {
-            if (!sameRestored(row,before)) return {ok:false,reason:"restarter-drift"};
+            if (!sameRestored(row,before,ports.exactTimerState)) return {ok:false,reason:"restarter-drift"};
             continue;
           }
           if (phase==="services" && !ownerEntry(saved,row) && !await mayRestore(row)) return {ok:false,reason:"not-authorized"};
           if (deferred && (initial.mode !== "normal" || verified !== true)) return {ok:false,reason:"not-authorized"};
-          if (sameRestored(row,before)) continue;
+          if (sameRestored(row,before,ports.exactTimerState)) continue;
           const outcome = await withDeployAdmission(site.root,async () => {
             if (!await mayRestore(row)) return "not-authorized";
             const fresh = validateInventory(site,from.run,await ports.inventory(site,from.run));
-            if (!sameScope(saved,fresh) || !sameRestored(before,fresh.entries[index]) || before.active !== fresh.entries[index].active || before.recovery !== fresh.entries[index].recovery ||
+            if (!sameScope(saved,fresh) || !sameRestored(before,fresh.entries[index],ports.exactTimerState) || before.active !== fresh.entries[index].active || before.recovery !== fresh.entries[index].recovery ||
                 before.pid !== fresh.entries[index].pid || before.birth !== fresh.entries[index].birth) return "restarter-drift";
             writeArtifact(site,at,`restore-${index}.json`,{version:1,run:from.run,generation,id:row.id,definition:row.definition});
             if (!await mayRestore(row)) return "not-authorized";
             await ports.restore(site,row);
             const after = validateInventory(site,from.run,await ports.inventory(site,from.run));
             const actual = after.entries[index];
-            if (!sameScope(saved,after) || !sameRestored(row,actual) ||
-                (row.kind === "timer" || row.kind === "service" && !row.active) && (actual.active !== before.active || actual.pid !== before.pid || actual.birth !== before.birth)) return "observe";
+            if (!sameScope(saved,after) || !sameRestored(row,actual,ports.exactTimerState) ||
+                (row.kind === "timer" && !ports.exactTimerState || row.kind === "service" && !row.active) && (actual.active !== before.active || actual.pid !== before.pid || actual.birth !== before.birth)) return "observe";
             writeArtifact(site,at,`restored-${index}.json`,{version:1,run:from.run,generation,id:row.id});
             current = after;
             return "ok";

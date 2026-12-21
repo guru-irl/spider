@@ -11,7 +11,8 @@ import {requireConverted} from './deploy-migration-install';
 import {undoLedgerInhibition} from './deploy-ledger-restarters';
 import {observeProcesses} from './deploy-processes';
 import {checkLocalHealth,physicalHealth} from './deploy-physical-health';
-import {adoptionProvider,checkAdoption,parseAdoptionInputs,parseLaunchEvidence} from './deploy-health';
+import {phaseFence} from './deploy-phase-fence';
+import {createAdoptionProvider,checkAdoption,parseAdoptionInputs,parseLaunchEvidence} from './deploy-health';
 import {restartProvider,parseRestartInputs} from './deploy-supervisor';
 import {recoveryJournal} from './deploy-recovery-journal';
 import {publishedAction,publishedLaunch,finishGrant} from './deploy-published-action';
@@ -27,6 +28,13 @@ import type {PreStopScope} from './deploy-trial-authority';
 
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 function check(ok:unknown):asserts ok {if(!ok)throw Error('published-action-unverified');}
+
+export function publishedAdoption(record:RetainedSite,site:Site,basis:PreStopScope,q:Request):ReturnType<typeof createAdoptionProvider>{
+  return createAdoptionProvider({readInputs,fence:phaseFence,async census(target,sessions){
+    check(same(site,target) && same(sessions,record.sessions));
+    return (await publishedCensus(record,site,basis,q)).snapshot;
+  }});
+}
 
 export function physicalApply(record:RetainedSite,site:Site,cold:TrialWorkerIO['preparation']['cold'],basis:PreStopScope,
     launch:LaunchIO):ReadonlyMap<Verb,Provider>{
@@ -53,7 +61,7 @@ export function physicalApply(record:RetainedSite,site:Site,cold:TrialWorkerIO['
     const {base,saved,pins,build}=await authorize(target,q);
     check(q.step==='restart');
     if(!q.session){
-      check(!saved.roster.sessions.length);return adoptionProvider;
+      check(!saved.roster.sessions.length);return publishedAdoption(record,site,basis,q);
     }
     const input=readInputs(site,q,parseRestartInputs);
     check(input.strict==='migration' && input.generation===base.generation && same(input.sessions,saved.roster.sessions) &&
@@ -80,7 +88,6 @@ export function physicalApply(record:RetainedSite,site:Site,cold:TrialWorkerIO['
           await verifyService(record,site,ready.intent.action,'verify');
           await authorize(target,q);await setAdmission(site.root,run,'roster');
         }
-        if(!q.session)await publishedCensus(record,site,basis,q);
         const result=await provider.act(site,q);
         if(q.session)exactReply(q.action,q.session);
         await authorize(target,q);return result;
@@ -88,7 +95,6 @@ export function physicalApply(record:RetainedSite,site:Site,cold:TrialWorkerIO['
     },async observe(target,q,nonce){
       const provider=await checkedRestart(target,q);
       if(q.session)exactReply(q.action,q.session);
-      else await publishedCensus(record,site,basis,q);
       const result=await provider.observe(site,q,nonce);await authorize(target,q);return result;
     },
   };
@@ -98,10 +104,9 @@ export function physicalApply(record:RetainedSite,site:Site,cold:TrialWorkerIO['
     check(q.step==='adoption' && input.strictness==='migration' && input.build===build && input.generation===base.generation &&
       input.brokerSha256===pins.brokerSha256 && input.pi===pins.pi.path && same(input.roster,saved.inputs.roster) && same(input.writers,saved.inputs.writers));
     if(q.session)check(same(input.launch,exactReply(publishedLaunch(state,machine,q.session),q.session)));
-    await publishedCensus(record,site,basis,q);
   }
-  const adopt:Provider={async act(target,q){await adoption(target,q);return adoptionProvider.act(site,q);},
-    async observe(target,q,nonce){await adoption(target,q);return adoptionProvider.observe(site,q,nonce);}};
+  const adopt:Provider={async act(target,q){await adoption(target,q);return publishedAdoption(record,site,basis,q).act(site,q);},
+    async observe(target,q,nonce){await adoption(target,q);return publishedAdoption(record,site,basis,q).observe(site,q,nonce);}};
 
   async function final(target:Site,q:Request,normal:boolean){
     const {base,saved,pins,build}=await authorize(target,q);

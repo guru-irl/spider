@@ -856,6 +856,13 @@ it('the ready grant releases only services and the resume actor and observer ver
   const started=vi.fn(async()=>{f.state.active=true;f.state.pid=23;f.state.birth='new';return {ok:true} as const;});
   const manager=vi.spyOn(maintenanceJobs,'createManagerJobs').mockImplementation(ports=>({...original(ports),restoreJobs:started}));
   onTestFinished(()=>{manager.mockRestore();roster.mockRestore();});
+  const shim=join(f.root,'extensions/spider.ts');
+  writeFileSync(shim,'not the activated successor');
+  await expect(restrictedService(record,site,root,'start')).rejects.toThrow('restricted-service-conflict');
+  expect(started).not.toHaveBeenCalled();
+  expect(await readAdmission(f.root)).toEqual(admission);
+  expect(readPause(f.root)).not.toBeNull();
+  writeFileSync(shim,'successor');
   const {start}=await restrictedService(record,site,root,'start');
   expect(start).toMatchObject({pid:23,birth:'new'});
   expect(readPause(f.root)).toBeNull();expect(await readAdmission(f.root)).toMatchObject({mode:'services',run,generation});

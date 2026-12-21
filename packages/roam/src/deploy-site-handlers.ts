@@ -60,7 +60,7 @@ function physicalSources(record:RetainedSite){
   const manager=createDeployManagerPorts(record.site);
   return siteSources(record,siteTriggers(record,manager),manager);
 }
-async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings,mode:'trial'|'apply'):Promise<{grant:TrialGrant;record:RetainedSite;site:Site;sample:TrialWorkerIO['preparation']['cold'];legacy:ReturnType<typeof siteBootstrap>}>{
+async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings,mode:'trial'|'apply'):Promise<{grant:TrialGrant;record:RetainedSite;site:Site;basis:Awaited<ReturnType<typeof preStopScope>>;sample:TrialWorkerIO['preparation']['cold'];legacy:ReturnType<typeof siteBootstrap>}>{
   const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run,expectedHead)},'work',mode);
   const {state,current,discovery,approved,raw,ports,scope,sessions:enrolled,writers:authority}=record;
   const sources=physicalSources(record),site={...local,[ledgerSources]:sources};
@@ -129,7 +129,7 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
         return publishSitePin(site,{run,action:q.action,slot:'act'},'sync.json',encode(rows)).ref.artifact;
       },approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
-  return {grant,record,site,sample,legacy};
+  return {grant,record,site,basis,sample,legacy};
 }
 export function physicalTrialGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings):ReturnType<typeof physicalGrant> {
   return physicalGrant(local,run,expectedHead,bindings,'trial');
@@ -176,7 +176,7 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
     });
     return {kind:input.kind,pin:publishSitePin(site,at,'pause-settlement.json',encode(proof))};
   }
-  if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await readinessForHead({...record,site},legacy.readiness,bindings.publishedReadiness?.bind(bindings) ?? publishedReadiness)))};
+  if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await readinessForHead({...record,site},legacy.readiness,bindings.publishedReadiness?.bind(bindings) ?? ((retained,action)=>publishedReadiness(retained,action,ctx.basis)))))};
   if(input.kind==='ledger'){
     const ready=state.roots.find(r=>r.intent.step==='ready' && !r.result);
     requireSite(ready && state.applyIntent,'ledger-root');

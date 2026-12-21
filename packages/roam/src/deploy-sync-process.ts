@@ -1,3 +1,4 @@
+import type {V14Readiness} from './deploy-v14-streams';
 import type {SyncRow,SyncStatus} from './deploy-ledger-delivery';
 import type {MigrationState,Pin} from './fleet-migration';
 import { spawnSync } from "node:child_process";
@@ -26,6 +27,7 @@ const reader = `
   const helper = loadV14Helper(grant.options);
   let result;
   if (task.kind==='streams') result=helper.readV14Streams(task.copies);
+  else if (task.kind==='readiness') result=helper.readV14Readiness(task.copies,task.journal);
   else if (task.kind==='statuses') result=helper.readV14Statuses(task.copies,task.windows);
   else if (task.kind==='handler') result=helper.checkV14Handler(task.journal);
   else {
@@ -43,7 +45,7 @@ const reader = `
 `;
 
 export type CohortEvidence={root:string;catalog:string;journal:string;configSha256:string};
-type Task={kind:'statuses';copies:readonly string[];windows:readonly SyncRow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
+type Task={kind:'readiness';copies:readonly string[];journal:string}|{kind:'statuses';copies:readonly string[];windows:readonly SyncRow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
   {kind:'cohort';evidence:CohortEvidence}|{kind:'sync';evidence:CohortEvidence;output:string};
 function invoke(grant:SyncGrant,task:Task):unknown {
   const {nodePath,nodeSha256}=grant.options;
@@ -56,6 +58,13 @@ function invoke(grant:SyncGrant,task:Task):unknown {
   return strictFleetJson(result.stdout);
 }
 
+export function readPinnedReadiness(grant:SyncGrant,copies:readonly string[],journal:string):V14Readiness{
+  const row=invoke(grant,{kind:'readiness',copies,journal}) as V14Readiness;
+  if(!Array.isArray(row?.keys) || !row.keys.includes('global') || !row.keys.every(k=>typeof k==='string') ||
+    new Set(row.keys).size!==row.keys.length || !row.pending ||
+    [row.pending.map,row.pending.operation,row.pending.move].some(n=>!Number.isSafeInteger(n) || n<0))throw Error('sync-readiness-invalid');
+  return row;
+}
 export function readPinnedStatuses(grant:SyncGrant,copies:readonly string[],windows:readonly SyncRow[]):SyncStatus[]{
   const rows=invoke(grant,{kind:'statuses',copies,windows});
   if(!Array.isArray(rows) || rows.length!==windows.length || rows.some((row,i)=>row?.machine!==windows[i].machine ||

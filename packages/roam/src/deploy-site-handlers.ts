@@ -1,7 +1,9 @@
 import {settleInterruptedPause} from './deploy-pause-hold';
 import {macLaunchRoot} from './deploy-mac-pointer';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
-import {readPinnedStatuses,checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
+import {listPendingIdLocks} from '@spider/herdr/sessions/id-lock';
+import {inspectIntentReservations} from './intent';
+import {readPinnedReadiness,readPinnedStatuses,checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
 import {publishedReadiness} from './deploy-published-readiness';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
@@ -203,13 +205,18 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
     readSiteArtifact(site,pin.ref);
     const p=grant.io.preparation;
     await verifyBackupSet(site,pin.ref,backupSources(site,pin.ref),p.backupPorts,at);
+    let readiness;
     if(producer.verb==='db:backup-a'){
       const grant=await legacy.provision(),copies=verifiedSyncCopies(site,pin.ref);
       checkPinnedHandler(grant,copies.journal);
+      const {keys,pending}=readPinnedReadiness(grant,copies.stores(),copies.journal);
+      const [locks,reservations]=await Promise.all([listPendingIdLocks(join(site.root,'herdr')),inspectIntentReservations(site.root)]);
+      readiness={keys,pending:{...pending,launch:locks.length+reservations.length},helper:grant.sha256};
+      requireSite(Object.values(readiness.pending).every(n=>n===0),'sync-work-pending');
       if(machine===approved.hub)checkPinnedCohort(grant,copies);
       await record.current();
     }
-    return {kind:'backup',pin:publishSitePin(site,at,'backup-read.json',encode({run,machine,source:pin,nonce:input.nonce,at:Date.now()}))};
+    return {kind:'backup',pin:publishSitePin(site,at,'backup-read.json',encode({run,machine,source:pin,nonce:input.nonce,at:Date.now(),...(readiness?{readiness}:{})}))};
   }
   const target=state.targets.find(t=>t.target===machine),last=target?.history.at(-1);
   requireSite(last?.intent.action===action && last.result?.kind==='success' && (last.intent.step==='stop'||last.intent.step==='pause' && !record.sessions.length),'cold-origin');

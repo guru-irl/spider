@@ -232,17 +232,22 @@ function readManifest(site: Site, ref: InhibitionJournal): SetManifest {
 }
 
 /** Resolve fixed helper inputs only from a journal-selected A manifest and its checked copies. */
-export function verifiedSyncCopies(site:Site,ref:InhibitionJournal):import('./deploy-sync-process').CohortEvidence {
+export function verifiedSyncCopies(site:Site,ref:InhibitionJournal):import('./deploy-sync-process').CohortEvidence & {stores():string[]} {
   const {from}=ref,manifest=readManifest(site,ref);
   check(from.slot==='act' && manifest.generation==='A');
+  const files=new Map(manifest.files.map(row=>[row.source,row])),sidecars=new Set<string>();
+  for(const {source} of manifest.files){
+    for(let i=source.indexOf('-mj');i!==-1;i=source.indexOf('-mj',i+3))sidecars.add(source.slice(0,i));
+    const match=/^(.*)(?:-wal|-shm|-journal)$/.exec(source);
+    if(match)sidecars.add(match[1]);
+  }
   function entry(source:string){
-    const row=manifest.files.find(f=>f.source===source);
-    check(row && !manifest.files.some(f=>f.source===`${source}-wal` || f.source===`${source}-shm` ||
-      f.source===`${source}-journal` || f.source.startsWith(`${source}-mj`)));
+    const row=files.get(source);
+    check(row && !sidecars.has(source));
     readRows(site,from,[row]);
     return {path:artifactPath(site,from.run,from.action,from.slot,row.name),sha256:row.sha256};
   }
-  return {root:site.root,catalog:entry(join(site.root,'spider.db')).path,
+  return {root:site.root,stores:()=>manifest.stores.map(file=>entry(file).path),catalog:entry(join(site.root,'spider.db')).path,
     journal:entry(join(site.root,'roam/journal.db')).path,configSha256:entry(join(site.root,'roam/config.json')).sha256};
 }
 

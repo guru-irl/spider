@@ -31,12 +31,21 @@ function stamp(file:string) {
 export function readV14Stream(file:string,machine:string):Record<string,unknown>|null {
   return readCopy(file,machine);
 }
-function readCopy(file:string,machine:string,observations?:Map<string,unknown>) {
+function immutable<T>(file:string,read:(db:DatabaseSync)=>T):T {
   const before=stamp(file), uri=pathToFileURL(file);
   uri.searchParams.set("immutable","1");
   const db=new DatabaseSync(uri.href,{readOnly:true});
   try {
     db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN");
+    return read(db);
+  } finally {
+    db.close();
+    if (stamp(file)!==before) throw Error("delivery-copy-changed");
+  }
+}
+
+
+function metadata(db:DatabaseSync,machine:string){
     const tables=db.prepare("SELECT name,type FROM sqlite_schema WHERE name IN ('roam_meta','roam_changes','roam_cursors','roam_receipts')").all();
     if (!tables.length) return null;
     if (tables.length!==4 || tables.some(t=>t.type!=="table") || db.prepare("PRAGMA user_version").get()?.user_version!==14)
@@ -45,6 +54,13 @@ function readCopy(file:string,machine:string,observations?:Map<string,unknown>) 
     if (meta.length!==1 || meta[0].id!==1 || meta[0].machine_id!==machine) throw Error("delivery-store-invalid");
     const {store_key:key,stream_id:stream}=meta[0];
     if (key===null) return null;
+    check(typeof key==='string' && uuid(stream));
+    return {key,stream};
+}
+function readCopy(file:string,machine:string,observations?:Map<string,unknown>) {
+  return immutable(file,db=>{
+    const meta=metadata(db,machine);if(!meta)return null;
+    const {key,stream}=meta;
     const changes=db.prepare("SELECT * FROM roam_changes ORDER BY seq LIMIT 1000001").all();
     const receipts=db.prepare("SELECT * FROM roam_receipts ORDER BY peer_machine,peer_stream,after_seq,batch_id LIMIT 1000001").all();
     const rows=db.prepare("SELECT peer_machine AS sender,peer_stream AS stream,last_seq AS through FROM roam_cursors ORDER BY peer_machine,peer_stream LIMIT 20001").all();
@@ -65,12 +81,36 @@ function readCopy(file:string,machine:string,observations?:Map<string,unknown>) 
     });
     const store={key,stream,head:changes.at(-1)?.seq ?? 0,changes,receipts,cursors};
     return {...store,digests:streamDigests(machine,store)};
-  } finally {
-    db.close();
-    if (stamp(file)!==before) throw Error("delivery-copy-changed");
-  }
+  });
 }
 
+export type V14Readiness={keys:string[];pending:{map:number;operation:number;move:number}};
+/** Only the settled A copies are inputs. A missing journal table is unknown,
+ * not an empty set. Operation counts are admission checks, not delivery. */
+export function readV14Readiness(files:readonly string[],machine:string,journal:string):V14Readiness {
+  const keys:string[]=[],pending={map:0,operation:0,move:0};
+  function count(db:DatabaseSync,sql:string){
+    const n=db.prepare(`SELECT count(*) AS n FROM ${sql}`).get()?.n;
+    check(typeof n==='number' && Number.isSafeInteger(n) && n>=0);return n;
+  }
+  for(const file of files)immutable(file,db=>{
+    const meta=metadata(db,machine);if(!meta)return;
+    keys.push(meta.key);
+    pending.map+=count(db,"roam_cursors WHERE peer_machine='' AND peer_stream GLOB 'spider-local:mapping-intent:*'");
+    pending.move+=count(db,"roam_cursors WHERE peer_machine='' AND peer_stream GLOB 'spider-local:relocate-incoming:*'");
+  });
+  check(keys.includes('global') && new Set(keys).size===keys.length);
+  immutable(journal,db=>{
+    const tables=db.prepare("SELECT type FROM sqlite_schema WHERE name IN ('roam_operations','roam_operation_actions','freeze_journal')").all();
+    check(tables.length===3 && tables.every(t=>t.type==='table'));
+    const open="result_json IS NULL OR completed_at IS NULL OR NOT json_valid(result_json) OR json_type(result_json)!='object'";
+    pending.operation=count(db,`roam_operations WHERE ${open}`)+count(db,`roam_operation_actions a LEFT JOIN roam_operations o USING(operation_id)
+      WHERE o.operation_id IS NULL OR a.result_json IS NULL OR NOT json_valid(a.result_json) OR json_type(a.result_json)!='object'`);
+    pending.move+=count(db,`roam_operations WHERE kind IN ('move','relocate-v0') AND (${open})`)+
+      count(db,"freeze_journal WHERE state IS NULL OR state NOT IN ('complete','aborted')");
+  });
+  return {keys:keys.sort(),pending};
+}
 
 type Window={machine:string;startedAt:number;finishedAt:number;code:number};
 type Position={storeKey:string;stream:string;through:number};

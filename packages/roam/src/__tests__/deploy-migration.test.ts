@@ -215,7 +215,7 @@ describe("trial policy", () => {
     expect(() => allowTrialChild(s,run,1000,{...next,parent:hash(900)})).toThrow();
     run.trial.children = [{action:hash(800),child:next,revision:++run.revision,intentAt:parent.intentAt+10,worker,generation:7,result:null}];
     expect(() => allowTrialChild(s,run,1000,next)).toThrow();
-    expect(trialBarrier(s,run,1000)).toBe("hold");
+    expect(trialBarrier(s,run,1000)).toBe("recover");
   });
 
   test("a stop already journaled when a peer is busy holds the fleet", () => {
@@ -282,6 +282,19 @@ describe("trial policy", () => {
     expect(trialBarrier(s,reopened,1000)).toBe("hold");
   });
 
+
+  test("an interrupted prepare child enters recovery without authorizing another child", () => {
+    const run = baseRun(), s = state();
+    addPhase(run,"preflight"); addPhase(run,"stage"); addPhase(run,"pause"); permits(run,s); stopped(run);
+    const parent = addRoot(run,machines[0]!,"prepare");
+    const pending:Child = {parent:parent.intent.action,step:"prepare",verb:"db:inventory",target:machines[0]!,ordinal:0,inputsSha256:hash(700)};
+    const revision=++run.revision;
+    run.trial.planned=[pending];
+    run.trial.children=[{action:hash(701),child:pending,revision,intentAt:revision*10,worker,generation:7,result:null}];
+    expect(trialBarrier(s,run,1000)).toBe("recover");
+    expect(() => allowTrialChild(s,run,1000,pending)).toThrow("child-not-authorized");
+    expect(trialBarrier(s,run,6000)).toBe("recover");
+  });
 
   test("restoration cannot overlap an unsettled prepare action", () => {
     const run = baseRun(), s = state();

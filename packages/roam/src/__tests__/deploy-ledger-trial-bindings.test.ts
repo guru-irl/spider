@@ -126,6 +126,17 @@ test("crash between first plan and restore", async ({ onTestFinished }) => {
   expect(await f.open().receipt(f.run)).toEqual(receiptRef);
 });
 
+test("a pending child holds by name if the journal recovery owner is bypassed", async ({ onTestFinished }) => {
+  const f=fixture(onTestFinished);
+  f.ports.trialBarrier=()=>"recover";
+  let prepares=0;
+  f.ports.prepareRoot=async ()=>{prepares++;};
+  const bindings=f.open(), d=bindings.driver(f.run,cut);
+  await expect(d.effect(machine,"db:inventory",planRef,0)).rejects.toThrow("trial-child-refused");
+  await expect(bindings.phases.before(f.run)).rejects.toThrow("trial-child-recovery-unavailable");
+  expect(prepares).toBe(0);expect(f.effects).toEqual([]);
+});
+
 test("unverified restoration is not a trial receipt", async ({ onTestFinished }) => {
   const f = fixture(onTestFinished);
   f.ports.restoreTrial = async () => receiptRef;

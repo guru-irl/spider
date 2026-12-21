@@ -12,7 +12,7 @@ import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeF
 import {dirname,join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:net';
-import {expect,test,vi} from 'vitest';
+import {expect,onTestFinished,test,vi} from 'vitest';
 import {runDeploy} from '../deploy-cli';
 import {launchDeploy,checkLaunch} from '../deploy-owner';
 import {saveDeployApproval,retainedRunCut} from '../deploy-approve';
@@ -62,7 +62,8 @@ const slot=(m:string)=>`observe-${hash(m).slice(0,32)}`;
 const artifact=(name:string)=>({name,sha256:hash(name),bytes:1});
 const stage=(m:string)=>({from:{run,action:'stage',slot:slot(m)},artifact:artifact('stage.json'),receipt:artifact('receipt.json')});
 
-test('launch and resume an ordered trial after a delayed child fails before a plan',async({onTestFinished})=>{
+test.each(['success','failed'] as const)('launch and recover a pending %s child before a plan',async(outcome)=>{
+  os.steps=[];os.inputs.clear();
   const checkout=realpathSync(mkdtempSync(join(tmpdir(),'j-'))),root=join(checkout,'.spider','scratch','global'),base=join(root,'roam/deploy'),dir=join(base,'runs',run);
   const server=createServer();
   onTestFinished(async()=>{vi.restoreAllMocks();vi.unstubAllEnvs();if(server.listening)await new Promise<void>(ok=>server.close(()=>ok()));rmSync(checkout,{recursive:true,force:true});});
@@ -131,6 +132,7 @@ test('launch and resume an ordered trial after a delayed child fails before a pl
     }
     s.stop();const parent=s.begin('prepare');
     const sequence:string[]=[];
+    let pendingResult:Extract<import('../fleet-migration').MigrationEvent,{kind:'result'}>|undefined;
     const d:driver.Driver={run:{...replayMigration(s.log,spec,ports),outcome:'active'},cut:spec.cut,sites:machines,
       check:async()=>{},read:unused,transfer:unused,hubAct:unused,observe:unused,
       async cold(){return {census:{valid:true,strictness:'migration',unknown:0,homes:[],turns:[],busy:[],writers:artifact('writers.json')},restarters:{strictness:'migration',ok:true}};},
@@ -159,7 +161,7 @@ test('launch and resume an ordered trial after a delayed child fails before a pl
           return result;
         });
         expect(reads).toBe(2);
-        s.add(failed!);throw Error('inventory-failed');
+        pendingResult=outcome==='failed'?failed!:result;throw Error('inventory-failed');
       },
     };
     const preparation=bindJournalPreparation(d,{
@@ -173,7 +175,13 @@ test('launch and resume an ordered trial after a delayed child fails before a pl
     put(join(dir,'spec.json'),spec);put(join(dir,'fleet.json'),s.log);
     vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
     const record=migrationJournal(dir,spec,ports);
-    const journal=driverJournal(record,{check:unused,read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,dispatch:unused,settle:unused,
+    let queries=0,unresolved=true;
+    const journal=driverJournal(record,{check:unused,read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,dispatch:unused,
+      async settle(child){
+        queries++;expect(child.action).toBe(pendingResult!.action);
+        if(unresolved)throw new ChildPending(child.action,Date.now()+1000);
+        return pendingResult!;
+      },
       revoke:async()=>{},async restore(state,plan){
         expect(plan).toBeNull();
         return state.roots.filter(r=>r.intent.step==='restore').map(({intent:{target,action}})=>{
@@ -182,8 +190,15 @@ test('launch and resume an ordered trial after a delayed child fails before a pl
         });
       },
     });
-    expect(await journal.recoverTrial!(await journal.fleet.openRun(dir),new Map())).toBe('trial-restored');
-    expect((await record.read()).outcome).toBe('trial-restored');
+    const member={ctx:{site,local:{readReceipt:unused}},route:null} as unknown as Parameters<NonNullable<typeof journal.recoverTrial>>[1] extends ReadonlyMap<string,infer T> ? T : never;
+    const sites=new Map([[hub,member]]),pending=await journal.fleet.openRun(dir);
+    await expect(journal.recoverTrial!(pending,sites)).rejects.toThrow('child-pending');
+    expect((await record.read()).children.at(-1)?.result).toBeNull();
+    unresolved=false;
+    expect(await journal.recoverTrial!(await journal.fleet.openRun(dir),sites)).toBe('trial-restored');
+    const restored=await record.read();
+    expect(restored.children.at(-1)?.result?.outcome).toBe(outcome);
+    expect(restored.outcome).toBe('trial-restored');expect(queries).toBe(2);
   };
   const unused=async():Promise<never>=>{throw Error('unexpected dispatch');};
   const trial:TrialOwnerIO={bindings:unused,pipeline:unused,retirementFiles:unused};

@@ -13,7 +13,7 @@ export type TrialChild = {action:Digest;child:Child;revision:number;intentAt:num
 export type TrialEvent = ({kind:"permit"|"plan"|"restored";pin:Pin}|{kind:"revoke-permits"}) & {revision:number;at:number};
 export type TrialJournal = {events:readonly TrialEvent[];version:3;run:string;cut:Cut & {mode:"trial"};workers:Readonly<Record<MachineId,Digest>>;generations:Readonly<Record<MachineId,number>>;bindings:readonly TrialBinding[];proofs:readonly TrialProof[];planned:readonly Child[];children:readonly TrialChild[]};
 export type TrialRun = FleetRun & {trial:TrialJournal};
-export type TrialBarrier = "preflight"|"stage"|"pause"|"stop"|"prepare"|"restore"|"restored"|"hold";
+export type TrialBarrier = "preflight"|"stage"|"pause"|"stop"|"prepare"|"recover"|"restore"|"restored"|"hold";
 
 const object = (v:unknown):v is Record<string,unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const shape = (v:unknown,names:readonly string[]):v is Record<string,unknown> => object(v) && Object.keys(v).length === names.length && names.every(k => Object.hasOwn(v,k));
@@ -226,7 +226,7 @@ export function trialBarrier(state:TrialState,run:PolicyRun,now:number):TrialBar
       if (!event || !planChild || planChild.result?.kind !== "success" || !planChild.result.observation ||
         !observed(j,s.plan,"plan",event.at,{action:planChild.action,target:planChild.child.target,intentAt:planChild.intentAt,revision:planChild.revision},planChild.intentAt,event.revision+1,planChild.result.observation) ||
         j.children.some(c => !c.result || c.result.kind !== "success")) return "hold";
-    } else if (planChild) return "hold";
+    } else if (planChild?.result) return "hold";
     if (restores.length && !busy && !s.plan && now <= s.cut.window.end) return "hold";
     if (!Array.isArray(run.spec.homes)) return "hold";
     const expected = run.spec.homes.map(h => `${h.machine}:${h.sessionId}`);
@@ -250,6 +250,11 @@ export function trialBarrier(state:TrialState,run:PolicyRun,now:number):TrialBar
     if (prepare.length && (!success(pre) || !success(stage) || !success(pause) || !allStopped || !coldAt(prepare[0]!.intentAt,prepare[0]!.revision))) return "hold";
     if (s.plan && (!prepare.length || prepare[0]!.result?.kind !== "success" || !coldAt(planChild!.intentAt,planChild!.revision))) return "hold";
     if (prepare[0]?.result && prepare[0].result.kind === "success" && !s.plan) return "hold";
+    if (j.children.some(c => !c.result)) {
+      if (!plannedParent || plannedParent.result || s.plan || restoreAttempts.length || busy ||
+          j.children.some(c => c.result && c.result.kind !== "success")) return "hold";
+      return "recover";
+    }
     const restoring = busy || !!s.plan || now > s.cut.window.end && pause.some(Boolean);
     if (restoring) {
       if (restores.some(e => !e.result)) return "hold";

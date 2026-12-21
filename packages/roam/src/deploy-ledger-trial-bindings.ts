@@ -28,7 +28,7 @@ type Migration = BaseMigration<Driver>;
 type TrialState = {
   cut: Cut & { mode: "trial" }; firstApply: null; permits: readonly Pin[]; plan: Pin | null; restored: readonly Pin[];
 };
-type Barrier = "preflight" | "stage" | "pause" | "stop" | "prepare" | "restore" | "restored" | "hold";
+type Barrier = "preflight" | "stage" | "pause" | "stop" | "prepare" | "recover" | "restore" | "restored" | "hold";
 type Snapshot = { run: FleetRun; state: TrialState; now: number; rows: readonly Session[] };
 type RestorePorts = {
   settle(d: Driver): Promise<void>;
@@ -263,6 +263,8 @@ export function trialBindings(site: Site, cut: Cut, inputs: Inputs, ports?: Tria
       for (const t of run.targets) if (t.next === current.phase) allowed.add(t.target);
       return allowed;
     }
+    // Only the journal owner may query and settle an already-issued child.
+    if (current.phase === "recover") throw Error("trial-child-recovery-unavailable");
     if (current.phase === "prepare") {
       const approved = current.state.cut;
       await p.prepareRoot(run, parent => migration.prepare(driver(parent, approved)));

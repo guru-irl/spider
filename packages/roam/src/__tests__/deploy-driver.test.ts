@@ -550,6 +550,19 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
   return { ...f, pins, progress, journal, migration, ports, fault, trace, artifact, publishedThrough, run: () => drive(run.directory, ports) };
 }
 
+test('pending trial children are queried through journal recovery before preparation',async()=>{
+  const f=await migrationFleet(),calls:string[]=[];
+  f.ports.cut!.window.end=Date.now()+120000;
+  f.progress.cut=structuredClone(f.ports.cut!);
+  for(const site of f.ports.sites.values()) site.cut=structuredClone(f.ports.cut!);
+  f.journal.trial=()=>({children:[{result:null}],trial:{events:[]}} as unknown as ReturnType<typeof f.journal.trial>);
+  f.journal.recoverTrial=async ()=>{calls.push('recover');return 'trial-restored';};
+  f.migration.prepare=async ()=>{calls.push('prepare');throw Error('must-not-prepare');};
+  f.journal.dispatch=async ()=>{calls.push('dispatch');throw Error('must-not-dispatch');};
+  expect((await f.run()).outcome).toBe('trial-restored');
+  expect(calls).toEqual(['recover']);
+});
+
 test("a v3 migration cannot prepare without the retirement protocol and authority",async()=>{
   const f=await migrationFleet(),open=f.journal.fleet.openRun;
   f.journal.fleet.openRun=async (...args)=>{

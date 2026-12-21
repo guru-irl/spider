@@ -423,7 +423,8 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
         }
         if (!journal || !active.size) {
           if (ports.cut?.mode==='trial' && journal?.recoverTrial && affected() && !journal.progress(run).plan &&
-              (run.outcome==='blocked' || Date.now()>ports.cut.window.end || journal.trial(run).trial.events.some(e=>e.kind==='revoke-permits'))) {
+              (run.outcome==='blocked' || Date.now()>ports.cut.window.end || journal.trial(run).trial.events.some(e=>e.kind==='revoke-permits') ||
+               journal.trial(run).children.some(child=>!child.result))) {
             recovering=true;return await recover();
           }
           const gate = ports.journal ? await migrationGate(run, ports) : undefined;

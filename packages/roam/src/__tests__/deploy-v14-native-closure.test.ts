@@ -1,7 +1,7 @@
 import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
-import { hashNativeClosure, verifyNativeClosure } from "../deploy-v14-native-closure";
+import { hashNativeClosure, nativeClosureRelPaths, verifyNativeClosure, verifyPolicyNativeClosure } from "../deploy-v14-native-closure";
 
 const addon = "node_modules/better-sqlite3/build/Release/better_sqlite3.node";
 const wrapper = "node_modules/better-sqlite3/lib/index.js";
@@ -63,6 +63,39 @@ it("holds when a native file is group-writable", () => {
   const root = fixture();
   chmodSync(join(root, addon), 0o620);
   expect(() => verifyNativeClosure(root, expected)).toThrow();
+});
+
+it("uses the fixed sorted files required by the Linux native loader", () => {
+  const list=nativeClosureRelPaths("linux","x64");
+  expect(list).toEqual([...list].sort());
+  expect(list).toContain("node_modules/better-sqlite3/package.json");
+  expect(list).toContain("node_modules/better-sqlite3/build/Release/better_sqlite3.node");
+  expect(list).toContain("node_modules/bindings/bindings.js");
+  expect(list).toContain("node_modules/file-uri-to-path/index.js");
+  expect(list).toContain("node_modules/sqlite-vec/index.cjs");
+  expect(list).toContain("node_modules/sqlite-vec-linux-x64/package.json");
+  expect(list).toContain("node_modules/sqlite-vec-linux-x64/vec0.so");
+  expect(nativeClosureRelPaths("darwin","arm64")).toContain("node_modules/sqlite-vec-darwin-arm64/vec0.dylib");
+  expect(() => nativeClosureRelPaths("win32","x64")).toThrow();
+});
+
+it("accepts a matching fake policy and holds on a swapped vector addon", () => {
+  const root=mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!,"v14-policy-"));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const list=nativeClosureRelPaths("linux","x64"), machine="00000000-0000-4000-8000-000000000001";
+  for (const path of list) {
+    mkdirSync(dirname(join(root,path)),{recursive:true,mode:0o700});
+    writeFileSync(join(root,path),`fixture:${path}`,{mode:0o600});
+  }
+  const policy={v:2,machines:{[machine]:{native:{tree:root,files:hashNativeClosure(root,list)}}}};
+  expect(()=>verifyPolicyNativeClosure(policy,machine,"linux","x64")).not.toThrow();
+  writeFileSync(join(root,"node_modules/sqlite-vec-linux-x64/vec0.so"),"swapped");
+  expect(()=>verifyPolicyNativeClosure(policy,machine,"linux","x64")).toThrow("native-closure-mismatch");
+});
+
+it("holds when the approved policy lacks a native section", () => {
+  const machine="00000000-0000-4000-8000-000000000001";
+  expect(()=>verifyPolicyNativeClosure({v:2,machines:{[machine]:{}}},machine,"linux","x64")).toThrow("native-policy-invalid");
 });
 
 it("holds on missing, duplicate or unsorted inputs", () => {

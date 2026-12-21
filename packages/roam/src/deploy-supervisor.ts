@@ -230,9 +230,9 @@ export type RestartPorts = {
   expectedWorker(site:Site,q:Request):string;
   verifyCore(site:Site,q:Request,core:RestartInputs['core']):Promise<boolean>;
   verifyHome(site:Site,session:Session):Promise<boolean>;
-  modelAvailable(site:Site,selection:RestartSelection):Promise<boolean>;
+  modelAvailable(site:Site,selection:RestartSelection,pi:RestartInputs['pi']):Promise<boolean>;
   snapshot(site:Site,sessions:readonly Session[]):Promise<ProcessSnapshot>;
-  exact(site:Site,inputs:RestartInputs,q:Request):Promise<Parameters<typeof createExactLaunchAdapter>[0]>;
+  exact(site:Site,inputs:RestartInputs,q:Request):Promise<Parameters<typeof createExactLaunchAdapter>[0] & {dispose?():Promise<void>}>;
   replayInfo?(site:Site,core:RestartInputs['core'],terminal:string):Promise<unknown>;
   terminalInfo(site:Site,core:RestartInputs['core'],terminal:string):Promise<RestartTerminal>;
   setLabels?(site:Site,core:RestartInputs['core'],terminal:string,labels:Readonly<Record<string,string|null>>,session:string,action:string):Promise<void>;
@@ -391,7 +391,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
     const agent = lstatSync(site.agentDir), cwd = lstatSync(session.cwd);
     if (session.uid !== process.getuid?.() || !agent.isDirectory() || agent.isSymbolicLink() || agent.uid !== session.uid || (agent.mode & 0o022) !== 0 || realpathSync(site.agentDir) !== site.agentDir ||
         !cwd.isDirectory() || cwd.isSymbolicLink() || cwd.uid !== session.uid || realpathSync(session.cwd) !== session.cwd ||
-        !await ports.verifyCore(site,q,inputs.core) || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection)) throw Error('restart-unverified');
+        !await ports.verifyCore(site,q,inputs.core) || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection,inputs.pi)) throw Error('restart-unverified');
     verifyPi(inputs.pi);
   };
   let view = await rosterView(site,q,inputs,ports), captured:readonly string[]|undefined, replyTerminal:string|undefined;
@@ -408,12 +408,12 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   if (!view.owner) {
     await checkEnvironment(); verifyRestartPin(session,pin,inputs.selection);
     const exact = await ports.exact(site,inputs,q), base = exact.base;
-    if (base.env.SPIDER_GLOBAL_ROOT !== site.root || base.env.PI_CODING_AGENT_DIR !== site.agentDir || base.machineId !== site.machine ||
-        base.core.coreId !== inputs.core.coreId || base.core.socket !== inputs.core.socket || base.processIdentity.pid !== process.pid ||
-        base.processIdentity.startIdentity !== processStartTime(process.pid)) throw Error('restart-unverified');
     const secret = randomBytes(32);
-    let invokedAt:number|undefined, invocationSettled = false;
     try {
+      if (base.env.SPIDER_GLOBAL_ROOT !== site.root || base.env.PI_CODING_AGENT_DIR !== site.agentDir || base.machineId !== site.machine ||
+          base.core.coreId !== inputs.core.coreId || base.core.socket !== inputs.core.socket || base.processIdentity.pid !== process.pid ||
+          base.processIdentity.startIdentity !== processStartTime(process.pid)) throw Error('restart-unverified');
+      let invokedAt:number|undefined, invocationSettled = false;
       await scope.check();
       await grantLaunch(site.root,{run:q.run,generation:inputs.generation,session:session.home.sessionId,action:q.action},createHash('sha256').update(secret).digest('hex'));
       const hc = {...exact.hc,run:async (request:PiSpawnRequest) => withDeploySpawn(site.root,session.home.sessionId,inputs.generation,async claim => {
@@ -470,7 +470,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
         await ports.clock.wait(250);
       }
       if (!view.owner || view.owner.pid !== launched.pid || view.owner.birth !== launched.startIdentity) throw Error('restart-unverified');
-    } finally { secret.fill(0); }
+    } finally { secret.fill(0); await exact.dispose?.(); }
   }
   if (!view.owner) throw Error('restart-unverified');
   const current = await readAdmission(site.root);
@@ -535,7 +535,7 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       if (admission.state !== 'valid' || admission.mode !== 'roster' || admission.run !== q.run || admission.generation !== inputs.generation ||
           !await ports.verifyCore(site,q,inputs.core)) throw Error('admission-refused');
       const view = await rosterView(site,q,inputs,ports), session = inputs.sessions.find(item => item.home.sessionId === q.session)!;
-      if (!view.owner || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection)) throw Error('restart-unverified');
+      if (!view.owner || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection,inputs.pi)) throw Error('restart-unverified');
       const terminal=await launchReadback(ports,site,q,inputs,session,view.owner,pin);
       if (session.placement) {
         const snapshot = await ports.snapshot(site,inputs.sessions);

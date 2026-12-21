@@ -362,16 +362,22 @@ export function readWatchedPaths(site:Site,rows:readonly RosterProcess[]):{files
     return {files:[...files].sort(),roots:[...roots].sort()};
   } finally { db.close(); }
 }
-export async function readObservedHome(site:Site, record:PresenceRecord):Promise<Home|null> {
-  if (!record.sessionId) return null;
+/** An absent row means resident. A move or a foreign home is not absence. */
+export function observedHome(site:Site,sessionId:string):Pick<Home,'sessionId'|'machine'|'epoch'>|null {
   const db = openDiagnosticSnapshot(join(site.root,"spider.db"));
   if (!db) throw Error("home-unavailable");
   try {
-    const row = db.prepare("SELECT machine_id,epoch,state,destination FROM session_homes WHERE session_id=?").get(record.sessionId) as {machine_id:unknown;epoch:unknown;state:unknown;destination:unknown}|undefined;
+    const row = db.prepare("SELECT machine_id,epoch,state,destination FROM session_homes WHERE session_id=?").get(sessionId) as {machine_id:unknown;epoch:unknown;state:unknown;destination:unknown}|undefined;
     if (row && (row.state !== "running" || row.destination !== null || row.machine_id !== site.machine || !Number.isSafeInteger(row.epoch) || (row.epoch as number) < 1)) return null;
-    const build = record.build ? `${record.build.sha}@${record.build.builtAt} v${record.build.version}` : null;
-    return {sessionId:record.sessionId,machine:site.machine,epoch:row ? row.epoch as number : null,owner:{pid:record.pid,birth:record.startIdentity},role:"ordinary",build};
+    return {sessionId,machine:site.machine,epoch:row ? row.epoch as number : null};
   } finally { db.close(); }
+}
+export async function readObservedHome(site:Site, record:PresenceRecord):Promise<Home|null> {
+  if (!record.sessionId) return null;
+  const home=observedHome(site,record.sessionId);
+  if(!home)return null;
+  const build = record.build ? `${record.build.sha}@${record.build.builtAt} v${record.build.version}` : null;
+  return {...home,owner:{pid:record.pid,birth:record.startIdentity},role:"ordinary",build};
 }
 type OwnerProbe = (pid:number)=>Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean}>;
 export type FeedWriterSources = {list(root:string):Promise<readonly {session:string;pid:number;birth:string;generation:string}[]>;probe:OwnerProbe;uidOf(pid:number):Promise<number|null>};

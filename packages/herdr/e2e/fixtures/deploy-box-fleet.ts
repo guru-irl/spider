@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
-import { copyFile, cp, lstat, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, readFile, readlink, realpath, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, vi } from 'vitest';
@@ -25,7 +25,7 @@ import { readSelection } from '../../../roam/src/deploy-roster.js';
 import { captureWriters, checkWriterSnapshot } from '../../../roam/src/deploy-writer-enrollment.js';
 import { parseSession, type Site } from '../../../roam/src/deploy-wire.js';
 import { observeBrokerFeatures } from '../../../roam/src/intercom-helper.js';
-import { runHc } from '../harness/hc.js';
+import { runHc, selectedHcBinary } from '../harness/hc.js';
 import { readObserved } from '../harness/pi.js';
 import type { OwnedProcess } from '../harness/processes.js';
 import { identityAlive } from '../harness/resources.js';
@@ -70,6 +70,10 @@ export async function startBox(suite: Suite, packages: BoxPackages): Promise<{ b
   config.packages = config.packages.filter((value: string) => value !== pkg);
   await writeFile(settings, JSON.stringify(config));
   await configureMachine(suite, machine, 'box', hub.machineId, writers);
+  // The recording wrapper would insert a Node process between Pi and hc.
+  const herdrConfig = join(root, 'herdr/config.json'), herdr = await json(herdrConfig);
+  herdr.core.binary = selectedHcBinary();
+  await writeFile(herdrConfig, JSON.stringify(herdr));
   const site: Site = { root, agentDir: agent, machine: machineId, role: 'box', runDir: join(root, 'roam/deploy/runs') };
   await mkdir(dirname(site.runDir), { mode: 0o700 });
   const base = dirname(root);
@@ -200,9 +204,10 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
       const table = parseWriterTable(await ledgerPlatform(process.platform).table());
       for (const { pid, parent } of table.values()) if (parent === before.pid) {
         const argv = await processArguments(pid);
-        const known = ['--input-type=commonjs', '--eval', '--spider-usage-server', 'events', '--json', '--mode', 'rpc', '--serve', '--root'];
-        console.log('R26-box: Pi child', JSON.stringify({ pid, exe: basename(await readlink(`/proc/${pid}/exe`)),
-          args: argv.slice(1).map(arg => known.includes(arg) ? arg : sha(arg)) }));
+        const configured = selectedHcBinary(), binary = await realpath(configured), exe = await readlink(`/proc/${pid}/exe`);
+        if (argv.length === 3 && argv[0] === configured && argv[1] === 'events' && argv[2] === '--json') {
+          console.log('R26-box: native listener', JSON.stringify({ parent, pid, configured, binary, exe, argv }));
+        } else console.log('R26-box: Pi child', JSON.stringify({ parent, pid, exe: basename(exe), hashes: argv.map(sha) }));
       }
       throw error;
     });

@@ -560,3 +560,14 @@ test("only a partial trial stop may report the exact remaining live owners inste
   await cold.capture("stop", { "census-1234567890abcdef.json": { version: 1, strictness: "migration", unknown: 0, busy: [],
     tiedBrokers: [], homes: [{ ...cold.run.spec.homes[0], owner: null }], final: [{ session: cold.session }] } }, cold.session);
 });
+
+test.each(['trial','apply'] as const)('keeps the %s launch proof separate from the capability sent to pause',async mode=>{
+  const f=fixture(true,undefined,mode),r=f.record,writers={sessions:[]},external={entries:[]};
+  const roster={sessions:r.sessions,jobs:[],external:ref('external.json',bytes(external)),writers:ref(r.writers.artifact.name,bytes(writers)),busy:[]};
+  const launch={run:f.id},capability={stage:ref('proof.json',bytes(launch))};
+  await f.capture('stage',{'roster.json':roster,'external.json':external,[r.writers.artifact.name]:writers,
+    'proof.json':launch,'legacy-capability.json':capability,'prior-tree.json':{}});
+  const record=readSiteRecord(f.run,f.machine)!;
+  const plan=await planSite(f.run,f.action('pause'),f.site,f.pins,record,f.ports);
+  expect(plan.inputs).toMatchObject({stage:{artifact:capability.stage},proof:{from:record.stage.from,artifact:ref('legacy-capability.json',bytes(capability))}});
+});

@@ -1015,6 +1015,17 @@ it('reserves the full cost of later probes before stopping the first owner',asyn
   expect(existsSync(artifactPath(site,run,q.action,'act','stop-intent.json'))).toBe(false);
 });
 
+it('names a spent stop budget when the owner check runs past the deadline',async()=>{
+  const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
+  local.authorize=async(...args)=>{
+    const b=await authorize(...args),io=b.process;
+    return {...b,process:{...io,async permit(row,exited){await io.permit(row,exited);n.clock.advance(120000);}}};
+  };
+  await n.pause();
+  await expect(n.halt()).rejects.toThrow('owner-stop-budget');
+  expect(f.intents).toEqual([]);expect(f.signalKinds).toEqual([]);
+});
+
 it.each([25000,24999,0])('checks a stop without a probe with %i ms remaining on the fence',async available=>{
   const f=fleet(),n=f.nodes[0];
   await n.pause();

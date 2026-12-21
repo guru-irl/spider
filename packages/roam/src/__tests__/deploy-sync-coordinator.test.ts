@@ -3,6 +3,7 @@ import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {expect,onTestFinished,test} from 'vitest';
+import {applyCensus} from '../deploy-hub-bindings';
 import {physicalDelivery} from '../deploy-hub-delivery';
 import {claimSync} from '../deploy-sync-process';
 import {digest,encode,slot,type HubChannel} from '../deploy-hub-channel';
@@ -45,9 +46,10 @@ function fixture(){
     children:[...inventories.map(p=>child('db:inventory',p)),...backups.map(p=>child('db:backup-a',p)),child('pin:backup-a',publication)],
     producers:[proof()],planned:[],targets:machines.map(target=>({target,history:[{intent:{step:'pause',action:digest(encode(target))},result:{kind:'success'}}]})),
   } as unknown as MigrationState;
-  const sessions={busy:'',observed:new Set<string>()};
+  const sessions={busy:'',restarted:'',observed:new Set<string>()};
   const channel={fresh:async(p:Pin)=>read(p),evidence:{read},async refresh(machine:string,q:{kind:string;nonce:string;action:string},revision:number){
     expect(q.kind).toBe('cold');expect(revision).toBe(state.revision);
+    if(machine===sessions.restarted)throw Error('herdr-core-restarted');
     const location=slot(q.nonce),writers=pin(machine,'writers.json',{},location,q.action).ref.artifact;
     const census={strictness:'migration',homes:[],turns:[],valid:true,unknown:0,busy:[],writers},restarters={strictness:'migration',ok:true};
     const saved=pin(machine,'ledger-cold.json',{kind:'cold',census,restarters},'act',q.action);
@@ -75,7 +77,7 @@ function fixture(){
       put(act('sync-result.json'),Buffer.from(JSON.stringify(rows)));
     };
   }
-  return {driver,site,state,open,sessions,readings,proof,publication,parent,act,start,sync,put,read,rows};
+  return {driver,site,state,open,channel,sessions,readings,proof,publication,parent,act,start,sync,put,read,rows};
 }
 
 test('builds stable delivery scope from all eight A observations and refuses pending or unrelated work',async()=>{
@@ -115,4 +117,20 @@ test('a surviving peer handler blocks closure even when the hub drained and exit
   expect(f.read(proof.ref)).toEqual(encode(proof.proof));
   f.sessions.busy=d.sites[5];
   await expect(ports.gone(d,d.sites)).rejects.toThrow();
+});
+
+
+test('the locked first apply decision requires all eight current core and keep observations',async()=>{
+  const {state,channel,sessions}=fixture();
+  Object.assign(state.spec.cut,{mode:'apply',window:{start:Date.now()-1,end:Date.now()+120000}});
+  const event={kind:'child',first:{child:{verb:'db:apply'}}} as Parameters<ReturnType<typeof applyCensus>>[1];
+  const authorize=applyCensus(channel,async()=>true);
+  sessions.restarted=state.spec.machines[4];
+  await expect(authorize(state,event,Date.now())).rejects.toThrow('herdr-core-restarted');
+  sessions.restarted='';sessions.observed.clear();
+  expect(await authorize(state,event,Date.now())).toBe(true);
+  expect(sessions.observed.size).toBe(8);
+  sessions.observed.clear();
+  expect(await applyCensus(channel,async()=>false)(state,event,Date.now())).toBe(false);
+  expect(sessions.observed.size).toBe(0);
 });

@@ -41,3 +41,10 @@ test('interrupted pause settlement accepts an action, not a caller supplied outc
   expect(wire.parseTrialOutput('refresh',bytes({kind,pin}))).toEqual({kind,pin});
   expect(()=>wire.parseTrialInput('refresh',bytes({...input,outcome:'failed'}))).toThrow();
 });
+
+test('a core restart is a typed refusal, never a cold proof or free-form worker text',()=>{
+  const hold={kind:'cold-hold',reason:'herdr-core-restarted'};
+  expect(wire.parseTrialOutput('refresh',bytes(hold))).toEqual(hold);
+  expect(()=>wire.parseTrialOutput('refresh',bytes({...hold,pin}))).toThrow();
+  expect(()=>wire.parseTrialOutput('refresh',bytes({...hold,reason:'untrusted'}))).toThrow();
+});

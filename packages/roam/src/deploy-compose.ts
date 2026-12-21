@@ -12,6 +12,7 @@ import type { PlatformIndex } from "./deploy-stage";
 import type { DriverPorts, SitePipeline } from "./deploy-driver";
 import { workerFor, type FleetRun } from "./fleet-record";
 import { selectedSocket } from "@spider/herdr/client/parse";
+import { localMachineLabel } from "../../herdr/src/machine-label";
 import { loadHerdrConfig } from "./host-config";
 import { readLocalRoamIdentity } from "./local-identity";
 import { deployEnv, readRoute, readOwnerInput } from "./deploy-owner";
@@ -117,8 +118,13 @@ export async function observedScope(root:string,socket:string=selectedSocket(pro
   const config=readLocalRoamIdentity(root), herdr=loadHerdrConfig(root), hub=config.machineId;
   requireSite(hub,config.enabled && config.role==="hub" && config.hubMachineId===hub && config.peers.length===7);
   const local=herdr.machines.filter(m=>m.globalRoot===root);
-  const alias=config.intercom.machineAlias ?? (local.length===1 ? String(local[0].name) : null);
+  const alias=config.intercom.machineAlias ?? (local.length===1 ? String(local[0].name) : localMachineLabel().replace(/[\p{C}\u2028\u2029]/gu,"?").slice(0,128));
   requireSite(hub,alias && absolute(herdr.agentDirectory));
+  if (config.peers.some(peer=>peer.alias.toLowerCase()===alias.toLowerCase())) {
+    const hold=new SiteHold(hub);
+    hold.message+=` duplicate alias ${JSON.stringify(alias.replace(/[\p{C}\u2028\u2029]/gu,"?").slice(0,128))}`;
+    throw hold;
+  }
   const eligible=dispatchPeers(config);
   for (const peer of config.peers) requireSite(peer.machineId,eligible.includes(peer) && !readPeerRevocation(root,peer.machineId));
   const options={binary:herdr.core.binary,env:{...process.env,HC_SOCKET:socket}};

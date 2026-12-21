@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -60,7 +61,6 @@ it("old loader ignores marker but a fenced manual launch displays the run withou
   expect(observeLegacyFence(site,at,journal)).toBe("after");
 });
 
-it("worker dies after inert rename: a fresh observation permits exact old bytes and mode to be recovered", async () => {
 it.each([false,true])('inert loader only notifies, without store, service, DB or journal activity (reload: %s)',async reload=>{
   const {site,shim}=fixture();
   const effects:string[]=[],notices:string[]=[];
@@ -86,6 +86,7 @@ it.each([false,true])('inert loader only notifies, without store, service, DB or
   load();expect(effects).toEqual(before);expect(notices).toEqual([expect.stringContaining(run)]);
 });
 
+it("worker dies after inert rename: a fresh observation permits exact old bytes and mode to be recovered", async () => {
   const {site,shim} = fixture();
   const before = captureLegacyShim(shim);
   const journal = saveLegacyFence(site,at,before);
@@ -208,7 +209,7 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
     {kind:"package",complete:true,paths:[]},{kind:"recovery",complete:true,paths:[]}],active:[shim],blocked:{input:true,automatic:true,reload:true}};
   const release = {archiveSha256:"5".repeat(64),releaseSha256:"6".repeat(64),build:"new",pi:"1.6.0",lockSha256:"7".repeat(64),readyAt:1,schema:15};
   const cut = {id:"ledger-v15" as const,mode:"trial" as const,attempt:run,approval:"8".repeat(64),scope:"9".repeat(64),release:release.releaseSha256,
-    old:{[site.machine]:tree},helper,policy:"a".repeat(64),window:{start:0,end:100},environment:"isolated" as const};
+    old:{[site.machine]:tree},helperManifestSha256:'a'.repeat(64),helper:helperPins([site.machine],helper),policy:"a".repeat(64),window:{start:0,end:100},environment:"isolated" as const};
   const input:Artifact = {name:"spec.json",sha256:zero,bytes:0};
   function request(step:"stage"|"pause"|"restart", ordinal:number, data:unknown):Request & {inputsSha256:string} {
     const inputsSha256 = createHash("sha256").update(canonicalJson(data)).digest("hex");

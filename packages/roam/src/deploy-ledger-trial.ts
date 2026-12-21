@@ -1,3 +1,4 @@
+import {validHelpers} from './deploy-sync-helpers';
 import { changedTrialSites, recoveryEffects, type MigrationState, type RecoveryEffect } from './fleet-migration';
 import type { At, Pin, Cut, Driver } from './deploy-migration';
 import { createHash } from 'node:crypto';
@@ -73,10 +74,10 @@ async function read(d:Driver,machine:string,pin:Pin) {
   return parse(data);
 }
 function approved(a:Approval,c:Cut) {
-  keys(c,'id mode attempt approval scope release old helper policy window environment');
+  keys(c,'id mode attempt approval scope release old helper helperManifestSha256 policy window environment');
   keys(c.window,'start end');
   check(c.id==='ledger-v15' && ['live','isolated'].includes(c.environment) && uint(c.window.start) && uint(c.window.end) && c.window.end>c.window.start);
-  check([c.scope,c.release,c.helper,c.policy,...Object.values(c.old)].every(digest));
+  check(validHelpers(c.helper,Object.keys(c.old)) && [c.scope,c.release,c.policy,c.helperManifestSha256,...Object.values(c.old)].every(digest));
   keys(a,'version attempt archiveSha256 manifestSha256 platformsSha256 hub peers controller');
   check(a.version===1 && isMachineId(a.attempt) && a.attempt===c.attempt && hash(encode(a))===c.approval);
   check([a.archiveSha256,a.manifestSha256,a.platformsSha256].every(digest) && text(a.controller));

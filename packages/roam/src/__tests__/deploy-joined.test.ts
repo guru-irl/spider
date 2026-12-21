@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import {processStartTime} from '../../../subagents/src/process-identity';
 import * as composition from '../deploy-compose';
@@ -97,11 +98,11 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
   const roots={approved:[root],transcripts:[root],formerWriters:[],state:[]};
   const core=(m:string)=>m===hub?'local':peers.find(p=>p.uuid===m)!.core;
   const label=(m:string)=>m===hub?'com.spider.roam.hub-v0':'spider-roam-supervisor-v0.service';
-  const policy={v:2 as const,machines:map(m=>({restarters:idleRestarters(),reserveBytes:10,roots,shim:{path:'/loader',sha256:sha},
+  const policy={v:2 as const,machines:map(m=>({platform:m===hub?'darwin':'linux',arch:m===hub?'arm64':'x64',nodePath:'/fixture/node',restarters:idleRestarters(),reserveBytes:10,roots,shim:{path:'/loader',sha256:sha},
     managers:[{kind:m===hub?'launchd':'systemd',id:label(m),owner:501,route:{coreId:core(m),socket:os.socket}}]}))};
   put(join(base,'cut-inputs',`${hash(policy)}.json`),policy);
   const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:run,command:sha,successor:null,
-    helper:sha,policy:hash(policy),release:sha,environment:'isolated',limits:map(()=>({partBytes:1000,planBytes:2000}))};
+    helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,sha,'/fixture/node'),policy:hash(policy),release:sha,environment:'isolated',limits:map(()=>({partBytes:1000,planBytes:2000}))};
   const {scopeSha256,contextSha256,environment}=describeCutScope(scope,window),migration={window,scopeSha256,contextSha256,environment,mode:'trial' as const};
   const source=join(root,'scope.json'),file=join(root,'bundle.tgz');put(source,scope);
   const flags=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment',environment,'--window-start','0','--window-end',String(window.end)];

@@ -37,7 +37,8 @@ export function enrollmentPolicy(root:string,hub:string,{cut,scope}:RetainedCut)
     requireEnrollment(digest(bytes)===cut.policy && cut.policy===scope.policy &&
       same(Object.keys(policy.machines).sort(),scope.cohort.map(m=>m.id).sort()),'policy');
     for(const {id,core} of scope.cohort){
-      const {managers,roots}=policy.machines[id];
+      const {managers,roots,nodePath,arch,platform}=policy.machines[id];
+      requireEnrollment(cut.helper[id]?.nodePath===nodePath && cut.helper[id].arch===arch && cut.helper[id].platform===platform && cut.helper[id].platform===(id===hub?'darwin':'linux'),'sync-helper');
       requireEnrollment((id!==hub || roots.approved.includes(root)) && managers.every(row=>row.route.coreId===core &&
         row.kind===(id===hub?'launchd':'systemd') && row.owner===managers[0].owner && same(row.route,managers[0].route)),'policy');
     }

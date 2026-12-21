@@ -1,3 +1,4 @@
+import {type SyncHelpers} from './deploy-sync-helpers';
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Digest, FleetRun } from "./fleet-record";
 import type { Artifact, DbVerb, Provider, Request, Site, Stage } from "./deploy-wire";
@@ -10,7 +11,7 @@ export type At = Stage["manifest"]["from"];
 export type Ref = InhibitionJournal;
 export type Pin = {machine:MachineId;ref:Ref};
 export type Mode = "trial"|"apply";
-export type Cut = {id:"ledger-v15";mode:Mode;attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:{start:number;end:number};environment:"isolated"|"live"};
+export type Cut = {id:"ledger-v15";mode:Mode;attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:SyncHelpers;helperManifestSha256:Digest;policy:Digest;window:{start:number;end:number};environment:"isolated"|"live"};
 export type Cold = (site:Site,at:At)=>Promise<{census:CensusResult;restarters:RestarterCheck}>;
 export type Inputs = <T>(site:Site,q:Request,parse:(v:unknown)=>T)=>T;
 export type PrepareVerb = "db:list"|"db:settle"|"db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";

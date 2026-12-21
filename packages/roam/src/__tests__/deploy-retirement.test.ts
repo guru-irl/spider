@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { expect, test } from "vitest";
 import { canonicalJson } from "../deploy-wire";
@@ -12,7 +13,7 @@ const expectBytes=bytes([{kind:"absent-registration"},{kind:"legacy-store"}]);
 const protectBytes=Buffer.from("/protected\n");
 const retire={expectSha256:hash(expectBytes),protectSha256:hash(protectBytes),counts:{absent:1,stub:0,legacy:1,staleBinding:0,orphanBinding:0}};
 const scope={cohort:[{id:machine,core:"one"},{id:other,core:"two"}],limits:{[machine]:{partBytes:1,planBytes:1},[other]:{partBytes:1,planBytes:1}},
-  release:h("1"),old:{[machine]:h("2"),[other]:h("3")},helper:h("4"),policy:h("5"),window:{start:1,end:10},retire:{[machine]:retire}};
+  release:h("1"),old:{[machine]:h("2"),[other]:h("3")},helperManifestSha256:'a'.repeat(64),helper:helperPins([machine,other],h("4")),policy:h("5"),window:{start:1,end:10},retire:{[machine]:retire}};
 const spec={run,machines:[machine,other],cut:{scope:hash(bytes(scope))}};
 const ref=(name:string,content:Buffer,slot:string,action:string)=>({artifact:{name,sha256:hash(content),bytes:content.length},from:{run,action,slot}});
 const expectRef=ref("expect.json",expectBytes,"in",h("a")), protectRef=ref("protect.txt",protectBytes,"in",h("b"));

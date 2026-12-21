@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { observeApprovedRoots } from "../deploy-site-producers";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -43,12 +44,12 @@ async function fixture(aware=true,interruptAfterCommit=false,selected=true,inter
   const counts={absent:Number(kind==='absent-registration'),stub:Number(kind==='stub-store'),legacy:Number(kind==='legacy-store'),staleBinding:0,orphanBinding:0};
   const approved={expectSha256:hash(expectBytes),protectSha256:hash(protectBytes),counts};
   const scope={cohort:machines.map(id=>({id,core:`core-${id}`})),limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1000,planBytes:1000}])),
-    release:h("3"),old:settings,helper:h("4"),policy:h("5"),window:{start:1,end:Number.MAX_SAFE_INTEGER},
+    release:h("3"),old:settings,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(settings),h("4")),policy:h("5"),window:{start:1,end:Number.MAX_SAFE_INTEGER},
     ...(selected?{retire:{[machine]:approved}}:{})};
   const base:FleetSpec={version:2,run,hub:machine,machines,readyAt:1,archiveSha256:h("6"),releaseSha256:scope.release,schema:15,runtime:"node",
     ...workerPins(run,workers),build:fixtureBuild,homes:[],rosterSha256:h("7"),scopeSha256:h("8"),authoritySha256:h("9"),settings,drainBudgetMs:120000};
   const spec:MigrationSpec={...base,version:3,...(aware?{retirement:1 as const}:{}),generations:Object.fromEntries(machines.map(id=>[id,admission.generation])),cutPin:{attempt,sha256:h("a"),bytes:10},
-    cut:{id:"ledger-v15",mode:"trial",attempt,approval:h("b"),scope:hash(bytes(scope)),release:scope.release,old:settings,helper:scope.helper,policy:scope.policy,window:scope.window,environment:"isolated"}};
+    cut:{id:"ledger-v15",mode:"trial",attempt,approval:h("b"),scope:hash(bytes(scope)),release:scope.release,old:settings,helperManifestSha256:scope.helperManifestSha256,helper:scope.helper,policy:scope.policy,window:scope.window,environment:"isolated"}};
   expect(validMigrationSpec(spec)).toBe(true);
   const specBytes=bytes(spec),specSha256=hash(specBytes),parent=h("c"),action=actionId(parent,machine,"catalog:retire",specSha256,13);
   const site:Site={root,agentDir:root,machine,role:"hub",runDir:join(root,"runs")};

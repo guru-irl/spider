@@ -319,7 +319,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
         requireMigrationWindow(request.migration);
         return (ports.launchDeploy ?? launchDeploy)(root,{release,approval});
       },request.migration,async () => {
-        await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval);
+        await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval,undefined,request.operation);
         await ports.prepareOwner?.(request.operation);
         const route=request.operation==='trial'?enrollmentPolicy(root,approval.hub,retainedRunCut(root,approval)).machines[approval.hub].managers[0].route:undefined;
         await (ports.checkLaunch??checkLaunch)(root,{release,approval},route);

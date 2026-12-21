@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { closeSync, fsyncSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -84,7 +85,7 @@ function fixture(record?:ReturnType<typeof durableRecord>,pathMode:"legacy"|"abs
     }
   }
   const d:Driver = {run:base,sites,cut:{id:"ledger-v15",mode:"apply",attempt:run,approval:sha,scope:sha,release:sha,
-    old:{[hub]:sha,[box]:sha},helper:sha,policy:sha,window:{start:1000,end:2000},environment:"isolated"},
+    old:{[hub]:sha,[box]:sha},helperManifestSha256:'a'.repeat(64),helper:helperPins([hub,box],sha),policy:sha,window:{start:1000,end:2000},environment:"isolated"},
     async check(){ if (flags.stale) throw Error("stage"); },
     async read(){ return bytes; },async transfer(from,to,a){ copies.push(`${from}:${to}`); return a; },
     async effect(_,verb,input){

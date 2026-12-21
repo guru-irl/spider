@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import {createHash} from 'node:crypto';
 import {mkdtempSync,mkdirSync,rmSync,writeFileSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -15,7 +16,7 @@ const workers=Object.fromEntries(machines.map(m=>[m,hash(m)]));
 const spec:MigrationSpec={version:3,hub,run,machines,build:fixtureBuild,readyAt:1,schema:15,runtime:'node',drainBudgetMs:120000,
   archiveSha256:digest,releaseSha256:digest,rosterSha256:digest,scopeSha256:digest,authoritySha256:digest,settings:workers,...records.workerPins(run,workers),
   homes:[],generations:Object.fromEntries(machines.map(m=>[m,2])),cutPin:{attempt:run,sha256:hash('retained'),bytes:42},
-  cut:{id:'ledger-v15',mode:'trial',attempt:run,approval:hash('approval'),scope:hash('scope'),release:digest,old:workers,helper:digest,policy:digest,
+  cut:{id:'ledger-v15',mode:'trial',attempt:run,approval:hash('approval'),scope:hash('scope'),release:digest,old:workers,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(workers),digest),policy:digest,
     window:{start:1,end:Number.MAX_SAFE_INTEGER},environment:'isolated'}};
 test('status reads a sealed migration journal without contact or mutation',async ({onTestFinished})=>{
   const root=mkdtempSync(join(tmpdir(),'v3-'));

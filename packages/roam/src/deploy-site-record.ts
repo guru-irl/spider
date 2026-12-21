@@ -50,7 +50,7 @@ export async function retainedSite(site:Site,run:string,authority:SiteAuthority,
   const approval=parseApproval(document('approval'),approved.archiveSha256);
   const scope=parseScopeDocument(document('scope'));
   requireSite(sha(canonicalJson(approval))===cut.approval && sha(canonicalJson(scope))===cut.scope && approval.attempt===run && approval.hub===approved.hub && approved.authoritySha256===cut.approval &&
-    approved.scopeSha256===cut.scope && scope.release===cut.release && scope.helper===cut.helper && scope.policy===cut.policy && same(scope.old,cut.old) &&
+    approved.scopeSha256===cut.scope && scope.release===cut.release && same(scope.helper,cut.helper) && scope.helperManifestSha256===cut.helperManifestSha256 && scope.policy===cut.policy && same(scope.old,cut.old) &&
     same(scope.window,cut.window) && same(scope.cohort.map(m=>m.id).sort(),[...approved.machines].sort()),'scope-mismatch');
   const readiness=approved.stages[site.machine].receipt;
   const snapshot=readSiteSnapshot(site,approved.snapshots[site.machine],approved.cutPin.sha256,approved.workers[site.machine],readiness.sha256);

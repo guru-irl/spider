@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -25,7 +26,7 @@ function fixture(reverseScope = false) {
   const limits = Object.fromEntries(machines.map(m=>[m,{partBytes:128*1024*1024,planBytes:1024*1024}]));
   const old = Object.fromEntries(machines.map(m=>[m,hash(`old:${m}`)]));
   const approvedMachines = reverseScope ? [...machines].reverse() : machines;
-  const scopeDocument = {cohort:approvedMachines.map(id=>({id,core:`core-${machines.indexOf(id)}`})),limits,release,old,helper:hash("helper"),policy:hash("policy"),window:{start:0,end:1}};
+  const scopeDocument = {cohort:approvedMachines.map(id=>({id,core:`core-${machines.indexOf(id)}`})),limits,release,old,helperManifestSha256:'a'.repeat(64),helper:helperPins(approvedMachines,hash("helper")),policy:hash("policy"),window:{start:0,end:1}};
   const scopeBytes = Buffer.from(canonicalJson(scopeDocument));
   let completed:CompletedPlan|null = null;
   const origin = (machine:string,ref:Pin["ref"]) => origins.find(p=>p.machine===machine && canonicalJson(p.ref)===canonicalJson(ref));
@@ -50,7 +51,7 @@ function fixture(reverseScope = false) {
   }
   const driver:Driver = {
     run:{spec:{run,hub:machines[0],machines}} as unknown as FleetRun,
-    cut:{id:"ledger-v15",mode:"trial",release,scope:hash(scopeBytes),attempt:run,approval:hash("approval"),old,helper:hash("helper"),policy:hash("policy"),window:{start:0,end:1},environment:"isolated"}, sites:machines,
+    cut:{id:"ledger-v15",mode:"trial",release,scope:hash(scopeBytes),attempt:run,approval:hash("approval"),old,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,hash("helper")),policy:hash("policy"),window:{start:0,end:1},environment:"isolated"}, sites:machines,
     async check() { log.push("check"); },
     async read(machine:string,ref:Pin["ref"]) { if (!origin(machine,ref)) throw Error("missing-origin"); const result = bytes.get(ref.artifact.sha256); if (!result) throw Error("missing"); return result; },
     async transfer(from:string,to:string,ref:Pin["ref"]) {

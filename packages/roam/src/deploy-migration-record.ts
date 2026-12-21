@@ -1,3 +1,4 @@
+import {validHelpers} from './deploy-sync-helpers';
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Digest, FleetRun } from "./fleet-record";
 import type { trialView } from "./fleet-migration";
@@ -33,10 +34,10 @@ function pin(v:unknown,cohort:readonly string[]):v is Pin {
   return shape(v,["machine","ref"]) && isMachineId(v.machine) && cohort.includes(v.machine) && ref(v.ref) && v.ref.from.slot !== "in";
 }
 function parseCut(value:unknown):Cut & {mode:"trial"} {
-  if (!shape(value,["id","mode","attempt","approval","scope","release","old","helper","policy","window","environment"]) ||
+  if (!shape(value,["id","mode","attempt","approval","scope","release","old","helper","helperManifestSha256","policy","window","environment"]) ||
     value.id !== "ledger-v15" || value.mode !== "trial" || !isMachineId(value.attempt) ||
-    ![value.approval,value.scope,value.release,value.helper,value.policy].every(digest) ||
-    !object(value.old) || Object.keys(value.old).length < 1 || Object.keys(value.old).length > 256 ||
+    ![value.approval,value.scope,value.release,value.policy,value.helperManifestSha256].every(digest) ||
+    !object(value.old) || !validHelpers(value.helper,Object.keys(value.old)) || Object.keys(value.old).length < 1 || Object.keys(value.old).length > 256 ||
     !Object.keys(value.old).every(isMachineId) || !Object.values(value.old).every(digest) ||
     !shape(value.window,["start","end"]) || !uint(value.window.start) || !uint(value.window.end) || value.window.start >= value.window.end ||
     !(value.environment === "isolated" || value.environment === "live")) throw Error("trial-invalid");

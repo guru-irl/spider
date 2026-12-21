@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -16,7 +17,7 @@ import { nextActions } from "../fleet-order";
 import { backupProducers, currentHead, migrationJournal, migrationOrdinal, replayMigration, revokeJournal, trialView, validMigrationSpec,
   type MigrationSpec, type MigrationLog, type MigrationEvent, type MigrationPorts, type ChildVerb, type Pin } from "../fleet-migration";
 
-vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
+vi.mock("@spider/herdr/sessions/id-lock", async original => ({ ...await original<typeof import("@spider/herdr/sessions/id-lock")>(), localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 vi.mock("../../../subagents/src/process-identity.js", () => ({ processStartTime: () => "birth" }));
 
 const uuid = (n:number) => `00000000-0000-4000-8000-${String(n).padStart(12,"0")}`;
@@ -28,7 +29,7 @@ const base:FleetSpec = {version:2,hub,run,machines,build:fixtureBuild,readyAt:10
   archiveSha256:digest,releaseSha256:digest,rosterSha256:digest,scopeSha256:digest,authoritySha256:digest,settings:workers,...workerPins(run,workers),
   homes:[hub,hub,machines[1]!].map((machine,i)=>({machine,sessionId:uuid(30+i),owner:{pid:i+1,birth:"birth"},epoch:i,role:"ordinary",build:"old"}))};
 const spec:MigrationSpec = {...base,version:3,schema:15,generations:map((_,i)=>i+1),cutPin:{attempt,sha256:sha("retained"),bytes:42},
-  cut:{id:"ledger-v15",mode:"trial",attempt,approval:sha("approval"),scope:sha("scope"),release:digest,old:workers,helper:digest,policy:digest,
+  cut:{id:"ledger-v15",mode:"trial",attempt,approval:sha("approval"),scope:sha("scope"),release:digest,old:workers,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,digest),policy:digest,
     window:{start:1000,end:Number.MAX_SAFE_INTEGER},environment:"isolated"}};
 const ports:MigrationPorts = {
   actionId:(parent,machine,verb,inputSha256,ordinal) => sha({parent,machine,verb,inputSha256,ordinal}),
@@ -167,7 +168,7 @@ test("global settle, list and stores settle precede every retirement or skip and
   const expectBytes=Buffer.from(canonicalJson([{kind:"absent-registration"}])),protectBytes=Buffer.from("/protected\n");
   const byteHash=(b:Buffer)=>createHash("sha256").update(b).digest("hex");
   const scope={cohort:machines.map((id,i)=>({id,core:`core-${i}`})),limits:map(()=>({partBytes:1,planBytes:1})),release:digest,old:workers,
-    helper:digest,policy:digest,window:spec.cut.window,retire:{[hub]:{expectSha256:byteHash(expectBytes),protectSha256:byteHash(protectBytes),
+    helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,digest),policy:digest,window:spec.cut.window,retire:{[hub]:{expectSha256:byteHash(expectBytes),protectSha256:byteHash(protectBytes),
       counts:{absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0}}}};
   const header:MigrationSpec={...spec,retirement:1,cut:{...spec.cut,scope:sha(scope)}};
   const files=new Map<string,Buffer>();

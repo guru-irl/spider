@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import * as hubStages from '../deploy-hub-stage';
 import { dirname } from 'node:path';
@@ -60,11 +61,11 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
     platformsSha256:hash('platforms'),hub,controller:roster[0].home.sessionId,peers:sites.slice(1).map((uuid,i)=>({uuid,core:roster[i+1].core}))};
   const scope:ScopeDocument = {cohort:sites.map((id,i)=>({id,core:roster[i].core})),
     limits:Object.fromEntries(sites.map(id=>[id,{partBytes:1048576,planBytes:1048576}])),release:hash('candidate'),old,
-    helper:hash('helper'),policy:hash('policy'),window:{start:1,end:2000}};
+    helperManifestSha256:'a'.repeat(64),helper:helperPins(sites,hash('helper')),policy:hash('policy'),window:{start:1,end:2000}};
   const context:Context = {controller:approval.controller,router:roster[0].home.sessionId,command:hash('cli'),successor:null};
   const requestedContext = {...context};
   const cut:Driver['cut'] = {id:'ledger-v15',mode:'trial',attempt:approval.attempt,approval:digest(approval),old,
-    scope:digest(scope),release:hash('candidate'),helper:hash('helper'),policy:hash('policy'),environment,window:{start:1,end:2000}};
+    scope:digest(scope),release:hash('candidate'),helperManifestSha256:'a'.repeat(64),helper:helperPins(sites,hash('helper')),policy:hash('policy'),environment,window:{start:1,end:2000}};
   const next = {...approval,attempt:id(52)};
   const requested = {...scope,window:{start:3000,end:4000}};
   const apply:Driver['cut'] = {...cut,mode:'apply',attempt:next.attempt,approval:digest(next),window:requested.window,scope:digest(requested)};
@@ -253,7 +254,7 @@ test('requires a separate matching approval, scope and window',async()=>{
   const f = fixture(); f.select(await f.restore());
   const a = f.apply;
   for (const cut of [{...a,mode:'trial' as const},{...a,window:{start:1,end:2000}},
-    {...a,scope:hash('changed command')},{...a,helper:hash('changed helper')},{...a,policy:hash('different policy')},
+    {...a,scope:hash('changed command')},{...a,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(a.old),hash('changed helper'))},{...a,policy:hash('different policy')},
     {...a,release:hash('different release')},{...a,old:{...a.old,[f.next.hub]:hash('different build')}}]) {
     await expect(f.checkTrial(cut)).rejects.toThrow();
   }
@@ -436,12 +437,12 @@ test('approved eight-site trial settles a lost child reply and restores once thr
   vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
   const file=join(root,'release.tgz'), source=join(root,'scope.json'), cohort=sites.map((_,i)=>`site-${i}`);
   const entries=[{kind:'absent-registration'}], protect=bytes([]), counts={absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0};
-  const policy={v:2,machines:Object.fromEntries(sites.map((m,i)=>[m,{restarters:idleRestarters(),reserveBytes:1,roots:{approved:[root],transcripts:[],state:[],formerWriters:[]},
+  const policy={v:2,machines:Object.fromEntries(sites.map((m,i)=>[m,{platform:!i?'darwin':'linux',arch:!i?'arm64':'x64',nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,roots:{approved:[root],transcripts:[],state:[],formerWriters:[]},
     managers:[{kind:i?'systemd':'launchd',id:i?'spider-roam-supervisor-v0.service':'com.spider.roam.hub-v0',owner:501,route:{coreId:roster[i].core,socket:'/fixture/core.sock'}}]}]))};
   const policyFile=join(root,'roam/deploy/cut-inputs',`${digest(policy)}.json`);
   mkdirSync(dirname(policyFile),{mode:0o700,recursive:true});writeFileSync(policyFile,bytes(policy),{mode:0o600});
   const scope={machines:sites.map((id,i)=>({id,core:roster[i].core,build:cut.old[id]})),controller,router:id(31),command:hash('command'),
-    successor:null,helper:cut.helper,policy:digest(policy),release:cut.release,environment:cut.environment,
+    successor:null,helperManifestSha256:cut.helperManifestSha256,helper:cut.helper,policy:digest(policy),release:cut.release,environment:cut.environment,
     limits:Object.fromEntries(sites.map(m=>[m,{partBytes:1000,planBytes:2000}])),
     retire:{[hub]:{expectSha256:digest(entries),protectSha256:hash(protect),counts}}};
   writeFileSync(source,bytes(scope),{mode:0o600});

@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -107,7 +108,7 @@ it("verifies a Mac record with the independently pinned inert shim, without chan
   const q:Request = {version:1,run,target:site.machine,action:"a".repeat(64),parent:run,ordinal:0,revision:0,intentAt:10,
     step:"install",verb:"install",role:"act",nonce:run,specSha256:"b".repeat(64),workerSha256:"c".repeat(64),inputsSha256:input.sha256,input};
   const cut:Cut = {id:"ledger-v15",mode:"apply",attempt:run,approval:"d".repeat(64),scope:"e".repeat(64),release:newSha,
-    old:{[site.machine]:oldSha},helper:"f".repeat(64),policy:"1".repeat(64),window:{start:1,end:20},environment:"isolated"};
+    old:{[site.machine]:oldSha},helperManifestSha256:'a'.repeat(64),helper:helperPins([site.machine],"f".repeat(64)),policy:"1".repeat(64),window:{start:1,end:20},environment:"isolated"};
   const ref = (name:string) => ({artifact:{name,sha256:hash(Buffer.from(name)),bytes:name.length},from:{run,action:q.action,slot:"act"}});
   const evidence:LegacyEvidence = {run,machine:site.machine,attempt:cut.attempt,schema:14,build:oldSha,
     prior:{tree:ref("tree.json"),sha:oldSha,path:join(root,"prior")},inert:{bytes:inert,sha256:hash(inert),successor:ref("successor.json")}};

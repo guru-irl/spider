@@ -265,6 +265,7 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
 /** Both the wire reader and the hub validate against their own policy copy. */
 export function checkObservedPolicy(f:Partial<SiteMeasures>,section:DeployMachinePolicy,node:SnapshotRequest['stage']['node'],
   bound:{run:string;core:string}):asserts f is SiteMeasures & EnrollmentFacts & {jobs:readonly Job[]} {
+  if(section.nodePath!==node.path)throw Error('snapshot-node');
   checkSnapshotFields(f,section.reserveBytes,node.path,bound);
   const roots={roots:section.roots.approved,transcriptRoots:section.roots.transcripts,formerWriters:section.roots.formerWriters,state:section.roots.state};
   if (canonicalJson(f.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');

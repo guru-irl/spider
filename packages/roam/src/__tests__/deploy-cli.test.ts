@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import { describeCutScope, type Scope } from "../deploy-cut-approval";
 import { existsSync, linkSync, unlinkSync, chmodSync, symlinkSync } from "node:fs";
@@ -102,11 +103,11 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
 }};
 function trialInput(root:string, peers:{uuid:string;core:string}[],end=Number.MAX_SAFE_INTEGER) {
   const machines=[{uuid:hub,core:"local"},...peers].map(({uuid:id,core})=>({id,core,build:sha}));
-  const bytes=canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core})=>[id,{restarters:idleRestarters(),reserveBytes:1,
+  const bytes=canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core})=>[id,{platform:id===hub?'darwin':'linux',arch:id===hub?'arm64':'x64',nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,
     roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},managers:[{kind:id===hub?'launchd':'systemd',
       id:id===hub?'com.spider.roam.hub':'spider-roam-supervisor.service',owner:501,route:{coreId:core,socket:'/fixture/socket'}}]}]))});
   const policy=createHash('sha256').update(bytes).digest('hex');
-  const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helper:sha,policy,release:sha,environment:"isolated",
+  const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),sha),policy,release:sha,environment:"isolated",
     limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}]))};
   const window={start:0,end}, {scopeSha256,contextSha256,environment}=describeCutScope(scope,window);
   const dir=join(root,"roam/deploy/cut-inputs");mkdirSync(dir,{recursive:true,mode:0o700});

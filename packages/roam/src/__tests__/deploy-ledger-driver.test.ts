@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { constants, readFileSync } from "node:fs";
 import { chmod, link, mkdir, mkdtemp, open, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
@@ -146,7 +147,7 @@ async function childFixture() {
   const spec:FleetSpec={version:2,run,hub,runtime:"runtime",...workerPins(run,{[hub]:id(33),[box1]:id(33),[box2]:id(33)}),drainBudgetMs:120000,machines:[hub,box1,box2],homes:[],rosterSha256:id(34),scopeSha256:id(35),authoritySha256:id(36),settings:{[hub]:id(37),[box1]:id(38),[box2]:id(39)},readyAt:0,archiveSha256:id(40),releaseSha256:id(41),schema:14,build:fixtureBuild};
   const specBytes=Buffer.from(canonicalJson(spec)), specSha256=sha(specBytes);
   const fleet:FleetRun={directory:f.sites.get(hub)!.root,spec,specSha256,revision:7,deadline:600000,lastAt:fake.clock.now(),targets:[],next:[],outcome:"active",sleepMs:0,unknownMs:0};
-  const cut:Cut={id:"ledger-v15",mode:"trial",attempt:run,approval:id(41),scope:id(35),release:id(42),old:{[hub]:id(43),[box1]:id(44),[box2]:id(45)},helper:id(46),policy:id(47),window:{start:0,end:5000},environment:"isolated"};
+  const cut:Cut={id:"ledger-v15",mode:"trial",attempt:run,approval:id(41),scope:id(35),release:id(42),old:{[hub]:id(43),[box1]:id(44),[box2]:id(45)},helperManifestSha256:'a'.repeat(64),helper:helperPins([hub,box1,box2],id(46)),policy:id(47),window:{start:0,end:5000},environment:"isolated"};
   const parent=id(50), worker=id(51), child:Child={parent,step:"prepare",verb:"db:inventory",target:box1,ordinal:0,inputsSha256:input.ref.artifact.sha256};
   const childId=(p:string,m:MachineId,v:string,s:string,o:number)=>sha(Buffer.from(canonicalJson({parent:p,machine:m,verb:v,inputSha256:s,ordinal:o})));
   const action=childId(parent,box1,child.verb,specSha256,0), nonce="00000000-0000-4000-8000-000000000101", observed="00000000-0000-4000-8000-000000000102";

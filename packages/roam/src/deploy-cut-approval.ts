@@ -1,3 +1,4 @@
+import {type SyncHelpers, validHelpers} from './deploy-sync-helpers';
 import type { Mode, Cut } from './deploy-migration';
 export type { Mode, Cut } from './deploy-migration';
 import { createHash, randomUUID } from "node:crypto";
@@ -17,8 +18,8 @@ export type Window = { start:number; end:number };
 export type Limits = Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>;
 export type RetireScope = {expectSha256:Digest;protectSha256:Digest;counts:{absent:number;stub:number;legacy:number;staleBinding:number;orphanBinding:number}};
 export type RetireScopes = Readonly<Partial<Record<MachineId,RetireScope>>>;
-export type Scope = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated";limits:Limits;retire?:RetireScopes};
-export type ScopeDocument = {cohort:readonly {id:MachineId;core:string}[];limits:Limits;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:Window;retire?:RetireScopes};
+export type Scope = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:SyncHelpers;helperManifestSha256:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated";limits:Limits;retire?:RetireScopes};
+export type ScopeDocument = {cohort:readonly {id:MachineId;core:string}[];limits:Limits;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:SyncHelpers;helperManifestSha256:Digest;policy:Digest;window:Window;retire?:RetireScopes};
 export type Context = {controller:string;router:string;command:Digest;successor:Digest|null};
 export type CutPin = {attempt:string;sha256:Digest;bytes:number};
 export type ApprovalBinding = {approval:Approval;release:Digest;operation:"trial"|"migration"|"compatible";scope:Digest;context:Digest;environment:"live"|"isolated";used:boolean};
@@ -55,8 +56,8 @@ export function validRetireScopes(value:unknown,ids:readonly string[]):value is 
     shape(row.counts,["absent","stub","legacy","staleBinding","orphanBinding"]) && Object.values(row.counts).every(uint));
 }
 function validScope(s:unknown):s is ScopeDocument {
-  if (!(shape(s,["cohort","limits","release","old","helper","policy","window"]) || shape(s,["cohort","limits","release","old","helper","policy","window","retire"])) || !Array.isArray(s.cohort) || !s.cohort.length || s.cohort.length > 256 ||
-      !obj(s.limits) || !obj(s.old) || !digest(s.release) || !digest(s.helper) || !digest(s.policy) || !validWindow(s.window)) return false;
+  if (!(shape(s,["cohort","limits","release","old","helper","helperManifestSha256","policy","window"]) || shape(s,["cohort","limits","release","old","helper","helperManifestSha256","policy","window","retire"])) || !Array.isArray(s.cohort) || !s.cohort.length || s.cohort.length > 256 ||
+      !obj(s.limits) || !obj(s.old) || !digest(s.release) || !digest(s.helperManifestSha256) || !validHelpers(s.helper,Object.keys(s.old)) || !digest(s.policy) || !validWindow(s.window)) return false;
   if (!s.cohort.every(m=>shape(m,["id","core"]) && isMachineId(m.id) && typeof m.core === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(m.core))) return false;
   const ids = s.cohort.map(m=>m.id as string);
   if (new Set(ids).size !== ids.length || !equal(ids,[...ids].sort(order)) || !equal(Object.keys(s.limits).sort(order),ids) || !equal(Object.keys(s.old).sort(order),ids) ||
@@ -74,12 +75,12 @@ export function parseCutContext(value:unknown):Context {
   return value;
 }
 function makeScope(scope:Scope,window:Window):{scope:ScopeDocument;context:Context} {
-  insist((shape(scope,["machines","controller","router","command","helper","successor","policy","release","environment","limits"]) ||
-    shape(scope,["machines","controller","router","command","helper","successor","policy","release","environment","limits","retire"])) && Array.isArray(scope.machines));
+  insist((shape(scope,["machines","controller","router","command","helper","helperManifestSha256","successor","policy","release","environment","limits"]) ||
+    shape(scope,["machines","controller","router","command","helper","helperManifestSha256","successor","policy","release","environment","limits","retire"])) && Array.isArray(scope.machines));
   insist(scope.machines.every(m=>shape(m,["id","core","build"]) && digest(m.build)));
   const machines = [...scope.machines].sort((a,b)=>order(a.id,b.id));
   const value:ScopeDocument = {cohort:machines.map(({id,core})=>({id,core})),limits:structuredClone(scope.limits),release:scope.release,
-    old:Object.fromEntries(machines.map(({id,build})=>[id,build])),helper:scope.helper,policy:scope.policy,window:structuredClone(window),
+    old:Object.fromEntries(machines.map(({id,build})=>[id,build])),helper:structuredClone(scope.helper),helperManifestSha256:scope.helperManifestSha256,policy:scope.policy,window:structuredClone(window),
     ...(Object.hasOwn(scope,"retire") ? {retire:structuredClone(scope.retire)} : {})};
   const context = {controller:scope.controller,router:scope.router,command:scope.command,successor:scope.successor};
   insist(validScope(value) && validContext(context) && (scope.environment === "live" || scope.environment === "isolated"));
@@ -92,9 +93,9 @@ function matchesApproval(a:Approval,s:ScopeDocument,c:Context):boolean {
   return a.peers.every(p=>s.cohort.some(m=>m.id === p.uuid && m.core === p.core));
 }
 function validCut(c:unknown,s:ScopeDocument,a:Approval):c is Cut {
-  return shape(c,["id","mode","attempt","approval","scope","release","old","helper","policy","window","environment"]) &&
+  return shape(c,["id","mode","attempt","approval","scope","release","old","helper","helperManifestSha256","policy","window","environment"]) &&
     c.id === "ledger-v15" && (c.mode === "trial" || c.mode === "apply") && c.attempt === a.attempt && c.approval === hash(a) &&
-    c.scope === hash(s) && c.release === s.release && equal(c.old,s.old) && c.helper === s.helper && c.policy === s.policy &&
+    c.scope === hash(s) && c.release === s.release && equal(c.old,s.old) && equal(c.helper,s.helper) && c.helperManifestSha256===s.helperManifestSha256 && c.policy === s.policy &&
     equal(c.window,s.window) && (c.environment === "live" || c.environment === "isolated");
 }
 function parse(bytes:Buffer,a:Approval,pin:CutPin):Document {
@@ -162,7 +163,7 @@ export async function bindCut(root:string,a:Approval,input:Scope,window:Window,m
     await currentApproval(root,savedA);
     insist(equal(a,savedA) && equal(input,savedInput) && equal(window,savedWindow) && authorized());
     const cut:Cut={id:"ledger-v15",mode,attempt:savedA.attempt,approval:hash(savedA),scope:hash(scope),release:scope.release,old:scope.old,
-      helper:scope.helper,policy:scope.policy,window:scope.window,environment:savedInput.environment};
+      helper:structuredClone(scope.helper),helperManifestSha256:scope.helperManifestSha256,policy:scope.policy,window:scope.window,environment:savedInput.environment};
     const document:Document={version:1,approval:savedA,scope,context,cut},bytes=Buffer.from(canonicalJson(document));
     insist(bytes.length <= maximum);privateDirectory(join(base,"cuts"));privateDirectory(join(base,"cut-claims"));
     const file=join(base,"cuts",`${savedA.attempt}.json`);
@@ -235,7 +236,7 @@ export async function checkCutForLaunch(root:string,a:Approval,pin:CutPin,ports:
       validScope(trial.scope) && validContext(trial.context) && trial.cut && trial.cut.mode === "trial" && isMachineId(trial.cut.attempt) &&
       trial.cut.attempt !== cut.attempt && digest(trial.cut.approval) && trial.cut.approval !== cut.approval && trial.archive === approval.archiveSha256 &&
       trial.cut.id === "ledger-v15" && trial.cut.scope === hash(trial.scope) && trial.cut.release === trial.scope.release &&
-      equal(trial.cut.old,trial.scope.old) && trial.cut.helper === trial.scope.helper && trial.cut.policy === trial.scope.policy &&
+      equal(trial.cut.old,trial.scope.old) && equal(trial.cut.helper,trial.scope.helper) && trial.cut.helperManifestSha256===trial.scope.helperManifestSha256 && trial.cut.policy === trial.scope.policy &&
       equal(trial.cut.window,trial.scope.window) && trial.cut.environment === cut.environment && trial.cut.window.end <= cut.window.start &&
       equal(withoutWindow(trial.scope),withoutWindow(document.scope)) && equal(trial.context,document.context));
   }

@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ const peers = cohort.slice(1).map(uuid => ({ uuid, core: `core-${uuid}` }));
 const digest = "a".repeat(64);
 const runId = "00000000-0000-4000-8000-000000000003";
 const cut: Cut = { id: "ledger-v15", mode: "trial", attempt: runId, scope: digest, approval: digest,
-  release: digest, helper: digest, policy: digest, old: Object.fromEntries(cohort.map(id => [id, digest])), environment: "isolated", window: { start: 1, end: 2000 } };
+  release: digest, helperManifestSha256:'a'.repeat(64),helper:helperPins(cohort,digest), policy: digest, old: Object.fromEntries(cohort.map(id => [id, digest])), environment: "isolated", window: { start: 1, end: 2000 } };
 const verbs = ["db:inventory", "db:settle", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
 const effectsInOrder = ["db:inventory", "db:settle", "db:backup-a", "db:sync", "db:streams", "db:streams", "db:inventory", "db:backup-b", "db:collect", "db:plan"];
 const inputs = <T>(_site: unknown, _request: unknown, parse: (v: unknown) => T) => parse({});

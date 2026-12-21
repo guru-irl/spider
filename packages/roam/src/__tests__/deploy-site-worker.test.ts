@@ -1,3 +1,4 @@
+import {syncHelperPath,type SyncHelpers} from '../deploy-sync-helpers';
 import {observeApprovedRoots} from "../deploy-site-producers";
 import {sitePreparation} from '../deploy-site-preparation';
 import {retiredInventoryFromProof} from '../deploy-ledger-sources';
@@ -14,7 +15,7 @@ import {trialJournal} from './deploy-ledger-journal-fixture';
 import {actionId,artifactPath,canonicalJson,type Site,type Request} from '../deploy-wire';
 import {replayMigration,type MigrationSpec,type MigrationPorts,type Pin} from '../fleet-migration';
 import {workerPins} from '../fleet-record';
-import {captureLegacyShim,saveLegacyFence,installLegacyFence} from '../deploy-legacy-shim';
+import {inertNotice,captureLegacyShim,saveLegacyFence,installLegacyFence} from '../deploy-legacy-shim';
 import {setAdmission,readAdmission} from '../deploy-admission';
 import {savePause} from '../maintenance-cli';
 import {physicalTrialGrant,type SiteBindings} from '../deploy-site-handlers';
@@ -55,7 +56,13 @@ vi.mock('../store-holders',async original=>{
 });
 vi.mock('../deploy-ledger-sources',async original=>({...await original<typeof import('../deploy-ledger-sources')>(),discoverEnrolledSources:async()=>{throw Error('inventory-before-stop');}}));
 vi.mock('../deploy-ledger-writers',async original=>({...await original<typeof import('../deploy-ledger-writers')>(),formerWritersIndependent:async (site:Site)=>({machine:site.machine,stores:[],state:[],transcripts:[]}),observeLedgerWriters:async()=>fake.scan}));
-vi.mock('../deploy-ledger-restarters',async original=>({...await original<typeof import('../deploy-ledger-restarters')>(),checkLedgerInhibition:async()=>fake.missingRestarters?undefined:{strictness:'migration',ok:!fake.blocked}}));
+vi.mock('../deploy-ledger-restarters',async original=>({...await original<typeof import('../deploy-ledger-restarters')>(),async checkLedgerInhibition(...args:Parameters<typeof import('../deploy-ledger-restarters').checkLedgerInhibition>){
+  const [site,prior,,,at]=args;
+  if(fake.missingRestarters)return undefined;
+  if(!fake.blocked)writeFileSync(artifactPath(site,at.run,at.action,at.slot,'inhibited.json'),
+    canonicalJson({version:1,run:at.run,generation:2,prior:prior.artifact.sha256}),{mode:0o600,flag:'wx'});
+  return {strictness:'migration',ok:!fake.blocked};
+}}));
 vi.mock('../maintenance-jobs',async original=>({...await original<typeof import('../maintenance-jobs')>(),createDeployManagerPorts:()=>({platform:'linux',uid:process.getuid!()}),createManagerJobs:()=>({observeJobs:async()=>fake.jobs})}));
 vi.mock('../deploy-ledger-managers',async original=>({...await original<typeof import('../deploy-ledger-managers')>(),observeRestarters:async()=>({inventory:{entries:[],unknown:[],boot:fake.boot,core:{id:'core',socket:'/socket'}}})}));
 vi.mock('../fleet-observe',async original=>{
@@ -87,11 +94,19 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const entries=['dist/roam/legacy-binding.mjs','scripts/release/legacy-wrapper.mjs'].map(path=>{
     write(join(stageDir,path),Buffer.from(path));return {path,size:path.length,sha256:sha(path),exec:false};
   });
+  const local={platform:process.platform as 'linux'|'darwin',arch:process.arch as 'x64'|'arm64',nodePath:realpathSync(process.execPath),sha256:sha('helper')};
+  const helpers:SyncHelpers=map(()=>local),helperFile=syncHelperPath(local);
+  write(join(stageDir,`${helperFile}.closure/core.mjs`),Buffer.from('core'));
+  entries.push({path:`${helperFile}.closure/core.mjs`,size:4,sha256:sha('core'),exec:false});
+  const index=Buffer.from(canonicalJson({v:1,source:{revision:'1'.repeat(40),treeSha256:d},helpers:[{...local,file:helperFile,nodeSha256:d,size:6}]}));
+  write(join(stageDir,'v14-helpers.json'),index);
+  entries.push({path:'v14-helpers.json',size:index.length,sha256:sha(index),exec:false});
+  entries.push({path:helperFile,size:6,sha256:local.sha256,exec:false});entries.sort((a,b)=>a.path<b.path?-1:1);
   const manifest=canonicalJson({version:1,schema:15,archiveSha256:d,releaseSha256:d,readyAt:1000,pi:'1.2.3',lockSha256:d,entries,build:fixtureBuild.join('\n')});
   const approval={version:1,attempt:run,archiveSha256:d,manifestSha256:sha(manifest),platformsSha256:d,hub,controller:id(99),peers:all.slice(1).map(uuid=>({uuid,core:'core'}))};
   const workers=map(m=>sha(m)),settings=map(()=>hash({})),window={start:1000,end:Number.MAX_SAFE_INTEGER};
-  const scope={cohort:all.map(id=>({id,core:'core'})),limits:map(()=>({partBytes:1024,planBytes:1024})),old:workers,release:d,policy:d,helper:sha('helper'),window};
-  const cut={id:'ledger-v15' as const,mode:'trial' as const,attempt:run,approval:hash(approval),scope:hash(scope),release:d,old:workers,policy:d,helper:scope.helper,window,environment:'isolated' as const};
+  const scope={cohort:all.map(id=>({id,core:'core'})),limits:map(()=>({partBytes:1024,planBytes:1024})),old:workers,release:d,policy:d,helper:helpers,helperManifestSha256:sha(index),window};
+  const cut={id:'ledger-v15' as const,mode:'trial' as const,attempt:run,approval:hash(approval),scope:hash(scope),release:d,old:workers,policy:d,helper:scope.helper,helperManifestSha256:scope.helperManifestSha256,window,environment:'isolated' as const};
   const unchanged=phase==='busy'||phase==='unpublished';
   const sessions=unchanged?[{home:{machine,sessionId:id(45),owner:{pid:42,birth:'prior'},epoch:1,role:'ordinary' as const,build:'old'},
     kind:'managed' as const,launcher:'herdr-pane' as const,uid:1,createdAt:1,boot,core:'core',terminal:'t2',cwd:root,file:join(root,'session.jsonl'),provider:'test',model:'test',thinking:'low' as const}]:[];
@@ -117,7 +132,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const external=save('external.json',{inventory:{entries:[],boot,core:{id:'core',socket:'/socket'}}});
   const roster=save('roster.json',{sessions:[],strictness:'migration',jobs:[],writers:writers.artifact,external:external.artifact,busy:[],turns:[]});
   const original=captureLegacyShim(loader),{bytes:_,...shim}=original;
-  const proof=save('legacy-capability.json',{version:1,run,machine,cut:hash(cut),inventory:null,shim,wrapper:entries[1].sha256,readiness:d,stage:external.artifact,
+  const proof=save('legacy-capability.json',{version:1,run,machine,cut:hash(cut),inventory:null,shim,wrapper:entries.find(e=>e.path==='scripts/release/legacy-wrapper.mjs')!.sha256,readiness:d,stage:external.artifact,
     release:{schema:15,archiveSha256:d,releaseSha256:d,readyAt:1000,pi:'1.2.3',lockSha256:d,build:fixtureBuild.join('\n')}});
   const inputs={roster,writers,external,proof,stage:save('proof.json',{}),pauseAction:from.action};
   const intent=log.journal[pause.revision-1].event;if(intent.kind!=='intent')throw Error('pause');intent.inputsSha256=hash(inputs);
@@ -135,13 +150,15 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const first={owners:[],at:fence.startedAt,coverage:d,brokers:[],children:[]};
   const authority={rosterSha256:sessionDigest(sessions),formerWritersSha256:hash({machine,stores:[],state:[],transcripts:[]}),snapshot:spec.snapshots![machine]};
   const binding=hash({run,machine,spec:hash(spec),worker:workers[machine],inputs,authority,route,shimAction:legacyAction,children:[]});
-  const permit={machine,ref:put(from.action,'ledger-permit.json',{kind:'permit',strictness:'migration',fence,first,second:{...first,at:first.at+2000},journal,shim:{from:origin,artifact:saved},binding})};
+  const pauseLoaderExclusion={admissionGeneration:fence.generation,inertSha256:sha(inertNotice(run)),
+    restartersSha256:hash({version:1,run,generation:2,prior:external.artifact.sha256})};
+  const permit={machine,ref:put(from.action,'ledger-permit.json',{kind:'permit',pauseLoaderExclusion,strictness:'migration',fence,first,second:{...first,at:first.at+2000},journal,shim:{from:origin,artifact:saved},binding})};
   for(const row of log.journal){const e=row.event;if((e.kind==='permit'||e.kind==='proof' && e.role==='permit') && e.pin.machine===machine)e.pin=permit;}
-  const helper=join(root,'helper');write(helper,Buffer.from('helper'));
+  const helper=join(stageDir,helperFile);write(helper,Buffer.from('helper'));
   const delivery={machine,ref:save('delivery.json',{})};
   const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:'linux'},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},
     installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
-  Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3'},shim:{...shim,mode:'active'}});
+  Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',nodeSha256:d},shim:{...shim,mode:'active'}});
   fake.snapshot={...structuredClone(documents),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
   if(unchanged){
     const result=log.journal[pause.revision];
@@ -526,4 +543,10 @@ it('runs the authenticated resume actor once and refuses a second use of its gra
   await expect(attest(root)).rejects.toThrow('trial-attestation-origin');
   expect(await attest(origin)).toMatchObject({kind:'proof',role:'restored',pin:{machine,ref:{artifact:{name:'restored.json'}}}});
   fake.scan.unknown=1;await expect(attest(origin)).rejects.toThrow('trial-writer-unknown');
+});
+
+it('rejects a foreign staged sync companion before granting site work',async()=>{
+  const {site,bindings,head}=await fixture('paused');
+  writeFileSync(bindings.probe.syncHelper,'foreign helper');
+  await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('trial-sync-helper');
 });

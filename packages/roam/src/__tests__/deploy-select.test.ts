@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -60,7 +61,7 @@ test("selected stale binding passes approval, retireStep and replay on the same 
   const machines=[machine,...Array.from({length:7},(_,i)=>`00000000-0000-4000-8000-${String(i+1).padStart(12,"0")}`)],
     digest="a".repeat(64),workers=Object.fromEntries(machines.map(id=>[id,digest])), window={start:1,end:Number.MAX_SAFE_INTEGER};
   const scope:Scope={machines:machines.map((id,i)=>({id,core:`core-${i}`,build:digest})),controller:machine,router:machine,command:digest,successor:null,
-    helper:digest,policy:digest,release:digest,environment:"isolated",limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1234,planBytes:5678}])),
+    helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,digest),policy:digest,release:digest,environment:"isolated",limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1234,planBytes:5678}])),
     retire:{[machine]:{expectSha256:selected.expectSha256!,protectSha256:selected.protectSha256,counts:selected.counts}}};
   const described=describeCutScope(scope,window),scopeFile=join(f.root,"scope.json");writeFileSync(scopeFile,canonicalJson(scope),{mode:0o600});
   saveCutInput(f.root,scopeFile,{scopeSha256:described.scopeSha256,contextSha256:described.contextSha256,environment:"isolated",window,mode:"trial"});
@@ -70,7 +71,7 @@ test("selected stale binding passes approval, retireStep and replay on the same 
   if(admission.state!=="valid") throw Error("fixture-admission");
   const spec:MigrationSpec={...base,version:3,retirement:1,generations:Object.fromEntries(machines.map(id=>[id,admission.generation])),
     cutPin:{attempt:run,sha256:digest,bytes:42},cut:{id:"ledger-v15",mode:"trial",attempt:run,approval:digest,scope:described.scopeSha256,
-      release:digest,old:workers,helper:digest,policy:digest,window,environment:"isolated"}};
+      release:digest,old:workers,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,digest),policy:digest,window,environment:"isolated"}};
   const site:Site={root:f.root,agentDir:f.root,machine,role:"hub",runDir:join(f.root,"roam/deploy/runs")};
   const put=(action:string,slot:string,name:string,data:Buffer)=>{
     const path=artifactPath(site,run,action,slot,name);mkdirSync(join(path,".."),{recursive:true,mode:0o700});writeFileSync(path,data,{mode:0o600});
@@ -124,7 +125,7 @@ test("holds when a selected binding becomes live after approval",async()=>{
   const machines=[machine,...Array.from({length:7},(_,i)=>`00000000-0000-4000-8000-${String(i+1).padStart(12,"0")}`)], digest="a".repeat(64),
     window={start:1,end:Number.MAX_SAFE_INTEGER};
   const scope:Scope={machines:machines.map((id,i)=>({id,core:`core-${i}`,build:digest})),controller:machine,router:machine,command:digest,successor:null,
-    helper:digest,policy:digest,release:digest,environment:"isolated",limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1234,planBytes:5678}])),
+    helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,digest),policy:digest,release:digest,environment:"isolated",limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1234,planBytes:5678}])),
     retire:{[machine]:{expectSha256:result.expectSha256!,protectSha256:result.protectSha256,counts:result.counts}}};
   const described=describeCutScope(scope,window),file=join(f.root,"scope.json");writeFileSync(file,canonicalJson(scope),{mode:0o600});
   saveCutInput(f.root,file,{scopeSha256:described.scopeSha256,contextSha256:described.contextSha256,environment:"isolated",window,mode:"trial"});

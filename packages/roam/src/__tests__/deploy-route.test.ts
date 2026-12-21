@@ -634,11 +634,15 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const hub={root,agentDir:join(root,"agent"),machine:other,role:"hub",runDir:join(root,"roam/deploy/runs")};
   const approval={attempt:run,hub:other,controller:other,archiveSha256:sha,platformsSha256:sha};
   const managerRoute={coreId:"box-core",socket:"/fixture/core.sock"},label="spider-roam-supervisor-v0.service";
-  const section={restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:[],formerWriters:[],state:[]},
+  const section={platform:'linux' as const,arch:'x64' as const,nodePath:stage.node.path,restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:[],formerWriters:[],state:[]},
     managers:[{kind:"systemd",id:label,owner:501,route:managerRoute}],shim:{path:"/loader",sha256:sha}};
-  const hubSection={...section,managers:[{kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"hub-core",socket:"/fixture/hub.sock"}}]};
+  const hubSection={...section,platform:'darwin',arch:'arm64',managers:[{kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"hub-core",socket:"/fixture/hub.sock"}}]};
   const policy=canonicalJson({v:2,machines:{[target]:section,[other]:hubSection}});
-  const cut={mode:"trial",policy:hash(policy),old:{[target]:sha,[other]:sha},attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const helper={
+    [target]:{sha256:sha,nodePath:section.nodePath,platform:section.platform,arch:section.arch},
+    [other]:{sha256:hash('hub-helper'),nodePath:hubSection.nodePath,platform:hubSection.platform,arch:hubSection.arch},
+  };
+  const cut={mode:"trial",helper,helperManifestSha256:sha,policy:hash(policy),old:{[target]:sha,[other]:sha},attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
   const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"},{id:other,core:"hub-core"}]},context:{router:run}};
   const doc=canonicalJson({approval,cut});
   await writeFile(join(dir,"cut.json"),doc,{mode:0o600});
@@ -661,7 +665,7 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const member={ctx:{site:f.site,stage,verify:stages.verifyStage},core:"box-core",route:f.route,peer:f.peer};
   const sites=new Map<string,unknown>([[target,member],[other,{core:"hub-core",ctx:{site:hub}}]]);
   vi.spyOn(compose,"openDeployment").mockResolvedValue({approval,pins,retained,sites,
-    platforms:new Map([[target,"linux-x64"]]),release:{archiveSha256:sha,pi:f.peer.pi}} as unknown as compose.OwnerDeployment);
+    platforms:new Map([[target,"linux-x64-127"]]),release:{archiveSha256:sha,pi:f.peer.pi}} as unknown as compose.OwnerDeployment);
   member.core="different";
   await expect(snapshotSite(root,run,target,"start")).rejects.toThrow();expect(f.launches).toBe(0);
   member.core="box-core";

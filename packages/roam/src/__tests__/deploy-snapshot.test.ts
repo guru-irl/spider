@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import * as draftObservation from '../deploy-policy-observe';
 import {idleRestarters} from './deploy-restarter-fixture';
 import { inertNotice } from "../deploy-legacy-shim";
@@ -71,12 +72,12 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
   const stage:Stage={archiveSha256:sha,workerSha256:worker,node:{path:process.execPath,sha256:sha},
     manifest:{artifact:{name:"tree.json",bytes:100,sha256:worker},from:pins.bootstrap[hub]}};
   const approval={attempt:run,hub,controller:hub,archiveSha256:sha,platformsSha256:sha};
-  const reserves={v:2,machines:{[hub]:{restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:["/fixture/sessions"],
+  const reserves={v:2,machines:{[hub]:{platform:'darwin' as const,arch:'arm64' as const,nodePath:process.execPath,restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:["/fixture/sessions"],
     formerWriters:[{path:"/fixture/repo/store.db",scope:"repo"}],state:["/fixture/state"]},
     managers:[{kind:"launchd",id:"fixture.service",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}},
       {kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}}],
     shim:{path:"/loader",sha256:sha}}}};
-  const cut={attempt:run,mode:'trial',policy:digest(reserves),approval:digest(approval),old:{[hub]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const cut={attempt:run,mode:'trial',helperManifestSha256:sha,helper:{[hub]:{sha256:sha,platform:'darwin',arch:'arm64',nodePath:stage.node.path}},policy:digest(reserves),approval:digest(approval),old:{[hub]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
   const retained={cut,context:{router:run},archive:sha,scope:{cohort:[{id:hub,core:"local"}]}};
   const doc={approval,cut};
   const save=(name:string,value:unknown)=>writeFileSync(join(dir,name),canonicalJson(value),{mode:0o600});
@@ -86,7 +87,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
   const used=join(root,"roam/deploy/approval-attempts");mkdirSync(used,{mode:0o700});
   writeFileSync(join(used,`${run}.json`),canonicalJson({version:1,attempt:run,archiveSha256:sha}),{mode:0o600});
   const member={ctx:{site,stage},route:null,core:"local",peer:null};
-  const owner={approval,retained,pins,release:{archiveSha256:sha,pi:'1.0.0'},platforms:new Map([[hub,'platform']]),sites:new Map([[hub,member]])} as unknown as compose.OwnerDeployment;
+  const owner={approval,retained,pins,release:{archiveSha256:sha,pi:'1.0.0'},platforms:new Map([[hub,'darwin-arm64-127']]),sites:new Map([[hub,member]])} as unknown as compose.OwnerDeployment;
   vi.spyOn(compose,'openDeployment').mockResolvedValue(owner);
   const extract=vi.spyOn(stageModule,'extractStage').mockResolvedValue({packageDir:join(root,'roam/deploy/staged',sha,'package'),
     manifest:stage.manifest.artifact,nodeArtifact:{name:'node.json',bytes:50,sha256:sha},worker:stage,transferMs:0,preparationMs:5});
@@ -441,7 +442,7 @@ test("v3 creation requires every approved site, while the existing header stays 
   const rows=Object.fromEntries(machines.map(m=>[m,sha]));
   const spec:MigrationSpec={version:3,run,hub,archiveSha256:sha,releaseSha256:sha,build:fixtureBuild,readyAt:1,schema:15,runtime:"node",
     machines,homes:[],settings:rows,...workerPins(run,rows),drainBudgetMs:120000,scopeSha256:sha,authoritySha256:sha,rosterSha256:sha,
-    cut:{id:"ledger-v15",mode:"trial",attempt:run,approval:sha,scope:sha,release:sha,old:rows,helper:sha,policy:sha,
+    cut:{id:"ledger-v15",mode:"trial",attempt:run,approval:sha,scope:sha,release:sha,old:rows,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(rows),sha),policy:sha,
       window:{start:1,end:Number.MAX_SAFE_INTEGER},environment:"isolated"},cutPin:{attempt:run,sha256:sha,bytes:90},generations:Object.fromEntries(machines.map(m=>[m,2]))};
   const refs=Object.fromEntries(machines.map(m=>[m,{...ref,from:{...ref.from,slot:`observe-${m.replaceAll("-","")}`}}]));
   const parse=(bytes:Buffer)=>{

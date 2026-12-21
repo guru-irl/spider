@@ -22,6 +22,8 @@ function stageAuthority(root:string,owner:OwnerDeployment,target:Machine) {
     retained.cut.approval===hash(encode(approval)) && retained.archive===approval.archiveSha256 && release.archiveSha256===approval.archiveSha256 &&
     retained.scope.cohort.some(row=>row.id===target && row.core===member.core));
   const {ctx:{stage,site},route,peer}=member,from=stage.manifest.from;
+  const helper=retained.cut.helper[target];
+  requireStage(helper && helper.nodePath===stage.node.path && platform.startsWith(`${helper.platform}-${helper.arch}-`),'sync-helper');
   requireStage(site.machine===target && stage.archiveSha256===approval.archiveSha256 && stage.workerSha256===pins.workers[target] &&
     from.run===run && from.slot==='in' && encode(from).equals(encode(pins.bootstrap[target])) &&
     (target===hub.machine ? !route && !peer && site.role==='hub' : route && site.role==='box' && peer?.machineId===target && peer.globalRoot===site.root && peer.node===stage.node.path));

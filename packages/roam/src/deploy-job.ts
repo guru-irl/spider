@@ -221,7 +221,7 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
   let receipt:WireReceipt,collecting='';
   try {
     const policyBytes=Buffer.from(q.policy,'utf8'),policy=parseDeployPolicy(policyBytes),section=policy.machines[q.target];
-    if (!section) throw Error('snapshot-policy');
+    if (!section || section.nodePath!==q.stage.node.path) throw Error('snapshot-policy');
     collecting='snapshot-capture';
     const captured=await captureSnapshot(site,q,boot);
     collecting='snapshot-roots';

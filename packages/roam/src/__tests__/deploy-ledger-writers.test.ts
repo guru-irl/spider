@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { withStartedWorker } from '../deploy-started-worker';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -123,12 +124,12 @@ function retirementGrant(f:ReturnType<typeof fixture>) {
   const workers=Object.fromEntries(machines.map(id=>[id,sha(id)])), d=sha('release');
   const expected=bytes([{kind:'absent-registration'}]), protect=Buffer.alloc(0);
   const scope={cohort:machines.map((id,i)=>({id,core:`core-${i}`})),limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1,planBytes:1}])),
-    release:d,old:workers,helper:d,policy:d,window:{start:1000,end:Number.MAX_SAFE_INTEGER},retire:{[target]:{expectSha256:hash(expected),protectSha256:hash(protect),
+    release:d,old:workers,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(workers),d),policy:d,window:{start:1000,end:Number.MAX_SAFE_INTEGER},retire:{[target]:{expectSha256:hash(expected),protectSha256:hash(protect),
       counts:{absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0}}}};
   const base:FleetSpec={version:2,run,hub,machines,readyAt:1000,archiveSha256:d,releaseSha256:d,schema:15,runtime:'node',...workerPins(run,workers),
     build:fixtureBuild,homes:[],rosterSha256:d,scopeSha256:d,authoritySha256:d,settings:workers,drainBudgetMs:120000};
   const spec:MigrationSpec={...base,version:3,generations:Object.fromEntries(machines.map(id=>[id,1])),cutPin:{attempt,sha256:d,bytes:42},
-    cut:{id:'ledger-v15',mode:'trial',attempt,approval:d,scope:sha(scope),release:d,old:workers,helper:d,policy:d,window:scope.window,environment:'isolated'}};
+    cut:{id:'ledger-v15',mode:'trial',attempt,approval:d,scope:sha(scope),release:d,old:workers,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(workers),d),policy:d,window:scope.window,environment:'isolated'}};
   const files=new Map<string,Buffer>();
   const ref=(name:string,content:Buffer,slot:string,action:string)=>({artifact:{name,sha256:hash(content),bytes:content.length},from:{run,action,slot}});
   const er=ref('expect.json',expected,'in',sha('expect')),pr=ref('protect.txt',protect,'in',sha('protect'));

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {lstatSync} from 'node:fs';
+import {lstatSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {observeCoreIdentity} from '@spider/herdr/client/hc';
 import {selectedSocket} from '@spider/herdr/client/parse';
@@ -114,6 +114,7 @@ export async function observeDraft(root:string,machine:string):Promise<DeployMac
   for(const path of transcripts)if(![...approved].some(root=>path===root || path.startsWith(`${root}/`)))approved.add(path);
   observeApprovedRoots([...new Set([...approved,...transcripts])]);
   const {path,sha256}=captureLegacyShim(join(site.agentDir,'extensions/spider.ts'));
-  return {managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
+  const arch=process.arch;check(arch==='x64' || arch==='arm64');
+  return {platform,arch,nodePath:realpathSync(process.execPath),managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
     roots:{approved:[...approved].sort(),transcripts:[...transcripts].sort(),formerWriters:[],state:[]}};
 }

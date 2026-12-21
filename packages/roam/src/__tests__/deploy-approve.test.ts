@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import Database from "better-sqlite3";
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
@@ -39,7 +40,7 @@ test("retains a scope with stale-binding counts for explicit approval", ({onTest
   const root=mkdtempSync(join(tmpdir(),"deploy-cut-input-"));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const machines=Array.from({length:8},(_,n)=>({id:`00000000-0000-4000-8000-${String(n+1).padStart(12,"0")}`,core:`core-${n}`,build:"a".repeat(64)}));
-  const input:Scope={machines,controller:session,router:session,command:"c".repeat(64),successor:null,helper:"d".repeat(64),policy:"e".repeat(64),release:"f".repeat(64),environment:"isolated",
+  const input:Scope={machines,controller:session,router:session,command:"c".repeat(64),successor:null,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),"d".repeat(64)),policy:"e".repeat(64),release:"f".repeat(64),environment:"isolated",
     limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}])),
     retire:{[session]:{expectSha256:"a".repeat(64),protectSha256:"b".repeat(64),counts:{absent:1,stub:0,legacy:0,staleBinding:2,orphanBinding:0}}}};
   const described=describeCutScope(input,migration.window), file=join(root,"scope.json");
@@ -280,7 +281,7 @@ test("a matching v3 trial-complete permits a fresh apply approval", async ({onTe
     authoritySha256:"a".repeat(64),settings:pins,drainBudgetMs:120000};
   const spec:MigrationSpec={...base,version:3,generations:Object.fromEntries(machines.map(m=>[m,1])),cutPin:{attempt:id,sha256:"b".repeat(64),bytes:42},
     cut:{id:"ledger-v15",mode:"trial",attempt:id,approval:"a".repeat(64),scope:"b".repeat(64),release:release.releaseSha256,old:pins,
-      helper:"c".repeat(64),policy:"d".repeat(64),window:migration.window,environment:"isolated"}};
+      helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,"c".repeat(64)),policy:"d".repeat(64),window:migration.window,environment:"isolated"}};
   const route={socket:join(root,"core.sock"),coreId:"core"}, start={release,approval:first};
   const inputSha256=createHash("sha256").update(canonicalJson({input:start,route})).digest("hex");
   writeFileSync(join(root,"roam/deploy/active.json"),canonicalJson({version:1,run:id,inputSha256,input:start,route,phase:"reserved",startedAt:1}),{mode:0o600});

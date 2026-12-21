@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ const id = (n:number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12,"
 const machines = Array.from({length:8},(_,i) => id(i+1));
 const runId = id(100);
 const worker = hash(999);
-const cut:TrialState["cut"] = {id:"ledger-v15",mode:"trial",attempt:id(101),approval:hash(1),scope:hash(2),release:hash(3),old:Object.fromEntries(machines.map((m,i) => [m,hash(i+10)])),helper:hash(4),policy:hash(5),window:{start:0,end:50000},environment:"isolated"};
+const cut:TrialState["cut"] = {id:"ledger-v15",mode:"trial",attempt:id(101),approval:hash(1),scope:hash(2),release:hash(3),old:Object.fromEntries(machines.map((m,i) => [m,hash(i+10)])),helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,hash(4)),policy:hash(5),window:{start:0,end:50000},environment:"isolated"};
 const state = ():TrialState => ({cut,firstApply:null,permits:[],plan:null,restored:[]});
 
 function baseRun():TrialRun {

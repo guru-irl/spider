@@ -1,3 +1,5 @@
+import {selectSyncHelpers,verifySyncHelpers} from './deploy-sync-helpers';
+import {parseDeployPolicy} from './deploy-ledger-policy';
 import { bindCut, checkCutForLaunch, describeCutScope, readCut, readRetainedCut, retainCut,
   type CutPin, type RetireScope, type Scope, type RetainedCut } from "./deploy-cut-approval";
 
@@ -431,7 +433,23 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
     hub:scope.hub,peers:scope.peers,cohort:scope.cohort,enrollment:scope.enrollment,controller,operation,migration:options.migration,decision},randomUUID,
     {readFleetRecordAny:ports.readFleetRecordAny});
 }
-export async function cacheDeployInputs(tgz:string,root:string,approval:Approval,reader:typeof readPlatforms = readPlatforms):Promise<string> {
+export async function cacheDeployInputs(tgz:string,root:string,approval:Approval,reader:typeof readPlatforms = readPlatforms,operation:DeployOperation='compatible'):Promise<string> {
+  if(operation!=='compatible'){
+    const {cut}=retainedRunCut(root,approval);
+    const members=[approval.hub,...approval.peers.map(p=>p.uuid)];
+    const policyBytes=privateBytes(join(root,'roam/deploy/cut-inputs',`${cut.policy}.json`),65536);
+    if(createHash('sha256').update(policyBytes).digest('hex')!==cut.policy)throw Error('sync-helper-policy');
+    const policy=parseDeployPolicy(policyBytes);
+    verifySyncHelpers(cut.helper,members,readBounded(`${tgz}.deploy.json`,4*1048576),approval.manifestSha256,
+      cut.helperManifestSha256,path=>{
+        const archive=readBounded(tgz,256*1024*1024);
+        if(createHash('sha256').update(archive).digest('hex')!==approval.archiveSha256)throw Error('sync-helper');
+        const bytes=inspectArchive(archive).files.get(path);if(!bytes)throw Error('sync-helper');
+        const selected=selectSyncHelpers(bytes,policy.machines,members);
+        if(selected.helperManifestSha256!==cut.helperManifestSha256 || canonicalJson(selected.helper)!==canonicalJson(cut.helper))throw Error('sync-helper-policy');
+        return bytes;
+      });
+  }
   const sha = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
   const candidate = await readReleaseCandidate(tgz,root,reader), index = await reader(tgz);
   if (candidate.release.archiveSha256 !== approval.archiveSha256 || candidate.manifestSha256 !== approval.manifestSha256 ||

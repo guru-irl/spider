@@ -1,3 +1,4 @@
+import {validHelpers} from './deploy-sync-helpers';
 import type { MachineId } from "@spider/db-core/roam/types";
 import { createHash, randomUUID } from "node:crypto";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
@@ -321,7 +322,7 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
   const { cut, migration, journal } = ports;
   if (run.spec.version === 3) authorized(run.spec.retirement === 1 && journal.retirement);
   authorized(cut.id === "ledger-v15" && cut.id === migration.id && (cut.mode === "trial" || cut.mode === "apply"));
-  verified([cut.approval, cut.scope, cut.release, cut.helper, cut.policy].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
+  verified(validHelpers(cut.helper,run.spec.machines) && [cut.approval, cut.scope, cut.release, cut.policy, cut.helperManifestSha256].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
     cut.release === run.spec.releaseSha256 && (cut.environment === "isolated" || cut.environment === "live") &&
     !!cut.window && Number.isSafeInteger(cut.window.start) && Number.isSafeInteger(cut.window.end) && cut.window.start >= 0 && cut.window.start < cut.window.end);
   const state = journal.progress(run), machines = new Set(run.spec.machines);

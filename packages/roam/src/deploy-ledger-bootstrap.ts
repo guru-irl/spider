@@ -1,3 +1,4 @@
+import {validHelpers} from './deploy-sync-helpers';
 import { installGuardedWrapper, type WrapperGrant } from './deploy-site-wrapper';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from "node:fs";
@@ -113,7 +114,7 @@ function parseCapability(bytes:Buffer):Capability {
 }
 async function qualify(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Capability> {
   hold(at.slot === "act" && p.probe && p.cut.id === "ledger-v15" && (p.cut.mode === "trial" || p.cut.mode === "apply") &&
-    digest(p.cut.scope) && digest(p.cut.policy) && digest(p.cut.helper) && digest(p.cut.release) && digest(p.cut.old[site.machine]) &&
+    digest(p.cut.scope) && digest(p.cut.policy) && digest(p.cut.helperManifestSha256) && validHelpers(p.cut.helper,Object.keys(p.cut.old)) && digest(p.cut.release) && digest(p.cut.old[site.machine]) &&
     release.schema === 15 && release.releaseSha256 === p.cut.release);
   const [active,blocked,proof] = await Promise.all([p.active(site),p.blocked(site),p.probe(site,release,at)]);
   let inventory:string|null=null;
@@ -126,7 +127,7 @@ async function qualify(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Ca
   }
   hold(blocked.ok === true &&
     proof.scope === p.cut.scope && proof.policy === p.cut.policy && proof.oldSchema === 14 && proof.newSchema === 15 &&
-    proof.build.machine === site.machine && proof.build.approved.tree === p.cut.old[site.machine] && proof.build.approved.helper === p.cut.helper &&
+    proof.build.machine === site.machine && proof.build.approved.tree === p.cut.old[site.machine] && proof.build.approved.helper === p.cut.helper[site.machine]?.sha256 &&
     active.tree === proof.build.installed.tree && active.revision === proof.build.installed.revision && active.build === proof.build.installed.marker &&
     active.loaders.length === proof.loaders.active.length && active.loaders.every((path,index) => path === proof.loaders.active[index]));
   assertLegacyBuildEvidence(proof.build);

@@ -32,7 +32,7 @@ it('round-trips the reviewed single-machine draft and cannot replace an output',
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'draft-'))),file=join(dir,'draft.json');
   onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
   const restarters=idleRestarters();restarters.channels.timer.push(timer);
-  const section={reserveBytes:1024,roots:{approved:[dir],transcripts:[],formerWriters:[],state:[]},restarters,
+  const section={platform:'linux' as const,arch:'x64' as const,nodePath:'/node',reserveBytes:1024,roots:{approved:[dir],transcripts:[],formerWriters:[],state:[]},restarters,
     managers:[{id:'daily.timer',owner:501,kind:'systemd' as const,route:{coreId:'test',socket:join(dir,'socket')}}]};
   const observe=vi.spyOn(native,'observeDraft').mockResolvedValue(section);
   onTestFinished(()=>observe.mockRestore());

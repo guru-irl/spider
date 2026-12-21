@@ -1,3 +1,5 @@
+import {realpathSync} from 'node:fs';
+import {verifiedHelperEntries} from './deploy-sync-helpers';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
@@ -30,10 +32,16 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   const release=parseReleaseManifest(manifest),enrollment=journalWriterEnrollment(record.discovery.roots,record.writers);
   requireSite(release.archiveSha256===approved.archiveSha256 && release.releaseSha256===cut.release && release.schema===15,'release-mismatch');
   const wrapper=()=>approvedWrapper(stage,manifest,approval.manifestSha256);
+  const sync=verifiedHelperEntries(cut.helper,approved.machines,manifest,approval.manifestSha256,cut.helperManifestSha256,
+    path=>installedBytes(join(stage,path),1048576))[site.machine];
   const helper=()=>approvedHelper(stage,manifest,approval.manifestSha256);
+  function checkSync(){
+    requireSite(sync.platform===process.platform && sync.arch===process.arch && sync.nodePath===realpathSync(process.execPath) &&
+      sync.nodeSha256===snapshot.staticInspection.nodeSha256 && io.syncHelper===join(stage,sync.file) && sha(installedBytes(io.syncHelper))===sync.sha256,'sync-helper');
+  }
+  checkSync();
   async function installed(){
-    await record.current();
-    requireSite(sha(installedBytes(io.syncHelper))===cut.helper,'sync-helper');
+    await record.current();checkSync();
     const restoring=state.roots.some(r=>r.intent.step==='restore' && r.intent.target===site.machine);
     const observed=await inspectLegacyInstall(site,install,snapshot,run,restoring?wrapper().sha256:undefined);
     const boot=await localBootId();
@@ -86,7 +94,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   },async blocked(){await blocked();return {ok:true};},async probe(){
     const evidence=await blocked(),active=await ports.active(site),request=stageRequest(),readiness=stageReceipt();
     const guard=wrapper(),observedHelper=sha(installedBytes(io.syncHelper));
-    const identity={tree:install.treeSha256,marker:snapshot.activeBuild,revision:snapshot.activeBuild.split('SPIDER_BUILD_COMMIT=')[1],bundle:install.bundleSha256,helper:cut.helper};
+    const identity={tree:install.treeSha256,marker:snapshot.activeBuild,revision:snapshot.activeBuild.split('SPIDER_BUILD_COMMIT=')[1],bundle:install.bundleSha256,helper:sync.sha256};
     return {...evidence,scope:cut.scope,policy:cut.policy,oldSchema:14,newSchema:release.schema,stageRequest:request,stage:await verify(site,request),readiness,
       wrapper:{approved:guard.sha256,observed:captureLegacyShim(guard.path).sha256},
       build:{machine:site.machine,sessions,approved:{...identity,executable:install.handler.nodeSha256},installed:{...identity,helper:observedHelper,tree:active.tree,revision:active.revision,marker:active.build},census:await census()}};

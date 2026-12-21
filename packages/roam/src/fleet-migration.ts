@@ -1,3 +1,4 @@
+import {type SyncHelpers, validHelpers} from './deploy-sync-helpers';
 import { validStages, type StageMap, validSnapshots, type SnapshotMap } from "./deploy-snapshot-map";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -13,7 +14,7 @@ import { verifyRetirementInputs, type RetirementAuthority } from "./deploy-retir
 
 export type Cut = {
   id:"ledger-v15"; mode:"trial"|"apply"; attempt:string; approval:Digest; scope:Digest; release:Digest;
-  old:Readonly<Record<MachineId,Digest>>; helper:Digest; policy:Digest;
+  old:Readonly<Record<MachineId,Digest>>; helper:SyncHelpers;helperManifestSha256:Digest; policy:Digest;
   window:{start:number;end:number}; environment:"isolated"|"live";
 };
 export type MigrationSpec = Omit<CompatibleSpec,"version"> & {
@@ -93,9 +94,9 @@ export function validMigrationSpec(value:unknown):value is MigrationSpec {
   if (retirement!==undefined && retirement!==1 || !recordIO.validSpec(base) || base.schema!==15 || base.machines.length!==8) return false;
   if (Object.hasOwn(value,"stages") && (!validStages(stages,base.run,base.machines) || !validSnapshots(snapshots,base.run,base.machines))) return false;
   if (Object.hasOwn(value,"snapshots") && !validSnapshots(snapshots,base.run,base.machines)) return false;
-  return obj(cut) && exact(cut,["id","mode","attempt","approval","scope","release","old","helper","policy","window","environment"]) &&
+  return obj(cut) && exact(cut,["id","mode","attempt","approval","scope","release","old","helper","helperManifestSha256","policy","window","environment"]) &&
     cut.id==="ledger-v15" && (cut.mode==="trial" || cut.mode==="apply") && isMachineId(cut.attempt) &&
-    (cut.environment==="isolated" || cut.environment==="live") && [cut.approval,cut.scope,cut.policy,cut.helper].every(digest) &&
+    (cut.environment==="isolated" || cut.environment==="live") && validHelpers(cut.helper,base.machines) && [cut.approval,cut.scope,cut.policy,cut.helperManifestSha256].every(digest) &&
     cut.release===base.releaseSha256 && obj(cut.old) && exact(cut.old,[...base.machines]) && Object.values(cut.old).every(digest) &&
     obj(cut.window) && exact(cut.window,["start","end"]) && uint(cut.window.start) && uint(cut.window.end) && cut.window.end>cut.window.start &&
     obj(cutPin) && exact(cutPin,["attempt","sha256","bytes"]) && cutPin.attempt===cut.attempt && digest(cutPin.sha256) && uint(cutPin.bytes) && cutPin.bytes>0 && cutPin.bytes<=1048576 &&

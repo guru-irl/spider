@@ -1,9 +1,11 @@
 import { lstatSync } from "node:fs";
-import { bus, openDb, openDbReadOnly, type Db } from "@spider/db-core";
+import { assertTestDbPath, bus, openDbReadOnly, openSqliteRaw, type Db } from "@spider/db-core";
 import { decideOutcome, summarizeCompletionEvents } from "./completion-output";
 import { isLocalRun } from "./roam-origin";
 import { isTerminalRunStatus, type RunRow, type TerminalRunStatus } from "./run-store";
 import type { ExitInfo, SharedChildEntry } from "./child-registry";
+
+type RunDb = Pick<Db, "raw" | "prepare" | "pragma">;
 
 /**
  * Compatibility for a child dispatched by an older parent with only its recorded
@@ -29,13 +31,13 @@ export function finalizeExistingRunRow(
     if (!current.isFile() || current.dev !== original.dev || current.ino !== original.ino)
       throw new Error("legacy-run-store-changed: recorded store identity changed");
   };
-  const safeSchema = (db: Db) => {
+  const safeSchema = (db: RunDb) => {
     const trigger = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('runs','run_events') LIMIT 1").get();
     const events = db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='run_events'").get() as { sql: string } | undefined;
     if (trigger || !events || /\bAUTOINCREMENT\b/i.test(events.sql))
       throw new Error("legacy-run-unsafe-schema: completion would write additional tables");
   };
-  const existing = (db: Db) => {
+  const existing = (db: RunDb) => {
     const row = db.prepare("SELECT * FROM runs WHERE id=? AND session_id=?").get(runId, sessionId) as RunRow | undefined;
     return row && isLocalRun(db, runId) ? row : undefined;
   };
@@ -50,9 +52,20 @@ export function finalizeExistingRunRow(
     safeSchema(snapshot);
   } finally { snapshot.close(); }
 
-  const db = openDb(dbPath, { fileMustExist: true, checkpointOnClose: false });
+  // Open without the usual journal-mode setup: the pathname can be replaced
+  // after the snapshot, and that setup must never mutate a replacement file.
+  assertTestDbPath(dbPath);
+  const raw = openSqliteRaw(dbPath, { fileMustExist: true, timeout: 30_000 });
+  const db: RunDb = { raw, prepare: (sql: string) => raw.prepare(sql), pragma: (source: string) => raw.pragma(source, { simple: true }) };
   const notification: { published?: { status: TerminalRunStatus; summary?: string; ts: number } } = {};
   try {
+    verifyFile();
+    const row = existing(db);
+    if (!row) return "missing";
+    if (db.prepare("SELECT 1 FROM run_events WHERE run_id=? AND type='completion_delivered' LIMIT 1").get(runId)) return "already-delivered";
+    if (isTerminalRunStatus(row.status) && !options.deliver) return "finalized";
+    safeSchema(db);
+    raw.pragma("journal_mode = WAL");
     verifyFile();
     const result = db.raw.transaction(() => {
       verifyFile(); safeSchema(db);
@@ -89,5 +102,5 @@ export function finalizeExistingRunRow(
     const published = notification.published;
     if (published) bus.emit({ runId, sessionId, ts: published.ts, type: "status", summary: published.summary ?? published.status, payload: { status: published.status } });
     return result;
-  } finally { db.close(); }
+  } finally { raw.close(); }
 }

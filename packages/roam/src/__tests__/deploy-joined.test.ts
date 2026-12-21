@@ -42,12 +42,12 @@ import * as driver from '../deploy-driver';
 import {trialJournal} from './deploy-ledger-journal-fixture';
 import {fixtureBuild} from './deploy-fakes';
 
-const os=vi.hoisted(()=>({running:false,peerHomes:false,entry:'',socket:'',steps:[] as string[],facts:(_machine:string):object=>({}),start:async()=>{},inputs:new Map<string,Buffer>()}));
+const os=vi.hoisted(()=>({late:false,running:false,peerHomes:false,entry:'',socket:'',steps:[] as string[],facts:(_machine:string):object=>({}),start:async()=>{},inputs:new Map<string,Buffer>()}));
 vi.mock('../../../subagents/src/process-identity',async orig=>({...await orig<typeof import('../../../subagents/src/process-identity')>(),processStartTime:(pid:number)=>pid===process.pid || pid===2147483600?'synthetic':null}));
 vi.mock('../package-layout',()=>({roamingCliEntry:()=>os.entry}));
 vi.mock('../service-manager',()=>({launchctlBinary:()=>'/fake-manager'}));
 vi.mock('../host-config',()=>({loadHerdrConfig:(root:string)=>({agentDirectory:root,core:{binary:'/fake-core'}})}));
-vi.mock('@spider/herdr/client/hc',async orig=>({...await orig<typeof import('@spider/herdr/client/hc')>(),observeCoreIdentity:async()=>({coreId:'local'})}));
+vi.mock('@spider/herdr/client/hc',async orig=>({...await orig<typeof import('@spider/herdr/client/hc')>(),observeCoreIdentity:async()=>{if(os.late)throw Error('core deadline');return {coreId:'local'};}}));
 vi.mock('@spider/herdr/client/parse',async orig=>({...await orig<typeof import('@spider/herdr/client/parse')>(),selectedSocket:()=>os.socket}));
 vi.mock('node:child_process',async orig=>{
   const actual=await orig<typeof import('node:child_process')>();
@@ -95,7 +95,7 @@ installHubJoin({
 });
 
 async function setupLaunch(){
-  os.peerHomes=false;os.running=false;os.steps.length=0;os.inputs.clear();
+  os.late=false;os.peerHomes=false;os.running=false;os.steps.length=0;os.inputs.clear();
   os.facts=()=>({});
   const checkout=realpathSync(mkdtempSync(join(tmpdir(),'j-'))),root=join(checkout,'.spider','scratch','global'),base=join(root,'roam/deploy'),dir=join(base,'runs',run);
   const server=createServer();
@@ -116,15 +116,100 @@ async function setupLaunch(){
   return {checkout,root,base,dir,put,peers,cohort,sha,window};
 }
 
-test('the owner acknowledges under the launcher lock and a racing launcher cannot spend twice',async()=>{
-  const {root,base,dir,put,peers,cohort,sha,window}=await setupLaunch();
+async function approvedLaunch(end=Number.MAX_SAFE_INTEGER){
+  const {root,base,dir,put,peers,cohort,sha}=await setupLaunch(),window={start:0,end};
   const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:run,command:sha,successor:null,
     helperManifestSha256:sha,helper:helperPins(machines,sha,'/fixture/node'),policy:sha,release:sha,environment:'isolated',limits:map(()=>({partBytes:1000,planBytes:2000}))};
   const {scopeSha256,contextSha256,environment}=describeCutScope(scope,window),migration={window,scopeSha256,contextSha256,environment,mode:'trial' as const};
   put(join(base,'cut-inputs',`${scopeSha256}.json`),scope);
-  const approval=await saveDeployApproval(root,{archiveSha256:sha,manifestSha256:sha,releaseSha256:sha,platformsSha256:sha,hub,controller,peers,cohort,operation:'trial',migration},()=>run);
+  const input={archiveSha256:sha,manifestSha256:sha,releaseSha256:sha,platformsSha256:sha,hub,controller,peers,cohort,operation:'trial' as const,migration};
+  const approval=await saveDeployApproval(root,input,()=>run);
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:sha,readyAt:1,schema:15};
   const used=join(base,'approval-attempts',`${run}.json`);
+  const failure=join(base,'approval-attempts',`${run}.launch-failed.json`);
+  const approve=(attempt:string)=>saveDeployApproval(root,input,()=>attempt);
+  const start=(a=approval)=>useDeployApproval(root,a,release,'trial',cohort,spent=>launchDeploy(root,{approval:a,release},spent),migration,async()=>{});
+  return {root,base,dir,put,cohort,migration,approval,release,used,failure,approve,start};
+}
+
+test('a late core answer retires only the failed launch and a fresh UUID launches the same release',async()=>{
+  const {root,base,put,approval,release,used,failure,approve,start}=await approvedLaunch();
+  await checkLaunch(root,{approval,release});
+  os.late=true;
+  await expect(start()).rejects.toThrow('route-unavailable');
+  os.late=false;
+  expect(existsSync(join(base,'active.json'))).toBe(false);
+  const original=readFileSync(used,'utf8'),spent=hash(JSON.parse(original));
+  expect(JSON.parse(readFileSync(failure,'utf8'))).toEqual({version:1,outcome:'launch-failed',attempt:run,spentSha256:spent,reason:'route-unavailable'});
+  await expect(approve(run)).rejects.toThrow('approval-attempt-used');
+  await expect(start()).rejects.toThrow('approval-consumed');
+  await expect(launchDeploy(root,{approval,release},spent)).rejects.toThrow('approval-consumed');
+  const fresh=await approve(id(98));
+  await expect(start()).rejects.toThrow('approval-changed');
+  let starts=0;
+  os.start=async()=>{
+    starts++;
+    const active=JSON.parse(readFileSync(join(base,'active.json'),'utf8'));
+    put(join(base,'runs',fresh.attempt,'owner.json'),{version:1,run:fresh.attempt,launch:active.launch,pid:2147483600,birth:'synthetic'});
+    os.running=true;
+  };
+  expect((await start(fresh)).run).toBe(id(98));
+  expect(starts).toBe(1);expect(readFileSync(used,'utf8')).toBe(original);
+},30000);
+
+test('a named route failure after spend permits only a new attempt for the same release',async()=>{
+  const {root,approval,cohort,release,migration,failure,approve}=await approvedLaunch();
+  await expect(useDeployApproval(root,approval,release,'trial',cohort,async()=>{throw Error('route-unavailable');},migration,async()=>{})).rejects.toThrow('route-unavailable');
+  expect(JSON.parse(readFileSync(failure,'utf8'))).toMatchObject({outcome:'launch-failed',attempt:run,reason:'route-unavailable'});
+  expect((await approve(id(98))).attempt).toBe(id(98));
+},30000);
+
+test('an acknowledged owner crash cannot be retired as a launch failure',async()=>{
+  const {dir,base,put,approve,start,failure}=await approvedLaunch();
+  os.start=async()=>{
+    const active=JSON.parse(readFileSync(join(base,'active.json'),'utf8'));
+    put(join(dir,'owner.json'),{version:1,run,launch:active.launch,pid:2147483600,birth:'synthetic'});
+    throw Error('route-unavailable');
+  };
+  await expect(start()).rejects.toThrow('route-unavailable');
+  expect(existsSync(failure)).toBe(false);
+  await expect(approve(id(99))).rejects.toThrow();
+  expect(existsSync(join(dir,'owner.json'))).toBe(true);
+},30000);
+
+test.each(['owner.json','fleet.json','spec.json','unknown','active.json','unclassified'])('ambiguous prelaunch evidence blocks another approval: %s',async kind=>{
+  const {root,dir,put,approval,cohort,migration,release,approve,failure}=await approvedLaunch();
+  const launch=async()=>{
+    if(kind!=='unclassified')put(join(kind==='active.json'?join(root,'roam/deploy'):dir,kind),{});
+    throw Error(kind==='unclassified'?'not a named failure':'route-unavailable');
+  };
+  await expect(useDeployApproval(root,approval,release,'trial',cohort,launch,migration,async()=>{})).rejects.toThrow();
+  expect(existsSync(failure)).toBe(false);
+  await expect(approve(id(98))).rejects.toThrow();
+},30000);
+
+test('terminal launch evidence cannot authorize retirement after a late acknowledgement or a changed marker',async()=>{
+  const {dir,put,start,approve,failure}=await approvedLaunch();
+  os.late=true;
+  await expect(start()).rejects.toThrow('route-unavailable');
+  const data=readFileSync(failure,'utf8');
+  writeFileSync(failure,canonicalJson({...JSON.parse(data),spentSha256:hash('other')}));
+  await expect(approve(id(98))).rejects.toThrow();
+  writeFileSync(failure,data);put(join(dir,'owner.json'),{run});
+  await expect(approve(id(98))).rejects.toThrow();
+},30000);
+
+test.each([12_000,59_000])('does not spend a window with only %i ms left at owner startup',async remaining=>{
+  const {root,cohort,migration,approval,release,used,failure}=await approvedLaunch(Date.now()+120_000);
+  const launch=vi.fn(async()=>true);
+  await expect(useDeployApproval(root,approval,release,'trial',cohort,launch,migration,async()=>{
+    vi.spyOn(Date,'now').mockReturnValue(migration.window.end-remaining);
+  })).rejects.toThrow('approval-window');
+  expect(launch).not.toHaveBeenCalled();expect(existsSync(used)).toBe(false);expect(existsSync(failure)).toBe(false);
+},30000);
+
+test('the owner acknowledges under the launcher lock and a racing launcher cannot spend twice',async()=>{
+  const {root,base,dir,put,cohort,approval,release,migration,used}=await approvedLaunch();
   let starts=0,ack='',racer:Promise<string>|undefined;
   const launch=()=>useDeployApproval(root,approval,release,'trial',cohort,spent=>launchDeploy(root,{approval,release},spent),migration,async()=>{});
   os.start=async()=>{

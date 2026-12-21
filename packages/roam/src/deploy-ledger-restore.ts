@@ -103,7 +103,10 @@ export async function executeTrialActor(state:MigrationState,site:Site,route:Pin
     check(captureLegacyShim(legacy.shim.path).sha256===legacy.wrapper,'trial-wrapper-unproven');
   }
   wrapper();
-  const affected=plan.sessions.map(s=>s.home.sessionId);
+  const stopped=plan.sessions.filter(s=>saved.stopped.includes(s.home.sessionId));
+  const affected=stopped.map(s=>s.home.sessionId);
+  const unaffected=plan.sessions.filter(s=>!saved.stopped.includes(s.home.sessionId)).map(s=>s.home);
+  if(q.step==='restart')check(q.session && affected.includes(q.session),'trial-launch-missing');
   check(affected.every(id=>state.targets.some(t=>t.target===site.machine && t.history.some(e=>e.intent.step==='stop' &&
     e.intent.session===id && e.result?.kind==='success'))));
   return withTrialRecord(state,async()=>{
@@ -147,12 +150,12 @@ export async function executeTrialActor(state:MigrationState,site:Site,route:Pin
         wrapper();
         if (!current || current.publication!=='not-started' || canonicalJson(current.observed)!==canonicalJson(pin) ||
             canonicalJson(r)!==canonicalJson(grant.request)) return null;
-        return {...current,pin,request:r,kind:'trial',generation:root.generation,affected,unaffected:[]};
+        return {...current,pin,request:r,kind:'trial',generation:root.generation,affected,unaffected};
       }};
     const result=await withRestoreInputs(bindings,()=>execute(site,q,restoreBeforePublication,verdict));
     if (q.step==='restart') {
       check(q.session,'trial-launch-missing');
-      const index=affected.indexOf(q.session), row=plan.sessions[index];
+      const index=affected.indexOf(q.session), row=stopped[index];
       const bound=findBoundLaunch(site.root,q.run,root.generation,q.session);
       check(row && bound && bound.permit.action===q.action && bound.session===q.session,'trial-launch-binding-missing');
       const launch=parseLaunchEvidence(strictFleetJson(privateBytes(artifactPath(site,q.run,q.action,'act',`launch-${index}.json`),1048576)));

@@ -60,7 +60,6 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     requireSite(root.intent.step==='restore' && !root.result && root.intent.target===site.machine && root.generation===generation &&
       head.roots.some(r=>same(r,root)) && changedTrialSites(head).includes(site.machine) && settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits'),'settlement-missing');
     const saved=readTrialRoster(head,site);
-    requireSite(saved.stopped.length===saved.roster.sessions.length && saved.roster.sessions.every(s=>saved.stopped.includes(s.home.sessionId)),'stop-incomplete');
     const marker=privateBytes(artifactPath(site,run,saved.pause.action,'act','stop-revoked.json'),4096);
     requireSite(marker.equals(encode({run,machine:site.machine,generation,specSha256:head.specSha256})) && await io.syncRevoked(head),'revocation-missing');
     return saved;
@@ -104,7 +103,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
       const build=snapshot.activeBuild.split('\n');
       requireSite(build.length===2,'build-mismatch');
       const closed=q.step==='resume'?g.closed:actorRef(grant(root,'resume').request,'closed-pause.json');
-      const successors=q.step==='finish'?saved.roster.sessions.map((s,index)=>{
+      const successors=q.step==='finish'?saved.roster.sessions.filter(s=>saved.stopped.includes(s.home.sessionId)).map((s,index)=>{
         const restart=grant(root,'restart',s.home.sessionId),inputs=parseRestartInputs(restart.inputs);
         return {run,generation,pi:inputs.pi.path,launch:actorRef(restart.request,`launch-${index}.json`),
           previousBrokers:saved.writers.brokers.map(({pid,birth})=>({pid,birth})),brokerSha256:record.document<string>('broker-sha256')};
@@ -162,6 +161,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
       await observations.readFresh(op.proof),'finish-proof');
     const saved=await settled(root),boot=await localBootId();
     requireSite(boot,'boot-missing');
+    if(op.step==='restart')requireSite(saved.stopped.includes(op.row.home.sessionId),'operation-mismatch');
     reserveLaunch(site,q,encode(approved),encode(inputs));
     const receipt=artifactPath(site,run,q.action,'act','receipt.json');
     try {

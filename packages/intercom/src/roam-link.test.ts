@@ -225,6 +225,18 @@ describe("negotiated intercom wire contract", () => {
     expect(decodeLinkOperation({ ...named, outcome: { ...named.outcome, nextCursor: "" } })).toBeNull();
   });
 
+  it("accepts detailed machine pages without accepting legacy pages from the hub", () => {
+    const result = { kind: "result", ...responseHeader, for: "roster", outcome: { kind: "page", machine: true,
+      rows: [{ ...row, cwd: "/work", model: "fixture", status: "idle" }], nextCursor: null, complete: true } };
+    expect(decodeHubToBoxLinkOperation(result)).toEqual(result);
+    expect(decodeLinkOperation(result)).toEqual(result);
+    expect(decodeHubToBoxLinkOperation({ ...result, outcome: { ...result.outcome, rows: [] } })).not.toBeNull();
+    const { model: _model, ...incomplete } = result.outcome.rows[0];
+    expect(decodeHubToBoxLinkOperation({ ...result, outcome: { ...result.outcome, rows: [incomplete] } })).toBeNull();
+    expect(decodeHubToBoxLinkOperation({ ...result, outcome: { ...result.outcome, machine: false } })).toBeNull();
+    expect(decodeHubToBoxLinkOperation({ ...result, outcome: { ...result.outcome, extra: true } })).toBeNull();
+  });
+
   it("uses no-match rather than an empty matches result", () => {
     const empty = { kind: "result", ...responseHeader, for: "lookup", outcome: { kind: "matches", rows: [] } };
     const noMatch = { ...empty, outcome: { kind: "refused", code: "no-match" } };

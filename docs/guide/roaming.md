@@ -53,6 +53,8 @@ The fleet command requires a separately verified detached operator outside the p
 3. Keep the Herdr route on the hub. Remove any configured route from the box to the hub. Run `spider roam doctor` on the hub and check for `intercom-link: <box-alias> up`. Restart the Pi sessions that should use the link. Sessions that have not restarted keep local intercom only.
 4. Test a send and an ask with a reply in each direction. From the hub, address the box session as `<box-alias>/<session>`. From the box, use `mac/<session>`, the hub alias written by setup, or `<hub-machine-id>/<session>`. Use the session's name or full ID. A bare name or ID stays local.
 
+To discover sessions on an enrolled machine, call `intercom({ action: "list", to: "<machine-alias>" })`. The result lists live sessions in the caller's scope with their names, IDs, working directories, models, and states. Use the full machine-qualified ID in the result to send or ask. An unknown, unreachable, or oversized result is refused instead of returning a partial list. Calling `list` without `to` keeps its existing behavior.
+
 Mixed releases cannot deliver remote intercom traffic to each other. Update both sides rather than trying another route. A session's first move requires the source machine to run the current roaming release. If the source broker cannot fence resident intercom delivery, roaming refuses the move before assigning the home.
 
 ### Control inbound intercom

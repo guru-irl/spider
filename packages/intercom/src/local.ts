@@ -2940,7 +2940,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   const advertiseV0 = legacy !== undefined && process.env.PI_SUBAGENT_CHILD !== "1";
   const linkRoster = link?.listLinkSessions;
   const advertiseRemote = link !== undefined || advertiseV0;
-  const listHelp = linkRoster ? "list includes available remote sessions" : "list is local only";
+  const listHelp = linkRoster ? "list includes available remote sessions" : "list is local only without a machine";
   pi.registerTool(defineTool({
     name: "intercom",
     label: "Intercom",
@@ -2949,6 +2949,7 @@ Use this to communicate findings, request help, or coordinate work with other se
 ${link ? `
 A bare name or ID selects only on this machine. Use machine/name or machine/full-session-ID for another machine.
 For intercom, ${listHelp}; list-cwd and status are always local.
+Use list with to set to a machine name or ID to request that machine's sessions.
 Remote sends, asks, and replies are text only and are not queued.
 Answer an ask with reply and its message ID in replyTo. You can omit \`to\`.
 To respond to a plain remote send, use a fresh send without replyTo.
@@ -2967,7 +2968,7 @@ sessions share a name. Re-list before reusing a session ID; skip if it resolves 
 
 Usage:
   intercom({ action: "list" })                    → List active sessions
-  intercom({ action: "list-cwd" })                → List sessions in the current working directory
+${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on a roaming peer\n' : ""}  intercom({ action: "list-cwd" })                → List sessions in the current working directory
   intercom({ action: "list-cwd", cwd: "/path" })  → List sessions in a specific directory
   intercom({ action: "send", to: "name-or-id", message: "..." })  → Send message
   intercom({ action: "send", cwd: "/path", openProjectPaneIfMissing: true, message: "..." }) → Open a visible Herdr project pane when needed, then send
@@ -2986,7 +2987,7 @@ Usage:
         description: "Action: 'list', 'list-cwd', 'send', 'ask', 'reply', 'pending', 'status', or 'cancel'",
       }),
       to: Type.Optional(Type.String({
-        description: `Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves). For send/ask with cwd, omit to target the sole live session in that cwd or the newly opened project-pane session. For 'reply', disambiguates the pending ask.${link ? ` For other machines, use machine/session; ${listHelp}.` : advertiseV0 ? " For roaming v0, use a bare name, configured peer/name, or full session ID; list shows local sessions only." : ""}`,
+        description: `${link ? "For 'list', a configured machine name or ID selects that machine. " : ""}Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves). For send/ask with cwd, omit to target the sole live session in that cwd or the newly opened project-pane session. For 'reply', disambiguates the pending ask.${link ? ` For other machines, use machine/session; ${listHelp}.` : advertiseV0 ? " For roaming v0, use a bare name, configured peer/name, or full session ID; list shows local sessions only." : ""}`,
       })),
       message: Type.Optional(Type.String({
         description: "Message to send (for 'send', 'ask', or 'reply' action)",
@@ -3071,6 +3072,26 @@ Usage:
       switch (action) {
         case "list": {
           try {
+            if (to !== undefined) {
+              if (!to.trim() || !link) return { content: [{ type: "text", text: "Remote machine list is unavailable or the machine name is empty." }], details: { error: true } };
+              const sessions = await connectedClient.listSessions();
+              const from = sessions.find((session): session is LocalSessionInfo => !session.remote && session.id === connectedClient.sessionId && session.address?.sessionId === currentSessionId);
+              if (!from?.address || !link.registerLink(from.address.sessionId)) return { content: [{ type: "text", text: "Remote list refused: changed" }], details: { error: true, code: "changed" } };
+              const generation = runtimeGeneration;
+              const port = link.forSession(from);
+              if (!port.listMachine) return { content: [{ type: "text", text: "Remote list is unsupported." }], details: { error: true, code: "unsupported" } };
+              const outcome = await port.listMachine(to.trim(), _signal);
+              if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() || !link.registerLink(from.address.sessionId))
+                return { content: [{ type: "text", text: "Remote list refused: changed" }], details: { error: true, code: "changed" } };
+              if (outcome.kind === "refused") return { content: [{ type: "text", text: `Remote list refused: ${outcome.code}` }], details: { error: true, code: outcome.code } };
+              if (outcome.kind !== "page" || !outcome.complete || outcome.nextCursor !== null || outcome.rows.some(row => !("cwd" in row) || !("model" in row)))
+                return { content: [{ type: "text", text: "Remote list refused: incomplete" }], details: { error: true, code: "incomplete" } };
+              const remoteRows = outcome.rows as import("./roam-link.js").RosterSessionRow[];
+              const prefixes = sessionIdPrefixes(remoteRows.map(row => ({ id: row.sessionId } as LocalSessionInfo)));
+              const clean = (value: string) => promptSingleLine(intercomTerminalText(value));
+              const rows = remoteRows.map(row => `• ${clean(row.name || "Unnamed session")} (${clean(prefixes.get(row.sessionId)!)}) — ${clean(row.cwd)} (${clean(row.model)}) [${clean(row.status || "unknown")}] · ${qualifiedLinkSessionId(to.trim(), row.sessionId)}`);
+              return { content: [{ type: "text", text: `**Sessions on ${clean(to.trim())}:**\n${rows.length ? rows.join("\n") : "No sessions connected."}` }], details: {} };
+            }
             const mySessionId = connectedClient.sessionId;
             const listed = await connectedClient.listSessions();
             const sessions = v0 ? listed.filter(session => !session.remote) : listed;

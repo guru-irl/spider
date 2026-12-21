@@ -109,7 +109,7 @@ function parse(bytes: Buffer): Request {
   const r = value.request;
   if (value.kind === "intercom-link") {
     const request = decodeBoxToHubLinkOperation(r);
-    if (request?.kind === "deliver" || request?.kind === "lookup") return { version: 1, kind: value.kind, request };
+    if (request?.kind === "deliver" || request?.kind === "lookup" || request?.kind === "roster") return { version: 1, kind: value.kind, request };
     throw new Error("Invalid intercom operation");
   }
   if (value.kind === "intercom-link-generation") {

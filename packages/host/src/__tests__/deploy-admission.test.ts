@@ -1,3 +1,4 @@
+import { piSessionId } from "../../../roam/src/__tests__/deploy-session-fixture";
 import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
@@ -28,7 +29,7 @@ import * as deployAdmissionApi from '@spider/roam/deploy-admission';
 import { admitDeploy, bindLaunch, consumeLaunch, grantLaunch, grantService, readBoundLaunch, readServicePermit, revokePermits, setAdmission, withDeploySpawn } from '@spider/roam/deploy-admission';
 
 const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-const session = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const session = piSessionId();
 const action = 'c'.repeat(64);
 const jobSecret = Buffer.alloc(32, 7);
 const jobHash = createHash('sha256').update(jobSecret).digest('hex');
@@ -639,7 +640,7 @@ it('binds one token to its intended process and refuses missing, wrong and repla
   expect(none.gate.inspect().kind).toBe('blocked'); expect(none.shutdown).toHaveBeenCalledOnce();
   const wrong = await start(session, `${action}.${'f'.repeat(64)}`);
   expect(wrong.gate.inspect().kind).toBe('blocked'); expect(wrong.shutdown).toHaveBeenCalledOnce();
-  const other = await start('dddddddd-dddd-4ddd-8ddd-dddddddddddd', `${action}.${claim.token}`);
+  const other = await start(piSessionId(), `${action}.${claim.token}`);
   expect(other.gate.inspect().kind).toBe('blocked'); expect(other.shutdown).toHaveBeenCalledOnce();
   const accepted = await start(session, `${action}.${claim.token}`);
   expect(accepted.gate.inspect().kind).toBe('ordinary');
@@ -979,5 +980,5 @@ it('finds a bound owner by session only in the same run and generation', async (
   const find = (deployAdmissionApi as unknown as {findBoundLaunch?: (root:string,run:string,generation:number,session:string)=>unknown}).findBoundLaunch;
   expect(find?.(root,run,0,session)).toEqual(bound);
   expect(find?.(root,run,1,session)).toBeNull();
-  expect(find?.(root,run,0,'dddddddd-dddd-4ddd-8ddd-dddddddddddd')).toBeNull();
+  expect(find?.(root,run,0,piSessionId())).toBeNull();
 });

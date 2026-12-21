@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { helperPins } from "./deploy-helper-fixture";
 import { inertNotice } from "../deploy-legacy-shim";
 import * as launch from "../preflight-launch";
@@ -172,7 +173,7 @@ test("the private status snapshot retains busy ages, and newer checks cannot be 
   const {run,proofs} = cohort();
   run.directory = mkdtempSync(join(realpathSync(tmpdir()),"site-checks-"));
   onTestFinished(()=>rmSync(run.directory,{recursive:true,force:true}));
-  const row = {...proofs.get(machines[1])!,busy:[{session:id,kind:"turn" as const,ageMs:321}]};
+  const row = {...proofs.get(machines[1])!,busy:[{session:piSessionId(),kind:"turn" as const,ageMs:321}]};
   recordReadiness(run,row);
   expect(()=>recordReadiness(run,{...row,busy:[]})).toThrow();
   const file = join(run.directory,"checks",String(run.revision),row.machine,`${now}.json`);
@@ -257,7 +258,7 @@ function stageFixture() {
   });
   vi.spyOn(roster,"captureRoster").mockImplementation(async (_site,_external,_from,at)=>{
     save(artifactPath(site,at.run,at.action,at.slot,writers.name),"writers");
-    return {sessions:[],jobs:[job],external,writers,turns:[],busy:[{session:id,kind:"turn",ageMs:345}],strictness:"compatible"};
+    return {sessions:[],jobs:[job],external,writers,turns:[],busy:[{session:piSessionId(),kind:"turn",ageMs:345}],strictness:"compatible"};
   });
   save(path("act","started.json"),canonicalJson({pid:process.pid,birth:"fixture"}));
   const launchProbe = vi.spyOn(launch,"probeLaunch").mockImplementation(async input=>{
@@ -328,7 +329,7 @@ test("a full publish volume stops the box before the first byte of transfer",asy
 
 test("a missing session in a fresh peer census still holds the entire first pause",async()=>{
   const f = cohort();
-  f.run.spec.homes = [{sessionId:id,machine:machines[7],role:"ordinary",epoch:2,owner:{pid:10,birth:"a"},build:"old"}];
+  f.run.spec.homes = [{sessionId:piSessionId(),machine:machines[7],role:"ordinary",epoch:2,owner:{pid:10,birth:"a"},build:"old"}];
   expect(await f.plan()).toEqual([]);
 });
 test("one site's expired stage cannot block another site's drain after pause",async()=>{

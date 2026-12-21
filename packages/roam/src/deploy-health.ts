@@ -1,3 +1,4 @@
+import { isSessionId } from './session-id';
 import {verifyLegacyBroker,type BrokerProof} from './deploy-legacy-broker';
 import {brokerHold} from './deploy-wire';
 import {validReplay,verifySpentReceipt,type SpentReceipt} from './deploy-terminal-record';
@@ -129,7 +130,7 @@ export function parseAdoptionInputs(value:unknown):AdoptionInputs {
     typeof value.pi === "string" && isAbsolute(value.pi) && resolve(value.pi) === value.pi && evidenceRef(value.roster) && evidenceRef(value.writers) && (value.launch === null || evidenceRef(value.launch)) &&
     record(value.settings) && fields(value.settings,"path sha256") && typeof value.settings.path === "string" && isAbsolute(value.settings.path) && resolve(value.settings.path) === value.settings.path &&
     typeof value.settings.sha256 === "string" && /^[a-f0-9]{64}$/.test(value.settings.sha256) && typeof value.brokerSha256 === "string" && /^[a-f0-9]{64}$/.test(value.brokerSha256) &&
-    Array.isArray(value.adopted) && value.adopted.length <= 4096 && value.adopted.every(item => record(item) && fields(item,"session pid birth launch") && uuid(item.session) && Number.isSafeInteger(item.pid) && (item.pid as number) > 0 && typeof item.birth === "string" && !!item.birth && evidenceRef(item.launch)) &&
+    Array.isArray(value.adopted) && value.adopted.length <= 4096 && value.adopted.every(item => record(item) && fields(item,"session pid birth launch") && isSessionId(item.session) && Number.isSafeInteger(item.pid) && (item.pid as number) > 0 && typeof item.birth === "string" && !!item.birth && evidenceRef(item.launch)) &&
     new Set(value.adopted.map(item => item.session)).size === value.adopted.length);
   return value as AdoptionInputs;
 }
@@ -305,7 +306,7 @@ export function parseLaunchEvidence(value:unknown):LaunchEvidence {
       value.argv.length<=128 && value.argv.every(arg=>text(arg,8192) && !arg.includes("SPIDER_DEPLOY_LAUNCH")) ||
       keys(value,"run action session replay cwd selection terminal bound") && validReplay(value.replay)) ||
       !text(value.run,36) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.run) ||
-      !text(value.session,36) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.session) ||
+      !isSessionId(value.session) ||
       !text(value.action,64) || !/^[a-f0-9]{64}$/.test(value.action) ||
       !text(value.cwd,4096) || !isAbsolute(value.cwd) || resolve(value.cwd) !== value.cwd ||
       !object(value.terminal) || !keys(value.terminal,"prior new") || !text(value.terminal.prior,64) || !text(value.terminal.new,64) ||

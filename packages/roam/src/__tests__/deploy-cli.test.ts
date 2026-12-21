@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
@@ -125,7 +126,7 @@ function trialInput(root:string, peers:{uuid:string;core:string}[],end=Number.MA
     roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},managers:[{kind:id===hub?'launchd':'systemd',
       id:id===hub?'com.spider.roam.hub':'spider-roam-supervisor.service',owner:501,route:{coreId:core,socket:'/fixture/socket'}}]}]))});
   const policy=createHash('sha256').update(bytes).digest('hex');
-  const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),sha),policy,release:sha,environment:"isolated",
+  const scope:Scope={machines,controller:piSessionId(1),router:piSessionId(2),command:sha,successor:null,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),sha),policy,release:sha,environment:"isolated",
     limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}]))};
   const window={start:0,end}, {scopeSha256,contextSha256,environment}=describeCutScope(scope,window);
   const dir=join(root,"roam/deploy/cut-inputs");mkdirSync(dir,{recursive:true,mode:0o700});
@@ -152,7 +153,7 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   const cohort = ["alpha","beta","delta","epsilon","eta","gamma","theta","zeta"];
   const peers = Array.from({length:7},(_,i) => ({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const migration=trialInput(root,peers);
-  const input = {archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:hub,cohort,operation:"trial" as const,migration};
+  const input = {archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:piSessionId(1),cohort,operation:"trial" as const,migration};
   const approval = await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000005");
   const release = {archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.2.3",lockSha256:sha,readyAt:1,schema:14};
   let starts = 0, cached = 0; const out:string[] = [], err:string[] = [];
@@ -233,7 +234,7 @@ test("a migration window that closes during caching cannot launch", async ({onTe
   const cohort=["alpha","beta","delta","epsilon","eta","gamma","theta","zeta"];
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const migration=trialInput(root,peers,200);
-  await saveDeployApproval(root,{archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:hub,cohort,operation:"trial",migration},()=>"00000000-0000-4000-8000-000000000005");
+  await saveDeployApproval(root,{archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:piSessionId(1),cohort,operation:"trial",migration},()=>"00000000-0000-4000-8000-000000000005");
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:sha,readyAt:1,schema:14};
   let starts=0;
   const ports={...fixtureOwner,driverAvailable:()=>true,migrationAvailable:()=>true,readRelease:async()=>release,enrollment:async()=>({hub,peers,cohort}),
@@ -250,7 +251,7 @@ test("the approval entry forwards one decision and refuses extra flags", async (
   const file=join(root,"release.tgz"), out:string[]=[], err:string[]=[];
   const io={out:(s:string)=>out.push(s),err:(s:string)=>err.push(s)};
   let calls=0;
-  const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:hub};
+  const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:piSessionId(1)};
   const ports={async approveRelease(tgz:string,r:string,_io:unknown,options:{decision?:string}) {
     expect([tgz,r,options.decision]).toEqual([file,root,"D173"]); calls++; return approval;
   }};
@@ -269,7 +270,7 @@ test("migration approval requires and forwards the full context", async ({onTest
   const bytes=readFileSync(cached);unlinkSync(cached);writeFileSync(source,bytes,{mode:0o600});
   const args=["--approve",file,"--decision","D173","--migration","ledger-v15","--mode","trial","--scope",source,"--scope-sha256",migration.scopeSha256,
     "--context-sha256",migration.contextSha256,"--environment",migration.environment,"--window-start","0","--window-end",String(migration.window.end)];
-  const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:hub};
+  const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:piSessionId(1)};
   let calls=0;
   const ports={async approveRelease(_file:string,_root:string,_io:unknown,options:{decision?:string;migration?:MigrationApproval}) {
     calls++;expect(options).toEqual({decision:"D173",migration});return approval;
@@ -292,7 +293,7 @@ test("status reports a reserved run without creating a fleet record", async ({ o
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const dir=join(root,"roam/deploy/runs",run);mkdirSync(dir,{recursive:true,mode:0o700});
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:sha,readyAt:1,schema:14};
-  const approval={version:1,attempt:"00000000-0000-4000-8000-000000000005",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:hub};
+  const approval={version:1,attempt:"00000000-0000-4000-8000-000000000005",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:piSessionId(1)};
   const input={release,approval},route={socket:join(root,"core.sock"),coreId:"core"};
   const inputSha256=createHash("sha256").update(canonicalJson({input,route})).digest("hex");
   const file=join(root,"roam/deploy/active.json"), before=Buffer.from(canonicalJson({version:1,run,inputSha256,input,route,phase:"reserved",startedAt:1}));
@@ -313,7 +314,7 @@ test("preflight accepts the exact approved peer machine set", async ({onTestFini
   const dir=join(root,"roam/deploy/runs",run);mkdirSync(dir,{recursive:true,mode:0o700});
   const peer="00000000-0000-4000-8000-000000000008", readyAt=Date.now()-1;
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:sha,readyAt,schema:14};
-  const approval={version:1,attempt:"00000000-0000-4000-8000-000000000005",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[{uuid:peer,core:"core"}],controller:hub};
+  const approval={version:1,attempt:"00000000-0000-4000-8000-000000000005",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[{uuid:peer,core:"core"}],controller:piSessionId(1)};
   const input={release,approval},route={socket:join(root,"core.sock"),coreId:"core"};
   const inputSha256=createHash("sha256").update(canonicalJson({input,route})).digest("hex");
   writeFileSync(join(root,"roam/deploy/active.json"),canonicalJson({version:1,run,inputSha256,input,route,phase:"reserved",startedAt:readyAt}),{mode:0o600});
@@ -333,7 +334,7 @@ test("the preflight driver records an in-flight job without reaching pause", asy
   const dir=join(root,"roam/deploy/runs",run);mkdirSync(dir,{recursive:true,mode:0o700});
   const readyAt=Date.now()-1;
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:sha,readyAt,schema:14};
-  const approval={version:1,attempt:"00000000-0000-4000-8000-000000000005",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:hub};
+  const approval={version:1,attempt:"00000000-0000-4000-8000-000000000005",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:piSessionId(1)};
   const input={release,approval},route={socket:join(root,"core.sock"),coreId:"core"};
   const inputSha256=createHash("sha256").update(canonicalJson({input,route})).digest("hex");
   writeFileSync(join(root,"roam/deploy/active.json"),canonicalJson({version:1,run,inputSha256,input,route,phase:"reserved",startedAt:readyAt}),{mode:0o600});

@@ -1,3 +1,4 @@
+import { isSessionId } from './session-id';
 import { createHash } from 'node:crypto';
 import { registryId } from './deploy-inhibit-compatible';
 import { managers, type Managed } from './deploy-inhibit-managers';
@@ -168,7 +169,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
       (!t.active || t.channel === 'timer') && t.persistent === true && typeof t.enabled === 'boolean');
     if (t.channel === 'keep') {
       const target = terminals && Object.hasOwn(terminals, t.label) ? terminals[t.label] : t.label;
-      requireProof(registryId(target) && registryId(t.label) && !targets.has(target) && typeof t.session === 'string' && !sessions.has(t.session));
+      requireProof(registryId(target) && registryId(t.label) && !targets.has(target) && isSessionId(t.session) && !sessions.has(t.session));
       sessions.add(t.session);
       targets.add(target); panes.add(t.label);
       const h = t.holder, original = t.original;

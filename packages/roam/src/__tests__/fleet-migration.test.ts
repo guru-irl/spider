@@ -1,4 +1,5 @@
 import {executeTrialActor} from '../deploy-ledger-restore';
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import { applyJournal } from "../deploy-ledger-conversion";
 import { createCommitApply } from "../deploy-ledger-intent";
@@ -40,7 +41,7 @@ const map = <T>(f:(m:string,i:number)=>T):Record<string,T> => Object.fromEntries
 const digest = sha("release"), workers = map(m => sha(m));
 const base:FleetSpec = {version:2,hub,run,machines,build:fixtureBuild,readyAt:1000,schema:1,runtime:"node",drainBudgetMs:120000,
   archiveSha256:digest,releaseSha256:digest,rosterSha256:digest,scopeSha256:digest,authoritySha256:digest,settings:workers,...workerPins(run,workers),
-  homes:[hub,hub,machines[1]!].map((machine,i)=>({machine,sessionId:uuid(30+i),owner:{pid:i+1,birth:"birth"},epoch:i,role:"ordinary",build:"old"}))};
+  homes:[hub,hub,machines[1]!].map((machine,i)=>({machine,sessionId:piSessionId(30+i),owner:{pid:i+1,birth:"birth"},epoch:i,role:"ordinary",build:"old"}))};
 const spec:MigrationSpec = {...base,version:3,schema:15,generations:map((_,i)=>i+1),cutPin:{attempt,sha256:sha("retained"),bytes:42},
   cut:{id:"ledger-v15",mode:"trial",attempt,approval:sha("approval"),scope:sha("scope"),release:digest,old:workers,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,digest),policy:digest,
     window:{start:1000,end:Number.MAX_SAFE_INTEGER},environment:"isolated"}};
@@ -772,9 +773,9 @@ test("replay supplies earlier same-site stops to receipt verification",()=>{
   const s=scenario();s.stop();let previous=false;
   replayMigration(s.log,spec,{...ports,verify(...args){
     const e=args[1].event;
-    if(e.kind==="success" && e.step==="stop" && e.target===hub && e.session===uuid(31)) {
+    if(e.kind==="success" && e.step==="stop" && e.target===hub && e.session===piSessionId(31)) {
       const history:import("../fleet-record").TargetState["history"] = args[4] ?? [];
-      previous=history.some(entry=>entry.intent.step==="stop" && entry.intent.session===uuid(30) && entry.result?.kind==="success");
+      previous=history.some(entry=>entry.intent.step==="stop" && entry.intent.session===piSessionId(30) && entry.result?.kind==="success");
     }
     return true;
   }});

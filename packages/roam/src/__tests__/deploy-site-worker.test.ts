@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {workerPublicationStage} from '../deploy-publication-pins';
 import {retainedSite} from '../deploy-site-record';
 import {publicationInputs,retainPublication} from '../deploy-publication-inputs';
@@ -158,7 +159,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   entries.push({path:helperFile,size:6,sha256:local.sha256,exec:false});entries.sort((a,b)=>a.path<b.path?-1:1);
   const manifest=canonicalJson({version:1,schema:15,archiveSha256:d,releaseSha256:d,readyAt:1000,pi:'1.2.3',lockSha256:d,entries,build:fixtureBuild.join('\n')});
   const platforms=canonicalJson({version:1,archiveSha256:d,manifestSha256:sha(manifest)})+"\n";
-  const approval={version:1,attempt:run,archiveSha256:d,manifestSha256:sha(manifest),platformsSha256:sha(platforms),hub,controller:id(99),peers:all.slice(1).map(uuid=>({uuid,core:'core'}))};
+  const approval={version:1,attempt:run,archiveSha256:d,manifestSha256:sha(manifest),platformsSha256:sha(platforms),hub,controller:piSessionId(99),peers:all.slice(1).map(uuid=>({uuid,core:'core'}))};
   const workers=map(m=>sha(m)),settings=map(()=>hash({})),window={start:1000,end:Number.MAX_SAFE_INTEGER};
   const retire=disposable?{[machine]:{expectSha256:d,protectSha256:d,disposablePrefixes:[join(root,'trees')],
     counts:{absent:0,stub:0,legacy:0,staleBinding:0,orphanBinding:0,disposable:1,tables:{projects:1},
@@ -166,10 +167,10 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const scope={...(retire?{retire}:{}),cohort:all.map(id=>({id,core:'core'})),limits:map(()=>({partBytes:1024,planBytes:1024})),old:workers,release:d,policy:d,helper:helpers,helperManifestSha256:sha(index),window};
   const cut={id:'ledger-v15' as const,mode,attempt:run,approval:hash(approval),scope:hash(scope),release:d,old:workers,policy:d,helper:scope.helper,helperManifestSha256:scope.helperManifestSha256,window,environment:'isolated' as const};
   const unchanged=phase==='busy'||phase==='unpublished';
-  const sessions=phase==='partial'?([99,44,45] as const).map((n,i)=>({home:{machine,sessionId:id(n),owner:{pid:4001+i,birth:`prior-${i}`},epoch:null,
+  const sessions=phase==='partial'?([99,44,45] as const).map((n,i)=>({home:{machine,sessionId:piSessionId(n),owner:{pid:4001+i,birth:`prior-${i}`},epoch:null,
     role:n===99?'controller' as const:'ordinary' as const,build:presenceBuild(fixtureBuild)},kind:'resident' as const,launcher:'herdr-pane' as const,
     uid:process.getuid!(),createdAt:i+1,boot,core:'core',terminal:`t${i+1}`,placement:{space:'space',tab:'tab'},cwd:root,file:join(root,`session-${n}.jsonl`),provider:'test',model:'test',thinking:'low' as const})):
-    unchanged||phase==='paused-owner'||phase==='stopped'?[{home:{machine,sessionId:id(45),owner:{pid:42,birth:'prior'},epoch:1,role:'ordinary' as const,build:'old'},
+    unchanged||phase==='paused-owner'||phase==='stopped'?[{home:{machine,sessionId:piSessionId(45),owner:{pid:42,birth:'prior'},epoch:1,role:'ordinary' as const,build:'old'},
     kind:'managed' as const,launcher:'herdr-pane' as const,uid:1,createdAt:1,boot,core:'core',terminal:'t2',cwd:root,file:join(root,'session.jsonl'),provider:'test',model:'test',thinking:'low' as const}]:[];
   const priorJobs=phase==='partial'?[{label:'agent.service',mode:'supervisor' as const,node:'/node',path:'/agent',active:true as const,pid:901,birth:'old-service',definitionSha256:d},
     {label:'idle.service',mode:'supervisor' as const,node:'/node',path:'/idle',active:false as const,pid:null,birth:null,definitionSha256:d}]:[];
@@ -181,7 +182,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
     return [s.home.sessionId,data] as const;
   }));
   const spec:MigrationSpec={version:3,retirement:1,schema:15,hub,run,machines:all,readyAt:1000,build:fixtureBuild,archiveSha256:d,releaseSha256:d,authoritySha256:cut.approval,
-    scopeSha256:cut.scope,runtime:'node',rosterSha256:hash(map(()=>d)),drainBudgetMs:120000,settings,homes:phase==='partial'?sessions.map(s=>s.home):[{machine:hub,sessionId:id(99),owner:{pid:1,birth:'a'},epoch:1,role:'controller',build:'old'},...sessions.map(s=>s.home)],
+    scopeSha256:cut.scope,runtime:'node',rosterSha256:hash(map(()=>d)),drainBudgetMs:120000,settings,homes:phase==='partial'?sessions.map(s=>s.home):[{machine:hub,sessionId:piSessionId(99),owner:{pid:1,birth:'a'},epoch:1,role:'controller',build:'old'},...sessions.map(s=>s.home)],
     ...workerPins(run,workers),generations:map(()=>2),cut,cutPin:{attempt:run,sha256:d,bytes:42},
     stages:map((_,i)=>({from:{run,action:'stage' as const,slot:`observe-${String(i+1).repeat(32)}`},artifact:{name:'stage.json',bytes:1,sha256:d},receipt:{name:'receipt.json',bytes:1,sha256:d}})),
     snapshots:map((_,i)=>({from:{run,action:'snapshot' as const,slot:`observe-${String(i).repeat(32)}`},artifact:{name:'snapshot.json',bytes:1,sha256:d}}))};
@@ -353,6 +354,13 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const handlers=boundJobSource(site,run,bindings).handlers;
   return {site,head,bindings,handlers,q,permit,from,replay,loader,directory,retained,documents,scope,scenario,approval,spec,write,ports};
 }
+
+it('rejects a stop order that omits a local quiesce owner',async()=>{
+  const {site,head,ports}=await fixture('paused-owner');
+  const probe={session:piSessionId(45),command:{path:'/fixture/idle',argv:[],sha256:d},timeoutMs:5000,deferMs:1,maxDefers:0};
+  Object.assign(fake.snapshot,{quiesce:[probe]});
+  await expect(retainedSite(site,run,{expectedHead:head,ports})).rejects.toThrow('trial-snapshot-quiesce');
+});
 
 it('driveTrial reopens the completed eight-site record after a lost report, without launching anything',async()=>{
   const {scenario,spec,site,scope,approval,directory,write}=await fixture('restore');
@@ -1024,10 +1032,19 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   }
   const hc={async coreId(){return 'core';},async terminals(){return {complete:true,terminals:[...children.values()].map(child=>({id:child.terminal,state:'live' as const}))};},
     async run(){throw Error('ordinary transport forbidden');}};
+  // The fake child can only bind after terminalRun releases the spawn lock.
+  // Drive the launch clock from that child's adoption, not from disk latency.
+  const started=new Map<string,(work:Promise<void>)=>void>();
   const ports={readInputs,setLabels:async()=>{},verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,
-    exact:async()=>({hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
-      env:{SPIDER_GLOBAL_ROOT:f.site.root,PI_CODING_AGENT_DIR:f.site.agentDir},bootId:async()=>boot,limits:async()=>({soft:1024,hard:100000}),shell:'/bin/sh',
-      machineId:f.site.machine,core:{session:'fixture',socket:'/socket',coreId:'core'},launchMs:1000,reconcileMs:1000}}),
+    exact:async(_site:Site,_inputs:unknown,q:Request)=>{
+      let elapsed=0;
+      const adopted=new Promise<void>(resolve=>started.set(q.action,resolve));
+      void adopted.catch(()=>{}); // The child may fail before the first wait.
+      return {hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
+        env:{SPIDER_GLOBAL_ROOT:f.site.root,PI_CODING_AGENT_DIR:f.site.agentDir},bootId:async()=>boot,limits:async()=>({soft:1024,hard:100000}),shell:'/bin/sh',
+        machineId:f.site.machine,core:{session:'fixture',socket:'/socket',coreId:'core'},launchMs:1000,reconcileMs:1000,
+        now:()=>elapsed,wait:async(ms:number)=>{await adopted;elapsed+=ms;}}};
+    },
     replayInfo:async(_site:Site,_core:unknown,terminal:string)=>created.get(terminal),
     terminalInfo:async(_site:Site,_core:unknown,terminal:string)=>{const entry=[...children.entries()].find(([,child])=>child.terminal===terminal)!;
       return {core:'core',terminal,live:true,cwd:f.site.root,session:entry[0],operation:entry[1].action,pid:entry[1].pid,argv:entry[1].argv};},
@@ -1046,7 +1063,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
         const lock=await claimIdLock(stateRoot,session,{pid:child.pid,startIdentity:child.birth},probe,{bootId:async()=>boot,handoff:{operationId:action,nonce:handoff.nonce,file:row.file}});
         locks.push(lock);await leases.adopt(row.file,handoff.leaseToken,{pid:child.pid,startIdentity:child.birth});await removeLaunchHandoff(stateRoot,action);
       })();
-      childWork.push(work);void work.catch(()=>{});
+      childWork.push(work);started.get(action)!(work);
       launches.push(session);return {terminal:child.terminal};
     },
   } as unknown as RestartPorts;

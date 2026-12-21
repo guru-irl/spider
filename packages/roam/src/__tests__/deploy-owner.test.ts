@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import {bindCut,describeCutScope,readCut,retainCut,type Scope} from '../deploy-cut-approval';
 import {spentApproval,spentDigest} from '../deploy-spent';
@@ -270,7 +271,7 @@ async function launchFixture(onTestFinished:(fn:() => void|Promise<void>) => voi
   vi.stubEnv("HC_SOCKET",pinnedSocket); vi.stubEnv("HC_TERMINAL_SOCKET","");
   const sha = "a".repeat(64), hub = "00000000-0000-4000-8000-000000000001";
   const release = {archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"fixture",lockSha256:sha,readyAt:1,schema:14};
-  const approval = {version:1 as const,attempt:"00000000-0000-4000-8000-000000000004",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:"fixture"};
+  const approval = {version:1 as const,attempt:"00000000-0000-4000-8000-000000000004",archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers:[],controller:piSessionId(1)};
   async function startFromParent():Promise<{run:string;cli:string}> {
     const starterFile = join(base,"starter.mjs");
     await writeFile(starterFile,`${loader}${routeGuard}const {launchDeploy}=await import(${JSON.stringify(sourceModule)});const result=await launchDeploy(${JSON.stringify(root)},${JSON.stringify({release,approval})});process.stdout.write(JSON.stringify(result)+'\\n');setInterval(()=>{},1000);`,{mode:0o600});
@@ -302,9 +303,9 @@ test("the apply owner child acknowledges before the launcher releases the approv
   const release={...f.release,schema:15};
   const ids=[hub,...Array.from({length:7},(_,i)=>`00000000-0000-4000-8000-00000000001${i}`)];
   const peers=ids.slice(1).map((uuid,i)=>({uuid,core:`core-${i}`}));
-  const approval={...f.approval,attempt:run,controller:hub,peers};
+  const approval={...f.approval,attempt:run,controller:piSessionId(1),peers};
   const machines=[{uuid:hub,core:'core-one'},...peers].map(({uuid:id,core})=>({id,core,build:sha}));
-  const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helperManifestSha256:sha,
+  const scope:Scope={machines,controller:piSessionId(1),router:piSessionId(2),command:sha,successor:null,helperManifestSha256:sha,
     helper:helperPins(ids,sha),policy:sha,release:sha,environment:'isolated',limits:Object.fromEntries(ids.map(id=>[id,{partBytes:1000,planBytes:2000}]))};
   const window={start:0,end:Number.MAX_SAFE_INTEGER},desc=describeCutScope(scope,window);
   for(const path of [dir,join(base,'approvals'),join(base,'approval-attempts')])await mkdir(path,{mode:0o700,recursive:true});

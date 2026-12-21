@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {parseDeployPolicy} from '../deploy-ledger-policy';
 import * as nativePolicy from '../deploy-native-policy';
 import {nativeFixture} from './deploy-native-fixture';
@@ -85,14 +86,14 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
   const pins=workerPins(run,{[hub]:worker});
   const stage:Stage={archiveSha256:sha,workerSha256:worker,node:{path:process.execPath,sha256:sha},
     manifest:{artifact:{name:"tree.json",bytes:100,sha256:worker},from:pins.bootstrap[hub]}};
-  const approval={attempt:run,hub,controller:hub,archiveSha256:sha,platformsSha256:sha};
+  const approval={attempt:run,hub,controller:piSessionId(1),archiveSha256:sha,platformsSha256:sha};
   const reserves={v:2,machines:{[hub]:{platform:'darwin' as const,arch:'arm64' as const,native:nativeFixture(true),nodePath:process.execPath,restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:["/fixture/sessions"],
     formerWriters:[{path:"/fixture/repo/store.db",scope:"repo"}],state:["/fixture/state"]},
     managers:[{kind:"launchd",id:"fixture.service",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}},
       {kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}}],
     shim:{path:"/loader",sha256:sha}}}};
   const cut={attempt:run,release:sha,mode:'trial',helperManifestSha256:sha,helper:{[hub]:{nativeFrom:'policy',sha256:sha,platform:'darwin',arch:'arm64',nodePath:stage.node.path}},policy:digest(reserves),approval:digest(approval),old:{[hub]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
-  const retained={cut,context:{router:run},archive:sha,scope:{cohort:[{id:hub,core:"local"}]}};
+  const retained={cut,context:{router:piSessionId(2)},archive:sha,scope:{cohort:[{id:hub,core:"local"}]}};
   const doc={approval,cut};
   const save=(name:string,value:unknown)=>writeFileSync(join(dir,name),canonicalJson(value),{mode:0o600});
   mkdirSync(join(root,'roam/deploy/cut-inputs'),{mode:0o700});
@@ -493,24 +494,24 @@ test("the reader pins the same session digest as preflight, including the launch
   write(bundle,fixtureBuild.map(line=>`// ${line}`).join("\n"));write(`${bundle}.ready`,fixtureBuild[0]);
   write(join(root,"pkg/dist/roam/cli.mjs"),"cli");write(loader,`// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(bundle)};`);
   write(join(site.agentDir,"settings.json"),"{}",0o600);
-  write(file,[{type:"session",id:hub,cwd:root,version:3},{id:"1",parentId:null,type:"model_change",provider:"test",modelId:"small"},
+  write(file,[{type:"session",id:piSessionId(1),cwd:root,version:3},{id:"1",parentId:null,type:"model_change",provider:"test",modelId:"small"},
     {id:"2",parentId:"1",type:"thinking_level_change",thinkingLevel:"low"}].map(row=>canonicalJson({...row,timestamp:"2026-01-01T00:00:00.000Z"})).join("\n")+"\n",0o600);
   const pid=process.pid,birth=snapshot.snapshotBirth(pid),boot="boot",core="local",address="terminal",selection={provider:"test",model:"small",thinking:"low" as const};
-  const home={machine:hub,role:"ordinary" as const,sessionId:hub,epoch:null,owner:{pid,birth},build:"fixture"};
+  const home={machine:hub,role:"ordinary" as const,sessionId:piSessionId(1),epoch:null,owner:{pid,birth},build:"fixture"};
   const terminal={coreId:core,address,terminalId:"pane",sessionNamespace:"fixture",socket:join(root,"s")};
   vi.spyOn(identity,"readLocalRoamIdentity").mockReturnValue({machineId:hub,role:"hub",enabled:true} as ReturnType<typeof identity.readLocalRoamIdentity>);
   vi.spyOn(config,"loadHerdrConfig").mockReturnValue({core:{binary:"/hc"}} as ReturnType<typeof config.loadHerdrConfig>);
   vi.spyOn(policy,"readMovePolicy").mockReturnValue({sha256:sha} as ReturnType<typeof policy.readMovePolicy>);
   vi.spyOn(manager,"observeJobs").mockResolvedValue([{mode:"hub",label:"hub",node:"/node",path:"/bin",active:true,pid,birth,definitionSha256:sha}]);
   vi.spyOn(owners,"readObservedHome").mockResolvedValue(home);
-  vi.spyOn(locks,"listIdLockOwners").mockResolvedValue([{sessionId:hub,identity:{pid,startIdentity:birth},bootId:boot}]);
+  vi.spyOn(locks,"listIdLockOwners").mockResolvedValue([{sessionId:piSessionId(1),identity:{pid,startIdentity:birth},bootId:boot}]);
   vi.spyOn(locks,"inspectIdLock").mockResolvedValue({identity:{pid,startIdentity:birth},bootId:boot,pendingOperationId:null} as locks.IdLockObservation);
-  vi.spyOn(presence,"createProcessPresence").mockReturnValue({async list(){return [{sessionId:hub,pid,startIdentity:birth,hcAddress:address,mode:"tui",extensionArguments:[],kind:"top-level",sessionFile:file,build:{dirty:false},selection}];}} as unknown as presence.ProcessPresenceStore);
-  vi.spyOn(registry,"createTerminalRegistry").mockReturnValue({async list(){return [{owner:{terminal,cwd:root,sessionId:hub,sessionFile:file},environment:{agentDirectory:site.agentDir}}];}} as unknown as ReturnType<typeof registry.createTerminalRegistry>);
+  vi.spyOn(presence,"createProcessPresence").mockReturnValue({async list(){return [{sessionId:piSessionId(1),pid,startIdentity:birth,hcAddress:address,mode:"tui",extensionArguments:[],kind:"top-level",sessionFile:file,build:{dirty:false},selection}];}} as unknown as presence.ProcessPresenceStore);
+  vi.spyOn(registry,"createTerminalRegistry").mockReturnValue({async list(){return [{owner:{terminal,cwd:root,sessionId:piSessionId(1),sessionFile:file},environment:{agentDirectory:site.agentDir}}];}} as unknown as ReturnType<typeof registry.createTerminalRegistry>);
   vi.spyOn(hc,"observeCoreIdentity").mockResolvedValue(terminal as unknown as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
   vi.spyOn(hc,"invokeCli").mockResolvedValue({address,state:"live",pid,created_ms:12,identity:"terminal",labels:{"herdr.space":"room","herdr.tab":"tab"}});
   const signals=vi.spyOn(process,"kill").mockImplementation(()=>{throw Error("unexpected signal");});
-  const facts=await snapshot.captureSnapshot(site,{run,core,controller:hub},boot);
+  const facts=await snapshot.captureSnapshot(site,{run,core,controller:piSessionId(1)},boot);
   const session={home:{...home,role:"controller" as const},kind:"resident" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:12,boot,core,terminal:"pane",placement:{space:"room",tab:"tab"},cwd:root,file,...selection};
   expect(facts).toMatchObject({homes:[session.home],rosterSha256:sessionDigest([session]),settingsSha256:digest({}),policySha256:sha,loader,activeBuild:fixtureBuild.join("\n"),jobs:[{path:"/bin"}]});
   const text="<key>PATH</key><string>/bin:/usr/bin</string>";
@@ -518,14 +519,14 @@ test("the reader pins the same session digest as preflight, including the launch
   vi.spyOn(launchd,"legacyHubServiceDefinition").mockReturnValue({text} as ReturnType<typeof launchd.legacyHubServiceDefinition>);
   vi.mocked(manager.observeJobs).mockResolvedValue([{mode:"hub",label:"legacy",node:"/node",path:"",active:false,pid:null,birth:null,
     definitionSha256:createHash("sha256").update(text).digest("hex")}]);
-  expect((await snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).jobs[0].path).toBe("/bin:/usr/bin");
+  expect((await snapshot.captureSnapshot(site,{run,core,controller:piSessionId(1)},boot)).jobs[0].path).toBe("/bin:/usr/bin");
   write(loader,inertNotice(run).toString());
   write(publication.publishedMarkerPath(site),"{}",0o600);
   const read=vi.spyOn(publication,"readPublishedRecord").mockResolvedValue({path:join(root,"pkg/.spider-deploy/published.json"),sha,manifestSha256:sha,bytes:Buffer.alloc(0)});
-  expect((await snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).activeCli).toBe(facts.activeCli);
+  expect((await snapshot.captureSnapshot(site,{run,core,controller:piSessionId(1)},boot)).activeCli).toBe(facts.activeCli);
   expect(read).toHaveBeenCalledWith(site,{mode:"inert",run});
   write(loader,`// unverified\n  const bundle = ${JSON.stringify(bundle)};`);
-  await expect(snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).rejects.toThrow("snapshot-loader");
+  await expect(snapshot.captureSnapshot(site,{run,core,controller:piSessionId(1)},boot)).rejects.toThrow("snapshot-loader");
   expect(signals).not.toHaveBeenCalled();
 });
 
@@ -564,11 +565,11 @@ test('a lost stage verification settles from evidence and a forged receipt preve
 
 test('apply accepts only the completed trial owner for keep and recovery',ctx=>{
   const {expected,stage,reserves}=fixture(ctx);
-  const saved:import('../deploy-wire').Session={home:{machine:hub,role:'controller',sessionId:hub,epoch:null,owner:{pid:21,birth:'before'},build:'fixture'},
+  const saved:import('../deploy-wire').Session={home:{machine:hub,role:'controller',sessionId:piSessionId(1),epoch:null,owner:{pid:21,birth:'before'},build:'fixture'},
     kind:'resident',launcher:'herdr-pane',uid:501,createdAt:15,boot:'boot',core:'local',terminal:'old',cwd:'/repo',file:'/file',provider:'test',model:'small',thinking:'low'};
   const owner={...saved,home:{...saved.home,owner:{pid:32,birth:'after'}},terminal:'new',createdAt:23};
   const observed=(row:typeof saved)=>draftObservation.restarterInventory(501,{units:[],shells:[],cron:[],panes:[{
-    address:row.terminal,session:hub,createdAt:row.createdAt,...row.home.owner!,keep:true,resume:null}]});
+    address:row.terminal,session:piSessionId(1),createdAt:row.createdAt,...row.home.owner!,keep:true,resume:null}]});
   const config=parseDeployPolicy(Buffer.from(canonicalJson(reserves))).machines[hub];
   config.restarters=observed(saved);
   const bound={run,core:'local'},facts={...expected,restarters:observed(owner),sessions:[owner]};

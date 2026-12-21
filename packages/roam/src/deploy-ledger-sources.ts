@@ -502,7 +502,11 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     const runtime=scanPrivateState(site,new Set([...files.keys(),...retiredPaths]));
     const budget={remaining:LIMIT-runtime.selected.size};
     const walked=scan(top,file=>file===runtime.root || pruned(file),budget);
-    for(const file of runtime.selected)walked.add(file);
+    for(const file of runtime.selected){
+      walked.add(file);
+      // Keep each selected sidecar under its actual name, including mixed case.
+      if(!files.has(file) && !retiredPaths.has(file))state.add(file);
+    }
     const auxiliary = [join(site.root,"usage.db"),join(roam,"intercom","queue.db")];
     for (const file of auxiliary) if (walked.has(file)) {if (files.has(file)) fail(); state.add(file);}
     for (const name of ["locks","v0-locks","move-folder-locks"]) {
@@ -580,7 +584,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
       directory(r);
       if ([...transcriptRoots].some(other => other !== r && inside(other,r))) fail();
       state.add(r);
-      for (const file of walked) if (inside(r,file) && file.endsWith(".jsonl")) state.add(file);
+      for (const file of walked) if (inside(r,file) && /\.jsonl$/i.test(file)) state.add(file);
     }
     for (const file of state) {
       if (!covered(file)) fail();

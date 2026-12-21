@@ -1,3 +1,4 @@
+import { isSessionId } from "./session-id";
 import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import {loadTerminalLaunch,terminalReplay,spentReceipt,verifySpentReceipt,validReplay,type ReplayRequest,type SpentReceipt} from './deploy-terminal-record';
 import {terminalSource} from './deploy-terminal-source';
@@ -243,7 +244,7 @@ export type AbortAuthorizationPorts = {
 };
 export type RestartResult = {owner:RestartedOwner;homes:Home[];terminalMap:Record<string,string>;artifacts:Artifact[]};
 export function restartSelectionSha256(session:string,selection:RestartSelection):string {
-  if (!uuid.test(session) || !validSelection(selection)) throw Error('restart-input-invalid');
+  if (!isSessionId(session) || !validSelection(selection)) throw Error('restart-input-invalid');
   return createHash('sha256').update(canonicalJson({session,...selection})).digest('hex');
 }
 function verifyPi(input:RestartInputs['pi']):void {

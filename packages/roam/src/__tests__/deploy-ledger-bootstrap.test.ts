@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -177,7 +178,7 @@ it("stale build or a different live selection refuses before maintenance", () =>
   const {root,site} = fixture(), file = join(root,"session.jsonl"), revision = "b".repeat(40);
   const marker = `SPIDER_BUILD_ID=bbbbbbb@2026-01-01T00:00:00.000Z v0.1.0\nSPIDER_BUILD_COMMIT=${revision}`;
   const rows = [
-    {type:"session",version:3,id:run,timestamp:"2026-01-01T00:00:00.000Z",cwd:root},
+    {type:"session",version:3,id:piSessionId(1),timestamp:"2026-01-01T00:00:00.000Z",cwd:root},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"fixture",modelId:"router"},
     {type:"thinking_level_change",id:"b",parentId:"a",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"},
     {type:"message",id:"c",parentId:"b",timestamp:"2026-01-01T00:00:03.000Z",message:{role:"assistant",provider:"physical",model:"different",content:[],timestamp:1}},
@@ -185,11 +186,11 @@ it("stale build or a different live selection refuses before maintenance", () =>
   writeFileSync(file,rows.map(row => JSON.stringify(row)).join("\n")+"\n",{mode:0o600});
   const label = "bbbbbbb@2026-01-01T00:00:00.000Z v0.1.0";
   const approved = {revision,tree:"1".repeat(64),marker,bundle:"2".repeat(64),executable:"3".repeat(64),helper:"4".repeat(64)};
-  const session = {home:{sessionId:run,machine:site.machine,epoch:1,owner:{pid:41,birth:"birth"},role:"ordinary" as const,build:label},
+  const session = {home:{sessionId:piSessionId(1),machine:site.machine,epoch:1,owner:{pid:41,birth:"birth"},role:"ordinary" as const,build:label},
     kind:"managed" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:1,boot:"boot",core:"core",terminal:"term",cwd:root,file,
     provider:"fixture",model:"router",thinking:"high" as const};
   const evidence:LegacyBuildEvidence = {machine:site.machine,approved,installed:{revision,tree:approved.tree,marker,bundle:approved.bundle,helper:approved.helper},sessions:[session],
-    census:{complete:true,unknown:0,owners:[{session:run,pid:41,birth:"birth",uid:session.uid,boot:"boot",build:label,bundle:approved.bundle,executable:approved.executable}]}};
+    census:{complete:true,unknown:0,owners:[{session:piSessionId(1),pid:41,birth:"birth",uid:session.uid,boot:"boot",build:label,bundle:approved.bundle,executable:approved.executable}]}};
   expect(() => assertLegacyBuildEvidence(evidence)).not.toThrow();
   for (const bad of [
     {...evidence,installed:{...evidence.installed,marker:marker.replace("2026-01-01","2026-01-02")}},
@@ -320,8 +321,8 @@ it("a temporary listener records the live restored selection once", async () => 
   registerLegacySelectionProbe(pi, async (value:unknown) => { observations.push(value); });
   const start = listener!;
   await start({reason:"startup"},{model:{provider:"fixture",id:"router"},thinkingLevel:"high",
-    sessionManager:{getSessionId:() => run,getSessionFile:() => "/session.jsonl",getLeafId:() => "leaf"}});
-  expect(observations).toEqual([{session:run,file:"/session.jsonl",leaf:"leaf",provider:"fixture",model:"router",thinking:"high",pid:process.pid}]);
+    sessionManager:{getSessionId:() => piSessionId(1),getSessionFile:() => "/session.jsonl",getLeafId:() => "leaf"}});
+  expect(observations).toEqual([{session:piSessionId(1),file:"/session.jsonl",leaf:"leaf",provider:"fixture",model:"router",thinking:"high",pid:process.pid}]);
   expect(listener).toBeUndefined();
   await start({reason:"reload"},{model:{provider:"other",id:"other"},thinkingLevel:"low",sessionManager:{}});
   expect(observations).toHaveLength(1);
@@ -333,7 +334,7 @@ it("malformed restored-session paths cannot produce selection evidence", async (
   const pi = {on(_name:string,handler:(event:unknown,ctx:unknown)=>Promise<void>) {listener = handler; return () => {};},getThinkingLevel:() => "high"};
   registerLegacySelectionProbe(pi,async (value:unknown) => {observations.push(value);});
   await expect(listener!({reason:"startup"},{model:{provider:"fixture",id:"router"},thinkingLevel:"high",
-    sessionManager:{getSessionId:() => run,getSessionFile:() => "/bad\npath",getLeafId:() => "leaf"}})).rejects.toThrow();
+    sessionManager:{getSessionId:() => piSessionId(1),getSessionFile:() => "/bad\npath",getLeafId:() => "leaf"}})).rejects.toThrow();
   expect(observations).toEqual([]);
 });
 

@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {nativeFixture} from './deploy-native-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import { ddFlags, syncVersion } from "../transport";
@@ -49,7 +50,7 @@ test("reads only the route bound to the active run", async ({ onTestFinished }) 
   const input = {
     release: { archiveSha256: sha, releaseSha256: sha, build: fixtureBuild.join("\n"), pi: "fixture", lockSha256: sha, readyAt: 1, schema: 14 },
     approval: { version: 1, attempt: other, archiveSha256: sha, manifestSha256: sha, platformsSha256: sha,
-      hub: "00000000-0000-4000-8000-000000000001", peers: [], controller: "fixture" },
+      hub: "00000000-0000-4000-8000-000000000001", peers: [], controller: piSessionId(1) },
   };
   const route = { socket: join(root, "fixture.sock"), coreId: "core-one" };
   const active = { version: 1, run, inputSha256: createHash("sha256").update(canonicalJson({ input, route })).digest("hex"),
@@ -76,7 +77,7 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
   await new Promise<void>((done,reject) => {server.once("error",reject); server.listen(socket,done);});
   await mkdir(join(root,"roam","deploy"),{recursive:true,mode:0o700});
   const input = {release:{archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"fixture",lockSha256:sha,readyAt:1,schema:14},
-    approval:{version:1,attempt:other,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub:"00000000-0000-4000-8000-000000000001",peers:[],controller:"fixture"}};
+    approval:{version:1,attempt:other,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub:"00000000-0000-4000-8000-000000000001",peers:[],controller:piSessionId(1)}};
   const pinned = {socket,coreId:"hub-core"}, active = {version:1,run,inputSha256:createHash("sha256").update(canonicalJson({input,route:pinned})).digest("hex"),
     input,route:pinned,phase:"reserved",startedAt:1};
   await writeFile(join(root,"roam","deploy","active.json"),canonicalJson(active),{mode:0o600});
@@ -633,7 +634,7 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const pins=workerPins(run,{[target]:sha}), hash=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
   const stage={...f.stage,manifest:{artifact:{name:"tree.json",sha256:sha,bytes:100},from:pins.bootstrap[target]}};
   const hub={root,agentDir:join(root,"agent"),machine:other,role:"hub",runDir:join(root,"roam/deploy/runs")};
-  const approval={attempt:run,hub:other,controller:other,archiveSha256:sha,platformsSha256:sha};
+  const approval={attempt:run,hub:other,controller:piSessionId(1),archiveSha256:sha,platformsSha256:sha};
   const managerRoute={coreId:"box-core",socket:"/fixture/core.sock"},label="spider-roam-supervisor-v0.service";
   const section={platform:'linux' as const,arch:'x64' as const,native:nativeFixture(),nodePath:stage.node.path,restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:[],formerWriters:[],state:[]},
     managers:[{kind:"systemd",id:label,owner:501,route:managerRoute}],shim:{path:"/loader",sha256:sha}};
@@ -644,7 +645,7 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
     [other]:{nativeFrom:'policy',sha256:sha,nodePath:hubSection.nodePath,platform:hubSection.platform,arch:hubSection.arch},
   };
   const cut={mode:"trial",release:sha,helper,helperManifestSha256:sha,policy:hash(policy),old:{[target]:sha,[other]:sha},attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
-  const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"},{id:other,core:"hub-core"}]},context:{router:run}};
+  const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"},{id:other,core:"hub-core"}]},context:{router:piSessionId(2)}};
   const doc=canonicalJson({approval,cut});
   await writeFile(join(dir,"cut.json"),doc,{mode:0o600});
   await writeFile(join(dir,"cut-pin.json"),canonicalJson({pin:{attempt:run,sha256:hash(doc),bytes:doc.length},cut}),{mode:0o600});

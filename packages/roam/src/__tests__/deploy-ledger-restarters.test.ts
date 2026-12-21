@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -31,7 +32,7 @@ import {savePause} from '../maintenance-cli';
 import {actionId,encodeRequest,type Request,type TrialRequest} from '../deploy-wire';
 
 const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-const session = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const session = piSessionId(), nonce = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const supervisor = 'spider-roam-supervisor-v0.service';
 const terminals = { t1: 't2' };
 
@@ -263,7 +264,7 @@ it.each(['before-disable','after-disable','after-stop'] as const)
   const digest=(v:unknown)=>createHash('sha256').update(Buffer.isBuffer(v)?v:Buffer.from(canonicalJson(v))).digest('hex');
   const mode=interrupted==='after-stop'?'apply':'trial';let latched=false,actorAlive=false;
   const spec={run,workers:{[f.site.machine]:'c'.repeat(64)},generations:{[f.site.machine]:admission.generation},cut:{mode}};
-  const specSha256=digest(spec),nonce=session;
+  const specSha256=digest(spec);
   f.pause.action=actionId(run,f.site.machine,'pause',specSha256,0);
   mkdirSync(join(f.site.runDir,run,f.pause.action,'act'),{recursive:true,mode:0o700});
   if(interrupted==='before-disable')f.state.lostBefore='disable';
@@ -317,7 +318,7 @@ it.each(['before-disable','after-disable','after-stop'] as const)
   const handlers=mode==='apply'?applyJobSource(bindings,head).handlers:siteHandlers(bindings);
   const request={run,action:'e'.repeat(64),slot:'act',verb:'recover-manager',inputsSha256:'f'.repeat(64)} as TrialRequest;
   const invoke=async()=>{
-    const result=await handlers['recover-manager'](f.site,request,{head,nonce:session});
+    const result=await handlers['recover-manager'](f.site,request,{head,nonce});
     if(result.status==='held')throw Error(result.reason);return result.status;
   };
   await expect(recoverIncompleteManagers(state as unknown as migration.MigrationState,async()=>({recoverManager:invoke}),false)).rejects.toThrow('pause-recovery-incomplete');
@@ -791,7 +792,7 @@ it('keeps a stopped original cold while restoring only the surviving pane after 
   const a={address:'t1',createdAt:10,pid:30,birth:'linux:10'},b={address:'t2',createdAt:11,pid:31,birth:'linux:11'};
   const c={address:'t3',createdAt:12,pid:32,birth:'linux:12'};
   const epoch={pid:5,birth:'linux:4',startedAt:7000};
-  const bSession='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const bSession=piSessionId();
   const panes=[{original:a,session},{original:b,session:bSession}];
   const writes:string[]=[],synced:string[]=[];
   const view=[{...a,live:false,holder:false,keep:false},{...b,live:true,holder:true,keep:false},{...c,live:true,holder:true,keep:true}];
@@ -868,7 +869,7 @@ it('the ready grant releases only services and the resume actor and observer ver
   const {generation}=admission,head=digest('head'),root=digest('ready'),specSha256=digest('spec'),install=digest('install');
   const jobs=[{mode:'hub-v0' as const,label:hubServiceLabel(f.root,'v0'),definitionSha256:f.definition,node:'/node',path:'/bin',active:true as const,pid:22,birth:'22'}];
   await savePause(f.root,{jobs,phase:'fenced',record:{version:1,run,machine,releaseSha256:specSha256,rosterSha256:specSha256,
-    observedAt:1,expiresAt:2,action:session,preflight:'/fixture',authoritySha256:specSha256,loadersSha256:specSha256,inhibitionSha256:f.prior.artifact.sha256}},null);
+    observedAt:1,expiresAt:2,action:nonce,preflight:'/fixture',authoritySha256:specSha256,loadersSha256:specSha256,inhibitionSha256:f.prior.artifact.sha256}},null);
   write(join(f.root,'settings.json'),settings);write(join(f.root,'extensions/spider.ts'),Buffer.from('successor'));
   const action=trialAction(run,machine,'activate',digest(bytes({head,root})));
   write(artifactPath(site,run,action,'act','loader-exclusion.json'),bytes({version:1,run,root,machine,action,install,specSha256,
@@ -883,7 +884,7 @@ it('the ready grant releases only services and the resume actor and observer ver
     roots:[{intent:{step:'convert',action:parent},result:success},ready],
     children:['db:apply','db:committed'].map(verb=>({verb,target:machine,parent,step:'convert',document:firstApply,result:{outcome:'success'}}))};
   const record={run,site,head:{digest:head},state,current:async()=>state,snapshot:{jobs,staticInspection:{node:'/node'},publication:{serviceSha256:f.definition}}} as unknown as siteRecords.RetainedSite;
-  const roster=vi.spyOn(evidence,'readApplyRoster').mockReturnValue({pause:{action:f.pause.action,nonce:session},inputs:{external:f.prior},roster:{jobs}} as unknown as ReturnType<typeof evidence.readApplyRoster>);
+  const roster=vi.spyOn(evidence,'readApplyRoster').mockReturnValue({pause:{action:f.pause.action,nonce},inputs:{external:f.prior},roster:{jobs}} as unknown as ReturnType<typeof evidence.readApplyRoster>);
   const original=maintenanceJobs.createManagerJobs;
   const started=vi.fn(async()=>{f.state.active=true;f.state.pid=23;f.state.birth='new';return {ok:true} as const;});
   const manager=vi.spyOn(maintenanceJobs,'createManagerJobs').mockImplementation(ports=>({...original(ports),restoreJobs:started}));
@@ -903,13 +904,13 @@ it('the ready grant releases only services and the resume actor and observer ver
   await expect(restrictedService(record,site,root,'start')).rejects.toThrow('restricted-service-conflict');
   const doc=bytes({version:1,run,machine,root,generation,start});
   const q={run,parent:run,action:digest('resume'),target:machine,step:'resume',verb:'resume',role:'act',specSha256,
-    workerSha256:specSha256,inputsSha256:digest(doc),revision:++state.revision,ordinal:7,nonce:session} as Request;
+    workerSha256:specSha256,inputsSha256:digest(doc),revision:++state.revision,ordinal:7,nonce} as Request;
   history.push({intent:{step:'resume',action:q.action},revision:q.revision,ordinal:7,inputsSha256:q.inputsSha256});
   write(artifactPath(site,run,q.action,'inputs','inputs.json'),doc);mkdirSync(join(site.runDir,run,q.action,'act'),{mode:0o700});
   await restrictedResume(record,site).act(site,q);
-  const observed=await restrictedResume(record,site).observe(site,{...q,role:'observe'},session);
+  const observed=await restrictedResume(record,site).observe(site,{...q,role:'observe'},nonce);
   expect(observed.facts.jobs).toEqual([{...jobs[0],pid:23,birth:'new'}]);
   f.state.active=false;
-  await expect(restrictedResume(record,site).observe(site,{...q,role:'observe'},session)).rejects.toThrow('restricted-service-exited');
+  await expect(restrictedResume(record,site).observe(site,{...q,role:'observe'},nonce)).rejects.toThrow('restricted-service-exited');
   expect(started).toHaveBeenCalledTimes(1);
 });

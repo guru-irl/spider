@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import {inertNotice} from '../deploy-legacy-shim';
 import { createHash, randomUUID } from "node:crypto";
@@ -32,7 +33,7 @@ function put(file: string, data: Buffer) {
   writeFileSync(file, data, { flag: "wx", mode: 0o600 });
 }
 function fixture(trial = false, second?: string | string[], mode: "trial" | "apply" = "trial") {
-  const fake = deployFakes(), machine = fake.site.machine, id = randomUUID(), session = randomUUID();
+  const fake = deployFakes(), machine = fake.site.machine, id = randomUUID(), session = piSessionId();
   const root = mkdtempSync(join(realpathSync(tmpdir()), "site-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const site = { ...fake.site, root, role: "hub" as const, runDir: join(root, "roam/deploy/runs") }, directory = join(site.runDir, id);
@@ -446,7 +447,7 @@ test.each([true, false])("a migration stop needs fresh strict evidence, restarte
 test("apply stops three sessions independently and checks cold only on the last", async () => {
   const f = fixture(true, undefined, "apply"), { ports } = boundProviders(f);
   const sessions = [f.record.sessions[0], ...[2, 3].map(pid => ({ ...f.record.sessions[0],
-    home: { ...f.record.sessions[0].home, sessionId: randomUUID(), role: "ordinary" as const, owner: { pid, birth: `b${pid}` } } }))];
+    home: { ...f.record.sessions[0].home, sessionId: piSessionId(), role: "ordinary" as const, owner: { pid, birth: `b${pid}` } } }))];
   f.record.sessions = sessions;
   const roster = bytes({ sessions, jobs: [], external: f.record.external.artifact, writers: f.record.writers.artifact, busy: [] });
   f.record.roster.artifact = ref("roster.json", roster);
@@ -496,7 +497,7 @@ test("migration stop refuses a missing bound provider and an incorrect live-owne
 });
 
 test("apply projects each partial stop and the final full census", async () => {
-  const second = randomUUID(), third = randomUUID(), f = fixture(true, [second, third], "apply");
+  const second = piSessionId(), third = piSessionId(), f = fixture(true, [second, third], "apply");
   const [first, next, last] = f.run.spec.homes;
   await f.capture("stop", {"ledger-live.json":{kind:"live",reading:{owners:[{session:next.sessionId},{session:last.sessionId}]}}},first.sessionId);
   await f.capture("stop", {"ledger-live.json":{kind:"live",reading:{owners:[{session:last.sessionId}]}}},next.sessionId,false,1);
@@ -549,7 +550,7 @@ test("migration publication recognizes a verified peer before any restart", asyn
 
 
 test("only a partial trial stop may report the exact remaining live owners instead of a cold census", async () => {
-  const other = randomUUID();
+  const other = piSessionId();
   const partial = fixture(true, other);
   await partial.capture("stop", { "ledger-live.json": { kind: "live", reading: { owners: [{ session: partial.session }] } } }, other);
   const drift = fixture(true, other);

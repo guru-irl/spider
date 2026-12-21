@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
 import {nativeFixture,writeNativeFixture} from './deploy-native-fixture';
 import {canonicalJson} from '../deploy-wire';
@@ -63,7 +64,7 @@ it('projects all twelve channels from manager, core, shell and cron evidence wit
   const restarters=native.restarterInventory(501,{
     units:['spider-roam-supervisor-v0.service','daily.timer','daily.service','spider-router.service','spider-watchdog.service','com.spider.backup'].map(id=>({id,sha:definition})),
     cron:[definition],shells:[{id:'shell-zprofile',sha:definition}],
-    panes:[{address:'t1',session:'test',createdAt:10,pid:42,birth:'test-birth',keep:true,resume:{argv:['not-published']}}],
+    panes:[{address:'t1',session:piSessionId(),createdAt:10,pid:42,birth:'test-birth',keep:true,resume:{argv:['not-published']}}],
   });
   expect(Object.keys(restarters.channels).sort()).toEqual(['cron','keep','login','recovery','resume','retry','router','shell','side','target','timer','watchdog']);
   for(const pins of Object.values(restarters.channels))expect(pins).toEqual([{id:expect.any(String),owner:501,definitionSha256:expect.stringMatching(/^[0-9a-f]{64}$/),action:'inhibit'}]);

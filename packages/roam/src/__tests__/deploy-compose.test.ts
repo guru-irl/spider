@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import { readFileSync } from "node:fs";
 import { actionId, encodeRequest } from "../deploy-wire";
@@ -30,7 +31,7 @@ function material() {
   const ids=Array.from({length:8},()=>randomUUID()), hub=ids[0],run=randomUUID();
   const peers=ids.slice(1).map((machineId,i)=>({machineId,alias:`Box-${i}`,globalRoot:`/box-${i}`,agentDir:`/agent-${i}`,
     node:"/bin/node",cli:"/entry",pi:"/bin/pi",core:"/bin/hc"}));
-  const approval={version:1 as const,attempt:run,hub,controller:randomUUID(),archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,
+  const approval={version:1 as const,attempt:run,hub,controller:piSessionId(),archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,
     peers:peers.map(p=>({uuid:p.machineId,core:`core-${p.alias}`}))};
   const pins=workerPins(run,Object.fromEntries(ids.map((m,i)=>[m,String(i).repeat(64)])));
   const workers=new Map(ids.map((id,i)=>[id,{archiveSha256:sha,workerSha256:pins.workers[id],

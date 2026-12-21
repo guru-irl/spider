@@ -12,6 +12,7 @@ import type { InhibitionJournal as Ref } from "./deploy-inhibit-types";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 
 export type Window = { start:number; end:number };
 
@@ -55,7 +56,7 @@ function validWindow(w:unknown):w is Window {
   return shape(w,["start","end"]) && uint(w.start) && uint(w.end) && w.start < w.end;
 }
 function validContext(c:unknown):c is Context {
-  return shape(c,["controller","router","command","successor"]) && isMachineId(c.controller) && isMachineId(c.router) && digest(c.command) && (c.successor === null || digest(c.successor));
+  return shape(c,["controller","router","command","successor"]) && isSessionId(c.controller) && isSessionId(c.router) && digest(c.command) && (c.successor === null || digest(c.successor));
 }
 export function validDisposablePrefixes(value:unknown):value is readonly string[] {
   return Array.isArray(value) && value.length>0 && value.every((p,i)=>typeof p==="string" && p.length<=4096 &&

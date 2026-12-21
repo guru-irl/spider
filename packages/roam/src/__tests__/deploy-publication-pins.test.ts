@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {checkInstalledBinding} from '../deploy-physical-install';
 import {inertNotice} from '../deploy-legacy-shim';
 import {mkdtempSync,rmSync,mkdirSync,writeFileSync,symlinkSync,readFileSync} from 'node:fs';
@@ -39,7 +40,7 @@ for(const role of ['box','hub'] as const)test(`the ${role} plan derives publicat
   const publication=await observePublicationFiles(site,stage,prior,[job],directory,pi,'1.6.0');
   const manifest=enc({version:1,archiveSha256,entries:[{path:'dist/roam/cli.mjs',sha256:sha('new cli')},{path:'dist/intercom/broker.mjs',sha256:sha('new broker')}]});
   const platforms=enc({version:1,archiveSha256,manifestSha256:sha(manifest)});
-  const approval={version:1 as const,attempt:run,archiveSha256,manifestSha256:sha(manifest),platformsSha256:sha(platforms),hub:id(1),controller:id(9),peers:[{uuid:id(2),core:'test'}]};
+  const approval={version:1 as const,attempt:run,archiveSha256,manifestSha256:sha(manifest),platformsSha256:sha(platforms),hub:id(1),controller:piSessionId(1),peers:[{uuid:id(2),core:'test'}]};
   const facts={publication,priorGeneration:5,loaderSha256:sha('shim'),jobs:[job],installed:{packageDir:prior,treeSha256:sha('old tree')}};
   const pins=publicationPins(site,stage,approval,manifest,platforms,facts,'1.6.0');
   expect(pins.before).toEqual({tree:sha('old tree'),shim:sha('shim'),unit:sha(definition),launcher:box?sha('old launcher'):null,

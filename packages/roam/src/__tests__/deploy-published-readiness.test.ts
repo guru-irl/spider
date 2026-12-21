@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {expect,it,vi} from 'vitest';
 import {deployFakes} from './deploy-fakes';
 import {readinessForHead} from '../deploy-site-handlers';
@@ -45,7 +46,7 @@ it('refuses another action or head before opening any installed package',async()
 
 function barrier(){
   const {record}=fixture(),run='trial',machine=record.site.machine,root='c'.repeat(64);
-  const home:Home={sessionId:'router',role:'router',build:'before',epoch:1,machine,owner:null};
+  const home:Home={sessionId:piSessionId(),role:'router',build:'before',epoch:1,machine,owner:null};
   const start={version:1 as const,pid:340,birth:'live',grantSha256:'a'.repeat(64)};
   const ready={intent:{step:'ready',action:root},result:{kind:'success'}};
   Object.assign(record,{run,sessions:[{home}]});

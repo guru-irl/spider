@@ -80,8 +80,7 @@ async function receiptSelection(run: FleetRun, file: string): Promise<{ target: 
 // Independent production observers are wired by the join; until then no effect may be scheduled.
 const productionPreconditions: PreconditionSource = async () => {
   const missing = { ok: false as const, reason: "observation-missing" };
-  return { census: { at: 0, homes: [] }, reservation: missing, authority: missing, inhibition: missing,
-    reloadDrain: missing, compatibility: missing, routerHandoff: missing };
+  return { census: { homes: [] }, reservation: missing, authority: missing, compatibility: missing, sites: new Map() };
 };
 function report(run: FleetRun & { refusal?: Reason }, op: Command["op"], io: IO): number {
   if (!uuid.test(run.spec.run) || !Array.isArray(run.next) || !run.next.length) throw new Error("record-invalid");

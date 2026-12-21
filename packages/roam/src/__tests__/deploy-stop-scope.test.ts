@@ -54,15 +54,15 @@ async function fixture(withTerminal = false) {
   const stop={intent:{step:'stop',target:machine,session:first.session.home.sessionId},result:null as null|{kind:string}};
   const specSha256='d'.repeat(64);
   const history:typeof stop[]=[], state={specSha256,targets:[{target:machine,history}],roots:[]};
-  const record={site,run,sessions,approved:{run,snapshots:{[machine]:{from:{run}}},generations:{[machine]:0}},
+  const record={site,run,sessions,approved:{run,workers:{[machine]:'f'.repeat(64)},snapshots:{[machine]:{from:{run}}},generations:{[machine]:0}},
     discovery:{roots:[base],rootIdentities:observeApprovedRoots([base]),transcriptRoots:[agentSessions]},
     snapshot:{rosterSha256:sessionDigest(sessions),writers},state,async current(){return state;}} as unknown as RetainedSite;
-  function launch(address:string){
+  function launch(address:string, generation:number){
     const saved=first.session,session=saved.home.sessionId,action=actionId(run,machine,'restart',specSha256,0);
     const hash=(bytes:string)=>createHash('sha256').update(bytes).digest('hex');
     const {provider,model,thinking}=saved,selection={provider,model,thinking};
     const census={from:{run,action:'c'.repeat(64),slot:'act'},artifact:{name:'census-0123456789abcdef.json',sha256:hash('{}'),bytes:2}};
-    const inputs=parseRestartInputs({version:1,generation:0,sessions:[saved],selection,census,pi:{path:'/bin/pi',sha256:'b'.repeat(64)},
+    const inputs=parseRestartInputs({version:1,generation,sessions:[saved],selection,census,pi:{path:'/bin/pi',sha256:'b'.repeat(64)},
       core:{socket:join(root,'core.sock'),coreId:saved.core},expectedBuild:'build',settingsSha256:'e'.repeat(64),selectionSha256:'f'.repeat(64),strict:'migration'});
     const inputsSha256=hash(canonicalJson(inputs));
     const q={version:1 as const,run,parent:run,action,session,target:machine,ordinal:0,revision:1,intentAt:1,step:'restart' as const,verb:'restart' as const,
@@ -111,14 +111,14 @@ it.each(['no intent','failed','other owner','unexpected lock','extra transcript'
     await expect(f.read()).rejects.toThrow('trial-former-writers-unbound');
   });
 
-async function restart(change:'unmapped'|'same'|'new', reply?:string){
+async function restart(change:'unmapped'|'same'|'new', reply?:string, generation=0){
   const f=await fixture(change!=='unmapped');
   const {root,run,herdr,first,history,stop,machine,read}=f;
   const {sessionId}=first.session.home,key=randomBytes(32);
   stop.result={kind:'success'};history.push(stop);
   await first.lock.release();await first.remove();
   const before=await read(),address=change==='new'?'t99':'t11';
-  const {action,inputsSha256}=f.launch(reply??address);
+  const {action,inputsSha256}=f.launch(reply??address,generation);
   const restart={intent:{step:'restart',target:machine,session:sessionId,action},result:null,inputsSha256};
   history.push(restart);
   writeFileSync(join(root,'roam/config.json'),'{}',{mode:0o600});
@@ -151,10 +151,10 @@ it.each(['unmapped','same','new'] as const)('requires the exact bound launch to 
   await expect(read()).rejects.toThrow('trial-former-writers-unbound');
 });
 
-it.each(['wrong pid','wrong birth','wrong file','wrong cwd','wrong core','wrong address','wrong reply','extra mapping',
+it.each(['wrong pid','wrong birth','wrong file','wrong cwd','wrong core','wrong address','wrong reply','wrong generation','extra mapping',
   'unreferenced marker','unreferenced launch','deleted predecessor','changed launch'] as const)(
   'does not treat %s as a terminal replacement',async change=>{
-    const {terminal,successor,owner,read,before,publish,herdr,second}=await restart('new',change==='wrong reply'?'t77':undefined);
+    const {terminal,successor,owner,read,before,publish,herdr,second}=await restart('new',change==='wrong reply'?'t77':undefined,change==='wrong generation'?1:0);
     const row={...successor};
     if(change==='wrong file')row.file=second.session.file;
     if(change==='wrong cwd')row.cwd=herdr;

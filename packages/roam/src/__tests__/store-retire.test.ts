@@ -2171,3 +2171,17 @@ it('holds a disposable registration whose store identity is retained by a real l
   expect(result.entries).toEqual([]);
   expect(result.held.map(item=>item.reason)).toEqual(['shared-registration']);
 });
+
+it('holds a disposable store referenced through a retained route alias',async()=>{
+  const f=populatedDisposable(),alias=join(f.root,'retained');
+  symlinkSync(f.project,alias);
+  f.edit('INSERT INTO run_routes VALUES (?,?,?)','run','external',join(alias,'.spider','project.db'));
+  const result=await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor]);
+  expect(result.entries).toEqual([]);
+  expect(result.held.map(item=>item.reason)).toEqual(['shared-registration']);
+});
+
+it('refuses an unmapped holder observation for a disposable store',async()=>{
+  const f=populatedDisposable(),port={inspect:async()=>({sessions:[],cwds:[],heldPaths:[join(f.root,'unmapped.db')]})};
+  await expect(selectRetireCandidates(f.root,f.protectFile,port,[f.anchor])).rejects.toThrow('holder-unavailable');
+});

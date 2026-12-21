@@ -1,5 +1,5 @@
-import type { Driver, Migration } from "./deploy-driver-types";
-export type { Driver, Migration } from "./deploy-driver-types";
+import type { Driver, Migration, OwnerMigration } from "./deploy-driver-types";
+export type { Driver, Migration, OwnerMigration } from "./deploy-driver-types";
 import {PlanDecisionPending} from './deploy-ledger-intent';
 import {validHelpers} from './deploy-sync-helpers';
 import type { MachineId } from "@spider/db-core/roam/types";
@@ -48,7 +48,7 @@ export type SitePipeline = {
   authorizeAbort?(run: FleetRun, failed: Entry, request: Request | null): Promise<import("./deploy-abort-driver").AbortGuard | null>;
   restoreInputs?(run: FleetRun, failed: Entry, action: Action): Promise<string>;
 };
-type MigrationBinding = { migration: Migration; cut: Cut; journal: MigrationJournal };
+type MigrationBinding = { migration: OwnerMigration; cut: Cut; journal: MigrationJournal };
 export type DriverPorts = (MigrationBinding | { migration?: never; cut?: never; journal?: never }) & {
   providers: ReadonlyMap<Phase, Provider>;
   sites: ReadonlyMap<MachineId, SitePipeline>;

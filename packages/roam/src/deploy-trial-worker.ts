@@ -4,7 +4,7 @@ import {siteWrites} from './deploy-ledger-write-worker';
 import {repeatWorker} from './deploy-ledger-repeat-journal';
 import {verifyAnswer} from './deploy-apply-decision';
 import { requireDeliveryInputs } from './deploy-trial-authority';
-import { requireColdBeforeBackup } from './deploy-site';
+import { cleanupStage, requireColdBeforeBackup } from './deploy-site';
 import { childProvider, readInputs, type execute } from './deploy-action';
 import { withMigrationRecord, pendingChild } from './deploy-ledger-grant';
 import { ledgerSources, type LedgerSources } from './deploy-ledger-managers';
@@ -69,6 +69,8 @@ function inspectionProviders(state:MigrationState,site:Site,route:TrialWorkerIO[
     if(!io.completeStage)throw Error('trial-capability-unavailable');
     await current();
     const capability=await io.completeStage(q);
+    await current();
+    cleanupStage(site,q.run);
     return {...result,artifacts:[...result.artifacts??[],capability]};
   }};
   return {preflight,stage};

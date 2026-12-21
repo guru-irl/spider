@@ -598,5 +598,5 @@ it.each(["complete","missing shim","missing channel","missing launch","unlisted 
   expect(()=>verify(channels)).toThrow("trial-restarters-missing");
   run("trial-admission-unavailable");
   writeFileSync(join(root,"roam/config.json"),"{}",{flag:"wx",mode:0o600});
-  run("trial-site-bindings-missing");
+  run("trial-hub-identity-unverified");
 });

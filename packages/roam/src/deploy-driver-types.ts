@@ -13,3 +13,6 @@ export type Driver = MigrationDriver & {
 export type Migration = MigrationPlugin<Driver> & {
   completion?(phase:'convert'|'ready',parent:import('./fleet-record').Digest):Promise<import('./deploy-migration').Pin>;
 };
+// Physical legacy hooks belong to the authenticated site worker, not to
+// the owner that schedules child requests across machines.
+export type OwnerMigration = Omit<Migration,'preflight'|'fence'|'restoreShim'>;

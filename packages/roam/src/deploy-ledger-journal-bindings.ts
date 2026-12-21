@@ -1,7 +1,7 @@
 import { retireStep, type RetireStepInputs } from "./deploy-retirement";
 import { childProvider } from './deploy-action';
 import { canonicalJson } from './deploy-wire';
-import type { Driver, Migration } from './deploy-driver-types';
+import type { Driver, OwnerMigration } from './deploy-driver-types';
 import type { DbVerb, Provider } from './deploy-wire';
 import { prepareLedger, type BackupProof } from './deploy-ledger-prepare';
 import { finalSync, withDeliveryPorts, type DeliveryPorts } from './deploy-ledger-delivery';
@@ -166,17 +166,16 @@ export function bindTrialRestore(p:TrialRestoreBindings):DriverEffects['restore'
 }
 
 export type JournalTrialPorts = {
-  legacy: Pick<Migration,'preflight'|'fence'|'restoreShim'>;
   providers: ReadonlyMap<DbVerb,Provider>;
   preparation: Omit<JournalPreparationPorts,'delivery'>;
   delivery: Omit<DeliveryPorts,'publish'>;
 };
 
 /** A28 owns the root and restoration; this plugin only executes the first plan. */
-export function bindJournalTrial(ports:JournalTrialPorts):Migration {return preparationPlugin(ports,'trial');}
-export function preparationPlugin(ports:JournalTrialPorts,mode:'apply'|'trial'):Migration {
+export function bindJournalTrial(ports:JournalTrialPorts):OwnerMigration {return preparationPlugin(ports,'trial');}
+export function preparationPlugin(ports:JournalTrialPorts,mode:'apply'|'trial'):OwnerMigration {
   const required:readonly DbVerb[]=['db:settle','db:list','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'];
-  if (!ports || !ports.legacy || required.some(verb=>typeof ports.providers.get(verb)?.act!=='function' || typeof ports.providers.get(verb)?.observe!=='function'))
+  if (!ports || required.some(verb=>typeof ports.providers.get(verb)?.act!=='function' || typeof ports.providers.get(verb)?.observe!=='function'))
     throw Error('trial-bindings-unavailable');
   const providers=new Map<DbVerb,Provider>(required.map(verb=>[verb,childProvider(ports.providers.get(verb)!)]));
   const retirement=ports.providers.get('catalog:retire');
@@ -184,7 +183,7 @@ export function preparationPlugin(ports:JournalTrialPorts,mode:'apply'|'trial'):
     if (!retirement?.act || !retirement.observe) throw Error('retirement-provider-unavailable');
     providers.set('catalog:retire',retirement);
   }
-  return {...ports.legacy,id:'ledger-v15',providers,
+  return {id:'ledger-v15',providers,
     async prepare(d) {
       if (d.cut.mode!==mode) throw Error('migration-mode-mismatch');
       const bindings=bindJournalPreparation(d,{...ports.preparation,

@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import nodeFs, { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
-import { openDb, openDbReadOnly, openGlobal, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { openDb, openDbReadOnly, openGlobal, openSqliteRaw, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
 import { finalizeExistingRunRow } from "../legacy-finalize";
 import { testScratchPath } from "./helpers/testutil";
@@ -101,6 +102,30 @@ it("does not write events or create files for a missing row or store", () => {
   } finally { reader.close(); }
   expectFileUnchanged(path, before);
   expect(catalog.raw.serialize()).toEqual(catalogBefore);
+});
+
+it("does not alter a replacement file swapped in before the writable open", () => {
+  const { path, entry } = fixture(), replacement = join(root, "replacement.db"), original = join(root, "original.db");
+  const db = openSqliteRaw(replacement);
+  db.exec(V13.worktree); db.pragma("journal_mode = DELETE");
+  db.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('target','owner','worker','running')").run();
+  db.close();
+  const lstat = nodeFs.lstatSync;
+  let observations = 0;
+  const spy = vi.spyOn(nodeFs, "lstatSync").mockImplementation(((file: Parameters<typeof lstat>[0], ...args: unknown[]) => {
+    const result = (lstat as (...values: any[]) => any)(file, ...args);
+    if (String(file) === path && ++observations === 2) { renameSync(path, original); renameSync(replacement, path); }
+    return result;
+  }) as typeof lstat);
+  syncBuiltinESMExports();
+  try { expect(() => finalizeExistingRunRow(entry, { exitCode: 0, result: "complete" })).toThrow(/legacy-run-store-changed/); }
+  finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  const replacementDb = openSqliteRaw(path, { readonly: true, fileMustExist: true });
+  try {
+    expect(replacementDb.pragma("journal_mode", { simple: true })).toBe("delete");
+    expect(replacementDb.prepare("SELECT status FROM runs WHERE id='target'").pluck().get()).toBe("running");
+    expect(replacementDb.prepare("SELECT * FROM run_events").all()).toEqual([]);
+  } finally { replacementDb.close(); }
 });
 
 it("refuses a store whose triggers could write additional tables", () => {

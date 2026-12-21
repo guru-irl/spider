@@ -1,3 +1,4 @@
+import {recoveryCensus} from '../deploy-roster';
 import {claimIdLock} from '@spider/herdr/sessions/id-lock';
 import {helperPins} from './deploy-helper-fixture';
 import { withStartedWorker } from '../deploy-started-worker';
@@ -283,6 +284,21 @@ function temporary() {
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
+it('a verified live writer cannot stand in for a missing or invalid turn observation', async()=>{
+  const f=fixture(),site={...f.site,runDir:temporary()};f.owner(11);
+  const at={run:'00000000-0000-4000-8000-000000000001',action:digest,slot:'act'};
+  mkdirSync(join(site.runDir,at.run,at.action,at.slot),{recursive:true,mode:0o700});
+  async function sample(){
+    const snapshot=await f.scan();expect(snapshot.unknown).toBe(0);
+    return recoveryCensus(site,at,f.saved,new Set(),snapshot);
+  }
+  await expect(sample()).rejects.toThrow('invalid-session');
+  const idle={active:false,seq:1,since:1,renewedAt:2};
+  f.snap.rows[0].presence.turn={...idle,renewedAt:-1};
+  await expect(sample()).rejects.toThrow('invalid-session');
+  f.snap.rows[0].presence.turn=idle;
+  await expect(sample()).resolves.toMatchObject({valid:true,unknown:0,turns:[{state:'idle'}]});
+});
 it('reads non-roster runs from a disposable v14 diagnostic copy', async () => {
   const f = fixture(), root = temporary(), file = join(root, 'spider.db'), config = join(root, 'config');
   const store = openSqliteRaw(file);

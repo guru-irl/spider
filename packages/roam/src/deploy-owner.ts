@@ -1,3 +1,4 @@
+import { trustedDirectory } from "./trusted-directory";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync } from "node:fs";
@@ -50,6 +51,7 @@ export function deployEnv(site:Site):Readonly<NodeJS.ProcessEnv> {
   if (site.machine !== local.machineId || site.role !== local.role) throw Error("site-not-local");
   const home = existing(userInfo().homedir), nodeDir = dirname(process.execPath);
   if (!isAbsolute(nodeDir) || nodeDir.includes(delimiter) || /[\u0000-\u001f\u007f]/.test(nodeDir) || /[\u0000-\u001f\u007f]/.test(home)) throw Error("unsafe-deploy-environment");
+  if (!trustedNode(process.execPath)) throw Error("unsafe-deploy-environment");
   const paths = [nodeDir,"/usr/bin","/bin",...(process.platform === "darwin" ? ["/usr/sbin","/sbin"] : [])];
   return Object.freeze({HOME:home,PATH:[...new Set(paths)].join(delimiter),LANG:process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8",...overrides});
 }
@@ -244,7 +246,7 @@ async function cloneTree(source:string,dest:string,root:string,parents:Set<strin
   const actual = await realpath(source);
   if (actual !== root && !confined(root,actual)) throw Error("operator-source-invalid");
   const info = await lstat(actual);
-  if (info.uid !== process.getuid?.()) throw Error("operator-source-invalid");
+  if (info.uid !== process.getuid?.() || (info.mode & 0o022) || (actual === root && !trustedDirectory(dirname(root)))) throw Error("operator-source-invalid");
   if (info.isDirectory()) {
     if (parents.has(actual)) throw Error("operator-source-cycle");
     await mkdir(dest,{mode:0o700});
@@ -254,14 +256,14 @@ async function cloneTree(source:string,dest:string,root:string,parents:Set<strin
       await cloneTree(join(actual,name),join(dest,name),root,next,skipModules);
     }
     const after = await lstat(actual);
-    if (info.dev !== after.dev || info.ino !== after.ino || info.mtimeMs !== after.mtimeMs) throw Error("operator-source-changed");
+    if (info.dev !== after.dev || info.ino !== after.ino || info.mtimeMs !== after.mtimeMs || info.ctimeMs !== after.ctimeMs) throw Error("operator-source-changed");
     await syncDir(dest); return;
   }
   if (!info.isFile() || info.size > 256*1024*1024) throw Error("operator-source-invalid");
   const input = await open(actual,constants.O_RDONLY|constants.O_NOFOLLOW);
   try {
     const before = await input.stat(), bytes = await input.readFile(), after = await input.stat(), current = await lstat(actual);
-    if (before.dev !== info.dev || before.ino !== info.ino || bytes.length !== info.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== current.ino || before.dev !== current.dev) throw Error("operator-source-changed");
+    if (before.ctimeMs !== info.ctimeMs || after.ctimeMs !== info.ctimeMs || before.dev !== info.dev || before.ino !== info.ino || bytes.length !== info.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== current.ino || before.dev !== current.dev) throw Error("operator-source-changed");
     await copyFile(actual,dest,constants.COPYFILE_EXCL|constants.COPYFILE_FICLONE);
     const out = await open(dest,constants.O_RDONLY|constants.O_NOFOLLOW);
     try {
@@ -298,8 +300,13 @@ async function treeDigest(root:string):Promise<string> {
   }
   await visit(root); return digest.digest("hex");
 }
+function trustedNode(node:string):boolean {
+  if (!trustedDirectory(dirname(node))) return false;
+  const stat=lstatSync(node);
+  return stat.isFile() && (stat.uid===0 || stat.uid===process.getuid?.()) && !(stat.mode & 0o022) && !!(stat.mode & 0o111);
+}
 async function nodeDigest(node:string):Promise<string> {
-  if (!isAbsolute(node) || resolve(node) !== node || await realpath(node) !== node) throw Error("node-invalid");
+  if (!trustedNode(node) || !isAbsolute(node) || resolve(node) !== node || await realpath(node) !== node) throw Error("node-invalid");
   const file = await open(node,constants.O_RDONLY|constants.O_NOFOLLOW);
   try {
     const before = await file.stat();
@@ -443,7 +450,7 @@ async function retireExitedOwner(root:string,a:Active):Promise<void> {
     if (!missingFromDomain(listing,domain,job)) throw Error("owner-unverified");
     output = "";
   }
-  if (registered && (!output.includes(`${target} = {`) || !/\bstate\s*=\s*exited\b/.test(output) || /\bpid\s*=/.test(output))) throw Error("owner-unverified");
+  if (registered && (!output.includes(`${target} = {`) || !/^\s*state[ \t]*=[ \t]*(?:exited|not running)[ \t]*$/m.test(output) || /\bpid\s*=/.test(output))) throw Error("owner-unverified");
   const ack = await getAck(runPath(root,a.run));
   if (ack) {
     if (ack.run !== a.run) throw Error("owner-invalid");

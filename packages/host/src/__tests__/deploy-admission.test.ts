@@ -408,6 +408,12 @@ function reloadFixture() {
     () => true, () => true, () => false, undefined, undefined, () => ({ kind: 'ok' }));
   return { root, reload, notify, issue: () => commands.get('spider-reload')!.handler('', ctx) };
 }
+it('lets initialization reacquire admission after starting reload',async()=>{
+  const {root,reload,issue}=reloadFixture();
+  // The replacement extension takes the same lock before reload can resolve.
+  reload.mockImplementationOnce(()=>maintenance.withMaintenanceLock(root,async()=>{}));
+  await issue();expect(reload).toHaveBeenCalledOnce();
+});
 it('holds reload during restricted reopening after marker removal', async () => {
   const { root, reload, issue } = reloadFixture();
   await setAdmission(root, run, 'closed');

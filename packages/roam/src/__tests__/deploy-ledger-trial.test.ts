@@ -471,7 +471,7 @@ test('eight-site journal replays stops, settlement, backup and lost restore repl
 test('approved eight-site trial settles a lost child reply and restores once through the composed journal',async()=>{
   const f=fixture('isolated'), {root,roster,approval}=f, {sites,cut}=f.driver, {directory,spec:initial}=f.driver.run;
   const {run,hub}=initial, {peers,controller,archiveSha256,manifestSha256,platformsSha256}=approval;
-  cut.window.end=20000;
+  cut.window.end=90_000; // Leave the full startup reserve at the fixed approval clock.
   onTestFinished(()=>{vi.restoreAllMocks();});
   vi.spyOn(Date,'now').mockReturnValue(1500);
   vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
@@ -487,7 +487,7 @@ test('approved eight-site trial settles a lost child reply and restores once thr
     retire:{[hub]:{expectSha256:digest(entries),protectSha256:hash(protect),counts}}};
   writeFileSync(source,bytes(scope),{mode:0o600});
   const {scopeSha256,contextSha256}=describeCutScope(scope,cut.window);
-  const args=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment','isolated','--window-start','1','--window-end','20000'];
+  const args=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment','isolated','--window-start','1','--window-end',String(cut.window.end)];
   const release={archiveSha256,releaseSha256:cut.release,build:fixtureBuild.join('\n'),schema:15,pi:'1.2.3',readyAt:1,lockSha256:hash('lock')};
 const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' as const;},trial:{
   async bindings():Promise<never>{throw Error('not launched');},async pipeline():Promise<never>{throw Error('not launched');},

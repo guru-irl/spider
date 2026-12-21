@@ -42,7 +42,7 @@ const call = (pi: ReturnType<typeof host>, name: string, args: any) => {
   return pi.tools.get(name).execute("direct", args, undefined, undefined, ctx());
 };
 function data(pi: ReturnType<typeof host>) {
-  const c = buildActionCtx(pi as never, { action: "search", cwd: root }, "", root);
+  const c = buildActionCtx(pi as never, { action: "index", cwd: root }, "", root);
   dbs.push(c.db, c.repoDb, c.globalDb); return c;
 }
 function check(pi: ReturnType<typeof host>, name: string, result: any) {
@@ -94,6 +94,7 @@ it("scans structured search snippets for injection separately from the text prev
 
 it("returns typed recall references without exporting raw memory rows", async () => {
   const pi = host(true); const c = data(pi);
+  c.repoDb.openForWrite?.();
   const memory = addMemory(c.repoDb, "repo", { content: "Orchid recall fixture", category: "convention", source: "user", link: "docs/conventions.md", status: "active" });
   const result = await call(pi, "spider_recall", {});
   expect(result.structuredContent).toMatchObject({ outcome: "ok", hits: [{ id: memory.uuid, kind: "memory", source: "docs/conventions.md", snippet: "Orchid recall fixture" }] });

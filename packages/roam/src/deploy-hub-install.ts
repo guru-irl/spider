@@ -1,4 +1,4 @@
-import {enrollmentReady,retainedSelection,snapshotDocuments,type CurrentDocuments,type EnrollmentPolicyPort} from './deploy-hub-enrollment';
+import {retainedSelection,snapshotDocuments,type CurrentDocuments} from './deploy-hub-enrollment';
 import {localChildProbe} from './deploy-action';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -23,7 +23,6 @@ export type HubJoin={
   /** Each new worker process independently opens its enrolled local authority. */
   site(site:Site,run:string):SiteBindings;
   currentDocuments:CurrentDocuments;
-  policy:EnrollmentPolicyPort;
   plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'> & {
     preparation:Omit<JournalTrialPorts['preparation'],'verifyPins'>;
     phases:ReadonlyMap<Phase,Provider>;
@@ -35,7 +34,7 @@ export type HubJoin={
 // Registration is process-local. A partial installation must refuse before approval use.
 let joined:HubJoin|undefined;
 export function installHubJoin(ports:HubJoin):void {
-  requireHub(!joined && [ports?.site,ports?.policy?.parse,ports?.policy?.managers,ports?.currentDocuments,ports?.plugin,ports?.ready].every(f=>typeof f==='function'),'join-invalid');
+  requireHub(!joined && [ports?.site,ports?.currentDocuments,ports?.plugin,ports?.ready].every(f=>typeof f==='function'),'join-invalid');
   joined=Object.freeze({...ports});
 }
 export function installedJobSource(site:Site,run:string):TrialJobSource {
@@ -48,10 +47,9 @@ export function boundJobSource(site:Site,run:string,bindings:SiteBindings):Retur
   return trialJobSource(bindings,log.digest);
 }
 export function installedOwner(root:string):DeployPorts {
-  if (!joined) return {prepareOwner:operation=>enrollmentReady(root,operation),migrationAvailable:()=>false};
+  if (!joined) return {async prepareOwner(){throw Error('trial-site-bindings-missing');},migrationAvailable:()=>false};
   const ports=joined;
   return {trial:hubOwner(root,ports),async prepareOwner(operation){
-    await enrollmentReady(root,operation);
     await ports.ready(root,operation);
   }};
 }
@@ -87,7 +85,7 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
     async bindings(owner,header) {
       const {spec,facts}=header,hub=owner.sites.get(spec.hub)?.ctx.site;
       requireHub(hub && hub.root===root && spec.stages && spec.snapshots && facts,'owner-authority');
-      documents=snapshotDocuments(root,owner,header,ports.currentDocuments,ports.policy);
+      documents=snapshotDocuments(root,owner,header,ports.currentDocuments);
       const connected=hubChannel(owner,spec,facts,documents);
       channel=connected;
       return {...physicalBindings(connected,spec,hub,async()=>{

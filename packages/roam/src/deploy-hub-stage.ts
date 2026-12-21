@@ -87,5 +87,6 @@ export async function checkedSiteStage(root:string,owner:OwnerDeployment,target:
   const {activeBuild,activeCli,activeSha256,freeBytes,detachedPath}=facts;
   const stage=await checkStage(owner.sites.get(target)!.ctx.site,owner.release,owner.index,owner.archive,
     {...at,activeBuild,activeCli,activeSha256,freeBytes,servicePath,detachedPath},result);
+  requireStage(stage.service.deployPin && `v${stage.service.deployPin.nodeVersion}`===facts.staticInspection.nodeVersion,'snapshot-inspection');
   return {ref,stage,generation:facts.priorGeneration+2};
 }

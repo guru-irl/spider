@@ -196,8 +196,8 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   const p:LegacyPorts = {cut,async inventory() {throw Error('catalog-before-stop');},
     async active() {return {revision:rev,build:marker,tree,loaders:[shim]};},async blocked() {return {ok:true};},async verifyStage(_site,q) {expect(q.action).toBe(stageRequest.action);return stage;},
     async probe() {return {scope:cut.scope,policy:cut.policy,build,loaders,space:[{device:"one",free:100,safety:5,reserve}],reservations:[{device:"one",bytes:65,verified:true}],
-      oldSchema:14,newSchema:15,stageRequest,stage,readiness:{fixture:"e".repeat(64),observedFixture:"e".repeat(64),inspection:"f".repeat(64),observedInspection:"f".repeat(64),format:2},
-      wrapper:{approved:"a".repeat(64),observed:"a".repeat(64)},newShim:{approved:"b".repeat(64),observed:"b".repeat(64)}};},
+      oldSchema:14,newSchema:15,stageRequest,stage,readiness:{name:"receipt.json",bytes:123,sha256:"e".repeat(64)},
+      wrapper:{approved:"a".repeat(64),observed:"a".repeat(64)}};},
     readInputs(_site,q,parse) {if (!("inputsSha256" in q) || q.inputsSha256 !== createHash("sha256").update(canonicalJson(inputs)).digest("hex")) throw Error("bad-input");return parse(inputs);}};
   const hooks = legacyHooks(p), capability = await hooks.preflight(site,release,at);
   expect(capability.name).toBe("legacy-capability.json");

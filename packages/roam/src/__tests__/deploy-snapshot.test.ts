@@ -1,3 +1,5 @@
+import { inertNotice } from "../deploy-legacy-shim";
+import * as publication from "../deploy-publication-record";
 import { stageSite } from "../deploy-hub-stage";
 import { createHash } from "node:crypto";
 import childProcess from "node:child_process";
@@ -92,18 +94,15 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
     activeCli:"/fixture/pkg/dist/roam/cli.mjs",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),jobs:[{
       mode:"hub-v0" as const,label:"com.spider.roam.hub-v0",definitionSha256:sha,node:"/fixture/node",path:"/bin",active:true as const,pid:12,birth:"linux:123"}],configSha256:sha};
   const enrollment:enrollmentFacts.EnrollmentFacts={
-    managers:{route:{coreId:"local",socket:"/fixture/core.sock"},owner:{label:`com.spider.deploy.${run}`,pid:12,birth:"linux:123"},
-      expected:[{channel:"retry",label:"fixture.service",definition:sha,owned:true}]},
     managerInventory:{platform:"darwin",uid:501,route:{coreId:"local",socket:"/fixture/core.sock"},listed:["com.spider.roam.hub-v0","fixture.service"],
       units:[{id:"fixture.service",loaded:true,active:false,pid:null,fragment:"/fixture/a.plist",unitFileState:"loaded"},
         {id:"com.spider.roam.hub-v0",loaded:true,active:true,pid:12,fragment:"/fixture/b.plist",unitFileState:"loaded"}]},
     roots:{roots:["/fixture"],formerWriters:[{path:"/fixture/repo/store.db",scope:"repo"}],transcriptRoots:["/fixture/sessions"],state:["/fixture/state"]},
     rootIdentities:[{path:"/fixture",dev:"1",ino:"2"}],
     installed:{packageDir:"/fixture/pkg",treeSha256:sha,archiveSha256:sha,bundleSha256:sha,publishedSha256:sha,
-      handler:{node:"/fixture/node",entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:sha,entrySha256:sha}},
-    staticInspection:{version:"1.2.3",entry:"/fixture/pkg/dist/roam/cli.mjs",entrySha256:sha,node:"/fixture/node",nodeSha256:sha,
+      handler:{node:process.execPath,entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:sha,entrySha256:sha}},
+    staticInspection:{version:"1.2.3",entry:"/fixture/pkg/dist/roam/cli.mjs",entrySha256:sha,node:process.execPath,nodeSha256:sha,
       nodeVersion:"v22.19.0",exit:0,stdoutSha256:createHash("sha256").update("v22.19.0\n").digest("hex")},
-    readiness:{fixture:"/fixture/inspection.json",sha256:sha,inspection:sha,candidate:"/fixture/candidate",newShim:"/fixture/shim",newShimSha256:sha},
     shim:{mode:"active",path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha},
   };
   const capture=vi.spyOn(snapshot,"captureSnapshot").mockResolvedValue(facts);
@@ -149,6 +148,7 @@ test("the staged worker snapshots before a spec with fixed argv and an A08 recei
   expect(f.launch).toHaveBeenCalledTimes(1);
   const cutSha=createHash("sha256").update(readFileSync(join(f.dir,"cut.json"))).digest("hex");
   expect(snapshot.readSiteSnapshot(f.site,result,cutSha,worker)).toEqual(f.expected);
+  expect(()=>snapshot.readSiteSnapshot(f.site,result,cutSha,worker,worker)).toThrow('snapshot-readiness');
   expect(()=>snapshot.readSiteSnapshot(f.site,result,sha,worker)).toThrow();
   f.save(join(receipt.action,result.from.slot,"exit.json"),{pid:process.pid,exit:11,digest:sha});
   await expect(f.settle()).rejects.toThrow();
@@ -246,24 +246,31 @@ test("the snapshot job captures manager state using a synthetic bounded runner",
 test("an unavailable manager observation never publishes snapshot success",async ctx=>{
   const f=fixture(ctx);
   f.inventory.mockRejectedValueOnce(Error("snapshot-managers"));
-  await expect(f.start()).rejects.toThrow();
-  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"unknown",artifacts:[]});
+  await expect(f.start()).rejects.toThrow("snapshot-managers");
+  expect(f.code()).toBe(10);
+  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"failed",artifacts:[{name:"snapshot-hold.json"}]});
+  await expect(f.settle()).rejects.toThrow("snapshot-managers");
+  expect(f.launch).toHaveBeenCalledOnce();
 });
 
 test("an unavailable installed inspection never publishes snapshot success",async ctx=>{
   const f=fixture(ctx,true);
   f.inspect.mockRejectedValueOnce(Error("snapshot-installed"));
-  await expect(f.start()).rejects.toThrow();
-  expect(f.code()).toBe(11);
-  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"unknown",artifacts:[]});
+  await expect(f.start()).rejects.toThrow("snapshot-installed");
+  expect(f.code()).toBe(10);
+  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"failed",artifacts:[{name:"snapshot-hold.json"}]});
+  await expect(f.settle()).rejects.toThrow("snapshot-installed");
+  expect(f.launch).toHaveBeenCalledOnce();
 });
 
 test("an unclassified shim cannot publish snapshot success",async ctx=>{
   const f=fixture(ctx,true);
   f.shimMode.mockRejectedValueOnce(Error("snapshot-shim"));
-  await expect(f.start()).rejects.toThrow();
-  expect(f.code()).toBe(11);
-  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"unknown",artifacts:[]});
+  await expect(f.start()).rejects.toThrow("snapshot-shim");
+  expect(f.code()).toBe(10);
+  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"failed",artifacts:[{name:"snapshot-hold.json"}]});
+  await expect(f.settle()).rejects.toThrow("snapshot-shim");
+  expect(f.launch).toHaveBeenCalledOnce();
 });
 
 test("a malformed transported policy is refused before site capture",async ctx=>{
@@ -286,18 +293,15 @@ test("snapshot receipts require complete, well-formed enrollment facts",async ct
   const q=f.launch.mock.calls[0][1], receipt=parseReceipt(Buffer.from(f.output()));
   const original=strictFleetJson(readFileSync(join(f.dir,q.action,result.from.slot,"snapshot.json"))) as {request:typeof q;boot:string;facts:Record<string,unknown>};
   const enrollment={
-    managers:{route:{coreId:"local",socket:"/fixture/core.sock"},owner:{label:`com.spider.deploy.${run}`,pid:12,birth:"linux:123"},
-      expected:[{channel:"retry",label:"fixture.service",definition:sha,owned:true}]},
     managerInventory:{platform:"darwin",uid:501,route:{coreId:"local",socket:"/fixture/core.sock"},listed:["com.spider.roam.hub-v0","fixture.service"],
       units:[{id:"fixture.service",loaded:true,active:false,pid:null,fragment:"/fixture/a.plist",unitFileState:"loaded"},
         {id:"com.spider.roam.hub-v0",loaded:true,active:true,pid:12,fragment:"/fixture/b.plist",unitFileState:"loaded"}]},
     roots:{roots:["/fixture"],formerWriters:[{path:"/fixture/repo/store.db",scope:"repo"}],transcriptRoots:["/fixture/sessions"],state:["/fixture/state"]},
     rootIdentities:[{path:"/fixture",dev:"1",ino:"2"}],
     installed:{packageDir:"/fixture/pkg",treeSha256:sha,archiveSha256:sha,bundleSha256:sha,publishedSha256:sha,
-      handler:{node:"/fixture/node",entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:sha,entrySha256:sha}},
-    staticInspection:{version:"1.2.3",entry:"/fixture/pkg/dist/roam/cli.mjs",entrySha256:sha,node:"/fixture/node",nodeSha256:sha,
+      handler:{node:process.execPath,entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:sha,entrySha256:sha}},
+    staticInspection:{version:"1.2.3",entry:"/fixture/pkg/dist/roam/cli.mjs",entrySha256:sha,node:process.execPath,nodeSha256:sha,
       nodeVersion:"v22.19.0",exit:0,stdoutSha256:createHash("sha256").update("v22.19.0\n").digest("hex")},
-    readiness:{fixture:"/fixture/inspection.json",sha256:sha,inspection:sha,candidate:"/fixture/candidate",newShim:"/fixture/shim",newShimSha256:sha},
     shim:{mode:"active",path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha},
   };
   const doc={...original,facts:{...original.facts,...enrollment}};
@@ -308,7 +312,7 @@ test("snapshot receipts require complete, well-formed enrollment facts",async ct
   expect(verify(doc)).toMatchObject(enrollment);
   const shared=[{path:"/fixture/repo/store.db",scope:"repo",project:"/fixture/a"},{path:"/fixture/repo/store.db",scope:"repo",project:"/fixture/b"}];
   expect(()=>verify({...doc,facts:{...doc.facts,roots:{...enrollment.roots,formerWriters:shared}}})).toThrow();
-  expect(verify({...doc,facts:{...doc.facts,shim:{...enrollment.shim,mode:"inert"}}})).toMatchObject({shim:{mode:"inert"}});
+  expect(()=>verify({...doc,facts:{...doc.facts,shim:{...enrollment.shim,mode:"inert"}}})).toThrow("snapshot-shim");
   for(const key of Object.keys(enrollment)) {
     const facts={...doc.facts};delete facts[key as keyof typeof enrollment];
     expect(()=>verify({...doc,facts}),key).toThrow();
@@ -316,14 +320,11 @@ test("snapshot receipts require complete, well-formed enrollment facts",async ct
   }
   const withoutPublication=Object.fromEntries(Object.entries(enrollment.installed).filter(([key])=>key!=="publishedSha256"));
   for(const change of [
-    {managers:{...enrollment.managers,route:{...enrollment.managers.route,coreId:"wrong"}}},
-    {managers:{...enrollment.managers,owner:{...enrollment.managers.owner,label:"other"}}},
+    {managerInventory:{...enrollment.managerInventory,route:{...enrollment.managerInventory.route,coreId:"wrong"}}},
     {managerInventory:{...enrollment.managerInventory,uid:502}},
+    {managerInventory:{...enrollment.managerInventory,units:enrollment.managerInventory.units.map(u=>({...u,pid:null,active:false}))}},
     {managerInventory:{...enrollment.managerInventory,listed:[...enrollment.managerInventory.listed,"com.spider.rogue"]}},
-    {managers:{...enrollment.managers,expected:[{...enrollment.managers.expected[0],label:"fixture*"}]}},
-    {managers:{...enrollment.managers,expected:[{...enrollment.managers.expected[0],label:"unapproved.service"}]}},
     {jobs:[{mode:"hub",label:"com.spider.roam.hub",definitionSha256:sha,node:"/fixture/node",path:"/bin",active:true,pid:12,birth:"linux:123"}]},
-    {managers:{...enrollment.managers,expected:[enrollment.managers.expected[0],enrollment.managers.expected[0]]}},
     {jobs:[]},
     {jobs:[{mode:"hub-v0",label:"com.spider.roam.hub*",definitionSha256:sha,node:"/fixture/node",path:"/bin",active:true,pid:12,birth:"linux:123"}]},
     {roots:{...enrollment.roots,roots:["/fixture/../other"]}},
@@ -335,8 +336,6 @@ test("snapshot receipts require complete, well-formed enrollment facts",async ct
     {installed:{...enrollment.installed,handler:{...enrollment.installed.handler,node:"relative"}}},
     {staticInspection:{...enrollment.staticInspection,entrySha256:worker}},
     {staticInspection:{...enrollment.staticInspection,exit:1}},
-    {readiness:{...enrollment.readiness,inspection:"not-a-digest"}},
-    {readiness:{...enrollment.readiness,extra:true}},
     {shim:{...enrollment.shim,mode:"unknown"}},
     {loaderSha256:worker,shim:{...enrollment.shim,sha256:worker}},
     {shim:{...enrollment.shim,fileMode:0o622}},
@@ -346,7 +345,7 @@ test("snapshot receipts require complete, well-formed enrollment facts",async ct
   expect(snapshot.verifySnapshotBytes(q,receipt,originalBytes)).toMatchObject(enrollment);
   expect(()=>snapshot.verifySnapshotBytes(q,{...receipt,nonce:hub},originalBytes)).toThrow("snapshot-conflict");
   expect(()=>snapshot.verifySnapshotBytes(q,{...receipt,effectSha256:worker},originalBytes)).toThrow("snapshot-conflict");
-  const bytes=Buffer.from(canonicalJson({...doc,facts:{...doc.facts,readiness:{...enrollment.readiness,inspection:worker}}}));
+  const bytes=Buffer.from(canonicalJson({...doc,facts:{...doc.facts,staticInspection:{...enrollment.staticInspection,entrySha256:worker}}}));
   expect(()=>snapshot.verifySnapshotBytes(q,receipt,bytes)).toThrow("snapshot-conflict");
 });
 
@@ -366,9 +365,11 @@ test("shim collection pins file identity without inventing its state",({onTestFi
 test("a snapshot with unavailable enrollment facts never publishes success",async ctx=>{
   const f=fixture(ctx,true);
   f.collect.mockReturnValue({shim:{path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha}});
-  await expect(f.start()).rejects.toThrow();
-  expect(f.code()).toBe(11);
-  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"unknown",artifacts:[]});
+  await expect(f.start()).rejects.toThrow("snapshot-roots");
+  expect(f.code()).toBe(10);
+  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"failed",artifacts:[{name:"snapshot-hold.json"}]});
+  await expect(f.settle()).rejects.toThrow("snapshot-roots");
+  expect(f.launch).toHaveBeenCalledOnce();
 });
 
 async function identityProbeHolds(ctx:TestContext,kind:"boot"|"birth") {
@@ -412,9 +413,9 @@ test("an unverified stage cannot run even if its declared pins match",async ctx=
 });
 
 test("over one MiB holds without publishing a successful receipt",async ctx=>{
-  const f=fixture(ctx);f.facts.activeBuild="a".repeat(1048576);
-  await expect(f.start()).rejects.toThrow();expect(f.code()).toBe(11);
-  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"unknown",artifacts:[]});
+  const f=fixture(ctx);f.facts.configSha256="a".repeat(1048576);
+  await expect(f.start()).rejects.toThrow("snapshot-limit");expect(f.code()).toBe(10);
+  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:"failed",artifacts:[{name:"snapshot-hold.json"}]});
   await expect(f.settle()).rejects.toThrow();expect(f.launch).toHaveBeenCalledTimes(1);
 });
 
@@ -482,7 +483,7 @@ test("the reader pins the same session digest as preflight, including the launch
   vi.spyOn(hc,"observeCoreIdentity").mockResolvedValue(terminal as unknown as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
   vi.spyOn(hc,"invokeCli").mockResolvedValue({address,state:"live",pid,created_ms:12,identity:"terminal"});
   const signals=vi.spyOn(process,"kill").mockImplementation(()=>{throw Error("unexpected signal");});
-  const facts=await snapshot.captureSnapshot(site,{core,controller:hub},boot);
+  const facts=await snapshot.captureSnapshot(site,{run,core,controller:hub},boot);
   const session={home:{...home,role:"controller" as const},kind:"resident" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:12,boot,core,terminal:"pane",cwd:root,file,...selection};
   expect(facts).toMatchObject({homes:[session.home],rosterSha256:sessionDigest([session]),settingsSha256:digest({}),policySha256:sha,loader,activeBuild:fixtureBuild.join("\n"),jobs:[{path:"/bin"}]});
   const text="<key>PATH</key><string>/bin:/usr/bin</string>";
@@ -490,9 +491,13 @@ test("the reader pins the same session digest as preflight, including the launch
   vi.spyOn(launchd,"legacyHubServiceDefinition").mockReturnValue({text} as ReturnType<typeof launchd.legacyHubServiceDefinition>);
   vi.mocked(manager.observeJobs).mockResolvedValue([{mode:"hub",label:"legacy",node:"/node",path:"",active:false,pid:null,birth:null,
     definitionSha256:createHash("sha256").update(text).digest("hex")}]);
-  expect((await snapshot.captureSnapshot(site,{core,controller:hub},boot)).jobs[0].path).toBe("/bin:/usr/bin");
+  expect((await snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).jobs[0].path).toBe("/bin:/usr/bin");
+  write(loader,inertNotice(run).toString());
+  const read=vi.spyOn(publication,"readPublishedRecord").mockResolvedValue({path:join(root,"pkg/.spider-deploy/published.json"),sha,manifestSha256:sha,bytes:Buffer.alloc(0)});
+  expect((await snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).activeCli).toBe(facts.activeCli);
+  expect(read).toHaveBeenCalledWith(site,{mode:"inert",run});
   write(loader,`// unverified\n  const bundle = ${JSON.stringify(bundle)};`);
-  await expect(snapshot.captureSnapshot(site,{core,controller:hub},boot)).rejects.toThrow("snapshot-loader");
+  await expect(snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).rejects.toThrow("snapshot-loader");
   expect(signals).not.toHaveBeenCalled();
 });
 

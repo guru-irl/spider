@@ -12,7 +12,7 @@ import { recordIO } from "./fleet-record";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
 import { launchLocalSnapshot } from "./deploy-job";
 import { verifyLocalStage, verifyStage } from "./deploy-stage";
-import { snapshotLimit, validSnapshots, verifySnapshotBytes, type SnapshotRef, type SnapshotMap, type SnapshotFacts } from "./deploy-snapshot";
+import { snapshotLimit, validSnapshots, verifySnapshotHold, verifySnapshotBytes, type SnapshotRef, type SnapshotMap, type SnapshotFacts } from "./deploy-snapshot";
 import { artifactPath, canonicalJson, encodeSnapshot, parseSnapshot, snapshotAction, snapshotArgv, type SnapshotRequest } from "./deploy-wire";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants, lstatSync } from "node:fs";
@@ -547,12 +547,15 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
         !isDeepStrictEqual(exit,{pid:started.pid,exit:jobExit[receipt.outcome],digest:sha256(raw)})) throw Error("snapshot-conflict");
   }
   const ref:SnapshotRef={artifact:receipt.artifacts[0],from:{run,action:"snapshot",slot}};
-  if (receipt.outcome!=="success" || !validSnapshots({[target]:ref},run,[target])) throw Error("snapshot-conflict");
+  const held=receipt.outcome==='failed' && receipt.artifacts.length===1 && ref.artifact.name==='snapshot-hold.json' && ref.artifact.bytes<=4096;
+  if (!held && (receipt.outcome!=="success" || !validSnapshots({[target]:ref},run,[target]))) throw Error("snapshot-conflict");
   let path:string;
   if (route) {
     path=posix.join(dir,`snapshot-${target}-${nonce}.json`);
     if (!lstatSync(path,{throwIfNoEntry:false})) await route.transfer("get",run,q.action,slot,ref.artifact,path,snapshotLimit);
   } else path=file(ref.artifact.name);
+  if (!lstatSync(path,{throwIfNoEntry:false})) throw Error('snapshot-missing');
+  if(held)verifySnapshotHold(q,receipt,privateBytes(path,4096));
   const facts=verifySnapshotBytes(q,receipt,privateBytes(path,snapshotLimit));
   if (facts.installed.treeSha256!==retained.cut.old[target]) throw Error("snapshot-installed");
   return {ref,facts};

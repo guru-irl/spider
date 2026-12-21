@@ -658,12 +658,10 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
     activeCli:"/fixture/pkg/dist/roam/cli.mjs",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),configSha256:sha,
     freeBytes:1000,safetyBytes:10,priorGeneration:0,detachedPath:`${dirname(stage.node.path)}:/bin`,
     jobs:[{mode:"supervisor-v0",label,definitionSha256:sha,node:"/fixture/node",path:"/bin",active:false,pid:null,birth:null}],
-    managers:{route:managerRoute,owner:null,expected:[]},
     managerInventory:{platform:"linux",uid:501,route:managerRoute,listed:[label],units:[{id:label,loaded:true,active:false,pid:null,fragment:"/fixture/unit",unitFileState:"enabled"}]},
     roots:{roots:["/fixture"],transcriptRoots:[],formerWriters:[],state:[]},rootIdentities:[{path:"/fixture",dev:"1",ino:"2"}],
-    installed:{packageDir:"/fixture/pkg",treeSha256:sha,archiveSha256:sha,bundleSha256:sha,handler:{node:"/fixture/node",entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:sha,entrySha256:sha}},
-    staticInspection:{version:"1.2.3",entry:"/fixture/pkg/dist/roam/cli.mjs",entrySha256:sha,node:"/fixture/node",nodeSha256:sha,nodeVersion:"v22.19.0",exit:0,stdoutSha256:hash("v22.19.0\n")},
-    readiness:{fixture:"/fixture/input",sha256:sha,inspection:sha,candidate:"/fixture/candidate",newShim:"/fixture/new-shim",newShimSha256:sha},
+    installed:{packageDir:"/fixture/pkg",treeSha256:sha,archiveSha256:sha,bundleSha256:sha,handler:{node:stage.node.path,entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:stage.node.sha256,entrySha256:sha}},
+    staticInspection:{version:"1.2.3",entry:"/fixture/pkg/dist/roam/cli.mjs",entrySha256:sha,node:stage.node.path,nodeSha256:stage.node.sha256,nodeVersion:"v22.19.0",exit:0,stdoutSha256:hash("v22.19.0\n")},
     shim:{mode:"active",path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha}};
   const bytes=Buffer.from(canonicalJson({request:q,boot:other,facts})),artifact={name:"snapshot.json",bytes:bytes.length,sha256:hash(bytes)};
   f.files.set(`${slot}started.json`,Buffer.from(canonicalJson({pid:123,birth:"linux:42"})));

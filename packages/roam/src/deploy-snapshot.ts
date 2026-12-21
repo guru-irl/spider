@@ -32,7 +32,7 @@ import { artifactPath, snapshotAction, parseSnapshot, parseReceipt, type WireRec
 
 import { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
 import { checkEnrollmentFacts, type EnrollmentFacts } from "./deploy-snapshot-facts";
-import { parseDeployPolicy } from "./deploy-ledger-policy";
+import { parseDeployPolicy, type DeployMachinePolicy } from "./deploy-ledger-policy";
 import { matchManagerInventory } from "./deploy-site-producers";
 export { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
 const hash=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
@@ -207,16 +207,32 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
     activeBuild,activeCli,activeSha256:hash(installed(activeCli,128*snapshotLimit)),jobs:await servicePaths(site)};
 }
 
-export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,workerSha256:string):SnapshotFacts {
+export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,workerSha256:string,stageReceiptSha256?:string):SnapshotFacts {
   const {run,slot}=ref.from;
   if (!validSnapshots({[site.machine]:ref},run,[site.machine])) throw Error("snapshot-invalid");
   const action=snapshotAction(run,site.machine);
   const file=(name:string)=>artifactPath(site,run,action,slot,name);
   const q=parseSnapshot(privateBytes(file("request.json"),65536));
   const receipt=parseReceipt(privateBytes(file("receipt.json"),65536));
+  if (stageReceiptSha256!==undefined && q.stageReceiptSha256!==stageReceiptSha256) throw Error("snapshot-readiness");
   if (q.action!==action || q.run!==run || q.target!==site.machine || q.cutSha256!==cutSha256 || q.workerSha256!==workerSha256 ||
       slot!==`observe-${q.nonce.replaceAll("-","")}` || canonicalJson(receipt.artifacts)!==canonicalJson([ref.artifact])) throw Error("snapshot-invalid");
   return verifySnapshotBytes(q,receipt,privateBytes(file(ref.artifact.name),snapshotLimit));
+}
+
+// Only a bounded fact name crosses the site boundary, never probe output or paths.
+export const snapshotReasons:ReadonlySet<string>=new Set(['snapshot-managers','snapshot-roots','snapshot-installed','snapshot-inspection',
+  'snapshot-shim','snapshot-policy','snapshot-node','snapshot-owner','snapshot-loader','snapshot-build','snapshot-identity',
+  'snapshot-service','snapshot-sessions','snapshot-terminal','snapshot-freeBytes','snapshot-safetyBytes','snapshot-detachedPath',
+  'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture']);
+export function verifySnapshotHold(q:SnapshotRequest,receipt:WireReceipt,bytes:Buffer):never {
+  const [artifact]=receipt.artifacts;
+  if (receipt.run!==q.run || receipt.machine!==q.target || receipt.nonce!==q.nonce || receipt.action!==q.action || receipt.role!=="observe" ||
+      receipt.workerSha256!==q.workerSha256 || receipt.outcome!=="failed" || receipt.artifacts.length!==1 || artifact.name!=="snapshot-hold.json" ||
+      bytes.length>4096 || bytes.length!==artifact.bytes || hash(bytes)!==artifact.sha256) throw Error("snapshot-conflict");
+  const reason=bytes.toString('utf8');
+  if(!snapshotReasons.has(reason))throw Error('snapshot-conflict');
+  throw Error(reason);
 }
 
 export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:Buffer):SnapshotFacts {
@@ -226,29 +242,43 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
       bytes.length>snapshotLimit || bytes.length!==artifact.bytes || hash(bytes)!==artifact.sha256 || receipt.effectSha256!==artifact.sha256) throw Error("snapshot-conflict");
   const doc=strictFleetJson(bytes);
   if (!keys(doc,"boot,facts,request") || doc.boot!==receipt.boot || canonicalJson(doc.request)!==canonicalJson(q) ||
-      !bytes.equals(Buffer.from(canonicalJson(doc))) || !keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,deployPolicySha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managerInventory,managers,policySha256,priorGeneration,readiness,rootIdentities,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim,staticInspection")) throw Error("snapshot-conflict");
+      !bytes.equals(Buffer.from(canonicalJson(doc)))) throw Error("snapshot-conflict");
+  const required={managerInventory:'managers',jobs:'managers',roots:'roots',rootIdentities:'roots',installed:'installed',staticInspection:'inspection',shim:'shim'};
+  for(const [key,reason] of Object.entries(required)) {
+    if(!doc.facts || typeof doc.facts!=='object' || !Object.hasOwn(doc.facts,key))throw Error(`snapshot-${reason}`);
+  }
+  if (!keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,deployPolicySha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managerInventory,policySha256,priorGeneration,rootIdentities,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim,staticInspection")) throw Error("snapshot-conflict");
   if (!Array.isArray(doc.facts.sessions)) throw Error('snapshot-sessions');
   const sessions=doc.facts.sessions.map(parseSession);
   if (sessions.some(s=>s.home.machine!==q.target || s.core!==q.core) || sessionDigest(sessions)!==doc.facts.rosterSha256 ||
       canonicalJson(sessions.map(s=>s.home))!==canonicalJson(doc.facts.homes)) throw Error('snapshot-sessions');
   const policyBytes=Buffer.from(q.policy,'utf8'),policy=parseDeployPolicy(policyBytes),section=policy.machines[q.target];
   if (!section || hash(policyBytes)!==q.policySha256 || doc.facts.deployPolicySha256!==q.policySha256) throw Error('snapshot-policy');
-  checkSnapshotFields(doc.facts,section.reserveBytes,q.stage.node.path,{run:q.run,core:q.core});
+  checkObservedPolicy(doc.facts,section,q.stage.node,{run:q.run,core:q.core});
+  return doc.facts as SnapshotFacts;
+}
+
+/** Both the wire reader and the hub validate against their own policy copy. */
+export function checkObservedPolicy(f:Partial<SiteMeasures>,section:DeployMachinePolicy,node:SnapshotRequest['stage']['node'],
+  bound:{run:string;core:string}):asserts f is SiteMeasures & EnrollmentFacts & {jobs:readonly Job[]} {
+  checkSnapshotFields(f,section.reserveBytes,node.path,bound);
   const roots={roots:section.roots.approved,transcriptRoots:section.roots.transcripts,formerWriters:section.roots.formerWriters,state:section.roots.state};
-  if (canonicalJson(doc.facts.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');
-  const labels=new Set(section.managers.map(manager=>manager.id));
-  if (!matchManagerInventory(section.managers,doc.facts.managerInventory) ||
-      canonicalJson(doc.facts.managerInventory.route)!==canonicalJson(doc.facts.managers.route) ||
-      doc.facts.managers.expected.some(manager=>!labels.has(manager.label)) || doc.facts.jobs.some(job=>!labels.has(job.label))) throw Error('snapshot-managers');
-  const shim=doc.facts.shim,name=relative(doc.facts.installed.packageDir,shim.path);
+  if (canonicalJson(f.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');
+  const {managerInventory}=f;
+  if (!matchManagerInventory(section.managers,managerInventory) || f.jobs.some(job=>{
+    const unit=managerInventory.units.find(row=>row.id===job.label);
+    return !unit || unit.active!==job.active || unit.pid!==job.pid;
+  })) throw Error('snapshot-managers');
+  if (f.staticInspection.node!==node.path || f.staticInspection.nodeSha256!==node.sha256) throw Error('snapshot-inspection');
+  const shim=f.shim,name=relative(f.installed.packageDir,shim.path);
   const inside=!!name && !isAbsolute(name) && name!=='..' && !name.startsWith(`..${sep}`);
   if (inside) {
-    if (typeof shim.tree!=='string' || hash(shim.tree)!==doc.facts.installed.treeSha256) throw Error('snapshot-shim');
+    if (typeof shim.tree!=='string' || hash(shim.tree)!==f.installed.treeSha256) throw Error('snapshot-shim');
     const tree=strictFleetJson(Buffer.from(shim.tree));
     if (!keys(tree,'entries,version') || tree.version!==1 || !Array.isArray(tree.entries) ||
         canonicalJson(tree)!==shim.tree) throw Error('snapshot-shim');
     const entries=tree.entries.filter(row=>keys(row,'exec,kind,mode,path,sha256') && row.path===name.split(sep).join('/'));
     if (entries.length!==1 || entries[0].kind!=='file' || entries[0].sha256!==shim.sha256) throw Error('snapshot-shim');
   } else if (shim.tree!==undefined || !section.shim || section.shim.path!==shim.path || section.shim.sha256!==shim.sha256) throw Error('snapshot-shim');
-  return doc.facts as SnapshotFacts;
+  if (section.shim && (section.shim.path!==shim.path || section.shim.sha256!==shim.sha256)) throw Error('snapshot-shim');
 }

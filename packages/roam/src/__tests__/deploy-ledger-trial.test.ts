@@ -435,8 +435,12 @@ test('approved eight-site trial settles a lost child reply and restores once thr
   vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
   const file=join(root,'release.tgz'), source=join(root,'scope.json'), cohort=sites.map((_,i)=>`site-${i}`);
   const entries=[{kind:'absent-registration'}], protect=bytes([]), counts={absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0};
+  const policy={v:2,machines:Object.fromEntries(sites.map((m,i)=>[m,{reserveBytes:1,roots:{approved:[root],transcripts:[],state:[],formerWriters:[]},
+    managers:[{kind:i?'systemd':'launchd',id:i?'spider-roam-supervisor-v0.service':'com.spider.roam.hub-v0',owner:501,route:{coreId:roster[i].core,socket:'/fixture/core.sock'}}]}]))};
+  const policyFile=join(root,'roam/deploy/cut-inputs',`${digest(policy)}.json`);
+  mkdirSync(dirname(policyFile),{mode:0o700,recursive:true});writeFileSync(policyFile,bytes(policy),{mode:0o600});
   const scope={machines:sites.map((id,i)=>({id,core:roster[i].core,build:cut.old[id]})),controller,router:id(31),command:hash('command'),
-    successor:null,helper:cut.helper,policy:cut.policy,release:cut.release,environment:cut.environment,
+    successor:null,helper:cut.helper,policy:digest(policy),release:cut.release,environment:cut.environment,
     limits:Object.fromEntries(sites.map(m=>[m,{partBytes:1000,planBytes:2000}])),
     retire:{[hub]:{expectSha256:digest(entries),protectSha256:hash(protect),counts}}};
   writeFileSync(source,bytes(scope),{mode:0o600});
@@ -507,7 +511,6 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
     configSha256:hash('config'),loader:'/loader',loaderSha256:hash('loader'),activeBuild:release.build,activeCli:'/fixture/pkg/dist/roam/cli.mjs',activeSha256:hash('cli'),
     jobs:[i ? {mode:'supervisor-v0' as const,label:'spider-roam-supervisor-v0.service',definitionSha256:hash('unit'),node:'/fixture/node',path:'/bin',active:false as const,pid:null,birth:null}
       : {mode:'hub-v0' as const,label:'com.spider.roam.hub-v0',definitionSha256:hash('unit'),node:'/fixture/node',path:'/bin',active:true as const,pid:12,birth:'birth'}],
-    managers:{route:{coreId:roster[i].core,socket:'/fixture/core.sock'},owner:i?null:{label:`com.spider.deploy.${run}`,pid:12,birth:'birth'},expected:[]},
     managerInventory:{platform:i?'linux':'darwin',uid:501,route:{coreId:roster[i].core,socket:'/fixture/core.sock'},
       listed:[i?'spider-roam-supervisor-v0.service':'com.spider.roam.hub-v0'],units:[]},
     roots:{roots:['/fixture','/private'],formerWriters:[],transcriptRoots:['/private'],state:[]},
@@ -516,7 +519,6 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
       handler:{node:'/fixture/node',entry:'/fixture/pkg/dist/roam/cli.mjs',nodeSha256:hash('node'),entrySha256:hash('cli')}},
     staticInspection:{version:'1.2.3',entry:'/fixture/pkg/dist/roam/cli.mjs',entrySha256:hash('cli'),node:'/fixture/node',nodeSha256:hash('node'),
       nodeVersion:'v22.19.0',exit:0,stdoutSha256:hash('v22.19.0\n')},
-    readiness:{fixture:'/fixture/input',sha256:hash('input'),inspection:hash('inspection'),candidate:'/fixture/candidate',newShim:'/fixture/shim',newShimSha256:hash('shim')},
     shim:{mode:'active',path:'/loader',dev:'1',ino:'2',fileMode:0o600,sha256:hash('loader')},
   }));
   const stages=map(m=>({from:{run,action:'stage' as const,slot:`observe-${hash(m).slice(0,32)}`},artifact:{name:'stage.json',bytes:1,sha256:hash(m)},receipt:{name:'receipt.json',bytes:2,sha256:hash(m+'receipt')}}));

@@ -20,12 +20,10 @@ import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {parseReleaseManifest} from './deploy-release';
 
 export type ProbeIO={
-  /** B01 returns the runtime and entry actually reached, not the launch arguments. */
-  reached(nonce:string):Promise<{nonce:string;machine:string;node:string;entry:string;schema:number;helper:string}>;
-  inspect(fixture:string,nonce:string):Promise<{nonce:string;exit:number;stdout:Buffer}>;
+  /** The sync companion has a separate cut pin, not the staged wrapper helper. */
+  syncHelper:string;
   exclusion():Promise<Pick<LegacyProbe,'loaders'|'space'|'reservations'>>;
 };
-type Readiness={fixture:string;sha256:string;inspection:string;candidate:string;newShim:string;newShimSha256:string};
 export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
   const {cut}=approved,run=approved.run;
@@ -35,23 +33,17 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   const helper=()=>approvedHelper(stage,manifest,approval.manifestSha256);
   async function installed(){
     await record.current();
-    const nonce=randomUUID(),reached=await io.reached(nonce);
-    requireSite(reached?.nonce===nonce && reached.machine===site.machine && reached.schema===14 && sha(installedBytes(reached.helper))===cut.helper,'v14-handler');
-    const observed=inspectLegacyInstall(site,install,snapshot,reached);
+    requireSite(sha(installedBytes(io.syncHelper))===cut.helper,'sync-helper');
+    const restoring=state.roots.some(r=>r.intent.step==='restore' && r.intent.target===site.machine);
+    const observed=await inspectLegacyInstall(site,install,snapshot,run,restoring?wrapper().sha256:undefined);
     const boot=await localBootId();
     requireSite(boot && sessions.every(s=>s.boot===boot),'boot-mismatch');
     return {boot,observed,publication:'not-started' as const};
   }
-  async function inspectReadiness(){
-    const pin=record.document<Readiness>('readiness');
-    const before=privateBytes(pin.fixture,16*1024*1024);
-    const fixture=strictFleetJson(before) as {version:number;parts:{content:{version:number}}[]};
-    requireSite(sha(before)===pin.sha256 && fixture.version===1 && fixture.parts?.length && fixture.parts.every(p=>p.content.version===2),'fixture-mismatch');
-    const nonce=randomUUID(),reply=await io.inspect(pin.fixture,nonce);
-    requireSite(reply?.nonce===nonce && reply.exit===0 && reply.stdout.length<=16*1024*1024 && privateBytes(pin.fixture,16*1024*1024).equals(before),'inspection-missing');
-    const result=strictFleetJson(reply.stdout) as {sha256:string;impacts:{machine:string;file:string;status:string}[];verdicts:unknown[]};
-    requireSite(result.sha256===pin.inspection && Array.isArray(result.verdicts) && result.impacts.some(row=>row.machine===site.machine && row.file===pin.candidate && row.status==='candidate'),'inspection-mismatch');
-    return {fixture:pin.sha256,observedFixture:sha(before),inspection:pin.inspection,observedInspection:result.sha256,format:2 as const};
+  function stageReceipt(){
+    const receipt=approved.stages?.[site.machine]?.receipt;
+    requireSite(receipt && canonicalJson(receipt)===canonicalJson(record.document('readiness')),'stage-receipt');
+    return receipt;
   }
   async function census(){
     const os=ledgerPlatform(process.platform);
@@ -92,23 +84,23 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     const {observed}=await installed();
     return {revision:observed.build[1].slice('SPIDER_BUILD_COMMIT='.length),build:observed.build.join('\n'),tree:observed.treeSha256,loaders:[snapshot.loader]};
   },async blocked(){await blocked();return {ok:true};},async probe(){
-    const evidence=await blocked(),active=await ports.active(site),request=stageRequest(),readiness=await inspectReadiness();
-    const pin=record.document<Readiness>('readiness'),guard=wrapper();helper();
+    const evidence=await blocked(),active=await ports.active(site),request=stageRequest(),readiness=stageReceipt();
+    const guard=wrapper(),observedHelper=sha(installedBytes(io.syncHelper));
     const identity={tree:install.treeSha256,marker:snapshot.activeBuild,revision:snapshot.activeBuild.split('SPIDER_BUILD_COMMIT=')[1],bundle:install.bundleSha256,helper:cut.helper};
     return {...evidence,scope:cut.scope,policy:cut.policy,oldSchema:14,newSchema:release.schema,stageRequest:request,stage:await verify(site,request),readiness,
-      wrapper:{approved:guard.sha256,observed:captureLegacyShim(guard.path).sha256},newShim:{approved:pin.newShimSha256,observed:captureLegacyShim(pin.newShim).sha256},
-      build:{machine:site.machine,sessions,approved:{...identity,executable:install.handler.nodeSha256},installed:{...identity,tree:active.tree,revision:active.revision,marker:active.build},census:await census()}};
+      wrapper:{approved:guard.sha256,observed:captureLegacyShim(guard.path).sha256},
+      build:{machine:site.machine,sessions,approved:{...identity,executable:install.handler.nodeSha256},installed:{...identity,helper:observedHelper,tree:active.tree,revision:active.revision,marker:active.build},census:await census()}};
   }};
   const hooks=legacyHooks(ports);
   const inspect:TrialInspection=async (local,q,inputs)=>{
     requireSite(local.machine===site.machine && q.run===run && inputs.activeCli===snapshot.activeCli && inputs.activeSha256===snapshot.activeSha256 &&
       inputs.loader===snapshot.loader && inputs.loaderSha256===snapshot.loaderSha256 && inputs.policySha256===snapshot.policySha256 && inputs.configSha256===snapshot.configSha256,'inspection-drift');
-    await installed();await inspectReadiness();await blocked();await census();wrapper();helper();
+    await installed();stageReceipt();await blocked();await census();wrapper();helper();
     await observeRestarters(site,run,source.route,source.manager);
     return [];
   };
   async function readiness():Promise<SiteReadiness>{
-    await installed();await inspectReadiness();
+    await installed();stageReceipt();
     const evidence=await io.exclusion(),budget=calculateLegacySpace(evidence.space);
     const reserved=evidence.reservations.length===budget.length && budget.every(row=>evidence.reservations.some(r=>r.device===row.device && r.bytes===row.bytes && r.verified));
     const sample=await observeTrialProcesses(site,sessions,basis),machine=site.machine;
@@ -134,7 +126,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
 }
 export type SiteBootstrap={
   hooks:ReturnType<typeof legacyHooks>;inspect:TrialInspection;release:ReturnType<typeof parseReleaseManifest>;
-  installed():Promise<{boot:string;observed:ReturnType<typeof inspectLegacyInstall>;publication:'not-started'}>;
+  installed():Promise<{boot:string;observed:Awaited<ReturnType<typeof inspectLegacyInstall>>;publication:'not-started'}>;
   readiness():Promise<SiteReadiness>;
   arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>):ReturnType<ReturnType<typeof legacyHooks>['restoreShim']>;
 };

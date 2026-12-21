@@ -1,3 +1,4 @@
+import {observeApprovedRoots} from "../deploy-site-producers";
 import {sitePreparation} from '../deploy-site-preparation';
 import {retiredInventoryFromProof} from '../deploy-ledger-sources';
 import * as authority from '../deploy-trial-authority';
@@ -54,7 +55,7 @@ vi.mock('../store-holders',async original=>{
 vi.mock('../deploy-ledger-sources',async original=>({...await original<typeof import('../deploy-ledger-sources')>(),discoverEnrolledSources:async()=>{throw Error('inventory-before-stop');}}));
 vi.mock('../deploy-ledger-writers',async original=>({...await original<typeof import('../deploy-ledger-writers')>(),formerWritersIndependent:async (site:Site)=>({machine:site.machine,stores:[],state:[],transcripts:[]}),observeLedgerWriters:async()=>fake.scan}));
 vi.mock('../deploy-ledger-restarters',async original=>({...await original<typeof import('../deploy-ledger-restarters')>(),checkLedgerInhibition:async()=>fake.missingRestarters?undefined:{strictness:'migration',ok:!fake.blocked}}));
-vi.mock('../maintenance-jobs',async original=>({...await original<typeof import('../maintenance-jobs')>(),createDeployManagerPorts:()=>({platform:'linux'}),createManagerJobs:()=>({observeJobs:async()=>fake.jobs})}));
+vi.mock('../maintenance-jobs',async original=>({...await original<typeof import('../maintenance-jobs')>(),createDeployManagerPorts:()=>({platform:'linux',uid:process.getuid!()}),createManagerJobs:()=>({observeJobs:async()=>fake.jobs})}));
 vi.mock('../deploy-ledger-managers',async original=>({...await original<typeof import('../deploy-ledger-managers')>(),observeRestarters:async()=>({inventory:{entries:[],unknown:[],boot:fake.boot,core:{id:'core',socket:'/socket'}}})}));
 vi.mock('../fleet-observe',async original=>{
   const actual=await original<typeof import('../fleet-observe')>();
@@ -115,7 +116,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const external=save('external.json',{inventory:{entries:[],boot,core:{id:'core',socket:'/socket'}}});
   const roster=save('roster.json',{sessions:[],strictness:'migration',jobs:[],writers:writers.artifact,external:external.artifact,busy:[],turns:[]});
   const original=captureLegacyShim(loader),{bytes:_,...shim}=original;
-  const proof=save('legacy-capability.json',{version:1,run,machine,cut:hash(cut),inventory:null,shim,wrapper:entries[1].sha256,newShim:d,stage:external.artifact,
+  const proof=save('legacy-capability.json',{version:1,run,machine,cut:hash(cut),inventory:null,shim,wrapper:entries[1].sha256,readiness:d,stage:external.artifact,
     release:{schema:15,archiveSha256:d,releaseSha256:d,readyAt:1000,pi:'1.2.3',lockSha256:d,build:fixtureBuild.join('\n')}});
   const inputs={roster,writers,external,proof,stage:save('proof.json',{}),pauseAction:from.action};
   const intent=log.journal[pause.revision-1].event;if(intent.kind!=='intent')throw Error('pause');intent.inputsSha256=hash(inputs);
@@ -137,10 +138,10 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   for(const row of log.journal){const e=row.event;if((e.kind==='permit'||e.kind==='proof' && e.role==='permit') && e.pin.machine===machine)e.pin=permit;}
   const helper=join(root,'helper');write(helper,Buffer.from('helper'));
   const delivery={machine,ref:save('delivery.json',{})};
-  const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route},roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},
+  const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:'linux'},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},
     installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
-  Object.assign(documents,{readiness:{inspection:d},shim:{...shim,mode:'active'}});
-  fake.snapshot={...structuredClone(documents),deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
+  Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3'},shim:{...shim,mode:'active'}});
+  fake.snapshot={...structuredClone(documents),managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
   if(unchanged){
     const result=log.journal[pause.revision];
     if(result.event.kind!=='success')throw Error('pause');
@@ -205,7 +206,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const approved={spec,documents};write(join(retained,'approved.json'),approved);
   const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{}};
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
-  const bindings={ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{reached:async(nonce:string)=>({nonce,machine,schema:14,helper}),inspect:die,exclusion:die},
+  const bindings={ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{syncHelper:helper,exclusion:die},
     launch:{restart:{},syncRevoked:async()=>true,health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
     preparation:()=>({preparation:{readInputs,readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
   const q=(verb:TrialRequest['verb']):TrialRequest=>({run,action:d,slot:'act',verb,inputsSha256:d});

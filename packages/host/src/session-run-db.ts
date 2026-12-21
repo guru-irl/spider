@@ -18,8 +18,8 @@ export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { d
     }
     const project = resolveSessionProject(sessionCwd, sessionId, "read-only");
     const db = openProjectReadOnly(project);
-    if (!db) throw new Error("Session history database is unavailable");
-    return { db, dbPath: project.dbPath };
+    if (!db && (project.storage !== "native" || project.storeKeys)) throw new Error("Session history database is unavailable");
+    return { db: db ?? openEmptyStore("worktree"), dbPath: project.dbPath };
   } finally { global?.close(); }
 }
 
@@ -31,6 +31,16 @@ export function resolveSessionRunProject(sessionCwd: string, sessionId: string, 
 
 function resolveSessionProject(cwd: string, sessionId: string, mode: "register" | "read-only"): ProjectInfo {
   return resolveProject(cwd, { sessionId, explicitCwd: process.env.PI_SUBAGENT_CHILD === "1", mode });
+}
+
+/** A decision store can intentionally differ from a bound session's store. */
+export function ownsSessionStore(project: ProjectInfo, cwd: string, sessionId: string): boolean {
+  if (!sessionId || process.env.PI_SUBAGENT_CHILD === "1") return false;
+  try {
+    const owner = resolveSessionRunProject(cwd, sessionId);
+    return owner.dbPath === project.dbPath && owner.repoDbPath === project.repoDbPath &&
+      owner.storage === project.storage && owner.storeKeys?.worktree === project.storeKeys?.worktree;
+  } catch { return false; }
 }
 
 /** Local config and transcript files follow private placement, not a native memory binding. */
@@ -51,9 +61,18 @@ export function sessionStateProject(sessionCwd: string, sessionId: string, resol
   }
 }
 
+/** Add the deferred startup row without changing a session that was already started. */
+function ensureFirstWriteSession(db: Db, project: ProjectInfo, sessionId?: string, ctx?: unknown): void {
+  if (!sessionId || project.storage !== "native") return;
+  const sm = (ctx as { sessionManager?: { getSessionName?(): string | undefined } } | undefined)?.sessionManager;
+  const name = sm?.getSessionName?.()?.trim() || null;
+  db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=?)")
+    .run(sessionId, name, "first-write", Date.now(), sessionId);
+}
+
 /** Long-lived readers must see the first write without waiting for a reload.
  * Keep prepared statements on the real connection once it appears. */
-export function liveStore(project: ProjectInfo, scope: "worktree" | "repo", sessionId?: string): Db & { openForWrite(): void } {
+export function liveStore(project: ProjectInfo, scope: "worktree" | "repo", sessionId?: string, ctx?: unknown): Db & { openForWrite(): void } {
   const file = scope === "worktree" ? project.dbPath : project.repoDbPath;
   let db = openExistingStore(project, scope);
   let empty: Db | undefined;
@@ -66,7 +85,10 @@ export function liveStore(project: ProjectInfo, scope: "worktree" | "repo", sess
   return {
     openForWrite() {
       if (closed) throw new Error("Project store is closed");
-      if (!writing) db = openForWrite(project, scope, sessionId, db);
+      if (!writing) {
+        db = openForWrite(project, scope, sessionId, db);
+        if (scope === "worktree") ensureFirstWriteSession(db, project, sessionId, ctx);
+      }
       writing = true;
     },
     get raw() { return current().raw; },
@@ -84,8 +106,8 @@ export function liveStore(project: ProjectInfo, scope: "worktree" | "repo", sess
 /** The ordinary writer is used for run creation. A lookup can mark existing
  * runs but must never allocate a project for an empty history. */
 export function openSessionRunDb(
-  sessionCwd: string, sessionId: string, resolvedProject?: ProjectInfo | (() => ProjectInfo),
-  access: "write" | "existing" | "deferred" = "write",
+  sessionCwd: string, sessionId: string, resolvedProject: ProjectInfo | (() => ProjectInfo) | undefined,
+  access: "write" | "existing" | "deferred", ctx?: unknown,
 ): { db: Db; dbPath: string; project: ProjectInfo } {
   let dbPath: string | undefined;
   try {
@@ -94,9 +116,12 @@ export function openSessionRunDb(
     dbPath = project.dbPath;
     const owner = process.env.PI_SUBAGENT_CHILD === "1" ? undefined : sessionId;
     const db = access === "write" ? openForWrite(project, "worktree", owner)
-      : access === "deferred" ? liveStore(project, "worktree", owner)
+      : access === "deferred" ? liveStore(project, "worktree", owner, ctx)
       : openExistingStore(project, "worktree") ?? openEmptyStore("worktree");
-    return { db, dbPath, project };
+    try {
+      if (access === "write") ensureFirstWriteSession(db, project, owner, ctx);
+      return { db, dbPath, project };
+    } catch (error) { db.close(); throw error; }
   } catch (cause) {
     throw new Error(`cannot open session run DB (${dbPath ?? sessionCwd}): ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
   }

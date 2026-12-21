@@ -180,7 +180,7 @@ it("runs session producers without writing into the arrival directory", async ()
   const fresh = hooksAt(launchFolder);
   await fresh.start();
   expect.soft(fresh.prompt()).toContain(privateMemory);
-  const run = openSessionRunDb(launchFolder, sessionId);
+  const run = openSessionRunDb(launchFolder, sessionId, undefined, "write");
   try { expect(run.db.raw.name).toBe(project.dbPath); }
   finally { run.db.close(); }
   let history: ReturnType<typeof openSessionHistoryDb> | undefined;
@@ -620,7 +620,7 @@ it("reuses a placement's fetch cache from a different cwd", async () => {
 });
 
 it("discovers a linked run transcript through the private state directory", async () => {
-  const projectDb = openSessionRunDb(launchFolder, sessionId).db;
+  const projectDb = openSessionRunDb(launchFolder, sessionId, undefined, "write").db;
   const run = new RunStore(projectDb).create({ sessionId, agent: "worker" });
   projectDb.close();
   const file = join(project.stateRoot, "agent-tmp", "subagent-sessions", run.id, `${run.id}.jsonl`);
@@ -781,7 +781,7 @@ it("uses native cwd config for an agents footer bound to another project", () =>
 it("uses placed private config for the agents footer", () => {
   controlConfig("set", outside, "ui.footer", false);
   controlConfig("set", project, "ui.footer", true);
-  const db = openSessionRunDb(launchFolder, sessionId).db;
+  const db = openSessionRunDb(launchFolder, sessionId, undefined, "write").db;
   db.prepare("INSERT INTO runs (id, session_id, agent, status, step_count, token_count, started_at) VALUES ('private-ui', ?, 'worker', 'running', 1, 0, 0)").run(sessionId);
   const widgets = new Map<string, unknown>();
   const ui = { widgets, setWidget: (key: string, value: unknown) => value === undefined ? widgets.delete(key) : widgets.set(key, value),

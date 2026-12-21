@@ -170,7 +170,7 @@ describe("named frozen memory through the real pi SDK", () => {
       expect(savedSections(s.host.session.sessionManager)).toHaveLength(firstTurn ? 0 : 1);
       const fileEntries = readFileSync(s.host.session.sessionFile!, "utf8").trim().split("\n").map(line => JSON.parse(line));
       expect(fileEntries.filter(entry => entry.type === "message" && entry.message.role === "system" && entry.message.sections?.spider_memory === null)).toEqual([]);
-      const runDb = openSessionRunDb(f.cwd, s.host.session.sessionId).db;
+      const runDb = openSessionRunDb(f.cwd, s.host.session.sessionId, undefined, "existing").db;
       try {
         const failures = runDb.prepare("SELECT description FROM events WHERE session_id = ? AND tool = 'memory'").all(s.host.session.sessionId);
         expect(failures).toEqual([{ description: expect.stringContaining("Snapshot fixture failure") }]);

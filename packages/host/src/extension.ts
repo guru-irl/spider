@@ -125,7 +125,7 @@ import { runUpstreamWatch, type UpstreamWatchReport, markReviewed, prepareManage
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import * as path from "node:path";
-import { liveStore, openSessionHistoryDb, openSessionRunDb, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
+import { liveStore, openSessionHistoryDb, openSessionRunDb, ownsSessionStore, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
 import { registerIntro } from "./intro/index.js";
 export { openSessionRunDb } from "./session-run-db";
 import { mountAgentsUI, registerDockItems } from "./agents/mount";
@@ -1041,12 +1041,12 @@ function isPathInside(root: string, target: string): boolean {
 export function buildActionCtx(
   pi: PiToolAPI, args: SpiderArgs, sessionId: string, ctxCwd: string | undefined,
   onPartial: ((text: string) => void) | undefined, modelRegistry: unknown, signal: AbortSignal | undefined,
-  parentModel: string | undefined, readOnlyRepo: true,
+  parentModel: string | undefined, readOnlyRepo: true, sessionContext?: unknown,
 ): DoctorActionCtx & { parentModel?: string };
 export function buildActionCtx(
   pi: PiToolAPI, args: SpiderArgs, sessionId: string, ctxCwd?: string,
   onPartial?: (text: string) => void, modelRegistry?: unknown, signal?: AbortSignal,
-  parentModel?: string, readOnlyRepo?: false,
+  parentModel?: string, readOnlyRepo?: false, sessionContext?: unknown,
 ): ActionCtx & { parentModel?: string };
 export function buildActionCtx(
   pi: PiToolAPI,
@@ -1058,6 +1058,7 @@ export function buildActionCtx(
   signal?: AbortSignal,
   parentModel?: string,
   readOnlyRepo = false,
+  sessionContext?: unknown,
 ): (ActionCtx | DoctorActionCtx) & { parentModel?: string } {
   const rawCwd = String((args as { cwd?: unknown }).cwd ?? ctxCwd ?? process.cwd());
   // If args.cwd is provided, it's an explicit user-specified path; otherwise honor bindings
@@ -1099,7 +1100,7 @@ export function buildActionCtx(
   // Keep `project`, `cwd`, repoDb and modelDefaults tied to the target as before.
   const runRecordAction = args.action === "run" || args.action === "kill" || args.action === "message";
   // With no explicit override, this resolution also identifies the session-owned DB.
-  const sessionRun = runRecordAction ? openSessionRunDb(ctxCwd ?? process.cwd(), sessionId, !explicitCwd ? project : undefined, "deferred") : undefined;
+  const sessionRun = runRecordAction ? openSessionRunDb(ctxCwd ?? process.cwd(), sessionId, !explicitCwd ? project : undefined, "deferred", sessionContext) : undefined;
   let runScratchProject: ProjectInfo | string | undefined;
   if (args.action === "run" && sessionRun) {
     try {
@@ -1123,10 +1124,11 @@ export function buildActionCtx(
       throw new DecisionDatabaseError(DECISION_DB_UNAVAILABLE, { cause: error });
     }
   }
-  const owner = explicitCwd || process.env.PI_SUBAGENT_CHILD === "1" ? undefined : sessionId;
+  const decisionOwner = (args.action === "ask" || args.action === "status") && ownsSessionStore(project, ctxCwd ?? rawCwd, sessionId);
+  const owner = process.env.PI_SUBAGENT_CHILD === "1" || (explicitCwd && !decisionOwner) ? undefined : sessionId;
   const worktreeDb = sessionRun?.db ?? open(() => readOnlyRepo ? openProjectReadOnly(project)
     : args.action === "search" ? openExistingStore(project, "worktree") ?? openEmptyStore("worktree")
-    : liveStore(project, "worktree", owner));
+    : liveStore(project, "worktree", owner, sessionContext));
   const repoDb = open(() => readOnlyRepo ? openRepoReadOnly(project) : liveStore(project, "repo", owner));
   // Resolved once per dispatch so packages/subagents/src/actions/run.ts (which cannot
   // import @spider/host to read config itself) can apply the models.defaults[<role>]
@@ -1201,7 +1203,7 @@ async function dispatchWithDoctorSnapshot(
       return { error: "The active session changed. Run the command again in the session that owns the report." };
     }
     let actionCtx: ActionCtx;
-    try { actionCtx = buildActionCtx(pi, { ...local, cwd }, sessionId, cwd); }
+    try { actionCtx = buildActionCtx(pi, { ...local, cwd }, sessionId, cwd, undefined, undefined, undefined, undefined, false, ctx); }
     catch (error) {
       if (isDecisionDatabaseError(error)) return { error: DECISION_DB_UNAVAILABLE };
       throw error;
@@ -1293,7 +1295,7 @@ async function dispatchWithDoctorSnapshot(
     }
     const actionCtx = {
       ...buildActionCtx(pi, params, sessionId, cwdOf(ctx), onPartial,
-        (ctx as { modelRegistry?: unknown })?.modelRegistry, signal, parentModelOf(ctx)),
+        (ctx as { modelRegistry?: unknown })?.modelRegistry, signal, parentModelOf(ctx), false, ctx),
       callerRuns,
       toolCallId,
       memoryApprovalRequester,

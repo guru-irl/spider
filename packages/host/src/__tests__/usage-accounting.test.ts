@@ -122,6 +122,11 @@ it("creates only the project store on first index and leaves registration unchan
   const index = { action: "index", source: "fixture", content: "quartz" };
   await f.execute(index);
   expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+  const projectDb = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try {
+    expect(projectDb.prepare("SELECT id, origin_machine FROM sessions WHERE id=?").get(f.session.getSessionId()))
+      .toEqual({ id: f.session.getSessionId(), origin_machine: projectDb.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() });
+  } finally { projectDb.close(); }
   const global = openGlobal();
   try {
     global.prepare("UPDATE projects SET last_seen_at=1").run();
@@ -208,6 +213,9 @@ it("reads a pull request saved after the decision session mounted on an empty pr
   const result = await f.execute({ action: "status", op: "pr", add: [url] });
   expect(result.isError, JSON.stringify(result)).not.toBe(true);
   expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try { expect(db.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBe(f.session.getSessionId()); }
+  finally { db.close(); }
   expect((await f.execute({ action: "status", op: "pr" })).content[0].text).toContain("#1 Test pull request");
 });
 

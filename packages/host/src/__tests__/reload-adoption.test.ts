@@ -45,7 +45,7 @@ const tick = async () => { for (let i = 0; i < 5; i++) await new Promise(r => se
 it("session_start adopts a detached child despite invalid childMode config and notifies once", async () => {
   const sessionId = `${scratch}:reload`;
   const ctx = { cwd: scratch, ui: { notify() {} }, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] } };
-  const { db, dbPath } = openSessionRunDb(scratch, sessionId);
+  const { db, dbPath } = openSessionRunDb(scratch, sessionId, undefined, "write");
   const store = new RunStore(db);
   const { id } = store.create({ sessionId, agent: "worker", name: "bg", task: "t" });
   store.start(id);
@@ -80,7 +80,7 @@ it.each(["tui", "rpc"] as const)("adopted notices use the session's %s delivery 
   const notify = vi.fn();
   const ctx = { cwd: scratch, mode, ui: { notify, setFooter: () => {} }, getContextUsage: () => null,
     sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined, getEntries: () => [] } };
-  const { db, dbPath } = openSessionRunDb(scratch, sessionId);
+  const { db, dbPath } = openSessionRunDb(scratch, sessionId, undefined, "write");
   const store = new RunStore(db);
   const { id } = store.create({ sessionId, agent: "worker", name: "bg", task: "t" });
   store.start(id);
@@ -123,7 +123,7 @@ it("an adoption that fails is reported to the user instead of failing silently, 
   const sessionId = `${scratch}:refused`;
   const notify = vi.fn();
   const ctx = { cwd: scratch, ui: { notify }, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] } };
-  openSessionRunDb(scratch, sessionId); // the session's DB exists, but holds no row for this run
+  openSessionRunDb(scratch, sessionId, undefined, "write"); // the session's DB exists, but holds no row for this run
   const handle: SharedHandle = { wait: () => new Promise(() => {}), kill: () => {}, killAsync: async () => {} };
   registerShared({ runId: "ghost-run", sessionId, dbPath: "/nowhere/project.db", mode: "rpc", handle, survivable: true });
   setSink("ghost-run", () => {});

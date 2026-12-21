@@ -135,7 +135,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     const f = fixture();
     const sub = join(f.repoA, "sub"); mkdirSync(sub);
     await f.invoke({ action: "run", cwd: f.repoB, agent: "worker", task: "inspect" }, sub);
-    const mount = openSessionRunDb(sub, f.sessionId); handles.push(mount.db);
+    const mount = openSessionRunDb(sub, f.sessionId, undefined, "write"); handles.push(mount.db);
     const dbFile = (db: Db) => (db.raw.pragma("database_list") as Array<{ file: string }>)[0].file;
     expect(f.specs[0].env.PI_SPIDER_DB_PATH).toBe(join(f.repoA, ".spider", "project.db"));
     expect(dbFile(mount.db)).toBe(join(f.repoA, ".spider", "project.db"));
@@ -211,7 +211,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     const f = fixture();
     const globalDb = openGlobal(); handles.push(globalDb);
     bindSession(globalDb, f.sessionId, f.repoC);
-    const mountDb = openSessionRunDb(f.repoA, f.sessionId); handles.push(mountDb.db);
+    const mountDb = openSessionRunDb(f.repoA, f.sessionId, undefined, "write"); handles.push(mountDb.db);
     const args: SpiderArgs = { action: "run", cwd: f.repoB, agent: "worker", task: "inspect" };
     const actionCtx = buildActionCtx(f.pi as never, args, f.sessionId, f.repoA);
     handles.push(actionCtx.db, actionCtx.repoDb, actionCtx.globalDb);
@@ -294,7 +294,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     mkdirSync(join(f.repoA, ".spider"));
     writeFileSync(dbPath, "not a sqlite database");
     let message = "";
-    try { openSessionRunDb(f.repoA, f.sessionId); }
+    try { openSessionRunDb(f.repoA, f.sessionId, undefined, "write"); }
     catch (error) { message = (error as Error).message; }
     expect(message).toBe(`cannot open session run DB (${dbPath}): file is not a database`);
   });

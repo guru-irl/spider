@@ -1,7 +1,12 @@
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { openDbAt, paths, setGlobalDbPathForTests } from "@spider/db-core";
+import { openDbAt, paths, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
+import { DEFAULT_LIMITS } from "@spider/roam/contracts";
+import { inspectNativeMoveSource } from "@spider/roam/relocate/ordinary-source";
+import { inspectSession } from "@spider/roam/session-file";
+import { readLocalIdentity } from "@spider/roam/runtime";
+import type { RelocateAdapterOptions } from "@spider/roam/relocate/types";
 import * as nativePaths from "../../../db-core/src/native-paths";
 import * as hc from "@spider/herdr/client/hc";
 import * as jobIdentity from "@spider/herdr/jobs/handoff";
@@ -80,7 +85,7 @@ function fixture(options: { role?: "hub" | "box"; unhomed?: boolean; headless?: 
     if (type === "agent_start" || type === "agent_settled") toolContext.isIdle = () => type === "agent_settled";
     for (const handle of host.hooks.get(type) ?? []) await handle({ type, messages: [], aborted: false }, toolContext);
   }
-  return { root, cwd, global, admitted, notices, relocate, emit, pane, herdr,
+  return { root, cwd, file, global, admitted, notices, relocate, emit, pane, herdr,
     async request(to = alias, extra = {}) {
       return tool.execute("host-move-self", { action: "control", command: "move-self", to, ...extra }, undefined, undefined,
         toolContext as unknown as ExtensionToolContext);
@@ -145,6 +150,35 @@ it.each([
   expect(f.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId, destinationMachine: box });
   await f.finishTurn();
   expect(f.relocate).toHaveBeenCalledTimes(1);
+});
+
+it("prepares a fresh native session for the real move source inspection", async () => {
+  const f = fixture({ unhomed: true });
+  const agent = join(f.root, "agent"), sessions = join(agent, "sessions", "checkout");
+  mkdirSync(sessions, { recursive: true });
+  const transcript = join(sessions, `2020-01-01_${sessionId}.jsonl`);
+  writeFileSync(transcript, JSON.stringify({
+    type: "session", version: 3, id: sessionId, cwd: f.cwd, timestamp: "2020-01-01T00:00:00Z",
+  }) + "\n" + JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: "2020-01-01T00:00:00Z",
+    message: { role: "user", content: [{ type: "text", text: "move" }] } }) + "\n");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  writeRoamMachineRole(f.global, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
+  expect(existsSync(join(f.cwd, ".spider", "project.db"))).toBe(false);
+  expect(existsSync(join(f.cwd, ".spider", "repo.db"))).toBe(false);
+  expect(await f.request()).toMatchObject({ isError: false, details: { queued: true } });
+  await inspectSession(transcript, sessionId, undefined, DEFAULT_LIMITS);
+  for (const [file, scope] of [["project.db", "worktree"], ["repo.db", "repo"]] as const) {
+    expect(existsSync(join(f.cwd, ".spider", file))).toBe(true);
+    const db = openDbAt(join(f.cwd, ".spider", file), scope);
+    try {
+      expect(db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get()).toBe(mac);
+      if (scope === "worktree") expect(db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(sessionId)).toBe(mac);
+    } finally { db.close(); }
+  }
+  const options = { root: f.root, globalDb: f.global, config: readLocalIdentity(f.root), limits: DEFAULT_LIMITS } as RelocateAdapterOptions;
+  const inspected = await inspectNativeMoveSource(sessionId, options);
+  expect(inspected.ok, JSON.stringify(inspected)).toBe(true);
+  expect(inspected).toMatchObject({ ok: true, value: { project: { worktreeRoot: f.cwd } } });
 });
 
 it("writes a queued move refusal to stderr in a headless session", async () => {

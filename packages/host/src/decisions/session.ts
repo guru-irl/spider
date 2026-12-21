@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { liveStore } from "../session-run-db";
+import { liveStore, ownsSessionStore } from "../session-run-db";
 import { openRoamingCatalogReadOnly, resolveProject, type ProjectInfo } from "@spider/db-core";
 import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import { cwdOf, sessionIdOf } from "../session-context";
@@ -88,7 +88,7 @@ export function resolveDecisionProject(cwd: string, sessionId: string): ProjectI
 
 function openSessionStore(cwd: string, sessionId: string): OwnedStore {
   const project = resolveDecisionProject(cwd, sessionId);
-  const db = liveStore(project, "worktree");
+  const db = liveStore(project, "worktree", ownsSessionStore(project, cwd, sessionId) ? sessionId : undefined);
   return { store: openDecisionStore(db, sessionId), close: () => db.close() };
 }
 

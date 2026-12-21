@@ -130,7 +130,7 @@ export function createParentLedger(
     if (args.action === "ledger" && args.op === "add") {
       try { write = parseLedger(args, toolCallId).op === "add"; } catch { return; }
     }
-    if (write) openSessionRunDb(cwd, sessionId, project).db.close();
+    if (write) openSessionRunDb(cwd, sessionId, project, "write", ctx).db.close();
     else if (!existsSync(project.dbPath)) return;
     await refresh();
   }

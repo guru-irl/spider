@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { workerPins, type Entry, type FleetRun, type Home, type Step, type TargetState } from "../fleet-record";
 import { fixtureBuild } from "./deploy-fakes";
 import { describe, expect, it } from "vitest";
@@ -7,8 +8,8 @@ import { nextActions } from "../fleet-order";
 const hub = "11111111-1111-4111-8111-111111111111" as Home["machine"];
 const box = "22222222-2222-4222-8222-222222222222" as Home["machine"];
 const homes: Home[] = [
-  { sessionId: "00000000-0000-4000-8000-000000000001", machine: box, epoch: 1, owner: { pid: 10, birth: "a" }, role: "ordinary", build: "old" },
-  { sessionId: "00000000-0000-4000-8000-000000000002", machine: hub, epoch: 1, owner: { pid: 20, birth: "b" }, role: "ordinary", build: "old" },
+  { sessionId: piSessionId(1), machine: box, epoch: 1, owner: { pid: 10, birth: "a" }, role: "ordinary", build: "old" },
+  { sessionId: piSessionId(2), machine: hub, epoch: 1, owner: { pid: 20, birth: "b" }, role: "ordinary", build: "old" },
 ];
 function fixture(): FleetRun {
   return {
@@ -93,13 +94,13 @@ describe("fleet scheduling", () => {
   });
 
   it("requires owner absence before install and a new build before adoption", () => {
-    const plan = (step:Step, home:Home) => nextActions(withStates(fixture(), [progressed(hub,"pause"),progressed(box,step,"00000000-0000-4000-8000-000000000001")]), [home,homes[1]],2000);
+    const plan = (step:Step, home:Home) => nextActions(withStates(fixture(), [progressed(hub,"pause"),progressed(box,step,piSessionId(1))]), [home,homes[1]],2000);
     expect(plan("install",homes[0])).toEqual([]);
     expect(plan("install",{...homes[0],owner:null})).toMatchObject([{target:box,step:"install"}]);
     expect(plan("adoption",homes[0])).toEqual([]);
     expect(plan("adoption",{...homes[0],owner:{pid:10,birth:"new"},build:"dd8901f@2026-01-01T00:00:00.000Z v1.2.3"})).toMatchObject([{target:box,step:"adoption"}]);
     expect(plan("adoption",{...homes[0],owner:{pid:44,birth:"new"}})).toEqual([]);
-    expect(plan("adoption",{...homes[0],owner:{pid:44,birth:"new"},build:"dd8901f@2026-01-01T00:00:00.000Z v1.2.3"})).toMatchObject([{target:box,step:"adoption",session:"00000000-0000-4000-8000-000000000001"}]);
+    expect(plan("adoption",{...homes[0],owner:{pid:44,birth:"new"},build:"dd8901f@2026-01-01T00:00:00.000Z v1.2.3"})).toMatchObject([{target:box,step:"adoption",session:piSessionId(1)}]);
   });
 
   it("keeps unrelated work eligible but never upgrades the hub past an unaccounted box", () => {
@@ -118,7 +119,7 @@ describe("fleet scheduling", () => {
 });
 
 it("orders the final hub restart after every other hub adoption", () => {
-  const saved = {...homes[1],sessionId:"00000000-0000-4000-8000-000000000003",role:"controller" as const,owner:{pid:33,birth:"c"}};
+  const saved = {...homes[1],sessionId:piSessionId(3),role:"controller" as const,owner:{pid:33,birth:"c"}};
   const run = fixture();
   run.spec = {...run.spec,homes:[saved,...homes]};
   const normal = {...homes[1],build:"dd8901f@2026-01-01T00:00:00.000Z v1.2.3",owner:{pid:22,birth:"b2"}};

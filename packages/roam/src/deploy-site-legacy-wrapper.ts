@@ -8,6 +8,6 @@ function check(value:unknown):asserts value {if(!value) throw Error('legacy-laun
 export async function bindLegacyFile(root:string,session:string,file:string,run:string,generation:number):Promise<void>{
   const admission=await readAdmission(root),birth=processStartTime(process.pid);
   check(birth && admission.state==='valid' && admission.mode==='roster' && admission.run===run && admission.generation===generation);
-  const bound=await bindLaunch(root,session,takeLaunchFile(root,file),{pid:process.pid,birth});
+  const bound=await bindLaunch(root,session,takeLaunchFile(root,file,process.env),{pid:process.pid,birth});
   check(bound && bound.permit.run===run && bound.permit.generation===generation && bound.pid===process.pid && bound.birth===birth);
 }

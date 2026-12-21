@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -216,7 +217,7 @@ it("dispatches an authorized apply through real ordered local operations", async
   const q:Request = JSON.parse(canonicalJson({version:1,run:runId,target:HUB,action:location.at.action,parent:runId,ordinal:0,revision:0,intentAt:10,
     step:"convert",verb:"db:apply",role:"act",nonce:runId,specSha256:input.sha256,workerSha256:input.sha256,inputsSha256:input.sha256,input}));
   const cut:Cut = {id:"ledger-v15",mode:"apply",attempt:runId,approval:input.sha256,scope:input.sha256,release:plan.release,
-    old:{[HUB]:input.sha256},helper:input.sha256,policy:input.sha256,window:{start:1,end:20},environment:"isolated"};
+    old:{[HUB]:input.sha256},helperManifestSha256:'a'.repeat(64),helper:helperPins([HUB],input.sha256),policy:input.sha256,window:{start:1,end:20},environment:"isolated"};
   const intent = {unit:unit.id,plan:plan.confirm,answer:planRef,firstApply:{artifact:input,from:{run:runId,action:location.at.action,slot:"inputs"}},child:{parent:runId,ordinal:0,target:HUB,
     inputsSha256:input.sha256,step:"convert" as const,verb:"db:apply" as const}};
   let authorized = false, coldCalls = 0;

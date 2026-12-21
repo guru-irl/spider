@@ -16,3 +16,5 @@ export function parseBuildId(text: string): BuildMarker | null;
 
 export function isExactBoxPiPin(value: unknown): value is string;
 export function readEmbeddedBoxPiPin(code: string): string | null;
+
+export function pruneOrphanChunks(bundle: object): void;

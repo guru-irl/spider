@@ -1,3 +1,9 @@
+import { piSessionId } from "./deploy-session-fixture";
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { createInterface } from 'node:readline';
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,20 +47,22 @@ test("owner absence is tied to boot and process birth", async () => {
 test("partial local process observations remain unknown", async () => {
   expect('observeKnownProcesses' in processEvidence).toBe(true);
   const site = deployFakes().site;
-  const saved = [{boot:'boot',home:{sessionId:'session',owner:{pid:11,birth:'birth'}}}];
+  const saved = [{boot:'boot',home:{sessionId:piSessionId(1),owner:{pid:11,birth:'birth'}}}];
   const api = processEvidence as unknown as {observeKnownProcesses:(target:typeof site,rows:typeof saved,sources:unknown)=>Promise<unknown>};
   const sources = {identity:async()=>({machineId:site.machine,role:site.role}),boot:async()=> 'boot',uid:()=>123,jobs:async()=>[],probe:async()=>({kind:'absent'}),
     presence:async()=>[],locks:async()=>[],pending:async()=>[],candidates:async()=>[],feed:async()=>0,inspect:async()=>null,uidOf:async()=>null,terminal:async()=>null,home:async()=>null,holders:async()=>[],activity:async()=>({busy:[],unknown:0,details:[]}),detached:async()=>({busy:[],unknown:0,details:[]})};
   expect(await api.observeKnownProcesses(site,saved,sources)).toMatchObject({boot:'boot',uid:123,unknown:1,rows:[],absent:[{pid:11,birth:'birth'}]});
+  await expect(api.observeKnownProcesses(site,saved,{...sources,holders:async()=>{throw Object.assign(Error(),{code:'EACCES'});}}))
+    .resolves.toMatchObject({unknown:2,unknownWriters:[{kind:'inventory-incomplete'},{kind:'holder-unavailable'}]});
   await expect(api.observeKnownProcesses(site,saved,{...sources,identity:async()=>({machineId:'other',role:site.role})})).rejects.toThrow();
 });
 
 test("live or unverifiable feed writers remain unknown", async () => {
-  const row = {session:'session',pid:42,birth:'birth',generation:'generation'};
+  const row = {session:piSessionId(1),pid:42,birth:'birth',generation:'generation'};
   const ports = {list:async()=>[row],uidOf:async()=>123,probe:async()=>({kind:'live' as const,startIdentity:'birth',pi:true})};
   const evidence:processEvidence.UnknownWriter[] = [];
   expect(await processEvidence.readFeedWriters('/fixture/herdr',123,ports,writer => evidence.push(writer))).toBe(1);
-  expect(evidence).toEqual([{kind:'feed',session:'session',pid:42,birth:'birth'}]);
+  expect(evidence).toEqual([{kind:'feed',session:piSessionId(1),pid:42,birth:'birth'}]);
   expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,list:async()=>[]})).toBe(0);
   expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,probe:async()=>({kind:'absent' as const})})).toBe(0);
   expect(await processEvidence.readFeedWriters('/fixture/herdr',123,{...ports,probe:async()=>({kind:'live' as const,startIdentity:'reused',pi:true})})).toBe(0);
@@ -67,7 +75,7 @@ test("live or unverifiable feed writers remain unknown", async () => {
 test("feed records require private single-link files", async () => {
   const root = mkdtempSync(join(tmpdir(),'roster-feed-'));
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
-  const directory = join(root,'feed-writers'), file = join(directory,'session.json');
+  const directory = join(root,'feed-writers'), file = join(directory,`${piSessionId(1)}.json`);
   const uid = process.getuid!(), ports = {list:(base:string)=>processEvidence.readFeedWriterRecords(base,uid),uidOf:async()=>uid,probe:async()=>({kind:'live' as const,startIdentity:'birth',pi:true})};
   expect(await processEvidence.readFeedWriters(root,uid,ports)).toBe(0);
   mkdirSync(directory,{mode:0o700});
@@ -83,7 +91,7 @@ test("feed records require private single-link files", async () => {
 });
 
 test("saved owners retain detached activity after their process exits", async () => {
-  const site = deployFakes().site, sessionId = '00000000-0000-4000-8000-000000000001';
+  const site = deployFakes().site, sessionId = piSessionId(1);
   const saved = [{boot:'boot',home:{sessionId,owner:{pid:11,birth:'birth'}}}];
   const api = processEvidence as unknown as {observeKnownProcesses:(target:typeof site,rows:typeof saved,sources:unknown)=>Promise<{busy:unknown[];unknown:number}>};
   const sources = {identity:async()=>({machineId:site.machine,role:site.role}),boot:async()=> 'boot',uid:()=>123,jobs:async()=>[],probe:async()=>({kind:'absent'}),
@@ -101,7 +109,7 @@ test("home observation distinguishes a managed home from a verified resident", a
   const db = openSqliteRaw(join(root,'spider.db'));
   try { db.exec('CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, machine_id TEXT, epoch INTEGER, state TEXT, destination TEXT, move_id TEXT, updated_at INTEGER)'); }
   finally { db.close(); }
-  const sessionId = '00000000-0000-4000-8000-000000000001';
+  const sessionId = piSessionId(1);
   const site = {...deployFakes().site,root};
   const record = {sessionId,pid:11,startIdentity:'birth',build:{sha:'abcdef0',builtAt:'2026-01-01T00:00:00.000Z',version:'1.0.0',dirty:false}};
   const api = processEvidence as unknown as {readObservedHome:(target:typeof site,record:unknown)=>Promise<unknown>};
@@ -139,18 +147,25 @@ test("home observation distinguishes a managed home from a verified resident", a
 
 test("terminal evidence pins the shell and proves the Pi child", async () => {
   expect('readObservedTerminal' in processEvidence).toBe(true);
-  const site = deployFakes().site, sessionId = '00000000-0000-4000-8000-000000000001';
+  const site = deployFakes().site, sessionId = piSessionId(1);
   const core = {coreId:'core',socket:'/fixture/socket',sessionNamespace:'fixture'};
   const identity = {...core,terminalId:'terminal',address:'core:terminal'};
   const record = {sessionId,pid:11,startIdentity:'pi-birth',sessionFile:'/fixture/session',hcAddress:identity.address};
   const mapping = {owner:{sessionId,sessionFile:record.sessionFile,cwd:'/fixture/project',terminal:identity},environment:{agentDirectory:site.agentDir}};
   let calls = 0;
-  const ports = {uid:()=>123,associations:async()=>[mapping],core:async()=>{calls++;return core;},get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth'}),
+  const ports = {uid:()=>123,associations:async()=>[mapping],core:async()=>{calls++;return core;},get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth',labels:{'herdr.space':'space-1','herdr.tab':'tab-2'}}),
     probe:async(pid:number)=>({kind:'live',startIdentity:pid === 10 ? 'shell-birth' : 'pi-birth',pi:pid === 11}),uidOf:async()=>123,cwd:async()=>'/fixture/project',
     tree:async()=>({descendants:[{pid:11,startIdentity:'pi-birth',command:'pi'}],groups:[]})};
   const api = processEvidence as unknown as {readObservedTerminal:(target:typeof site,record:unknown,ports:unknown)=>Promise<unknown>};
-  expect(await api.readObservedTerminal(site,record,ports)).toMatchObject({id:'terminal',address:'core:terminal',core:'core',createdAt:123,pid:10,birth:'shell-birth',cwd:'/fixture/project',members:[{pid:11,birth:'pi-birth'}]});
+  expect(await api.readObservedTerminal(site,record,ports)).toMatchObject({id:'terminal',address:'core:terminal',core:'core',createdAt:123,pid:10,birth:'shell-birth',cwd:'/fixture/project',placement:{space:'space-1',tab:'tab-2'},members:[{pid:11,birth:'pi-birth'}]});
   expect(calls).toBe(2);
+  let labelReads = 0;
+  const changedLabels = {...ports,get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth',labels:{'herdr.space':'space-1','herdr.tab':++labelReads === 1 ? 'tab-2' : 'tab-3'}})};
+  expect(await api.readObservedTerminal(site,record,changedLabels)).toBeNull();
+  const noLabels = {...ports,get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth'})};
+  expect(await api.readObservedTerminal(site,record,noLabels)).toBeNull();
+  const unplaced = {...ports,get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth',labels:{}})};
+  expect(await api.readObservedTerminal(site,record,unplaced)).toMatchObject({placement:{space:null,tab:null}});
   let coreCalls = 0;
   const changedCore = {...ports,core:async()=>++coreCalls === 1 ? core : {...core,coreId:'different'}};
   expect(await api.readObservedTerminal(site,record,changedCore)).toBeNull();
@@ -198,12 +213,12 @@ test("Linux descriptor scanning reads owned processes and refuses missing live f
   const root = mkdtempSync(join(tmpdir(),'roster-proc-'));
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   mkdirSync(join(root,'123','fd'),{recursive:true});
-  writeFileSync(join(root,'123','stat'),'123 (node) S 1 1 1\n');
+  writeFileSync(join(root,'123','stat'),procStat(123,'S',44));
   symlinkSync('/fixture/project.db-wal',join(root,'123','fd','5'));
   const api = processEvidence as unknown as {readProcDescriptors:(root:string,uid:number)=>Promise<unknown>};
-  expect(await api.readProcDescriptors(root,process.getuid!())).toEqual([{pid:123,path:'/fixture/project.db-wal'}]);
+  expect(await api.readProcDescriptors(root,process.getuid!())).toEqual({rows:[{pid:123,path:'/fixture/project.db-wal'}],exited:[],unknown:[]});
   rmSync(join(root,'123','fd'),{recursive:true});
-  await expect(api.readProcDescriptors(root,process.getuid!())).rejects.toThrow();
+  expect(await api.readProcDescriptors(root,process.getuid!())).toMatchObject({unknown:[123]});
 });
 
 test("database holder evidence includes sidecars and holds on drift", async () => {
@@ -303,7 +318,7 @@ test("resume follows the last entry's branch rather than a sibling or assistant 
   onTestFinished(() => rmSync(dir, {recursive:true,force:true}));
   const file = join(dir,"session.jsonl");
   const rows = [
-    {type:"session",version:3,id:"00000000-0000-4000-8000-000000000001",timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
+    {type:"session",version:3,id:piSessionId(1),timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"fixture",modelId:"router"},
     {type:"thinking_level_change",id:"early",parentId:"a",timestamp:"2026-01-01T00:00:01.500Z",thinkingLevel:"low"},
     {type:"thinking_level_change",id:"b",parentId:"early",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"},
@@ -311,7 +326,29 @@ test("resume follows the last entry's branch rather than a sibling or assistant 
     {type:"message",id:"d",parentId:"b",timestamp:"2026-01-01T00:00:04.000Z",message:{role:"assistant",provider:"physical",model:"physical-model",content:[],timestamp:1}},
   ];
   writeFileSync(file, rows.map(row => JSON.stringify(row)).join("\n")+"\n",{mode:0o600});
+  chmodSync(file,0o644);
   expect(readSelection(file)).toEqual({provider:"fixture",model:"router",thinking:"high"});
+  chmodSync(dir,0o775);
+  expect(()=>readSelection(file)).toThrow('invalid-session');
+  chmodSync(dir,0o755);
+  chmodSync(file,0o666);
+  expect(()=>readSelection(file)).toThrow('invalid-session');
+});
+
+test('pins the stopped transcript only if the saved leaf and bytes remain in its history',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'stopped-transcript-'));onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'session.jsonl'),id=piSessionId(1),timestamp='2026-01-01T00:00:00.000Z';
+  const rows=[{type:'session',version:3,id,cwd:dir,timestamp},
+    {type:'model_change',id:'a',parentId:null,provider:'fixture',modelId:'router',timestamp},
+    {type:'thinking_level_change',id:'b',parentId:'a',thinkingLevel:'high',timestamp}];
+  const before=rows.map(row=>JSON.stringify(row)).join('\n')+'\n';writeFileSync(file,before,{mode:0o600});
+  const prior={leaf:'b',bytes:Buffer.byteLength(before),sha256:createHash('sha256').update(before).digest('hex')};
+  const row={file,cwd:dir,provider:'fixture',model:'router',thinking:'high',home:{sessionId:id}} as Parameters<typeof rosterApi.stoppedTranscript>[0];
+  appendFileSync(file,JSON.stringify({type:'message',id:'c',parentId:'b',timestamp,message:{role:'user',content:'hi'}})+'\n');
+  const pin=rosterApi.stoppedTranscript(row,prior);
+  expect(pin).toMatchObject({session:id,leaf:'c',bytes:Buffer.byteLength(readFileSync(file))});
+  const replacement=`${file}.next`;writeFileSync(replacement,readFileSync(file,'utf8').replace('router','tamper'),{mode:0o600});renameSync(replacement,file);
+  expect(()=>rosterApi.stoppedTranscript(row,prior)).toThrow();
 });
 
 test("refuses an incomplete final record", () => {
@@ -319,7 +356,7 @@ test("refuses an incomplete final record", () => {
   onTestFinished(() => rmSync(dir, {recursive:true,force:true}));
   const file = join(dir,"session.jsonl");
   writeFileSync(file, [
-    {type:"session",version:3,id:"00000000-0000-4000-8000-000000000001",timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
+    {type:"session",version:3,id:piSessionId(1),timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"fixture",modelId:"router"},
     {type:"thinking_level_change",id:"b",parentId:"a",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"},
   ].map(row => JSON.stringify(row)).join("\n"),{mode:0o600});
@@ -330,7 +367,7 @@ test("refuses an ambiguous model change", () => {
   const dir = mkdtempSync(join(tmpdir(), "roster-"));
   onTestFinished(() => rmSync(dir, {recursive:true,force:true}));
   const file = join(dir,"session.jsonl");
-  const header = JSON.stringify({type:"session",version:3,id:"00000000-0000-4000-8000-000000000001",timestamp:"2026-01-01T00:00:00.000Z",cwd:dir});
+  const header = JSON.stringify({type:"session",version:3,id:piSessionId(1),timestamp:"2026-01-01T00:00:00.000Z",cwd:dir});
   const duplicate = '{"type":"model_change","id":"a","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","provider":"fixture","modelId":"first","modelId":"second"}';
   const thinking = JSON.stringify({type:"thinking_level_change",id:"b",parentId:"a",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"});
   writeFileSync(file, [header,duplicate,thinking].join("\n")+"\n",{mode:0o600});
@@ -342,7 +379,7 @@ test("refuses a symlinked transcript", () => {
   onTestFinished(() => rmSync(dir, {recursive:true,force:true}));
   const file = join(dir,"session.jsonl"), alias = join(dir,"alias.jsonl");
   writeFileSync(file, [
-    {type:"session",version:3,id:"00000000-0000-4000-8000-000000000001",timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
+    {type:"session",version:3,id:piSessionId(1),timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"fixture",modelId:"router"},
     {type:"thinking_level_change",id:"b",parentId:"a",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"},
   ].map(row => JSON.stringify(row)).join("\n")+"\n",{mode:0o600});
@@ -355,7 +392,7 @@ test("refuses an unsafe provider from a transcript", () => {
   onTestFinished(() => rmSync(dir, {recursive:true,force:true}));
   const file = join(dir,"session.jsonl");
   writeFileSync(file, [
-    {type:"session",version:3,id:"00000000-0000-4000-8000-000000000001",timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
+    {type:"session",version:3,id:piSessionId(1),timestamp:"2026-01-01T00:00:00.000Z",cwd:dir},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"bad\nprovider",modelId:"router"},
     {type:"thinking_level_change",id:"b",parentId:"a",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"},
   ].map(row => JSON.stringify(row)).join("\n")+"\n",{mode:0o600});
@@ -365,7 +402,7 @@ test("refuses an unsafe provider from a transcript", () => {
 test("shell PID is not the Pi owner", async () => {
   const dir = mkdtempSync(join(tmpdir(), "roster-"));
   onTestFinished(() => { observation.read.mockReset(); rmSync(dir,{recursive:true,force:true}); });
-  const sessionId = "00000000-0000-4000-8000-000000000001", run = "00000000-0000-4000-8000-000000000003";
+  const sessionId = piSessionId(1), run = "00000000-0000-4000-8000-000000000003";
   const action = "a".repeat(64), file = join(dir,"session.jsonl"), site = {...deployFakes().site,root:dir,agentDir:dir,runDir:join(dir,"runs")};
   const inputFrom = {run,action,slot:"in"}, rosterAt = {run,action,slot:"act"};
   const from = {external:inputFrom,writers:rosterAt};
@@ -383,7 +420,7 @@ test("shell PID is not the Pi owner", async () => {
     presence:{version:1,sessionId,pid:11,startIdentity:"pi-birth",sessionFile:file,sessionName:null,kind:"top-level",hcAddress:"core:terminal",mode:"tui",extensionArguments:[],build:{sha:"abcdef0",builtAt:"2026-01-01T00:00:00.000Z",version:"1.0.0",dirty:false},selection:{provider:"fixture",model:"router",thinking:"high"},turn:{active:false,since:1,seq:7,renewedAt:100} as {active:boolean;since:number;seq:number;renewedAt:number}|undefined},
     lock:{identity:{pid:11,startIdentity:"pi-birth"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null},
     process:{kind:"live",pid:11,birth:"pi-birth",uid:process.getuid!(),pi:true,executable:'/fixture/node'},
-    terminal:{id:"terminal",address:"core:terminal",core:"core",createdAt:100,pid:10,birth:"shell-birth",cwd:dir,members:[{pid:11,birth:"pi-birth"}]},home,turn:{kind:"idle",ageMs:0},
+    terminal:{id:"terminal",address:"core:terminal",core:"core",createdAt:100,pid:10,birth:"shell-birth",cwd:dir,placement:{space:'space-1',tab:'tab-2'},members:[{pid:11,birth:"pi-birth"}]},home,turn:{kind:"idle",ageMs:0},
   }]};
   const api = processEvidence as unknown as {observeKnownProcesses:(target:typeof site,rows:readonly unknown[],sources:unknown)=>Promise<{rows:unknown[];unknown:number;busy:unknown[];details:unknown[]}>};
   const sources = {identity:async()=>({machineId:site.machine,role:site.role}),boot:async()=> 'boot',uid:()=>process.getuid!(),jobs:async()=>[],
@@ -453,7 +490,7 @@ test("shell PID is not the Pi owner", async () => {
   expect(relabeled.valid).toBe(false);
   expect(() => rosterApi.requireMigrationQuiet(relabeled)).toThrow();
   const captured = captureRoster(site,external,inputFrom,rosterAt,null, 'migration');
-  await expect(captured).resolves.toMatchObject({sessions:[{terminal:'terminal'}]});
+  await expect(captured).resolves.toMatchObject({sessions:[{terminal:'terminal',placement:{space:'space-1',tab:'tab-2'}}]});
   const roster = await captured;
   expect(roster.sessions[0]?.home.owner?.pid).toBe(11);
   expect(roster.sessions[0].launcher).toBe("herdr-shell-child");
@@ -563,7 +600,7 @@ test("shell PID is not the Pi owner", async () => {
   expect(rebooted.unknown).toBe(1);
   expect(rebooted.homes[0].owner).not.toBeNull();
   snapshot.boot = 'boot';
-  const secondId = '00000000-0000-4000-8000-000000000005', secondFile = join(dir,'second.jsonl');
+  const secondId = piSessionId(5), secondFile = join(dir,'second.jsonl');
   writeFileSync(secondFile,readFileSync(file,'utf8').replace(sessionId,secondId),{mode:0o600});
   row.terminal.members = [{pid:11,birth:'pi-birth'}];
   const second = structuredClone(row);
@@ -622,11 +659,11 @@ test("shell PID is not the Pi owner", async () => {
   await expect(assertQuiet(site,brokerRoster,from,{run,action:nextAction,slot:'act'},'compatible')).rejects.toThrow('not-quiet');
   observation.read.mockResolvedValue({...snapshot,unknown:2,auxiliaries:[{pid:97,birth:'replacement',uid:process.getuid!(),kind:'broker'}]});
   await expect(assertQuiet(site,brokerRoster,from,{run,action:nextAction,slot:'act'},'compatible')).resolves.toMatchObject({strictness:'compatible'});
-  observation.read.mockResolvedValue({...snapshot,unknown:2,rows:[{...row,presence:{...row.presence,sessionId:'00000000-0000-4000-8000-000000000004',pid:99,startIdentity:'extra-birth'},process:{...row.process,pid:99,birth:'extra-birth'}}]});
+  observation.read.mockResolvedValue({...snapshot,unknown:2,rows:[{...row,presence:{...row.presence,sessionId:piSessionId(4),pid:99,startIdentity:'extra-birth'},process:{...row.process,pid:99,birth:'extra-birth'}}]});
   const compatible = await census(site,roster,from,{run,action:nextAction,slot:'act'},'compatible');
   expect(compatible.strictness).toBe('compatible');
   expect(compatible.unknown).toBeGreaterThan(0);
-  expect(JSON.parse(readFileSync(join(output,compatible.writers.name),'utf8'))).toMatchObject({unknown:3,unknownSessions:['00000000-0000-4000-8000-000000000004'],unknownWriters:[{kind:'presence',session:'00000000-0000-4000-8000-000000000004',pid:99,birth:'extra-birth'}]});
+  expect(JSON.parse(readFileSync(join(output,compatible.writers.name),'utf8'))).toMatchObject({unknown:3,unknownSessions:[piSessionId(4)],unknownWriters:[{kind:'presence',session:piSessionId(4),pid:99,birth:'extra-birth'}]});
   const compatibleQuiet = await assertQuiet(site,roster,from,{run,action:nextAction,slot:'act'},'compatible');
   expect(compatibleQuiet.strictness).toBe('compatible');
   expect(() => rosterApi.requireMigrationQuiet(compatible)).toThrow();
@@ -639,7 +676,7 @@ test("shell PID is not the Pi owner", async () => {
   expect(brokerLeft.homes[0].owner).toBeNull();
   expect(JSON.parse(readFileSync(join(site.runDir,run,nextAction,"act",brokerLeft.writers.name),'utf8')).final).toEqual([]);
   snapshot.auxiliaries = [];
-  snapshot.rows.push({...row,presence:{...row.presence,sessionId:'00000000-0000-4000-8000-000000000004'}});
+  snapshot.rows.push({...row,presence:{...row.presence,sessionId:piSessionId(4)}});
   const extra = await census(site,roster,from,rosterAt, 'migration');
   expect(extra.homes).toEqual([{...home,owner:null}]);
   expect(extra.unknown).toBe(1);
@@ -660,7 +697,7 @@ test("shell PID is not the Pi owner", async () => {
   await expect(captureRoster(site,external,inputFrom,rosterAt,sessionId, 'migration')).rejects.toThrow();
   const hub = {...site,role:'hub' as const};
   await expect(captureRoster(hub,external,inputFrom,rosterAt,null, 'migration')).rejects.toThrow();
-  await expect(captureRoster(hub,external,inputFrom,rosterAt,'00000000-0000-4000-8000-000000000099', 'migration')).rejects.toThrow();
+  await expect(captureRoster(hub,external,inputFrom,rosterAt,piSessionId(99), 'migration')).rejects.toThrow();
   observation.read.mockResolvedValue({...snapshot,absent:[],rows:[{...row,presence:{...row.presence,kind:'child'}}]});
   await expect(captureRoster(hub,external,inputFrom,rosterAt,sessionId, 'migration')).rejects.toThrow();
   observation.read.mockResolvedValue({...snapshot,absent:[],rows:[{...row,process:{kind:'absent'}}]});
@@ -680,7 +717,7 @@ test("shell PID is not the Pi owner", async () => {
 function selectionCaptureFixture(mode:'none'|'matching'|'different', live:boolean) {
   const dir = mkdtempSync(join(tmpdir(),'roster-selection-'));
   onTestFinished(() => {observation.read.mockReset(); rmSync(dir,{recursive:true,force:true});});
-  const sessionId = '00000000-0000-4000-8000-000000000001', run = '00000000-0000-4000-8000-000000000003', action = 'a'.repeat(64);
+  const sessionId = piSessionId(1), run = '00000000-0000-4000-8000-000000000003', action = 'a'.repeat(64);
   const site = {...deployFakes().site,root:dir,agentDir:dir,runDir:join(dir,'runs')}, file = join(dir,'session.jsonl');
   const from = {run,action,slot:'in'}, at = {run,action,slot:'act'};
   mkdirSync(join(site.runDir,run,action,'in'),{recursive:true,mode:0o700}); mkdirSync(join(site.runDir,run,action,'act'),{mode:0o700});
@@ -742,4 +779,86 @@ test('partial transcript selection may supplement live data but cannot contradic
   model.modelId = 'different';
   replace();
   await expect(captureRoster(f.site,f.external,f.from,f.at,null,'compatible')).rejects.toThrow('invalid-session');
+});
+
+test('keeps a socket-proven standalone broker in the migration roster without inventing a child',async()=>{
+  const f=selectionCaptureFixture('matching',true);
+  const broker={pid:55,birth:'broker'};
+  const snapshot={...f.snapshot,coverage:'b'.repeat(64),auxiliaries:[{...broker,kind:'broker',uid:f.snapshot.uid}],
+    brokers:[{...broker,clients:[f.sessionId]}],childPins:[]} as unknown as import('../deploy-ledger-writers').StrictSnapshot;
+  const result=await rosterApi.captureLedgerRoster(f.site,f.external,f.from,f.site.role==='hub'?f.sessionId:null,async()=>snapshot);
+  const evidence=JSON.parse(readFileSync(join(f.site.runDir,f.run,f.action,f.from.slot,result.writers.name),'utf8'));
+  expect(evidence.brokers).toEqual([{...broker,session:f.sessionId}]);
+  expect(evidence.children).toEqual([]);
+});
+
+
+function procStat(pid:number,state:string,birth:number){
+  return `${pid} (process ) name) ${state} ${'0 '.repeat(18)}${birth} 0 0\n`;
+}
+function denyDescriptors(dir:string,code:string,before:()=>Promise<void>){
+  const original=fsPromises.readdir;
+  const spy=vi.spyOn(fsPromises,'readdir').mockImplementation((async (path:string,options?:never)=>{
+    if(path!==join(dir,'fd'))return original(path,options);
+    await before();throw Object.assign(Error(code),{code});
+  }) as typeof original);
+  onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
+}
+
+test.each(['EACCES','ENOENT'])('Linux descriptor failure %s requires fresh exit evidence from the same process',async code=>{
+  const root=mkdtempSync(join(tmpdir(),'proc-race-')),dir=join(root,'123'),stat=join(dir,'stat');
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));mkdirSync(dir);
+  let after='';
+  denyDescriptors(dir,code,async()=>{if(after)writeFileSync(stat,after);else unlinkSync(stat);});
+  const scan=(next:string)=>{
+    after=next;writeFileSync(stat,procStat(123,'S',42));
+    return processEvidence.readProcDescriptors(root,process.getuid!());
+  };
+  for(const bad of [procStat(123,'S',42),procStat(123,'Z',43),procStat(124,'Z',42),'123 (p) Z 0'])
+    expect(await scan(bad)).toEqual({rows:[],exited:[],unknown:[123]});
+  for(const good of [procStat(123,'Z',42),''])expect(await scan(good)).toEqual({rows:[],exited:[{pid:123,birth:'linux:42'}],unknown:[]});
+});
+
+// Node reaps its own children. Hold the child under a parent that waits for
+// SIGCHLD, but does not call waitpid until the descriptor scan is finished.
+test('a real child becomes a zombie between the first stat and denied descriptor read',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'proc-child-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const parent=spawn('python3',['-u','-c',`
+import os, signal, sys
+ready, notify = os.pipe()
+release, trigger = os.pipe()
+signal.signal(signal.SIGCHLD, lambda *_: os.write(notify, b'Z'))
+pid = os.fork()
+if pid == 0:
+    os.close(trigger)
+    os.read(release, 1)
+    os._exit(0)
+print(pid)
+sys.stdin.readline()
+os.write(trigger, b'x')
+os.read(ready, 1)
+print('exited')
+sys.stdin.readline()
+print(os.waitpid(pid, 0)[0])
+`]);
+  const closed=once(parent,'close'),lines=createInterface({input:parent.stdout})[Symbol.asyncIterator]();
+  onTestFinished(async()=>{parent.stdin.end();await closed;});
+  const pid=Number((await lines.next()).value);expect(pid).toBeGreaterThan(0);
+  const dir=join(root,String(pid)),stat=join(dir,'stat');mkdirSync(dir);
+  if(process.platform==='linux')symlinkSync(`/proc/${pid}/stat`,stat);
+  else writeFileSync(stat,procStat(pid,'S',42));
+  const birth=readFileSync(stat,'utf8').split(') ').at(-1)!.split(' ')[19];
+  denyDescriptors(dir,'EACCES',async()=>{
+    parent.stdin.write('exit\n');expect((await lines.next()).value).toBe('exited');
+    if(process.platform!=='linux'){
+      const state=execFileSync('/bin/ps',['-p',String(pid),'-o','stat='],{encoding:'utf8'}).trim();
+      expect(state.startsWith('Z')).toBe(true);writeFileSync(stat,procStat(pid,'Z',42));
+    }
+  });
+  const result=await processEvidence.readProcDescriptors(root,process.getuid!());
+  expect(result).toEqual({rows:[],exited:[{pid,birth:`linux:${birth}`}],unknown:[]});
+  expect(readFileSync(stat,'utf8')).toContain(') Z ');
+  parent.stdin.end('reap\n');expect(Number((await lines.next()).value)).toBe(pid);
+  expect((await closed)[0]).toBe(0);
 });

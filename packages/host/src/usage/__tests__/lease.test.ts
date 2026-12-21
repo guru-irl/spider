@@ -31,8 +31,8 @@ afterEach(async () => {
 const modulePath = join(root, "lease-fixture.mjs");
 await buildFixture({ stdin: { contents: `export * from ${JSON.stringify(fileURLToPath(new URL("../ledger.ts", import.meta.url)))}; export * from ${JSON.stringify(fileURLToPath(new URL("../lease.ts", import.meta.url)))};`, resolveDir: process.cwd() },
   outfile: modulePath, bundle: true, platform: "node", format: "esm", external: ["better-sqlite3", "sqlite-vec"], logLevel: "silent" });
-function child(script: string) {
-  const proc = spawn(process.execPath, ["--input-type=module", "-e", `import { openUsageLedger, acquireUsageLease } from ${JSON.stringify(modulePath)};\n${script}`], { stdio: ["ignore", "pipe", "pipe"] });
+function child(script: string, stdin: "ignore" | "pipe" = "ignore") {
+  const proc = spawn(process.execPath, ["--input-type=module", "-e", `import { openUsageLedger, acquireUsageLease } from ${JSON.stringify(modulePath)};\n${script}`], { stdio: [stdin, "pipe", "pipe"] });
   children.push(proc);
   let buffer = "", stderr = "";
   const lines: string[] = [], waiters: { resolve: (line: string) => void; reject: (error: Error) => void }[] = [];
@@ -70,9 +70,19 @@ it("a different process cannot steal a live lease without contention (I4)", asyn
 });
 it("one owner wins across processes", async () => {
   const { file } = store();
-  const code = (owner: string) => `const db = openUsageLedger(${JSON.stringify(file)}); console.log(String(!!acquireUsageLease(db, 'counter', '${owner}', 1000, 100))); setInterval(() => {}, 1000);`;
-  const a = child(code("a")), b = child(code("b"));
-  expect((await Promise.all([a.line(), b.line()])).filter(x => x === "true")).toHaveLength(1);
+  // Opening the ledger can take a write lock. Race the acquisitions, not
+  // one process's short lease transaction against the other's migration.
+  const contender = (owner: string) => child(`
+    const db = openUsageLedger(${JSON.stringify(file)});
+    process.stdin.once('data', () => {
+      console.log(String(!!acquireUsageLease(db, 'counter', '${owner}', 1000, 100)));
+      setInterval(() => {}, 1000);
+    });
+    console.log('ready');`, "pipe");
+  const contenders = [contender("a"), contender("b")];
+  expect(await Promise.all(contenders.map(c => c.line()))).toEqual(["ready", "ready"]);
+  for (const c of contenders) c.proc.stdin!.end("go");
+  expect((await Promise.all(contenders.map(c => c.line()))).sort()).toEqual(["false", "true"]);
 });
 it("atomic snapshot save fences expired tokens, including identical owner names (C1)", () => {
   const { ledger } = store();

@@ -1,11 +1,13 @@
+import fs, {symlinkSync} from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 // @ts-expect-error The source adapter is shared by the standalone script.
 import { filesystemSwitchoverPorts } from "../switchover-files.mjs";
 import { filesystemSwitchoverPorts as scriptPorts } from "../../../../scripts/intercom-switchover.mjs";
-import { localDirectoryRenames, publishMac, verifyInstalledTree, type InstalledEntry } from "../deploy-mac";
+import { legacyMacTree, verifyLegacyMacTree, localDirectoryRenames, publishMac, verifyInstalledTree, type InstalledEntry } from "../deploy-mac";
 import { observeReplacements, type InstallInputs, type InstallRef, type PublicationDriver, type ReplacementPorts } from "../deploy-box";
 import { canonicalJson, type Request, type Stage } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
@@ -128,4 +130,54 @@ it("the script and shared adapter safely publish and compare file bytes", async 
   expect(readFileSync(backup, "utf8")).toBe("original");
   await adapter.activate("/verified/release");
   expect(await scriptPorts(active).activeRelease()).toBe("/verified/release");
+});
+
+
+function checkout(){
+  const home=mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'old-mac-'));
+  vi.stubEnv('HOME',home);
+  onTestFinished(()=>{vi.restoreAllMocks();syncBuiltinESMExports();vi.unstubAllEnvs();rmSync(home,{recursive:true,force:true});});
+  const root=join(home,'.local/share/spider');
+  mkdirSync(root,{recursive:true,mode:0o700});
+  writeFileSync(join(root,'package.json'),'{}',{mode:0o600});
+  return root;
+}
+
+it('only the old Mac checkout excludes owned top-level metadata without walking it',()=>{
+  const root=checkout(),tree=legacyMacTree(root),sha=createHash('sha256').update(canonicalJson(tree)).digest('hex');
+  for(const name of ['.git','.spider']){
+    mkdirSync(join(root,name),{mode:0o700});
+    writeFileSync(join(root,name,'live.db'),'SQLite format 3\0',{mode:0o600});
+  }
+  const list=fs.readdirSync;
+  vi.spyOn(fs,'readdirSync').mockImplementation(((dir:string,...args:[])=>{
+    if(dir===join(root,'.git') || dir===join(root,'.spider'))throw Error('metadata traversal');
+    return list(dir,...args);
+  }) as typeof fs.readdirSync);syncBuiltinESMExports();
+  expect(verifyLegacyMacTree(root,tree,sha)).toBe(sha);
+  const published={version:1 as const,entries:[{kind:'file' as const,path:'package.json',exec:false,mode:0o600,
+    sha256:createHash('sha256').update('{}').digest('hex')}]};
+  expect(()=>verifyInstalledTree(root,published,createHash('sha256').update(canonicalJson(published)).digest('hex'))).toThrow();
+  writeFileSync(join(root,'extra'),'new',{mode:0o600});
+  expect(()=>verifyLegacyMacTree(root,tree,sha)).toThrow(/extra/);
+});
+
+it.each(['git-link','state-file','foreign-owner','nested','alias'] as const)('refuses %s in the old Mac tree by name',kind=>{
+  const root=checkout();
+  if(kind==='git-link')symlinkSync(root,join(root,'.git'));
+  if(kind==='state-file')writeFileSync(join(root,'.spider'),'not state');
+  if(kind==='nested')mkdirSync(join(root,'lib/.spider'),{recursive:true,mode:0o700});
+  if(kind==='alias'){
+    mkdirSync(join(root,'.git'),{mode:0o700});symlinkSync('.git/private',join(root,'alias'));
+  }
+  if(kind==='foreign-owner'){
+    const path=join(root,'.spider'),stat=fs.lstatSync;
+    mkdirSync(path,{mode:0o700});
+    vi.spyOn(fs,'lstatSync').mockImplementation(((file:string,options:Parameters<typeof stat>[1])=>{
+      const result=stat(file,options)!;
+      if(file===path)Object.defineProperty(result,'uid',{value:typeof result.uid==='bigint'?BigInt(process.getuid!()+1):process.getuid!()+1});
+      return result;
+    }) as typeof stat);syncBuiltinESMExports();
+  }
+  expect(()=>legacyMacTree(root)).toThrow(kind==='git-link'?/\.git/:kind==='alias'?/alias/:/\.spider/);
 });

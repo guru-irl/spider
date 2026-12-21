@@ -1,3 +1,6 @@
+import * as releases from '../ledger-upgrade-sync';
+import { confirmedHomePrefixes, ledgerReaders } from '../deploy-ledger';
+import { checkHealthReceipts } from '../deploy-ledger-observe';
 import { createHash, randomUUID } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { join } from "node:path";
@@ -48,6 +51,10 @@ function pin(db: Db): Pin {
   return { machine: store.machineId, key: store.storeKey, stream: store.stream, instance };
 }
 function cut(holder: Pin): Cut { return { ...holder, through: 0, digest: sha(holder.stream) }; }
+function hubCuts(plan: Plan, homes: Cut[] = []) {
+  return new Map(plan.holders.filter(p => p.machine === plan.hub).map(p =>
+    [p.key, { hub: cut(p), homes: homes.filter(home => home.key === p.key) }]));
+}
 function completion(home: Pin, root: string): Completion {
   return { project: home.key, root, input: sha(root), home: cut(home), epoch: 1, history: { count: 1, sha256: sha("history") },
     after: 0, through: 0, ids: [], count: 0, envelopes: [], rows: sha("[]"), result: sha(`result:${root}`) };
@@ -411,6 +418,13 @@ it("box home and second box: commits hub readback before forwarding and releases
   expect(readRelease(db, key, value.root)).toEqual(decision);
   expect(f.calls.filter(c => proof(c.operation)?.kind === "release").map(c => c.machine)).toEqual([BOX]);
   expect(readRelease(other, key, value.root)).toBeUndefined();
+  const plan=readPlan(globalDb),root={...value,kind:'waiting' as const};
+  for(const local of [globalDb,project,db,other]){
+    expect(()=>checkHealthReceipts(local,plan,pin(local),manifest,generation,[root],hubCuts(plan,[value.home]))).not.toThrow();
+  }
+  const damaged=readAck(other,key,BOX2)!;
+  put(other,['ack',key,BOX2],{version:1,value:{...damaged,entries:[{...damaged.entries[0],rows:sha('not the released rows')}]}});
+  expect(()=>checkHealthReceipts(other,plan,pin(other),manifest,generation,[root],hubCuts(plan,[value.home]))).toThrow('ledger-readback-unverified');
 });
 
 it("missing holder blocks release even with an earlier successful inventory", async () => {
@@ -437,7 +451,8 @@ it("hub home counts once and releases a healthy sibling despite a held entry", a
   expect(readRelease(project, key, "a")).toMatchObject({ root: "a", generation });
   expect(() => assertReleased(globalDb, key, "b")).toThrow();
   expect(f.calls.some(c => proof(c.operation)?.kind === "release")).toBe(false);
-  expect(f.calls.filter(c => proof(c.operation)?.kind === "verify")).toHaveLength(1);
+  expect(f.calls.filter(c => proof(c.operation)?.kind === "verify").map(c => c.operation.args.storeKey).sort())
+    .toEqual(["global", key].sort());
 });
 
 it("rejects wrong directional cuts, forged receipts and stale journal identities", async () => {
@@ -466,7 +481,7 @@ it("lost reply and equal heads: returns the committed zero ack without exporting
   f.seed(BOX, "ordinary");
   const attempts: string[] = [];
   f.replyHook((_peer, op, bytes) => {
-    if (proof(op)?.kind === "verify") {
+    if (proof(op)?.kind === "verify" && op.args.storeKey === key) {
       attempts.push(op.id);
       if (attempts.length === 1) return Buffer.from("lost");
     }
@@ -695,4 +710,187 @@ it("does not use an old peer inventory if the hub plan disappears", async () => 
   globalDb.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(JSON.stringify(["plan"]));
   expect(await service.sync()).toContainEqual(expect.objectContaining({ code: 1 }));
   expect(f.calls).toHaveLength(before);
+});
+
+it('a planned sync proves both global holders even without a worktree change',async()=>{
+  const {globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  const outcomes=await service.sync();
+  expect(outcomes.filter(row=>row.code!==0)).toEqual([]);
+  for(const db of [globalDb,box.global.db]){
+    const holder=pin(db);
+    expect(readAck(globalDb,'global',holder.machine)).toMatchObject({generation,manifest,
+      receiver:{kind:'present',instance:holder.instance,store:{machineId:holder.machine,storeKey:'global',stream:holder.stream}},entries:[]});
+  }
+});
+
+it.each([1, 2])("overlaps independent global proofs within the %i peer limit", async limit => {
+  const { f, globalDb, sync } = pair();
+  f.config.limits.peerConcurrency = limit;
+  const service = sync();
+  onTestFinished(() => service.stop());
+  const active = new Set<string>();
+  let peak = 0;
+  f.hook((peer, op) => {
+    if (op.args.storeKey !== "global" || proof(op)?.kind !== "verify") return;
+    active.add(peer.machineId);
+    peak = Math.max(peak, active.size);
+  });
+  f.replyHook((peer, op, bytes) => {
+    if (op.args.storeKey === "global" && proof(op)?.kind === "verify") active.delete(peer.machineId);
+    return bytes;
+  });
+  expect((await service.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect(peak).toBe(limit);
+  expect(active.size).toBe(0);
+  for (const id of [BOX, BOX2]) expect(readAck(globalDb, "global", id)).toMatchObject({ manifest, generation });
+});
+
+it.each([[BOX, BOX2], [BOX2, BOX]])("a lost global verify reply from %s leaves %s connected and current", async (lost, healthy) => {
+  const { f, globalDb, key, sync } = pair(), service = sync();
+  onTestFinished(() => service.stop());
+  f.replyHook((peer, op, bytes) => peer.machineId === lost && op.args.storeKey === "global" && proof(op)?.kind === "verify"
+    ? Buffer.from("lost") : bytes);
+  const outcomes = await service.sync();
+  const state = (id: string) => loadPeerState(globalDb, id, f.config.limits.targetBatchBytes);
+  expect(state(healthy)).toMatchObject({ failures: 0, observation: { connected: true, lastSyncAt: f.clock.now() } });
+  expect(state(healthy).observation?.cursors.map(c => c.storeKey)).toEqual(["global", key]);
+  expect(readAck(globalDb, "global", healthy)).toEqual(readAck(f.remotes.get(healthy)!.global.db, "global", healthy));
+  expect(readAck(globalDb, "global", healthy)).toMatchObject({ manifest, generation });
+  expect(readAck(globalDb, key, healthy)).toMatchObject({ manifest, generation });
+  expect(state(lost)).toMatchObject({ failures: 1, observation: { connected: null, cursors: [] } });
+  expect(readAck(globalDb, "global", lost)).toBeUndefined();
+  expect(outcomes.filter(row => row.code !== 0)).toMatchObject([{ code: 3 }]);
+});
+
+it('a lost global proof does not become an acknowledgement at equal stream heads',async()=>{
+  const {f,globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  f.replyHook((_,op,bytes)=>proof(op)?.kind==='verify' && op.args.storeKey==='global'?Buffer.from('lost'):bytes);
+  const outcomes=await service.sync();
+  expect(outcomes.some(row=>row.code!==0)).toBe(true);
+  expect(readAck(globalDb,'global',BOX)).toBeUndefined();
+  const original=readAck(box.global.db,'global',BOX);
+  expect(original).toMatchObject({manifest,generation,entries:[]});
+  f.replyHook(null);
+  expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
+  expect(readAck(globalDb,'global',BOX)).toEqual(original);
+});
+
+it.each(['hub copy','box copy','project copy'] as const)('published sync health needs the committed %s even at equal stream heads',async missing=>{
+  const {globalDb,box,db,plan,sync,key}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
+  const local=missing==='hub copy'?globalDb:missing==='box copy'?box.global.db:db;
+  const store=missing==='box copy'?'global':key;
+  const verify=()=>checkHealthReceipts(local,plan,pin(local),manifest,generation,[],hubCuts(plan));
+  expect(verify).not.toThrow();
+  const pending=canonicalScopedJson(['ack',store,BOX]);
+  expect(local.prepare('DELETE FROM roam_ledger_upgrade WHERE k=?').run(pending).changes).toBe(1);
+  expect(verify).toThrow('ledger-ack-unverified');
+});
+
+it.each(['missing','foreign'] as const)('an empty-store acknowledgement cannot substitute a %s hub prefix',async problem=>{
+  const {plan,globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
+  const cuts=hubCuts(plan),hub=cuts.get('global')!.hub;
+  const readers=ledgerReaders(globalDb,cuts),read=()=>readers.snapshot(()=>{readers.readAck('global',BOX);});
+  const healthy=()=>checkHealthReceipts(box.global.db,plan,pin(box.global.db),manifest,generation,[],cuts);
+  expect(read).not.toThrow();expect(healthy).not.toThrow();
+  for(const db of [globalDb,box.global.db]){
+    const ack=readAck(db,'global',BOX)!;
+    expect(ack.cuts).toEqual([hub]);
+    put(db,['ack','global',BOX],{version:1,value:{...ack,cuts:problem==='missing'?[]:[{...hub,digest:sha('different prefix')}]}});
+  }
+  expect(healthy).toThrow('ledger-ack-cut');
+  expect(read).toThrow('ledger-ack-cut');
+});
+
+it('a hub cannot add a home prefix to the acknowledgement for a rootless global store', async () => {
+  const { plan, globalDb, box, sync } = fixture(), service = sync();
+  onTestFinished(() => service.stop());
+  expect((await service.sync()).filter(row => row.code !== 0)).toEqual([]);
+  const cuts = hubCuts(plan), readers = ledgerReaders(globalDb, cuts);
+  const ready = () => readers.snapshot(() => { readers.readAck('global', HUB); });
+  const healthy = () => checkHealthReceipts(globalDb, plan, pin(globalDb), manifest, generation, [], cuts);
+  expect(ready).not.toThrow(); expect(healthy).not.toThrow();
+  const ack = readAck(globalDb, 'global', HUB)!;
+  expect(ack.cuts).toEqual([]);
+  put(globalDb, ['ack', 'global', HUB], { version: 1, value: { ...ack, cuts: [cut(pin(box.global.db))] } });
+  expect(ready).toThrow('ledger-ack-cut');
+  expect(healthy).toThrow('ledger-ack-cut');
+});
+
+it('hub health reopens the project home prefix even when release and catalog receipts are intact', async () => {
+  const { db, key, receiver, globalDb, project, plan, sync } = fixture(), service = sync();
+  onTestFinished(() => service.stop());
+  const value = completion(receiver, 'box-home');
+  home(db, value); waiting(project, value);
+  expect((await service.sync()).filter(row => row.code !== 0)).toEqual([]);
+  const root = { ...value, kind: 'waiting' as const };
+  const healthy = () => checkHealthReceipts(project, plan, pin(project), manifest, generation, [root], hubCuts(plan, [value.home]));
+  expect(healthy).not.toThrow();
+  const ack = readAck(project, key, HUB)!;
+  expect(ack.cuts).toEqual([value.home]);
+  put(project, ['ack', key, HUB], { version: 1, value: { ...ack, cuts: [] } });
+  expect(assertReleased(globalDb, key, value.root).result).toBe(value.result);
+  expect(healthy).toThrow('ledger-ack-cut');
+});
+
+
+it('a plan change during global verification is one shared global failure, not a peer outage',async()=>{
+  const {f,globalDb,sync}=pair(),service=sync();
+  onTestFinished(()=>service.stop());
+  let changed=false;
+  f.hook((_peer,op)=>{
+    if(!changed && op.args.storeKey==='global' && proof(op)?.kind==='verify'){
+      changed=true;
+      put(globalDb,['plan'],{...readPlan(globalDb),digest:sha('different plan')});
+    }
+  });
+  const failed=(await service.sync()).filter(row=>row.code!==0);
+  expect(failed.filter(row=>row.reason.endsWith('(global)'))).toMatchObject([{operationId:''}]);
+  expect(failed.every(row=>row.operationId==='')).toBe(true);
+});
+
+it.each(['receiver instance','receiver stream','extra entry'])('published health rejects a validly encoded ack with a different %s',async change=>{
+  const {box,plan,sync}=fixture(),service=sync(),db=box.global.db;
+  onTestFinished(()=>service.stop());
+  expect((await service.sync()).filter(row=>row.code)).toEqual([]);
+  const healthy=()=>checkHealthReceipts(db,plan,pin(db),manifest,generation,[],hubCuts(plan));
+  expect(healthy).not.toThrow();
+  const ack=readAck(db,'global',BOX)!,receiver=ack.receiver;
+  const changed=change==='extra entry'?{...ack,entries:[{root:'extra',kind:'verified',result:sha('extra'),rows:sha('[]')}]}:
+    {...ack,receiver:change==='receiver stream'?{...receiver,store:{...receiver.store,stream:'another'}}:{...receiver,instance:sha('another')}};
+  put(db,['ack','global',BOX],{version:1,value:changed});
+  expect(readAck(db,'global',BOX)).toEqual(changed);
+  expect(healthy).toThrow('ledger-ack-unverified');
+});
+
+it('hub health compares each verified release result with its own acknowledgement',async()=>{
+  const {db,key,receiver,globalDb,project,plan,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  const values=['first','second'].map(root=>completion(receiver,root));
+  for(const value of values){home(db,value);waiting(project,value);}
+  expect((await service.sync()).filter(row=>row.code)).toEqual([]);
+  const roots=values.map(value=>({...value,kind:'waiting' as const}));
+  const healthy=()=>checkHealthReceipts(globalDb,plan,pin(globalDb),manifest,generation,roots,hubCuts(plan,[values[0].home]));
+  expect(healthy).not.toThrow();
+  const wrong=assertReleased(globalDb,key,'second');
+  expect(wrong.result).not.toBe(assertReleased(globalDb,key,'first').result);
+  const read=releases.assertReleased;
+  const spy=vi.spyOn(releases,'assertReleased').mockImplementation((catalog,store,root)=>({
+    ...read(catalog,store,root),result:wrong.result,
+  }));
+  onTestFinished(()=>spy.mockRestore());
+  expect(healthy).toThrow('ledger-readback-unverified');
+});
+
+it('one home has one prefix per store, even when different roots refer to it',()=>{
+  const {receiver,key}=fixture(),first=completion(receiver,'first'),second=completion(receiver,'second');
+  const prefixes=()=>confirmedHomePrefixes(key,[{...first,kind:'waiting'},{...second,kind:'waiting'}]);
+  expect(prefixes()).toEqual([first.home]);
+  second.home={...second.home,digest:sha('different home prefix')};
+  expect(prefixes).toThrow('ledger-release-unproved');
 });

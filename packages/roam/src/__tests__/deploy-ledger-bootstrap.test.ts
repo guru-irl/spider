@@ -1,5 +1,7 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { expect, it, onTestFinished } from "vitest";
@@ -8,9 +10,10 @@ import { nativeInput } from "../../../db-core/src/__tests__/fixtures/upgrade-pla
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { collectToFile } from "../ledger-upgrade-inventory";
 import { main as roamMain } from "../cli";
-import { captureLegacyShim, installLegacyFence, observeLegacyFence, recoverLegacyShim, saveLegacyFence } from "../deploy-legacy-shim";
+import { captureLegacyShim, installLegacyFence, observeLegacyFence, recoverLegacyShim, reconcileHeldShim, saveLegacyFence } from "../deploy-legacy-shim";
+import * as shimRecovery from '../deploy-legacy-shim';
 import { assertLegacyBuildEvidence, assertLegacyLoaderEvidence, calculateLegacySpace, legacyHooks, type LegacyBuildEvidence, type LegacyPorts, type LoaderEvidence } from "../deploy-ledger-bootstrap";
-import { actionId, canonicalJson, type Artifact, type Request } from "../deploy-wire";
+import { actionId, artifactPath, canonicalJson, type Artifact, type Request } from "../deploy-wire";
 // @ts-expect-error Release utility is JavaScript and has no separate declaration.
 import { registerLegacySelectionProbe } from "../../../../scripts/release/legacy-selection-probe.mjs";
 // @ts-expect-error Release utility is JavaScript and has no separate declaration.
@@ -60,6 +63,54 @@ it("old loader ignores marker but a fenced manual launch displays the run withou
   expect(observeLegacyFence(site,at,journal)).toBe("after");
 });
 
+it.each([false,true])('inert loader only notifies, without store, service, DB or journal activity (reload: %s)',async reload=>{
+  const {site,shim}=fixture();
+  const effects:string[]=[],notices:string[]=[];
+  const sandbox={
+    openSpider(){effects.push('store');},startService(){effects.push('service');},
+    openDatabase(){effects.push('database');},writeJournal(){effects.push('journal');},
+    process:{stderr:{write:(message:string)=>notices.push(message)}},extension:undefined as unknown,
+  };
+  const handlers=new Map<string,(event:unknown,ctx:unknown)=>void>();
+  const pi={on:(event:string,handler:(event:unknown,ctx:unknown)=>void)=>handlers.set(event,handler)};
+  function load(){
+    handlers.clear();sandbox.extension=undefined;
+    runInNewContext(readFileSync(shim,'utf8').replace('export default','globalThis.extension ='),sandbox,
+      {contextCodeGeneration:{strings:false,wasm:false}});
+    (sandbox.extension as (api:typeof pi)=>void)(pi);
+    expect([...handlers.keys()]).toEqual(['session_start']);
+    handlers.get('session_start')!({}, {hasUI:reload,ui:{notify:(message:string)=>notices.push(message)}});
+  }
+  if(reload){load();expect(effects).toEqual(['store']);}
+  const before=[...effects],journal=saveLegacyFence(site,at,captureLegacyShim(shim));
+  await installLegacyFence(site,at,journal,async()=>{});
+  expect(captureLegacyShim(shim).sha256).toBe('af9632e98c559169a0059c3f585bf6690d515ec4bc2354e781929a3725ac810b');
+  load();expect(effects).toEqual(before);expect(notices).toEqual([expect.stringContaining(run)]);
+});
+
+it('reuses an exact fence journal and inert shim after an interrupted write',async()=>{
+  const {site,shim}=fixture(),original=captureLegacyShim(shim);
+  const journal=saveLegacyFence(site,at,original);
+  expect(saveLegacyFence(site,at,original)).toEqual(journal);
+  const file=artifactPath(site,at.run,at.action,at.slot,journal.name),saved=readFileSync(file);
+  writeFileSync(file,'conflict');
+  expect(()=>saveLegacyFence(site,at,original)).toThrow();
+  expect(readFileSync(file,'utf8')).toBe('conflict');
+  writeFileSync(file,saved);
+  let guards=0;
+  await installLegacyFence(site,at,journal,async()=>{guards++;});
+  await installLegacyFence(site,at,journal,async()=>{guards++;});
+  expect(guards).toBe(3);
+  expect(observeLegacyFence(site,at,journal)).toBe('after');
+});
+
+it('cleans the fence temporary file if a later guard fails',async()=>{
+  const {site,shim}=fixture(),journal=saveLegacyFence(site,at,captureLegacyShim(shim));let calls=0;
+  await expect(installLegacyFence(site,at,journal,async()=>{if(++calls===2)throw Error('guard');})).rejects.toThrow('guard');
+  expect(observeLegacyFence(site,at,journal)).toBe('before');
+  expect(readdirSync(join(site.agentDir,'extensions')).filter(name=>name.startsWith('.spider-fence-'))).toEqual([]);
+});
+
 it("worker dies after inert rename: a fresh observation permits exact old bytes and mode to be recovered", async () => {
   const {site,shim} = fixture();
   const before = captureLegacyShim(shim);
@@ -73,21 +124,38 @@ it("worker dies after inert rename: a fresh observation permits exact old bytes 
   expect(startPi(shim).opens).toBe(1);
 });
 
-it("second loader or unguarded prompt refuses before maintenance", () => {
+it('restores a held shim to its exact original bytes and replays its chained receipt',async()=>{
+  const {site,shim}=fixture(),original=captureLegacyShim(shim),journal=saveLegacyFence(site,at,original);
+  await installLegacyFence(site,at,journal,async()=>{});
+  const holdData=Buffer.from(canonicalJson({run,reason:'pause-failed'})),holdName='pause-hold.json';
+  writeFileSync(artifactPath(site,run,action,'act',holdName),holdData,{mode:0o600});
+  const hold={from:at,artifact:{name:holdName,bytes:holdData.length,sha256:createHash('sha256').update(holdData).digest('hex')}};
+  const recover=(shimRecovery as unknown as {restoreHeldLegacy?:Function}).restoreHeldLegacy;
+  expect(recover).toBeTypeOf('function');
+  let guards=0;await expect(recover!(site,at,journal,original,hold,async()=>{if(++guards===4)throw Error('interrupted');})).rejects.toThrow();
+  expect(readFileSync(shim)).toEqual(oldBytes);
+  const receipt=await recover!(site,at,journal,original,hold,async()=>{});
+  expect(readFileSync(shim)).toEqual(oldBytes);expect(statSync(shim).mode & 0o7777).toBe(original.mode);
+  expect(await recover!(site,at,journal,original,hold,async()=>{})).toEqual(receipt);
+  writeFileSync(shim,'conflicting loader');
+  await expect(recover!(site,at,journal,original,hold,async()=>{})).rejects.toThrow('legacy-shim-unverified');
+});
+
+it("second loader or incomplete discovery refuses before maintenance", () => {
   const {root,site,shim} = fixture();
   const second = join(root,"agent","extensions","other.ts");
   writeFileSync(second,oldBytes,{mode:0o600});
   const evidence:LoaderEvidence = {
     routes:[{kind:"implicit",complete:true,paths:[shim]}, {kind:"explicit",complete:true,paths:[]},
       {kind:"package",complete:true,paths:[]}, {kind:"recovery",complete:true,paths:[]}],
-    active:[shim],blocked:{input:true,automatic:true,reload:true},
+    active:[shim],
   };
   const valid = assertLegacyLoaderEvidence(evidence);
   expect(valid.path).toBe(shim);
   const attempts = [
     {...evidence,routes:evidence.routes.map(row => row.kind === "explicit" ? {...row,paths:[second]} : row)},
     {...evidence,routes:evidence.routes.map(row => row.kind === "explicit" ? {...row,paths:[join(root,"missing.ts")]} : row)},
-    {...evidence,blocked:{...evidence.blocked,input:false}},
+    {...evidence,active:[]},
     {...evidence,routes:evidence.routes.map(row => row.kind === "recovery" ? {...row,complete:false} : row)},
   ];
   let maintenance = 0;
@@ -110,7 +178,7 @@ it("stale build or a different live selection refuses before maintenance", () =>
   const {root,site} = fixture(), file = join(root,"session.jsonl"), revision = "b".repeat(40);
   const marker = `SPIDER_BUILD_ID=bbbbbbb@2026-01-01T00:00:00.000Z v0.1.0\nSPIDER_BUILD_COMMIT=${revision}`;
   const rows = [
-    {type:"session",version:3,id:run,timestamp:"2026-01-01T00:00:00.000Z",cwd:root},
+    {type:"session",version:3,id:piSessionId(1),timestamp:"2026-01-01T00:00:00.000Z",cwd:root},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"fixture",modelId:"router"},
     {type:"thinking_level_change",id:"b",parentId:"a",timestamp:"2026-01-01T00:00:02.000Z",thinkingLevel:"high"},
     {type:"message",id:"c",parentId:"b",timestamp:"2026-01-01T00:00:03.000Z",message:{role:"assistant",provider:"physical",model:"different",content:[],timestamp:1}},
@@ -118,11 +186,11 @@ it("stale build or a different live selection refuses before maintenance", () =>
   writeFileSync(file,rows.map(row => JSON.stringify(row)).join("\n")+"\n",{mode:0o600});
   const label = "bbbbbbb@2026-01-01T00:00:00.000Z v0.1.0";
   const approved = {revision,tree:"1".repeat(64),marker,bundle:"2".repeat(64),executable:"3".repeat(64),helper:"4".repeat(64)};
-  const session = {home:{sessionId:run,machine:site.machine,epoch:1,owner:{pid:41,birth:"birth"},role:"ordinary" as const,build:label},
+  const session = {home:{sessionId:piSessionId(1),machine:site.machine,epoch:1,owner:{pid:41,birth:"birth"},role:"ordinary" as const,build:label},
     kind:"managed" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:1,boot:"boot",core:"core",terminal:"term",cwd:root,file,
     provider:"fixture",model:"router",thinking:"high" as const};
   const evidence:LegacyBuildEvidence = {machine:site.machine,approved,installed:{revision,tree:approved.tree,marker,bundle:approved.bundle,helper:approved.helper},sessions:[session],
-    census:{complete:true,unknown:0,owners:[{session:run,pid:41,birth:"birth",uid:session.uid,boot:"boot",build:label,bundle:approved.bundle,executable:approved.executable}]}};
+    census:{complete:true,unknown:0,owners:[{session:piSessionId(1),pid:41,birth:"birth",uid:session.uid,boot:"boot",build:label,bundle:approved.bundle,executable:approved.executable}]}};
   expect(() => assertLegacyBuildEvidence(evidence)).not.toThrow();
   for (const bad of [
     {...evidence,installed:{...evidence.installed,marker:marker.replace("2026-01-01","2026-01-02")}},
@@ -178,16 +246,16 @@ it("readiness exercises the real format-2 collector and inspector on a disposabl
     inspectedSha256:createHash("sha256").update(canonicalScopedJson(badBundle)).digest("hex"),candidate:f.workFiles[0],machine:f.sources[0].machine})).rejects.toThrow();
 });
 
-it("synthetic hooks require bound proof before fencing and hold without a restore wrapper", async () => {
+it("preflight needs no pause receipts and fencing still needs a fresh proof", async () => {
   const {root,site,shim} = fixture(), rev = "b".repeat(40), tree = "1".repeat(64), helper = "4".repeat(64), zero = "0".repeat(64);
   const marker = `SPIDER_BUILD_ID=bbbbbbb@2026-01-01T00:00:00.000Z v0.1.0\nSPIDER_BUILD_COMMIT=${rev}`;
   const approved = {revision:rev,tree,marker,bundle:"2".repeat(64),executable:"3".repeat(64),helper};
   const build:LegacyBuildEvidence = {machine:site.machine,approved,installed:{revision:rev,tree,marker,bundle:approved.bundle,helper},sessions:[],census:{complete:true,unknown:0,owners:[]}};
   const loaders:LoaderEvidence = {routes:[{kind:"implicit",complete:true,paths:[shim]},{kind:"explicit",complete:true,paths:[]},
-    {kind:"package",complete:true,paths:[]},{kind:"recovery",complete:true,paths:[]}],active:[shim],blocked:{input:true,automatic:true,reload:true}};
+    {kind:"package",complete:true,paths:[]},{kind:"recovery",complete:true,paths:[]}],active:[shim]};
   const release = {archiveSha256:"5".repeat(64),releaseSha256:"6".repeat(64),build:"new",pi:"1.6.0",lockSha256:"7".repeat(64),readyAt:1,schema:15};
   const cut = {id:"ledger-v15" as const,mode:"trial" as const,attempt:run,approval:"8".repeat(64),scope:"9".repeat(64),release:release.releaseSha256,
-    old:{[site.machine]:tree},helper,policy:"a".repeat(64),window:{start:0,end:100},environment:"isolated" as const};
+    old:{[site.machine]:tree},helperManifestSha256:'a'.repeat(64),helper:helperPins([site.machine],helper),policy:"a".repeat(64),window:{start:0,end:100},environment:"isolated" as const};
   const input:Artifact = {name:"spec.json",sha256:zero,bytes:0};
   function request(step:"stage"|"pause"|"restart", ordinal:number, data:unknown):Request & {inputsSha256:string} {
     const inputsSha256 = createHash("sha256").update(canonicalJson(data)).digest("hex");
@@ -198,17 +266,17 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   const reserve = {backupA:10,backupB:10,validation:10,staging:10,collector:10,migration:10};
   let inputs:unknown = {};
   const p:LegacyPorts = {cut,async inventory() {throw Error('catalog-before-stop');},
-    async active() {return {revision:rev,build:marker,tree,loaders:[shim]};},async blocked() {return {ok:true};},async verifyStage(_site,q) {expect(q.action).toBe(stageRequest.action);return stage;},
+    async active() {return {revision:rev,build:marker,tree,loaders:[shim]};},async verifyStage(_site,q) {expect(q.action).toBe(stageRequest.action);return stage;},
     async probe() {return {scope:cut.scope,policy:cut.policy,build,loaders,space:[{device:"one",free:100,safety:5,reserve}],reservations:[{device:"one",bytes:65,verified:true}],
-      oldSchema:14,newSchema:15,stageRequest,stage,readiness:{fixture:"e".repeat(64),observedFixture:"e".repeat(64),inspection:"f".repeat(64),observedInspection:"f".repeat(64),format:2},
-      wrapper:{approved:"a".repeat(64),observed:"a".repeat(64)},newShim:{approved:"b".repeat(64),observed:"b".repeat(64)}};},
+      oldSchema:14,newSchema:15,stageRequest,stage,readiness:{name:"receipt.json",bytes:123,sha256:"e".repeat(64)},
+      wrapper:{approved:"a".repeat(64),observed:"a".repeat(64)}};},
     readInputs(_site,q,parse) {if (!("inputsSha256" in q) || q.inputsSha256 !== createHash("sha256").update(canonicalJson(inputs)).digest("hex")) throw Error("bad-input");return parse(inputs);}};
   const hooks = legacyHooks(p), capability = await hooks.preflight(site,release,at);
   expect(capability.name).toBe("legacy-capability.json");
   const good = await p.probe!(site,release,at);
   const refusals:LegacyPorts[] = [
     {...p,probe:undefined},
-    {...p,async blocked() {return {ok:false,reason:"input"};}},
+    {...p,async probe() {return {...good,loaders:{...loaders,active:[]}};}},
     {...p,async active() {return {revision:rev,build:marker.replace("2026-01-01","2026-01-02"),tree,loaders:[shim]};}},
     {...p,async probe() {return {...good,oldSchema:15};}},
     {...p,async probe() {return {...good,wrapper:{...good.wrapper,observed:"f".repeat(64)}};}},
@@ -222,8 +290,16 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   expect(readFileSync(shim)).toEqual(oldBytes);
   inputs = {capability:{artifact:capability,from:at}};
   const fence = request("pause",0,inputs); mkdirSync(join(site.runDir,run,fence.action,"act"),{recursive:true,mode:0o700});
-  const journal = await hooks.fence(site,fence);
+  await expect(hooks.fence(site,fence)).rejects.toThrow('legacy-capability-unverified');
+  let guards=0;
+  const original=captureLegacyShim(shim),fenceAt={run,action:fence.action,slot:'act'};
+  const prepared=saveLegacyFence(site,fenceAt,original);
+  const journal = await hooks.fence(site,fence,async()=>{guards++;});
+  expect(journal).toEqual(prepared);
+  expect(guards).toBe(2);
   expect(startPi(shim).opens).toBe(0);
+  expect(await hooks.fence(site,fence,async()=>{guards++;})).toEqual(journal);
+  expect(guards).toBe(3);
   inputs = {journal:{artifact:journal,from:{run,action:fence.action,slot:"act"}}};
   const restore = request("restart",0,inputs); mkdirSync(join(site.runDir,run,restore.action,"act"),{recursive:true,mode:0o700});
   await expect(hooks.restoreShim(site,restore)).rejects.toThrow("legacy-wrapper-unavailable");
@@ -245,8 +321,8 @@ it("a temporary listener records the live restored selection once", async () => 
   registerLegacySelectionProbe(pi, async (value:unknown) => { observations.push(value); });
   const start = listener!;
   await start({reason:"startup"},{model:{provider:"fixture",id:"router"},thinkingLevel:"high",
-    sessionManager:{getSessionId:() => run,getSessionFile:() => "/session.jsonl",getLeafId:() => "leaf"}});
-  expect(observations).toEqual([{session:run,file:"/session.jsonl",leaf:"leaf",provider:"fixture",model:"router",thinking:"high",pid:process.pid}]);
+    sessionManager:{getSessionId:() => piSessionId(1),getSessionFile:() => "/session.jsonl",getLeafId:() => "leaf"}});
+  expect(observations).toEqual([{session:piSessionId(1),file:"/session.jsonl",leaf:"leaf",provider:"fixture",model:"router",thinking:"high",pid:process.pid}]);
   expect(listener).toBeUndefined();
   await start({reason:"reload"},{model:{provider:"other",id:"other"},thinkingLevel:"low",sessionManager:{}});
   expect(observations).toHaveLength(1);
@@ -258,7 +334,7 @@ it("malformed restored-session paths cannot produce selection evidence", async (
   const pi = {on(_name:string,handler:(event:unknown,ctx:unknown)=>Promise<void>) {listener = handler; return () => {};},getThinkingLevel:() => "high"};
   registerLegacySelectionProbe(pi,async (value:unknown) => {observations.push(value);});
   await expect(listener!({reason:"startup"},{model:{provider:"fixture",id:"router"},thinkingLevel:"high",
-    sessionManager:{getSessionId:() => run,getSessionFile:() => "/bad\npath",getLeafId:() => "leaf"}})).rejects.toThrow();
+    sessionManager:{getSessionId:() => piSessionId(1),getSessionFile:() => "/bad\npath",getLeafId:() => "leaf"}})).rejects.toThrow();
   expect(observations).toEqual([]);
 });
 
@@ -268,4 +344,21 @@ it("an unguarded prompt refuses the fence and leaves the old loader unchanged", 
   await expect(installLegacyFence(site,at,journal,async () => { throw Error("input-not-blocked"); })).rejects.toThrow("input-not-blocked");
   expect(observeLegacyFence(site,at,journal)).toBe("before");
   expect(readFileSync(shim)).toEqual(oldBytes);
+});
+
+it.each(['original','saved','inert'] as const)('restoration rechecks a held pause at the %s shim without issuing a permit',async phase=>{
+  const {site,shim}=fixture(),snapshot=captureLegacyShim(shim);
+  if (phase!=="original") {
+    const journal=saveLegacyFence(site,at,snapshot);
+    if(phase==="inert")await installLegacyFence(site,at,journal,async()=>{});
+  }
+  const before=readFileSync(shim);
+  await expect(reconcileHeldShim(site,at,snapshot,async()=>{throw Error('restarter-unverified');})).rejects.toThrow();
+  expect(readFileSync(shim)).toEqual(before);
+  await expect(reconcileHeldShim(site,at,{...snapshot,sha256:'b'.repeat(64)},async()=>{})).rejects.toThrow();
+  expect(readFileSync(shim)).toEqual(before);
+  const ref=await reconcileHeldShim(site,at,snapshot,async()=>{});
+  expect(observeLegacyFence(site,at,ref)).toBe('after');
+  expect(startPi(shim).opens).toBe(0);
+  expect(await reconcileHeldShim(site,at,snapshot,async()=>{})).toEqual(ref);
 });

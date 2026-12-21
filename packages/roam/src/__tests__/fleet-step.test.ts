@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { workerPins, openRun, type FleetSpec } from "../fleet-record";
 import { fixtureBuild } from "./deploy-fakes";
 import { linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
@@ -242,7 +243,7 @@ test("a receipt cannot reclassify a published intent as unpublished", async () =
 test.each(["owner", "build", "epoch", "missing"]) ("does not publish when refreshed census changes %s", async changed => {
   const directory = mkdtempSync(join(tmpdir(), "fleet-refresh-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
-  const home = { sessionId: runId, machine: targets[0], epoch: 1, owner: { pid: 10, birth: "old" }, role: "ordinary" as const, build: "old" };
+  const home = { sessionId: piSessionId(), machine: targets[0], epoch: 1, owner: { pid: 10, birth: "old" }, role: "ordinary" as const, build: "old" };
   const spec: FleetSpec = { version: 2, hub: targets[0], archiveSha256: "a".repeat(64), ...workerPins(runId,{[targets[0]]:"a".repeat(64)}), rosterSha256: "a".repeat(64), drainBudgetMs: 120000, run: runId, readyAt: Date.now() - 1000, releaseSha256: "b".repeat(64), schema: 1, runtime: "node", build: fixtureBuild, machines: [targets[0]], homes: [home], scopeSha256: "c".repeat(64), authoritySha256: "d".repeat(64), settings: { [targets[0]]: "e".repeat(64) } };
   let calls = 0;
   const preconditions = async () => {

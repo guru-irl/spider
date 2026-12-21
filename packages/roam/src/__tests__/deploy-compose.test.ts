@@ -1,3 +1,5 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {helperPins} from './deploy-helper-fixture';
 import { readFileSync } from "node:fs";
 import { actionId, encodeRequest } from "../deploy-wire";
 import type { MigrationSpec } from "../fleet-migration";
@@ -29,7 +31,7 @@ function material() {
   const ids=Array.from({length:8},()=>randomUUID()), hub=ids[0],run=randomUUID();
   const peers=ids.slice(1).map((machineId,i)=>({machineId,alias:`Box-${i}`,globalRoot:`/box-${i}`,agentDir:`/agent-${i}`,
     node:"/bin/node",cli:"/entry",pi:"/bin/pi",core:"/bin/hc"}));
-  const approval={version:1 as const,attempt:run,hub,controller:randomUUID(),archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,
+  const approval={version:1 as const,attempt:run,hub,controller:piSessionId(),archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,
     peers:peers.map(p=>({uuid:p.machineId,core:`core-${p.alias}`}))};
   const pins=workerPins(run,Object.fromEntries(ids.map((m,i)=>[m,String(i).repeat(64)])));
   const workers=new Map(ids.map((id,i)=>[id,{archiveSha256:sha,workerSha256:pins.workers[id],
@@ -184,7 +186,7 @@ test("migration transport pins inputs, rejects corrupt transfers and settles the
   const directory=join(root,"roam/deploy/runs",run);mkdirSync(directory,{recursive:true,mode:0o700});
   const spec:MigrationSpec={version:3,run,hub,archiveSha256:sha,releaseSha256:sha,build:fixtureBuild,readyAt:1,schema:15,runtime:"node",
     machines:ids,homes:[],settings:Object.fromEntries(ids.map(m=>[m,sha])),...input.pins,drainBudgetMs:120000,scopeSha256:sha,authoritySha256:sha,rosterSha256:sha,
-    cut:{id:"ledger-v15",mode:"trial",attempt:run,approval:sha,scope:sha,release:sha,old:Object.fromEntries(ids.map(m=>[m,sha])),helper:sha,policy:sha,
+    cut:{id:"ledger-v15",mode:"trial",attempt:run,approval:sha,scope:sha,release:sha,old:Object.fromEntries(ids.map(m=>[m,sha])),helperManifestSha256:'a'.repeat(64),helper:helperPins(ids,sha),policy:sha,
       window:{start:1,end:Number.MAX_SAFE_INTEGER},environment:"isolated"},cutPin:{attempt:run,sha256:sha,bytes:90},generations:Object.fromEntries(ids.map(m=>[m,2]))};
   const uploads=new Map<string,Buffer>(), starts:Request[]=[], observed:Request[]=[];
   const members=await composeSites(input,async peer=>({...deployFakes().route,

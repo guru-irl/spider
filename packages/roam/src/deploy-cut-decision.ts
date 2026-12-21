@@ -1,3 +1,4 @@
+import {type SyncHelpers, validHelpers} from './deploy-sync-helpers';
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
@@ -5,8 +6,9 @@ import type { Digest, FleetRun } from "./fleet-record";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage } from "./deploy-wire";
 import { privateBytes, publishEvidence } from "./fleet-observe";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 
-export type ScopeDocument = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated"};
+export type ScopeDocument = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:SyncHelpers;helperManifestSha256:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated"};
 export type CutIdentity = {approval:Digest;scope:Digest;sites:readonly MachineId[];cohort:string;release:Digest;plan:Digest;windowStart:number;expires:number};
 export type CommittedCut = CutIdentity & {backup:Digest;repeat:Digest};
 export type CutBinding = CutIdentity & {scopeDocument:ScopeDocument;run:string;revision:number;mode:"trial"|"apply";stage:"before-repeat"|"repeated";repeat:Digest|null;backup:Digest;holds:number;firstApply:Artifact|null;committed:CommittedCut|null};
@@ -74,11 +76,11 @@ function identity(v:unknown):v is CutIdentity {
 }
 const text = (v:unknown):v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(v);
 function scopeDocument(v:unknown):v is ScopeDocument {
-  return shape(v,["machines","controller","router","command","helper","successor","policy","release","environment"]) &&
+  return shape(v,["machines","controller","router","command","helper","helperManifestSha256","successor","policy","release","environment"]) &&
     Array.isArray(v.machines) && v.machines.length > 0 && v.machines.length <= 256 &&
     v.machines.every(m => shape(m,["id","core","build"]) && isMachineId(m.id) && text(m.core) && digest(m.build)) &&
-    new Set(v.machines.map(m => m.id)).size === v.machines.length && text(v.controller) && text(v.router) &&
-    digest(v.command) && digest(v.helper) && (v.successor === null || digest(v.successor)) && digest(v.policy) && digest(v.release) &&
+    new Set(v.machines.map(m => m.id)).size === v.machines.length && isSessionId(v.controller) && isSessionId(v.router) &&
+    digest(v.command) && digest(v.helperManifestSha256) && validHelpers(v.helper,v.machines.map(m=>m.id)) && (v.successor === null || digest(v.successor)) && digest(v.policy) && digest(v.release) &&
     (v.environment === "live" || v.environment === "isolated");
 }
 function validArtifact(v:unknown):v is Artifact {

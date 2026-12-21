@@ -6,7 +6,7 @@ const sha = (x:unknown) => createHash('sha256').update(canonicalJson(x)).digest(
 export function trialJournal(header:MigrationSpec,ports:MigrationPorts):{
   log:MigrationLog; add(event:MigrationEvent):void; pause():void; stop():void;
   begin(step:'prepare'|'restore'|'convert'|'ready',target?:string):string;
-  child(parent:string,target:string,verb:ChildVerb,sample?:number):string;
+  child(parent:string,target:string,verb:ChildVerb,sample?:number,step?:'prepare'|'convert'):string;
   proof(role:'permit'|'cold'|'plan'|'restored',target:string,action?:string):Pin;
 } {
   const {run,machines,hub}=header, digest=header.releaseSha256;
@@ -40,7 +40,9 @@ export function trialJournal(header:MigrationSpec,ports:MigrationPorts):{
   }
   function stop() {
     pause();
-    for (const h of header.homes) root(h.machine,"stop",h.sessionId);
+    const homes=[...header.homes];
+    if(header.quiesceFirst)homes.sort((a,b)=>Number(a.role==='controller')-Number(b.role==='controller'));
+    for (const h of homes) root(h.machine,"stop",h.sessionId);
     for (const m of machines) proof("cold",m);
   }
   function begin(step:"prepare"|"restore"|"convert"|"ready",target=hub) {

@@ -192,6 +192,15 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
       }
       const exports = new Map<string,Ref>(), committed = new Map<string,Ref>();
       const byId = new Map(units.map(unit=>[unit.id,unit]));
+      async function exported(source:Unit,key:string){
+        let ref=exports.get(key);
+        if(!ref){
+          const produced=await effect({unit:source,verb:'db:export',key});
+          ref=await copy(source.machine,hub,produced);
+          exports.set(key,ref);
+        }
+        return ref;
+      }
       async function dependencies(unit:Unit) {
         const proofs:Ref[] = [], homes:HomeProof[] = [];
         const completed:{unit:string;machine:MachineId;ref:Ref}[] = [];
@@ -203,12 +212,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
         for (const key of unit.proofs) {
           const source = producers.get(key);
           requireCut(source && source.files.every(f=>!pending.has(fileKey(source.machine,f))));
-          let ref = exports.get(key);
-          if (!ref) {
-            const produced = await effect({unit:source,verb:"db:export",key});
-            ref = await copy(source.machine,hub,produced);
-            exports.set(key,ref);
-          }
+          const ref=await exported(source,key);
           homes.push(await verifiedProof(p,d,files,ref,key));
           proofs.push(await copy(hub,unit.machine,ref));
         }
@@ -227,7 +231,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
               child:{parent,ordinal:migrationOrdinal("convert","db:apply",sample),target:unit.machine,inputsSha256:input.artifact.sha256,step:"convert",verb:"db:apply"}};
             // Once the append starts, even an exception can mean a durable write.
             forward = true;
-            const saved = await commitApply(current,intent);
+            const saved = await commitApply(await settledRun(),intent);
             latch = intent;
             await unchanged();
             await guard();
@@ -241,17 +245,24 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
         await p.verifyCommitted(unit,receipt);
         committed.set(unit.id,receipt);
       }
+      // A home with no dependent unit still determines the result that
+      // every holder must acknowledge. Never infer it from the ack itself.
+      for(const [key,source] of producers)if(!exports.has(key)){
+        await verifiedProof(p,d,files,await exported(source,key),key);
+      }
       await settledRun();
       requireCut(latch && !(await scan(p,d,r)).size);
       await guard();
     } catch (error) {
       if (!forward && !(error instanceof ForwardOnly)) throw error;
-      try { await p.contain(d); } finally { throw new ForwardOnly(); }
+      try { await p.contain(d); }
+      catch { throw new ForwardOnly(Error('ledger-containment-unverified')); }
+      throw new ForwardOnly(error);
     }
   };
 }
 
-type WriteInputs = {unit:string;plan:Ref;key:string|null;proof:Ref|null;exports:readonly Ref[];completed:readonly Ref[]};
+export type WriteInputs = {unit:string;plan:Ref;key:string|null;proof:Ref|null;exports:readonly Ref[];completed:readonly Ref[]};
 export type WritePorts = {
   // Resolve the saved child and its exact inputs from the record, not the request body.
   bind(site:Site,q:Request):Promise<{cut:Cut;plan:LedgerPlan;unit:Unit;inputs:WriteInputs;intent:ApplyIntent}>;
@@ -341,7 +352,7 @@ export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<Wr
         async observe(site,q,nonce) {
           requireCut(q.role==="observe" && q.nonce===nonce);
           const result = await execute(site,q,`observe-${nonce.replaceAll("-","")}`);
-          return {action:q.action,target:q.target,job:nonce,at:Date.now(),digest:result.sha256,facts:{verb,result}};
+          return {action:q.action,target:q.target,job:nonce,at:Date.now(),digest:result.sha256,facts:{verb,result,outputSha256:result.sha256}};
         }
       };
     }

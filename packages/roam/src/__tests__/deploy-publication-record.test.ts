@@ -1,8 +1,11 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Request, type Site } from "../deploy-wire";
+import { inertNotice } from "../deploy-legacy-shim";
 import { localPublicationRecord, publicationMarkerBytes, publicationRecordBytes, publishedBoxRecord, publishedInertRecord, publishedRecord } from "../deploy-publication-record";
 import { createLedgerPublication, type Cut, type LegacyEvidence, type PublicationPorts } from "../deploy-ledger-publication";
 import { deployFakes } from "./deploy-fakes";
@@ -39,7 +42,7 @@ it("builds a publication record only from matching approved sidecars", () => {
   const manifest = Buffer.from(JSON.stringify({ version: 1, archiveSha256: oldSha, entries: [] }));
   const platforms = Buffer.from(JSON.stringify({ version: 1, archiveSha256: oldSha, manifestSha256: hash(manifest), platforms: [] }));
   const approval = encode({ version: 1, attempt: run, archiveSha256: oldSha, manifestSha256: hash(manifest),
-    platformsSha256: hash(platforms), hub: "00000000-0000-4000-8000-000000000002", peers: [], controller: "controller" });
+    platformsSha256: hash(platforms), hub: "00000000-0000-4000-8000-000000000002", peers: [], controller: piSessionId(1) });
   const bytes = publicationRecordBytes(run, oldSha, approval, manifest, platforms), parsed = JSON.parse(bytes.toString());
   expect(parsed).toMatchObject({ run, archiveSha256: oldSha, approvalSha256: hash(approval), manifestSha256: hash(manifest),
     manifest: manifest.toString(), platformsSha256: hash(platforms), platforms: platforms.toString() });
@@ -61,7 +64,7 @@ it("publishes the immutable record exclusively and discards only its uncommitted
   const manifest = Buffer.from(JSON.stringify({ version: 1, archiveSha256: oldSha, entries: [] }));
   const platforms = Buffer.from(JSON.stringify({ version: 1, archiveSha256: oldSha, manifestSha256: hash(manifest), platforms: [] }));
   const approval = encode({ version: 1, attempt: run, archiveSha256: oldSha, manifestSha256: hash(manifest),
-    platformsSha256: hash(platforms), hub: "00000000-0000-4000-8000-000000000002", peers: [], controller: "controller" });
+    platformsSha256: hash(platforms), hub: "00000000-0000-4000-8000-000000000002", peers: [], controller: piSessionId(1) });
   const bytes = publicationRecordBytes(run, oldSha, approval, manifest, platforms), files = localPublicationRecord("record", target, bytes);
   expect(await files.read("record")).toBeNull();
   const aborted = await files.prepare("record", null, hash(bytes));
@@ -106,7 +109,7 @@ it("verifies a Mac record with the independently pinned inert shim, without chan
   const q:Request = {version:1,run,target:site.machine,action:"a".repeat(64),parent:run,ordinal:0,revision:0,intentAt:10,
     step:"install",verb:"install",role:"act",nonce:run,specSha256:"b".repeat(64),workerSha256:"c".repeat(64),inputsSha256:input.sha256,input};
   const cut:Cut = {id:"ledger-v15",mode:"apply",attempt:run,approval:"d".repeat(64),scope:"e".repeat(64),release:newSha,
-    old:{[site.machine]:oldSha},helper:"f".repeat(64),policy:"1".repeat(64),window:{start:1,end:20},environment:"isolated"};
+    old:{[site.machine]:oldSha},helperManifestSha256:'a'.repeat(64),helper:helperPins([site.machine],"f".repeat(64)),policy:"1".repeat(64),window:{start:1,end:20},environment:"isolated"};
   const ref = (name:string) => ({artifact:{name,sha256:hash(Buffer.from(name)),bytes:name.length},from:{run,action:q.action,slot:"act"}});
   const evidence:LegacyEvidence = {run,machine:site.machine,attempt:cut.attempt,schema:14,build:oldSha,
     prior:{tree:ref("tree.json"),sha:oldSha,path:join(root,"prior")},inert:{bytes:inert,sha256:hash(inert),successor:ref("successor.json")}};
@@ -154,6 +157,12 @@ it("holds on an interrupted second Mac rename until the matching marker is commi
   const before = record(current, oldSha, protectedDirs), after = record(sibling, newSha, protectedDirs);
   const markerFile = marker(site, current, before);
   expect(await publishedRecord(site)).toEqual({ sha: oldSha, manifestSha256: before.manifestSha256, path: before.path });
+  const active=readFileSync(shim);
+  writeFileSync(shim,inertNotice(run));
+  await expect(publishedRecord(site)).rejects.toThrow();
+  await expect(publishedRecord(site,{run,mode:"inert"})).resolves.toMatchObject({path:before.path});
+  await expect(publishedRecord(site,{run:"11111111-1111-4111-8111-111111111111",mode:"inert"})).rejects.toThrow();
+  writeFileSync(shim,active);
   const markerBytes = readFileSync(markerFile), input = {installedRoot:current,archiveSha256:oldSha,
     pointer:{path:markerFile,sha256:hash(markerBytes)},releaseManifest:{artifact:{sha256:before.manifestSha256}}} as unknown as InstalledInputs;
   expect(await verifyMacPublication(site,input,markerBytes)).toBe(true);

@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { publishedBoxRecord } from "../deploy-publication-record";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -28,7 +29,7 @@ function fixture() {
   const root = mkdtempSync(join(process.env.TMPDIR!,"ledger-publication-")), sealed:string[] = [];
   onTestFinished(() => {for (const dir of sealed) chmodSync(dir,0o700); rmSync(root,{recursive:true,force:true});});
   const input = artifact("inputs.json","input"), base = deployFakes().site;
-  const cut:Cut = {id:"ledger-v15",mode:"apply",attempt:"attempt-1",approval:hash("approval"),scope:hash("scope"),release:hash("release"),old:Object.fromEntries(ids.map(id => [id,hash(`build-${id}`)])),helper:hash("helper"),policy:hash("policy"),window:{start:10,end:100},environment:"isolated"};
+  const cut:Cut = {id:"ledger-v15",mode:"apply",attempt:"attempt-1",approval:hash("approval"),scope:hash("scope"),release:hash("release"),old:Object.fromEntries(ids.map(id => [id,hash(`build-${id}`)])),helperManifestSha256:'a'.repeat(64),helper:helperPins(ids,hash("helper")),policy:hash("policy"),window:{start:10,end:100},environment:"isolated"};
   const sites:FixtureSite[] = ids.map((machine,index) => {
     const dir = join(root,String(index)); mkdirSync(dir,{mode:0o700});
     const site:Site = {...base,machine,role:index === ids.length-1 ? "hub" : "box",root:dir,agentDir:join(dir,"agent"),runDir:join(dir,"roam/deploy/runs")};

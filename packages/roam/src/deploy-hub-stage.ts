@@ -1,3 +1,4 @@
+import {readSpent} from './deploy-spent';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,28 +19,30 @@ function requireStage(ok:unknown,reason='stage-authority'):asserts ok { if (!ok)
 function stageAuthority(root:string,owner:OwnerDeployment,target:Machine) {
   const {approval,retained,sites,pins,release}=owner,run=approval.attempt;
   const member=sites.get(target),hub=sites.get(approval.hub)?.ctx.site,platform=owner.platforms.get(target);
-  requireStage(member && hub && hub.root===root && platform && retained && retained.cut.mode==='trial' && retained.cut.attempt===run &&
+  requireStage(member && hub && hub.root===root && platform && retained && (retained.cut.mode==='trial' || owner.apply?.migration.mode==='apply') && retained.cut.attempt===run &&
     retained.cut.approval===hash(encode(approval)) && retained.archive===approval.archiveSha256 && release.archiveSha256===approval.archiveSha256 &&
     retained.scope.cohort.some(row=>row.id===target && row.core===member.core));
   const {ctx:{stage,site},route,peer}=member,from=stage.manifest.from;
+  const helper=retained.cut.helper[target];
+  requireStage(helper && helper.nodePath===stage.node.path && platform.startsWith(`${helper.platform}-${helper.arch}-`),'sync-helper');
   requireStage(site.machine===target && stage.archiveSha256===approval.archiveSha256 && stage.workerSha256===pins.workers[target] &&
     from.run===run && from.slot==='in' && encode(from).equals(encode(pins.bootstrap[target])) &&
     (target===hub.machine ? !route && !peer && site.role==='hub' : route && site.role==='box' && peer?.machineId===target && peer.globalRoot===site.root && peer.node===stage.node.path));
   const base=join(root,'roam/deploy'),dir=join(base,'runs',run);
-  const marker=privateBytes(join(base,'approval-attempts',`${run}.json`),4096);
+  readSpent(root,approval,retained);
   const cutSha256=hash(privateBytes(join(dir,'cut.json'),1048576));
   const {pin}=strictFleetJson(privateBytes(join(dir,'cut-pin.json'),1048576)) as {pin:{attempt:string;sha256:string}};
-  requireStage(pin.attempt===run && pin.sha256===cutSha256 && marker.equals(encode({version:1,attempt:run,archiveSha256:approval.archiveSha256})));
+  requireStage(pin.attempt===run && pin.sha256===cutSha256);
   let bytes:Buffer;
   try { bytes=privateBytes(join(base,'cut-inputs',`${retained.cut.policy}.json`),65536); } catch { throw Error('reserve-unavailable'); }
   const machines=retained.scope.cohort.map(m=>m.id),policy=reservePolicy(bytes,retained.cut.policy,machines);
   const at:ExtractionTarget={...from,slot:'in',hub,node:stage.node.path,platformsSha256:approval.platformsSha256,platform,pi:release.pi,
     safetyBytes:policy[target],remote:route && peer?{route,peer}:undefined};
-  return {member,at,dir,policy,window:retained.cut.window,identity:{run,target,core:member.core,cutSha256,approvalSha256:retained.cut.approval,stage,policySha256:retained.cut.policy}};
+  return {member,at,dir,policy,policyDocument:bytes.toString('utf8'),window:retained.cut.window,identity:{run,target,core:member.core,cutSha256,approvalSha256:retained.cut.approval,stage,policySha256:retained.cut.policy}};
 }
 
-export async function stageSite(root:string,owner:OwnerDeployment,target:Machine,mode:'start'|'settle'):Promise<{ref:StageRef;policy:Record<Machine,number>;at:ExtractionTarget;result:Extraction}> {
-  const {member,at,dir,identity,policy,window}=stageAuthority(root,owner,target);
+export async function stageSite(root:string,owner:OwnerDeployment,target:Machine,mode:'start'|'settle'):Promise<{ref:StageRef;policy:Record<Machine,number>;policyDocument:string;at:ExtractionTarget;result:Extraction}> {
+  const {member,at,dir,identity,policy,policyDocument,window}=stageAuthority(root,owner,target);
   const {ctx:{site,stage,verify},route,peer}=member,run=identity.run;
   const intent=join(dir,`stage-${target}.json`);
   if (mode==='start' && lstatSync(join(dir,'spec.json'),{throwIfNoEntry:false})) throw Error('spec-changed');
@@ -75,7 +78,7 @@ export async function stageSite(root:string,owner:OwnerDeployment,target:Machine
   requireStage(privateBytes(receipt,65536).equals(ack),'stage-receipt');
   const ref:StageRef={artifact:proof,receipt:artifact('receipt.json',ack),from:{run,action:'stage',slot}};
   requireStage(validStages({[target]:ref},run,[target]),'stage-invalid');
-  return {ref,policy,at,result};
+  return {ref,policy,policyDocument,at,result};
 }
 
 export async function checkedSiteStage(root:string,owner:OwnerDeployment,target:Machine,facts:SnapshotFacts):Promise<{ref:StageRef;stage:import('./deploy-stage').Stage;generation:number}> {
@@ -87,5 +90,6 @@ export async function checkedSiteStage(root:string,owner:OwnerDeployment,target:
   const {activeBuild,activeCli,activeSha256,freeBytes,detachedPath}=facts;
   const stage=await checkStage(owner.sites.get(target)!.ctx.site,owner.release,owner.index,owner.archive,
     {...at,activeBuild,activeCli,activeSha256,freeBytes,servicePath,detachedPath},result);
+  requireStage(stage.service.deployPin && `v${stage.service.deployPin.nodeVersion}`===facts.staticInspection.nodeVersion,'snapshot-inspection');
   return {ref,stage,generation:facts.priorGeneration+2};
 }

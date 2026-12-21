@@ -1,3 +1,5 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {helperPins} from './deploy-helper-fixture';
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -14,11 +16,11 @@ const id = (n:number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12,"
 const machines = Array.from({length:8},(_,i) => id(i+1));
 const runId = id(100);
 const worker = hash(999);
-const cut:TrialState["cut"] = {id:"ledger-v15",mode:"trial",attempt:id(101),approval:hash(1),scope:hash(2),release:hash(3),old:Object.fromEntries(machines.map((m,i) => [m,hash(i+10)])),helper:hash(4),policy:hash(5),window:{start:0,end:50000},environment:"isolated"};
+const cut:TrialState["cut"] = {id:"ledger-v15",mode:"trial",attempt:id(101),approval:hash(1),scope:hash(2),release:hash(3),old:Object.fromEntries(machines.map((m,i) => [m,hash(i+10)])),helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,hash(4)),policy:hash(5),window:{start:0,end:50000},environment:"isolated"};
 const state = ():TrialState => ({cut,firstApply:null,permits:[],plan:null,restored:[]});
 
 function baseRun():TrialRun {
-  const spec:FleetSpec = {version:2,run:runId,hub:machines[0]!,readyAt:0,archiveSha256:hash(40),releaseSha256:hash(3),schema:14,runtime:"node",...workerPins(runId,Object.fromEntries(machines.map(machine => [machine,worker]))),build:fixtureBuild,drainBudgetMs:120000,machines,homes:machines.map((machine,i) => ({sessionId:id(200+i),machine,epoch:1,owner:{pid:100+i,birth:"birth"},role:"ordinary",build:"v14"})),rosterSha256:hash(41),scopeSha256:hash(42),authoritySha256:hash(43),settings:Object.fromEntries(machines.map(m => [m,hash(44)]))};
+  const spec:FleetSpec = {version:2,run:runId,hub:machines[0]!,readyAt:0,archiveSha256:hash(40),releaseSha256:hash(3),schema:14,runtime:"node",...workerPins(runId,Object.fromEntries(machines.map(machine => [machine,worker]))),build:fixtureBuild,drainBudgetMs:120000,machines,homes:machines.map((machine,i) => ({sessionId:piSessionId(200+i),machine,epoch:1,owner:{pid:100+i,birth:"birth"},role:"ordinary",build:"v14"})),rosterSha256:hash(41),scopeSha256:hash(42),authoritySha256:hash(43),settings:Object.fromEntries(machines.map(m => [m,hash(44)]))};
   const targets:TargetState[] = machines.map(target => ({target,history:[],next:"preflight"}));
   const trial:TrialJournal = {events:[],version:3,run:runId,cut,workers:Object.fromEntries(machines.map(m => [m,worker])),generations:Object.fromEntries(machines.map(m => [m,7])),bindings:[],proofs:[],planned:[],children:[]};
   const run:FleetRun = {directory:"/synthetic/run",spec,specSha256:hash(45),revision:0,deadline:50000,lastAt:0,targets,next:targets.map(t => t.next),outcome:"active",sleepMs:0,unknownMs:0};
@@ -65,7 +67,7 @@ function permits(run:TrialRun,s:TrialState):void {
 }
 function stopped(run:TrialRun):void {
   for (const [i,target] of machines.entries()) {
-    const e = addRoot(run,target,"stop",id(200+i));
+    const e = addRoot(run,target,"stop",piSessionId(200+i));
     proof(run,"cold",target,e.intent.action,e.resultAt!+1);
   }
 }
@@ -109,7 +111,7 @@ describe("trial policy", () => {
     if (barrier === "stop") intents.push(...machines);
     expect(barrier).toBe("restore");
     expect(intents).toEqual([]);
-    for (const [i,machine] of machines.entries()) expect(() => allowTrialStop(state(),run,clock.now(),machine,id(200+i))).toThrow();
+    for (const [i,machine] of machines.entries()) expect(() => allowTrialStop(state(),run,clock.now(),machine,piSessionId(200+i))).toThrow();
   });
 
   test("wrong parent holds before grant", () => {
@@ -221,7 +223,7 @@ describe("trial policy", () => {
   test("a stop already journaled when a peer is busy holds the fleet", () => {
     const run = baseRun(), s = state();
     addPhase(run,"preflight"); addPhase(run,"stage"); addPhase(run,"pause",true);
-    addRoot(run,machines[0]!,"stop",id(200));
+    addRoot(run,machines[0]!,"stop",piSessionId(200));
     expect(trialBarrier(s,run,1000)).toBe("hold");
   });
 
@@ -267,7 +269,7 @@ describe("trial policy", () => {
   test("an interrupted stop is reconciled instead of issuing another stop", () => {
     const run = baseRun(), s = state();
     addPhase(run,"preflight"); addPhase(run,"stage"); addPhase(run,"pause"); permits(run,s);
-    const stop = addRoot(run,machines[0]!,"stop",id(200));
+    const stop = addRoot(run,machines[0]!,"stop",piSessionId(200));
     stop.result = null; delete stop.resultAt;
     const reopened:TrialRun = JSON.parse(JSON.stringify(run));
     expect(trialBarrier(s,reopened,1000)).toBe("hold");
@@ -356,7 +358,7 @@ describe("trial policy", () => {
   test("a backdated permit recorded after a stop cannot authorize it", () => {
     const run = baseRun(), s = state();
     addPhase(run,"preflight"); addPhase(run,"stage"); addPhase(run,"pause"); permits(run,s);
-    const first = addRoot(run,machines[0]!,"stop",id(200));
+    const first = addRoot(run,machines[0]!,"stop",piSessionId(200));
     run.revision++;
     run.trial.proofs.find(p => p.kind === "permit" && p.pin.machine === machines[7])!.revision = first.revision+1;
     expect(trialBarrier(s,run,1000)).toBe("hold");
@@ -366,13 +368,13 @@ describe("trial policy", () => {
   test("a stop grant covers exactly one recorded owner", () => {
     const run = baseRun(), s = state();
     addPhase(run,"preflight"); addPhase(run,"stage"); addPhase(run,"pause"); permits(run,s);
-    expect(() => allowTrialStop(s,run,1000,machines[0]!,id(200))).not.toThrow();
-    expect(() => allowTrialStop(s,run,1000,machines[0]!,id(201))).toThrow();
-    expect(() => allowTrialStop(s,run,1000,id(99),id(200))).toThrow();
-    const first = addRoot(run,machines[0]!,"stop",id(200));
-    expect(() => allowTrialStop(s,run,1000,machines[0]!,id(200))).toThrow();
+    expect(() => allowTrialStop(s,run,1000,machines[0]!,piSessionId(200))).not.toThrow();
+    expect(() => allowTrialStop(s,run,1000,machines[0]!,piSessionId(201))).toThrow();
+    expect(() => allowTrialStop(s,run,1000,id(99),piSessionId(200))).toThrow();
+    const first = addRoot(run,machines[0]!,"stop",piSessionId(200));
+    expect(() => allowTrialStop(s,run,1000,machines[0]!,piSessionId(200))).toThrow();
     first.result = {...first.intent,kind:"unpublished"};
-    expect(() => allowTrialStop(s,run,1000,machines[0]!,id(200))).not.toThrow();
+    expect(() => allowTrialStop(s,run,1000,machines[0]!,piSessionId(200))).not.toThrow();
   });
 
   test("an unpublished restore can be retried on a busy abort", () => {
@@ -405,7 +407,7 @@ describe("trial policy", () => {
       if (mismatch === "worker") binding.worker = hash(998);
       else binding.generation = 8;
       expect(trialBarrier(s,run,1000)).toBe("hold");
-      expect(() => allowTrialStop(s,run,1000,machines[0]!,id(200))).toThrow();
+      expect(() => allowTrialStop(s,run,1000,machines[0]!,piSessionId(200))).toThrow();
     }
   });
 

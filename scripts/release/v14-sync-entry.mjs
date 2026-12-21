@@ -3,11 +3,13 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { SCHEMA_VERSION } from "@v14/schema";
 import { createV0Runtime } from "@v14/runtime";
+import { runLocalStatus } from "@v14/diagnostics";
 import { readLocalRoamIdentity } from "@v14/identity";
 import { parseEnrollmentReservation } from "@v14/enrollment";
+import { currentV14Context } from "./v14-neutral-context.mjs";
 
 const machineId = value => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 function privateDirectory(path) {
@@ -26,7 +28,7 @@ function codeOf(outcomes) {
 }
 
 function verifyNode() {
-  const node = __V14_NODE_PIN__;
+  const node = currentV14Context().node;
   if (realpathSync(process.execPath) !== node.path || process.versions.node !== node.version || process.versions.modules !== node.abi ||
       process.platform !== node.platform || process.arch !== node.arch ||
       createHash("sha256").update(readFileSync(node.path)).digest("hex") !== node.sha256) throw new Error("node-pin-mismatch");
@@ -113,12 +115,14 @@ function summarize(db, table, sequenceName) {
   return { rows: records.length, sha256: digest(records.join("\n")) };
 }
 function enableVectors(db) {
-  const local = createRequire(import.meta.url), root = dirname(fileURLToPath(import.meta.url));
+  const local = createRequire(import.meta.url), root = currentV14Context().native.tree;
   const packageRoot = join(root, "node_modules", "sqlite-vec") + sep;
   const module = realpathSync(local.resolve("sqlite-vec"));
   if (!module.startsWith(packageRoot)) throw new Error("unqualified-vector-extension");
   const extension = realpathSync(local("sqlite-vec").getLoadablePath());
-  if (!extension.startsWith(join(root, "node_modules") + sep)) throw new Error("unqualified-vector-extension");
+  const expected = join(root, "node_modules", `sqlite-vec-${process.platform}-${process.arch}`, `vec0.${process.platform === "darwin" ? "dylib" : "so"}`);
+  if (extension !== expected) throw new Error("unqualified-vector-extension");
+  currentV14Context().recheck();
   db.enableLoadExtension(true);
   try { db.loadExtension(extension); } finally { db.enableLoadExtension(false); }
 }
@@ -204,6 +208,29 @@ export function checkV14Handler(journal) {
 }
 
 /** Validate the approved scope using the v14 config and checkpointed A copies. */
+/** Read the old runtime's local status without starting a peer or a sync.
+ * Return no session records, paths or diagnostic text to the caller. */
+export function readV14Health(root, machine, hub) {
+  verifyNode(); privateDirectory(root);
+  const configFile = join(root, "roam/config.json"), identityFile = join(root, "roam/machine.json");
+  const before = stamp(configFile), identity = stamp(identityFile), config = readLocalRoamIdentity(root);
+  const fleet = currentV14Context().installedBuilds.map(row => row.machine);
+  const peers = machine === hub ? fleet.filter(id => id !== hub) : [];
+  const exact = (rows) => Array.isArray(rows) && rows.length === peers.length &&
+    peers.every(id => rows.filter(row => row.machineId === id).length === 1);
+  if (!fleet.includes(hub) || !fleet.includes(machine) || !config.enabled || config.machineId !== machine ||
+      config.hubMachineId !== hub || config.role !== (hub === machine ? "hub" : "box") || !exact(config.peers))
+    throw Error("health-cohort");
+  const status = runLocalStatus({ root }), now = Date.now();
+  if (!status.enabled || !status.cached || !status.available || !status.complete || !exact(status.peers) ||
+      status.homeConflicts.length || status.diagnostics.some(row => row.severity === "block") ||
+      status.peers.some(peer => peer.connected !== true || peer.failure !== null || peer.backlog !== 0 ||
+        !Number.isSafeInteger(peer.observationAgeMs) || peer.observationAgeMs < 0 || peer.observationAgeMs > 120000 ||
+        !Number.isSafeInteger(peer.lastSyncAt) || peer.lastSyncAt > now || now - peer.lastSyncAt > 120000) ||
+      !sameFile(before, stamp(configFile)) || !sameFile(identity, stamp(identityFile))) throw Error("health-unverified");
+  return { machine, connected: status.peers.map(peer => peer.machineId), backlog: status.peers.reduce((n, peer) => n + peer.backlog, 0) };
+}
+
 export function checkV14Cohort(root, catalog, journal, approved) {
   try {
     verifyNode(); privateDirectory(root);
@@ -259,7 +286,7 @@ export function checkV14Cohort(root, catalog, journal, approved) {
     } finally { journalDb?.close(); catalogDb.close(); }
     if (!sameFile(catalogBefore, stamp(catalog, true)) || !sameFile(journalBefore, stamp(journal, true)) ||
         !sameFile(configBefore, stamp(configFile)) || !sameFile(identityBefore, stamp(identityFile))) return hold("cohort-evidence-changed");
-    const fleet = __V14_FLEET_PINS__;
+    const fleet = currentV14Context().installedBuilds;
     if (fleet.length !== approved.length || fleet.some(site => expected.get(site.machine) !== site.core)) return hold("fleet-pin-mismatch");
     return { ok: true, configSha256: configHash };
   } catch { return hold("cohort-evidence-unavailable"); }

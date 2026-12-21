@@ -1,4 +1,6 @@
-import { changedTrialSites, recoveryEffects, type MigrationState, type RecoveryEffect } from './fleet-migration';
+import {validReplay,type SpentReceipt} from './deploy-terminal-record';
+import {validHelpers} from './deploy-sync-helpers';
+import { applyRestoreSettled, changedTrialSites, recoveryEffects, requireApplyUnlatched, type MigrationState, type RecoveryEffect } from './fleet-migration';
 import type { At, Pin, Cut, Driver } from './deploy-migration';
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
@@ -10,6 +12,7 @@ import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifa
 import { privateBytes, privateDirectory, publishEvidence } from './fleet-observe';
 import type { Digest } from './fleet-record';
 import { isMachineId } from './machine-id';
+import { isSessionId } from './session-id';
 import { parseCutContext, parseScopeDocument, type RetainedCut, type TrialEvidence } from './deploy-cut-approval';
 
 export type RestorePorts = {
@@ -24,7 +27,7 @@ export type RestorePorts = {
 };
 
 type WrapperPin = {wrapper:Ref; wrapperSha256:Digest; originalShimSha256:Digest};
-type BoundLegacyLaunch = {launch:Ref; binding:Ref; run:string; generation:number; session:string; pid:number; birth:string; boot:string; wrapperSha256:Digest};
+type BoundLegacyLaunch = {replay:SpentReceipt;launch:Ref; binding:Ref; run:string; generation:number; session:string; pid:number; birth:string; boot:string; wrapperSha256:Digest};
 type SelectionReadback = {run:string; session:string; pid:number; birth:string; boot:string; file:string; leaf:string; provider:string;
   model:string; thinking:Session['thinking']; loadedBuild:string; wrapperSha256:Digest};
 type Transcript = {leaf:string; bytes:number; sha256:Digest};
@@ -32,9 +35,9 @@ type Saved = {saved:Session; transcript:Transcript; stopped:boolean; recovered:P
 type Baseline = {run:string; machine:MachineId; generation:number; cut:Digest; build:Digest; install:false; firstApply:null;
   syncRevoked:true; launchesRevoked:true; delivery:Digest|null; unknown:0};
 type Service = {label:string; active:boolean; definitionSha256:Digest};
-type Arm = Baseline & {approval:Approval; core:string; at:At; plan:Pin|null; shim:{mode:number;sha256:Digest}; wrapper:WrapperPin;
-  capability:Ref; journal:Ref; permit:Ref; completed:Pin|null; clean:boolean; armed:Digest;
-  services:Service[]; admission:'roster'; owners:Saved[]};
+type Arm = Baseline & {approval:Approval; core:string; at:At; plan:Pin|null; shim:{mode:number;sha256:Digest};
+  capability:Ref; journal:Ref; completed:Pin|null; clean:boolean; armed:Digest;
+  services:Service[]; admission:'roster'; owners:Saved[]} & ({permit:Ref;wrapper:WrapperPin}|{pauseHold:Ref;shimRecovery:Ref});
 type Broker = {pid:number; birth:string; boot:string; build:Digest; clients:string[]};
 type SiteState = {arm:Pin; prior:Arm; launches:Pin[]; bindings:BoundLegacyLaunch[]; owners:{owner:Session;transcript:Transcript}[]};
 const limit = 1024 * 1024;
@@ -73,13 +76,13 @@ async function read(d:Driver,machine:string,pin:Pin) {
   return parse(data);
 }
 function approved(a:Approval,c:Cut) {
-  keys(c,'id mode attempt approval scope release old helper policy window environment');
+  keys(c,'id mode attempt approval scope release old helper helperManifestSha256 policy window environment');
   keys(c.window,'start end');
   check(c.id==='ledger-v15' && ['live','isolated'].includes(c.environment) && uint(c.window.start) && uint(c.window.end) && c.window.end>c.window.start);
-  check([c.scope,c.release,c.helper,c.policy,...Object.values(c.old)].every(digest));
+  check(validHelpers(c.helper,Object.keys(c.old)) && [c.scope,c.release,c.policy,c.helperManifestSha256,...Object.values(c.old)].every(digest));
   keys(a,'version attempt archiveSha256 manifestSha256 platformsSha256 hub peers controller');
   check(a.version===1 && isMachineId(a.attempt) && a.attempt===c.attempt && hash(encode(a))===c.approval);
-  check([a.archiveSha256,a.manifestSha256,a.platformsSha256].every(digest) && text(a.controller));
+  check([a.archiveSha256,a.manifestSha256,a.platformsSha256].every(digest) && isSessionId(a.controller));
   for (const p of a.peers) { keys(p,'uuid core'); check(text(p.core)); }
   const cohort = [a.hub,...a.peers.map(p=>p.uuid)];
   check(cohort.every(isMachineId) && (c.environment!=='live'||cohort.length===8));
@@ -92,19 +95,23 @@ function baseline(c:Cut,run:string,machine:string,generation:number,delivery:Dig
 }
 function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly Session[],plan:Ref|null):Arm {
   const arm = value as Arm;
-  const {generation,delivery,approval,core,at,shim,services,wrapper,owners,capability,journal,permit,completed} = arm;
+  const {generation,delivery,approval,core,at,shim,services,owners,capability,journal,completed} = arm;
+  const pause='permit' in arm?{permit:arm.permit,wrapper:arm.wrapper}:{pauseHold:arm.pauseHold,shimRecovery:arm.shimRecovery};
+  if ('pauseHold' in arm) check(plan===null && delivery===null && arm.pauseHold.artifact.name==='pause-hold.json' &&
+    arm.pauseHold.from.slot==='act' && arm.pauseHold.from.action===journal.from.action && owners.every(o=>!o.stopped && !o.recovered));
   approved(approval,c); location(at,run); check(at.slot==='act');
   check(text(core) && (machine===approval.hub || approval.peers.some(p=>p.uuid===machine && p.core===core)));
-  equal(arm,{...baseline(c,run,machine,generation,delivery),approval,core,at,shim,services,wrapper,owners,admission:'roster',plan:arm.plan,
-    clean:plan!==null,armed:wrapper.wrapperSha256,capability,journal,permit,completed});
-  for (const ref of [capability,journal,permit,wrapper.wrapper]) reference(ref,run);
+  equal(arm,{...baseline(c,run,machine,generation,delivery),approval,core,at,shim,services,owners,admission:'roster',plan:arm.plan,
+    clean:plan!==null,armed:'permit' in arm?arm.wrapper.wrapperSha256:shim.sha256,capability,journal,...pause,completed});
+  for (const ref of [capability,journal,'permit' in arm?arm.permit:arm.pauseHold,'permit' in arm?arm.wrapper.wrapper:arm.shimRecovery]) reference(ref,run);
   if (completed!==null) producer(completed,machine,run);
-  equal(wrapper,{wrapper:wrapper.wrapper,wrapperSha256:wrapper.wrapper.artifact.sha256,originalShimSha256:shim.sha256});
+  if('permit' in arm)equal(arm.wrapper,{wrapper:arm.wrapper.wrapper,wrapperSha256:arm.wrapper.wrapper.artifact.sha256,originalShimSha256:shim.sha256});
+  else check(arm.shimRecovery.artifact.name==='shim-recovered.json' && arm.shimRecovery.from.slot==='act');
   if (plan) {
     check(arm.plan && digest(delivery)); producer(arm.plan,approval.hub,run); equal(arm.plan.ref,plan);
   } else check(arm.plan===null);
   keys(shim,'mode sha256');
-  check(uint(shim.mode) && shim.mode<=0o7777 && digest(shim.sha256) && wrapper.wrapperSha256!==shim.sha256);
+  check(uint(shim.mode) && shim.mode<=0o7777 && digest(shim.sha256) && ('pauseHold' in arm || arm.wrapper.wrapperSha256!==shim.sha256));
   check(Array.isArray(services) && new Set(services.map(s=>s.label)).size===services.length);
   for (const s of services) {
     keys(s,'label active definitionSha256'); check(text(s.label) && typeof s.active==='boolean' && digest(s.definitionSha256));
@@ -119,9 +126,9 @@ function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly
   return arm;
 }
 
-// The launcher verifies the complete terminal command. Only the explicit Pi
-// options, never the environment or launch credential, cross this boundary.
+// The authenticated receipt binds the replay digest, never the original argv or environment.
 function launchEvidence(owner:Session,bound:BoundLegacyLaunch,prior:Arm,row:Saved,c:Cut) {
+  check('wrapper' in prior);
   const {run,machine,generation,delivery,wrapper} = prior;
   const {saved,transcript} = row;
   parseSession(owner);
@@ -133,15 +140,17 @@ function launchEvidence(owner:Session,bound:BoundLegacyLaunch,prior:Arm,row:Save
   reference(bound.launch,run); reference(bound.binding,run);
   check(bound.launch.from.slot==='act' && bound.launch.artifact.sha256!==bound.binding.artifact.sha256);
   check(bound.launch.from.action===bound.binding.from.action && /^launch-[0-9]+\.json$/.test(bound.launch.artifact.name));
-  equal(bound,{...common,generation,launch:bound.launch,binding:bound.binding});
+  check(validReplay(bound.replay) && bound.replay.address===owner.terminal && bound.replay.created_ms===owner.createdAt);
+  equal(bound,{...common,generation,launch:bound.launch,binding:bound.binding,replay:bound.replay});
   check(saved.home.build);
   const selection:SelectionReadback = {...common,file,leaf:transcript.leaf,provider,model,thinking,loadedBuild:saved.home.build};
   return {...baseline(c,run,machine,generation,delivery),owner,transcript,beforeLoad:true,summary:'read-only',
-    argv:['--session',file,'--provider',provider,'--model',model,'--thinking',thinking],
+    originalSha256:bound.replay.originalSha256,
     bound,selection};
 }
 
-type Sample = SiteState & {brokers:Broker[]};
+type AdmissionRecovery = {closed:Ref;receipt:Ref};
+type Sample = SiteState & {brokers:Broker[];admissionRecovery?:AdmissionRecovery};
 function checkBrokers(state:Sample) {
   const {brokers,prior,owners} = state;
   const clients:string[] = [];
@@ -160,22 +169,39 @@ function verified(c:Cut,state:Sample,final:boolean) {
   const {prior,launches,owners} = state;
   const {machine,run,generation,delivery,services,shim} = prior;
   return {...baseline(c,run,machine,generation,delivery),services,shim,launches,owners,
-    brokers:state.brokers,admission:final?'normal':'roster',triggersRestored:final};
+    brokers:state.brokers,admission:final?'normal':'roster',triggersRestored:final,
+    ...(final && 'pauseHold' in prior?{admissionRecovery:state.admissionRecovery}:{})};
 }
 async function verify(d:Driver,p:RestorePorts,state:SiteState,final:boolean) {
   const {prior,launches} = state;
   await d.check();
   const pin = !final && prior.completed ? prior.completed : await p.verify(prior.machine,launches);
   const data = await read(d,prior.machine,pin);
-  const brokers = (data as {brokers:Broker[]}).brokers;
-  const sample = {...state,brokers};
+  const {brokers,admissionRecovery} = data as {brokers:Broker[];admissionRecovery?:AdmissionRecovery};
+  const sample = {...state,brokers,...(admissionRecovery?{admissionRecovery}:{})};
   checkBrokers(sample);
+  if(final && 'pauseHold' in prior){
+    check(admissionRecovery);
+    keys(admissionRecovery,'closed receipt');
+    const {closed,receipt}=admissionRecovery;
+    for(const ref of [closed,receipt])reference(ref,prior.run);
+    check(closed.from.slot==='act' && closed.artifact.name==='closed-pause.json' && receipt.from.slot==='act' && receipt.artifact.name==='admission-restored.json');
+    const load=async(ref:Ref)=>{const bytes=await d.read(prior.machine,ref);check(bytes.length===ref.artifact.bytes && hash(bytes)===ref.artifact.sha256);return parse(bytes);};
+    const row=await load(closed) as {version:number;request:{action:string;run:string;target:string;step:string};pause:{action:string;run:string;target:string;step:string};
+      observation:{run:string;generation:number;journal:Ref;state:string}};
+    check(row.version===1 && row.request.action===closed.from.action && row.request.run===prior.run && row.request.target===prior.machine && row.request.step==='resume' &&
+      row.pause.action===prior.pauseHold.from.action && row.pause.run===prior.run && row.pause.target===prior.machine && row.pause.step==='pause' &&
+      row.observation.run===prior.run && row.observation.generation===prior.generation && ['closed','drained'].includes(row.observation.state));
+    equal(row.observation.journal,prior.journal);
+    equal(await load(receipt),{version:1,run:prior.run,machine:prior.machine,generation:prior.generation,mode:'normal',
+      previous:closed.artifact.sha256,journal:prior.journal.artifact.sha256});
+  }
   equal(data,verified(d.cut,sample,final));
-  return {pin,brokers};
+  return {pin,brokers,admissionRecovery};
 }
 
 type Restored = Sample & {finish:Pin; observation:Pin};
-type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[];retirement?:'not-reversed';recovery?:{outcome:'trial-restored';effects:RecoveryEffect[]}};
+type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[];retirement?:'not-reversed';recovery?:{outcome:'trial-restored'|'apply-restored';effects:RecoveryEffect[]}};
 const name = 'trial.json';
 
 function hubSite(root:string,machine:MachineId):Site {
@@ -186,17 +212,18 @@ function hubSite(root:string,machine:MachineId):Site {
   }
   return {root,machine,role:'hub',agentDir:root,runDir};
 }
-function terminal(site:Site,at:At) { return artifactPath(site,at.run,at.action,at.slot,name); }
+function terminal(site:Site,at:At,artifact=name) { return artifactPath(site,at.run,at.action,at.slot,artifact); }
 function publish(d:Driver,result:Receipt):Ref {
   const {directory,spec} = d.run;
   const site = hubSite(join(directory,'../../../..'),spec.hub);
   check(directory===join(site.runDir,spec.run));
-  const file = terminal(site,result.from), data = encode(result);
+  const artifact=result.cut.mode==='trial'?name:'apply-restore.json';
+  const file = terminal(site,result.from,artifact), data = encode(result);
   check(data.length<=limit);
   privateDirectory(dirname(dirname(file)));
   privateDirectory(dirname(file));
   if (!lstatSync(file,{throwIfNoEntry:false})) publishEvidence(file,data);
-  const stored = privateBytes(terminal(site,result.from),limit);
+  const stored = privateBytes(terminal(site,result.from,artifact),limit);
   if (!stored.equals(data)) {
     // Recovery can add settled references and fresh observation nonces, not
     // change a single owner, service, launch, generation or plan.
@@ -206,7 +233,7 @@ function publish(d:Driver,result:Receipt):Ref {
     else validateReceipt(prior,result.restored[0].prior.approval);
     equal(stable(prior),stable(result));
   }
-  return {artifact:{name,bytes:stored.length,sha256:hash(stored)},from:result.from};
+  return {artifact:{name:artifact,bytes:stored.length,sha256:hash(stored)},from:result.from};
 }
 function validateRoster(rows:readonly Session[],cut:Cut,hub:string,absent=false) {
   check(new Set(rows.map(r=>r.home.sessionId)).size===rows.length);
@@ -227,11 +254,16 @@ function distinct(rows:readonly Session[]) {
 
 export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Session[],p:RestorePorts):Promise<Ref> {
   const {cut,sites} = d;
-  check(cut.mode==='trial' && cut.id==='ledger-v15');
+  check((cut.mode==='trial' || cut.mode==='apply') && cut.id==='ledger-v15');
+  if (cut.mode==='apply') {
+    const state=d.run as MigrationState;
+    requireApplyUnlatched(state);
+    check(applyRestoreSettled(state) && state.events.some(e=>e.kind==='revoke-permits') && canonicalJson(state.spec.cut)===canonicalJson(cut));
+  }
   await p.settle(d);
   const {spec,targets} = d.run;
   const {run,hub} = spec;
-  const recovering=plan===null && spec.version===3 && 'children' in d.run;
+  const recovering=spec.version===3 && 'children' in d.run && (plan===null || cut.mode==='apply');
   const affected=recovering?changedTrialSites(d.run as MigrationState):spec.machines;
   check(isMachineId(run) && spec.releaseSha256===cut.release && sites.length>0 && spec.machines.includes(hub));
   check(cut.environment==='isolated'||(cut.environment==='live' && spec.machines.length===8));
@@ -250,7 +282,20 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
     const rows = roster.filter(r=>r.home.machine===machine);
     const arm = await p.restore(machine);
     const prior = validateArm(await read(d,machine,arm),cut,run,machine,rows,plan);
-    if(prior.delivery===null) check(recovering && !(d.run as MigrationState).planned.some(c=>c.verb==='db:sync'));
+    if ('pauseHold' in prior) {
+      const last=targets.find(t=>t.target===machine)?.history.at(-1);
+      check(recovering && last?.intent.step==='pause' && last.intent.action===prior.pauseHold.from.action &&
+        last.result?.kind==='failed' && last.result.reason==='explicit-failure' && !targets.some(t=>t.history.some(e=>e.intent.step==='stop')));
+      const hold=await d.read(machine,prior.pauseHold);
+      check(hold.length===prior.pauseHold.artifact.bytes && hash(hold)===prior.pauseHold.artifact.sha256);
+      equal((parse(hold) as {journal:Ref}).journal,prior.journal);
+      const data=await d.read(machine,prior.shimRecovery);
+      check(data.length===prior.shimRecovery.artifact.bytes && hash(data)===prior.shimRecovery.artifact.sha256);
+      const receipt=parse(data) as {version:number;kind:string;run:string;machine:string;hold:string;sha256:string;mode:number;previous:string;journal:string};
+      check(receipt.version===1 && receipt.kind==='shim-recovery' && receipt.run===run && receipt.machine===machine &&
+        receipt.hold===prior.pauseHold.artifact.sha256 && receipt.sha256===prior.shim.sha256 && receipt.mode===prior.shim.mode && digest(receipt.previous) && digest(receipt.journal));
+    }
+    if(prior.delivery===null) check(recovering && !(d.run as MigrationState).children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success'));
     check(prior.approval.hub===hub && (controller===null || prior.approval.controller===controller) && prior.approval.archiveSha256===spec.archiveSha256);
     distinct(rows);
     if (states.length) {
@@ -302,15 +347,51 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
   }
   const restored:Restored[] = [];
   for (const s of guarded) {
-    const {pin:observation,brokers} = await verify(d,p,s,true);
+    const {pin:observation,brokers,admissionRecovery} = await verify(d,p,s,true);
     equal(brokers,s.brokers);
     check(observation.ref.from.slot!==s.finish.ref.from.slot);
-    restored.push({...s,observation});
+    restored.push({...s,...(admissionRecovery?{admissionRecovery}:{}),observation});
   }
   await d.check();
   return publish(d,{version:1,cut,from:states[0].prior.at,plan,restored,
-    ...(recovering?{recovery:{outcome:'trial-restored' as const,effects:recoveryEffects(d.run as MigrationState)}}:{}),
+    ...(recovering?{recovery:{outcome:cut.mode==='trial'?'trial-restored' as const:'apply-restored' as const,effects:recoveryEffects(d.run as MigrationState)}}:{}),
     ...(spec.version===3 && spec.retirement===1 ? {retirement:'not-reversed' as const} : {})});
+}
+
+/** Check the terminal producer before archiving the only active trial approval. */
+export function trialCertificate(root:string,approval:Approval,state:MigrationState,ref:Ref):void {
+  const {spec,progress}=state;
+  check(state.outcome==='trial-complete' && progress.complete && progress.restored && progress.plan && !state.firstApply &&
+    spec.cut.mode==='trial' && spec.run===approval.attempt && spec.hub===approval.hub);
+  approved(approval,spec.cut);
+  reference(ref,spec.run);
+  check(ref.from.slot==='act' && ref.artifact.name===name);
+  const data=privateBytes(terminal(hubSite(root,spec.hub),ref.from),limit);
+  check(data.length===ref.artifact.bytes && hash(data)===ref.artifact.sha256);
+  const trial=parse(data) as Receipt;
+  equal(trial.from,ref.from); equal(trial.cut,spec.cut); equal(trial.plan,progress.plan.ref);
+  validateReceipt(trial,approval);
+}
+
+export type TrialSuccessor={saved:Session;owner:Session};
+/** The hub selects this ref through applyTrial. Each peer retained the same bytes at attestation. */
+export function trialSuccessors(root:string,ref:Ref,machine:MachineId,policy:string):TrialSuccessor[] {
+  reference(ref,ref.from.run);
+  check(ref.from.slot==='act' && ref.artifact.name===name);
+  const data=privateBytes(terminal(hubSite(root,machine),ref.from),limit);
+  check(data.length===ref.artifact.bytes && hash(data)===ref.artifact.sha256);
+  const trial=parse(data) as Receipt;
+  equal(trial.from,ref.from);
+  check(trial.plan && !trial.recovery && trial.cut.policy===policy && trial.cut.attempt===ref.from.run);
+  const site=trial.restored.find(s=>s.prior.machine===machine);
+  check(site);
+  approved(site.prior.approval,trial.cut);
+  validateReceipt(trial,site.prior.approval);
+  return site.owners.map(({owner})=>{
+    const prior=site.prior.owners.find(row=>row.saved.home.sessionId===owner.home.sessionId);
+    check(prior?.stopped);
+    return {saved:prior.saved,owner};
+  });
 }
 
 // The driver supplies records reopened through B00d's authenticated cut reader.
@@ -355,8 +436,14 @@ export async function requireTrial(root:string,approval:Approval,cut:Cut,binding
 }
 
 function stable(r:Receipt) {
-  return {...r,restored:r.restored.map(({prior,launches,bindings,owners,brokers})=>({launches,bindings,owners,brokers,
-    prior:{...prior,completed:null,owners:prior.owners.map(o=>({...o,recovered:null}))}}))};
+  return {...r,restored:r.restored.map(({prior,launches,bindings,owners,brokers,admissionRecovery})=>{
+    const loader='wrapper' in prior ? (()=>{
+      const original=prior.wrapper.wrapper.from;
+      const from={...original,slot:original.slot.startsWith('observe-')?'observe':original.slot};
+      return {wrapper:{...prior.wrapper,wrapper:{...prior.wrapper.wrapper,from}}};
+    })() : {};
+    return {launches,bindings,owners,brokers,...(admissionRecovery?{admissionRecovery}:{}),prior:{...prior,completed:null,owners:prior.owners.map(o=>({...o,recovered:null})),...loader}};
+  })};
 }
 function matches(pin:Pin,value:unknown,machine:string,run:string) {
   producer(pin,machine,run);

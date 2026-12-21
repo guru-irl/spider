@@ -625,7 +625,7 @@ it('requires complete macOS process coverage and detects a foreign descriptor',(
   const path=fixture();writeFileSync(path,'data',{mode:0o600});const info=statSync(path,{bigint:true});
   let table='101 600 S Thu Dec 20 12:00:00 2026\n',later:string|undefined,psCalls=0,output=Buffer.from(`p101\0fcwd\0tDIR\0n/\0f3r\0tREG\0D0x${info.dev.toString(16)}\0i${info.ino}\0n${path}\0`);
   const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string)=>command==='/bin/ps'
-    ? {status:0,signal:null,stdout:++psCalls%2===0 && later?later:table,stderr:''}
+    ? {pid:103,status:0,signal:null,stdout:(++psCalls%2===0 && later?later:table)+'103 600 S Thu Dec 20 12:00:01 2026\n',stderr:''}
     : {status:0,signal:null,stdout:output,stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
   syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
   expect(productionAllHolders([path],{platform:'darwin'}).get(path)).toEqual([101]);

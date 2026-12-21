@@ -1,5 +1,5 @@
 import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeLinkFrame, identifier, label, linkDeliveryFits,
-  type HubLinkDelivery, type LinkDelivery, type LinkLookup, type LinkLookupOutcome, type LinkOperation, type LinkOutcome, type LinkRefusalCode, type LinkResult, type PinnedEndpoint,
+  type HubLinkDelivery, type LinkDelivery, type LinkLookup, type LinkLookupOutcome, type LinkRosterRequest, type LinkRosterOutcome, type LinkOperation, type LinkOutcome, type LinkRefusalCode, type LinkResult, type PinnedEndpoint,
 } from "@spider/intercom/roam-link";
 import { linkThreadOf, requestLinkBroker, samePinnedEndpoint, waitForLinkReply, type LinkAskOutcome, type LinkBrokerReply } from "@spider/intercom/broker/roam-link-client";
 import { submissionFailure } from "@spider/intercom/broker/relay-links";
@@ -720,7 +720,7 @@ export function createV0RelayForwarder(root: string, deps: V0IntercomDeps = {}):
 
 // The daemon derives local origin from a checked broker registration. The
 // polled path derives it from the route that supplied the frame.
-export type LinkDispatchOperation = LinkLookup | LinkDelivery;
+export type LinkDispatchOperation = LinkLookup | LinkDelivery | LinkRosterRequest;
 export interface LinkDispatcherPorts extends Pick<ManagedIntercomLinks, "currentLink" | "checkCurrent"> {
   retireLink(link: NegotiatedLink): void;
   exec: Transport["exec"];
@@ -753,15 +753,18 @@ function linkHeader(machineId: string, operation: LinkDispatchOperation) {
 }
 export function linkFailure(machineId: string, operation: LinkDispatchOperation, code: LinkRefusalCode): LinkResult {
   const header = linkHeader(machineId, operation);
-  return operation.kind === "deliver"
-    ? { ...header, for: "deliver", outcome: { kind: "refused", id: operation.message.id, code } }
-    : { ...header, for: "lookup", outcome: { kind: "refused", code } };
+  if (operation.kind === "deliver") return { ...header, for: "deliver", outcome: { kind: "refused", id: operation.message.id, code } };
+  return { ...header, for: operation.kind, outcome: { kind: "refused", code } };
 }
 function lookupOutcome(result: LinkBrokerReply): LinkLookupOutcome {
   if (result.kind === "refused") return result;
   if (result.kind !== "matches") return { kind: "refused", code: "incomplete" };
   const [first, ...rest] = result.rows;
   return first ? { kind: "matches", rows: [first, ...rest] } : { kind: "refused", code: "no-match" };
+}
+function rosterOutcome(result: LinkBrokerReply): LinkRosterOutcome {
+  if (result.kind === "refused") return result;
+  return result.kind === "page" ? { ...result, machine: true } : { kind: "refused", code: "incomplete" };
 }
 function resultMatches(result: LinkResult, machineId: string, op: LinkDispatchOperation): boolean {
   return result.machineId === machineId && result.generation === op.generation && result.operationId === op.operationId &&
@@ -772,7 +775,7 @@ function resultMatches(result: LinkResult, machineId: string, op: LinkDispatchOp
 export async function runIntercomLinkReceive(root: string, relayId: string, instanceId: string, bytes: Buffer,
   signal?: AbortSignal): Promise<Buffer | null> {
   const operation = decodeLinkFrame(bytes, decodeHubToBoxLinkOperation);
-  if (!operation || operation.kind !== "deliver" && operation.kind !== "lookup" || !identifier(instanceId)) return null;
+  if (!operation || operation.kind !== "deliver" && operation.kind !== "lookup" && operation.kind !== "roster" || !identifier(instanceId)) return null;
   const config = readLocalIdentity(root);
   const response = (result: LinkResult) => Buffer.from(`${JSON.stringify(result)}\n`);
   const refuse = (code: LinkRefusalCode) => response(linkFailure(config.machineId, operation, code));
@@ -786,9 +789,11 @@ export async function runIntercomLinkReceive(root: string, relayId: string, inst
   const peer = routes.sendTo.find(row => row.machineId === originId) ?? routes.acceptFrom.find(row => row.machineId === originId);
   const result = await requestLinkBroker(routes.agentDir, operation.kind === "deliver"
     ? { kind: "deliver", delivery: { ...operation, originLabel: intercomPeerLabel(originId, peer?.alias) }, relayId, expectedBrokerInstanceId: instanceId }
-    : { kind: "boxLookup", lookup: operation, relayId, expectedBrokerInstanceId: instanceId }, signal);
+    : operation.kind === "lookup" ? { kind: "boxLookup", lookup: operation, relayId, expectedBrokerInstanceId: instanceId }
+    : { kind: "boxRoster", roster: operation, relayId, expectedBrokerInstanceId: instanceId }, signal);
   const header = linkHeader(config.machineId, operation);
   if (operation.kind === "lookup") return response({ ...header, for: "lookup", outcome: lookupOutcome(result) });
+  if (operation.kind === "roster") return response({ ...header, for: "roster", outcome: rosterOutcome(result) });
   return result.kind === "delivery" ? response({ ...header, for: "deliver", outcome: result.outcome })
     : refuse(result.kind === "refused" ? result.code : "incomplete");
 }
@@ -949,17 +954,20 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
         markThreadHandoff();
         const result = await broker(agentDir, delivery
           ? { kind: "deliver", delivery, expectedBrokerInstanceId: link.hubBrokerInstanceId }
+          : op.kind === "roster" ? { kind: "rosterPage", scopeId: op.from.scopeId, ...(op.cursor && { cursor: op.cursor }),
+            details: true, maxBytes: V0_INTERCOM_BYTES - 8192, expectedBrokerInstanceId: link.hubBrokerInstanceId }
           : { kind: "lookup", scopeId: op.from.scopeId, selector: (op as LinkLookup).selector, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
         if (!active()) return unknown();
         if (op.kind === "deliver") return result.kind === "delivery" && result.outcome.id === op.message.id
           ? { ...linkHeader(hubId, op), for: "deliver", outcome: result.outcome }
           : result.kind === "refused" ? refuse(result.code) : unknown();
+        if (op.kind === "roster") return checkedRoster(op, rosterOutcome(result));
         return checkedLookup(op, lookupOutcome(result));
       }
       // Generations belong to individual links. The box checks its own, and
       // the result sent to the source stays correlated with the original poll.
       const carrier = { generation: destination.generation, operationId: relayed ? randomUUID() : op.operationId };
-      let outbound: LinkLookup | HubLinkDelivery;
+      let outbound: LinkLookup | LinkRosterRequest | HubLinkDelivery;
       if (op.kind === "deliver") {
         const { fromName: registeredName, targetGeneration: _targetGeneration, ...delivery } = op;
         const name = origin ? registeredName : fromName;
@@ -1005,6 +1013,7 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
       const result = decodeLinkFrame(output, decodeBoxToHubLinkOperation);
       if (!active() || !routesCurrent() || !result || result.kind !== "result" || !resultMatches(result, destination.peer.machineId, outbound)) return unknown();
       if (op.kind === "lookup" && result.for === "lookup") return checkedLookup(op, result.outcome);
+      if (op.kind === "roster" && result.for === "roster") return checkedRoster(op, result.outcome);
       return { ...result, ...linkHeader(hubId, op) };
     } catch { return attempted ? unknown() : refuse("unreachable"); }
     finally {
@@ -1021,6 +1030,20 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
         threads.delete(replyThread.askId);
         spentReplies.set(replyThread.askId, Math.max(askUntil, replyGrantUntil));
       }
+    }
+    function checkedRoster(request: LinkRosterRequest, outcome: LinkRosterOutcome): LinkResult {
+      if (outcome.kind === "refused") return { ...linkHeader(hubId, request), for: "roster", outcome };
+      if (outcome.kind !== "page" || outcome.machine !== true || !outcome.complete || outcome.nextCursor !== null) return refuse("incomplete");
+      let previous = request.cursor;
+      for (const row of outcome.rows) {
+        if ((previous !== undefined && row.sessionId <= previous) || !("cwd" in row) || !("model" in row)) return refuse("incomplete");
+        previous = row.sessionId;
+      }
+      const code = checkLinkHomes(root, config, outcome.rows.map(row => ({ machineId: request.toMachineId, scopeId: request.from.scopeId,
+        sessionId: row.sessionId, endpointEpoch: row.endpointEpoch, pin: row.pin })));
+      if (code) return refuse(code);
+      if (!active() || !routesCurrent()) return refuse("changed");
+      return { ...linkHeader(hubId, request), for: "roster", outcome };
     }
     function checkedLookup(request: LinkLookup, outcome: LinkLookupOutcome): LinkResult {
       if (outcome.kind === "matches") {
@@ -1101,12 +1124,39 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
     } catch { return result; }
     finally { suggesting.delete(from); }
   }
+  async function roster(origin: PolledOrigin | null, request: LinkRosterRequest, signal: AbortSignal): Promise<LinkResult> {
+    const from = origin?.machineId ?? hubId;
+    const delegated = origin && request.toMachineId.startsWith("@");
+    if (origin && request.toMachineId !== hubId && !delegated) return linkFailure(hubId, request, "unauthorized");
+    let to = request.toMachineId;
+    if (delegated) {
+      const qualifier = to.slice(1).toLowerCase();
+      if (!label(qualifier)) return linkFailure(hubId, request, "invalid");
+      try {
+        const source = ports.currentLink(from);
+        const peers = readManagedIntercomRoutes(root, readLocalIdentity(root));
+        if (request.from.machineId !== from || !source || source.generation !== origin.generation ||
+            source.generation !== request.generation || !peers.some(peer => sameIntercomRoute(source.peer, peer)))
+          return linkFailure(hubId, request, "unauthorized");
+        if (qualifier === hubId) to = hubId;
+        else {
+          const peer = isMachineId(qualifier) ? peers.find(peer => peer.machineId === qualifier)
+            : peers.find(peer => peer.alias.toLowerCase() === qualifier);
+          if (!peer) return linkFailure(hubId, request, "not-configured");
+          to = peer.machineId;
+        }
+      } catch { return linkFailure(hubId, request, "invalid-config"); }
+    }
+    return dispatch(origin, { ...request, toMachineId: to }, signal);
+  }
   return { forward(origin: PolledOrigin, operation: LinkOperation, signal: AbortSignal) {
     if (operation.kind === "lookup") return lookup(origin, operation, signal);
+    if (operation.kind === "roster") return roster(origin, operation, signal);
     if (operation.kind === "deliver") return dispatch(origin, operation, signal);
     return Promise.resolve(submissionFailure(hubId, origin.generation, operation.operationId, "roster", null, "unsupported"));
   }, local(operation: LinkDispatchOperation, signal: AbortSignal) {
-    return operation.kind === "lookup" ? lookup(null, operation, signal) : dispatch(null, operation, signal);
+    return operation.kind === "lookup" ? lookup(null, operation, signal)
+      : operation.kind === "roster" ? roster(null, operation, signal) : dispatch(null, operation, signal);
   } };
 }
 

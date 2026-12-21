@@ -52,11 +52,12 @@ async function fixture(restored: any[] = [], host?: (request: any) => void, link
 }
 
 it("lists the requested machine through the link without changing the local list", async () => {
-  const link = { homeEpoch: () => undefined, registerLink: () => true,
+  const link: any = { homeEpoch: () => undefined, registerLink: () => true,
     forSession: () => ({ listMachine: async (machine: string) => machine === "peer.invalid"
       ? { kind: "page", complete: true, rows: [{ sessionId: "12345678-abcd", name: "helper", cwd: "/work", model: "model", status: "idle" }], nextCursor: null }
       : { kind: "refused", code: "not-configured" } }) };
   const f = await fixture([], undefined, link);
+  state.sessions[0].address = { sessionId: "own", scopeId: null };
   const local = await f.execute({ action: "list" });
   expect(local.content[0].text).toContain("**Current session:**");
   expect(local.content[0].text).not.toContain("/work (model)");
@@ -66,6 +67,11 @@ it("lists the requested machine through the link without changing the local list
   expect(remoteList.content[0].text).toContain("/work");
   expect(remoteList.content[0].text).toContain("model");
   expect(remoteList.content[0].text).toContain("idle");
+  link.forSession = () => ({ listMachine: async () => ({ kind: "page", complete: true, rows: [
+    { sessionId: "12345678-abcd", name: "helper", cwd: "/work", model: "model" },
+  ], nextCursor: null }) });
+  expect((await f.execute({ action: "list", to: "peer.invalid" })).content[0].text).toContain("[unknown]");
+  link.forSession = () => ({ listMachine: async () => ({ kind: "refused", code: "not-configured" }) });
   const unknown = await f.execute({ action: "list", to: "unknown.invalid" });
   expect(unknown.details.error).toBe(true);
   expect(unknown.content[0].text).toMatch(/not.configured/i);
@@ -75,6 +81,7 @@ it("reports an unreachable machine instead of falling back to local sessions", a
   const link = { homeEpoch: () => undefined, registerLink: () => true,
     forSession: () => ({ listMachine: async () => ({ kind: "refused", code: "unreachable" }) }) };
   const f = await fixture([], undefined, link);
+  state.sessions[0].address = { sessionId: "own", scopeId: null };
   const result = await f.execute({ action: "list", to: "peer.invalid" });
   expect(result.details.error).toBe(true);
   expect(result.content[0].text).toMatch(/unreachable/i);

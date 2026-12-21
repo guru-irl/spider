@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
+import { V0_INTERCOM_MS } from "@spider/intercom/roam-v0";
 import { readManagedLinkObservation } from "@spider/intercom/broker/relay-observations";
 import { qualifiedLinkSessionId, type LinkSessionPort } from "@spider/intercom/host-api";
 import { identifier, label, type LinkDelivery, type LinkOutcome, type LinkRefusal, type LinkSelector, type PinnedEndpoint, type RosterRow } from "@spider/intercom/roam-link";
@@ -66,6 +67,38 @@ async function deliver(submit: ReturnType<typeof readRoutes>["submit"], operatio
 export function createHostIntercomLink(root: string, source: LocalSessionInfo): LinkSessionPort {
   const refuse = (code: LinkRefusal["code"]): LinkRefusal => ({ kind: "refused", code });
   return {
+    async listMachine(machine, signal) {
+      if (!label(machine)) return refuse("invalid");
+      const timeout = new AbortController();
+      const timer = setTimeout(() => timeout.abort(), V0_INTERCOM_MS);
+      const bounded = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+      let onAbort: (() => void) | undefined;
+      const cancelled = new Promise<never>((_, reject) => {
+        onAbort = () => reject(new Error("Remote list timed out or was cancelled"));
+        if (bounded.aborted) onAbort(); else bounded.addEventListener("abort", onAbort, { once: true });
+      });
+      const run = async () => {
+        if (bounded.aborted) return refuse("unreachable");
+        const routes = readRoutes(root);
+        const peer = routes.resolvePeer(machine);
+        if (!peer && routes.role !== "box") return refuse("not-configured");
+        const from = sourcePin(source, routes.machineId);
+        if (!from) return refuse("changed");
+        const toMachineId = peer?.machineId ?? delegatedLookupTarget(machine);
+        const generation = await routes.generation(toMachineId, bounded);
+        if (bounded.aborted) return refuse("unreachable");
+        if (typeof generation !== "string") return generation;
+        const result = await routes.submit({ kind: "roster", from, toMachineId, generation, operationId: randomUUID() }, bounded);
+        if (result.for !== "roster" || result.outcome.kind !== "page") return result.for === "roster" && result.outcome.kind === "refused"
+          ? result.outcome : refuse("incomplete");
+        if (result.outcome.machine !== true || !result.outcome.complete || result.outcome.nextCursor !== null || result.outcome.rows.some(row => !("cwd" in row) || !("model" in row)))
+          return refuse("incomplete");
+        return result.outcome;
+      };
+      try { return await Promise.race([run(), cancelled]); }
+      catch { return refuse("unreachable"); }
+      finally { clearTimeout(timer); if (onAbort) bounded.removeEventListener("abort", onAbort); }
+    },
     async prepareLinkTarget(selector, signal) {
       // A double slash marks an exact address, not an alias/name lookup.
       const exact = selector.includes("//");

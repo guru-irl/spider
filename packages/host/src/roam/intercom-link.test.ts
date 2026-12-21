@@ -38,6 +38,7 @@ function enrolledBox(hubAlias = "desk.invalid") {
         ? { kind: "matches", rows: [{ sessionId: "hub-session", name: "observer", endpointEpoch: "hub-epoch", pin: { kind: "resident" } }] }
         : { kind: "refused", code: "no-match" } } };
     }
+    if (op.kind !== "deliver") throw new Error("Expected a delivery");
     expect(op).toMatchObject({ delivery: "send", target: { machineId: hubId, sessionId: "hub-session", endpointEpoch: "hub-epoch" } });
     return { kind: "submitted", result: { ...result, for: "deliver", outcome: { kind: "socket_delivered", id: op.message.id } } };
   });
@@ -51,6 +52,34 @@ it.each(["hub/hub-session", "HUB/observer", "desk.invalid/observer", `${hubId}/h
     target: { machine: "desk.invalid", machineId: hubId, name: "observer", id: "hub-session" } });
   if (plan.kind !== "remote") throw new Error("Expected a negotiated target");
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
+});
+
+it("lists another machine through the enrolled hub and refuses incomplete results", async () => {
+  const { link, request } = enrolledBox();
+  let complete = true;
+  request.mockImplementation(async (_agent, frame) => {
+    if (frame.kind === "linkGeneration") return { kind: "linkGeneration", generation: "current" };
+    if (frame.kind !== "submitLink" || frame.operation.kind !== "roster") throw new Error("Expected a roster request");
+    const op = frame.operation;
+    expect(op).toMatchObject({ toMachineId: "@other.invalid", generation: "current", from: { machineId: boxId } });
+    return { kind: "submitted", result: { kind: "result", machineId: hubId, generation: op.generation, operationId: op.operationId,
+      for: "roster", outcome: { kind: "page", machine: true, complete, nextCursor: complete ? null : "remote-session", rows: [
+        { sessionId: "remote-session", name: "helper", endpointEpoch: "remote-epoch", pin: { kind: "resident" }, cwd: "/work", model: "model", status: "idle" },
+      ] } } };
+  });
+  expect(await link.listMachine!("other.invalid")).toMatchObject({ kind: "page", rows: [{ name: "helper", cwd: "/work", model: "model", status: "idle" }] });
+  complete = false;
+  expect(await link.listMachine!("other.invalid")).toEqual({ kind: "refused", code: "incomplete" });
+});
+
+it("bounds a list when the transport ignores cancellation", async () => {
+  const { link, request } = enrolledBox();
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  request.mockImplementation(() => new Promise(() => {}));
+  const result = link.listMachine!("other.invalid");
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(await result).toEqual({ kind: "refused", code: "unreachable" });
 });
 
 it("reports the hub as unreachable when the broker has no active generation", async () => {
@@ -122,6 +151,7 @@ it.each(["other.invalid/helper", `${otherId}/helper`])("sends to %s using the en
       ? { kind: "refused", code: "no-match" }
       : { kind: "matches", rows: [{ sessionId: "other-session", name: "helper", endpointEpoch: "other-epoch", pin: { kind: "resident" } }],
         target: { machineId: otherId, label: "other.invalid", generation: "destination-current" } } } };
+    if (op.kind !== "deliver") throw new Error("Expected a delivery");
     expect(op).toMatchObject({ delivery: "send", toMachineId: otherId, targetGeneration: "destination-current",
       target: { machineId: otherId, sessionId: "other-session", endpointEpoch: "other-epoch" } });
     return { kind: "submitted", result: { ...result, for: "deliver", outcome: { kind: "socket_delivered", id: op.message.id } } };

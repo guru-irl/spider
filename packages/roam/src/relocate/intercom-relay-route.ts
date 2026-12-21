@@ -82,14 +82,14 @@ export async function submitBoxLinkOperation(agentDir: string, hubId: string, op
   if (reply.kind === "submitted") return reply.result;
   const code = reply.kind === "refused" ? reply.code : "incomplete";
   const header = { kind: "result", machineId: hubId, generation: op.generation, operationId: op.operationId } as const;
-  return op.kind === "deliver" ? { ...header, for: "deliver", outcome: { kind: "refused", code, id: op.message.id } }
-    : { ...header, for: "lookup", outcome: { kind: "refused", code } };
+  if (op.kind === "deliver") return { ...header, for: "deliver", outcome: { kind: "refused", code, id: op.message.id } };
+  return { ...header, for: op.kind, outcome: { kind: "refused", code } };
 }
 
 function lostLinkResult(hubId: string, op: LinkDispatchOperation): LinkResult {
   const header = { kind: "result", machineId: hubId, generation: op.generation, operationId: op.operationId } as const;
-  return op.kind === "deliver" ? { ...header, for: "deliver", outcome: { kind: "unknown", id: op.message.id } }
-    : { ...header, for: "lookup", outcome: { kind: "refused", code: "unreachable" } };
+  if (op.kind === "deliver") return { ...header, for: "deliver", outcome: { kind: "unknown", id: op.message.id } };
+  return { ...header, for: op.kind, outcome: { kind: "refused", code: "unreachable" } };
 }
 
 export async function currentBoxLinkGeneration(agentDir: string, hubId: string, signal?: AbortSignal): Promise<string | null> {

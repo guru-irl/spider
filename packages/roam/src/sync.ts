@@ -1,5 +1,6 @@
+import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
-import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
+import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
 import type { ExchangeSeed } from "./ledger-upgrade-contracts";
 import { listStoreKeys, parseUngathered, type UngatheredStore } from "./store-inventory";
@@ -899,6 +900,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       // A failed transfer has its own outcome and cannot earn an ack.
       if (key === "global" && holders.some(p => !ready.has(p.machine))) continue;
       try {
+        // A sole native hub has no roaming cut to acknowledge. Reopen its
+        // admission after inventory; remote holders still require proof.
+        if (key === "global" && !holders.length && readUpgrade(globalDb).kind === "native" &&
+            isDeepStrictEqual(upgradePlan(globalDb), plan)) continue;
         for (const holder of holders) peerFor(holder);
         await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db,
           async transfer(holder, direction) {
@@ -906,8 +911,16 @@ export function createSync(ports: SyncPorts): SyncAdapter {
             const state = results.get(holder.machine);
             if (!state?.gathered.has(key) || !state.globalPushed) throw new SyncFailure(1, holderUnavailable);
           },
-          exchange: step => exchangeSeed(peerFor(step.receiver), key, step) }, plan, key);
+          exchange(step) {
+            const send = () => exchangeSeed(peerFor(step.receiver), key, step);
+            return key === "global" ? queueSync(globalDb, send, { background: backgroundSlots, machineId: step.receiver.machine }) : send();
+          } }, plan, key);
       } catch (error) {
+        if (key === "global" && error instanceof GlobalProofFailures) {
+          for (const [machine, cause] of error.failures)
+            results.get(machine)!.results.push(failure(cause, machine, "gather", key));
+          continue;
+        }
         for (const holder of holders) {
           const peer = results.get(holder.machine);
           if (peer) {

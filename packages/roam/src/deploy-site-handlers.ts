@@ -36,7 +36,7 @@ import {retainedSite,type RetainedSite} from './deploy-site-record';
 import {siteTriggers} from './deploy-site-triggers';
 import {createDeployManagerPorts} from './maintenance-jobs';
 import {siteSources} from './deploy-site-managers';
-import {siteBootstrap,type ProbeIO} from './deploy-site-bootstrap';
+import {siteBootstrap} from './deploy-site-bootstrap';
 import {readSiteArtifact,reserveObservation,siteFence} from './deploy-site-fence';
 import {publishSitePin,siteObservations} from './deploy-site-observe';
 import {launchBindings,type LaunchIO} from './deploy-site-launch';
@@ -47,7 +47,7 @@ export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
   apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
   ports(site:Site,run:string,head:string):MigrationPorts;
-  probe:ProbeIO;launch:LaunchIO;
+  launch:LaunchIO;
 };
 const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
 function physicalSources(record:RetainedSite){
@@ -59,7 +59,7 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   const {state,current,discovery,approved,raw,ports,scope,sessions:enrolled,writers:authority}=record;
   const sources=physicalSources(record),site={...local,[ledgerSources]:sources};
   const basis=await preStopScope(record);
-  const legacy=siteBootstrap(record,site,sources,basis,bindings.probe);
+  const legacy=siteBootstrap(record,site,sources,basis);
   const fence=siteFence(site,record,{basis,legacy:legacy.hooks},()=>{
     const {pause,inputs}=(mode==='trial'?readTrialRoster:readApplyRoster)(state,site),parent=pause.action;
     requireSite(inputs.proof.from.action===inputs.stage.from.action && inputs.proof.from.slot==='act' &&

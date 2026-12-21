@@ -301,6 +301,7 @@ it("pins a qualified lookup and delivers through the box link while a bare dupli
       ? { ...result, for: "lookup", outcome: { kind: "refused", code: "no-match" } }
       : { ...result, for: "lookup", outcome: { kind: "matches", rows: [{ sessionId: hubSessionId, name: "observer",
         endpointEpoch: "hub-endpoint", pin: { kind: "resident" } }] } };
+    if (operation.kind !== "deliver") throw new Error("Expected a delivery");
     return { ...result, for: "deliver", outcome: { kind: "socket_delivered", id: operation.message.id } };
   });
   await withConfiguredBoxHost(async (execute, sessionId) => {
@@ -333,6 +334,7 @@ it("returns a negotiated reply through the real broker waiter without another tu
     if (operation.kind === "lookup") return { ...reply, for: "lookup", outcome: { kind: "matches", rows: [
       { sessionId: "remote-recipient", endpointEpoch: "box-registration", pin: { kind: "resident" } },
     ] } };
+    if (operation.kind !== "deliver") throw new Error("Expected a delivery");
     expect(operation).toMatchObject({ delivery: "ask", from: { machineId: hubMachineId, pin: { kind: "resident" } },
       target: { machineId: boxMachineId, sessionId: "remote-recipient", endpointEpoch: "box-registration", pin: { kind: "resident" } } });
     expect(await requestLinkBroker(getAgentDirPath(), { kind: "deliver", delivery: {

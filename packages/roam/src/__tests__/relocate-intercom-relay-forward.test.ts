@@ -442,7 +442,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
     if (received.some(message => message.id === id)) return Promise.resolve();
     return new Promise(resolve => messageWaiters.set(id, [...(messageWaiters.get(id) ?? []), resolve]));
   }
-  async function resident(m: Machine, sessionId: string, scopeId = SCOPE, name = sessionId) {
+  async function resident(m: Machine, sessionId: string, scopeId = SCOPE, name = sessionId, cwd = m.root) {
     const socket = createConnection(join(m.agentDir, "intercom", "broker.sock"));
     linkSockets.push(socket);
     let barrier: (() => void) | undefined;
@@ -460,7 +460,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
       }, reject));
       socket.once("connect", () => writeMessage(socket, { type: "register", sessionId: `live-${sessionId}`, scopeId,
         features: [INTERCOM_LINK_FEATURE], session: { address: { sessionId, scopeId }, name,
-          cwd: m.root, model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 } }));
+          cwd, model: "fixture", status: "idle", pid: process.pid, startedAt: 1, lastActivity: 1 } }));
     });
     return { listSessions: () => new Promise<void>(resolve => { barrier = resolve; writeMessage(socket, { type: "list", requestId: "barrier" }); }) };
   }
@@ -575,7 +575,9 @@ async function twoBoxFixture() {
     const pending = submitBoxLinkOperation(dir, f.hub.id, op, f.active.signal);
     void pending.catch(() => {});
     try {
-      const picked = (await held).submissions[0];
+      const first = await Promise.race([held.then(value => ({ picked: value.submissions[0] })), pending.then(result => ({ result }))]);
+      if ("result" in first) return first.result;
+      const picked = first.picked;
       if (picked?.kind !== op.kind) throw new Error("Missing polled submission");
       const result = await f.forward(picked, context);
       if (!result) throw new Error("Missing correlated result");
@@ -588,6 +590,53 @@ async function twoBoxFixture() {
     operationId: `lookup-${by}-${machine}-${value}`, toMachineId: machine, generation: origin.generation, selector: { by, value } });
   return { ...f, get link() { return f.link; }, d, lookup, submit };
 }
+
+it("lists a target machine through the negotiated two-box relay", async () => {
+  const f = await twoBoxFixture();
+  const roster = { kind: "roster", from: f.boxPin, toMachineId: "@target.invalid",
+    generation: f.link.generation, operationId: "roster-target" } as const;
+  try {
+    const result = await f.submit(roster as any);
+    expect(result).toMatchObject({ for: "roster", outcome: { kind: "page", complete: true, rows: [
+      { sessionId: "other-session", name: "observer", cwd: f.d.machine.root, model: "fixture", status: "idle" },
+    ] } });
+    expect(JSON.stringify(result)).not.toContain("private-session");
+    expect(f.state.boxCalls).toBeGreaterThan(0);
+  } finally { f.active.abort(); }
+});
+
+it("lists in both directions between hub and box", async () => {
+  const f = await twoBoxFixture();
+  try {
+    const fromHub = { kind: "roster", from: f.hubPin, toMachineId: f.box.id,
+      generation: f.link.generation, operationId: "hub-to-box-roster" } as const;
+    expect(await f.local(fromHub as any)).toMatchObject({ for: "roster", outcome: { kind: "page", complete: true,
+      rows: [{ sessionId: "box-session", cwd: f.box.root, model: "fixture", status: "idle" }] } });
+    const fromBox = { kind: "roster", from: f.boxPin, toMachineId: f.hub.id,
+      generation: f.link.generation, operationId: "box-to-hub-roster" } as const;
+    expect(await f.submit(fromBox as any)).toMatchObject({ for: "roster", outcome: { kind: "page", complete: true,
+      rows: [{ sessionId: "hub-session", cwd: f.hub.root, model: "fixture", status: "idle" }] } });
+  } finally { f.active.abort(); }
+});
+
+it("refuses unknown, unreachable and oversized remote rosters", async () => {
+  const f = await twoBoxFixture();
+  const roster = { kind: "roster", from: f.boxPin, toMachineId: "@missing.invalid",
+    generation: f.link.generation, operationId: "roster-errors" } as const;
+  try {
+    expect(await f.submit(roster as any)).toMatchObject({ for: "roster", outcome: { kind: "refused", code: "not-configured" } });
+    f.state.destinationLink = null;
+    expect(await f.submit({ ...roster, toMachineId: "@target.invalid", operationId: "roster-unreachable" } as any))
+      .toMatchObject({ for: "roster", outcome: { kind: "refused", code: "unreachable" } });
+    f.state.destinationLink = f.d.link;
+    await f.resident(f.d.machine, "large-session", SCOPE, "large", "/" + "x".repeat(256 * 1024));
+    expect(await f.submit({ ...roster, toMachineId: "@target.invalid", operationId: "roster-too-large" } as any))
+      .toMatchObject({ for: "roster", outcome: { kind: "refused", code: "incomplete" } });
+    f.state.alterReceipt = () => Buffer.alloc(1024 * 1024, 0x61);
+    expect(await f.submit({ ...roster, toMachineId: "@target.invalid", operationId: "roster-oversized" } as any))
+      .toMatchObject({ for: "roster", outcome: { kind: "refused" } });
+  } finally { f.active.abort(); }
+});
 
 it("forwards a two-box reply after the asker's link reconnects", async () => {
   const f = await twoBoxFixture();

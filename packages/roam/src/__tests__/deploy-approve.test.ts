@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { openDbReadOnly } from "@spider/db-core";
-import { decisionApprovalText, isAgentCommand, readDeployDecision, saveDeployApproval, useDeployApproval, withMigrationApproval, readReleaseCandidate, cacheDeployInputs, approveRelease, type DecisionScope, type MigrationApproval, type ReleaseCandidate } from "../deploy-approve";
+import { decisionApprovalText, isAgentCommand, readDeployDecision, saveDeployApproval, saveCutInput, useDeployApproval, withMigrationApproval, readReleaseCandidate, cacheDeployInputs, approveRelease, type DecisionScope, type MigrationApproval, type ReleaseCandidate } from "../deploy-approve";
+import { describeCutScope, type Scope } from "../deploy-cut-approval";
 import type { EnrolledScope } from "../deploy-cli";
 import { readApproval } from "../deploy-release";
 import { inspectArchive, manifestInventorySha256 } from "../../../../scripts/release/deploy-manifest.mjs";
@@ -14,6 +15,7 @@ import { RELEASE_ENTRIES } from "../release-request";
 import { fixtureBuild } from "./deploy-fakes";
 import { canonicalJson } from "../deploy-wire";
 import { closeRun, openRun, workerPins, type FleetSpec } from "../fleet-record";
+import type { MigrationSpec } from "../fleet-migration";
 
 function archive(files:Record<string,string>):Buffer {
   const chunks:Buffer[] = [];
@@ -32,6 +34,20 @@ const session = "00000000-0000-4000-8000-000000000001";
 const migration:MigrationApproval = {scopeSha256:"1".repeat(64),contextSha256:"2".repeat(64),environment:"isolated",window:{start:0,end:Number.MAX_SAFE_INTEGER},mode:"trial"};
 const scope:DecisionScope = { archivePrefix:"0123456789ab", releaseSha256:"a".repeat(64), operation:"trial",migration,
   cohort:["alpha","beta","delta","epsilon","eta","gamma","theta","zeta"] };
+
+test("retains a scope with stale-binding counts for explicit approval", ({onTestFinished}) => {
+  const root=mkdtempSync(join(tmpdir(),"deploy-cut-input-"));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const machines=Array.from({length:8},(_,n)=>({id:`00000000-0000-4000-8000-${String(n+1).padStart(12,"0")}`,core:`core-${n}`,build:"a".repeat(64)}));
+  const input:Scope={machines,controller:session,router:session,command:"c".repeat(64),successor:null,helper:"d".repeat(64),policy:"e".repeat(64),release:"f".repeat(64),environment:"isolated",
+    limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}])),
+    retire:{[session]:{expectSha256:"a".repeat(64),protectSha256:"b".repeat(64),counts:{absent:1,stub:0,legacy:0,staleBinding:2,orphanBinding:0}}}};
+  const described=describeCutScope(input,migration.window), file=join(root,"scope.json");
+  writeFileSync(file,canonicalJson(input),{mode:0o600});
+  const approval={...migration,scopeSha256:described.scopeSha256,contextSha256:described.contextSha256};
+  expect(()=>saveCutInput(root,file,approval)).not.toThrow();
+  expect(readFileSync(join(root,"roam/deploy/cut-inputs",`${described.scopeSha256}.json`),"utf8")).toBe(canonicalJson(input));
+});
 
 test("agent ancestry is not an interactive approval source", () => {
   expect(isAgentCommand("/usr/bin/node /opt/tools/spider-exec --query example")).toBe(true);
@@ -249,6 +265,35 @@ test("interactive scope includes the archive and both sidecar digests", async ({
   const interactive=vi.fn(async (value:ReleaseCandidate,seen:EnrolledScope)=>{expect(value).toEqual(candidate);expect(seen).toEqual(cohort);return {operation:"compatible" as const,controller:session};});
   const approval=await approveRelease(join(root,"release.tgz"),root,{out:()=>{},err:()=>{}},{ports:{candidate:async()=>candidate,enrollment:async()=>cohort,interactive}});
   expect(interactive).toHaveBeenCalledOnce();expect(approval).toMatchObject({archiveSha256:release.archiveSha256,manifestSha256:candidate.manifestSha256,platformsSha256:candidate.platformsSha256});
+});
+
+test("a matching v3 trial-complete permits a fresh apply approval", async ({onTestFinished}) => {
+  const root=mkdtempSync(join(tmpdir(),"deploy-v3-reapprove-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
+  const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),
+    hub:session,peers,controller:session,cohort:scope.cohort,operation:"trial" as const,migration};
+  const first=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003"), id=first.attempt;
+  const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:1,schema:15};
+  const machines=[session,...peers.map(p=>p.uuid)], pins=Object.fromEntries(machines.map(m=>[m,"a".repeat(64)]));
+  const base:FleetSpec={version:2,run:id,hub:session,archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,schema:15,
+    build:fixtureBuild,readyAt:1,runtime:"node",...workerPins(id,pins),machines,homes:[],rosterSha256:"a".repeat(64),scopeSha256:"a".repeat(64),
+    authoritySha256:"a".repeat(64),settings:pins,drainBudgetMs:120000};
+  const spec:MigrationSpec={...base,version:3,generations:Object.fromEntries(machines.map(m=>[m,1])),cutPin:{attempt:id,sha256:"b".repeat(64),bytes:42},
+    cut:{id:"ledger-v15",mode:"trial",attempt:id,approval:"a".repeat(64),scope:"b".repeat(64),release:release.releaseSha256,old:pins,
+      helper:"c".repeat(64),policy:"d".repeat(64),window:migration.window,environment:"isolated"}};
+  const route={socket:join(root,"core.sock"),coreId:"core"}, start={release,approval:first};
+  const inputSha256=createHash("sha256").update(canonicalJson({input:start,route})).digest("hex");
+  writeFileSync(join(root,"roam/deploy/active.json"),canonicalJson({version:1,run:id,inputSha256,input:start,route,phase:"reserved",startedAt:1}),{mode:0o600});
+  await useDeployApproval(root,first,release,"trial",scope.cohort,async()=>({run:id}),migration);
+  const next={...input,operation:"migration" as const,migration:{...migration,mode:"apply" as const}};
+  let outcome:"active"|"trial-complete"="active";
+  const port={readFleetRecordAny:async(path:string)=>{expect(path).toBe(join(root,"roam/deploy/runs",id));return {v:3 as const,spec,outcome};}};
+  await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow();
+  expect(await readApproval(root,input.archiveSha256)).toEqual(first);
+  outcome="trial-complete";
+  const fresh=await saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port);
+  expect(fresh.attempt).not.toBe(first.attempt);
+  expect(await readApproval(root,input.archiveSha256)).toEqual(fresh);
 });
 
 test("reapproval archives a consumed approval only after its run terminates", async ({onTestFinished}) => {

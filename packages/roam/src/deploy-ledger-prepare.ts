@@ -9,12 +9,14 @@ export type { LedgerPlan, PlanIO } from './deploy-ledger-plan';
 import type { BackupPorts } from './deploy-ledger-backup';
 export type { BackupPorts } from './deploy-ledger-backup';
 import { createHash } from "node:crypto";
+import { isAbsolute, join, resolve } from 'node:path';
 import type { MachineId } from "@spider/db-core/roam/types";
 
-import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Request, type Provider } from "./deploy-wire";
-import { publishEvidence } from "./fleet-observe";
+import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Request, type Provider, type Stage } from "./deploy-wire";
+import { privateBytes, publishEvidence } from "./fleet-observe";
+import { validMigrationSpec, type MigrationState } from './fleet-migration';
 import type { Observation } from "./fleet-observe";
-import { discoverEnrolledSources, inventoryEvidence, type DiscoveryScope } from "./deploy-ledger-sources";
+import { discoverEnrolledSources, inventoryEvidence, globalSettlementStores, listSettlementStores, verifyRetiredInventoryFiles, type RetirementInventoryProof, type SettlementStoreList, type DiscoveryScope } from "./deploy-ledger-sources";
 import { collectPart, makePlan, planScopeSha256 as scopeHash } from "./deploy-ledger-plan";
 import { validRetireScopes, planScope as retainedPlanScope, type CutPin, type PlanPorts } from "./deploy-cut-approval";
 import type { Approval } from "./deploy-release";
@@ -22,13 +24,19 @@ import type { Approval } from "./deploy-release";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
 import { planSettlement, settleStores, type SettleArtifact, type SettleDeps } from "./store-settle";
-import { observeLedgerWriters, type WriterIO } from "./deploy-ledger-writers";
+import { observeLedgerWriters, type FormerWriters, type WriterIO } from "./deploy-ledger-writers";
 import type { Session } from "./deploy-wire";
 
 export type ScopeProjection = {retire?:PlanScope["retire"];cohort:readonly MachineId[];limits:Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>};
 
-export type TrialVerb = Exclude<PrepareVerb,"db:distribute"|"db:repeat"|"db:preflight">;
-export type PreparationInput =
+// Structurally identical to q-hub's TrialPreparationInput in deploy-wire.ts.
+// The join replaces this declaration with an import of that exported type.
+export type TrialPreparationInput =
+  | {version:1;verb:'db:settle';scope:'global'}
+  | {version:1;verb:'db:list'}
+  | {version:1;verb:'db:settle';scope:'stores';input:Stage['manifest']};
+export type TrialVerb = Exclude<PrepareVerb,"db:distribute"|"db:repeat"|"db:preflight"> | 'db:list';
+export type PreparationInput = TrialPreparationInput
   | {version:1;verb:"db:inventory";pass:"before"}
   | {version:1;verb:"db:inventory";pass:"after";delivery:InhibitionJournal}
   | {version:1;verb:"db:settle"|"db:backup-a"|"db:streams";inventory:InhibitionJournal}
@@ -38,10 +46,14 @@ export type PreparationInput =
   | {version:1;verb:"db:plan";parts:InhibitionJournal;limit:number};
 export type PrepPorts = {
   readInputs:Inputs;cold:Cold;
-  discover(site:Site):Promise<Inventory>;
+  discover(site:Site,q?:Request):Promise<Inventory>;
   inventoryEvidence(site:Site,inventory:Inventory,at:At):Promise<Artifact>;
   readInventory(site:Site,ref:InhibitionJournal):Promise<Inventory>;
   settle?(site:Site,inventory:Inventory,at:At):Promise<Artifact>;
+  listStores?(site:Site,q:Request,at:At):Promise<Artifact>;
+  settleScoped?(site:Site,q:Request,input:Extract<TrialPreparationInput,{verb:'db:settle'}>,at:At):Promise<Artifact>;
+  preCheck?(site:Site,q:Request):Promise<void>;
+  checkAfterSync?(site:Site,q:Request,at:At):Promise<void>;
   backup(site:Site,inventory:Inventory,generation:"A"|"B",p:BackupPorts,at:At):Promise<Artifact>;
   verify(site:Site,pin:InhibitionJournal,untouched:readonly string[],p:BackupPorts,at:At):Promise<void>;
   backupPorts:BackupPorts;
@@ -60,10 +72,22 @@ export type SettlementBinding = {
   deps:SettleDeps;
   exclusion(site:Site,inventory:Inventory):Promise<void>;
   publish?(site:Site,at:At,result:SettleArtifact):Promise<Artifact>;
+  early?:{
+    /** Must exclude all site writers under the authenticated stopped roster, without requiring an inventory. */
+    exclusion(site:Site,q:Request,paths:readonly string[]):Promise<FormerWriters>;
+    /** Authenticate a completed same-run db:list action and its private artifact bytes. */
+    readList(site:Site,q:Request,ref:Stage['manifest']):Promise<SettlementStoreList>;
+    /** Resolve the completed global settlement's writer census from the authenticated journal. */
+    readPreSettlementWriters(site:Site,q:Request):Promise<FormerWriters>;
+    /** Resolve the successful first inventory from the authenticated journal. */
+    readFirstInventory(site:Site,q:Request):Promise<Inventory>;
+  };
 };
 export type PreparationJoinPorts = Omit<PrepPorts,"discover"|"inventoryEvidence"|"collect"|"plan"|"planScope"|"settle"> & {
   settlement:SettlementBinding;
   approvedScope(site:Site):Promise<DiscoveryScope>;
+  /** Returns evidence from authenticated replay, with the retirement input and independent observation. */
+  retirementProof?(site:Site,q:Request):Promise<RetirementInventoryProof>;
   planBinding(site:Site,q:Request):Promise<{approval:Approval;pin:CutPin;cut:Cut;ports:PlanPorts}>;
 };
 
@@ -104,6 +128,7 @@ export function bindRetainedPlanScope(planBinding:PreparationJoinPorts["planBind
 export async function publishSettlement(site:Site,at:At,result:SettleArtifact):Promise<Artifact> {
   if (at.slot!=='act') return hold();
   const name='settlement.json', bytes=Buffer.from(canonicalJson(result));
+  if (bytes.length>1048576) return hold();
   publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),bytes);
   return {name,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length};
 }
@@ -137,14 +162,135 @@ export function bindColdSettler(cold:Cold,binding:SettlementBinding):NonNullable
   };
 }
 
-// The caller obtains both bindings from the authenticated run and enrollment.
+export function checkPostSyncSettlement(paths:readonly string[],deps:SettleDeps):void {
+  const plan=planSettlement([...paths],deps);
+  if (plan.entries.some(entry=>entry.kind!=='clean')) hold();
+}
+
+function journaledPreparationOutput(site:Site,q:Request,state:MigrationState,verb:string,sample:number,name:string,ref?:Stage['manifest']):unknown {
+  if (!state || state.spec.run!==q.run || state.specSha256!==q.specSha256 || hash(canonicalJson(state.spec))!==state.specSha256 || q.target!==site.machine) return hold();
+  const children=state.children.filter(child=>child.parent===q.parent && child.target===site.machine && child.verb===verb && child.sample===sample);
+  if (children.length!==1) return hold();
+  const child=children[0], result=child.result;
+  if (!result || result.outcome!=='success' || result.pin.machine!==site.machine || result.pin.ref.from.run!==q.run ||
+      result.pin.ref.from.action!==child.action || result.pin.ref.from.slot!=='act' || result.pin.ref.artifact.name!==name ||
+      result.observation.from.run!==q.run || result.observation.from.action!==child.action || !/^observe-[a-f0-9]{32}$/.test(result.observation.from.slot) ||
+      ref && !same(ref,result.pin.ref) || result.pin.ref.artifact.bytes>64*1024*1024) return hold();
+  const bytes=privateBytes(artifactPath(site,q.run,child.action,'act',name),result.pin.ref.artifact.bytes),value:unknown=strictFleetJson(bytes);
+  if (bytes.length!==result.pin.ref.artifact.bytes || hash(bytes)!==result.pin.ref.artifact.sha256 || !bytes.equals(Buffer.from(canonicalJson(value)))) return hold();
+  return value;
+}
+const orderedPaths=(value:unknown):value is string[]=>Array.isArray(value) && value.length<=100000 && value.every(item=>typeof item==='string' &&
+  isAbsolute(item) && resolve(item)===item && !/[\x00-\x1f\x7f]/.test(item)) && same(value,[...new Set(value)].sort());
+/** State must be the authenticated replay, not a reconstruction from the current request. */
+export function readJournaledSettlementList(site:Site,q:Request,ref:Stage['manifest'],state:MigrationState):SettlementStoreList {
+  const value=journaledPreparationOutput(site,q,state,'db:list',0,'store-list.json',ref);
+  if (!obj(value) || !keys(value,['version','machine','root','stores','absent']) || value.version!==1 || value.machine!==site.machine || value.root!==site.root ||
+      !orderedPaths(value.stores) || !orderedPaths(value.absent)) return hold();
+  const absent=value.absent;
+  if (value.stores.some(file=>absent.includes(file))) return hold();
+  return value as SettlementStoreList;
+}
+/** Recover the inventory-free writer census pinned by global settlement. */
+export function readJournaledWriterCensus(site:Site,q:Request,state:MigrationState):FormerWriters {
+  const value=journaledPreparationOutput(site,q,state,'db:settle',0,'settlement.json');
+  if (!obj(value) || !obj(value.formerWriters) || !keys(value.formerWriters,['machine','stores','state','transcripts'])) return hold();
+  const former=value.formerWriters;
+  if (former.machine!==site.machine || !orderedPaths(former.stores) || !orderedPaths(former.state) || !orderedPaths(former.transcripts) ||
+      !former.stores.includes(join(site.root,'spider.db')) || !former.state.includes(join(site.root,'roam','journal.db'))) return hold();
+  return former as FormerWriters;
+}
+
+export async function publishSettlementList(site:Site,at:At,list:SettlementStoreList):Promise<Artifact> {
+  if (at.slot!=='act') return hold();
+  const name='store-list.json',bytes=Buffer.from(canonicalJson(list));
+  if (bytes.length>1048576) return hold();
+  publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),bytes);
+  return {name,sha256:hash(bytes),bytes:bytes.length};
+}
+
+// The caller obtains all bindings from the authenticated run and enrollment.
 export function bindPreparationPorts(input:PreparationJoinPorts):PrepPorts {
-  const {approvedScope,planBinding,settlement,...ports} = input;
-  return {...ports,settle:bindColdSettler(ports.cold,settlement),
-    async discover(site) {
-      const original = canonicalJson(site), scope = await approvedScope(site);
-      if (canonicalJson(site) !== original) return hold();
-      return discoverEnrolledSources(site,scope);
+  const {approvedScope,planBinding,settlement,retirementProof,...ports} = input, early=settlement.early;
+  const actionSpec=(site:Site,q:Request)=>{
+    if (q.input.name!=='spec.json' || q.input.sha256!==q.specSha256 || q.input.bytes>1048576) return hold();
+    const bytes=privateBytes(artifactPath(site,q.run,q.action,'in',q.input.name),q.input.bytes), spec:unknown=strictFleetJson(bytes);
+    if (bytes.length!==q.input.bytes || hash(bytes)!==q.specSha256 || !bytes.equals(Buffer.from(canonicalJson(spec))) ||
+        !validMigrationSpec(spec) || spec.run!==q.run || !spec.machines.includes(site.machine)) return hold();
+    return spec;
+  };
+  const scoped=early ? {
+    async listStores(site:Site,q:Request,at:At):Promise<Artifact> {
+      const seal=canonicalJson({site,q,at}), scope=await approvedScope(site), scopeSeal=canonicalJson(scope);
+      const first=await early.exclusion(site,q,[]);
+      const list=listSettlementStores(site,scope);
+      const second=await early.exclusion(site,q,list.stores);
+      if (!same(first,second)) return hold();
+      if (canonicalJson({site,q,at})!==seal || canonicalJson(scope)!==scopeSeal || !same(list,listSettlementStores(site,scope))) return hold();
+      return publishSettlementList(site,at,list);
+    },
+    async settleScoped(site:Site,q:Request,input:Extract<TrialPreparationInput,{verb:'db:settle'}>,at:At):Promise<Artifact> {
+      const seal=canonicalJson({site,q,input,at});
+      let paths:string[],scope:DiscoveryScope|undefined,scopeSeal:string|undefined;
+      if (input.scope==='global') {
+        scope=await approvedScope(site);scopeSeal=canonicalJson(scope);paths=globalSettlementStores(site,scope);
+      } else {
+        if (input.input.from.run!==q.run || input.input.from.slot!=='act') return hold();
+        const list=await early.readList(site,q,input.input);
+        paths=[...list.stores];
+      }
+      const former=await early.exclusion(site,q,paths);
+      if (canonicalJson({site,q,input,at})!==seal || scope && canonicalJson(scope)!==scopeSeal) return hold();
+      const plan=planSettlement(paths,settlement.deps);
+      if (plan.entries.some(entry=>entry.kind==='hold')) return hold();
+      const bound={version:1,digest:plan.digest,settled:paths.map(path=>({path,mainSha256:'0'.repeat(64)})),held:[],clean:[],
+        ...(input.scope==='global'?{formerWriters:former}:{})};
+      if (Buffer.byteLength(canonicalJson(bound))>1048576) return hold();
+      const result=settleStores(plan.entries,settlement.deps,plan.otherHuman);
+      if (result.digest!==plan.digest || result.stopped || result.held.length || result.settled.length+result.clean.length!==paths.length) return hold();
+      const after=await early.exclusion(site,q,paths);
+      if (!same(former,after) || canonicalJson({site,q,input,at})!==seal || scope && canonicalJson(scope)!==scopeSeal) return hold();
+      if (input.scope==='global') return publishSettlement(site,at,{...result,formerWriters:former} as SettleArtifact & {formerWriters:FormerWriters});
+      return (settlement.publish ?? publishSettlement)(site,at,result);
+    },
+  } : {};
+  return {...ports,...scoped,settle:bindColdSettler(ports.cold,settlement),
+    async backup(site,inventory,generation,p,at) {
+      const seal=canonicalJson({site,inventory,generation,at});
+      verifyRetiredInventoryFiles(inventory.retired);
+      const result=await ports.backup(site,inventory,generation,p,at);
+      if (canonicalJson({site,inventory,generation,at})!==seal) return hold();
+      verifyRetiredInventoryFiles(inventory.retired);
+      return result;
+    },
+    ...(early?{async preCheck(site:Site,q:Request){await early.exclusion(site,q,[]);}}:{}),
+    async checkAfterSync(site,q,at) {
+      const spec=actionSpec(site,q);
+      if (spec.retirement!==1) return;
+      if (!early) return hold();
+      const seal=canonicalJson({site,q,at}), scope=await approvedScope(site), inventory=await early.readFirstInventory(site,q);
+      const paths=[...new Set([...globalSettlementStores(site,scope),...inventory.stores,
+        ...(inventory.retired?.entries.filter(entry=>entry.kind!=='absent-registration').map(entry=>entry.path) ?? [])])].sort();
+      await early.exclusion(site,q,paths);
+      checkPostSyncSettlement(paths,settlement.deps);
+      const proof=await ports.cold(site,at);requireMigrationQuiet(proof.census);requireMigrationRestarters(proof.restarters);
+      await early.exclusion(site,q,paths);
+      if (canonicalJson({site,q,at})!==seal) return hold();
+    },
+    async discover(site,q) {
+      const original = canonicalJson({site,q:q ?? null}), scope = await approvedScope(site);
+      if (canonicalJson({site,q:q ?? null}) !== original) return hold();
+      let proof:RetirementInventoryProof|undefined,preSettlement:FormerWriters|undefined;
+      if (q) {
+        const spec=actionSpec(site,q);
+        if (spec.retirement===1) {
+          if (!retirementProof || !early) return hold();
+          proof=await retirementProof(site,q);preSettlement=await early.readPreSettlementWriters(site,q);
+          if (proof.state.specSha256!==q.specSha256 || proof.state.spec.run!==q.run) return hold();
+        }
+      }
+      if (canonicalJson({site,q:q ?? null}) !== original) return hold();
+      return discoverEnrolledSources(site,scope,proof,preSettlement);
     },
     inventoryEvidence,
     collect:bindColdCollector(ports.cold),
@@ -163,6 +309,8 @@ export type CompletedPlan = {summary:InhibitionJournal;parts:readonly Pin[];scop
 export type PrepareBindings = {
   retire?(machine:MachineId):Promise<void>;
   cold(machine:MachineId):Promise<{census:CensusResult;restarters:RestarterCheck}>;
+  /** Append an authenticated cold proof without opening a catalog or requiring inventory. */
+  preCold?(machine:MachineId):Promise<{census:CensusResult;restarters:RestarterCheck}>;
   input(target:MachineId,verb:PrepareVerb,ordinal:number,refs:readonly Pin[],scope?:PlanScope):Promise<InhibitionJournal>;
   transfer(source:Pin,target:MachineId):Promise<Pin>;
   pinBackups(generation:"A"|"B",candidates:readonly Pin[]):Promise<Pin>;
@@ -245,10 +393,12 @@ async function approvedScope(d:Driver,p:PrepareBindings,sites:readonly MachineId
   }
   return structuredClone(projection);
 }
-async function coldAll(d:Driver,p:PrepareBindings,sites:readonly MachineId[]):Promise<void> {
+async function coldAll(d:Driver,p:PrepareBindings,sites:readonly MachineId[],early=false):Promise<void> {
+  const cold=early?p.preCold:p.cold;
+  if (!cold) return hold();
   for (const machine of sites) {
     await d.check();
-    const proof = await p.cold(machine);
+    const proof = await cold(machine);
     requireMigrationQuiet(proof.census);
     requireMigrationRestarters(proof.restarters);
   }
@@ -331,7 +481,15 @@ export function parsePreparationInputs(value:unknown):PreparationInput {
       if (keys(value,["version","verb","inventory","previous","delivery"]) && reference(value.inventory) && reference(value.previous) && reference(value.delivery))
         return {version:1,verb:"db:backup-b",inventory:value.inventory,previous:value.previous,delivery:value.delivery};
       break;
-    case "db:settle": case "db:backup-a": case "db:streams":
+    case 'db:list':
+      if (keys(value,['version','verb'])) return {version:1,verb:'db:list'};
+      break;
+    case 'db:settle':
+      if (keys(value,['version','verb','scope']) && value.scope==='global') return {version:1,verb:'db:settle',scope:'global'};
+      if (keys(value,['version','verb','scope','input']) && value.scope==='stores' && reference(value.input)) return {version:1,verb:'db:settle',scope:'stores',input:value.input};
+      if (keys(value,['version','verb','inventory']) && reference(value.inventory)) return {version:1,verb:'db:settle',inventory:value.inventory};
+      break;
+    case "db:backup-a": case "db:streams":
       if (keys(value,["version","verb","inventory"]) && reference(value.inventory)) return {version:1,verb:value.verb,inventory:value.inventory};
       break;
     case "db:sync":
@@ -360,6 +518,8 @@ function providerInput(p:PrepPorts,site:Site,q:Request,verb:TrialVerb,role:"act"
   if (site.machine !== q.target || q.role !== role || String(q.verb) !== verb || !digest(q.action)) return hold();
   const input = p.readInputs(site,q,parsePreparationInputs);
   if (input.verb !== verb) return hold();
+  if (input.verb==='db:list' && q.ordinal!==14 || input.verb==='db:settle' && 'scope' in input &&
+      q.ordinal!==(input.scope==='global'?9:15)) return hold();
   for (const value of Object.values(input)) if (reference(value) && value.from.run !== q.run) hold();
   return input;
 }
@@ -372,18 +532,30 @@ async function workerScope(p:PrepPorts,site:Site,q:Request):Promise<PlanScope> {
   return scope;
 }
 export function preparationProviders(p:PrepPorts):ReadonlyMap<TrialVerb,Provider> {
-  const verbs:readonly TrialVerb[] = [...(p.settle ? ['db:settle' as const] : []),"db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"];
+  const verbs:readonly TrialVerb[] = [...(p.settle || p.settleScoped ? ['db:settle' as const] : []),...(p.listStores ? ['db:list' as const] : []),"db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"];
   const backupPorts:BackupPorts = {...p.backupPorts,cold:p.cold};
   return new Map(verbs.map(verb=>[verb,{
     async act(site:Site,q:Request):Promise<Artifact> {
       const input = providerInput(p,site,q,verb,"act"), at = actionAt(q);
-      await workerCold(p,site,at);
+      const early=input.verb==='db:list' || input.verb==='db:settle' && 'scope' in input;
+      if (early) {if (!p.preCheck) return hold();await p.preCheck(site,q);} else await workerCold(p,site,at);
       let result:Artifact;
       switch (input.verb) {
-        case "db:inventory": result = await p.inventoryEvidence(site,await p.discover(site),at); break;
+        case "db:inventory":
+          if (input.pass==='after' && p.checkAfterSync) await p.checkAfterSync(site,q,at);
+          result = await p.inventoryEvidence(site,await p.discover(site,q),at); break;
+        case 'db:list':
+          if (!p.listStores) return hold();
+          result=await p.listStores(site,q,at);break;
         case "db:settle":
-          if (!p.settle) return hold();
-          result=await p.settle(site,await p.readInventory(site,input.inventory),at); break;
+          if ('scope' in input) {
+            if (!p.settleScoped) return hold();
+            result=await p.settleScoped(site,q,input,at);
+          } else {
+            if (!p.settle) return hold();
+            result=await p.settle(site,await p.readInventory(site,input.inventory),at);
+          }
+          break;
         case "db:backup-a": case "db:backup-b": {
           const inventory = await p.readInventory(site,input.inventory);
           result = await p.backup(site,inventory,input.verb === "db:backup-a" ? "A" : "B",backupPorts,at);
@@ -426,7 +598,8 @@ export function preparationProviders(p:PrepPorts):ReadonlyMap<TrialVerb,Provider
     async observe(site:Site,q:Request,nonce:string):Promise<Observation> {
       const input = providerInput(p,site,q,verb,"observe"), at = actionAt(q);
       if (nonce !== q.nonce) return hold();
-      await workerCold(p,site,at);
+      const early=input.verb==='db:list' || input.verb==='db:settle' && 'scope' in input;
+      if (early) {if (!p.preCheck) return hold();await p.preCheck(site,q);} else await workerCold(p,site,at);
       if (input.verb === "db:backup-a" || input.verb === "db:backup-b") {
         const inventory = await p.readInventory(site,input.inventory), result = await p.backupResult(site,q);
         checkPin({machine:site.machine,ref:result},site.machine,q.run);
@@ -434,7 +607,7 @@ export function preparationProviders(p:PrepPorts):ReadonlyMap<TrialVerb,Provider
         const untouched = [...new Set([...inventory.state,...inventory.sources.transcriptRoots])];
         await p.verify(site,result,untouched,backupPorts,at);
       }
-      await workerCold(p,site,at);
+      if (early) {if (!p.preCheck) return hold();await p.preCheck(site,q);} else await workerCold(p,site,at);
       const observed = await p.observe(site,q,nonce,input);
       if (!observed || observed.action !== q.action || observed.target !== q.target || observed.job !== nonce ||
           !uint(observed.at) || observed.at < q.intentAt || !digest(observed.digest) || !obj(observed.facts)) return hold();
@@ -467,16 +640,25 @@ async function runPreparation(original:Driver,p:PrepareBindings):Promise<Inhibit
     if (!same(scopeProjection(prior.scope),approved)) hold();
     const result = await readPlan(d,p,prior,sites); bound.check(); return result;
   }
-  await coldAll(d,p,sites);
+  const retiring=d.run.spec.version===3 && d.run.spec.retirement===1;
+  if (retiring && (!p.retire || !p.preCold)) return hold();
+  await coldAll(d,p,sites,retiring);
   const first:Record<MachineId,Pin> = {}, second:Record<MachineId,Pin> = {};
   const a:Record<MachineId,Pin> = {}, b:Record<MachineId,Pin> = {};
-  for (const machine of sites) first[machine] = await effect(d,p,machine,"db:inventory",0,[]);
-  if (d.run.spec.version===3 && d.run.spec.retirement===1) {
+  if (retiring) {
     if (!p.retire) return hold();
-    await coldAll(d,p,sites);
+    const listed:Record<MachineId,Pin>={};
+    for (const machine of sites) await effect(d,p,machine,'db:settle',0,[]);
+    // The join supplies db:list in PrepareVerb and the matching wire shape.
+    for (const machine of sites) listed[machine]=await effect(d,p,machine,'db:list' as PrepareVerb,0,[]);
+    for (const machine of sites) await effect(d,p,machine,'db:settle',1,[listed[machine]]);
+    await coldAll(d,p,sites,true);
     for (const machine of sites) {await d.check(); await p.retire(machine); bound.check();}
+    for (const machine of sites) first[machine]=await effect(d,p,machine,'db:inventory',0,[]);
+  } else {
+    for (const machine of sites) first[machine] = await effect(d,p,machine,'db:inventory',0,[]);
+    for (const machine of sites) await effect(d,p,machine,'db:settle',0,[first[machine]]);
   }
-  for (const machine of sites) await effect(d,p,machine,"db:settle",0,[first[machine]]);
   for (const machine of sites) a[machine] = await effect(d,p,machine,"db:backup-a",0,[first[machine]]);
   const aProof = await pinSet(d,p,sites,"A",a);
   await coldAll(d,p,sites);

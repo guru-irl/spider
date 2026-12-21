@@ -9,9 +9,12 @@ import { assertEvidenceBudget, databaseBytes, parseSourceList, type SourceList }
 import { readLocalIdentity } from "./runtime";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { parsePlacement } from "./relocate/journal";
-import { artifactPath, canonicalJson, type Artifact, type Site, type Stage } from "./deploy-wire";
+import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage, type Request } from "./deploy-wire";
+import { verifyRetirementEvidence, type RetirementAuthority } from './deploy-retirement';
+import { verifyRetirementInputs } from './deploy-retirement-inputs';
+import type { MigrationState } from './fleet-migration';
 import type { Digest } from "./fleet-record";
-import { formerWriters, requireWriterCoverage } from "./deploy-ledger-writers";
+import { formerWriters, requireWriterCoverage, type FormerWriters } from "./deploy-ledger-writers";
 
 // The caller binds this to the approved, independently obtained site scope.
 export type DiscoveryScope = {
@@ -20,7 +23,14 @@ export type DiscoveryScope = {
   transcriptRoots: readonly string[];
   state: readonly string[];
 };
-export type Inventory = {sources:SourceList;stores:readonly string[];state:readonly string[];replyBytes:number;digest:Digest};
+export type RetiredInventoryEntry = {kind:'absent-registration';path:string} |
+  {kind:'stub-store'|'legacy-store';path:string;dev:string;ino:string;sha256:string};
+export type RetiredInventory = {run:string;action:string;auditSha256:string;counts:{absent:number;stub:number;legacy:number;staleBinding:number;orphanBinding:number};entries:RetiredInventoryEntry[]};
+/** State must be produced by authenticated migration replay, not reconstructed from request data. */
+export type RetirementInventoryProof = {state:MigrationState;request:Request;document:Stage['manifest'];authority:RetirementAuthority;
+  claim:Buffer;resultBytes:Buffer;parts:readonly {artifact:Artifact;bytes:Buffer}[];facts:Readonly<Record<string,unknown>>};
+export type Inventory = {sources:SourceList;stores:readonly string[];state:readonly string[];replyBytes:number;retired?:RetiredInventory;digest:Digest};
+export type SettlementStoreList = {version:1;machine:string;root:string;stores:string[];absent:string[]};
 type Scope = "worktree" | "repo";
 type Entry = {scope:Scope;owners:Set<string>};
 type Row = Record<string,unknown>;
@@ -133,20 +143,197 @@ function rejectUnknownSqlite(files:readonly string[]):void {
   if (result.error || result.status !== 0 || result.signal) fail();
 }
 function digestInventory(input:Omit<Inventory,"digest">):Digest {return hash(canonicalJson(input));}
+const object=(value:unknown):value is Record<string,unknown>=>!!value && typeof value==='object' && !Array.isArray(value);
+const decimal=(value:unknown):string=>{
+  if (typeof value==='number' && Number.isSafeInteger(value) && value>=0) return String(value);
+  if (typeof value==='string' && /^(0|[1-9][0-9]*)$/.test(value)) return value;
+  return fail();
+};
+/** The supplied replay state must itself come from the authenticated journal reader. */
+export function retiredInventoryFromProof(site:Site,proof:RetirementInventoryProof):RetiredInventory|undefined {
+  try {
+    const {state,request:q,document,authority,claim,resultBytes,parts,facts}=proof;
+    const seal=canonicalJson({site,state,q,document,facts});
+    if (!state || state.spec.version!==3 || state.spec.retirement!==1 || state.spec.run!==q.run ||
+        state.specSha256!==q.specSha256 || hash(canonicalJson(state.spec))!==state.specSha256 ||
+        state.spec.workers[site.machine]!==q.workerSha256 || site.machine!==q.target || !state.spec.machines.includes(site.machine) ||
+        q.role!=='act' || q.step!=='prepare' || q.verb!=='catalog:retire' || q.ordinal!==13 || !q.inputsSha256 ||
+        document.from.run!==q.run || document.from.slot!=='inputs' || document.artifact.sha256!==q.inputsSha256) fail();
+    const matches=state.children.filter(c=>c.action===q.action && c.target===site.machine && c.verb==='catalog:retire');
+    if (matches.length!==1) fail();
+    const child=matches[0], done=child.result;
+    if (!done || done.outcome!=='success' || child.parent!==q.parent || child.step!=='prepare' || child.ordinal!==q.ordinal ||
+        child.revision!==q.revision || child.intentAt!==q.intentAt || child.nonce!==q.nonce || child.worker!==q.workerSha256 ||
+        child.inputsSha256!==q.inputsSha256 || !child.document || child.document.machine!==site.machine ||
+        canonicalJson(child.document.ref)!==canonicalJson(document) || done.pin.machine!==site.machine ||
+        done.pin.ref.from.run!==q.run || done.pin.ref.from.action!==q.action || done.pin.ref.from.slot!=='act' ||
+        done.pin.ref.artifact.name!=='retirement.json' || done.pin.ref.artifact.bytes!==resultBytes.length || done.pin.ref.artifact.sha256!==hash(resultBytes) ||
+        done.observation.from.run!==q.run || done.observation.from.action!==q.action || !/^observe-[a-f0-9]{32}$/.test(done.observation.from.slot) ||
+        done.observation.artifact.name!=='observation.json' || done.observation.artifact.bytes>1048576) fail();
+    const observedBytes=authority.read(state.spec,site.machine,done.observation);
+    if (!Buffer.isBuffer(observedBytes) || observedBytes.length!==done.observation.artifact.bytes || hash(observedBytes)!==done.observation.artifact.sha256) fail();
+    const observed:unknown=strictFleetJson(observedBytes);
+    if (!object(observed) || Object.keys(observed).sort().join(',')!=='boot,facts,request' || typeof observed.boot!=='string' || !observed.boot ||
+        !object(observed.request) || observed.request.role!=='observe' || typeof observed.request.nonce!=='string' ||
+        observed.request.nonce===q.nonce || done.observation.from.slot!==`observe-${observed.request.nonce.replaceAll('-','')}` ||
+        canonicalJson(observed.request)!==canonicalJson({...q,role:'observe',nonce:observed.request.nonce}) ||
+        !observedBytes.equals(Buffer.from(canonicalJson(observed)))) fail();
+    const {specSha256,...observedFacts}=facts;
+    if (specSha256!==q.specSha256 || canonicalJson(observed.facts)!==canonicalJson(observedFacts)) fail();
+    const input=verifyRetirementInputs(state.spec,site.machine,document,authority);
+    const expectBytes=input.mode==='retire' ? authority.read(state.spec,site.machine,input.expect) : null;
+    const result=verifyRetirementEvidence(q,input,expectBytes,claim,resultBytes,parts,facts);
+    if (canonicalJson({site,state,q,document,facts})!==seal) fail();
+    if (result.mode==='skip') return undefined;
+    if (!expectBytes) fail();
+    const audit:unknown=strictFleetJson(Buffer.concat(parts.map(part=>part.bytes))), expected:unknown=strictFleetJson(expectBytes);
+    if (!object(audit) || !object(audit.plan) || !Array.isArray(audit.plan.observations) || !Array.isArray(expected)) fail();
+    const entries:RetiredInventoryEntry[]=[];
+    for (const raw of expected) {
+      if (!object(raw) || !['absent-registration','stub-store','legacy-store','stale-binding','orphan-binding'].includes(String(raw.kind))) fail();
+      if (raw.kind==='stale-binding' || raw.kind==='orphan-binding') continue;
+      const file=path(raw.dbPath);
+      if (raw.kind==='absent-registration') {entries.push({kind:'absent-registration',path:file});continue;}
+      const found=audit.plan.observations.filter(item=>object(item) && object(item.entry) && canonicalJson(item.entry)===canonicalJson(raw));
+      if (found.length!==1 || !object(found[0])) fail();
+      const detail=raw.kind==='stub-store' ? object(found[0].stub) ? found[0].stub.file : undefined : found[0].legacy;
+      if (!object(detail) || typeof detail.sha256!=='string' || !/^[a-f0-9]{64}$/.test(detail.sha256) ||
+          raw.kind==='legacy-store' && raw.fileSha256!==detail.sha256) fail();
+      entries.push({kind:raw.kind as 'stub-store'|'legacy-store',path:file,dev:decimal(detail.dev),ino:decimal(detail.ino),sha256:detail.sha256});
+    }
+    entries.sort((a,b)=>order(a.path,b.path));
+    if (new Set(entries.map(entry=>entry.path)).size!==entries.length) fail();
+    return {run:q.run,action:q.action,auditSha256:result.audit.sha256,counts:result.counts,entries};
+  } catch {return fail();}
+}
 
-export async function discoverEnrolledSources(site:Site, scope:DiscoveryScope):Promise<Inventory> {
+export function verifyRetiredInventoryFiles(retired:RetiredInventory|undefined,covered:(file:string)=>boolean=()=>true):void {
+  try {
+    for (const entry of retired?.entries ?? []) {
+      if (!absolute(entry.path) || !covered(entry.path)) fail();
+      const before=lstatSync(entry.path,{bigint:true,throwIfNoEntry:false});
+      if (entry.kind==='absent-registration') {if (before) fail();continue;}
+      if (!before || !before.isFile() || before.nlink!==1n || String(before.dev)!==entry.dev || String(before.ino)!==entry.ino ||
+          process.getuid && before.uid!==BigInt(process.getuid()) || realpathSync(entry.path)!==entry.path) fail();
+      const bytes=databaseBytes(entry.path,CATALOG_BYTES),after=lstatSync(entry.path,{bigint:true});
+      if (hash(bytes)!==entry.sha256 || before.dev!==after.dev || before.ino!==after.ino || before.mode!==after.mode ||
+          before.uid!==after.uid || before.nlink!==after.nlink || before.size!==after.size || before.mtimeNs!==after.mtimeNs || before.ctimeNs!==after.ctimeNs) fail();
+    }
+  } catch {return fail();}
+}
+
+function settlementRoots(site:Site,scope:DiscoveryScope):string[] {
+  if (!scope || !Array.isArray(scope.roots) || !scope.roots.length || scope.roots.length>LIMIT) return fail();
+  const roots=[...new Set(scope.roots.map(path))].sort(order);
+  for (const root of roots) directory(root);
+  if (!roots.some(root=>inside(root,path(site.root))) || !roots.some(root=>inside(root,path(site.agentDir)))) return fail();
+  directory(site.root);directory(site.agentDir);
+  const identity=readLocalIdentity(site.root);
+  if (identity.machineId!==site.machine || identity.role!==site.role || identity.discoveryRoots.some(root=>!roots.some(approved=>inside(approved,path(root))))) return fail();
+  return roots.filter(root=>!roots.some(other=>other!==root && inside(other,root)));
+}
+
+/** Fixed global databases are settled before reading the catalog. */
+export function globalSettlementStores(site:Site,scope:DiscoveryScope):string[] {
+  try {
+    const roots=settlementRoots(site,scope), covered=(p:string)=>roots.some(root=>inside(root,p));
+    const required=[join(site.root,'spider.db'),join(site.root,'roam','journal.db')];
+    const optional=[join(site.root,'usage.db'),join(site.root,'roam','intercom','queue.db'),
+      ...readdirSync(site.root).filter(name=>/\.(?:db|sqlite|sqlite3)$/i.test(name)).map(name=>join(site.root,name))];
+    const paths=[...new Set([...required,...optional.filter(file=>!!lstatSync(file,{throwIfNoEntry:false}))])].sort(order);
+    for (const file of paths) {if (!covered(file)) fail();regular(file);}
+    return paths;
+  } catch {return fail();}
+}
+
+/** Read the settled catalog immutably, then lstat candidates; absent registrations are evidence, not an error. */
+export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementStoreList {
+  try {
+    const roots=settlementRoots(site,scope), globals=new Set(globalSettlementStores(site,scope));
+    if (!Array.isArray(scope.formerWriters) || scope.formerWriters.length>LIMIT) fail();
+    const covered=(p:string)=>roots.some(root=>inside(root,p));
+    const candidates=new Set<string>();
+    const add=(value:unknown)=>{const file=path(value);if (!covered(file)) fail();if (!globals.has(file)) candidates.add(file);};
+    for (const writer of scope.formerWriters) {if (!writer || !['worktree','repo'].includes(writer.scope)) fail();add(writer.path);}
+    const catalog=join(site.root,'spider.db');
+    withSnapshot(catalog,false,db=>{
+      const projects=rows(db,'projects','project_key,real_path,git_common_dir,repo_key,db_path',true);
+      const links=rows(db,'roam_store_links','store_key,file,storage');
+      const folders=rows(db,'roam_folder_associations','path,worktree_key,repo_key');
+      const workspaces=rows(db,'roam_workspace_maps','repo_key,workspace_id,path');
+      const repos=rows(db,'roam_repo_maps','repo_key,path');
+      const byKey=new Map<string,Row>();
+      for (const link of links) {if (typeof link.store_key!=='string' || byKey.has(link.store_key)) fail();storeScope(link.store_key);byKey.set(link.store_key,link);add(link.file);}
+      for (const row of projects) {
+        const project=path(row.project_key), real=path(row.real_path), dbPath=path(row.db_path);
+        if (!inside(project,real) || !covered(project)) fail();add(dbPath);
+        const matches=folders.filter(folder=>folder.path===project && folder.repo_key===`repo:${row.repo_key}`);
+        const work=matches.length===1 ? byKey.get(String(matches[0].worktree_key)):undefined;
+        const repo=matches.length===1 ? byKey.get(String(matches[0].repo_key)):undefined;
+        if (work && repo && work.file===dbPath && work.storage==='private' && repo.storage==='private') continue;
+        if (dbPath===join(project,'.spider','project.db')) {
+          if (row.git_common_dir!=null) add(join(path(row.git_common_dir),'spider','repo.db'));
+          else if (real===project) add(join(project,'.spider','repo.db')); else fail();
+        }
+      }
+      for (const folder of folders) {
+        const work=byKey.get(String(folder.worktree_key)),repo=byKey.get(String(folder.repo_key));
+        if (!work || !repo || storeScope(folder.worktree_key)!=='worktree' || storeScope(folder.repo_key)!=='repo' || work.storage!==repo.storage) fail();
+        add(work.file);add(repo.file);
+      }
+      for (const row of workspaces) {
+        if (typeof row.repo_key!=='string' || typeof row.workspace_id!=='string') fail();
+        if (!byKey.has(`worktree:${row.repo_key}:${row.workspace_id}`)) add(join(path(row.path),'.spider','project.db'));
+      }
+      for (const row of repos) {
+        if (typeof row.repo_key!=='string') fail();
+        if (byKey.has(`repo:${row.repo_key}`)) continue;
+        const project=path(row.path),registration=projects.find(p=>(p.project_key===project || p.real_path===project) && p.git_common_dir!=null);
+        if (!registration) fail();add(join(path(registration.git_common_dir),'spider','repo.db'));
+      }
+      for (const route of rows(db,'run_routes','db_path')) add(route.db_path);
+      for (const cursor of rows(db,'roam_cursors','peer_machine,peer_stream')) {
+        if (cursor.peer_machine!=='' || typeof cursor.peer_stream!=='string') continue;
+        const stream=cursor.peer_stream;
+        if (stream.startsWith('spider-local:mapping-intent:')) fail();
+        if (stream.startsWith('spider-local:mapping-redirect:')) {
+          const data:unknown=JSON.parse(stream.slice('spider-local:mapping-redirect:'.length));
+          if (!Array.isArray(data) || data.length!==2) fail();storeScope(data[0]);add(data[1]);
+        }
+      }
+    });
+    const walked=scan(roots);
+    for (const file of walked) {
+      if (/\.(?:db|sqlite|sqlite3)$/i.test(file)) add(file);
+      const sidecar=/^(.*?)(?:-wal|-shm|-journal|-mj.*)$/.exec(file);
+      if (sidecar && walked.has(sidecar[1])) add(sidecar[1]);
+    }
+    const stores:string[]=[],absent:string[]=[];
+    for (const file of [...candidates].sort(order)) {
+      const st=lstatSync(file,{throwIfNoEntry:false});
+      if (!st) {absent.push(file);continue;}
+      if (!st.isFile() || st.isSymbolicLink() || st.nlink!==1 || process.getuid && st.uid!==process.getuid() || realpathSync(file)!==file) fail();
+      stores.push(file);
+    }
+    return {version:1,machine:site.machine,root:site.root,stores,absent};
+  } catch {return fail();}
+}
+
+export async function discoverEnrolledSources(site:Site, scope:DiscoveryScope, proof?:RetirementInventoryProof, preSettlement?:FormerWriters):Promise<Inventory> {
   if (!scope) return fail();
-  const target = structuredClone(site), approved = structuredClone(scope);
-  const unchanged = () => canonicalJson(site) === canonicalJson(target) && canonicalJson(scope) === canonicalJson(approved);
-  const former = await formerWriters(target,approved.roots);
+  const target = structuredClone(site), approved = structuredClone(scope), retired=proof && retiredInventoryFromProof(target,proof);
+  const unchanged = () => canonicalJson(site) === canonicalJson(target) && canonicalJson(scope) === canonicalJson(approved) &&
+    (!proof || canonicalJson(retired ?? null)===canonicalJson(retiredInventoryFromProof(target,proof) ?? null));
+  const former = await formerWriters(target,approved.roots,retired?.entries.map(entry=>entry.path));
   if (!unchanged() || former.machine !== target.machine) return fail();
-  const inventory = await discoverSources(target,{...approved,state:[...new Set([...approved.state,...former.state])]});
+  const inventory = await discoverSources(target,{...approved,state:[...new Set([...approved.state,...former.state])]},proof);
   if (!unchanged()) return fail();
   requireWriterCoverage(target,inventory,former);
+  if (preSettlement) requireWriterCoverage(target,inventory,preSettlement);
   return inventory;
 }
 
-export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<Inventory> {
+export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:RetirementInventoryProof):Promise<Inventory> {
   try {
     if (!scope || !Array.isArray(scope.roots) || !scope.roots.length || !Array.isArray(scope.formerWriters) ||
         !Array.isArray(scope.transcriptRoots) || !Array.isArray(scope.state) ||
@@ -155,6 +342,9 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<
     for (const root of roots) directory(root);
     const top = roots.filter(root => !roots.some(other => other !== root && inside(other,root)));
     const covered = (p:string) => top.some(root => inside(root,p));
+    const retired=proof && retiredInventoryFromProof(site,proof), retiredPaths=new Set(retired?.entries.map(entry=>entry.path) ?? []);
+    const checkRetired=()=>verifyRetiredInventoryFiles(retired,covered);
+    checkRetired();
     const temporary = path(tmpdir());
     const scratchSafe = realpathSync(temporary) === temporary && !top.some(root => inside(root,temporary));
     if (!covered(path(site.root)) || !covered(path(site.agentDir))) fail();
@@ -185,7 +375,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<
     }
     for (const former of scope.formerWriters) {
       if (!former || former.scope !== "worktree" && former.scope !== "repo") fail();
-      add(former.path,former.scope,former.project);
+      if (!retiredPaths.has(former.path)) add(former.path,former.scope,former.project);
     }
     let catalogDigest = "", journalDigest = "";
     const eventDigests = new Map<string,string>();
@@ -276,7 +466,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<
     }
     const privateDir = join(site.root,"roam","stores");
     for (const file of walked) {
-      if (dirname(file) === privateDir && file.endsWith(".db")) {
+      if (dirname(file) === privateDir && file.endsWith(".db") && !retiredPaths.has(file)) {
         const key = withSnapshot(file,scratchSafe,db => {
           const meta = rows(db,"roam_meta","store_key",true);
           if (meta.length !== 1) fail();
@@ -308,11 +498,14 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<
       });
     }
     if (!walked.has(global)) fail();
+    for (const entry of retired?.entries ?? []) if (entry.kind!=='absent-registration') {
+      if (!walked.has(entry.path) || files.has(entry.path)) fail();state.add(entry.path);
+    }
     regular(global);
     for (const file of walked) {
       const base = basename(file);
       if (/\.(?:db|sqlite|sqlite3)$/i.test(base) && file !== global && file !== join(roam,"journal.db") &&
-          !auxiliary.includes(file) && !files.has(file)) fail();
+          !auxiliary.includes(file) && !files.has(file) && !retiredPaths.has(file)) fail();
       if (["locks","v0-locks","move-folder-locks"].some(name => inside(join(roam,name),file))) state.add(file);
       if (base.endsWith(".jsonl") && ![...transcriptRoots].some(root => inside(root,file))) fail();
       for (let parent = dirname(file); covered(parent); parent = dirname(parent)) {
@@ -325,7 +518,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<
       }
     }
     rejectUnknownSqlite([...walked].filter(file => file !== global && file !== join(roam,"journal.db") &&
-      !auxiliary.includes(file) && !files.has(file)));
+      !auxiliary.includes(file) && !files.has(file) && !retiredPaths.has(file)));
     for (const r of transcriptRoots) {
       if (!covered(r)) fail();
       directory(r);
@@ -350,7 +543,8 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<
       if (withSnapshot(file,scratchSafe,db => hash(canonicalJson(childEvents(db)))) !== digest) fail();
     }
     const sources = parseSourceList({version:1,machine:site.machine,globalRoot:site.root,projects,repos,additional,transcriptRoots:[...transcriptRoots]});
-    const body = {sources,stores:[global,...files.keys()].sort(order),state:[...state].sort(order),replyBytes:identity.limits.replyBytes};
+    checkRetired();
+    const body = {sources,stores:[global,...files.keys()].sort(order),state:[...state].sort(order),replyBytes:identity.limits.replyBytes,...(retired?{retired}:{})};
     if (canonicalJson(readLocalIdentity(site.root)) !== canonicalJson(identity)) fail();
     return {...body,digest:digestInventory(body)};
   } catch {return fail();}
@@ -359,7 +553,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope):Promise<
 export async function inventoryEvidence(site:Site,input:Inventory,at:Stage["manifest"]["from"]):Promise<Artifact> {
   try {
     assertEvidenceBudget(input,64 * 1024 * 1024);
-    if (!input || Object.keys(input).sort().join(",") !== "digest,replyBytes,sources,state,stores" ||
+    if (!input || !['digest,replyBytes,sources,state,stores','digest,replyBytes,retired,sources,state,stores'].includes(Object.keys(input).sort().join(',')) ||
         input.sources.machine !== site.machine || input.sources.globalRoot !== site.root ||
         canonicalJson(input.sources) !== canonicalJson(parseSourceList(input.sources)) ||
         !Array.isArray(input.stores) || !Array.isArray(input.state) ||
@@ -367,7 +561,27 @@ export async function inventoryEvidence(site:Site,input:Inventory,at:Stage["mani
     const expected = [...new Set([join(site.root,"spider.db"),...input.sources.projects.map(p => p.path),...input.sources.repos.map(p => p.path),...input.sources.additional.map(p => p.path)])].sort(order);
     if (canonicalJson(input.stores) !== canonicalJson(expected) || input.state.some(p => !absolute(p)) ||
         canonicalJson([...new Set(input.state)].sort(order)) !== canonicalJson(input.state)) fail();
-    const body = {sources:input.sources,stores:input.stores,state:input.state,replyBytes:input.replyBytes};
+    if (input.retired) {
+      const retired=input.retired, keys=Object.keys(retired).sort().join(',');
+      if (keys!=='action,auditSha256,counts,entries,run' || retired.run!==at.run || !/^[a-f0-9]{64}$/.test(retired.action) ||
+          !/^[a-f0-9]{64}$/.test(retired.auditSha256) || !Array.isArray(retired.entries) || !object(retired.counts) ||
+          Object.keys(retired.counts).sort().join(',')!=='absent,legacy,orphanBinding,staleBinding,stub' ||
+          Object.values(retired.counts).some(n=>!Number.isSafeInteger(n) || n<0) || retired.counts.orphanBinding!==0) fail();
+      const seen=new Set<string>(),counts={absent:0,stub:0,legacy:0};
+      for (const entry of retired.entries) {
+        if (!entry || !absolute(entry.path) || seen.has(entry.path) || input.stores.includes(entry.path)) fail();seen.add(entry.path);
+        if (entry.kind==='absent-registration') {
+          if (Object.keys(entry).sort().join(',')!=='kind,path') fail();counts.absent++;
+        } else {
+          if (!['stub-store','legacy-store'].includes(entry.kind) || Object.keys(entry).sort().join(',')!=='dev,ino,kind,path,sha256' ||
+              decimal(entry.dev)!==entry.dev || decimal(entry.ino)!==entry.ino || !/^[a-f0-9]{64}$/.test(entry.sha256) || !input.state.includes(entry.path)) fail();
+          counts[entry.kind==='stub-store'?'stub':'legacy']++;
+        }
+      }
+      if (counts.absent!==retired.counts.absent || counts.stub!==retired.counts.stub || counts.legacy!==retired.counts.legacy ||
+          canonicalJson([...seen].sort(order))!==canonicalJson(retired.entries.map(entry=>entry.path))) fail();
+    }
+    const body = {sources:input.sources,stores:input.stores,state:input.state,replyBytes:input.replyBytes,...(input.retired?{retired:input.retired}:{})};
     if (digestInventory(body) !== input.digest) fail();
     const bytes = Buffer.from(canonicalJson(input));
     if (bytes.length > 64 * 1024 * 1024) fail();

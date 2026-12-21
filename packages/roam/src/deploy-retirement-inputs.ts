@@ -12,6 +12,10 @@ export type RetirementAuthority = {
   read(spec:RetirementSpec,target:MachineId,ref:Ref):Buffer;
 };
 export type RetirementInput = {mode:"skip"} | {mode:"retire";expect:Ref;protect:Ref;approved:RetireScope};
+/** Orphans require separate operator action; stale bindings use the holder proof at retirement. */
+export function retirementCountsEligible(counts:RetireScope["counts"]):boolean {
+  return counts.orphanBinding===0;
+}
 const hash=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
 const obj=(v:unknown):v is Record<string,unknown>=>!!v && typeof v==="object" && !Array.isArray(v);
 const shape=(v:unknown,keys:readonly string[]):v is Record<string,unknown>=>obj(v) && Object.keys(v).length===keys.length && keys.every(k=>Object.hasOwn(v,k));
@@ -38,8 +42,7 @@ export function verifyRetirementDocument(spec:RetirementSpec,target:MachineId,va
     insist(canonicalJson(spec)===saved && canonicalJson(value)===valueSeal && canonicalJson(auth.scope(structuredClone(spec)))===canonicalJson(scope));
     return {mode:"skip"};
   }
-  // No complete session-to-transcript index exists; binding candidates must be held before approval.
-  insist(approved.counts.staleBinding===0 && approved.counts.orphanBinding===0);
+  insist(retirementCountsEligible(approved.counts));
   insist(shape(value,["version","verb","mode","expect","protect"]) && value.version===1 && value.verb==="catalog:retire" && value.mode==="retire" &&
     validRef(value.expect,spec.run,"in") && validRef(value.protect,spec.run,"in") &&
     value.expect.artifact.sha256===approved.expectSha256 && value.protect.artifact.sha256===approved.protectSha256);

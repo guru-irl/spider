@@ -5,6 +5,33 @@ import { join, isAbsolute, basename } from "node:path";
 
 export type HolderScan = Map<string, readonly number[]> & { skippedUids?: Record<string, number>; fallbackProcesses?: number; requiresPrivate?: boolean; otherHuman?: boolean };
 
+export function parseLinuxUidMin(text:string):number {
+  const lines=text.split('\n').map(line=>line.replace(/#.*/, '').trim()).filter(line=>/^UID_MIN(?:\s|$)/.test(line));
+  if (!lines.length) return 1000;
+  if (lines.length!==1 || !/^UID_MIN\s+[0-9]+$/.test(lines[0])) throw Error('holder-unavailable');
+  const value=Number(lines[0].split(/\s+/)[1]);
+  if (!Number.isSafeInteger(value) || value<1 || value>0xffffffff) throw Error('holder-unavailable');
+  return value;
+}
+function linuxUidMin(file='/etc/login.defs'):number {
+  try {return parseLinuxUidMin(readFileSync(file,'utf8'));}
+  catch (error) {if ((error as NodeJS.ErrnoException).code==='ENOENT') return 1000;throw Error('holder-unavailable');}
+}
+function decodeLsofName(raw:Buffer):string {
+  const bytes:number[]=[];
+  for (let i=0;i<raw.length;i++) {
+    if (raw[i]!==0x5c) {bytes.push(raw[i]);continue;}
+    if (raw[i+1]===0x5c) {bytes.push(0x5c);i++;continue;}
+    const hex=raw.subarray(i+2,i+4).toString('ascii');
+    if (raw[i+1]!==0x78 || hex.length!==2 || !/^[0-9a-f]{2}$/i.test(hex)) throw Error('holder-output-invalid');
+    bytes.push(Number.parseInt(hex,16));i+=3;
+  }
+  let value:string;
+  try {value=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(bytes));} catch {throw Error('holder-output-invalid');}
+  if (/[\u0000-\u001f\u007f]/.test(value)) throw Error('holder-output-invalid');
+  return value;
+}
+
 export function assertVisibleProcMounts(mounts: string): void {
   const proc = mounts.split("\n").map(line => line.split(" ")).filter(fields => fields[1] === "/proc" && fields[2] === "proc");
   if (!proc.length || proc.some(fields => !fields[3] || fields[3].split(",").some(option => option.startsWith("hidepid=") && option !== "hidepid=0" && option !== "hidepid=off"))) {
@@ -12,7 +39,7 @@ export function assertVisibleProcMounts(mounts: string): void {
   }
 }
 
-export function productionHolders(paths: readonly string[], options: { platform?: NodeJS.Platform; procRoot?: string } = {}): HolderScan {
+export function productionHolders(paths: readonly string[], options: { platform?: NodeJS.Platform; procRoot?: string; loginDefs?:string; allProcesses?:boolean } = {}): HolderScan {
   const files = [...new Set(paths)], wanted = new Set(files);
   const skippedUids: Record<string, number> = {};
   let requiresPrivate = false, otherHuman = false, fallbackProcesses = 0;
@@ -33,16 +60,16 @@ export function productionHolders(paths: readonly string[], options: { platform?
       const other = Number(text);
       if (other !== uid) {
         skippedUids[other] = (skippedUids[other] ?? 0) + 1;
-        if (other >= 500) { otherHuman = true; requiresPrivate = true; }
+        if (other >= 501) { otherHuman = true; requiresPrivate = true; }
       }
     }
     // lsof is scoped to this UID; system accounts and root are trusted.
     for (let i = 0; i < files.length; i += 200) {
       const chunk = files.slice(i, i + 200), requested = new Set(chunk);
-      const output = spawnSync("/usr/sbin/lsof", ["-a", "-u", String(uid), "-F", "pn", "--", ...chunk], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-      if (output.error || output.signal || ![0, 1].includes(output.status ?? -1) || output.stderr || (output.status === 0 && !output.stdout)) throw new Error("holder-scan-failed");
+      const output = spawnSync("/usr/sbin/lsof", ["-a", "-u", String(uid), "-F", "pn", "--", ...chunk], { maxBuffer: 16 * 1024 * 1024 });
+      if (output.error || output.signal || ![0, 1].includes(output.status ?? -1) || output.stderr.length || (output.status === 0 && !output.stdout.length)) throw new Error("holder-scan-failed");
       let pid = 0, pendingName = false, fileSeen = false;
-      for (const line of output.stdout.split("\n")) {
+      for (const line of output.stdout.toString('latin1').split("\n")) {
         if (!line) continue;
         if (line.startsWith("p")) {
           if (pendingName || (pid && !fileSeen)) throw new Error("holder-scan-invalid");
@@ -50,14 +77,16 @@ export function productionHolders(paths: readonly string[], options: { platform?
           if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("holder-scan-invalid");
         } else if (line.startsWith("f") && pid && line.length > 1 && !pendingName) {
           pendingName = true; fileSeen = true;
-        } else if (line.startsWith("n") && pid && pendingName && requested.has(line.slice(1))) {
-          add(line.slice(1), pid); pendingName = false;
+        } else if (line.startsWith("n") && pid && pendingName) {
+          const name=decodeLsofName(Buffer.from(line.slice(1),'latin1'));
+          if (!requested.has(name)) throw new Error('holder-scan-invalid');
+          add(name, pid); pendingName = false;
         } else throw new Error("holder-scan-invalid");
       }
       if (pendingName || (pid && !fileSeen)) throw new Error("holder-scan-invalid");
     }
   } else if ((options.platform ?? process.platform) === "linux") {
-    const proc = options.procRoot ?? "/proc";
+    const proc = options.procRoot ?? "/proc", humanUidMin=linuxUidMin(options.loginDefs);
     const errno = (error: unknown) => (error as NodeJS.ErrnoException | null)?.code ?? "";
     const vanished = (error: unknown) => ["ENOENT", "ESRCH"].includes(errno(error));
     const denied = (error: unknown) => ["EACCES", "EPERM"].includes(errno(error));
@@ -69,6 +98,20 @@ export function productionHolders(paths: readonly string[], options: { platform?
     try { mounts = readFileSync(join(proc, "mounts"), "utf8"); names = readdirSync(proc); }
     catch { throw new Error("holder-scan-failed"); }
     assertVisibleProcMounts(mounts);
+    const identities=new Map<string,string[]>(), births=new Map<string,string>();
+    const birthOf=(value:string)=>{
+      const tail=/^\d+ \([\s\S]*\) ([A-Za-z]) (.*)$/.exec(value.trim());
+      if (!tail) throw Error('holder-scan-failed');
+      if (['Z','X','x'].includes(tail[1])) return null;
+      const fields=[tail[1],...tail[2].split(/\s+/)],birth=fields[19];
+      if (!birth || !/^[0-9]+$/.test(birth)) throw Error('holder-scan-failed');
+      return birth;
+    };
+    if (options.allProcesses) for (const file of files) {
+      try {const info=lstatSync(file,{bigint:true});if (!info.isFile() || info.isSymbolicLink()) throw Error('holder-scan-failed');
+        const key=`${info.dev}:${info.ino}`;identities.set(key,[...(identities.get(key) ?? []),file]);}
+      catch (error) {if (!vanished(error)) throw failed(error);}
+    }
     for (const name of names) {
       if (!/^[1-9][0-9]*$/.test(name)) continue;
       let stat: string, status: string;
@@ -81,6 +124,7 @@ export function productionHolders(paths: readonly string[], options: { platform?
       const state = /^\d+ \([\s\S]*\) ([A-Za-z]) /.exec(stat)?.[1];
       if (!state) throw new Error("holder-scan-failed");
       if (state === "Z" || state === "X" || state === "x") continue;
+      if (options.allProcesses) {const birth=birthOf(stat);if (!birth) continue;births.set(name,birth);}
       try { status = readFileSync(join(proc, name, "status"), "utf8"); }
       catch (error) {
         if (vanished(error)) continue;
@@ -91,11 +135,10 @@ export function productionHolders(paths: readonly string[], options: { platform?
       if (!match || !process.getuid) throw new Error("holder-scan-failed");
       const uids = match.slice(1).map(Number), uid = uids[0];
       if (uids.some(value => !Number.isSafeInteger(value))) throw new Error("holder-scan-failed");
-      if (uid >= 500 && uid !== process.getuid()) otherHuman = true;
+      if (uid >= humanUidMin && uid !== process.getuid()) otherHuman = true;
       if (!uids.includes(process.getuid())) {
         skippedUids[uid] = (skippedUids[uid] ?? 0) + 1;
-        fallbackProcesses++;
-        continue;
+        if (!options.allProcesses) {fallbackProcesses++;continue;}
       }
       const dir = join(proc, name, "fd");
       let descriptors: string[];
@@ -113,8 +156,22 @@ export function productionHolders(paths: readonly string[], options: { platform?
           throw failed(error);
         }
         if (wanted.has(target)) add(target, Number(name));
+        if (options.allProcesses) {
+          try {const info=statSync(join(dir,descriptor),{bigint:true});for (const file of identities.get(`${info.dev}:${info.ino}`) ?? []) add(file,Number(name));}
+          catch (error) {if (vanished(error)) continue;if (denied(error)) {usedFallback=true;continue;}throw failed(error);}
+        }
       }
       if (usedFallback) fallbackProcesses++;
+    }
+    if (options.allProcesses) {
+      let again:string[];
+      try {again=readdirSync(proc);} catch {throw Error('holder-scan-failed');}
+      for (const name of again.filter(value=>/^[1-9][0-9]*$/.test(value))) {
+        try {
+          const birth=birthOf(readFileSync(join(proc,name,'stat'),'utf8'));
+          if (birth && births.get(name)!==birth) fallbackProcesses++;
+        } catch (error) {if (vanished(error)) continue;if (denied(error)) {fallbackProcesses++;continue;}throw error;}
+      }
     }
     try { locks = readFileSync(join(proc, "locks"), "utf8"); }
     catch { throw new Error("holder-scan-failed"); }
@@ -144,8 +201,8 @@ export function productionHolders(paths: readonly string[], options: { platform?
 }
 
 
-export type RetireOpenFile = { pid: number; fd: string; path: string; dev?: string; ino?: string; kind?: "directory" | "unknown" };
-export type RetireProcessScan = { rows: readonly RetireOpenFile[]; processes: readonly RetireProcess[]; observed: readonly number[]; uid: number; platform?:'darwin'|'linux' };
+export type RetireOpenFile = { pid: number; fd: string; path: string; dev?: string; ino?: string; kind?: "directory" | "unknown"; deleted?: boolean };
+export type RetireProcessScan = { rows: readonly RetireOpenFile[]; processes: readonly RetireProcess[]; observed: readonly number[]; uid: number; platform?:'darwin'|'linux';humanUidMin?:number };
 export type RetireProcess = { pid: number; uid: number };
 export function parseRetireProcessTable(output: string): RetireProcess[] {
   const result: RetireProcess[] = [], seen = new Set<number>();
@@ -162,8 +219,9 @@ export function parseRetireProcessTable(output: string): RetireProcess[] {
   return result;
 }
 
-export function parseRetireLsof(output: string): RetireOpenFile[] {
-  if (!output || !/\0\n*$/.test(output)) throw Error("holder-output-invalid");
+export function parseRetireLsof(output: string|Buffer): RetireOpenFile[] {
+  const rawOutput=Buffer.isBuffer(output)?output:Buffer.from(output,'utf8');
+  if (!rawOutput.length || !/\0\n*$/.test(rawOutput.toString('latin1'))) throw Error("holder-output-invalid");
   const result: RetireOpenFile[] = [];
   let pid: number | undefined, fd: string | undefined, type: string | undefined, name: string | undefined, dev: string | undefined, ino: string | undefined, hasCwd = false;
   const finish = () => {
@@ -173,7 +231,7 @@ export function parseRetireLsof(output: string): RetireOpenFile[] {
       if (!type) {
         if (/^[0-9]+[rwu]?$/.test(fd) && name && !dev && !ino) {
           if (isAbsolute(name)) {
-            if (name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
+            if (/[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
             result.push({ pid, fd, path: name, kind: "unknown" });
           }
           fd = type = name = dev = ino = undefined;
@@ -182,10 +240,17 @@ export function parseRetireLsof(output: string): RetireOpenFile[] {
         throw Error("holder-output-invalid");
       }
       if (fd === "cwd" || type === "REG" || type === "DIR") {
-        if (!name || !isAbsolute(name) || name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
+        if (!name || !isAbsolute(name) || /[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
         if (fd === "cwd") {
           if (type !== "DIR" || hasCwd) throw Error("holder-output-invalid");
-          hasCwd = true; result.push({ pid, fd, path: name });
+          hasCwd = true;
+          if (name.endsWith(" (deleted)")) {
+            let named:ReturnType<typeof lstatSync>|undefined;
+            try { named=lstatSync(name); } catch (error) {if ((error as NodeJS.ErrnoException).code!=="ENOENT") throw Error("holder-unavailable");}
+            if (named && (!dev || !ino)) throw Error("holder-unavailable");
+            const deleted=!named || String(named.dev)!==String(BigInt(dev!)) || String(named.ino)!==ino;
+            result.push({ pid, fd, path: name, deleted });
+          } else result.push({ pid, fd, path: name });
         }
         else if (type === "REG") {
           if (!dev || !ino || !/^0x[0-9a-f]+$/i.test(dev) || !/^[0-9]+$/.test(ino)) throw Error("holder-output-invalid");
@@ -195,7 +260,7 @@ export function parseRetireLsof(output: string): RetireOpenFile[] {
     }
     fd = type = name = dev = ino = undefined;
   };
-  for (const raw of output.split("\0")) {
+  for (const raw of rawOutput.toString('latin1').split("\0")) {
     const field = raw.replace(/^\n+/, "");
     if (!field) continue;
     if (field.startsWith("p")) {
@@ -212,7 +277,7 @@ export function parseRetireLsof(output: string): RetireOpenFile[] {
       type = field.slice(1);
     } else if (field.startsWith("n")) {
       if (fd === undefined || name !== undefined) throw Error("holder-output-invalid");
-      name = field.slice(1);
+      name = decodeLsofName(Buffer.from(field.slice(1),'latin1'));
     } else if (field.startsWith("D")) {
       if (fd === undefined || dev !== undefined || field.length === 1) throw Error("holder-output-invalid");
       dev = field.slice(1);
@@ -227,8 +292,57 @@ export function parseRetireLsof(output: string): RetireOpenFile[] {
 }
 
 
+/** Scan all visible processes. Incomplete process or descriptor coverage is never treated as quiet. */
+export function productionAllHolders(paths:readonly string[],options:{platform?:NodeJS.Platform;procRoot?:string;loginDefs?:string}={}):HolderScan {
+  const platform=options.platform ?? process.platform;
+  if (platform==='linux') return productionHolders(paths,{...options,platform,allProcesses:true});
+  if (platform!=='darwin') throw Error('holder-scan-unsupported');
+  const ps=()=>{
+    const result=spawnSync('/bin/ps',['-axo','pid=,uid=,stat=,lstart='],{encoding:'utf8',maxBuffer:16*1024*1024,env:{PATH:'/usr/bin:/bin',LC_ALL:'C',TZ:'UTC'}});
+    if (result.error || result.signal || result.status!==0 || result.stderr) throw Error('holder-scan-failed');
+    const rows:{pid:number;uid:number;birth:string}[]=[],seen=new Set<number>();
+    for (const line of result.stdout.split('\n')) {
+      if (!line.trim()) continue;
+      const match=/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s*$/.exec(line);
+      if (!match) throw Error('holder-scan-failed');
+      const pid=Number(match[1]),uid=Number(match[2]);
+      if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(uid) || seen.has(pid)) throw Error('holder-scan-failed');
+      seen.add(pid);if (pid>0 && !/^Z[A-Za-z+<>]*$/.test(match[3])) rows.push({pid,uid,birth:match[4].replace(/\s+/g,' ')});
+    }
+    if (!rows.length) throw Error('holder-scan-failed');
+    return rows;
+  };
+  const before=ps(), result=spawnSync('/usr/sbin/lsof',['-nP','-F0pftnDi'],{maxBuffer:64*1024*1024,env:{PATH:'/usr/bin:/bin',LC_ALL:'C',HOME:'/dev/null'}});
+  if (result.error || result.signal || result.status!==0 || result.stderr.length || !result.stdout.length) throw Error('holder-scan-failed');
+  const fields=result.stdout.toString('latin1').split('\0').map(field=>field.replace(/^\n+/,''));
+  let fd='',type='';
+  const complete=()=>{if (/^[0-9]+[rwu]?$/.test(fd) && !type) throw Error('holder-scan-failed');};
+  for (const field of fields) {
+    if (field.startsWith('p') || field.startsWith('f')) {complete();fd=field.startsWith('f')?field.slice(1):'';type='';}
+    else if (field.startsWith('t')) type=field.slice(1);
+  }
+  complete();
+  const observed=new Set(fields.filter(field=>/^p[1-9][0-9]*$/.test(field)).map(field=>Number(field.slice(1))));
+  const after=ps(), afterByPid=new Map(after.map(row=>[row.pid,row]));
+  if (before.some(row=>{const current=afterByPid.get(row.pid);return current && (current.birth!==row.birth || current.uid!==row.uid || !observed.has(row.pid));}) ||
+      after.some(row=>!observed.has(row.pid))) throw Error('holder-scan-failed');
+  const files=[...new Set(paths)], wanted=new Set(files), identities=new Map<string,string[]>();
+  for (const file of files) {
+    const info=lstatSync(file,{bigint:true});if (!info.isFile() || info.isSymbolicLink()) throw Error('holder-scan-failed');
+    const key=`${info.dev}:${info.ino}`;identities.set(key,[...(identities.get(key) ?? []),file]);
+  }
+  const found=new Map<string,Set<number>>();
+  for (const row of parseRetireLsof(result.stdout)) {
+    if (row.fd==='cwd' || row.kind==='directory') continue;
+    if (row.kind==='unknown') throw Error('holder-scan-failed');
+    const matches=new Set([...(wanted.has(row.path)?[row.path]:[]),...(row.dev && row.ino ? identities.get(`${row.dev}:${row.ino}`) ?? [] : [])]);
+    for (const file of matches) {const pids=found.get(file) ?? new Set<number>();pids.add(row.pid);found.set(file,pids);}
+  }
+  return Object.assign(new Map([...found].map(([file,pids])=>[file,[...pids].sort((a,b)=>a-b)])),{fallbackProcesses:0});
+}
+
 /** Linux supplemental cwd and candidate-transcript scan; file holders use productionHolders. */
-export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcriptPaths:readonly {sessionId:string;path:string}[]):RetireProcessScan {
+export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcriptPaths:readonly {sessionId:string;path:string}[],loginDefs?:string):RetireProcessScan {
   const uid=process.getuid?.();
   if (uid===undefined) throw Error("holder-unavailable");
   let names:string[];
@@ -236,6 +350,11 @@ export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcr
   catch { throw Error("holder-unavailable"); }
   const processes:RetireProcess[]=[], rows:RetireOpenFile[]=[], observed:number[]=[];
   const vanished=(error:unknown)=>["ENOENT","ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
+  const transcriptInodes=new Set<string>();
+  for (const transcript of transcriptPaths) {
+    try {const info=statSync(transcript.path,{bigint:true});if (!info.isFile()) throw Error("holder-unavailable");transcriptInodes.add(`${info.dev}:${info.ino}`);}
+    catch (error) {if (!vanished(error)) throw Error("holder-unavailable");}
+  }
   const denied=(error:unknown)=>["EACCES","EPERM"].includes((error as NodeJS.ErrnoException).code ?? "");
   for (const name of names) {
     if (!/^[1-9][0-9]*$/.test(name)) continue;
@@ -250,12 +369,22 @@ export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcr
     const uids=match.slice(1).map(Number), real=uids[0];
     if (!uids.every(Number.isSafeInteger) || !Number.isSafeInteger(pid)) throw Error("holder-unavailable");
     processes.push({pid,uid:real});
-    if (!uids.includes(uid)) continue;
     let cwd:string;
     try {cwd=readlinkSync(join(dir,"cwd"));}
     catch (error) {if (vanished(error)) continue;throw Error("holder-unavailable");}
-    if (!isAbsolute(cwd) || cwd.endsWith(" (deleted)")) throw Error("holder-unavailable");
-    rows.push({pid,fd:"cwd",path:cwd});observed.push(pid);
+    if (!isAbsolute(cwd)) throw Error("holder-unavailable");
+    if (cwd.endsWith(" (deleted)")) {
+      let named:ReturnType<typeof lstatSync>|undefined;
+      try {named=lstatSync(cwd);} catch (error) {if (!vanished(error)) throw Error("holder-unavailable");}
+      let deleted=true;
+      if (named) {
+        try {const actual=statSync(join(dir,"cwd"));deleted=actual.dev!==named.dev || actual.ino!==named.ino;}
+        catch {throw Error("holder-unavailable");}
+      }
+      rows.push({pid,fd:"cwd",path:cwd,deleted});
+    } else rows.push({pid,fd:"cwd",path:cwd});
+    observed.push(pid);
+    if (!uids.includes(uid) && !sessionIds.length && !transcriptPaths.length) continue;
     let fds:string[];
     try {fds=readdirSync(join(dir,"fd"));}
     catch (error) {
@@ -273,24 +402,21 @@ export function linuxRetireScan(proc:string,sessionIds:readonly string[],transcr
         throw Error("holder-unavailable");
       }
       const plain=file.replace(/ \(deleted\)$/,"");
-      const candidate=sessionIds.some(id=>basename(plain).endsWith(`_${id}.jsonl`)) || transcriptPaths.some(row=>row.path===plain);
-      if (!candidate) continue;
-      if (file!==plain || !isAbsolute(file)) throw Error("holder-unavailable");
+      const named=sessionIds.some(id=>basename(plain).endsWith(`_${id}.jsonl`)) || transcriptPaths.some(row=>row.path===plain);
+      if (!named && !transcriptInodes.size) continue;
       try {
         const identity=statSync(join(dir,"fd",fd),{bigint:true});
-        if (!identity.isFile()) throw Error("holder-unavailable");
+        if (!named && (!identity.isFile() || !transcriptInodes.has(`${identity.dev}:${identity.ino}`))) continue;
+        if (file!==plain || !isAbsolute(file) || !identity.isFile()) throw Error("holder-unavailable");
         rows.push({pid,fd,path:file,dev:String(identity.dev),ino:String(identity.ino)});
       } catch (error) {if (vanished(error)) continue;throw Error("holder-unavailable");}
     }
   }
-  return {rows,processes,observed,uid,platform:'linux'};
+  return {rows,processes,observed,uid,platform:'linux',humanUidMin:linuxUidMin(loginDefs)};
 }
 
 const executeHolder = promisify(execFile);
 export async function localRetireScan(_candidates?:readonly string[],_dbPaths?:readonly string[],sessionIds:readonly string[]=[],transcriptPaths:readonly {sessionId:string;path:string}[]=[]):Promise<RetireProcessScan> {
-  // An arbitrary custom session filename cannot be ruled out by looking only at
-  // conventional names. An unbound path is a hold, not permission to scan all files.
-  if (sessionIds.some(id=>!transcriptPaths.some(item=>item.sessionId===id))) throw Error("holder-unavailable");
   if (process.platform === "linux") return linuxRetireScan("/proc",sessionIds,transcriptPaths);
   if (process.platform !== "darwin") throw Error("holder-unavailable");
     if (process.getuid === undefined) throw Error("holder-unavailable");
@@ -309,9 +435,10 @@ export async function localRetireScan(_candidates?:readonly string[],_dbPaths?:r
     const expected = parseRetireProcessTable(processList.stdout);
     // Builds without device-cache support omit -D from their help output.
     const cacheArgs = /(?:^|\s)-D(?:\s|,|$)/m.test(help) ? ["-Di"] : [];
-    const { stdout, stderr } = await executeHolder("/usr/sbin/lsof", [...cacheArgs, "-nP", "-u", String(uid), "-F0pftnDi"], options);
-    if (stderr.trim()) throw Error("holder-unavailable");
-    const rows = parseRetireLsof(stdout);
-    const observed = stdout.split("\0").map(field => field.replace(/^\n+/, "")).filter(field => /^p[1-9][0-9]*$/.test(field)).map(field => Number(field.slice(1)));
-    return { rows, processes: expected, observed, uid, platform:'darwin' };
+    const { stdout, stderr } = await executeHolder("/usr/sbin/lsof", [...cacheArgs, "-nP", "-u", String(uid), "-F0pftnDi"], {...options,encoding:'buffer' as const});
+    const cwd = await executeHolder("/usr/sbin/lsof", [...cacheArgs, "-nP", "-a", "-d", "cwd", "-u", String(uid), "-F0pftnDi"], {...options,encoding:'buffer' as const});
+    if (stderr.length || cwd.stderr.length) throw Error("holder-unavailable");
+    const rows = [...parseRetireLsof(stdout).filter(row=>row.fd!=='cwd'),...parseRetireLsof(cwd.stdout)];
+    const observed = cwd.stdout.toString('latin1').split("\0").map(field => field.replace(/^\n+/, "")).filter(field => /^p[1-9][0-9]*$/.test(field)).map(field => Number(field.slice(1)));
+    return { rows, processes: expected, observed, uid, platform:'darwin',humanUidMin:501 };
 }

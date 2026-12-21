@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Artifact, type Provider, type Request, type Site } from "../deploy-wire";
-import { bindPreparationPorts, publishSettlement, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
+import { bindPreparationPorts, checkPostSyncSettlement, readJournaledSettlementList, readJournaledWriterCensus, publishSettlement, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
 import { bindJournalPreparation, bindJournalTrial } from "../deploy-ledger-journal-bindings";
 import type { FleetRun } from "../fleet-record";
 
@@ -218,16 +218,24 @@ it("journal bindings transfer each exact producer before pinning one backup set"
 });
 
 describe("first cold plan", () => {
-  it("requires every catalog decision under the cold barrier before the first settlement",async()=>{
+  it('settles globals, lists, settles stores, retires, and only then inventories',async()=>{
     const f=fixture();
-    f.driver.run.spec={...f.driver.run.spec,version:3,cut:f.driver.cut,retirement:1,cutPin:{attempt:run,sha256:hash("cut"),bytes:1},generations:{}};
+    f.driver.run.spec={...f.driver.run.spec,version:3,cut:f.driver.cut,retirement:1,cutPin:{attempt:run,sha256:hash('cut'),bytes:1},generations:{}};
     await expect(prepareLedger(f.driver,f.control)).rejects.toThrow();
     expect(f.log.some(e=>e.startsWith('db:settle:'))).toBe(false);
-    await prepareLedger(f.driver,{...f.control,async retire(machine){f.log.push(`retire:${machine}`);}});
-    const first=f.log.findIndex(e=>e.startsWith('db:settle:'));
-    const prefix=f.log.slice(0,first);
-    expect(prefix.filter(e=>e.startsWith('retire:'))).toEqual([...machines].sort().map(m=>`retire:${m}`));
-    expect(prefix.filter(e=>e.startsWith('cold:')).slice(-machines.length)).toEqual([...machines].sort().map(m=>`cold:${m}`));
+    await expect(prepareLedger(f.driver,{...f.control,async retire(){}})).rejects.toThrow();
+    expect(f.log.some(e=>e.startsWith('db:settle:'))).toBe(false);
+    await prepareLedger(f.driver,{...f.control,async preCold(machine){f.log.push(`pre-cold:${machine}`);return f.control.cold(machine);},async retire(machine){f.log.push(`retire:${machine}`);}});
+    const positions=(prefix:string)=>f.log.map((v,i)=>v.startsWith(prefix)?i:-1).filter(i=>i>=0);
+    const global=positions('db:settle:').filter(i=>f.log[i].endsWith(':0'));
+    const lists=positions('db:list:'), stores=positions('db:settle:').filter(i=>f.log[i].endsWith(':1'));
+    const retired=positions('retire:'),inventory=positions('db:inventory:').filter(i=>f.log[i].endsWith(':0'));
+    for (const phase of [global,lists,stores,retired,inventory]) expect(phase).toHaveLength(machines.length);
+    expect(Math.max(...global)).toBeLessThan(Math.min(...lists));
+    expect(Math.max(...lists)).toBeLessThan(Math.min(...stores));
+    expect(Math.max(...stores)).toBeLessThan(Math.min(...retired));
+    expect(Math.max(...retired)).toBeLessThan(Math.min(...inventory));
+    expect(Math.max(...inventory)).toBeLessThan(f.log.findIndex(e=>e.startsWith('db:backup-a:')));
   });
   it("settles every inventoried site before any A backup",async()=>{
     const f=fixture();await prepareLedger(f.driver,f.control);
@@ -389,6 +397,51 @@ function providerFixture(verb:string,role:"act"|"observe" = "act") {
   return {site,request,ports,inventory,ref,log,setInput:(v:unknown)=>{input=v;},stale:()=>{isQuiet=false;},failRestarters:()=>{restartersSafe=false;}};
 }
 
+it('holds post-sync sidecars without opening a store',()=>{
+  const root=mkdtempSync(join(process.env.TMPDIR!,'post-sync-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const db=join(root,'store.db');writeFileSync(db,'contents',{mode:0o600});
+  let opened=0;const deps={holders:()=>new Map(),open:()=>{opened++;throw Error('must-not-open');}};
+  expect(()=>checkPostSyncSettlement([db],deps)).not.toThrow();
+  writeFileSync(`${db}-wal`,'',{mode:0o600});writeFileSync(`${db}-shm`,'',{mode:0o600});
+  expect(()=>checkPostSyncSettlement([db],deps)).toThrow('preparation-held');
+  unlinkSync(`${db}-wal`);unlinkSync(`${db}-shm`);writeFileSync(join(root,'STORE.DB-wal'),'',{mode:0o600});
+  expect(()=>checkPostSyncSettlement([db],deps)).toThrow('preparation-held');expect(opened).toBe(0);
+});
+
+it('reads the exact successful same-parent list and global writer census from the journal',()=>{
+  const root=mkdtempSync(join(process.env.TMPDIR!,'preparation-evidence-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const site:Site={root,runDir:join(root,'runs'),agentDir:root,role:'hub',machine:machines[0]};
+  const spec={run},specSha256=hash(canonicalJson(spec)),parent=hash('parent'),q={run,parent,target:site.machine,specSha256} as Request;
+  const former={machine:site.machine,stores:[join(root,'spider.db')],state:[join(root,'roam','journal.db')],transcripts:[]};
+  const list={version:1,machine:site.machine,root,stores:[join(root,'project.db')],absent:[join(root,'missing.db')]};
+  const produce=(verb:string,sample:number,name:string,value:unknown)=>{
+    const action=hash(`${verb}:${sample}`),slot=join(site.runDir,run,action,'act');mkdirSync(slot,{recursive:true,mode:0o700});
+    const bytes=Buffer.from(canonicalJson(value));writeFileSync(join(slot,name),bytes,{mode:0o600});
+    const ref={from:{run,action,slot:'act'},artifact:{name,sha256:hash(bytes),bytes:bytes.length}};
+    return {action,parent,target:site.machine,verb,sample,result:{outcome:'success',pin:{machine:site.machine,ref},observation:{from:{run,action,slot:`observe-${'a'.repeat(32)}`},artifact:{name:'observation.json',sha256:hash('observation'),bytes:11}}}};
+  };
+  const global=produce('db:settle',0,'settlement.json',{version:1,digest:hash('settle'),clean:[],settled:[],held:[],formerWriters:former});
+  const listed=produce('db:list',0,'store-list.json',list),state={spec,specSha256,children:[global,listed]} as unknown as import('../fleet-migration').MigrationState;
+  expect(readJournaledWriterCensus(site,q,state)).toEqual(former);
+  expect(readJournaledSettlementList(site,q,listed.result.pin.ref,state)).toEqual(list);
+  expect(()=>readJournaledSettlementList(site,{...q,parent:hash('other')},listed.result.pin.ref,state)).toThrow();
+  writeFileSync(join(site.runDir,run,listed.action,'act','store-list.json'),'changed');
+  expect(()=>readJournaledSettlementList(site,q,listed.result.pin.ref,state)).toThrow();
+});
+
+it('refuses backup if a retired file changed after the inventory',async()=>{
+  const f=providerFixture('db:backup-a'),root=mkdtempSync(join(process.env.TMPDIR!,'retired-backup-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));const file=join(root,'retired.db');writeFileSync(file,'original',{mode:0o600});
+  const info=statSync(file,{bigint:true}),retired={run,action:hash('retire'),auditSha256:hash('audit'),counts:{absent:0,stub:1,legacy:0,staleBinding:0,orphanBinding:0},
+    entries:[{kind:'stub-store' as const,path:file,dev:String(info.dev),ino:String(info.ino),sha256:hash('original')}]};
+  const inventory={...f.inventory,state:[file],retired};
+  const settlement={deps:{holders:()=>new Map()},async exclusion(){}};
+  const ports=bindPreparationPorts({...f.ports,settlement,approvedScope:async()=>{throw Error('unused');},planBinding:async()=>{throw Error('unused');}});
+  writeFileSync(file,'changed');
+  await expect(ports.backup(f.site,inventory,'A',f.ports.backupPorts,{run,action:hash('backup'),slot:'act'})).rejects.toThrow();
+  expect(f.log).not.toContain('backup');
+});
+
 describe("joined preparation ports", () => {
   it('publishes the canonical settlement result only once in the action slot',async()=>{
     const root=mkdtempSync(join(process.env.TMPDIR!,'settlement-receipt-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
@@ -418,6 +471,25 @@ describe("joined preparation ports", () => {
 });
 
 describe("first-plan providers", () => {
+  it('routes q-hub global, list and stores input shapes to the corresponding ports',async()=>{
+    const f=providerFixture('db:settle'), calls:string[]=[];
+    const ports={...f.ports,
+      async preCheck(){calls.push('pre');},
+      async listStores(){calls.push('list');return f.ref.artifact;},
+      async settleScoped(_site:Site,_q:Request,input:{scope:string}){calls.push(input.scope);return f.ref.artifact;},
+    };
+    let providers=preparationProviders(ports);
+    f.setInput({version:1,verb:'db:settle',scope:'global'});f.request.ordinal=9;
+    await providers.get('db:settle')!.act(f.site,f.request);
+    f.setInput({version:1,verb:'db:settle',scope:'stores',input:f.ref});f.request.ordinal=15;
+    await providers.get('db:settle')!.act(f.site,f.request);
+    f.setInput({version:1,verb:'db:list'});f.request.ordinal=14;f.request.verb='db:list' as Request['verb'];
+    providers=preparationProviders(ports);
+    await providers.get('db:list' as never)!.act(f.site,f.request);
+    expect(calls).toEqual(['pre','global','pre','stores','pre','list']);expect(f.log).not.toContain('cold');
+    f.request.ordinal=9;
+    await expect(providers.get('db:list' as never)!.act(f.site,f.request)).rejects.toThrow();
+  });
   it('settles only after fresh quiet and writer exclusion',async()=>{
     const f=providerFixture('db:settle');f.setInput({version:1,verb:'db:settle',inventory:f.ref});
     const settlement={deps:{holders:()=>{f.log.push('holders');return new Map();}},

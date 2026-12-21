@@ -203,7 +203,7 @@ export function strictFleetJson(bytes: Buffer): unknown {
 
 // A snapshot uses the observation transport but never enters the spec-authorized provider registry.
 export type SnapshotRequest = Pick<Request,"version"|"run"|"target"|"action"|"nonce"|"workerSha256"> & {
-  stageReceiptSha256:Digest; policySha256:Digest; policy:string;
+  stageReceiptSha256:Digest; policySha256:Digest; policy:string; trial?:TrialRef;
   role:"observe"; kind:"snapshot"; cutSha256:Digest; approvalSha256:Digest; stage:Stage; controller:string; core:string;
 };
 export function snapshotAction(run:string,target:MachineId):Digest {
@@ -211,7 +211,8 @@ export function snapshotAction(run:string,target:MachineId):Digest {
   return createHash("sha256").update(canonicalJson({run,target,action:"snapshot"})).digest("hex");
 }
 export function encodeSnapshot(q:SnapshotRequest):Buffer {
-  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy") && envelope(q) &&
+  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy","trial") && envelope(q) &&
+    (!Object.hasOwn(q,'trial') || trialRef(q.trial) && q.trial.from.run!==q.run && q.trial.from.slot==='act' && q.trial.artifact.name==='trial.json') &&
     digest(q.stageReceiptSha256) && digest(q.policySha256) && typeof q.policy==='string' && Buffer.byteLength(q.policy)>0 && Buffer.byteLength(q.policy)<=65536 &&
     q.kind==="snapshot" && q.role==="observe" && isMachineId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
     q.action===snapshotAction(q.run,q.target));

@@ -58,7 +58,7 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
     kind:'managed',launcher:'herdr-pane',uid:1,createdAt:100,boot:'boot-1',core:`core${i}`,terminal:`old${i}`,
     cwd:'/work',file:`/private/${i}.jsonl`,provider:'p',model:'m',thinking:'high',
   }));
-  const approval:Approval = {version:1,attempt:id(51),archiveSha256:hash('tgz'),manifestSha256:hash('manifest'),
+  const approval:Approval = {version:1,attempt:run,archiveSha256:hash('tgz'),manifestSha256:hash('manifest'),
     platformsSha256:hash('platforms'),hub,controller:roster[0].home.sessionId,peers:sites.slice(1).map((uuid,i)=>({uuid,core:roster[i+1].core}))};
   const scope:ScopeDocument = {cohort:sites.map((id,i)=>({id,core:roster[i].core})),
     limits:Object.fromEntries(sites.map(id=>[id,{partBytes:1048576,planBytes:1048576}])),release:hash('candidate'),old,

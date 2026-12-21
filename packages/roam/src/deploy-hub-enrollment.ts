@@ -1,4 +1,5 @@
 import {writerDocument} from './deploy-writer-enrollment';
+import {trialSuccessors} from './deploy-ledger-trial';
 import {checkObservedPolicy} from './deploy-snapshot';
 import {MissingRestarterChannels,parseDeployPolicy,type DeployPolicy} from './deploy-ledger-policy';
 import {validSnapshots,validStages} from './deploy-snapshot-map';
@@ -70,7 +71,8 @@ export function snapshotDocuments(root:string,owner:OwnerDeployment,header:Trial
       site.role==='box' && approval.peers.some(p=>p.uuid===m && p.core===core)),'member');
     requireEnrollment(f && config && receipts[m] && references[m] && member.ctx.stage.workerSha256===spec.workers[m] &&
       member.ctx.stage.archiveSha256===spec.archiveSha256 && 'deployPolicySha256' in f && f.deployPolicySha256===cut.policy,'snapshot');
-    checkObservedPolicy(f,config,member.ctx.stage.node,{run,core});
+    checkObservedPolicy(f,config,member.ctx.stage.node,{run,core},
+      owner.apply && trialSuccessors(root,owner.apply.trial.receipt,m,cut.policy));
     requireEnrollment(f.priorGeneration+2===spec.generations[m] && f.settingsSha256===spec.settings[m] && f.rosterSha256===roster[m] &&
       f.sessions && f.sessions.every(s=>s.core===core) && sessionDigest(f.sessions)===roster[m] &&
       same(f.sessions.map(s=>s.home),spec.homes.filter(h=>h.machine===m)),'roster');

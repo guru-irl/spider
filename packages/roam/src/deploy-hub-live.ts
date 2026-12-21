@@ -1,6 +1,8 @@
 import {checkLaunchCoverage} from './deploy-terminal-record';
 import { deployEnrolled, readAdmission } from "./deploy-admission";
-import { approvedScopeInput, cacheDeployInputs, requireMigrationWindow, withMigrationApproval, type MigrationApproval } from "./deploy-approve";
+import {trialSuccessors} from './deploy-ledger-trial';
+import {successorRestarters} from './deploy-restarter-policy';
+import { applyTrial, approvedScopeInput, cacheDeployInputs, requireMigrationWindow, withMigrationApproval, type MigrationApproval } from "./deploy-approve";
 import { observedScope } from "./deploy-compose";
 import { describeCutScope, matchesApproval } from "./deploy-cut-approval";
 import { scopePolicy } from "./deploy-hub-enrollment";
@@ -34,7 +36,17 @@ async function checkLocal(root:string,file:string,migration:MigrationApproval) {
 
 const owner:HubStartup["owner"]=root=>({
   checkLocal:(file,migration)=>checkLocal(root,file,migration),
-  readRelease,cacheInputs:cacheDeployInputs,enrollment:observedScope,
+  readRelease,enrollment:observedScope,
+  async cacheInputs(file,path,approval,reader,operation){
+    if(operation==='migration'){
+      const trial=await applyTrial(path,approval),policy=scopePolicy(path,approval.hub,trial.scope);
+      for(const [machine,section] of Object.entries(policy.machines)){
+        const rows=trialSuccessors(path,trial.receipt,machine,trial.cut.policy);
+        successorRestarters(section.restarters,rows);
+      }
+    }
+    return cacheDeployInputs(file,path,approval,reader,operation);
+  },
   checkLaunch,launchDeploy,bindOwner,ownerOperation,ownDeploy,
 });
 

@@ -33,6 +33,8 @@ import type { Home } from "./fleet-record";
 import { artifactPath, snapshotAction, parseSnapshot, parseReceipt, type WireReceipt, canonicalJson, strictFleetJson, type Site, type SnapshotRequest, type Job } from "./deploy-wire";
 
 import { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
+import {trialSuccessors,type TrialSuccessor} from './deploy-ledger-trial';
+import {successorRestarters} from './deploy-restarter-policy';
 import { checkEnrollmentFacts, type EnrollmentFacts } from "./deploy-snapshot-facts";
 import { parseDeployPolicy, type DeployMachinePolicy } from "./deploy-ledger-policy";
 import { matchManagerInventory, legacyIdentity, priorPackage } from "./deploy-site-producers";
@@ -225,7 +227,7 @@ export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,work
   if (stageReceiptSha256!==undefined && q.stageReceiptSha256!==stageReceiptSha256) throw Error("snapshot-readiness");
   if (q.action!==action || q.run!==run || q.target!==site.machine || q.cutSha256!==cutSha256 || q.workerSha256!==workerSha256 ||
       slot!==`observe-${q.nonce.replaceAll("-","")}` || canonicalJson(receipt.artifacts)!==canonicalJson([ref.artifact])) throw Error("snapshot-invalid");
-  const facts=verifySnapshotBytes(q,receipt,privateBytes(file(ref.artifact.name),snapshotLimit));
+  const facts=verifySnapshotBytes(q,receipt,privateBytes(file(ref.artifact.name),snapshotLimit),site.root);
   // Derive from the authenticated request rather than duplicating the policy in snapshot.json.
   const {native,launches}=parseDeployPolicy(Buffer.from(q.policy)).machines[site.machine];
   return {...facts,native,...(launches?{launches}:{})};
@@ -246,7 +248,7 @@ export function verifySnapshotHold(q:SnapshotRequest,receipt:WireReceipt,bytes:B
   throw Error(reason);
 }
 
-export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:Buffer):SnapshotFacts {
+export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:Buffer,root?:string):SnapshotFacts {
   const [artifact]=receipt.artifacts;
   if (receipt.run!==q.run || receipt.machine!==q.target || receipt.nonce!==q.nonce || receipt.action!==q.action || receipt.role!=="observe" ||
       receipt.workerSha256!==q.workerSha256 || receipt.outcome!=="success" || receipt.artifacts.length!==1 || artifact.name!=="snapshot.json" ||
@@ -265,7 +267,9 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
       canonicalJson(sessions.map(s=>s.home))!==canonicalJson(doc.facts.homes)) throw Error('snapshot-sessions');
   const policyBytes=Buffer.from(q.policy,'utf8'),policy=parseDeployPolicy(policyBytes),section=policy.machines[q.target];
   if (!section || hash(policyBytes)!==q.policySha256 || doc.facts.deployPolicySha256!==q.policySha256) throw Error('snapshot-policy');
-  checkObservedPolicy(doc.facts,section,q.stage.node,{run:q.run,core:q.core});
+  if(q.trial && !root)throw Error('snapshot-restarters');
+  checkObservedPolicy(doc.facts,section,q.stage.node,{run:q.run,core:q.core},
+    q.trial && trialSuccessors(root!,q.trial,q.target,q.policySha256));
   const facts=doc.facts as SnapshotFacts;
   checkWriterSnapshot(facts.writers,facts,receipt.boot,facts.managerInventory.uid);
   return facts;
@@ -273,12 +277,18 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
 
 /** Both the wire reader and the hub validate against their own policy copy. */
 export function checkObservedPolicy(f:Partial<SiteMeasures>,section:DeployMachinePolicy,node:SnapshotRequest['stage']['node'],
-  bound:{run:string;core:string}):asserts f is SiteMeasures & EnrollmentFacts & {jobs:readonly Job[]} {
+  bound:{run:string;core:string},successors?:readonly TrialSuccessor[]):asserts f is SiteMeasures & EnrollmentFacts & {jobs:readonly Job[]} {
   if(section.nodePath!==node.path)throw Error('snapshot-node');
   checkSnapshotFields(f,section.reserveBytes,node.path,bound);
   const roots={roots:section.roots.approved,transcriptRoots:section.roots.transcripts,formerWriters:section.roots.formerWriters,state:section.roots.state};
   if (canonicalJson(f.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');
-  if (canonicalJson(section.restarters)!==canonicalJson((f as SnapshotFacts).restarters)) throw Error('snapshot-restarters');
+  const {sessions,restarters}=f as SnapshotFacts;
+  if(successors){
+    const expected=successors.map(row=>row.owner).sort((a,b)=>a.home.sessionId.localeCompare(b.home.sessionId));
+    if(!sessions || canonicalJson(expected)!==canonicalJson(sessions))throw Error('snapshot-restarters');
+  }
+  const authorized=successors?successorRestarters(section.restarters,successors):section.restarters;
+  if (canonicalJson(authorized)!==canonicalJson(restarters)) throw Error('snapshot-restarters');
   const legacy=f.installed.legacy;
   if(section.native.tree!==(legacy?.nativeRoot??f.installed.packageDir) ||
       legacy && hash(canonicalJson(section.native))!==legacy.nativeSha256)throw Error('snapshot-native');

@@ -344,6 +344,27 @@ export function trialCertificate(root:string,approval:Approval,state:MigrationSt
   validateReceipt(trial,approval);
 }
 
+export type TrialSuccessor={saved:Session;owner:Session};
+/** The hub selects this ref through applyTrial. Each peer retained the same bytes at attestation. */
+export function trialSuccessors(root:string,ref:Ref,machine:MachineId,policy:string):TrialSuccessor[] {
+  reference(ref,ref.from.run);
+  check(ref.from.slot==='act' && ref.artifact.name===name);
+  const data=privateBytes(terminal(hubSite(root,machine),ref.from),limit);
+  check(data.length===ref.artifact.bytes && hash(data)===ref.artifact.sha256);
+  const trial=parse(data) as Receipt;
+  equal(trial.from,ref.from);
+  check(trial.plan && !trial.recovery && trial.cut.policy===policy && trial.cut.attempt===ref.from.run);
+  const site=trial.restored.find(s=>s.prior.machine===machine);
+  check(site);
+  approved(site.prior.approval,trial.cut);
+  validateReceipt(trial,site.prior.approval);
+  return site.owners.map(({owner})=>{
+    const prior=site.prior.owners.find(row=>row.saved.home.sessionId===owner.home.sessionId);
+    check(prior?.stopped);
+    return {saved:prior.saved,owner};
+  });
+}
+
 // The driver supplies records reopened through B00d's authenticated cut reader.
 export type TrialScopeBindings = () => Promise<{trial:RetainedCut;apply:RetainedCut}>;
 

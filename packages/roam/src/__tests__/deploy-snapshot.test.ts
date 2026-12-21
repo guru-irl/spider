@@ -1,3 +1,4 @@
+import {parseDeployPolicy} from '../deploy-ledger-policy';
 import * as nativePolicy from '../deploy-native-policy';
 import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
@@ -565,8 +566,8 @@ test('apply accepts only the completed trial owner for keep and recovery',ctx=>{
   const owner={...saved,home:{...saved.home,owner:{pid:32,birth:'after'}},terminal:'new',createdAt:23};
   const observed=(row:typeof saved)=>draftObservation.restarterInventory(501,{units:[],shells:[],cron:[],panes:[{
     address:row.terminal,session:hub,createdAt:row.createdAt,...row.home.owner!,keep:true,resume:null}]});
-  const config={...reserves.machines[hub],restarters:observed(saved),managers:[{kind:'launchd' as const,id:'fixture.service',owner:501,route:{coreId:'local',socket:'/fixture/core.sock'}},
-    {kind:'launchd' as const,id:'com.spider.roam.hub-v0',owner:501,route:{coreId:'local',socket:'/fixture/core.sock'}}]};
+  const config=parseDeployPolicy(Buffer.from(canonicalJson(reserves))).machines[hub];
+  config.restarters=observed(saved);
   const bound={run,core:'local'},facts={...expected,restarters:observed(owner),sessions:[owner]};
   const authority=[{saved,owner}];
   expect(()=>snapshot.checkObservedPolicy(facts,config,stage.node,bound)).toThrow('snapshot-restarters');

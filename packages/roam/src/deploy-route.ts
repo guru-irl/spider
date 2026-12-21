@@ -499,7 +499,8 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
   if (saved.pin.sha256!==cutSha256 || saved.pin.attempt!==run) throw Error("snapshot-authority");
   const approved=await stageSite(root,owner,target,'settle');
   const nonce=mode==="start" ? randomUUID() : parseSnapshot(privateBytes(intent,65536)).nonce;
-  const q:SnapshotRequest={stageReceiptSha256:approved.ref.receipt.sha256,policySha256:retained.cut.policy,policy:approved.policyDocument,version:1,role:"observe",kind:"snapshot",target,run,nonce,action:snapshotAction(run,target),cutSha256,
+  if ((retained.cut.mode==='apply')!==!!owner.apply) throw Error('snapshot-authority');
+  const q:SnapshotRequest={...(owner.apply?{trial:owner.apply.trial.receipt}:{}),stageReceiptSha256:approved.ref.receipt.sha256,policySha256:retained.cut.policy,policy:approved.policyDocument,version:1,role:"observe",kind:"snapshot",target,run,nonce,action:snapshotAction(run,target),cutSha256,
     approvalSha256:retained.cut.approval,controller:approval.controller,core:member.core,workerSha256:stage.workerSha256,stage};
   const bytes=encodeSnapshot(q),argv=snapshotArgv(site.root,q),slot=`observe-${nonce.replaceAll("-","")}`;
   const file=(name:string)=>artifactPath(site,run,q.action,slot,name);
@@ -556,7 +557,7 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
   } else path=file(ref.artifact.name);
   if (!lstatSync(path,{throwIfNoEntry:false})) throw Error('snapshot-missing');
   if(held)verifySnapshotHold(q,receipt,privateBytes(path,4096));
-  const facts=verifySnapshotBytes(q,receipt,privateBytes(path,snapshotLimit));
+  const facts=verifySnapshotBytes(q,receipt,privateBytes(path,snapshotLimit),root);
   if (facts.installed.treeSha256!==retained.cut.old[target]) throw Error("snapshot-installed");
   return {ref,facts};
 }

@@ -172,7 +172,7 @@ async function successors(c:Context) {
     const session=affected.find(s=>s.home.sessionId===launch.session);
     requireState(session && !seen.has(launch.session) && evidence.run===q.run && evidence.generation===plan.generation &&
       launch.run===q.run && launch.action===evidence.launch.from.action && launch.terminal.prior===session.terminal &&
-      !Object.hasOwn(terminals,session.terminal) && (await io.checkAdoption(site,session,build,evidence)).ok,'owner-drift');
+      !Object.hasOwn(terminals,session.terminal) && (await io.checkAdoption(site,session,build,evidence,"final")).ok,'owner-drift');
     seen.add(launch.session);
     terminals[session.terminal]=launch.terminal.new;
     const {pid,birth}=launch.bound;

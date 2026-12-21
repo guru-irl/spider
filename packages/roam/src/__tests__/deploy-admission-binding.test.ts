@@ -38,7 +38,7 @@ it("allows final checks of a bound successor after normal admission without new 
   const f=await fixture(),bound=await f.bind();expect(bound).not.toBeNull();
   await revokePermits(f.root,f.run);await setAdmission(f.root,f.run,"normal");
   expect(readBoundLaunch(f.root,f.action)).toBeNull();
-  expect(Reflect.apply(readBoundLaunch,null,[f.root,f.action,"final"])).toEqual(bound);
+  expect(readBoundLaunch(f.root,f.action,"final")).toEqual(bound);
   expect(await f.bind()).toBeNull();
 });
 it("admits empty restart evidence only at the roster fence",async()=>{

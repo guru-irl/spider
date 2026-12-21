@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHostSessionFixture } from './fixtures/pi-events';
 import { accentFixtureTheme } from './fixtures/accent-theme';
@@ -16,7 +16,7 @@ import spiderExtension from '../extension';
 import { IntercomClient } from '../../../intercom/src/broker/client';
 import * as brokerSpawn from '../../../intercom/src/broker/spawn';
 import { startTestBroker, stopTestBroker, testTmpDir } from '../../../intercom/src/test-support';
-import { deployEnrolled } from '@spider/roam/deploy-admission';
+import { deployEnrolled, setAdmission } from '@spider/roam/deploy-admission';
 
 let root: string;
 beforeEach(async () => {
@@ -190,6 +190,50 @@ it.each([
     await releaseOwner();
   }
 }, 5000);
+
+it('delivers only the matching reply to an admitted ask during maintenance', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD','0');
+  mkdirSync(join(root,'roam'),{mode:0o700});
+  writeFileSync(join(root,'roam','config.json'),'{}',{mode:0o600});
+  const manager=SessionManager.create(root,join(root,'sessions'));
+  manager.appendMessage({role:'user',content:'question',timestamp:0});
+  const sessionId=manager.getSessionId();
+  vi.spyOn(admission,'createAdmissionPorts').mockReturnValue({expectedEpoch:null,knownParticipant:()=>false,warnOnce(){},setContext(){},
+    localMachine:async()=> 'local.invalid',lock:async()=>async()=>{},
+    load:async()=>({home:null,states:[],origin:null,participating:false,captureSafe:true,unfinishedFreeze:false,initialConflict:false})});
+  const f=createHostSessionFixture({cwd:root,sessionId,sessionName:'asker',sessionManager:manager});
+  f.ctx.mode='rpc';
+  Object.assign(f.ctx.ui,{theme:accentFixtureTheme()});
+  const peer=new IntercomClient(), intruder=new IntercomClient(), abort=new AbortController();
+  let pending:Promise<any>|undefined;
+  try {
+    const now=Date.now(), info={cwd:root,model:'fixture',pid:process.pid,startedAt:now,lastActivity:now};
+    await peer.connect({...info,name:'peer'},'peer');
+    await intruder.connect({...info,name:'intruder'},'intruder');
+    const joined=once(peer,'session_joined');
+    await spiderExtension(f.pi as never);
+    for(const handler of f.hooks.get('session_start')??[]) await handler({reason:'startup'},f.ctx);
+    await joined;
+    for(const handler of f.hooks.get('turn_start')??[]) await handler({},f.ctx);
+    const tool=(f.pi as typeof f.pi & {getAllTools():Array<{name:string;execute:(...args:any[])=>Promise<any>}>}).getAllTools().find(t=>t.name==='intercom')!;
+    const question=once(peer,'message');
+    pending=tool.execute('ask',{action:'ask',to:'peer',message:'question'},abort.signal,undefined,f.ctx);
+    const [,ask]=await question;
+    await setAdmission(root,'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','closed');
+    expect(await intruder.send(sessionId,{messageId:'spoof',text:'wrong sender',replyTo:ask.id})).toMatchObject({delivered:false});
+    const refused=waitForReceipt(peer,'new-work','unknown');
+    await peer.send(sessionId,{messageId:'new-work',text:'new work'});
+    await refused;
+    await peer.send(sessionId,{messageId:'answer',text:'the answer',replyTo:ask.id});
+    const result=await Promise.race([pending,new Promise<never>((_,reject)=>setTimeout(()=>reject(Error('reply not delivered')),800))]);
+    expect(result.content[0].text).toContain('the answer');
+    expect(f.sent).toEqual([]);
+  } finally {
+    abort.abort(); await pending?.catch(()=>{});
+    await Promise.all([peer.disconnect(),intruder.disconnect()]);
+    for(const handler of f.hooks.get('session_shutdown')??[]) await handler({reason:'quit'},f.ctx);
+  }
+},5000);
 
 it('does not receive or save broker mail after a running session freezes', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');

@@ -1447,6 +1447,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       (ctx, text) => backgroundWarning(ctx, text, "intercom"), {
         compacting: delivery.blocked, expireDeferred: delivery.expireIntercom,
         inboundAllowed: () => hostWorkAllowed(admission),
+        inboundReplyAllowed: () => hostTurnAllowed(admission),
         accent: ctx => sessionAccent(ctx.sessionManager)?.hex,
         onPeerSession: session => intercomSessionNames?.observe(session),
       }, sessionHistory);

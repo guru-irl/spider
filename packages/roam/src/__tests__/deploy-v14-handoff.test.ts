@@ -43,6 +43,11 @@ function run(f: ReturnType<typeof fixture>) {
 function saveList(f: ReturnType<typeof fixture>, targets: unknown[]) {
   writeFileSync(f.list, JSON.stringify({ v: 1, revision: f.revision, targets }), { mode: 0o600 });
 }
+function assemble(f: ReturnType<typeof fixture>, output: string, ...fragments: string[]) {
+  return spawnSync("bash", [script, "--assemble", output, f.list, ...fragments], { cwd: process.cwd(), encoding: "utf8", env: {
+    ...process.env, CI: "true", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
+  } });
+}
 
 it("builds one helper per distinct local target and writes a canonical private manifest", () => {
   const f = fixture();
@@ -95,6 +100,44 @@ it("refuses a target Node digest that does not match the binary", () => {
   saveList(f, [{ ...target, nodeSha256: "0".repeat(64) }]);
   expect(run(f).status).not.toBe(0);
   expect(existsSync(join(f.output, "v14-helpers.json"))).toBe(false);
+});
+
+it("assembles a complete manifest from a real local build fragment", () => {
+  const f = fixture();
+  saveList(f, [target]);
+  const built = run(f);
+  expect(built.status, built.stderr).toBe(0);
+  const assembled = join(f.dir, "assembled"), result = assemble(f, assembled, f.output);
+  expect(result.status, result.stderr).toBe(0);
+  const manifest = readFileSync(join(f.output, "v14-helpers.json"));
+  expect(readFileSync(join(assembled, "v14-helpers.json"))).toEqual(manifest);
+  const { file } = JSON.parse(manifest.toString()).helpers[0];
+  expect(readFileSync(join(assembled, file))).toEqual(readFileSync(join(f.output, file)));
+  expect(readFileSync(join(assembled, `${file}.closure/core.mjs`))).toEqual(readFileSync(join(f.output, `${file}.closure/core.mjs`)));
+});
+
+it("does not assemble a manifest missing a target platform", () => {
+  const f = fixture();
+  saveList(f, [target]);
+  const built = run(f);
+  expect(built.status, built.stderr).toBe(0);
+  const platform = process.platform === "darwin" ? "linux" : "darwin";
+  saveList(f, [target, { ...target, platform }]);
+  const assembled = join(f.dir, "assembled");
+  expect(assemble(f, assembled, f.output).status).not.toBe(0);
+  expect(existsSync(join(assembled, "v14-helpers.json"))).toBe(false);
+});
+
+it("does not assemble a fragment with a changed closure", () => {
+  const f = fixture();
+  saveList(f, [target]);
+  const built = run(f);
+  expect(built.status, built.stderr).toBe(0);
+  const manifest = JSON.parse(readFileSync(join(f.output, "v14-helpers.json"), "utf8"));
+  writeFileSync(join(f.output, `${manifest.helpers[0].file}.closure/core.mjs`), "changed\n");
+  const assembled = join(f.dir, "assembled");
+  expect(assemble(f, assembled, f.output).status).not.toBe(0);
+  expect(existsSync(join(assembled, "v14-helpers.json"))).toBe(false);
 });
 
 it("does not fabricate a helper for a different platform", () => {

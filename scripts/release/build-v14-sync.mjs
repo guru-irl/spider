@@ -308,8 +308,16 @@ export async function buildV14Sync(source, out, revision) {
   if (typeof source !== "string" || !isAbsolute(source) || resolve(source) !== source || realpathSync(source) !== source)
     throw new Error("source-revision-mismatch");
   qualifyGitConfig(source);
-  const [top, head, tree, ...extra] = git(source, "rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}").split("\n");
-  if (top !== source || head !== revision || !/^[a-f0-9]{40}$/.test(tree) || extra.length) throw new Error("source-revision-mismatch");
+  const [top, head, ...extra] = git(source, "rev-parse", "--show-toplevel", "HEAD").split("\n");
+  if (top !== source || head !== revision || extra.length) throw new Error("source-revision-mismatch");
+  let commit;
+  try {
+    commit = execFileSync("git", [...gitOptions, "-C", source, "cat-file", "commit", revision],
+      { cwd: "/", maxBuffer: 32 * 1024 * 1024, env: gitEnv });
+  } catch { throw new Error("source-revision-mismatch"); }
+  const tree = /^tree ([a-f0-9]{40})\n/.exec(commit.subarray(0, 46).toString("ascii"))?.[1];
+  if (!tree || createHash("sha1").update(`commit ${commit.length}\0`).update(commit).digest("hex") !== revision)
+    throw new Error("source-revision-mismatch");
   const tracked = pinnedTree(source, tree);
   verifyIndex(source, tracked);
   verifyTree(source, tracked);

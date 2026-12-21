@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import nodeFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -96,6 +96,40 @@ it("rejects a forged nested tree even when the index and file match it", async (
   git(source, "update-index", "--cacheinfo", `100644,${blob},${path}`);
   expect(git(source, "rev-parse", "HEAD")).toBe(revision);
   await expect(buildV14Sync(source, out, revision)).rejects.toThrow("unsafe-pinned-tree");
+  expect(existsSync(out)).toBe(false);
+});
+
+it("rejects a replacement of the pinned commit when the index matches it", async () => {
+  const {source,out,revision}=fixture();
+  writeFileSync(join(source,"packages/roam/src/relocate/runtime.ts"),"export function createV0Runtime() { return 'forged'; }\n");
+  git(source,"add","-A");
+  const root=git(source,"write-tree");
+  const commit=git(source,"cat-file","commit",revision).replace(/^tree [0-9a-f]{40}/,`tree ${root}`)+"\n";
+  const replacement=gitInput(source,commit,"hash-object","-t","commit","-w","--stdin");
+  git(source,"replace",revision,replacement);
+  expect(git(source,"rev-parse","HEAD^{tree}")).toBe(root);
+  await expect(buildV14Sync(source,out,revision)).rejects.toThrow();
+  expect(existsSync(out)).toBe(false);
+});
+
+it("rejects changed commit bytes even when Git replacement disabling is present", async () => {
+  const {source,out,revision}=fixture();
+  const original=childProcess.execFileSync;
+  let substituted=false;
+  const spy=vi.spyOn(childProcess,"execFileSync").mockImplementation(((file:any,args:any,options:any)=>{
+    const value=original(file,args,options) as unknown as Buffer | string;
+    if (file==="git" && args.includes("cat-file") && args.includes("commit") && args.includes(revision)) {
+      expect(options.env.GIT_NO_REPLACE_OBJECTS).toBe("1");
+      if (!Buffer.isBuffer(value)) throw Error("expected commit bytes");
+      substituted=true;
+      return Buffer.concat([value,Buffer.from("forged\n")]);
+    }
+    return value;
+  }) as typeof childProcess.execFileSync);
+  onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  syncBuiltinESMExports();
+  await expect(buildV14Sync(source,out,revision)).rejects.toThrow("source-revision-mismatch");
+  expect(substituted).toBe(true);
   expect(existsSync(out)).toBe(false);
 });
 

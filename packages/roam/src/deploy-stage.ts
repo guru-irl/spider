@@ -164,6 +164,14 @@ function prepareSibling(pkg: string, tree: Tree, files: Map<string, Buffer>, saf
   localTree(pkg, tree);
 }
 
+/** Include the platform-specific dependencies, not just the archive inventory. */
+export function stagedBytes(site:Site,from:Origin,workerSha256:string,archiveSha256:string):number {
+  const bytes=readBounded(artifactPath(site,from.run,from.action,from.slot,'tree.json'),manifestLimit);
+  const tree=readTree(bytes,workerSha256);
+  check(tree.archiveSha256===archiveSha256 && tree.platform.os===(site.role==='hub'?'darwin':'linux'));
+  return tree.files.reduce((total,file)=>total+file.size,0);
+}
+
 function stageTree(bytes: Buffer, site: Site, worker: WireStage): Tree {
   check(site.runDir === join(site.root, "roam/deploy/runs") && canonical(site.root) &&
     worker.manifest.artifact.name === "tree.json" && worker.manifest.artifact.sha256 === worker.workerSha256 &&

@@ -1,7 +1,7 @@
 import {helperPins} from './deploy-helper-fixture';
 import {inertNotice} from '../deploy-legacy-shim';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { SessionId, TerminalAddress } from '@spider/herdr/contracts';
@@ -11,11 +11,16 @@ import { journalStep } from '../deploy-action';
 import { withMigrationRecord } from '../deploy-ledger-grant';
 import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { trialJournal } from './deploy-ledger-journal-fixture';
-import { replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
-import { workerPins } from '../fleet-record';
+import { migrationJournal, replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
+import { recordIO, workerPins } from '../fleet-record';
+import { failedPause } from '../deploy-pause-hold';
+import { localCheckpoint } from '../deploy-site-fence';
+import { revokeSitePermits } from '../deploy-ledger-site-evidence';
+import { runDeployJob } from '../deploy-job';
+import { driverJournal } from '../fleet-driver-journal';
 import * as applyStop from '../deploy-ledger-pause';
 import { drainRoster } from '../deploy-drain';
-import { actionId, artifactPath, canonicalJson, encodeReceipt, encodeRequest, type Artifact, type Provider, type Request, type Session, type Site } from '../deploy-wire';
+import { actionId, artifactPath, jobArgv, jobExit, parseReceipt, canonicalJson, encodeReceipt, encodeRequest, type Artifact, type Provider, type Request, type Session, type Site } from '../deploy-wire';
 import { stoppedCensus } from '../deploy-recovery-census';
 import { journalFenceProviders, refreshStopPermit, migrationPause, checkStopSet, identifyPiChild, configuredMcpChild, type FencePorts, type StopDriver, type KnownPiChild } from '../deploy-ledger-pause';
 
@@ -537,7 +542,7 @@ const applyFactory = (applyStop as unknown as {journalApplyFenceProviders?:Apply
   const unavailable:Provider={async act(){throw Error('apply-stop-unavailable');},async observe(){throw Error('apply-stop-unavailable');}};
   return {pause:unavailable,stop:unavailable};
 });
-async function applyFleet() {
+async function applyFleet(mode:'apply'|'trial'='apply') {
   const f=fleet(2), [one,two]=f.nodes;
   one.site.role='hub';one.clock.advance(500000);
   const first=await one.ports.local!.authorize(one.site,one.q,one.inputs);
@@ -548,8 +553,8 @@ async function applyFleet() {
   const release=digest('inputs');
   const spec:MigrationSpec={version:3,run,hub,machines,homes:rows.map(r=>r.home),schema:15,readyAt:1000,releaseSha256:release,
     archiveSha256:release,runtime:'node',build:fixtureBuild,rosterSha256:release,drainBudgetMs:120000,scopeSha256:release,authoritySha256:release,
-    settings,...workerPins(run,workers),generations:Object.fromEntries(machines.map(m=>[m,1])),cutPin:{attempt:run,sha256:release,bytes:1},
-    cut:{id:'ledger-v15',mode:'apply',attempt:run,approval:release,scope:release,release,old:workers,helper:helperPins(machines,release),helperManifestSha256:release,policy:release,
+    settings,...workerPins(run,workers),generations:Object.fromEntries(machines.map(m=>[m,mode==='trial'?2:1])),cutPin:{attempt:run,sha256:release,bytes:1},
+    cut:{id:'ledger-v15',mode,attempt:run,approval:release,scope:release,release,old:workers,helper:helperPins(machines,release),helperManifestSha256:release,policy:release,
       window:{start:1000,end:999999999},environment:'isolated'}};
   const policy:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>digest(canonicalJson({parent,machine,verb,inputSha256,ordinal})),
     verify:()=>true,beforeIntent:async()=>true,confirmedRevocations:()=>machines};
@@ -566,7 +571,7 @@ async function applyFleet() {
     intentAt:entry.intentAt,specSha256:current.specSha256,workerSha256:workers[hub],inputsSha256:entry.inputsSha256??null,
     input:{name:'spec.json',sha256:current.specSha256,bytes:Buffer.byteLength(canonicalJson(spec))}});
   const pause=request(current.targets.find(t=>t.target===hub)!.history.at(-1)!);
-  const shim={...pause,action:digest('apply-shim')};
+  const shim={...pause,action:actionId(pause.action,hub,'pause',pause.specSha256,0)};
   let savedPermit:Artifact|undefined, crash=false, realIntent=false;
   const refreshed:string[]=[];
   const ports:FencePorts={...one.ports,
@@ -645,7 +650,7 @@ async function applyFleet() {
     onTestFinished(()=>read.mockRestore());
     realIntent=true;
   }
-  return {f,one,two,rows,ports,bind,pauseSite,stop,completeStop,refreshed,getCurrent:()=>current,setCurrent:(v:MigrationState)=>{current=v;},
+  return {f,one,two,rows,ports,bind,pauseSite,pause,spec,policy,journal,inputs,stop,completeStop,refreshed,getCurrent:()=>current,setCurrent:(v:MigrationState)=>{current=v;},
     setCrash:(v:boolean)=>{crash=v;},prepareRealIntent,withRecord:<T>(work:()=>T)=>withMigrationRecord(journal.log,spec,policy,work)};
 }
 
@@ -741,4 +746,90 @@ it.each(['checkpointDrift','readbackMissing','markerCrash','timer'] as const)('r
 it('withholds the stop permit on a failed inert shim readback',async()=>{
   const n=fleet().nodes[0];n.state.shimDrift=true;
   await expect(n.pause()).rejects.toThrow();expect(n.state.legacy).toBe(true);expect(n.pin()).toBeUndefined();
+});
+
+it('restores a trial after a failed pause shim readback, without issuing a permit or completing the trial',async()=>{
+  const {spec,policy,journal,one,ports,pause,getCurrent,inputs}=await applyFleet('trial');
+  // Trim the fixture to the actual pause intent before invoking the job.
+  journal.log.journal.length=journal.log.revision=getCurrent().revision;
+  const root=one.site.runDir;
+  Object.assign(one.site,{root,agentDir:root,runDir:join(root,'roam/deploy/runs')});
+  const site=one.site,at={run,action:pause.action,slot:'act'};
+  const put=(slot:string,name:string,bytes:Buffer)=>writeFileSync(join(one.slot(pause,slot),name),bytes,{mode:0o600,flag:'wx'});
+  put('act','request.json',encodeRequest(pause));put('in','spec.json',Buffer.from(canonicalJson(spec)));
+  put('inputs','inputs.json',Buffer.from(canonicalJson(inputs)));
+  for(const ref of [inputs.roster,inputs.writers,inputs.external,inputs.proof,inputs.stage]){
+    const dir=one.slot({...pause,action:ref.from.action},ref.from.slot);
+    writeFileSync(join(dir,ref.artifact.name),ref.artifact.name,{mode:0o600,flag:'wx'});
+  }
+  writeFileSync(join(root,'roam/config.json'),'{}',{mode:0o600,flag:'wx'});
+  const checkpoint=localCheckpoint(site,at,spec.generations[one.machine]);
+  const local=ports.local!;
+  const fence=journalFenceProviders({...ports,local:{...local,revoke:()=>revokeSitePermits(getCurrent(),site),
+    async authorize(target,request,input){
+      const saved=await local.authorize(target,request,input);
+      return {...saved,...checkpoint,async close(){
+        const fence=await checkpoint.close();one.state.startedAt=fence.startedAt;return fence;
+      },guard:async()=>null,process:{...saved.process,now:Date.now},
+        async journal(ref){put('act','site-inhibition.json',Buffer.from(canonicalJson(ref)));}};
+    }},async inhibit(){
+      const bytes=canonicalJson({version:1,run,generation:2,source:at,prior:inputs.external.artifact.sha256});
+      put('act','journal.json',Buffer.from(bytes));
+      return {check:{ok:true,strictness:'migration'},journal:{from:at,artifact:artifact('journal.json',bytes)}};
+    }},spec.settings[one.machine]);
+  const args=jobArgv('/node','/entry',pause,root,'act').slice(4);
+  const code=await withMigrationRecord(journal.log,spec,policy,()=>runDeployJob(site,args,Buffer.alloc(0),
+    {out(){},err(){}},new Map([['pause',fence.pause]])));
+  expect(code).toBe(jobExit.failed);
+  expect(parseReceipt(readFileSync(artifactPath(site,run,pause.action,'act','receipt.json'))).outcome).toBe('failed');
+  expect(one.state.legacy).toBe(true);
+  const evidence=JSON.parse(readFileSync(artifactPath(one.site,run,pause.action,'act','pause-hold.json'),'utf8'));
+  expect(evidence.request).toBe(digest(encodeRequest(pause).toString()));
+  expect(evidence.fence.generation).toBe(spec.generations[one.machine]);
+  expect(existsSync(artifactPath(one.site,run,pause.action,'act','ledger-permit.json'))).toBe(false);
+  journal.add({kind:'failed',step:'pause',target:one.machine,action:pause.action,reason:'explicit-failure'});
+  const dir=join(one.site.runDir,run);
+  for(const [name,value] of [['spec',spec],['fleet',journal.log]] as const)
+    writeFileSync(join(dir,`${name}.json`),canonicalJson(value),{flag:'wx',mode:0o600});
+  const clock=vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
+  onTestFinished(()=>clock.mockRestore());
+  const record=migrationJournal(dir,spec,{...policy,confirmedRevocations:(_,request)=>request.sites.map(s=>s.machine)});
+  const unexpected=async():Promise<never>=>{throw Error('unexpected dispatch');};
+  const recovery=driverJournal(record,{check:unexpected,read:unexpected,plan:unexpected,copy:unexpected,inputs:unexpected,
+    cold:unexpected,observe:unexpected,dispatch:unexpected,settle:unexpected,revoke:async()=>one.ports.local!.revoke(),
+    async restore(state,plan){
+      expect(plan).toBeNull();
+      expect(state.roots.map(r=>r.intent.target)).toEqual([one.machine]);
+      expect(failedPause(state,site,pause)?.ref.artifact.name).toBe('pause-hold.json');
+      const {action}=state.roots[0].intent;
+      const pin={machine:one.machine,ref:ref('restored.json',action)};
+      return [{kind:'proof',role:'restored',pin,observation:{...pin.ref,from:{run,action,slot:`observe-${'1'.repeat(32)}`}},expiresAt:2000}];
+    }});
+  expect(await recovery.recoverTrial!(await recovery.fleet.openRun(dir),new Map())).toBe('trial-restored');
+  expect(await record.read()).toMatchObject({outcome:'trial-restored',firstApply:null,progress:{plan:null}});
+});
+
+it('recovers an already paused peer from its receipt when another proof fails before the permit barrier',async()=>{
+  const {spec,policy,journal,one,ports,pause,getCurrent}=await applyFleet('trial');
+  one.state.generation=spec.generations[one.machine];
+  const dir=one.slot(pause,'act');
+  const result=await journalFenceProviders(ports,spec.settings[one.machine]).pause.act(one.site,pause);
+  const permit=result.artifacts!.find(a=>a.name==='ledger-permit.json')!;
+  writeFileSync(join(dir,'request.json'),encodeRequest(pause),{mode:0o600,flag:'wx'});
+  writeFileSync(join(dir,'receipt.json'),encodeReceipt({version:1,run,action:pause.action,role:'act',nonce:pause.nonce,
+    boot:one.clock.boot,machine:one.machine,workerSha256:pause.workerSha256,outcome:'success',effectSha256:result.sha256,
+    artifacts:[permit,{name:result.name,sha256:result.sha256,bytes:result.bytes}]}),{mode:0o600,flag:'wx'});
+  journal.log.journal.length=journal.log.revision=getCurrent().revision+3;
+  const peer=journal.log.journal.at(-1)!,success=journal.log.journal.at(-3)!.event;
+  if(peer.event.kind!=='success' || success.kind!=='success')throw Error('pause missing');
+  success.digest=result.sha256;
+  peer.event={kind:'failed',action:peer.event.action,target:peer.event.target,step:'pause',reason:'explicit-failure'};
+  const replay=()=>replayMigration(journal.log,spec,{...policy,confirmedRevocations:(_,request)=>request.sites.map(s=>s.machine)});
+  expect(()=>applyStop.restorationPermit(replay(),one.site,pause)).toThrow();
+  journal.add({kind:'revoke-permits'});journal.begin('restore',one.machine);
+  const state=replay();
+  expect(state.proofs).toHaveLength(0);
+  expect(applyStop.restorationPermit(state,one.site,pause).artifact).toEqual(permit);
+  writeFileSync(join(dir,'ledger-permit.json'),'{}');
+  expect(()=>applyStop.restorationPermit(state,one.site,pause)).toThrow();
 });

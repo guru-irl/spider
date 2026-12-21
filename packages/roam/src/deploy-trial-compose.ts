@@ -1,4 +1,5 @@
 import {blockTrial,blockedTrial} from './deploy-owner';
+import {persistRecoveryHold} from './deploy-recovery-hold';
 import {bindConversion,type ConversionIO} from './deploy-ledger-conversion';
 import {verifyDecision} from './deploy-apply-decision';
 import {requireApplyState} from './fleet-migration';
@@ -83,7 +84,18 @@ export type TrialCompositionIO=Pick<JournalBindings,'verify'|'check'|'cold'|'obs
   confirmedRevocations:NonNullable<MigrationPorts['confirmedRevocations']>;
   target(state:MigrationState,member:ComposedSite):Promise<TargetTrial>;
 };
-export type ComposedTrial={record:MigrationJournal;journal:DriverJournal;ports:MigrationPorts};
+export async function recoverIncompleteManagers(state:MigrationState,target:(machine:Machine)=>Promise<Pick<TargetTrial,'recoverManager'>>,settled:boolean):Promise<void>{
+  for(const row of state.targets){
+    const pause=row.history.findLast(entry=>entry.intent.step==='pause');
+    if(!pause || pause.result?.kind==='success')continue;
+    const site=await target(row.target);
+    if(!site.recoverManager)throw Error('manager-recovery-unavailable');
+    const result=await site.recoverManager();
+    if(result==='recovered')throw Error('pause-recovery-incomplete');
+    if(settled && result==='pending')throw Error('manager-recovery-pending');
+  }
+}
+export type ComposedTrial={record:MigrationJournal;journal:DriverJournal;ports:MigrationPorts;recoverManagers(state:MigrationState,settled?:boolean):Promise<void>};
 export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,ComposedSite>,io:TrialCompositionIO):ComposedTrial {
   const {spec,roster}=structuredClone(header),hub=members.get(spec.hub);
   requireTrial(hub && (spec.cut.mode==='trial' || typeof io.applyAdmission==='function') && spec.snapshots && spec.retirement===1 && io.retirement && digest(roster)===spec.rosterSha256);
@@ -96,6 +108,7 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
     requireTrial(member && member.ctx.site.machine===m && state.specSha256===digest(spec));
     return io.target(state,member);
   };
+  const recoverManagers=(state:MigrationState,settled=false)=>recoverIncompleteManagers(state,m=>target(state,m),settled);
   const revoke=async(m:Machine,state:MigrationState)=>(await target(state,m)).revoke();
   const denied=async():Promise<never>=>{throw Error('trial-restore-read-only');};
   const base:Omit<MigrationPorts,'beforeIntent'>={verify:io.verify,retirement:io.retirement,confirmedRevocations:io.confirmedRevocations,
@@ -112,6 +125,7 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
         effect:denied,transfer:denied,inputs:denied,cold:denied,hubAct:denied,observe:denied};
     },
     async roster(state) {
+      await recoverManagers(state,true);
       const affected=changedTrialSites(state);
       const rows=await Promise.all(affected.map(async m=>{
         const sessions=await (await target(state,m)).roster();
@@ -193,7 +207,7 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
     }
     return state.revision>run.revision;
   };
-  return {record,journal,ports};
+  return {record,journal,ports,recoverManagers};
 }
 
 type ApprovedFiles=(machine:Machine,approved:import('./deploy-cut-approval').RetireScope)=>Promise<{expect:Buffer;protect:Buffer}>;
@@ -254,6 +268,11 @@ export async function uploadRetirement(hub:Site,machine:Machine,route:Pick<impor
   throw Error('retirement-upload-unverified');
 }
 
+export async function holdRecoveryFailure<T>(record:Pick<MigrationJournal,'read'>,work:()=>Promise<T>):Promise<T>{
+  try {return await work();}
+  catch(error){persistRecoveryHold(await record.read(),error);throw error;}
+}
+
 export type TrialOwnerIO={
   apply?:boolean;
   retirementFiles:ApprovedFiles;
@@ -280,18 +299,21 @@ export async function driveTrial(root:string,run:string,directory:string,io:Tria
   const members=new Map([...owner.sites].map(([machine,site])=>[machine,bindings.wrap?.(site)??site]));
   const trial=composeTrial(header,members,{...bindings,retirement:retirement.authority});
   await trial.record.open();
-  const {journal}=trial,initial=await journal.fleet.openRun(directory);
-  const {services,plugin,site,conversion}=await io.pipeline(owner,{...trial,...header});
-  const cut=header.spec.cut;
-  const preparation={...plugin.preparation,retirement:retirement.inputs};
-  const base=preparationPlugin({...plugin,preparation},mode);
-  if(mode==='apply' && !conversion)throw Error('apply-bindings-missing');
-  const migration=mode==='apply'?bindConversion(root,owner,members,trial.record,journal,base,conversion!):base;
-  const ports=composeDriver(initial,members,services,member=>{
-    const {pins,adapters}=site(member);
-    requireTrial(pins.priorGeneration+2===header.spec.generations[member.ctx.site.machine]);
-    return deploySite(initial,member,{...pins,preflight:{...pins.preflight,roster:header.roster}},bindSitePorts({...adapters,cut}));
-  },{journal,cut,migration});
-  const result=await drive(directory,ports);
-  if (mode==='apply'?result.outcome!=='completed' && result.outcome!=='apply-restored':result.outcome!=='trial-complete' && result.outcome!=='trial-restored') throw Error('trial-incomplete');
+  return holdRecoveryFailure(trial.record,async()=>{
+    const {journal}=trial,initial=await journal.fleet.openRun(directory);
+    await trial.recoverManagers(await trial.record.read());
+    const {services,plugin,site,conversion}=await io.pipeline(owner,{...trial,...header});
+    const cut=header.spec.cut;
+    const preparation={...plugin.preparation,retirement:retirement.inputs};
+    const base=preparationPlugin({...plugin,preparation},mode);
+    if(mode==='apply' && !conversion)throw Error('apply-bindings-missing');
+    const migration=mode==='apply'?bindConversion(root,owner,members,trial.record,journal,base,conversion!):base;
+    const ports=composeDriver(initial,members,services,member=>{
+      const {pins,adapters}=site(member);
+      requireTrial(pins.priorGeneration+2===header.spec.generations[member.ctx.site.machine]);
+      return deploySite(initial,member,{...pins,preflight:{...pins.preflight,roster:header.roster}},bindSitePorts({...adapters,cut}));
+    },{journal,cut,migration});
+    const result=await drive(directory,ports);
+    if (mode==='apply'?result.outcome!=='completed' && result.outcome!=='apply-restored':result.outcome!=='trial-complete' && result.outcome!=='trial-restored') throw Error('trial-incomplete');
+  });
 }

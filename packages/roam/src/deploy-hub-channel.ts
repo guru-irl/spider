@@ -125,6 +125,11 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
     requireHub(state.specSha256===sha && owner.sites.has(m),'target');
     const head=await deliver(m,state.revision);
     return {
+      async recoverManager(){
+        const result=await invoke(m,'recover-manager',{head,nonce:randomUUID()});
+        if(result.status==='held')throw Error(result.reason);
+        return result.status;
+      },
       async refresh(pin){
         const reply=await invoke(m,'refresh',{head,kind:'permit',pin});
         requireHub(reply.kind==='permit' && same(reply.pin,pin),'permit-mismatch');

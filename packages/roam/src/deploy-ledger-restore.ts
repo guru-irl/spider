@@ -1,3 +1,4 @@
+import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
 import {createManagerJobs} from './maintenance-jobs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -17,7 +18,7 @@ import { sources } from './deploy-ledger-managers';
 import { readMigrationRoster } from './deploy-ledger-site-evidence';
 import { recoveryRoster } from './deploy-recovery-roster';
 import { observeProcesses, type ProcessSnapshot } from './deploy-processes';
-import { captureLegacyShim } from './deploy-legacy-shim';
+import { captureLegacyShim,existingLegacyFence,verifyHeldLegacyRecovery,type ShimSnapshot } from './deploy-legacy-shim';
 import { parseLaunchEvidence } from './deploy-health';
 import { readAdmission, findBoundLaunch } from './deploy-admission';
 import { readPause } from './maintenance';
@@ -91,20 +92,24 @@ export async function executeTrialActor(state:MigrationState,site:Site,route:Pin
   const grant=await io.grant(root,q);
   check(grant && canonicalJson(grant.request)===canonicalJson(q),'trial-actor-grant-missing');
   const {plan,pin}=grant;
-  const pause=state.targets.find(t=>t.target===site.machine)?.history.find(e=>e.intent.step==='pause' && e.result?.kind==='success');
+  const saved=readMigrationRoster(state,site);
+  const pause=state.targets.find(t=>t.target===site.machine)?.history.find(e=>e.intent.step==='pause' && (e.result?.kind==='success' || saved.recovery));
   check(pause && plan.pause.action===pause.intent.action && plan.pause.nonce===pause.nonce && plan.pause.inputsSha256===pause.inputsSha256 &&
     plan.pause.specSha256===q.specSha256 && plan.generation===root.generation && pin.treeSha256===spec.cut.old[site.machine] &&
     canonicalJson(plan.route)===canonicalJson(route) && plan.sessions.every(s=>s.core===route.coreId));
-  const saved=readMigrationRoster(state,site);
   check(canonicalJson(saved.pause)===canonicalJson(plan.pause) && canonicalJson(saved.inputs.external)===canonicalJson(plan.external) &&
     canonicalJson(saved.roster.sessions)===canonicalJson(plan.sessions),'trial-actor-roster-drift');
   const capability=saved.inputs.proof;
   const capabilityBytes=privateBytes(artifactPath(site,q.run,capability.from.action,capability.from.slot,capability.artifact.name),1048576);
-  const legacy=checked(capabilityBytes,capability) as {version:number;machine:Machine;run:string;cut:string;wrapper:string;shim:{path:string;sha256:string}};
+  const legacy=checked(capabilityBytes,capability) as {version:number;machine:Machine;run:string;cut:string;wrapper:string;shim:Omit<ShimSnapshot,'bytes'>};
   check(capability.artifact.name==='legacy-capability.json' && legacy.version===1 && legacy.machine===site.machine && legacy.run===q.run &&
     legacy.cut===hash(encode(spec.cut)) && legacy.wrapper!==legacy.shim.sha256,'trial-capability-unproven');
   function wrapper() {
-    check(captureLegacyShim(legacy.shim.path).sha256===legacy.wrapper,'trial-wrapper-unproven');
+    if(saved.recovery){
+      const from={run:q.run,action:saved.recovery.shimAction,slot:'act'},journal=existingLegacyFence(site,from,legacy.shim);
+      check(journal,'pause-shim-unproven');
+      verifyHeldLegacyRecovery(site,from,journal,legacy.shim,saved.recovery.ref);
+    } else check(captureLegacyShim(legacy.shim.path).sha256===legacy.wrapper,'trial-wrapper-unproven');
   }
   wrapper();
   const scope=await recoveryRoster(state,site,plan.sessions,io.observe??observeProcesses);
@@ -125,10 +130,16 @@ export async function executeTrialActor(state:MigrationState,site:Site,route:Pin
         },
         async observePause(s,original){
           const a=await readAdmission(s.root), marker=readPause(s.root);
-          const proof=state.proofs.find(p=>p.kind==='permit' && p.pin.machine===s.machine && p.pin.ref.from.action===original.action);
-          check(proof && a.state==='valid' && a.mode==='closed' && a.run===q.run && a.generation===root.generation &&
+          check(a.state==='valid' && a.mode==='closed' && a.run===q.run && a.generation===root.generation &&
             marker && 'run' in marker && marker.run===q.run && canonicalJson(original)===canonicalJson(saved.pause),'trial-closed-pause-missing');
-          const ref=proof.pin.ref;
+          if (saved.recovery) {
+            const {fence,binding,journal}=saved.recovery;
+            check(!affected.length && fence.boot===await localBootId() && fence.generation===a.generation &&
+              canonicalJson(journal)===canonicalJson(plan.journal));
+            return {state:'closed',journal,binding,run:q.run,generation:a.generation,
+              startedAt:fence.startedAt,expiresAt:fence.startedAt+spec.drainBudgetMs};
+          }
+          const ref=restorationPermit(state,s,original);
           const bytes=privateBytes(artifactPath(s,q.run,original.action,'act',ref.artifact.name),1048576);
           const permit=checked(bytes,ref) as {kind:string;strictness:string;journal:Ref;binding:string;fence:{generation:number;startedAt:number;boot:string}};
           check(ref.artifact.name==='ledger-permit.json' && permit.kind==='permit' && permit.strictness==='migration' &&

@@ -6,6 +6,7 @@ import {serviceMode} from './deploy-inhibit-managers';
 import {observeRestarters,sources} from './deploy-ledger-managers';
 import {artifactPath,canonicalJson,strictFleetJson,type Site} from './deploy-wire';
 import {privateBytes,publishEvidence} from './fleet-observe';
+export {recoverJournaledManager} from './deploy-manager-recovery';
 
 type At=Ref['from'];
 function check(ok:unknown):asserts ok {if(!ok)throw Error('manager-transition');}

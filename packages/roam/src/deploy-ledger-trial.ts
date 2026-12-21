@@ -33,9 +33,9 @@ type Saved = {saved:Session; transcript:Transcript; stopped:boolean; recovered:P
 type Baseline = {run:string; machine:MachineId; generation:number; cut:Digest; build:Digest; install:false; firstApply:null;
   syncRevoked:true; launchesRevoked:true; delivery:Digest|null; unknown:0};
 type Service = {label:string; active:boolean; definitionSha256:Digest};
-type Arm = Baseline & {approval:Approval; core:string; at:At; plan:Pin|null; shim:{mode:number;sha256:Digest}; wrapper:WrapperPin;
-  capability:Ref; journal:Ref; permit:Ref; completed:Pin|null; clean:boolean; armed:Digest;
-  services:Service[]; admission:'roster'; owners:Saved[]};
+type Arm = Baseline & {approval:Approval; core:string; at:At; plan:Pin|null; shim:{mode:number;sha256:Digest};
+  capability:Ref; journal:Ref; completed:Pin|null; clean:boolean; armed:Digest;
+  services:Service[]; admission:'roster'; owners:Saved[]} & ({permit:Ref;wrapper:WrapperPin}|{pauseHold:Ref;shimRecovery:Ref});
 type Broker = {pid:number; birth:string; boot:string; build:Digest; clients:string[]};
 type SiteState = {arm:Pin; prior:Arm; launches:Pin[]; bindings:BoundLegacyLaunch[]; owners:{owner:Session;transcript:Transcript}[]};
 const limit = 1024 * 1024;
@@ -93,19 +93,23 @@ function baseline(c:Cut,run:string,machine:string,generation:number,delivery:Dig
 }
 function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly Session[],plan:Ref|null):Arm {
   const arm = value as Arm;
-  const {generation,delivery,approval,core,at,shim,services,wrapper,owners,capability,journal,permit,completed} = arm;
+  const {generation,delivery,approval,core,at,shim,services,owners,capability,journal,completed} = arm;
+  const pause='permit' in arm?{permit:arm.permit,wrapper:arm.wrapper}:{pauseHold:arm.pauseHold,shimRecovery:arm.shimRecovery};
+  if ('pauseHold' in arm) check(plan===null && delivery===null && arm.pauseHold.artifact.name==='pause-hold.json' &&
+    arm.pauseHold.from.slot==='act' && arm.pauseHold.from.action===journal.from.action && owners.every(o=>!o.stopped && !o.recovered));
   approved(approval,c); location(at,run); check(at.slot==='act');
   check(text(core) && (machine===approval.hub || approval.peers.some(p=>p.uuid===machine && p.core===core)));
-  equal(arm,{...baseline(c,run,machine,generation,delivery),approval,core,at,shim,services,wrapper,owners,admission:'roster',plan:arm.plan,
-    clean:plan!==null,armed:wrapper.wrapperSha256,capability,journal,permit,completed});
-  for (const ref of [capability,journal,permit,wrapper.wrapper]) reference(ref,run);
+  equal(arm,{...baseline(c,run,machine,generation,delivery),approval,core,at,shim,services,owners,admission:'roster',plan:arm.plan,
+    clean:plan!==null,armed:'permit' in arm?arm.wrapper.wrapperSha256:shim.sha256,capability,journal,...pause,completed});
+  for (const ref of [capability,journal,'permit' in arm?arm.permit:arm.pauseHold,'permit' in arm?arm.wrapper.wrapper:arm.shimRecovery]) reference(ref,run);
   if (completed!==null) producer(completed,machine,run);
-  equal(wrapper,{wrapper:wrapper.wrapper,wrapperSha256:wrapper.wrapper.artifact.sha256,originalShimSha256:shim.sha256});
+  if('permit' in arm)equal(arm.wrapper,{wrapper:arm.wrapper.wrapper,wrapperSha256:arm.wrapper.wrapper.artifact.sha256,originalShimSha256:shim.sha256});
+  else check(arm.shimRecovery.artifact.name==='shim-recovered.json' && arm.shimRecovery.from.slot==='act');
   if (plan) {
     check(arm.plan && digest(delivery)); producer(arm.plan,approval.hub,run); equal(arm.plan.ref,plan);
   } else check(arm.plan===null);
   keys(shim,'mode sha256');
-  check(uint(shim.mode) && shim.mode<=0o7777 && digest(shim.sha256) && wrapper.wrapperSha256!==shim.sha256);
+  check(uint(shim.mode) && shim.mode<=0o7777 && digest(shim.sha256) && ('pauseHold' in arm || arm.wrapper.wrapperSha256!==shim.sha256));
   check(Array.isArray(services) && new Set(services.map(s=>s.label)).size===services.length);
   for (const s of services) {
     keys(s,'label active definitionSha256'); check(text(s.label) && typeof s.active==='boolean' && digest(s.definitionSha256));
@@ -123,6 +127,7 @@ function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly
 // The launcher verifies the complete terminal command. Only the explicit Pi
 // options, never the environment or launch credential, cross this boundary.
 function launchEvidence(owner:Session,bound:BoundLegacyLaunch,prior:Arm,row:Saved,c:Cut) {
+  check('wrapper' in prior);
   const {run,machine,generation,delivery,wrapper} = prior;
   const {saved,transcript} = row;
   parseSession(owner);
@@ -142,7 +147,8 @@ function launchEvidence(owner:Session,bound:BoundLegacyLaunch,prior:Arm,row:Save
     bound,selection};
 }
 
-type Sample = SiteState & {brokers:Broker[]};
+type AdmissionRecovery = {closed:Ref;receipt:Ref};
+type Sample = SiteState & {brokers:Broker[];admissionRecovery?:AdmissionRecovery};
 function checkBrokers(state:Sample) {
   const {brokers,prior,owners} = state;
   const clients:string[] = [];
@@ -161,18 +167,35 @@ function verified(c:Cut,state:Sample,final:boolean) {
   const {prior,launches,owners} = state;
   const {machine,run,generation,delivery,services,shim} = prior;
   return {...baseline(c,run,machine,generation,delivery),services,shim,launches,owners,
-    brokers:state.brokers,admission:final?'normal':'roster',triggersRestored:final};
+    brokers:state.brokers,admission:final?'normal':'roster',triggersRestored:final,
+    ...(final && 'pauseHold' in prior?{admissionRecovery:state.admissionRecovery}:{})};
 }
 async function verify(d:Driver,p:RestorePorts,state:SiteState,final:boolean) {
   const {prior,launches} = state;
   await d.check();
   const pin = !final && prior.completed ? prior.completed : await p.verify(prior.machine,launches);
   const data = await read(d,prior.machine,pin);
-  const brokers = (data as {brokers:Broker[]}).brokers;
-  const sample = {...state,brokers};
+  const {brokers,admissionRecovery} = data as {brokers:Broker[];admissionRecovery?:AdmissionRecovery};
+  const sample = {...state,brokers,...(admissionRecovery?{admissionRecovery}:{})};
   checkBrokers(sample);
+  if(final && 'pauseHold' in prior){
+    check(admissionRecovery);
+    keys(admissionRecovery,'closed receipt');
+    const {closed,receipt}=admissionRecovery;
+    for(const ref of [closed,receipt])reference(ref,prior.run);
+    check(closed.from.slot==='act' && closed.artifact.name==='closed-pause.json' && receipt.from.slot==='act' && receipt.artifact.name==='admission-restored.json');
+    const load=async(ref:Ref)=>{const bytes=await d.read(prior.machine,ref);check(bytes.length===ref.artifact.bytes && hash(bytes)===ref.artifact.sha256);return parse(bytes);};
+    const row=await load(closed) as {version:number;request:{action:string;run:string;target:string;step:string};pause:{action:string;run:string;target:string;step:string};
+      observation:{run:string;generation:number;journal:Ref;state:string}};
+    check(row.version===1 && row.request.action===closed.from.action && row.request.run===prior.run && row.request.target===prior.machine && row.request.step==='resume' &&
+      row.pause.action===prior.pauseHold.from.action && row.pause.run===prior.run && row.pause.target===prior.machine && row.pause.step==='pause' &&
+      row.observation.run===prior.run && row.observation.generation===prior.generation && ['closed','drained'].includes(row.observation.state));
+    equal(row.observation.journal,prior.journal);
+    equal(await load(receipt),{version:1,run:prior.run,machine:prior.machine,generation:prior.generation,mode:'normal',
+      previous:closed.artifact.sha256,journal:prior.journal.artifact.sha256});
+  }
   equal(data,verified(d.cut,sample,final));
-  return {pin,brokers};
+  return {pin,brokers,admissionRecovery};
 }
 
 type Restored = Sample & {finish:Pin; observation:Pin};
@@ -257,6 +280,19 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
     const rows = roster.filter(r=>r.home.machine===machine);
     const arm = await p.restore(machine);
     const prior = validateArm(await read(d,machine,arm),cut,run,machine,rows,plan);
+    if ('pauseHold' in prior) {
+      const last=targets.find(t=>t.target===machine)?.history.at(-1);
+      check(recovering && last?.intent.step==='pause' && last.intent.action===prior.pauseHold.from.action &&
+        last.result?.kind==='failed' && last.result.reason==='explicit-failure' && !targets.some(t=>t.history.some(e=>e.intent.step==='stop')));
+      const hold=await d.read(machine,prior.pauseHold);
+      check(hold.length===prior.pauseHold.artifact.bytes && hash(hold)===prior.pauseHold.artifact.sha256);
+      equal((parse(hold) as {journal:Ref}).journal,prior.journal);
+      const data=await d.read(machine,prior.shimRecovery);
+      check(data.length===prior.shimRecovery.artifact.bytes && hash(data)===prior.shimRecovery.artifact.sha256);
+      const receipt=parse(data) as {version:number;kind:string;run:string;machine:string;hold:string;sha256:string;mode:number;previous:string;journal:string};
+      check(receipt.version===1 && receipt.kind==='shim-recovery' && receipt.run===run && receipt.machine===machine &&
+        receipt.hold===prior.pauseHold.artifact.sha256 && receipt.sha256===prior.shim.sha256 && receipt.mode===prior.shim.mode && digest(receipt.previous) && digest(receipt.journal));
+    }
     if(prior.delivery===null) check(recovering && !(d.run as MigrationState).children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success'));
     check(prior.approval.hub===hub && (controller===null || prior.approval.controller===controller) && prior.approval.archiveSha256===spec.archiveSha256);
     distinct(rows);
@@ -309,10 +345,10 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
   }
   const restored:Restored[] = [];
   for (const s of guarded) {
-    const {pin:observation,brokers} = await verify(d,p,s,true);
+    const {pin:observation,brokers,admissionRecovery} = await verify(d,p,s,true);
     equal(brokers,s.brokers);
     check(observation.ref.from.slot!==s.finish.ref.from.slot);
-    restored.push({...s,observation});
+    restored.push({...s,...(admissionRecovery?{admissionRecovery}:{}),observation});
   }
   await d.check();
   return publish(d,{version:1,cut,from:states[0].prior.at,plan,restored,
@@ -377,11 +413,13 @@ export async function requireTrial(root:string,approval:Approval,cut:Cut,binding
 }
 
 function stable(r:Receipt) {
-  return {...r,restored:r.restored.map(({prior,launches,bindings,owners,brokers})=>{
-    const original=prior.wrapper.wrapper.from;
-    const from={...original,slot:original.slot.startsWith('observe-')?'observe':original.slot};
-    return {launches,bindings,owners,brokers,prior:{...prior,completed:null,owners:prior.owners.map(o=>({...o,recovered:null})),
-      wrapper:{...prior.wrapper,wrapper:{...prior.wrapper.wrapper,from}}}};
+  return {...r,restored:r.restored.map(({prior,launches,bindings,owners,brokers,admissionRecovery})=>{
+    const loader='wrapper' in prior ? (()=>{
+      const original=prior.wrapper.wrapper.from;
+      const from={...original,slot:original.slot.startsWith('observe-')?'observe':original.slot};
+      return {wrapper:{...prior.wrapper,wrapper:{...prior.wrapper.wrapper,from}}};
+    })() : {};
+    return {launches,bindings,owners,brokers,...(admissionRecovery?{admissionRecovery}:{}),prior:{...prior,completed:null,owners:prior.owners.map(o=>({...o,recovered:null})),...loader}};
   })};
 }
 function matches(pin:Pin,value:unknown,machine:string,run:string) {

@@ -1,16 +1,30 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished,vi } from 'vitest';
+import {localBootId} from '@spider/herdr/sessions/id-lock';
+import {beginPause} from '../maintenance';
 import { scratchDbPath } from '@spider/db-core/testutil';
 import { managerTransition } from '../deploy-manager-transition';
+import * as transitions from '../deploy-manager-transition';
 import { grantService,readAdmission,revokePermits,setAdmission } from '../deploy-admission';
-import { createRestarterControl, type InhibitionJournal, type PinnedCoreRoute } from '../deploy-inhibit';
+import { createRestarterControl, readRestarterInventory, type InhibitionJournal, type PinnedCoreRoute } from '../deploy-inhibit';
 import { ledgerSources, observeRestarters, type LedgerSources, type LedgerTrigger } from '../deploy-ledger-managers';
 import { checkLedgerInhibition, inhibitLedger, ledgerRestarterPorts, undoLedgerInhibition } from '../deploy-ledger-restarters';
 import type { ManagerCommandPorts } from '../maintenance-jobs';
-import {artifactPath, type Stage } from '../deploy-wire';
+import {artifactPath,canonicalJson, type Stage } from '../deploy-wire';
 import { deployFakes } from './deploy-fakes';
+import * as migration from '../fleet-migration';
+import * as handoff from '@spider/herdr/jobs/handoff';
+import * as siteRecords from '../deploy-site-record';
+import * as siteManagers from '../deploy-site-managers';
+import * as maintenanceJobs from '../maintenance-jobs';
+import {applyJobSource,siteHandlers} from '../deploy-site-handlers';
+import {recoverIncompleteManagers} from '../deploy-trial-compose';
+import {requireKeepRecoveryJoin} from '../deploy-site-manager-recovery';
+import {sessionDigest} from '../deploy-preflight';
+import {savePause} from '../maintenance-cli';
+import {actionId,encodeRequest,type Request,type TrialRequest} from '../deploy-wire';
 
 const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const session = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -18,7 +32,7 @@ const supervisor = 'spider-roam-supervisor-v0.service';
 const terminals = { t1: 't2' };
 
 import { hubServiceLabel } from '../launchd';
-async function fixture(options: { armed?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean } = {}) {
+async function fixture(options: { armed?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean;realPause?:boolean } = {}) {
   const root = mkdtempSync(join(dirname(scratchDbPath('ledger-restarts')), 'ledger-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'roam'), { mode: 0o700 });
@@ -30,8 +44,8 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
     return { run, action, slot: 'act' };
   }
   const route: PinnedCoreRoute = { socket: join(root, 'core.sock'), coreId: 'first' };
-  const state = { keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
-    active: !!options.running, core: 'first', boot: 'boot', lost: false, replacement: false, authorized: true,
+  const state = { keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', lostBefore:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
+    active: !!options.running, core: 'first', boot: options.realPause ? (await localBootId())! : 'boot', lost: false, replacement: false, authorized: true,
     coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: !!options.armed,
     listedExtra:'' };
   const changes: string[] = [];
@@ -56,16 +70,18 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
       }
       if (argv[2] === 'show') return reply([`Id=${supervisor}`, `ActiveState=${state.active ? 'active' : 'inactive'}`,
         `Job=${state.job}`, `UnitFileState=${state.login ? 'enabled' : 'disabled'}`, 'LoadState=loaded', `FragmentPath=${path}`,
-        'DropInPaths=', 'NeedDaemonReload=no', `MainPID=${state.active ? 22 : 0}`].join('\n'));
+        'DropInPaths=', 'NeedDaemonReload=no', `MainPID=${state.active ? state.pid : 0}`].join('\n'));
       if (argv[1] === 'print-disabled') return reply(`disabled services = {\n"${hub}" => ${state.login ? 'enabled' : 'disabled'}\n}`);
       if (argv[1] === 'print') return state.active ? reply(`${argv[2]} = {\n\tpath = ${path}\n\tstate = running\n\tpid = ${state.pid}\n}`)
         : { ...reply(''), code: 113, stderr: Buffer.from(`Could not find service "${hub}" in domain for user gui: ${manager.uid}`) };
+      if(state.lostBefore===(options.mac?argv[1]:argv[2]))throw Error('interrupted before effect');
       changes.push(argv.join(' '));
       if (argv[1] === 'disable' || argv[2]==='disable') state.login = false;
       else if (argv[1] === 'enable' || argv[2] === 'enable') state.login = true;
       else if (argv[2] === 'stop' || argv[1] === 'bootout') state.active = state.stuck;
+      else if (argv[2] === 'start' || argv[1] === 'bootstrap') {state.active=true;state.pid=23;state.birth='successor';}
       else throw Error('unexpected manager action');
-      if(state.lostAfter===argv[1]) throw Error('lost reply');
+      if(state.lostAfter===(options.mac?argv[1]:argv[2])) throw Error('lost reply');
       return reply('');
     } };
   const original = { address: 't1', createdAt: 10, pid: 7, birth: 'seven' };
@@ -111,6 +127,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
   const from = at('a');
   const { name, sha256, bytes } = await api.restarters(site, from, 'migration');
   const prior = { artifact: { name, sha256, bytes }, from };
+  if(options.realPause)expect((await beginPause(root,run)).status).toBe('paused');
   await setAdmission(root, run, 'closed');
   const pause=at('b');
   const file=(name:string)=>artifactPath(site,run,pause.action,pause.slot,name);
@@ -135,8 +152,174 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
     const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
     managerTransition(site,prior,pause,a.generation).verifyRestored(state.pid,state.birth);
   };
-  return { root, state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored,site,source,manager,route };
+  return { root, state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored,site,source,manager,route,prior,pause,definition,path,hub };
 }
+
+type RecoveryFixture=Awaited<ReturnType<typeof fixture>>;
+async function recoverManager(f:RecoveryFixture,latched=false) {
+  const recovery=(transitions as unknown as {recoverJournaledManager?:Function}).recoverJournaledManager;
+  expect(recovery).toBeTypeOf('function');
+  const admission=await readAdmission(f.root);if(admission.state!=='valid')throw Error('invalid admission');
+  const anchor={head:'a'.repeat(64),revision:7,logSha256:'b'.repeat(64),preparedSha256:'c'.repeat(64)};
+  return recovery!(f.site,f.prior,f.pause,admission.generation,{
+    anchor,async verifyAnchor(saved:unknown){expect(saved).toEqual(anchor);},
+    async authorize(){if(latched)throw Error('manager-recovery-after-latch');},
+    async prepare(){
+      await setAdmission(f.root,run,'services');
+      await grantService(f.root,{run,generation:admission.generation,label:f.manager.platform==='darwin'?f.hub:supervisor,
+        mode:f.manager.platform==='darwin'?'hub-v0':'supervisor-v0',definitionSha256:f.definition});
+    },
+    async birth(pid:number){return pid===f.state.pid?f.state.birth:null;},
+    async verifyActive(pid:number,birth:string){expect({pid,birth}).toEqual({pid:f.state.pid,birth:f.state.birth});},
+    async start(){await f.manager.run(f.manager.platform==='darwin'?['/bin/launchctl','bootstrap',`gui/${f.manager.uid}`,f.path]:
+      ['/usr/bin/systemctl','--user','start',supervisor]);},
+  });
+}
+async function interruptedManager(lostAt:'disable'|'bootout'|'stop',mac=true,before=false){
+  const f=await fixture({mac,running:true,linuxEnabled:!mac});
+  if(before)f.state.lostBefore=lostAt;else f.state.lostAfter=lostAt;
+  expect((await f.attempt()).check.ok).toBe(false);
+  expect(()=>readFileSync(f.file('manager-intent.json'))).not.toThrow();
+  f.state.lostBefore='';f.state.lostAfter='';return f;
+}
+
+it('writes a chained no-op receipt when the original manager remains at baseline',async()=>{
+  const f=await interruptedManager('disable',true,true);
+  expect(f.state).toMatchObject({login:true,active:true});
+  expect(f.changes.some(change=>change.includes('disable'))).toBe(false);
+  const before=[...f.changes],receipt=await recoverManager(f);
+  expect(f.changes).toEqual(before);
+  const saved=JSON.parse(readFileSync(f.file('manager-recovery.json'),'utf8'));
+  const intent=readFileSync(f.file('manager-intent.json')),begin=readFileSync(f.file('manager-recovery-begin.json'));
+  expect(JSON.parse(begin.toString())).toMatchObject({previous:createHash('sha256').update(intent).digest('hex')});
+  expect(saved).toMatchObject({previous:createHash('sha256').update(begin).digest('hex'),id:f.hub,enabled:true,active:true});
+  expect(await recoverManager(f)).toEqual(receipt);
+});
+
+it.each([{mac:true,lost:'bootout' as const},{mac:false,lost:'stop' as const}])
+('restores a disabled and stopped $lost manager to its journaled baseline',async({mac,lost})=>{
+  const f=await interruptedManager(lost,mac);expect(f.state.active).toBe(false);expect(f.state.login).toBe(false);
+  await recoverManager(f);
+  expect(f.state).toMatchObject({login:true,active:true,pid:23,birth:'successor'});
+  expect(JSON.parse(readFileSync(f.file('manager-recovery.json'),'utf8'))).toMatchObject({id:mac?f.hub:supervisor,enabled:true,active:true});
+});
+
+it('converges after a lost reply midway through manager recovery',async()=>{
+  const f=await interruptedManager('bootout');f.state.lostAfter='enable';
+  await expect(recoverManager(f)).rejects.toThrow();
+  expect(f.state.login).toBe(true);expect(()=>readFileSync(f.file('manager-recovery.json'))).toThrow();
+  f.state.lostAfter='';await recoverManager(f);
+  expect(f.state).toMatchObject({login:true,active:true,pid:23,birth:'successor'});
+  const before=[...f.changes];await recoverManager(f);expect(f.changes).toEqual(before);
+});
+
+it('adopts a manager that started before its recovery reply was lost',async()=>{
+  const f=await interruptedManager('bootout');f.state.lostAfter='bootstrap';
+  await expect(recoverManager(f)).rejects.toThrow();
+  expect(f.state).toMatchObject({login:true,active:true,pid:23,birth:'successor'});
+  expect(()=>readFileSync(f.file('manager-recovery.json'))).toThrow();
+  f.state.lostAfter='';const before=[...f.changes];await recoverManager(f);expect(f.changes).toEqual(before);
+});
+
+it.each(['before-disable','after-disable','after-stop'] as const)
+('records the manager effect but holds incomplete site recovery: %s',async(interrupted)=>{
+  const f=await fixture({mac:true,running:true,realPause:true,cold:true});
+  const admission=await readAdmission(f.root);if(admission.state!=='valid')throw Error('admission');
+  const digest=(v:unknown)=>createHash('sha256').update(Buffer.isBuffer(v)?v:Buffer.from(canonicalJson(v))).digest('hex');
+  const mode=interrupted==='after-stop'?'apply':'trial';let latched=false;
+  const spec={run,workers:{[f.site.machine]:'c'.repeat(64)},generations:{[f.site.machine]:admission.generation},cut:{mode}};
+  const specSha256=digest(spec),nonce=session;
+  f.pause.action=actionId(run,f.site.machine,'pause',specSha256,0);
+  mkdirSync(join(f.site.runDir,run,f.pause.action,'act'),{recursive:true,mode:0o700});
+  if(interrupted==='before-disable')f.state.lostBefore='disable';
+  else f.state.lostAfter=interrupted==='after-disable'?'disable':'bootout';
+  expect((await f.attempt()).check.ok).toBe(false);f.state.lostBefore='';f.state.lostAfter='';
+  const job={label:f.hub,mode:'hub-v0' as const,node:'/node',path:'/bin',active:true as const,pid:22,birth:'22',definitionSha256:f.definition};
+  const save=(name:string,value:unknown)=>{
+    const bytes=Buffer.from(canonicalJson(value)),path=artifactPath(f.site,run,f.prior.from.action,'act',name);
+    writeFileSync(path,bytes,{mode:0o600});return {from:f.prior.from,artifact:{name,bytes:bytes.length,sha256:digest(bytes)}};
+  };
+  const writers=save('writers.json',{}),roster=save('roster.json',{strictness:'migration',jobs:[job],sessions:[],external:f.prior.artifact});
+  const proof=save('proof.json',{}),input={roster,external:f.prior,writers,proof,stage:proof,pauseAction:f.pause.action};
+  const q:Request={version:1,role:'act',run,parent:run,target:f.site.machine,step:'pause',verb:'pause',action:f.pause.action,
+    specSha256,workerSha256:spec.workers[f.site.machine],revision:2,ordinal:0,nonce,intentAt:1000,inputsSha256:digest(input),
+    input:{name:'spec.json',sha256:specSha256,bytes:Buffer.byteLength(canonicalJson(spec))}};
+  mkdirSync(join(f.site.runDir,run,f.pause.action,'inputs'),{mode:0o700});
+  writeFileSync(join(f.site.runDir,run,f.pause.action,'inputs','inputs.json'),canonicalJson(input),{mode:0o600});
+  const started={pid:99999999,birth:'prior-worker'},prepared={request:q,owner:started,boot:f.state.boot,
+    admission:{state:'valid',mode:'normal',run:null,generation:admission.generation-2}};
+  writeFileSync(f.file('request.json'),encodeRequest(q),{mode:0o600});writeFileSync(f.file('started.json'),canonicalJson(started),{mode:0o600});
+  writeFileSync(f.file('prepared.json'),canonicalJson(prepared),{mode:0o600});
+  const history=[{intent:{step:'stage',action:f.prior.from.action},result:{kind:'success'}},{intent:{step:'pause',action:f.pause.action},
+    result:{kind:'failed'},inputsSha256:q.inputsSha256,revision:q.revision,ordinal:0,nonce,intentAt:q.intentAt}];
+  const state={spec,specSha256,revision:2,outcome:'active',targets:[{target:f.site.machine,history}],events:[],firstApply:null};
+  const raw={spec,specSha256,revision:2,start:{},journal:[{},{}]},head='d'.repeat(64);
+  const record={site:f.site,run,state,raw,head:{digest:head},snapshot:{jobs:[job],rosterSha256:sessionDigest([])},sessions:[],
+    current:async()=>state} as unknown as siteRecords.RetainedSite;
+  await savePause(f.root,{phase:'fenced',jobs:[job],record:{version:1,run,machine:f.site.machine,action:nonce,
+    releaseSha256:specSha256,rosterSha256:sessionDigest([]),authoritySha256:specSha256,loadersSha256:specSha256,
+    inhibitionSha256:f.prior.artifact.sha256,observedAt:1000,expiresAt:Number.MAX_SAFE_INTEGER,preflight:'/proof'}},null);
+  const mocks=[vi.spyOn(migration,'trialView').mockReturnValue({} as ReturnType<typeof migration.trialView>),
+    vi.spyOn(migration,'requireApplyUnlatched').mockImplementation(()=>{if(latched)throw Error('latched');}),
+    vi.spyOn(handoff,'processStartIdentity').mockImplementation(pid=>pid===22?'22':pid===23?'successor':null),
+    vi.spyOn(siteRecords,'retainedSite').mockResolvedValue(record),vi.spyOn(siteManagers,'siteSources').mockReturnValue(f.source),
+    vi.spyOn(maintenanceJobs,'createManagerJobs').mockImplementation(ports=>({
+      observeJobs:async()=>f.state.active?[{...job,pid:f.state.pid,birth:f.state.birth}]:[],drainJobs:async()=>({ok:true}),verifyDrained:async()=>({ok:true}),
+      async restoreJobs(){const result=await ports.run(['/bin/launchctl','bootstrap',`gui/${ports.uid}`,f.path]);return result.code===0?{ok:true}:{ok:false,reason:'failed'};},
+    }))];
+  onTestFinished(()=>mocks.forEach(mock=>mock.mockRestore()));
+  const bindings={ports:()=>({}),triggers:{}} as unknown as Parameters<typeof siteHandlers>[0];
+  const handlers=mode==='apply'?applyJobSource(bindings,head).handlers:siteHandlers(bindings);
+  const request={run,action:'e'.repeat(64),slot:'act',verb:'recover-manager',inputsSha256:'f'.repeat(64)} as TrialRequest;
+  const invoke=async()=>{
+    const result=await handlers['recover-manager'](f.site,request,{head,nonce:session});
+    if(result.status==='held')throw Error(result.reason);return result.status;
+  };
+  await expect(recoverIncompleteManagers(state as unknown as migration.MigrationState,async()=>({recoverManager:invoke}),false)).rejects.toThrow('pause-recovery-incomplete');
+  expect(f.state).toMatchObject({login:true,active:true,pid:interrupted==='after-stop'?23:22});
+  expect(JSON.parse(readFileSync(f.file('manager-recovery.json'),'utf8'))).toMatchObject({id:f.hub,enabled:true,active:true});
+  const before=[...f.changes];latched=mode==='apply';
+  await expect(recoverIncompleteManagers(state as unknown as migration.MigrationState,async()=>({recoverManager:invoke}),true)).rejects.toThrow('pause-recovery-incomplete');
+  expect(f.changes).toEqual(before);
+});
+
+it('names the hold instead of guessing a journaled keep-switch baseline',async()=>{
+  const untouched=await fixture({mac:true,running:true});
+  expect(()=>requireKeepRecoveryJoin(untouched.site,untouched.prior,untouched.pause)).not.toThrow();
+  const f=await interruptedManager('disable');
+  expect(()=>requireKeepRecoveryJoin(f.site,f.prior,f.pause)).toThrow('keep-recovery-unavailable');
+});
+
+it('holds a journaled manager when its definition changes',async()=>{
+  const f=await interruptedManager('disable');writeFileSync(f.path,'changed');
+  const before=[...f.changes];await expect(recoverManager(f)).rejects.toThrow('manager-recovery-unproven');
+  expect(f.changes).toEqual(before);expect(()=>readFileSync(f.file('manager-recovery.json'))).toThrow();
+});
+
+it('holds when a journaled inactive baseline has become active',async()=>{
+  const f=await fixture(),a=await readAdmission(f.root);if(a.state!=='valid')throw Error('admission');
+  const saved=readRestarterInventory(f.site,f.prior.from,f.prior.artifact),index=saved.entries.length-1,row=saved.entries[index];
+  const definition=JSON.parse(row.definition) as {baseline:string;original:null;sha:string};
+  expect(definition).toMatchObject({baseline:'disabled',original:null});
+  const write=(name:string,value:unknown)=>writeFileSync(f.file(name),canonicalJson(value),{mode:0o600});
+  write('journal.json',{version:1,source:f.pause,prior:f.prior,generation:a.generation});
+  for(const [i,entry] of saved.entries.entries())if(entry.enabled){
+    write(`inhibit-${i}.json`,{version:1,run,generation:a.generation,id:entry.id,definition:entry.definition});
+    if(i!==index)write(`inhibited-${i}.json`,{version:1,run,generation:a.generation,id:entry.id});
+  }
+  write('manager-intent.json',{version:1,run,machine:f.site.machine,source:f.pause,generation:a.generation,prior:f.prior.artifact.sha256,
+    boot:saved.boot,id:row.label,baseline:'disabled',pid:null,birth:null,definitionSha256:definition.sha});
+  f.state.active=true;
+  const before=[...f.changes];await expect(recoverManager(f)).rejects.toThrow('manager-recovery-unproven');
+  expect(f.changes).toEqual(before);expect(()=>readFileSync(f.file('manager-recovery.json'))).toThrow();
+});
+
+it('never enables or starts an old manager after the apply latch',async()=>{
+  const f=await interruptedManager('bootout'),before=[...f.changes];
+  await expect(recoverManager(f,true)).rejects.toThrow('manager-recovery-after-latch');
+  expect(f.changes).toEqual(before);expect(f.state.active).toBe(false);
+  expect(()=>readFileSync(f.file('manager-recovery.json'))).toThrow();
+});
 
 it.each([{mac:true,id:'org.example.agent'},{mac:false,id:'awake.timer'}])
 ('ignores an unrelated $id during manager reconciliation',async({mac,id})=>{

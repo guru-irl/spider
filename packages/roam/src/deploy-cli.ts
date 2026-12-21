@@ -1,4 +1,5 @@
 import {normalizeDisposablePrefixes,runSelectRetire} from './deploy-select';
+import {readRecoveryHold} from './deploy-recovery-hold';
 import { enrollmentPolicy } from './deploy-hub-enrollment';
 import {ForwardOnly} from './deploy-ledger-intent';
 import {approvePlan,waitingForPlan} from './deploy-apply-decision';
@@ -204,6 +205,11 @@ async function reportBlocked(root:string,run:string,phase:'status'|'resume',io:I
 }
 async function migrationStatus(root:string,io:IO,phase:'status'|'resume',run:import('./fleet-migration').MigrationState):Promise<number> {
   const {outcome,revision,targets,spec:{run:id}}=run;
+  const recoveryHold=readRecoveryHold(run);
+  if(recoveryHold){
+    io.out(`${JSON.stringify({version:3,run:id,phase,outcome:'blocked',revision,reason:recoveryHold,recovery:`spider roam deploy --resume ${id}`})}\n`);
+    return 1;
+  }
   const hold=join(run.directory,`apply-hold-${revision}.json`);
   if (run.spec.cut.mode==='apply' && outcome==='active' && lstatSync(hold,{throwIfNoEntry:false})) {
     const saved=strictFleetJson(privateBytes(hold,4096)) as {revision:number;specSha256:string;reason:string};

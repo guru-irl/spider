@@ -1,8 +1,10 @@
 import {publishedReadiness} from './deploy-published-readiness';
+import {recoverFailedSiteManager,requireKeepRecoveryJoin} from './deploy-site-manager-recovery';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
 import {generatePinnedShim,readInstallStage} from './deploy-box';
 import {readInputs} from './deploy-action';
+import {parsePauseInputs} from './deploy-pause';
 import {parseInstallActionInputs} from './deploy-install';
 import {readPublishedRecord} from './deploy-publication-record';
 import {join} from 'node:path';
@@ -14,7 +16,7 @@ import {dirname} from 'node:path';
 import {lstatSync} from 'node:fs';
 import {ledgerSources} from './deploy-ledger-managers';
 import {preStopScope} from './deploy-trial-authority';
-import {journalWriterEnrollment,productionSiteFence,readApplyRoster,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
+import {journalWriterEnrollment,productionSiteFence,readApplyRoster,readTrialRoster,readMigrationRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
 import {verifyBackupSet} from './deploy-ledger-backup';
 import {requireMigrationQuiet} from './deploy-roster';
 import {requireMigrationRestarters} from './deploy-inhibit';
@@ -165,6 +167,32 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
   return {kind:'cold',pin,observation:observation.ref,expiresAt};
 }
 /** Delivery and the outer delivery lock belong to the pinned job entry. */
+async function recoverManagerJob(bindings:SiteBindings,site:Site,q:TrialRequest,input:TrialInputs['recover-manager'],mode:'trial'|'apply'){
+  const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'recovery',mode);
+  const pause=record.state.targets.find(target=>target.target===site.machine)?.history.findLast(entry=>entry.intent.step==='pause');
+  if(!pause || pause.result?.kind==='success')return {status:'none'} as const;
+  const at={run:q.run,action:pause.intent.action,slot:'act'};
+  if(lstatSync(artifactPath(site,q.run,at.action,'act','pause-hold.json'),{throwIfNoEntry:false})){
+    try {
+      const history=record.state.targets.find(target=>target.target===site.machine)!.history;
+      const stage=history.find(entry=>entry.intent.step==='stage' && entry.result?.kind==='success');
+      requireSite(stage && pause.inputsSha256,'manager-recovery-unproven');
+      const request=parseRequest(privateBytes(artifactPath(site,q.run,at.action,'act','request.json'),65536));
+      requireSite(request.run===q.run && request.action===at.action && request.target===site.machine && request.step==='pause' && request.verb==='pause' &&
+        request.nonce===pause.nonce && request.revision===pause.revision && request.intentAt===pause.intentAt && request.ordinal===pause.ordinal &&
+        request.specSha256===record.state.specSha256 && request.workerSha256===record.approved.workers[site.machine] && request.inputsSha256===pause.inputsSha256,
+        'manager-recovery-unproven');
+      const saved=readInputs(site,request,parsePauseInputs);
+      requireSite(saved.pauseAction===at.action && [saved.roster,saved.writers,saved.external,saved.stage].every(ref=>
+        ref.from.action===stage.intent.action && ref.from.slot==='act'),'manager-recovery-unproven');
+      requireKeepRecoveryJoin(site,saved.external,at);
+    } catch(error){return {status:'held',reason:error instanceof Error && error.message==='keep-recovery-unavailable' ? error.message : 'manager-recovery-unproven'} as const;}
+    return {status:'none'} as const;
+  }
+  if(!lstatSync(artifactPath(site,q.run,at.action,'act','manager-intent.json'),{throwIfNoEntry:false}))return {status:'none'} as const;
+  try {return await recoverFailedSiteManager(record,{...site,[ledgerSources]:siteSources(record,bindings.triggers)});}
+  catch {return {status:'held',reason:'manager-recovery-unproven'} as const;}
+}
 export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'> & {confirmNoChange:ReturnType<typeof noChangeHandler>}{
   async function run<T>(site:Site,q:TrialRequest,head:string,work:(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker:WorkerTrial)=>Promise<T>){
     const ctx=await physicalTrialGrant(site,q.run,head,bindings);
@@ -176,6 +204,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
   const confirmNoChange=noChangeHandler(bindings.ports);
   return {
     confirmNoChange,
+    'recover-manager':(site,q,input)=>recoverManagerJob(bindings,site,q,input,'trial'),
     async activate(site,q,input){
       const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'work','apply');
       const target={...site,[ledgerSources]:siteSources(record,bindings.triggers)};
@@ -223,6 +252,7 @@ export function applyJobSource(bindings:SiteBindings,expectedHead:string):Return
   const confirmNoChange=noChangeHandler(bindings.ports,'apply');
   const handlers:ReturnType<typeof siteHandlers>={
     confirmNoChange,activate:siteHandlers(bindings).activate,
+    'recover-manager':(site,q,input)=>recoverManagerJob(bindings,site,q,input,'apply'),
     async refresh(site,q,input){
       const ctx=await physicalApplyGrant(site,q.run,input.head,bindings);
       if(input.kind!=='permit') {

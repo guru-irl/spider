@@ -144,3 +144,74 @@ export async function installLegacyFence(site:Site,from:At,ref:Artifact,guard:()
 export async function recoverLegacyShim(site:Site,from:At,ref:Artifact,guard:()=>Promise<void>):Promise<void> {
   return replace(site,from,ref,guard,"restore");
 }
+
+/** Recovery can find the original shim, its saved journal or the exact inert notice.
+ * Never overwrite an unrecognized loader. Re-establish exclusion at the rename. */
+export async function reconcileHeldShim(site:Site,from:At,pin:Omit<ShimSnapshot,'bytes'>,recheck:()=>Promise<void>):Promise<Artifact> {
+  await recheck();
+  const name='legacy-shim.json',file=artifactPath(site,from.run,from.action,from.slot,name);
+  const matches=(s:ShimSnapshot)=>s.path===pin.path && s.dev===pin.dev && s.ino===pin.ino && s.mode===pin.mode && s.sha256===pin.sha256;
+  let ref:Artifact;
+  if (lstatSync(file,{throwIfNoEntry:false})) {
+    const bytes=privateBytes(file,limit*2);
+    ref={name,bytes:bytes.length,sha256:hash(bytes)};
+    check(matches(load(site,from,ref).original));
+  } else {
+    const original=captureLegacyShim(pin.path);
+    check(matches(original));
+    ref=saveLegacyFence(site,from,original);
+  }
+  if (observeLegacyFence(site,from,ref)==='before') await installLegacyFence(site,from,ref,recheck);
+  check(observeLegacyFence(site,from,ref)==='after');
+  return ref;
+}
+
+
+type HeldRef={from:At;artifact:Artifact};
+function recoveryRows(site:Site,from:At,ref:Artifact,pin:Omit<ShimSnapshot,'bytes'>,hold:HeldRef){
+  check(hold.from.run===from.run && hold.from.slot==='act' && hold.artifact.name==='pause-hold.json');
+  const held=privateBytes(artifactPath(site,hold.from.run,hold.from.action,hold.from.slot,hold.artifact.name),1048576);
+  check(held.length===hold.artifact.bytes && hash(held)===hold.artifact.sha256);
+  const original=legacyFenceOriginal(site,from,ref);
+  check(original.path===pin.path && original.dev===pin.dev && original.ino===pin.ino && original.mode===pin.mode && original.sha256===pin.sha256);
+  const intent={version:1,kind:'shim-recovery-intent',run:from.run,machine:site.machine,previous:ref.sha256,hold:hold.artifact.sha256,original:pin.sha256};
+  const intentBytes=Buffer.from(canonicalJson(intent));
+  const receipt={version:1,kind:'shim-recovery',run:from.run,machine:site.machine,previous:hash(intentBytes),journal:ref.sha256,
+    hold:hold.artifact.sha256,sha256:pin.sha256,mode:pin.mode};
+  const receiptBytes=Buffer.from(canonicalJson(receipt));
+  return {original,intentBytes,receiptBytes};
+}
+function recoveryFile(site:Site,from:At,name:string,bytes:Buffer):Artifact {
+  const file=artifactPath(site,from.run,from.action,from.slot,name);
+  try {save(file,bytes,0o600);}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
+  check(privateBytes(file,limit*2).equals(bytes));
+  return {name,bytes:bytes.length,sha256:hash(bytes)};
+}
+/** Restore the exact original loader, adopting a prior rename only after the durable intent. */
+export async function restoreHeldLegacy(site:Site,from:At,ref:Artifact,pin:Omit<ShimSnapshot,'bytes'>,hold:HeldRef,guard:()=>Promise<void>):Promise<Artifact>{
+  const {original,intentBytes,receiptBytes}=recoveryRows(site,from,ref,pin,hold);
+  const intentFile=artifactPath(site,from.run,from.action,from.slot,'shim-recovery-intent.json');
+  const hadIntent=!!lstatSync(intentFile,{throwIfNoEntry:false});
+  await guard();
+  recoveryFile(site,from,'shim-recovery-intent.json',intentBytes);
+  const current=captureLegacyShim(original.path);
+  if(current.sha256===original.sha256 && current.mode===original.mode && current.bytes.equals(original.bytes)){
+    check(hadIntent || current.dev===original.dev && current.ino===original.ino);
+  } else {
+    check(observeLegacyFence(site,from,ref)==='after');
+    await recoverLegacyShim(site,from,ref,guard);
+  }
+  await guard();
+  const after=captureLegacyShim(original.path);
+  check(after.sha256===original.sha256 && after.mode===original.mode && after.bytes.equals(original.bytes));
+  return recoveryFile(site,from,'shim-recovered.json',receiptBytes);
+}
+/** Readback for a later site observation; the receipt never authorizes a write. */
+export function verifyHeldLegacyRecovery(site:Site,from:At,ref:Artifact,pin:Omit<ShimSnapshot,'bytes'>,hold:HeldRef):Artifact {
+  const {original,intentBytes,receiptBytes}=recoveryRows(site,from,ref,pin,hold);
+  check(privateBytes(artifactPath(site,from.run,from.action,from.slot,'shim-recovery-intent.json'),limit*2).equals(intentBytes));
+  const name='shim-recovered.json',bytes=privateBytes(artifactPath(site,from.run,from.action,from.slot,name),limit*2);
+  const current=captureLegacyShim(original.path);
+  check(bytes.equals(receiptBytes) && current.sha256===original.sha256 && current.mode===original.mode && current.bytes.equals(original.bytes));
+  return {name,bytes:bytes.length,sha256:hash(bytes)};
+}

@@ -1,3 +1,10 @@
+import {join} from 'node:path';
+import {openDbReadOnly,SCHEMA_VERSION} from '@spider/db-core';
+import {scopedFileIdentity} from '@spider/db-core/roam/scoped-prefix';
+import {readBinding} from '@spider/db-core/roam/upgrade-state';
+import {localLedgerHolds,type ReadyPorts,type SiteReadback} from './deploy-ledger';
+import {requireConverted} from './deploy-migration-install';
+import {unitFileId} from './deploy-hub-committed';
 import {randomUUID} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {canonicalJson} from './deploy-wire';
@@ -86,5 +93,69 @@ export function physicalScan(record:MigrationJournal,channel:HubChannel):Pick<Ap
       check(state.spec.machines.every(m=>checked.has(m) && samples.get(m)?.plan===plan.confirm && samples.get(m)?.revision===state.revision));
       samples.clear();checked.clear();
     },
+  };
+}
+
+function readback(ok:unknown):asserts ok {if(!ok)throw Error('ledger-readback-unverified');}
+/** Reopen only the local members of the distributed plan. The path and
+ * identity must agree before SQLite sees the file and again after close. */
+export async function readConvertedStores(record:Pick<RetainedSite,'site'|'state'|'scope'|'current'>):Promise<Omit<SiteReadback,'doctor'>>{
+  const {site,state,scope}=record,{machine}=site;
+  async function current(){
+    const head=await record.current();
+    requireConverted(head,machine);
+    readback(head.revision===state.revision && head.specSha256===state.specSha256 &&
+      head.roots.some(r=>r.intent.step==='ready' && !r.result) && !head.events.some(e=>e.kind==='revoke-permits'));
+  }
+  await current();
+  const {plan}=sealedPlan(state,scope);
+  readback(plan.confirm===state.applyIntent?.plan && plan.release===state.spec.cut.release);
+  const {files,units,bundle}=await reopenPlan(site,plan,distributedPlan(state,machine,plan).ref.from);
+  const local=files.filter(f=>f.machine===machine),own=units.filter(u=>u.machine===machine);
+  readback(local.length>0 && local.length===own.length && local.filter(f=>f.inventory.scope==='global').length===1);
+  function identity(f:typeof local[number]){
+    const file=f.inventory.file;
+    readback(f.globalRoot===site.root && f.manifest===plan.confirm && f.release===plan.release &&
+      (f.inventory.scope!=='global' || file.path===join(site.root,'spider.db')) &&
+      scopedFileIdentity(file.path).instance===file.instance && lstatSync(file.path).isFile());
+  }
+  for(const f of local)identity(f);
+  let localUpgradeHolds:number|undefined;
+  const observed=local.map(f=>{
+    const path=f.inventory.file.path,unit=own.find(u=>u.files.includes(path));readback(unit);
+    identity(f);
+    const db=openDbReadOnly(path);readback(db);
+    try{
+      const row=db.raw.transaction(()=>{
+        const binding=readBinding(db),schema=Number(db.pragma('user_version'));
+        readback(binding && binding.generation===f.generation && binding.hub===state.spec.hub && schema===SCHEMA_VERSION);
+        if(f.inventory.scope==='global')localUpgradeHolds=localLedgerHolds(db,bundle);
+        return {id:unitFileId(unit),schema,generation:binding.generation};
+      }).deferred();
+      return row;
+    }finally{db.close();identity(f);}
+  });
+  await current();
+  for(const f of local)identity(f);
+  readback(localUpgradeHolds!==undefined);
+  return {machine,generation:observed[0].generation,files:observed,reader:{minSchema:SCHEMA_VERSION,maxSchema:SCHEMA_VERSION},localUpgradeHolds};
+}
+
+export function siteReadback(record:Pick<MigrationJournal,'read'>,channel:Pick<HubChannel,'refresh'|'fresh'>):ReadyPorts['readSite']{
+  return async(d,machine,expected)=>{
+    const state=await record.read(),nonce=randomUUID();
+    readback(state.specSha256===d.run.specSha256 && state.applyIntent?.plan===expected.manifest &&
+      state.roots.some(r=>r.intent.step==='ready' && !r.result));
+    const result=await channel.refresh(machine,{kind:'ledger',nonce},state.revision);
+    readback(result.kind==='ledger' && result.pin.machine===machine && result.pin.ref.from.run===state.spec.run &&
+      result.pin.ref.from.slot===`observe-${nonce.replaceAll('-','')}` && result.pin.ref.artifact.name==='ledger.json');
+    const value=readBound(result.pin.ref,await channel.fresh(result.pin)) as {version:number;run:string;specSha256:string;
+      revision:number;nonce:string;plan:string;readback:SiteReadback};
+    const head=await record.read();
+    readback(value.version===1 && value.run===state.spec.run && value.specSha256===state.specSha256 && value.revision===state.revision &&
+      head.revision===state.revision && head.specSha256===state.specSha256 && value.nonce===nonce && value.plan===expected.manifest &&
+      value.readback.machine===machine && Array.isArray(value.readback.doctor) &&
+      value.readback.doctor.every(row=>row.severity==='info' || row.severity==='warning' || row.severity==='block'));
+    return value.readback;
   };
 }

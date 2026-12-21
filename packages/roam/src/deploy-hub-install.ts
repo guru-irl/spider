@@ -3,7 +3,7 @@ import {hubServices,type ServiceBarrier} from './deploy-hub-services';
 import {publicationPins} from './deploy-publication-pins';
 import {spentApply} from './deploy-apply-decision';
 import {workerEvidence,workerPorts} from './deploy-worker-evidence';
-import {physicalScan} from './deploy-ledger-observe';
+import {physicalScan,siteReadback} from './deploy-ledger-observe';
 import {retainedSelection,snapshotDocuments,type CurrentDocuments} from './deploy-hub-enrollment';
 import {localChildProbe} from './deploy-action';
 import {randomUUID,createHash} from 'node:crypto';
@@ -32,7 +32,7 @@ import type {DeployOperation} from './deploy-approve';
 export type HubJoin={
   apply?:{
     pins?(owner:OwnerDeployment,machine:Machine):Promise<Omit<SitePins,'stage'|'priorGeneration'|'preflight'>>;
-    conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'sealed'|'contain'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,keyof ServiceBarrier|keyof Commitment>}>;
+    conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'sealed'|'contain'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,keyof ServiceBarrier|keyof Commitment|'readSite'>}>;
   };
   /** Each new worker process independently opens its enrolled local authority. */
   site(site:Site,run:string):Omit<SiteBindings,'ports'>;
@@ -190,7 +190,7 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
       const hub=owner.sites.get(spec.hub)!.ctx.site;
       const restricted=hubServices(hub,trial.record,connected);
       const conversion=io && {...io,...physicalScan(trial.record,connected),contain:containConversion(()=>trial.record.read(),connected),
-        sealed:conversionSeal(hub,connected,()=>trial.record.read()),ready:{...io.ready,...restricted.ready,...hubCommitted(hub,owner.retained.scope,trial.record)}};
+        sealed:conversionSeal(hub,connected,()=>trial.record.read()),ready:{...io.ready,...restricted.ready,readSite:siteReadback(trial.record,connected),...hubCommitted(hub,owner.retained.scope,trial.record)}};
       const preparation=hubPreparation(hub,connected,owner.retained.scope,()=>trial.record.read());
       return {services,conversion,plugin:{...plugin,preparation:{...preparation,inputDocument:trialInputDocument(preparation.inputDocument)},
         delivery:physicalDelivery(connected,spec,hub,owner.retained.scope.cohort,()=>trial.record.read())},site(member){

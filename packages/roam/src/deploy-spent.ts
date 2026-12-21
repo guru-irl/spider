@@ -1,3 +1,4 @@
+import {lstatSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import type {Approval} from './deploy-release';
@@ -33,4 +34,13 @@ export function readSpent(root:string,a:Approval,bound:BoundCut):SpentApproval {
   const row=checkSpent(strictFleetJson(bytes),a,bound);
   if(!bytes.equals(Buffer.from(canonicalJson(row))))throw Error('approval-invalid');
   return row;
+}
+
+/** An append-only terminal outcome, not a replacement for the immutable spend. */
+export function failedLaunchPath(root:string,attempt:string):string {
+  if(!isMachineId(attempt))throw Error('approval-invalid');
+  return join(root,'roam/deploy/approval-attempts',`${attempt}.launch-failed.json`);
+}
+export function requireLaunchable(root:string,attempt:string):void {
+  if(lstatSync(failedLaunchPath(root,attempt),{throwIfNoEntry:false}))throw Error('approval-consumed');
 }

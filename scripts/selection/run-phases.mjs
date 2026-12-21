@@ -48,8 +48,13 @@ function combineReports(reports) {
   };
 }
 
+// Native verification pins ancestor ctimes through the filesystem root.
+// A sibling fork creating or removing its PID directory changes that evidence.
+const trustedParentTests = ['native-policy', 'policy-draft', 'site-producers', 'site-worker',
+  'v14-native-closure', 'v14-neutral-loader', 'v14-sync'].map(name => `packages/roam/src/__tests__/deploy-${name}.test.ts`);
+
 export function runPhases(files, oldPath, { maxWorkers, reportFile }) {
-  const { ordinary, serial } = splitOldPathTests(files, oldPath);
+  const { ordinary, serial } = splitOldPathTests(files, new Set([...oldPath, ...trustedParentTests]));
   const phases = [['ordinary', ordinary, maxWorkers], ['serial', serial, 1]].map(([label, files, workers]) => ({
     label, files, workers, output: join(dirname(reportFile), `${label}-${basename(reportFile)}`),
   }));

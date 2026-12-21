@@ -379,6 +379,19 @@ describe('runner boundary and report', () => {
     expect(selectScenarios(definitions, options).map(({ id, tiers }: { id: string; tiers: string[] }) => ({ id, tiers })))
       .toEqual([{ id: 'R22', tiers: ['headless'] }]);
   });
+  it('selects only the seven-box story and passes its artifact pin only to a CI headless worker', async () => {
+    const options = parseOptions(['--tier', 'headless', '--story', 'R26-box', '--built'], {});
+    // @ts-ignore Vite provides import.meta.glob during test transformation.
+    const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
+    expect(selectScenarios(definitions, options).map(({ id }: { id: string }) => id)).toEqual(['R26-box']);
+    expect(Object.values(profileIds).flat()).not.toContain('R26-box');
+    expect(storyWorkers(options)).toBe(1);
+    const pin = { SPIDER_HERDR_E2E_BOX_INPUTS_SHA256: 'a'.repeat(64) };
+    const ci = { ...pin, GITHUB_ACTIONS: 'true', GH_TOKEN: 'not-for-the-worker' };
+    expect(storyWorkerEnvironment({}, ci, 'headless')).toEqual(pin);
+    expect(storyWorkerEnvironment({}, pin, 'headless')).toEqual({});
+    expect(storyWorkerEnvironment({}, ci, 'remote')).toEqual({});
+  });
   it('discovers the held Ledger trial without selecting it in default CI', async () => {
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
@@ -621,7 +634,7 @@ describe('runner boundary and report', () => {
     ]);
     const linkStories = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub',
       'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
-    expect(matrix).toHaveLength(78 + linkStories.length);
+    expect(matrix).toHaveLength(79 + linkStories.length);
     for (const id of linkStories) {
       expect(matrix.find((row: { id: string }) => row.id === id)).toMatchObject({ result: 'not exercised' });
     }

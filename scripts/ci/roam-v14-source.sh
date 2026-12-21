@@ -8,10 +8,11 @@ offline=0
 case "${1:-}" in
   '') ;;
   --offline) offline=1 ;;
-  *) echo "Usage: bash scripts/ci/roam-v14-source.sh [--offline]" >&2; exit 2 ;;
+  --ledger-revision) [[ $# == 1 ]]; printf '%s\n' "$ledger_commit"; exit 0 ;;
+  *) echo "Usage: bash scripts/ci/roam-v14-source.sh [--offline|--ledger-revision]" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then
-  echo "Usage: bash scripts/ci/roam-v14-source.sh [--offline]" >&2
+  echo "Usage: bash scripts/ci/roam-v14-source.sh [--offline|--ledger-revision]" >&2
   exit 2
 fi
 

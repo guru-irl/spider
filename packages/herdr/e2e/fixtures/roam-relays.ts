@@ -84,7 +84,7 @@ function checked(result: HcResult, what: string): Record<string, unknown> {
   return result.json as Record<string, unknown>;
 }
 
-export async function extraCore(suite: Suite, namespace: 'b' | 'c', side: 'relay-target' | 'relay-backup' | 'direct-target' | 'box-b' | 'box-next'): Promise<V0FixtureCore> {
+export async function extraCore(suite: Suite, namespace: 'b' | 'c' | 'e' | 'f' | 'g' | 'h', side: `ledger-${string}` | 'relay-target' | 'relay-backup' | 'direct-target' | 'box-b' | 'box-next'): Promise<V0FixtureCore> {
   const cores = suite.cores!;
   const env: Record<string, string> = { ...cores.dest.env, HC_SESSION: namespace, HOME: suite.ownPath(join(suite.root, `h${namespace}`)),
     TMPDIR: suite.ownPath(join(suite.root, `t${namespace}`)), XDG_CONFIG_HOME: suite.ownPath(join(suite.root, `c${namespace}`)) };
@@ -108,7 +108,7 @@ export async function extraCore(suite: Suite, namespace: 'b' | 'c', side: 'relay
   return { side, namespace, socket, env, coreId: core.id, pid: status.pid };
 }
 
-export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 2 | 3): Promise<string> {
+export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 2 | 3 | 4 | 5 | 6 | 7): Promise<string> {
   const descriptor = suite.ownPath(join(suite.root, `via-i${index}.json`));
   const via = suite.ownPath(join(suite.root, 'bin', `via-i${index}`));
   await writeFile(descriptor, JSON.stringify({ root: suite.root, env: destination.env, log: suite.cores!.viaLog,
@@ -147,7 +147,7 @@ async function fixtureStores(machine: V0FixtureMachine): Promise<FixtureWriters>
   return pinned;
 }
 
-export async function configureMachine(suite: Suite, machine: V0FixtureMachine, role: 'hub' | 'box', hubMachineId: string): Promise<void> {
+export async function configureMachine(suite: Suite, machine: V0FixtureMachine, role: 'hub' | 'box', hubMachineId: string, writers?: { migrate: typeof import('@spider/db-core').migrate }): Promise<void> {
   for (const directory of [join(machine.root, 'roam'), join(machine.root, 'herdr')]) await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeFile(join(machine.root, 'roam', 'machine.json'), JSON.stringify({ machineId: machine.machineId }), { mode: 0o600 });
   await writeFile(join(machine.root, 'roam', 'config.json'), JSON.stringify({ enabled: true, role, machineId: machine.machineId,
@@ -156,7 +156,7 @@ export async function configureMachine(suite: Suite, machine: V0FixtureMachine, 
   await writeFile(join(machine.root, 'herdr', 'config.json'), JSON.stringify({ app: { binary: join(suite.root, 'closed-app'), home: suite.directories.HERDR_APP_HOME },
     core: { binary: suite.cores!.wrapper, config: join(suite.root, 'core.toml') }, globalRoot: machine.root,
     agentDirectory: machine.agent, shellRc: join(suite.root, 'shellrc'), spaces: [], machines: [] }), { mode: 0o600 });
-  const { migrate } = await fixtureStores(machine);
+  const { migrate } = writers ?? await fixtureStores(machine);
   const db = openDb(join(machine.root, 'spider.db'));
   try {
     migrate(db, 'global', { machineId: machine.machineId, globalRoot: machine.root });

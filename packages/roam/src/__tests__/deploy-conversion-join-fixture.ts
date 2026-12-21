@@ -1,3 +1,6 @@
+import * as upgrade from '../ledger-upgrade';
+import * as checking from '../ledger-upgrade-check';
+import {privateBytes} from '../fleet-observe';
 import {createHash} from 'node:crypto';
 import fs,{chmodSync,copyFileSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
@@ -42,6 +45,38 @@ const privateFile={flag:'wx',mode:0o600};
 const cold:Cold=async()=>({census:{homes:[],writers:{name:'writers.json',bytes:1,sha256:'a'.repeat(64)},
   turns:[],busy:[],unknown:0,strictness:'migration',valid:true},restarters:{ok:true,strictness:'migration'}});
 
+// Each participant gets the same sealed bytes. Share only immutable plan
+// decoding within this case, never observations, backups or journal reads.
+function immutable<T>(value:T):T {
+  if(value && typeof value==='object' && !Object.isFrozen(value)){
+    Object.freeze(value);
+    for(const child of Object.values(value))immutable(child);
+  }
+  return value;
+}
+function sharePlanDecoding(pkg:string){
+  const decode=upgrade.confirmedManifest,confirm=checking.confirmUpgrade;
+  type Bundle=ReturnType<typeof decode>;
+  const decoded=new Map<string,Bundle>(),confirmed=new WeakMap<Bundle,ReturnType<typeof confirm>>();
+  const manifest=vi.spyOn(upgrade,'confirmedManifest').mockImplementation((source,plan)=>{
+    const key=[digest(privateBytes(source,limits.planBytes)),digest(privateBytes(plan,limits.planBytes)),releaseDigest(pkg)].join(':');
+    const saved=decoded.get(key);
+    if(saved)return saved;
+    const result=immutable(decode(source,plan));
+    decoded.set(key,result);
+    return result;
+  });
+  const replay=vi.spyOn(checking,'confirmUpgrade').mockImplementation((bundle,cohort,hash,homes)=>{
+    if(homes.length || ![...decoded.values()].includes(bundle))return confirm(bundle,cohort,hash,homes);
+    const saved=confirmed.get(bundle);
+    if(saved && bundle.cohort===cohort && saved.files[0]?.manifest===hash)return saved;
+    const result=immutable(confirm(bundle,cohort,hash,homes));
+    confirmed.set(bundle,result);
+    return result;
+  });
+  return ()=>{replay.mockRestore();manifest.mockRestore();};
+}
+
 /** The planner and the site both measure the same disposable release. */
 export async function withConversionDisks(root:string,machines:string[],hub:string,
     run:(disks:ConversionDisks)=>Promise<void>):Promise<void>{
@@ -63,12 +98,13 @@ export async function withConversionDisks(root:string,machines:string[],hub:stri
   });
   const close=vi.spyOn(fs,'closeSync').mockImplementation(fd=>{fds.delete(fd);closeSync(fd);});
   const flush=vi.spyOn(fs,'fsyncSync').mockImplementation(fd=>{if(!fds.has(fd))fsyncSync(fd);});
+  const restorePlan=sharePlanDecoding(pkg);
   try{
     syncBuiltinESMExports();
     vi.stubEnv('SPIDER_GLOBAL_ROOT',root);vi.stubEnv('TMPDIR',dir);
     await run(conversionDisks(root,machines,hub,releaseDigest(pkg)));
   }finally{
-    flush.mockRestore();close.mockRestore();open.mockRestore();spy.mockRestore();syncBuiltinESMExports();
+    restorePlan();flush.mockRestore();close.mockRestore();open.mockRestore();spy.mockRestore();syncBuiltinESMExports();
   }
 }
 

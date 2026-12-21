@@ -1,6 +1,6 @@
 import { parse } from "yaml";
 import { writeEnabledConfig } from "./fixtures/enabled-config";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -468,41 +468,60 @@ it("the packaged roaming doctor reads actual loaded builds and leaves stores unc
   expect(snapshot(globalRoot)).toEqual(compatibleBefore);
 }, 5000);
 
-it("packed entries have no pi imports", async () => {
-  const root = fixture();
-  const env = { ...process.env, HOME: root, TMPDIR: root };
-  const packageRoot = join(root, "package"), unpacked = join(root, "unpacked"), archive = join(root, "fixture.tar");
-  mkdirSync(join(packageRoot, "dist"), { recursive: true });
-  mkdirSync(unpacked);
-  copyBuiltRoamEntries(builtRoamEntries, join(packageRoot, "dist", "roam"));
-  cpSync(resolve("package.json"), join(packageRoot, "package.json"));
-  execFileSync("tar", ["-cf", archive, "-C", root, "package"], { timeout: 2000 });
-  const extracted = spawnSync("tar", ["-xvf", archive, "-C", unpacked], { encoding: "utf8", timeout: 2000 });
-  expect(extracted.status).toBe(0);
-  // GNU tar writes names to stdout; bsdtar writes "x name" to stderr.
-  const paths = `${extracted.stdout}\n${extracted.stderr}`.split("\n").map(path => path.replace(/^x /, ""));
-  const manifest = JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8")) as { bin: { spider: string }; files: string[] };
-  expect(manifest.bin.spider).toBe("dist/roam/cli.mjs");
-  expect(manifest.files).toContain("dist");
-  expect(paths).toEqual(expect.arrayContaining(["package/dist/roam/cli.mjs", "package/dist/roam/supervisor.mjs"]));
-  expect(() => assertRoamBundle(join(unpacked, "package"))).not.toThrow();
-  for (const file of ["dist/roam/cli.mjs", "dist/roam/supervisor.mjs"]) {
-    const entry = join(unpacked, "package", file);
-    const source = readFileSync(entry, "utf8");
-    expect(source).not.toMatch(/(?:from\s*|import\s*\(|require\s*\()\s*["']@earendil-works\/pi-/);
-    expect(source.startsWith("#!/usr/bin/env node\n")).toBe(true);
-    if (process.platform !== "win32") expect(statSync(join(builtRoamEntries, file.split("/").at(-1)!)).mode & 0o777).toBe(0o700);
-    const result = spawnSync(process.execPath, [entry, "--help"], { cwd: root, env: { ...env, SPIDER_GLOBAL_ROOT: join(root, "global") }, encoding: "utf8", timeout: 2000 });
-    expect(result.status).toBe(0);
-    expect(result.stdout).toMatch(/usage:/i);
-    expect(result.stderr).toBe("");
-  }
-  const supervisor = spawnSync(process.execPath, [join(unpacked, "package", "dist/roam/supervisor.mjs")], { cwd: root, env, encoding: "utf8", timeout: 2000 });
-  expect(supervisor.status).toBe(1);
-  expect(supervisor.stderr).toMatch(/hosting.*unavailable/i);
-  expect(existsSync(join(root, "global"))).toBe(false);
-}, 5000);
+describe("packed roaming package", () => {
+  let archiveRoot: string, unpacked: string, paths: string[];
+  const entries = ["dist/roam/cli.mjs", "dist/roam/supervisor.mjs"];
 
+  // Share only the extracted package. Executables get a separate writable home.
+  beforeAll(() => {
+    archiveRoot = mkdtempSync(join(dirname(scratchDbPath("roam-cli")), "roam-pack-"));
+    const packageRoot = join(archiveRoot, "package"), archive = join(archiveRoot, "fixture.tar");
+    unpacked = join(archiveRoot, "unpacked");
+    mkdirSync(join(packageRoot, "dist"), { recursive: true });
+    mkdirSync(unpacked);
+    copyBuiltRoamEntries(builtRoamEntries, join(packageRoot, "dist", "roam"));
+    cpSync(resolve("package.json"), join(packageRoot, "package.json"));
+    execFileSync("tar", ["-cf", archive, "-C", archiveRoot, "package"], { timeout: 2000 });
+    const extracted = spawnSync("tar", ["-xvf", archive, "-C", unpacked], { encoding: "utf8", timeout: 2000 });
+    expect(extracted.status).toBe(0);
+    // GNU tar writes names to stdout; bsdtar writes "x name" to stderr.
+    paths = `${extracted.stdout}\n${extracted.stderr}`.split("\n").map(path => path.replace(/^x /, ""));
+  }, 5000);
+  afterAll(() => {
+    if (archiveRoot) rmSync(archiveRoot, { recursive: true, force: true });
+  });
+
+  it("packed entries have no pi imports", () => {
+    const manifest = JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8")) as { bin: { spider: string }; files: string[] };
+    expect(manifest.bin.spider).toBe("dist/roam/cli.mjs");
+    expect(manifest.files).toContain("dist");
+    expect(paths).toEqual(expect.arrayContaining(["package/dist/roam/cli.mjs", "package/dist/roam/supervisor.mjs"]));
+    expect(() => assertRoamBundle(join(unpacked, "package"))).not.toThrow();
+    for (const file of entries) {
+      const entry = join(unpacked, "package", file);
+      const source = readFileSync(entry, "utf8");
+      expect(source).not.toMatch(/(?:from\s*|import\s*\(|require\s*\()\s*["']@earendil-works\/pi-/);
+      expect(source.startsWith("#!/usr/bin/env node\n")).toBe(true);
+      if (process.platform !== "win32") expect(statSync(join(builtRoamEntries, file.split("/").at(-1)!)).mode & 0o777).toBe(0o700);
+    }
+  }, 5000);
+
+  it("packed entries print help and refuse unavailable hosting without creating a store", () => {
+    const root = fixture();
+    const env = { ...process.env, HOME: root, TMPDIR: root };
+    for (const file of entries) {
+      const entry = join(unpacked, "package", file);
+      const result = spawnSync(process.execPath, [entry, "--help"], { cwd: root, env: { ...env, SPIDER_GLOBAL_ROOT: join(root, "global") }, encoding: "utf8", timeout: 2000 });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toMatch(/usage:/i);
+      expect(result.stderr).toBe("");
+    }
+    const supervisor = spawnSync(process.execPath, [join(unpacked, "package", "dist/roam/supervisor.mjs")], { cwd: root, env, encoding: "utf8", timeout: 2000 });
+    expect(supervisor.status).toBe(1);
+    expect(supervisor.stderr).toMatch(/hosting.*unavailable/i);
+    expect(existsSync(join(root, "global"))).toBe(false);
+  }, 5000);
+});
 
 it("repo map refuses a directory before opening the catalog", async () => {
   const root = fixture();

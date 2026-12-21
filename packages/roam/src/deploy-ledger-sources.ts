@@ -542,6 +542,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
         }
       });
     }
+    runtime.checkTranscripts(transcriptRoots);
     // Explicit references still receive normal coverage. Never recursively
     // select the runtime tree itself (or an ancestor) as a backup input.
     const selectedDirs:string[]=[];

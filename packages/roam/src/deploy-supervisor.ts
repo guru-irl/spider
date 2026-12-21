@@ -235,7 +235,7 @@ export type RestartPorts = {
   /** Return absent only after independently proving no labelled terminal or successor process. */
   observeUnbound(site:Site,q:Request,session:Session,core:RestartInputs['core']):Promise<'absent'|'present'|'unknown'>;
   terminalRun?(core:RestartInputs['core'],request:PiSpawnRequest):Promise<{terminal:string}>;
-  migration?(site:Site,q:Request,preparing?:boolean):Promise<{census:CensusResult;restarters:RestarterCheck}>;
+  migration?(site:Site,q:Request,preparing?:boolean):Promise<{census:CensusResult;legacyTree?:import('./deploy-site-physical').VerifiedLegacyTree;restarters:RestarterCheck}>;
   clock:{now():number;wait(ms:number):Promise<void>};
 };
 export type AbortAuthorizationPorts = {
@@ -397,7 +397,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
     const proof=await ports.migration(site,q,preparing);
     // Each earlier published owner is already bound to this run. The
     // target must still be stopped unless this is a readback of its launch.
-    if(scope.recovery || current.homes.some(home=>home.owner))requireRecoveryCensus(proof.census,[...current.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),!!current.owner);
+    if(scope.recovery || current.homes.some(home=>home.owner))requireRecoveryCensus(proof.census,[...current.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),!!current.owner,scope.recovery?proof.legacyTree:undefined);
     else requireMigrationQuiet(proof.census);
     requireMigrationRestarters(proof.restarters);
   };
@@ -476,6 +476,8 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   await scope.check();
   const terminal=await launchReadback(ports,site,q,inputs,session,view.owner,pin);
   if (captured && !isDeepStrictEqual(captured,terminal.argv) || replyTerminal && replyTerminal !== view.owner.terminal) throw Error('restart-unverified');
+  // A newly launched final successor has no later sibling's preflight.
+  if (scope.recovery && captured) await migration(view);
   const index = inputs.sessions.findIndex(item => item.home.sessionId === q.session), terminalMap = {[session.terminal]:view.owner.terminal};
   if (session.placement) {
     const readPlacement = async () => {
@@ -551,7 +553,7 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       if(inputs.strict==='migration'){
         if(!ports.migration)throw Error('migration-quiet-required');
         const proof=await ports.migration(site,q);
-        requireRecoveryCensus(proof.census,[...view.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),true);
+        requireRecoveryCensus(proof.census,[...view.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),true,scope.recovery?proof.legacyTree:undefined);
         requireMigrationRestarters(proof.restarters);
       }
       const stable = restartFacts(q,inputs,[...view.homes,...scope.unchanged]);

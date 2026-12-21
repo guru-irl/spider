@@ -14,7 +14,7 @@ import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { BOX, HUB, WORK_KEY, nativeInput, roamingInput, type FixtureInput } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { main } from "../cli";
 import * as runtime from "../runtime";
-import { collectOffline, coldDatabaseDigest, databaseBytes } from "../ledger-upgrade-inventory";
+import { collectOffline, collectToFile, coldDatabaseDigest, databaseBytes } from "../ledger-upgrade-inventory";
 
 const MACHINE = "11111111-1111-4111-8111-111111111111";
 
@@ -74,6 +74,18 @@ it.each([0o664, 0o666, 0o4644])("checks mode %i on both catalog reads and cold s
   chmodSync(path, mode);
   expect(() => databaseBytes(path)).toThrow("Unsafe file");
   expect(() => coldDatabaseDigest(path)).toThrow("Unsafe file");
+});
+
+it('refuses a source list under a writable parent before collecting',()=>{
+  const f=fixture();f.save();chmodSync(f.outside,0o775);
+  expect(()=>collectToFile('fixture',f.sources,join(f.outside,'output.json'))).toThrow('Unsafe directory');
+});
+
+it('does not attest absence under a writable parent',()=>{
+  const f=fixture(),dir=join(f.named.root,'open'),path=join(dir,'missing.db');
+  mkdirSync(dir);chmodSync(dir,0o775);f.source.additional.push({path,scope:'worktree',project:f.named.root});
+  const part=collectOffline(f.source,{cohort:'fixture',scratchRoot:f.outside});
+  expect(part.files.find(row=>row.path===path)?.kind).toBe('refused');
 });
 
 it("holds writable store directories even with an intact store", () => {

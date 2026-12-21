@@ -68,7 +68,7 @@ vi.mock('../deploy-hub-stage',()=>({stageSite:async (_root:string,_owner:unknown
 vi.mock('../deploy-compose',async original=>({...await original<typeof import('../deploy-compose')>(),openDeployment:async()=>transport.owner}));
 vi.mock('../deploy-route',async original=>({...await original<typeof import('../deploy-route')>(),snapshotInputs:async()=>transport.snapshots}));
 vi.mock('../deploy-stage',async original=>({...await original<typeof import('../deploy-stage')>(),verifyLocalStage:async()=>({ok:true})}));
-const fake=vi.hoisted(()=>({snapshot:null as unknown as SnapshotFacts,inventory:null as unknown as Inventory,scan:null as unknown as StrictSnapshot,boot:'',blocked:false,jobs:[] as SnapshotFacts['jobs'],missingRestarters:false,crash:false,lock:true,birth:'prior',proc:'',scans:0,
+const fake=vi.hoisted(()=>({v14:false,snapshot:null as unknown as SnapshotFacts,inventory:null as unknown as Inventory,scan:null as unknown as StrictSnapshot,boot:'',blocked:false,jobs:[] as SnapshotFacts['jobs'],missingRestarters:false,crash:false,lock:true,birth:'prior',proc:'',scans:0,
   processOverride:null as null|((site:Site,rows:readonly import('../deploy-wire').Session[])=>Promise<import('../deploy-processes').ProcessSnapshot>),managerRestore:null as null|((jobs:SnapshotFacts['jobs'])=>void),actualLock:false,
   fixedBoot:null as string|null,fixedBirth:null as string|null}));
 vi.mock('../../../subagents/src/process-identity',async original=>{const actual=await original<typeof import('../../../subagents/src/process-identity')>();return {...actual,
@@ -120,7 +120,7 @@ vi.mock('../deploy-site-bootstrap',async original=>{
       record.approved.machines.filter(m=>m!==record.site.machine):[],backlog:0};}};
   }};
 });
-vi.mock('../deploy-site-physical',async original=>({...await original<typeof import('../deploy-site-physical')>(),inspectLegacyInstall:(_site:Site,pin:{treeSha256:string})=>({build:fixtureBuild,treeSha256:pin.treeSha256})}));
+vi.mock('../deploy-site-physical',async original=>({...await original<typeof import('../deploy-site-physical')>(),inspectLegacyInstall:(_site:Site,pin:{treeSha256:string})=>({build:fixtureBuild,treeSha256:pin.treeSha256,...(fake.v14?{legacyTree:{treeSha256:pin.treeSha256,build:presenceBuild(fixtureBuild)}}:{})})}));
 const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
 const encoded=(v:unknown)=>Buffer.from(canonicalJson(v));
 const hash=(v:unknown)=>sha(encoded(v));
@@ -132,7 +132,7 @@ const die=async():Promise<never>=>{throw Error('unexpected effect');};
 async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'failed'|'early'|'paused-owner'|'stopped'|'sync-failed'|'partial'='paused',mode:'trial'|'apply'='trial',target=machine,disposable=false){
   const machine=target;
   const root=mkdtempSync(join(realpathSync(process.env.SPIDER_GLOBAL_ROOT!), 'site-'));
-  onTestFinished(()=>{fake.processOverride=null;fake.managerRestore=null;fake.actualLock=false;fake.fixedBoot=null;fake.fixedBirth=null;rmSync(root,{recursive:true,force:true});});
+  onTestFinished(()=>{fake.v14=false;fake.processOverride=null;fake.managerRestore=null;fake.actualLock=false;fake.fixedBoot=null;fake.fixedBirth=null;rmSync(root,{recursive:true,force:true});});
   if(phase==='partial'){fake.fixedBoot=id(900);fake.fixedBirth='launcher-birth';}
   const site:Site={root,runDir:join(root,'roam/deploy/runs'),agentDir:root,machine,role:machine===hub?'hub':'box'};
   const directory=join(site.runDir,run),retained=join(directory,'site'),loader=join(root,'extensions','shim.ts');
@@ -789,7 +789,9 @@ it.each(['program','record'] as const)('refuses a substituted stopped terminal %
   expect(await readAdmission(f.site.root)).toMatchObject({mode:'closed'});
 });
 
-it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster through the retained actor and replays without another launch',async mode=>{
+it.each(['trial','apply','v14'] as const)('recovers a receipt-backed partial %s roster through the retained actor and replays without another launch',async variant=>{
+  const mode=variant==='v14'?'trial':variant;
+  fake.v14=variant==='v14';
   const f=await fixture('partial',mode,hub);
   const rows=f.documents.sessions as import('../deploy-wire').Session[];
   expect(rows).toHaveLength(3);
@@ -811,6 +813,11 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
   for(const row of stops){
     const action=simulation.actions.get(row.home.sessionId)!;
     const evidence=(name:string)=>JSON.parse(readFileSync(artifactPath(f.site,run,action,'act',name),'utf8'));
+    if(fake.v14){
+      const samples=readdirSync(join(f.site.runDir,run,action,'act')).filter(name=>name.startsWith('recovery-census-')).map(evidence);
+      expect(samples).toContainEqual(expect.objectContaining({valid:false,unknown:expect.any(Number),turns:expect.arrayContaining([
+        expect.objectContaining({session:row.home.sessionId,state:'unproven',reason:'v14-no-turn-renewal',renewedAt:null})])}));
+    }
     expect(evidence('exact-begin.json')).toMatchObject({operation:{id:action,kind:'exact-session-launch',args:{sessionId:row.home.sessionId}}});
     expect(readdirSync(join(f.site.runDir,run,action,'act')).filter(name=>/^exact-[0-9]+[.]json$/.test(name)).map(evidence))
       .toContainEqual(expect.objectContaining({action:'exact-terminal',result:{terminalId:expect.any(String)}}));
@@ -996,7 +1003,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   const processRow=(row:Session)=>{
     const child=children.get(row.home.sessionId),owner=child?{pid:child.pid,birth:child.birth}:row.home.owner!,terminal=child?.terminal??row.terminal;
     return {presence:{version:1,sessionId:row.home.sessionId,pid:owner.pid,startIdentity:owner.birth,sessionFile:row.file,sessionName:null,kind:'top-level',mode:'tui',
-      extensionArguments:[],hcAddress:terminal,selection:selection(row),build,turn:{active:!child,since:1,seq:1,renewedAt:1}},lock:{identity:{pid:owner.pid,startIdentity:owner.birth},bootId:boot,pendingOperationId:null,
+      extensionArguments:[],hcAddress:terminal,selection:selection(row),build,...(fake.v14?{}:{turn:{active:!child,since:1,seq:1,renewedAt:1}})},lock:{identity:{pid:owner.pid,startIdentity:owner.birth},bootId:boot,pendingOperationId:null,
       pendingFile:null,pendingCoreId:null,operationId:child?.action??'old'},process:{kind:'live',pid:owner.pid,birth:owner.birth,uid,pi:true,executable:pi},
       terminal:{id:terminal,address:terminal,core:row.core,placement:row.placement,createdAt:child?100+owner.pid:row.createdAt,pid:owner.pid,birth:owner.birth,cwd:row.cwd,members:[]},
       home:{...row.home,role:'ordinary',owner}};

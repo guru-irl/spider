@@ -153,11 +153,11 @@ function sameStat(a: ReturnType<typeof fstatSync>, b: ReturnType<typeof fstatSyn
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.uid === b.uid && a.mode === b.mode && b.nlink === 1;
 }
 function missing(path: string): boolean {
-  try { assertDirectory(dirname(path)); return !lstatSync(path, { throwIfNoEntry: false }); }
+  try { assertDataDirectory(dirname(path)); return !lstatSync(path, { throwIfNoEntry: false }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
 }
 function readBounded(path: string, limit: number, privateFile = false): Buffer {
-  assertDirectory(dirname(path));
+  assertDataDirectory(dirname(path));
   const initial = lstatSync(path);
   if (!userDataFile(initial) || realpathSync(path) !== path ||
       privateFile && process.platform !== "win32" && (initial.mode & 0o077) !== 0) throw new Error("Unsafe file");

@@ -6,18 +6,27 @@ import { isArtifact } from './deploy-wire';
 import type { Session, Site } from './deploy-wire';
 import { requireApplyUnlatched, requireMigrationMode, type MigrationState } from './fleet-migration';
 
-export function requireRecoveryCensus(census:CensusResult,homes:readonly Home[],target:string,unchanged:readonly string[],replaying=false):void {
+export function requireRecoveryCensus(census:CensusResult,homes:readonly Home[],target:string,unchanged:readonly string[],replaying=false,legacyTree?:import('./deploy-site-physical').VerifiedLegacyTree):void {
   const fail=(id:string)=>{throw Error(`recovery-writer-unverified:${id}`);};
-  if (!census || census.strictness!=='migration' || !census.valid || census.unknown!==0 || !isArtifact(census.writers) ||
+  if (!census || census.strictness!=='migration' || !isArtifact(census.writers) ||
       !Array.isArray(census.homes) || !Array.isArray(census.turns) || !Array.isArray(census.busy) ||
       census.homes.length!==homes.length || census.turns.length!==homes.length || new Set(homes.map(h=>h.sessionId)).size!==homes.length ||
       new Set(unchanged).size!==unchanged.length || unchanged.some(id=>!homes.some(h=>h.sessionId===id && h.owner!==null)))
     fail(target);
+  // A verified old launch proves identity, never idleness. Account for
+  // each absent renewal explicitly; no other unknown can be discounted.
+  const missing=census.turns.filter(t=>t.state==='unproven');
+  if(census.valid!==(missing.length===0) || census.unknown!==missing.length)fail(target);
   for(const home of homes){
     const found=census.homes.filter(h=>h.sessionId===home.sessionId),turn=census.turns.filter(t=>t.session===home.sessionId);
-    if(found.length!==1 || !same(found[0],home) || turn.length!==1 ||
-        (home.owner===null ? turn[0].state!=='stopped' : !['idle','busy'].includes(turn[0].state)) ||
-        turn[0].state==='busy' && !unchanged.includes(home.sessionId)) fail(home.sessionId);
+    if(found.length!==1 || !same(found[0],home) || turn.length!==1)fail(home.sessionId);
+    const reading=turn[0];
+    if(reading.state==='unproven'){
+      if(!legacyTree || home.build!==legacyTree.build || !home.owner || !same(reading.owner,home.owner) ||
+          reading.reason!=='v14-no-turn-renewal' || reading.ageMs!==null || reading.since!==null ||
+          reading.seq!==null || reading.renewedAt!==null)fail(home.sessionId);
+    }else if((home.owner===null ? reading.state!=='stopped' : !['idle','busy'].includes(reading.state)) ||
+        reading.state==='busy' && !unchanged.includes(home.sessionId)) fail(home.sessionId);
   }
   if(!homes.some(h=>h.sessionId===target && (h.owner===null || replaying && h.owner!==null)))fail(target);
   for(const activity of census.busy)if(!unchanged.includes(activity.session))fail(activity.session);

@@ -64,10 +64,11 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   async function installed(){
     await record.current();checkSync();
     const restoring=state.roots.some(r=>r.intent.step==='restore' && r.intent.target===site.machine);
-    const observed=await inspectLegacyInstall(site,install,snapshot,run,restoring?wrapper().sha256:undefined);
+    // The abort proof compares the exact prior tree and build, not local turn policy.
+    const {legacyTree,...observed}=await inspectLegacyInstall(site,install,snapshot,run,restoring?wrapper().sha256:undefined);
     const boot=await localBootId();
     requireSite(boot && sessions.every(s=>s.boot===boot),'boot-mismatch');
-    return {boot,observed,publication:'not-started' as const};
+    return {boot,observed,legacyTree,publication:'not-started' as const};
   }
   function stageReceipt(){
     const receipt=approved.stages?.[site.machine]?.receipt;

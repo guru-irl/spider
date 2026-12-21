@@ -13,21 +13,34 @@ type Outcome='idle'|'busy'|'unverified';
 type Fence={startedAt:number;generation:number;boot:string};
 const hash=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
 
+// The group can outlive its leader, including after the pipes are closed.
+// A group still present at normal exit makes even exit 0 unverified.
+function killGroup(pid:number):boolean {
+  try {process.kill(-pid,'SIGKILL');return false;}
+  catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}
+}
+async function groupGone(pid:number):Promise<boolean>{
+  for(let attempt=0;attempt<=25;attempt++){
+    try {process.kill(-pid,0);}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')return true;}
+    if(attempt<25)await new Promise(resolve=>setTimeout(resolve,20));
+  }
+  return false;
+}
+
 /** A probe has no input channel. Only its exit status crosses the boundary. */
 async function run(probe:OwnerQuiesce,uid:number):Promise<Outcome>{
   const {command,timeoutMs}=probe;
   try {
     if(uid!==process.getuid?.() || executableDigest(command.path)!==command.sha256)return 'unverified';
+    const child=spawn(command.path,command.argv,{uid,env:fixedDeployEnv(),cwd:dirname(command.path),
+      detached:true,stdio:['ignore','pipe','pipe']});
     const status=await new Promise<number|null>(resolve=>{
-      const child=spawn(command.path,command.argv,{uid,env:fixedDeployEnv(),cwd:dirname(command.path),
-        detached:true,stdio:['ignore','pipe','pipe']});
-      let total=0,failed=false;
+      let total=0,failed=false,leftovers=false;
       const refuse=()=>{
         if(failed)return;
         failed=true;
-        if(child.pid && child.exitCode===null && child.signalCode===null){
-          try {process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}
-        }
+        clearTimeout(timer);
+        if(child.pid && !leftovers)killGroup(child.pid);
         child.stdout.destroy();child.stderr.destroy();
         resolve(null);
       };
@@ -37,8 +50,10 @@ async function run(probe:OwnerQuiesce,uid:number):Promise<Outcome>{
         stream.on('data',(chunk:Buffer)=>{total+=chunk.length;if(total>65536)refuse();});
       }
       child.once('error',refuse);
-      child.once('close',(code,signal)=>{clearTimeout(timer);resolve(failed||signal?null:code);});
+      child.once('exit',()=>{if(!failed && child.pid)leftovers=!killGroup(child.pid);});
+      child.once('close',(code,signal)=>{clearTimeout(timer);resolve(failed||leftovers||signal?null:code);});
     });
+    if(!child.pid || !await groupGone(child.pid))return 'unverified';
     if(executableDigest(command.path)!==command.sha256)return 'unverified';
     return status===0?'idle':status===75?'busy':'unverified';
   }catch{return 'unverified';}
@@ -49,13 +64,27 @@ class OwnerHold extends Error {
 }
 
 export async function quiesceOwner(site:Site,q:Request,row:Session,probe:OwnerQuiesce,pause:string,fence:Fence,
-  defer:(ms:number)=>Promise<void>):Promise<void>{
+  budget:{remaining():number;wait(ms:number):Promise<void>;verify():Promise<void>}):Promise<void>{
   const attempts:Outcome[]=[];
   for(;;){
-    const status=await run(probe,row.uid);
-    attempts.push(status);
-    if(status==='busy' && attempts.length<=probe.maxDefers){await defer(probe.deferMs);continue;}
-    const outcome=status==='idle'?'idle':status==='busy'?'owner-busy':'owner-quiesce-unverified';
+    let outcome:'idle'|'owner-busy'|'owner-quiesce-unverified'='owner-quiesce-unverified';
+    if(budget.remaining()>=probe.timeoutMs){
+      const status=await run(probe,row.uid);
+      attempts.push(status);
+      try {
+        if(status==='busy'){
+          if(attempts.length<=probe.maxDefers && budget.remaining()>=probe.deferMs+probe.timeoutMs){
+            await budget.wait(probe.deferMs);
+            await budget.verify();
+            continue;
+          }
+          outcome='owner-busy';
+        }else if(status==='idle'){
+          await budget.verify();
+          if(budget.remaining()>=0)outcome='idle';
+        }
+      }catch{outcome='owner-quiesce-unverified';}
+    }
     const entry={version:1,request:hash(q),session:row.home.sessionId,pause,fence,attempts,outcome};
     publishEvidence(artifactPath(site,q.run,q.action,'act','owner-quiesce.json'),Buffer.from(canonicalJson(entry)));
     if(outcome!=='idle')throw new OwnerHold(outcome,hash(entry),pause,fence);

@@ -1,3 +1,4 @@
+import {scanPrivateState} from '../deploy-private-state';
 import { readScratchActivities, readScratchRoots } from "../deploy-processes";
 import { observeApprovedRoots } from "../deploy-site-producers";
 import { createHash } from "node:crypto";
@@ -465,7 +466,7 @@ it('keeps 101000 runtime entries outside the settlement and backup budgets and c
   await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-store-unexplained');
 });
 
-it.each(['hidden.db','copy.DB-WAL','temp.db-shm','pending-journal','archive.sqlite3.old'])('holds an unexplained runtime name %s',async name=>{
+it.each(['hidden.db','temp.db3','temp.db3-wal','hidden.sqlite-wal','copy.DB-WAL','temp.db-shm','pending-journal','archive.sqlite3.old'])('holds an unexplained runtime name %s',async name=>{
   const f=runtimeFixture(),dir=join(f.runtime,'nested');mkdirSync(dir);writeFileSync(join(dir,name),'');
   expect(()=>listSettlementStores(f.site,f.scope)).toThrow('private-state-store-unexplained');
   await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-store-unexplained');
@@ -511,4 +512,40 @@ it('keeps private agent-tmp activity visible before catalog access',async()=>{
   const roots=readScratchRoots(f.site,[store]);
   expect(await readScratchActivities('s',roots,{now:()=>10000,mtime:async()=>9000,
     scan:async(_session,dir)=>({complete:true,blockers:dir===active?[{id:'running'}]:[]})})).toMatchObject({busy:[{session:'s',kind:'write'}],unknown:0});
+});
+
+it.each(['orphan.jsonl','subagent-sessions/run/run.jsonl','empty subagent-sessions'])('holds an unexplained runtime transcript: %s',async name=>{
+  const f=runtimeFixture(),base=join(f.runtime,'key','agent-tmp');
+  mkdirSync(name==='orphan.jsonl'?base:join(base,'subagent-sessions','run'),{recursive:true,mode:0o700});
+  if(!name.startsWith('empty '))writeFileSync(join(base,name),'{}');
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-transcript-unexplained');
+});
+
+it('rechecks the runtime inode after the directory handles close',()=>{
+  const f=runtimeFixture(),observed=scanPrivateState(f.site,new Set());
+  renameSync(f.runtime,f.runtime+'-before');mkdirSync(f.runtime,{mode:0o700});
+  expect(observed.recheck).toThrow('private-state-unverified');
+});
+
+it.each(['depth','elapsed','entries','directory changed'] as const)('bounds private discovery: %s',limit=>{
+  const f=runtimeFixture();
+  if(limit==='depth')mkdirSync(join(f.runtime,'d/'.repeat(129)),{recursive:true});
+  if(limit==='elapsed'){
+    const clock=vi.spyOn(performance,'now').mockReturnValueOnce(0).mockReturnValue(60001);
+    onTestFinished(()=>clock.mockRestore());
+  }
+  if(limit==='entries'||limit==='directory changed'){
+    const open=nodeFs.opendirSync;
+    writeFileSync(join(f.runtime,'entry'),'');
+    const spy=vi.spyOn(nodeFs,'opendirSync').mockImplementation((...args)=>{
+      const handle=open(...args);
+      if(handle.path===f.runtime){
+        if(limit==='directory changed')writeFileSync(join(f.runtime,'new'),'');
+        else {const entry=handle.readSync()!;let left=5_000_001;handle.readSync=()=>left-->0?entry:null;}
+      }
+      return handle;
+    });
+    onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
+  }
+  expect(()=>scanPrivateState(f.site,new Set())).toThrow('private-state-unverified');
 });

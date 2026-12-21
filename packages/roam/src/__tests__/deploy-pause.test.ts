@@ -47,7 +47,7 @@ function fixture() {
   const proofBytes=Buffer.from(canonicalJson({run,action:stageQ.action,workerSha256:sha,proof}));
   writeFileSync(join(stageDir,"proof.json"),proofBytes,{mode:0o600});
   const stage={artifact:{name:"proof.json",bytes:proofBytes.length,sha256:createHash("sha256").update(proofBytes).digest("hex")},from:stageFrom};
-  const state={turn:"busy" as TurnObservation["state"],seq:1,renew:()=>f.clock.now(),newTurns:0,reads:0,reparented:false,signals:[] as number[],locked:true,valid:true};
+  const state={turn:"busy" as Exclude<TurnObservation["state"],"unproven">,seq:1,renew:()=>f.clock.now(),newTurns:0,reads:0,reparented:false,signals:[] as number[],locked:true,valid:true};
   const document={roster,external,writers,proof:stage,stage,pauseAction:q.action};
   q.inputsSha256=createHash("sha256").update(canonicalJson(document)).digest("hex");
   const inputs:PauseBindings={readInputs:(_site,_q,parse)=>parse(document),route:{socket:"/core",coreId:"core"},

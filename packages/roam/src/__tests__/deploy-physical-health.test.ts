@@ -29,7 +29,10 @@ test.each(['stale','backlog','different peer','disconnected','pending','not comp
 
 test.each(['previous round','incomplete refresh','unreachable peer'] as const)('published health rejects cached success from %s',problem=>{
   const {doctor,status,expected}=valid();
-  if(problem==='previous round')status.peers[0].lastSyncAt=4999;
+  if(problem==='previous round'){
+    status.peers[0].lastSyncAt=4999;
+    status.peers[0].observationAgeMs=2001; // Fresh observation, but before the health step.
+  }
   if(problem==='incomplete refresh')status.peers[0].observationAgeMs=1000;
   if(problem==='unreachable peer')status.warnings.push({machineId:expected[0],kind:'unreachable'});
   expect(()=>checkPublishedHealth(doctor,status,expected,7000,5000)).toThrow('ledger-health-unverified');

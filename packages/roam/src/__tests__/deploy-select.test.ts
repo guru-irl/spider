@@ -157,3 +157,18 @@ test("refuses selection when admission is not closed",async()=>{
     {out:text=>{out+=text;},err:text=>{err+=text;}})).toBe(1);
   expect(out).toBe("");expect(err).toBe("admission-not-closed\n");
 });
+
+test("selection publishes normalized disposable prefixes and per-store counts only in private evidence",async()=>{
+  const f=fixture(),prefix=join(f.root,"anchor"),other=join(f.root,"other");await setAdmission(f.root,run,"closed");
+  mkdirSync(join(f.project,".spider"),{recursive:true});
+  const image=createReplica("worktree",machine);image.db.close();
+  renameSync(join(image.root,"store.db"),join(f.project,".spider","project.db"));
+  let text="";
+  expect(await runSelectRetire({...f,disposablePrefixes:[other,prefix,`${prefix}/./`]},
+    {out:s=>{text+=s;},err:s=>{text+=s;}})).toBe(0);
+  expect(text).not.toContain(prefix);
+  expect(JSON.parse(text).counts).toMatchObject({disposable:3,content:{stores:1}});
+  const report=JSON.parse(readFileSync(join(f.outDir,"held.json"),"utf8"));
+  expect(report.disposablePrefixes).toEqual([prefix,other]);
+  expect(report.stores).toMatchObject([{path:join(f.project,".spider","project.db"),counts:{todos:0,openTodos:0,decisions:0,runs:0,sessions:0}}]);
+});

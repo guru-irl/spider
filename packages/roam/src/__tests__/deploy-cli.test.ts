@@ -34,6 +34,12 @@ test('retirement selection checks enrollment and rejects mixed or relative argum
   expect(await call(...args,'--protect',protect)).toBe(2);
   expect(await call('--protect','local','--out',out)).toBe(2);
   for(const flag of ['--release','--resume','--approve']) expect(await call(...args,flag,out)).toBe(2);
+  const link=join(root,'alias');symlinkSync(out,link);
+  for (const bad of ['relative','/',link,join(link,'absent'),`${link}/../other`])
+    expect(await call(...args,'--disposable-prefix',bad)).toBe(2);
+  expect(await call('--disposable-prefix',`${out}/./`,...args,'--disposable-prefix',join(root,'missing'),'--disposable-prefix',out)).toBe(1);
+  expect(messages.at(-1)).toContain('admission-not-enrolled');
+  expect(await runDeploy(root,['--status',run,'--disposable-prefix',out],{out:()=>{},err:()=>{}})).toBe(2);
   expect(await call(...args)).toBe(1);
   expect(messages.at(-1)).toContain('admission-not-enrolled');
 });

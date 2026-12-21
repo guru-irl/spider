@@ -3,7 +3,7 @@ import {retiredInventoryFromProof} from '../deploy-ledger-sources';
 import * as authority from '../deploy-trial-authority';
 import {withTrialRecord} from '../deploy-ledger-grant';
 import {join} from 'node:path';
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,symlinkSync,unlinkSync} from 'node:fs';
+import {chmodSync,mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,symlinkSync,unlinkSync} from 'node:fs';
 import {expect,it,onTestFinished,vi} from 'vitest';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {driveTrial,type TrialOwnerIO} from '../deploy-trial-compose';
@@ -75,7 +75,8 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const root=mkdtempSync(join(realpathSync(process.env.SPIDER_GLOBAL_ROOT!), 'site-'));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const site:Site={root,runDir:join(root,'roam/deploy/runs'),agentDir:root,machine,role:'box'};
-  const directory=join(site.runDir,run),retained=join(directory,'site'),loader=join(root,'shim.ts');
+  const directory=join(site.runDir,run),retained=join(directory,'site'),loader=join(root,'extensions','shim.ts');
+  mkdirSync(join(root,'extensions'),{mode:0o700});
   const write=(path:string,value:unknown)=>{mkdirSync(join(path,'..'),{recursive:true,mode:0o700});writeFileSync(path,Buffer.isBuffer(value)?value:encoded(value),{mode:0o600});};
   write(join(root,'roam/config.json'),{});write(join(root,'settings.json'),{});write(loader,Buffer.from('original'));
   const boot=await localBootId();if(!boot)throw Error('boot');fake.boot=boot;fake.blocked=false;fake.missingRestarters=false;fake.jobs=[];fake.crash=false;fake.birth='prior';fake.lock=true;
@@ -147,7 +148,8 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
     const effect={action:from.action,target:machine,step:'pause' as const};
     result.event=phase==='busy'?{...effect,kind:'failed',reason:'busy'}:{...effect,kind:'unpublished'};
     log.journal.length=log.revision=pause.revision+1;
-    fake.jobs=[{label:'supervisor',mode:'supervisor',node:'/node',path:'/path',active:true,pid:10,birth:'prior',definitionSha256:d}];
+    fake.jobs=[{label:'supervisor',mode:'supervisor',node:'/node',path:'/path',active:true,pid:10,birth:'prior',definitionSha256:d},
+      {label:'idle',mode:'supervisor-v0',node:'/node',path:'',active:false,pid:null,birth:null,definitionSha256:d}];
     Object.assign(fake.snapshot,{priorGeneration:0,jobs:fake.jobs});
   }else if(phase!=='paused'){
     const parent=scenario.begin('prepare');
@@ -492,12 +494,14 @@ it.each(['failed','early'] as const)('restores a stopped site before planning af
   expect(await handlers.settle(site,q('settle'),{head,root})).toEqual({pending:0,syncRevoked:true,launchesRevoked:true});
   const arm=await handlers.dispatch(site,q('dispatch'),{head,root,operation:{step:'resume'}});
   expect(arm.ref.artifact.name).toBe('arm.json');
+  expect(JSON.parse(readFileSync(artifactPath(site,run,root,arm.ref.from.slot,arm.ref.artifact.name),'utf8')).clean).toBe(false);
   const proof=await handlers.dispatch(site,q('dispatch'),{head,root,operation:{step:'verify',launches:[]}});
   await handlers.dispatch(site,q('dispatch'),{head,root,operation:{step:'finish',proof}});
   expect(await readAdmission(site.root)).toMatchObject({mode:'normal'});
 });
 it('runs the authenticated resume actor once and refuses a second use of its grant',async()=>{
   const {handlers,site,q,head,replay,loader}=await fixture('restore');
+  chmodSync(join(site.root,'extensions'),0o755);
   const root=replay().roots.find(r=>r.intent.target===machine)!.intent.action;
   await handlers.revoke(site,q('revoke'),{head});
   await expect(handlers.settle(site,q('settle'),{head,root:d})).rejects.toThrow('trial-root-missing');

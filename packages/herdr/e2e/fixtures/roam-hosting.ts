@@ -108,9 +108,11 @@ const INSTALL = 'r04-provision';
 // npm only supplies local inputs. Spider still transfers, validates, installs, and verifies the actual packed release.
 export async function stageOfflineNpm(suite: Suite, bin: string, root: string, prefix: string, digest: string, operationId: string): Promise<void> {
   const piVersion = manifest.devDependencies['@earendil-works/pi-coding-agent'];
-  const pi = `#!/bin/sh
-if [ "$#" -eq 1 ] && [ "$1" = --version ]; then printf '%s\\n' ${shellQuote(piVersion)}; exit 0; fi
-exec ${shellQuote(suite.pi.launcher)} "$@"
+  // Spider may invoke the installed Pi entry through Node. Keep this wrapper valid in both
+  // forms, and exec the guarded fixture launcher so the owner keeps the same PID.
+  const pi = `#!${process.execPath}
+if (process.argv.length === 3 && process.argv[2] === '--version') console.log(${JSON.stringify(piVersion)});
+else process.execve(${JSON.stringify(suite.pi.launcher)}, [${JSON.stringify(suite.pi.launcher)}, ...process.argv.slice(2)], process.env);
 `;
   const dependencies = join(checkoutRoot(), 'node_modules');
   const offlineSdk = join(dependencies, '@earendil-works', 'pi-coding-agent', 'dist', 'index.js');

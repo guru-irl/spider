@@ -19,7 +19,7 @@ import { parseDeployPolicy } from "../deploy-ledger-policy";
 import { reservePolicy } from "../deploy-snapshot";
 import { collectSnapshotFacts } from "../deploy-snapshot-facts";
 import type { DeployMachinePolicy } from "../deploy-ledger-policy";
-import { readApprovedPriorTree } from "../deploy-prior-tree";
+import { capturePriorTree,verifyPriorTree,readApprovedPriorTree } from "../deploy-prior-tree";
 // @ts-expect-error The package generator is JavaScript without a declaration file.
 import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 
@@ -150,7 +150,13 @@ test.for(['hub','box'] as const)('draft and snapshot pin the v14 %s without a ne
   if(role==='hub'){
     writeFileSync(join(installed,'.spider/live.db'),'SQLite format 3\0');
     expect((await producers.observeInstalled(site,base,run)).pin).toEqual(pin);
+    const at={run:'00000000-0000-4000-8000-000000000001',action:'a'.repeat(64),slot:'act'};
+    mkdirSync(join(site.runDir,at.run,at.action,at.slot),{recursive:true,mode:0o700});
+    const prior=await capturePriorTree(site,at,undefined,pin.treeSha256);
+    expect(prior.sha256).toBe(draft.legacy!.treeSha256);
+    await verifyPriorTree(site,at,prior,undefined,pin.treeSha256);
     writeFileSync(join(installed,'unlisted'),'unapproved',{mode:0o600});
+    await expect(verifyPriorTree(site,at,prior,undefined,pin.treeSha256)).rejects.toThrow('prior-tree-unverified');
     expect((await producers.observeInstalled(site,base,run)).pin.treeSha256).not.toBe(pin.treeSha256);
     fs.unlinkSync(join(installed,'unlisted'));
   }

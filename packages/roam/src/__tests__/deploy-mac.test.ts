@@ -155,8 +155,9 @@ it('only the old Mac checkout excludes owned top-level metadata without walking 
     return list(dir,...args);
   }) as typeof fs.readdirSync);syncBuiltinESMExports();
   expect(verifyLegacyMacTree(root,tree,sha)).toBe(sha);
-  expect(()=>verifyInstalledTree(root,{version:1,entries:[{kind:'file',path:'package.json',exec:false,mode:0o600,
-    sha256:createHash('sha256').update('{}').digest('hex')}]},sha)).toThrow();
+  const published={version:1 as const,entries:[{kind:'file' as const,path:'package.json',exec:false,mode:0o600,
+    sha256:createHash('sha256').update('{}').digest('hex')}]};
+  expect(()=>verifyInstalledTree(root,published,createHash('sha256').update(canonicalJson(published)).digest('hex'))).toThrow();
   writeFileSync(join(root,'extra'),'new',{mode:0o600});
   expect(()=>verifyLegacyMacTree(root,tree,sha)).toThrow(/extra/);
 });

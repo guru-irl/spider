@@ -29,7 +29,7 @@ function shim(bundle: string, revision: string) {
 async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: string, legacy=false) {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "mac-publication-")), fake = deployFakes();
   const site: Site = { ...fake.site, role: "hub", root, agentDir: join(root, "agent"), runDir: join(root, "roam/deploy/runs") };
-  if(legacy){vi.stubEnv('HOME',root);onTestFinished(()=>vi.unstubAllEnvs());}
+  if(legacy){vi.stubEnv('HOME',root);onTestFinished(()=>{vi.unstubAllEnvs();});}
   const parent = legacy?join(root,'.local/share'):join(root, "package"), current = join(parent, "spider"), previous = join(parent, `.spider-prev-${oldSha}`),
     sibling = join(parent, `.spider-${newSha}`), managerDirectory = join(root, "manager"), cliLink = join(root, "bin/spider");
   for (const dir of [join(current, "dist/roam"), managerDirectory, join(root, "bin"), join(site.agentDir, "extensions"), join(root, "roam/deploy")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -208,6 +208,7 @@ it('publishes a sibling for a legacy Mac and leaves the checkout and machine sta
   const f=await fixture(99,undefined,undefined,true);
   const m=applyFixture(f.site,f.first,f.inputs,f.newShim);
   f.setInputs(m.inputs);
+  Object.assign(m.migration.record.snapshot,{installed:{packageDir:f.current,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.current}}});
   const dirs=['.git','.spider'].map(name=>join(f.current,name));
   for(const dir of dirs){mkdirSync(dir,{mode:0o700});writeFileSync(join(dir,'sentinel'),'unchanged');}
   const before=[f.current,...dirs].map(path=>lstatSync(path).ino);

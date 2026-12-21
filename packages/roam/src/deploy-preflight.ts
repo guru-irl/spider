@@ -597,7 +597,7 @@ export async function verifyStage(site:Site,q:Request):Promise<Artifact> {
   return proveLaunch(site,q,c);
 }
 export type TrialInspection = (site:Site,q:Request,inputs:PreflightInputs)=>Promise<Artifact[]>;
-async function facts(site:Site,q:Request,inspect?:TrialInspection) {
+async function facts(site:Site,q:Request,inspect?:TrialInspection,legacyMacSha?:string) {
   const c = context(site,q), {spec} = c;
   if (spec.version===3 && !inspect) throw Error("trial-inspection-unavailable");
   const artifacts = inspect ? await inspect(site,q,c.inputs) : await inspectSite(site,q,c);
@@ -605,26 +605,27 @@ async function facts(site:Site,q:Request,inspect?:TrialInspection) {
   if (q.step === "preflight") return {facts:{...common,rosterSha256:spec.rosterSha256,compatible:true},artifacts};
   const at = {run:q.run,action:q.action,slot:"act"};
   const shim=spec.version===3 && c.inputs.loaderSha256===hash(inertNotice(q.run)) ? {mode:"inert" as const,run:q.run} : undefined;
-  if (q.role === "act") artifacts.push(await capturePriorTree(site,at,shim));
+  if(legacyMacSha!==undefined)requireProof(spec.version===3 && site.role==='hub' && spec.cut.old[site.machine]===legacyMacSha);
+  if (q.role === "act") artifacts.push(await capturePriorTree(site,at,shim,legacyMacSha));
   else {
     const bytes = privateBytes(artifactPath(site,q.run,q.action,"act","prior-tree.json"),MB);
-    await verifyPriorTree(site,at,{name:"prior-tree.json",bytes:bytes.length,sha256:hash(bytes)},shim);
+    await verifyPriorTree(site,at,{name:"prior-tree.json",bytes:bytes.length,sha256:hash(bytes)},shim,legacyMacSha);
   }
   const proof = q.role === "act" ? await journalStep(site,q,0,q.workerSha256,()=>verifyStage(site,q)) : await verifyStage(site,q);
   if (q.role === "act") artifacts.push(proof);
   requireProof(settings(site) === common.settingsSha256,"settings-mismatch");
   return {facts:{...common,archiveSha256:spec.archiveSha256,workerSha256:q.workerSha256,launchSha256:proof.sha256},artifacts};
 }
-export function createPreflightProvider(inspect?:TrialInspection):Provider {
+export function createPreflightProvider(inspect?:TrialInspection,legacyMacSha?:string):Provider {
   return {
   async act(site,q){
     requireProof(q.role === "act");
-    const result = await facts(site,q,inspect);
+    const result = await facts(site,q,inspect,legacyMacSha);
     return {...artifact(site,q,"claim.json",Buffer.from(canonicalJson(result.facts)+"\n")),artifacts:result.artifacts};
   },
   async observe(site,q,nonce){
     requireProof(q.role === "observe" && q.nonce === nonce);
-    const current = await facts(site,q,inspect);
+    const current = await facts(site,q,inspect,legacyMacSha);
     return {action:q.action,target:q.target,at:Date.now(),job:nonce,digest:effectDigest(current.facts),facts:current.facts,artifacts:current.artifacts};
   }
   };

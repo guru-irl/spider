@@ -20,7 +20,7 @@ import type { DeployRoute } from "./deploy-route";
 import { readApproval, readRelease, type Approval, type Release } from "./deploy-release";
 import { observedScope, type EnrolledMachine } from "./deploy-compose";
 import { retainedRunCut, approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
-import { brokerHold, canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, type Request } from "./deploy-wire";
+import { serviceHold, brokerHold, canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, type Request } from "./deploy-wire";
 
 export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]; enrollment?:readonly EnrolledMachine[]};
 export type DeployPorts = {
@@ -295,7 +295,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       if (!ownerDrive) throw Error('driver-unavailable');
       await (ports.ownDeploy ?? ownDeploy)(args[3],args[1],ownerDrive);
       return 0;
-    } catch (error) { io.err(error instanceof Error && brokerHold(error.message)?`${error.message}\n`:"Deploy owner unavailable.\n"); return 1; }
+    } catch (error) { io.err(error instanceof Error && (brokerHold(error.message)||serviceHold(error.message))?`${error.message}\n`:"Deploy owner unavailable.\n"); return 1; }
   }
   if (args.length === 2 && args[0] === "--resume" && isMachineId(args[1])) {
     try {

@@ -11,7 +11,7 @@ import { inertNotice } from "./deploy-legacy-shim";
 import { withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { privateDirectory } from './fleet-observe';
 import { validMigrationSpec, type MigrationLog, type MigrationSpec } from './fleet-migration';
-import { deliveryLimit, trialLimit, trialNonce, trialAction, trialArgv, parseTrialInput, parseTrialResponse, brokerHold, parseTrialRequest, isTrialHead,
+import { deliveryLimit, trialLimit, trialNonce, trialAction, trialArgv, parseTrialInput, parseTrialResponse, serviceHold, brokerHold, parseTrialRequest, isTrialHead,
   type TrialHead, type TrialInputs, type TrialOutputs, type TrialHandlers, type TrialVerb, type TrialRequest, type Stage } from './deploy-wire';
 import { withApplyStopWorker, withTrialWorker, type ApplyStopWorker, type TrialGrant } from "./deploy-trial-worker";
 import { spawn } from "node:child_process";
@@ -427,6 +427,7 @@ async function runControlJob(site:Site,args:readonly string[],stdin:Buffer,io:IO
       }
       const handler=source.handlers[q.verb] as (site:Site,q:TrialRequest,input:TrialInputs[TrialVerb])=>Promise<TrialOutputs[TrialVerb]>;
       const result=await withStartedWorker(q,q.slot,()=>handler(site,q,input)).catch(error=>{
+        if(q.verb==='services' && error instanceof Error && serviceHold(error.message))return {kind:'service-hold',reason:error.message};
         if((q.verb==='dispatch' || q.verb==='attest') && error instanceof Error && brokerHold(error.message))return {kind:'broker-hold',reason:error.message};
         if(q.verb==='refresh' && 'kind' in input && input.kind==='cold' && error instanceof Error &&
           (error.message==='herdr-core-restarted' || error.message==='terminal-drift'))return {kind:'cold-hold',reason:error.message};

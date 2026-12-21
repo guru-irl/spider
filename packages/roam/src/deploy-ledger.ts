@@ -30,6 +30,7 @@ export type ReadyPorts = {
   installed(d:Driver):Promise<readonly Pin[]>;
   verifyCohortInstall(d:Driver,installed:readonly Pin[]):Promise<void>;
   cold(d:Driver,machine:MachineId):Promise<ColdObservation>;
+  activated?(d:Driver,installed:readonly Pin[]):Promise<boolean>;
   activateLoaders(d:Driver,installed:readonly Pin[]):Promise<void>;
   resumeServices(d:Driver):Promise<void>;
   verifyRestrictedServices(d:Driver):Promise<void>;
@@ -150,22 +151,26 @@ export async function ledgerReady(d:Driver,p?:ReadyPorts):Promise<void> {
   await step(()=>p.requireCommitted(d,expected));
   const installed = await step(()=>p.installed(d));
   requireReady(sameSet(d.sites,installed.map(pin=>pin.machine)));
-  await step(()=>p.verifyCohortInstall(d,installed));
-  for (const machine of d.sites) {
-    const cold = await step(()=>p.cold(d,machine));
-    requireMigrationQuiet(cold.census);
-    requireMigrationRestarters(cold.restarters);
-    const saved = d.run.spec.homes.filter(home=>home.machine === machine);
-    requireReady(sameSet(saved.map(home=>home.sessionId),cold.census.homes.map(home=>home.sessionId)) &&
-      sameSet(saved.map(home=>home.sessionId),cold.census.turns.map(turn=>turn.session)));
-    for (const prior of saved) {
-      const home = cold.census.homes.find(item=>item.sessionId === prior.sessionId)!;
-      const turn = cold.census.turns.find(item=>item.session === prior.sessionId)!;
-      requireReady(home.machine === machine && home.epoch === prior.epoch && home.role === prior.role &&
-        turn.state === "stopped" && isDeepStrictEqual(turn.owner,prior.owner));
+  // A resumed ready boundary can already have restricted writers. Only the
+  // durable all-site activation grant can replace the original cold barrier.
+  if(!p.activated || !await step(()=>p.activated!(d,installed))){
+    await step(()=>p.verifyCohortInstall(d,installed));
+    for (const machine of d.sites) {
+      const cold = await step(()=>p.cold(d,machine));
+      requireMigrationQuiet(cold.census);
+      requireMigrationRestarters(cold.restarters);
+      const saved = d.run.spec.homes.filter(home=>home.machine === machine);
+      requireReady(sameSet(saved.map(home=>home.sessionId),cold.census.homes.map(home=>home.sessionId)) &&
+        sameSet(saved.map(home=>home.sessionId),cold.census.turns.map(turn=>turn.session)));
+      for (const prior of saved) {
+        const home = cold.census.homes.find(item=>item.sessionId === prior.sessionId)!;
+        const turn = cold.census.turns.find(item=>item.session === prior.sessionId)!;
+        requireReady(home.machine === machine && home.epoch === prior.epoch && home.role === prior.role &&
+          turn.state === "stopped" && isDeepStrictEqual(turn.owner,prior.owner));
+      }
     }
+    await step(()=>p.activateLoaders(d,installed));
   }
-  await step(()=>p.activateLoaders(d,installed));
   await step(()=>p.resumeServices(d));
   await step(()=>p.verifyRestrictedServices(d));
   await step(()=>p.health(d));

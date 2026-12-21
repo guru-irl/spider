@@ -159,7 +159,7 @@ function instruction(site:Site,q:Request) {
   if (spec.run !== q.run || !spec.machines.includes(q.target) || workerFor({spec},q.target) !== q.workerSha256 ||
       (spec.hub === q.target) !== (site.role === "hub")) throw Error("invalid-input");
 }
-async function fence(site:Site,q:Request,verdict?:ContinuationVerdict) {
+async function fence(site:Site,q:Request,verdict?:ContinuationVerdict,provider?:Provider) {
   const state = await readAdmission(site.root);
   if (state.state !== "valid") throw Error("not-authorized");
   const modes:Record<Request["step"],readonly string[]> = {
@@ -167,6 +167,11 @@ async function fence(site:Site,q:Request,verdict?:ContinuationVerdict) {
     resume:["closed"],health:["services"],restart:["services","roster"],adoption:["roster"],finish:["services","roster"],
     prepare:["closed"],convert:["closed"],
   };
+  if(provider && q.step==='resume' && state.mode==='services' && !verdict){
+    const {isRestrictedResume}=await import('./deploy-restricted-service');
+    if(!isRestrictedResume(provider) || state.run!==q.run)throw Error('not-authorized');
+    return state;
+  }
   if (verdict || !modes[q.step].includes(state.mode)) {
     if (!permitsContinuation(site,q,state,verdict)) throw Error("not-authorized");
   } else if (state.mode !== "normal" && state.run !== q.run) throw Error("not-authorized");
@@ -206,9 +211,9 @@ export async function execute(site:Site,q:Request,p:Provider,verdict?:Continuati
     return captured;
   }
   if (lstatSync(join(site.runDir,q.run,`${q.action}.revoked`),{throwIfNoEntry:false})) throw Error("not-authorized");
-  const admission = await fence(site,q,verdict);
+  const admission = await fence(site,q,verdict,p);
   save(path(site,q,"prepared.json"),{request:q,owner,boot,admission});
-  if (canonicalJson(await fence(site,q,verdict)) !== canonicalJson(admission)) throw Error("not-authorized");
+  if (canonicalJson(await fence(site,q,verdict,p)) !== canonicalJson(admission)) throw Error("not-authorized");
   instruction(site,q);
   readInputs(site,q,()=>undefined);
   const claim = await p.act({...site},structuredClone(q));

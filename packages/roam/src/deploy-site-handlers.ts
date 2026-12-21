@@ -1,3 +1,4 @@
+import {restrictedResume,restrictedService} from './deploy-restricted-service';
 import {retainPublication} from './deploy-publication-inputs';
 import {recloseAdmission} from './deploy-admission';
 import {coldOrigin,containmentRoot} from './deploy-migration-install';
@@ -92,7 +93,8 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   const {local:backups,pins}=siteBackups(record,cold);
   const observations=siteObservations(record,site,basis,sources,legacy);
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
-  const apply=approved.cut.mode==='apply'?{phases:bindings.apply?.(record),document:record.document}:undefined;
+  const phases=approved.cut.mode==='apply'?bindings.apply?.(record):undefined;
+  const apply=approved.cut.mode==='apply'?{phases:phases && new Map(phases).set('resume',restrictedResume(record,site)),document:record.document}:undefined;
   if (apply && !apply.phases) throw Error('apply-site-phases-missing');
   const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     async completeStage(q){
@@ -269,6 +271,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
   return {
     confirmNoChange,
     async contain(){throw Error('trial-containment-forbidden');},
+    async services(){throw Error('trial-services-forbidden');},
     async activate(site,q,input){
       const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
       const target={...site,[ledgerSources]:physicalSources(record)};
@@ -316,6 +319,12 @@ export function applyJobSource(bindings:SiteBindings,expectedHead:string):Return
   const confirmNoChange=noChangeHandler(bindings.ports,'apply');
   const handlers:ReturnType<typeof siteHandlers>={
     confirmNoChange,activate:siteHandlers(bindings).activate,
+    async services(site,q,input){
+      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
+      const target={...site,[ledgerSources]:physicalSources(record)};
+      const {start}=await restrictedService(record,target,input.root,input.operation);
+      return {...input,run:q.run,machine:site.machine,generation:record.approved.generations[site.machine],start};
+    },
     async contain(site,q,input){
       const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
       requireSite(containmentRoot(await record.current())===input.root,'containment-origin');

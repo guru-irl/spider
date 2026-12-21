@@ -1,3 +1,4 @@
+import {saveTerminalLaunch} from '../deploy-terminal-record';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,7 @@ import { finishProvider, restoreBeforePublication, resumeProvider, withRestoreIn
 const owner = vi.hoisted(()=>({birth:'writer',stop:''}));
 vi.mock('../../../subagents/src/process-identity',()=>({processStartTime:()=> 'current'}));
 vi.mock('../launcher',()=>({createExactLaunchAdapter:({hc}:{hc:{run(request:object):Promise<unknown>}})=>({
-  launch:()=>hc.run({argv:['pi'],env:{}}),
+  launch:({sessionId,file,cwd}:{sessionId:string;file:string;cwd:string})=>hc.run({argv:['pi'],env:{},sessionId,sessionFile:file,cwd,terminal:{}}),
 })}));
 vi.mock(import('../maintenance'),async original=>{
   const actual=await original();
@@ -158,9 +159,14 @@ async function fixture(count=0,abort=false) {
       .map(row=>canonicalJson({...row,timestamp:'2026-01-01T00:00:00.000Z'})).join('\n')+'\n';
     put(session.file,transcript);
     const pi={path:join(root,'pi'),sha256:hash('pi')};writeFileSync(pi.path,'pi',{mode:0o700,flag:'wx'});
+    const capture={owner:{session:id,file:session.file,cwd,boot:session.boot,...home.owner!,address:session.terminal!,created_ms:1},
+      record:{keep:true,argv:[pi.path,'--session',session.file],cwd,restart_env:{},labels:{}},holder:{instance:'core',pid:10,birth:'core'},
+      pi:pi.path,piSha256:pi.sha256,router:false};
+    const sha256=hash(canonicalJson(capture));
+    const launch=plan.strict==='migration'?{launchSha256:saveTerminalLaunch(site,run,{...capture,sha256},sha256)}:{};
     const census=store(hash('stop'),'act','census-0123456789abcdef.json',{version:1,strictness:plan.strict,unknown:0,unknownSessions:[],unknownWriters:[],
       homes:[{...home,owner:null}],turns:[{session:id,owner:home.owner,state:'stopped',boot:'boot'}],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],
-      final:[{session:id,leaf:'b',bytes:transcript.length,sha256:hash(transcript)}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
+      final:[{...launch,session:id,leaf:'b',bytes:transcript.length,sha256:hash(transcript)}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
     const inputs:RestartInputs={version:1,generation:2,sessions:[session],selection,census,pi,core:plan.route,expectedBuild:home.build!,
       settingsSha256:hash('{}'),selectionSha256:restartSelectionSha256(id,selection),strict:plan.strict};
     ports.restart={expectedWorker:()=>workerSha256,verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,
@@ -169,7 +175,9 @@ async function fixture(count=0,abort=false) {
         core:inputs.core,processIdentity:{pid:process.pid,startIdentity:'current'},launchMs:0},hc:{}}),
       terminalRun:async()=>{effects.push('spawn');throw Error('lost reply');},observeUnbound:async()=> 'unknown',
     } as unknown as RestartPorts;
-    return request('restart',undefined,inputs);
+    const q=request('restart',undefined,inputs);
+    if(plan.strict==='migration')put(join(root,'herdr','handoffs',`${q.action}.json`),canonicalJson({operationId:q.action}));
+    return q;
   }
   return {root,run,runJob,resume,observe,finish,replacement,ports,effects,plan,request,oldRestart,store,
     disappeared:()=>{active=false;},

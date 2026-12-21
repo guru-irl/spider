@@ -180,6 +180,13 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
     };
     return route?{...member,route:beforeTrialJob(route,before)}:{...member,ctx:{...ctx,local:{...jobs,startJob}}};
   }
+  const services:HubChannel['services']=async(machine,root,operation,revision)=>{
+    const head=await deliver(machine,revision),nonce=randomUUID();
+    const result=await invoke(machine,'services',{head,root,operation,nonce});
+    requireHub(result.head===head && result.nonce===nonce && result.root===root && result.operation===operation &&
+      result.machine===machine && result.run===spec.run && result.generation===spec.generations[machine],'restricted-service-conflict');
+    return result.start;
+  };
   async function contain(machine:Machine,root:string,revision:number){
     const head=await deliver(machine,revision),nonce=randomUUID();
     const row=await invoke(machine,'contain',{head,root,nonce});
@@ -200,10 +207,11 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
         [data.stopReceiptsSha256,data.censusSha256,data.restartersSha256].every(h=>/^[a-f0-9]{64}$/.test(h)),'activation-proof');
     }
   }
-  return {evidence,revoked,log,deliver,target,refresh,fresh,wrap,activateLoaders,contain};
+  return {evidence,revoked,log,deliver,target,refresh,fresh,wrap,activateLoaders,contain,services};
 }
 type RefreshRequest=TrialInputs['refresh'] extends infer R?R extends {head:string}?Omit<R,'head'>:never:never;
 export type HubChannel={
+  services(machine:Machine,root:string,operation:'start'|'verify',revision:number):Promise<import('./deploy-manager-transition').RestrictedStart>;
   contain(machine:Machine,root:string,revision:number):Promise<number>;
   activateLoaders(state:MigrationState):Promise<void>;
   evidence:ReturnType<typeof retainedEvidence>;revoked:ReturnType<typeof revocations>;

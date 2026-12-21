@@ -89,6 +89,15 @@ function fixture() {
   return {sites,pins,d,p,cut,authorization,history};
 }
 
+test("refuses a missing boxRecord port before consuming publication evidence", () => {
+  const f=fixture();
+  let consumed=false;
+  f.p.installReady=async()=>{consumed=true;return good;};
+  delete f.p.boxRecord;
+  expect(()=>createLedgerPublication(f.p)).toThrow("boxRecord-missing");
+  expect(consumed).toBe(false);
+});
+
 test("an injected installed success cannot hide a bad hub publication record",async () => {
   const f = fixture();
   f.p.installed = async (_driver,pin) => ({machine:pin.machine,shimSha256:hash(inert),checks:{modes:good,node:good,native:good,

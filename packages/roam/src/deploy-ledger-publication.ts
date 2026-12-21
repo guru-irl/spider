@@ -63,6 +63,9 @@ function copyEvidence(value:LegacyEvidence):LegacyEvidence {
 }
 
 export function createLedgerPublication(p:PublicationPorts):{ledgerPublication(site:Site,q:Request,cut:Cut):Promise<LegacyPublication>;requireNextInstall(d:Driver,target:MachineId):Promise<void>;verifyCohortInstall(d:Driver,installed:readonly Pin[]):Promise<void>} {
+  const boxRecord = p.boxRecord;
+  if (typeof boxRecord !== "function") throw Error("boxRecord-missing");
+  const readBoxRecord:NonNullable<PublicationPorts['boxRecord']> = boxRecord;
   async function ledgerPublication(site:Site,q:Request,cut:Cut):Promise<LegacyPublication> {
     const boundSite = structuredClone(site), request = structuredClone(q), migration = structuredClone(cut);
     requireValid(migration.id === "ledger-v15" && migration.mode === "apply" && request.role === "act" && request.step === "install" && request.verb === "install" &&
@@ -129,8 +132,7 @@ export function createLedgerPublication(p:PublicationPorts):{ledgerPublication(s
         const binding = await p.publicationBinding(d,pin);
         if (site.role === "hub") await publishedInertRecord(site,q,legacy,binding);
         else {
-          requireValid(p.boxRecord);
-          const saved=await p.boxRecord(site,q,structuredClone(binding));
+          const saved=await readBoxRecord(site,q,structuredClone(binding));
           requireValid(saved.sha===binding.archiveSha256 && saved.manifestSha256===binding.manifestSha256 &&
             saved.path===resolve(binding.packageDir,"../../..",".spider-deploy/published.json"));
         }

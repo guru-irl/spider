@@ -40,7 +40,7 @@ function fixture(kind: "normal" | "raw" | "workspace" | "dynamic" | "external" =
     ? "import text from './input.txt?raw'; export function createV0Runtime() { return text; }\n"
     : kind === "workspace" ? "import { SCHEMA_VERSION } from '@spider/db-core'; export function createV0Runtime() { return SCHEMA_VERSION; }\n"
     : kind === "dynamic" ? "export async function createV0Runtime() { return (await import('./lazy')).value; }\n"
-    : kind === "external" ? "import value from 'missing-external'; export function createV0Runtime() { return value; }\n"
+    : kind === "external" ? "import value from 'v14-sync-entry.js'; export function createV0Runtime() { return value; }\n"
     : "export function createV0Runtime() {}\n");
   if (kind === "dynamic") writeFileSync(join(source, "packages/roam/src/relocate/lazy.ts"), "export const value = 14;\n");
   if (kind === "raw") writeFileSync(join(source, "packages/roam/src/relocate/input.txt"), "pinned raw content\n");
@@ -82,7 +82,7 @@ it("builds a source tree containing an inlined dynamic import", async () => {
   expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
-it("does not publish a helper with an unresolved external dependency", async () => {
+it("does not publish an unresolved external named like the entry chunk", async () => {
   const { source, out, revision } = fixture("external");
   await expect(buildV14Sync(source, out, revision)).rejects.toThrow();
   expect(existsSync(out)).toBe(false);

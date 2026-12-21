@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 
@@ -35,9 +35,9 @@ function fixture() {
   ] }), { mode: 0o600 });
   return { dir, source, output, list, fleet, revision };
 }
-function run(f: ReturnType<typeof fixture>) {
+function run(f: ReturnType<typeof fixture>, extraEnv: Record<string, string> = {}) {
   return spawnSync("bash", [script, f.source, f.output, f.list, f.fleet], { cwd: process.cwd(), encoding: "utf8", env: {
-    ...process.env, CI: "true", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
+    ...process.env, CI: "true", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", ...extraEnv,
   } });
 }
 function saveList(f: ReturnType<typeof fixture>, targets: unknown[]) {
@@ -72,6 +72,41 @@ it("builds one helper per distinct local target and writes a canonical private m
   expect(readFileSync(path)).toEqual(bytes);
 });
 
+it("builds and assembles distinct Node paths in sorted order", () => {
+  const f = fixture(), secondPath = join(f.dir, "second-node");
+  copyFileSync(nodePath, secondPath, constants.COPYFILE_FICLONE);
+  const second = { ...target, nodePath: secondPath };
+  saveList(f, [target]);
+  const firstBuild = run(f);
+  expect(firstBuild.status, firstBuild.stderr).toBe(0);
+  const other = { ...f, output: join(f.dir, "other-output") };
+  saveList(f, [second]);
+  const secondBuild = run(other);
+  expect(secondBuild.status, secondBuild.stderr).toBe(0);
+  saveList(f, [second, target]);
+  const output = join(f.dir, "assembled"), result = assemble(f, output, other.output, f.output);
+  expect(result.status, result.stderr).toBe(0);
+  const manifest = JSON.parse(readFileSync(join(output, "v14-helpers.json"), "utf8"));
+  expect(manifest.helpers.map((row: { nodePath: string }) => row.nodePath)).toEqual([nodePath, secondPath].sort());
+  expect(new Set(manifest.helpers.map((row: { file: string }) => row.file)).size).toBe(2);
+});
+
+it("does not run ambient Node startup hooks", () => {
+  const f = fixture(), marker = join(f.dir, "injected"), hook = join(f.dir, "hook.cjs");
+  writeFileSync(hook, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'executed')`);
+  saveList(f, [target]);
+  const result = run(f, { NODE_OPTIONS: `--require=${hook}` });
+  expect(result.status, result.stderr).toBe(0);
+  expect(existsSync(marker)).toBe(false);
+});
+
+it("refuses conflicting digests for the same target", () => {
+  const f = fixture();
+  saveList(f, [target, { ...target, nodeSha256: "0".repeat(64) }]);
+  expect(run(f).status).not.toBe(0);
+  expect(existsSync(join(f.output, "v14-helpers.json"))).toBe(false);
+});
+
 it("refuses an input with an unknown target property", () => {
   const f = fixture();
   saveList(f, [{ ...target, extra: true }]);
@@ -82,6 +117,13 @@ it("refuses an input with an unknown target property", () => {
 it("refuses duplicate JSON keys in the target list", () => {
   const f = fixture();
   writeFileSync(f.list, `{"v":1,"revision":"${f.revision}","targets":[],"targets":${JSON.stringify([target])}}`, { mode: 0o600 });
+  expect(run(f).status).not.toBe(0);
+  expect(existsSync(join(f.output, "v14-helpers.json"))).toBe(false);
+});
+
+it("refuses duplicate keys with different JSON escapes", () => {
+  const f = fixture();
+  writeFileSync(f.list, `{"v":1,"revision":"${f.revision}","targets":[],"ta\\u0072gets":${JSON.stringify([target])}}`, { mode: 0o600 });
   expect(run(f).status).not.toBe(0);
   expect(existsSync(join(f.output, "v14-helpers.json"))).toBe(false);
 });

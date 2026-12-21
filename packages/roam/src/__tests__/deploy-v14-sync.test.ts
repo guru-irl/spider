@@ -1,4 +1,4 @@
-import { readPinnedStreams } from "../deploy-sync-process";
+import { readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
 import {provisionSyncHelper} from '../deploy-sync-provision';
 import Database from "better-sqlite3";
 import { getLoadablePath } from "sqlite-vec";
@@ -635,4 +635,28 @@ it('provisions the shared helper with the installed policy, not a bundled native
   unlinkSync(`${store}-wal`);
   writeFileSync(loader,'changed');expect(provision).toThrow('sync-helper');
   expect(child).toThrow();
+});
+
+
+it('the pinned sync child rechecks the cohort before its single scoped write',async()=>{
+  const {source,root,out,revision}=sourceFixture(14,false,'normal',[PEER],true);
+  const {catalog,journal}=cohortFiles(root);
+  const grant={file:out,sha256:await buildFixture(source,out,revision),options:runtimeOptions(out)};
+  const config=join(root,'roam/config.json'),original=readFileSync(config);
+  const evidence={root,catalog,journal,configSha256:createHash('sha256').update(original).digest('hex')};
+  const output=join(root,'sync-result.json');
+  const requests=()=>JSON.parse(readFileSync(join(root,'peer.json'),'utf8')).requests;
+  checkPinnedHandler(grant,journal);
+  expect(checkPinnedCohort(grant,evidence)).toBe(evidence.configSha256);
+  writeFileSync(config,Buffer.concat([original,Buffer.from(' ')]));
+  expect(()=>runPinnedSync(grant,evidence,output)).toThrow();
+  expect(existsSync(output)).toBe(false);
+  expect(requests()).toBe(0);
+  writeFileSync(config,original);
+  const rows=runPinnedSync(grant,evidence,output);
+  expect(rows).toEqual([expect.objectContaining({machine:PEER,code:0})]);
+  expect(JSON.parse(readFileSync(output,'utf8'))).toEqual(rows);
+  expect(()=>runPinnedSync(grant,evidence,output)).toThrow();
+  expect(requests()).toBe(1);
+  expect(JSON.parse(readFileSync(join(root,'events.json'),'utf8'))).toMatchObject({opened:1,drained:1,closed:1});
 });

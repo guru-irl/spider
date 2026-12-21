@@ -25,7 +25,9 @@ it('records an authenticated background action from the fixture run slot',()=>{
 
 it('requires an explicit fixture decision rather than a Linux approval terminal',()=>{
   const session=piSessionId(),args=['--approve','/candidate.tar'];
-  expect(()=>fixtureApproval(args,{session:session.replace('-7','-5'),id:'D7'})).toThrow('decision');
+  // The timestamp group may also start with 7. Only the third group encodes the version.
+  const v5 = session.slice(0,14) + '5' + session.slice(15);
+  expect(()=>fixtureApproval(args,{session:v5,id:'D7'})).toThrow('decision');
   expect(()=>fixtureApproval(args,undefined)).toThrow('decision');
   expect(fixtureApproval(args,{session,id:'D7'})).toEqual({args:[...args,'--decision','D7'],session});
   expect(()=>fixtureApproval([...args,'--decision','D8'],{session,id:'D7'})).toThrow('decision');

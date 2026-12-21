@@ -88,6 +88,9 @@ function ensureFirstWriteSession(db: Db, project: ProjectInfo, sessionId?: strin
  * Real writers use openForWrite, which prepares and proves the full pair. */
 export function preparedForBackgroundWrites(project: ProjectInfo): boolean {
   if (project.catalogUnavailable) return false;
+  // Linked projects were already proved from their folder association and both
+  // store links. They need no native projects row or native sibling files.
+  if (project.storeKeys) return true;
   try {
     if (!project.storeKeys && [project.dbPath, project.repoDbPath].some(file => !lstatSync(file).isFile())) return false;
     const catalog = openRoamingCatalogReadOnly();

@@ -7,7 +7,9 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, it, onTestFinished, vi } from "vitest";
 import {
   openDb,
+  openDbAt,
   paths,
+  registerProject,
   resolveProjectReadOnlyIn,
   setGlobalDbPathForTests,
   type Db,
@@ -58,7 +60,7 @@ function fixture() {
   mkdirSync(paths.globalRoot);
   setGlobalDbPathForTests(join(paths.globalRoot, "registry.db"));
   const cwd = join(root, "project");
-  mkdirSync(cwd);
+  mkdirSync(join(cwd, ".git"), { recursive: true });
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
   vi.stubEnv("PI_REDUCED_MOTION", "1");
   vi.spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
@@ -84,6 +86,8 @@ function fixture() {
   const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
   const db = open(project.dbPath);
   installLedgerDb(db, machine);
+  handles.push(openDbAt(project.repoDbPath, "repo"));
+  registerProject(project);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
   const owner = { project: project.projectKey, sessionId, home: "native" } as const;
   const gate: admission.Admission = { kind: "ordinary", home: null, blockers: [] };

@@ -1,3 +1,4 @@
+import {canonicalJson} from '../deploy-wire';
 import * as manager from '../maintenance-jobs';
 import * as owner from '../deploy-owner';
 import * as inhibit from '../deploy-inhibit';
@@ -96,4 +97,16 @@ it('drafts from native definition bytes, private terminal evidence and bounded r
   expect(section.restarters.channels.cron).toHaveLength(1);
   expect(out.mock.calls[0][0]).not.toContain('some-task');
   expect(commands.map(argv=>argv[2]??argv[1])).toEqual(['list-unit-files','list-units','show','list-unit-files','list-units','show','-l']);
+});
+
+it('requires both an explicit leave action and a disabled baseline for the hub exception',()=>{
+  const service={id:'com.spider.roam.hub-v0',kind:'launchd',owner:501,route:{coreId:'test',socket:'/fixture/core.sock'}};
+  const parse=(fields:object)=>parseDeployPolicy(Buffer.from(canonicalJson({v:2,machines:{[id]:{
+    managers:[{...service,...fields}],platform:'darwin',arch:'arm64',nodePath:'/node',reserveBytes:1,
+    roots:{approved:['/fixture'],transcripts:[],state:[],formerWriters:[]},restarters:idleRestarters(),
+  }}})));
+  expect(parse({action:'leave',baseline:'disabled'}).machines[id].managers[0]).toMatchObject({action:'leave',baseline:'disabled'});
+  expect(()=>parse({action:'leave'})).toThrow('reserve-invalid');
+  expect(()=>parse({action:'leave',baseline:'enabled'})).toThrow('reserve-invalid');
+  expect(()=>parse({baseline:'disabled'})).toThrow('reserve-invalid');
 });

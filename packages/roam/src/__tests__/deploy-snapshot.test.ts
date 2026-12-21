@@ -549,3 +549,12 @@ test('an unlisted trigger stops snapshot enrollment before installed inspection'
   expect(f.inspect).not.toHaveBeenCalled();
   await expect(f.settle()).rejects.toThrow('snapshot-restarters');
 });
+
+test('a disabled running hub fails at the read-only snapshot worker before success',async ctx=>{
+  const f=fixture(ctx),inventory=structuredClone(f.expected.managerInventory);
+  inventory.units.find(u=>u.id==='com.spider.roam.hub-v0')!.unitFileState='disabled';
+  f.inventory.mockResolvedValueOnce(inventory);
+  await expect(f.start()).rejects.toThrow('snapshot-managers');
+  expect(parseReceipt(Buffer.from(f.output()))).toMatchObject({outcome:'failed',artifacts:[{name:'snapshot-hold.json'}]});
+  expect(f.triggers).not.toHaveBeenCalled();
+});

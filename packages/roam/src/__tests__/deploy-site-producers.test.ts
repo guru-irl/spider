@@ -387,3 +387,15 @@ test('requires each channel and refuses malformed, duplicate or foreign-owner tr
     expect(()=>parse({channels:{...channels,timer}})).toThrow();
   expect(parse({channels:{...channels,timer:[trigger]}}).machines[machine].restarters.channels.timer).toEqual([trigger]);
 });
+
+test('the hub baseline is enabled and running unless explicitly left disabled',()=>{
+  const id='com.spider.roam.hub-v0',route={coreId:'core',socket:'/fixture/core.sock'},manager={kind:'launchd' as const,id,owner:501,route};
+  const unit={id,loaded:true,active:true,pid:22,fragment:'/fixture/hub.plist',unitFileState:'loaded'};
+  const observation={platform:'darwin' as const,uid:501,route,listed:[id],units:[unit]};
+  expect(producers.matchManagerInventory([manager],observation)).toBe(true);
+  expect(producers.matchManagerInventory([manager],{...observation,units:[{...unit,active:false,pid:null}]})).toBe(false);
+  const disabled={...observation,units:[{...unit,unitFileState:'disabled',active:false,pid:null,loaded:false}]};
+  expect(producers.matchManagerInventory([manager],disabled)).toBe(false);
+  expect(producers.matchManagerInventory([{...manager,action:'leave',baseline:'disabled'}],disabled)).toBe(true);
+  expect(producers.matchManagerInventory([{...manager,action:'leave',baseline:'disabled'}],observation)).toBe(false);
+});

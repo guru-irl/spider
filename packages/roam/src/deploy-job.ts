@@ -15,7 +15,7 @@ import { verifyLocalStage } from "./deploy-stage";
 import { snapshotReasons, measureSite, captureSnapshot, checkSnapshotFields, snapshotBirth, snapshotLimit, validSnapshots, readSiteSnapshot } from "./deploy-snapshot";
 import { collectSnapshotFacts } from "./deploy-snapshot-facts";
 import { parseDeployPolicy } from "./deploy-ledger-policy";
-import { observeInstalled, observeManagerInventory, observeShimMode, pinnedNodeVersionRunner } from "./deploy-site-producers";
+import { matchManagerInventory, observeInstalled, observeManagerInventory, observeShimMode, pinnedNodeVersionRunner } from "./deploy-site-producers";
 import { createDeployManagerPorts } from "./maintenance-jobs";
 import { createCoreProbe, proveCoreDirectory } from "./deploy-inhibit";
 import { parseSnapshot, snapshotAction, snapshotArgv, type SnapshotRequest } from "./deploy-wire";
@@ -232,7 +232,7 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     const core=createCoreProbe(route,manager),directory=await proveCoreDirectory(route,core);
     const managerInventory=await observeManagerInventory(manager.platform,manager.uid,section.managers,route,
       (argv,timeout)=>manager.run(argv,undefined,timeout),manager.directory,q.run);
-    if (await proveCoreDirectory(route,core)!==directory) throw Error('snapshot-managers');
+    if (!matchManagerInventory(section.managers,managerInventory) || await proveCoreDirectory(route,core)!==directory) throw Error('snapshot-managers');
     collecting='snapshot-restarters';
     const restarters=section.restarters;
     checkRestarters(restarters,await observeRestarterPolicy(site,manager,managerInventory));

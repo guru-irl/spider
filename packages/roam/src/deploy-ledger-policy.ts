@@ -5,7 +5,7 @@ import { isMachineId } from './machine-id';
 import type { TrialPolicyBindings } from './deploy-ledger-journal-bindings';
 import { trialBarrier, replayTrial } from './deploy-migration-record';
 
-export type DeployManagerPolicy={kind:'launchd'|'systemd';id:string;owner:number;route:{coreId:string;socket:string}};
+export type DeployManagerPolicy={action?:'inhibit'|'leave';baseline?:'enabled'|'disabled';kind:'launchd'|'systemd';id:string;owner:number;route:{coreId:string;socket:string}};
 export const restarterChannels=['login', 'retry', 'timer', 'target', 'router', 'watchdog', 'shell', 'recovery', 'resume', 'cron', 'side', 'keep'] as const;
 export type RestarterChannel=typeof restarterChannels[number];
 export type TriggerPin={id:string;owner:number;definitionSha256:string;action:'inhibit'|'leave'};
@@ -49,7 +49,9 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
     policyCheck(Array.isArray(value.managers) && value.managers.length>0 && value.managers.length<=4096);
     const managers=new Set<string>();
     for(const manager of value.managers) {
-      policyCheck(policyKeys(manager,'id,kind,owner,route') && (manager.kind==='launchd' || manager.kind==='systemd') &&
+      policyCheck((policyKeys(manager,'id,kind,owner,route') ||
+        policyKeys(manager,'action,baseline,id,kind,owner,route') &&
+        (manager.action==='leave' && manager.baseline==='disabled' || manager.action==='inhibit' && manager.baseline==='enabled')) && (manager.kind==='launchd' || manager.kind==='systemd') &&
         typeof manager.id==='string' && /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(manager.id) &&
         (manager.kind!=='systemd' || /\.(?:service|socket|target|timer|path|mount|automount|slice|scope)$/.test(manager.id)) &&
         Number.isSafeInteger(manager.owner) && Number(manager.owner)>=0 && policyKeys(manager.route,'coreId,socket') &&

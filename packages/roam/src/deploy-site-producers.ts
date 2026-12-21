@@ -306,11 +306,17 @@ export function matchManagerInventory(expected:readonly DeployManagerPolicy[],ob
   if (new Set(ids).size!==ids.length || canonicalJson([...observed.listed].sort())!==canonicalJson(ids)) return false;
   return expected.every(row=>{
     const matches=observed.units.filter(unit=>unit.id===row.id),unit=matches[0];
-    return matches.length===1 && row.kind===(observed.platform==="darwin"?"launchd":"systemd") && row.owner===observed.uid &&
+    if(matches.length!==1)return false;
+    if(row.action==='leave'){
+      if(row.baseline!=='disabled' || unit.unitFileState!=='disabled' || unit.active || unit.pid!==null ||
+        observed.platform==='darwin' && unit.loaded)return false;
+    }else if(row.id==='com.spider.roam.hub-v0' && (!unit.loaded || !unit.active || unit.unitFileState!=='loaded'))return false;
+    else if(row.baseline==='enabled' && (observed.platform==='linux'?unit.unitFileState!=='enabled':unit.unitFileState!=='loaded'))return false;
+    return row.kind===(observed.platform==="darwin"?"launchd":"systemd") && row.owner===observed.uid &&
       canonicalJson(row.route)===canonicalJson(observed.route) && canonicalPath(unit.fragment) &&
       (unit.active ? Number.isSafeInteger(unit.pid) && Number(unit.pid)>0 ||
         observed.platform==="linux" && !row.id.endsWith(".service") && unit.pid===null : unit.pid===null) &&
-      (observed.platform==="darwin" ? (unit.loaded ? unit.unitFileState==="loaded" : !unit.active && unit.unitFileState==="dormant") : unit.loaded &&
+      (observed.platform==="darwin" ? (row.action==='leave' || (unit.loaded ? unit.unitFileState==="loaded" : !unit.active && unit.unitFileState==="dormant")) : unit.loaded &&
         ["enabled","disabled","static","indirect","generated","linked","enabled-runtime","linked-runtime","alias"].includes(unit.unitFileState));
   });
 }

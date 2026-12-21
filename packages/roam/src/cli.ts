@@ -72,6 +72,12 @@ const HELP = `Usage: spider <command>
   spider roam preflight --request <file>
   spider roam maintenance pause|resume --run <uuid> --record <file>
   spider roam maintenance status --run <uuid>
+  spider roam deploy --approve <tarball> [--decision D<number>]
+    [--migration ledger-v15 --mode trial|apply <migration scope flags>]
+  spider roam deploy --release <tarball> [--migration ledger-v15 [--trial] <migration scope flags>]
+  spider roam deploy --status <uuid> | --resume <uuid>
+    Migration scope flags: --scope-sha256 <digest> --context-sha256 <digest>
+      --environment isolated|live --window-start <epoch-ms> --window-end <epoch-ms>
   spider roam fleet status --run-dir <dir>
   spider roam enable|disable
   spider roam doctor [machine]
@@ -260,6 +266,11 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       argv.length === 2 && argv[0] === "roam" && ["--help", "-h", "help"].includes(argv[1])) {
     io.out(HELP);
     return 0;
+  }
+  if (argv[0] === "roam" && argv[1] === "deploy-job") return (await import("./deploy-job")).runDeployJobEntry(argv.slice(2), io, options?.stdin);
+  if (argv[0] === "roam" && argv[1] === "deploy") {
+    const {installedOwner}=await import('./deploy-hub-install');
+    return (await import('./deploy-cli')).runDeploy(root,argv.slice(2),io,installedOwner(root));
   }
   if (argv[0] === "roam" && argv[1] === "preflight") return (await import("./preflight")).runPreflight(argv.slice(2), io);
   if (argv[0] === "roam" && argv[1] === "maintenance") return (await import("./maintenance-cli")).runMaintenance(root, argv.slice(2), io);

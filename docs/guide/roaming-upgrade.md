@@ -10,6 +10,20 @@ A **hold** means Spider cannot verify that the upgrade is safe. One unverified s
 
 In Pi, run `/doctor`. Look for `Ledger (<scope>) held; run spider roam doctor`. Without a roaming configuration, `spider roam doctor` can report `Roaming is disabled.` That message does not clear the hold. Disabling roaming or removing its configuration does not prove that a machine has never roamed.
 
+## Coordinate a fleet upgrade
+
+Use this path only with a release that exposes the Ledger migration in `spider roam deploy`. Otherwise, use the [standalone offline procedure](#upgrade-roaming-databases-offline). Do not combine the two procedures in one run.
+
+1. On the hub, use `spider roam deploy --approve <archive> --migration ledger-v15` to inspect and approve the exact release and cohort. An agent-run approval also requires an answered Decision supplied with `--decision <id>`.
+2. Select a trial and start it with the approved release. The trial stops at the first zero-hold plan and restores the old release. It does not convert databases or install the new release. Keep its receipt and verify that the prior sessions returned.
+3. For conversion, obtain a separate approval and a successful trial for the same final release and scope. The conversion starts from preflight again. If a bound release or policy changes, run a new trial.
+4. After the command seals and repeats collection, inspect the final plan in the independent approval screen. Approve only the exact plan and window you intend to convert. The initial approval and the trial receipt do not approve database writes.
+5. Keep the run's private evidence and backups. On each machine, run evidence is under `roam/deploy/runs/<id>` in its Spider global root. Use `spider roam deploy --status <id>` for status and the saved CLI's `roam deploy --resume <id>` to reconcile an interrupted run.
+
+A local commit does not release a Ledger. Before sessions resume, every installed site must use a compatible reader, every planned holder must provide a receipt, and every required root must be released. Empty stores also require holder receipts. The command checks delivery and doctor holds after the permitted services sync. A missing receipt or an unknown process keeps admission closed.
+
+After the first apply intent, do not restore the old release, clear locks, or run a late manual `apply` to repair sync. Preserve the evidence and backups, and use the saved resume command to observe and continue the same approved conversion. An expired window holds new writes until the same cut receives an approved renewal.
+
 ## Upgrade roaming databases offline
 
 Use the shell commands below. The `migrate` action in Pi handles legacy repo data and cannot clear a Ledger hold.

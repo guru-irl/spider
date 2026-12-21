@@ -21,7 +21,7 @@ export class ForwardOnly extends Error {
   constructor(cause?:unknown) {
     super("ledger-forward-only");
     const reason=cause instanceof ForwardOnly?cause.reason:cause instanceof Error?cause.message:'';
-    this.reason=['ledger-completion-missing','ledger-producer-missing','ledger-home-proof-missing','ledger-proof-mismatch',
+    this.reason=['ledger-containment-unverified','ledger-completion-missing','ledger-producer-missing','ledger-home-proof-missing','ledger-proof-mismatch',
       'ledger-home-proof-mismatch','ledger-latch-missing','apply-scan-unverified','apply-window-closed','apply-decision-unverified',
       'apply-completion-missing','apply-completion-coverage','ledger-distribution-missing','ledger-plan-drift','backup-held',
       'child-unpublished-timeout','child-pending-timeout','child-pending','ledger-apply-held'].includes(reason)?reason:'ledger-forward-only';

@@ -409,6 +409,13 @@ it('routes retained apply jobs to the apply worker without weakening trial selec
   expect(await source.handlers.roster(site,q('roster'),{head})).toEqual({sessions:[]});
 });
 
+it('refuses a containment operation on a paused but unlatched site',async()=>{
+  const {site,head,bindings,q}=await fixture('paused','apply');
+  const before=await readAdmission(site.root),source=boundJobSource(site,run,bindings);
+  await expect(source.handlers.contain(site,q('contain'),{head,root:d,nonce:id(77)})).rejects.toThrow('migration-install-latch');
+  expect(await readAdmission(site.root)).toEqual(before);
+});
+
 it('selects the apply stop registry at the deploy-job boundary',async()=>{
   const {site,head,bindings}=await fixture('paused','apply');
   const bound=await (siteHandlers as unknown as {physicalApplyGrant:typeof physicalTrialGrant}).physicalApplyGrant(site,run,head,bindings);

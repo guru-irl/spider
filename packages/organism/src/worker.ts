@@ -38,6 +38,7 @@ export interface WorkerDeps {
   worktreeDb: Db; // sessions, runs, tracked events
   globalDb: Db;
   prepareSession?: () => void;
+  canStartDeferredDrains?: () => boolean;
   project: ProjectInfo;
   getEmbedder: () => Promise<Embedder | null>;
   makeModel: (signal?: AbortSignal, purpose?: "learner" | "skill-curate") => DigestModel | null;
@@ -119,7 +120,7 @@ export class OrganismWorker {
   /** Restore pending work when a live session starts, including after a restart. */
   startDeferredDrains(): void {
     if (process.env.PI_SUBAGENT_CHILD === "1" || this.#shuttingDown || this.#paused || !this.#deps.org.enabled) return;
-    if (this.#deps.worktreeDb.raw.memory) return;
+    if (this.#deps.worktreeDb.raw.memory || this.#deps.canStartDeferredDrains?.() === false) return;
     const store = new DrainRetryStore(this.#deps.worktreeDb);
     if (store.next()) this.#scheduleDrainRetry(store.outage()?.retryAt ?? Date.now());
   }
@@ -138,6 +139,7 @@ export class OrganismWorker {
   }
 
   async #retryDeferredDrains(): Promise<void> {
+    if (this.#deps.canStartDeferredDrains?.() === false) return;
     const store = new DrainRetryStore(this.#deps.worktreeDb);
     if (!store.next()) return;
     this.#deps.prepareSession?.();

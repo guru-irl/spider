@@ -1,7 +1,7 @@
 import { skillReviewOptions } from "./skill-reviewer";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { openGlobal, type Db, type ProjectInfo } from "@spider/db-core";
-import { liveStore, openSessionRunDb, ownsSessionStore, resolveSessionRunProject } from "./session-run-db";
+import { liveStore, openSessionRunDb, ownsSessionStore, preparedForBackgroundWrites, resolveSessionRunProject } from "./session-run-db";
 import { digestHistory, type Embedder } from "@spider/memory";
 import { complete, pick, type UsageSinkFactory } from "@spider/models";
 import { emitLog } from "@spider/subagents";
@@ -188,7 +188,7 @@ export class HostOrganismRuntime {
     const thisRuntimeLoadedSkills = () => this.getLoadedSkills?.() ?? [];
     const thisRuntimeUsage = this.usage;
     const deps: WorkerDeps = {
-      db, worktreeDb, globalDb, project, prepareSession, getEmbedder: this.getEmbedder,
+      db, worktreeDb, globalDb, project, prepareSession, canStartDeferredDrains: () => preparedForBackgroundWrites(project), getEmbedder: this.getEmbedder,
       onDrainReport: this.onDrainReport,
       get org() { return readOrganismConfig(config()); },
       get curator() { return readCuratorConfig(config()); },

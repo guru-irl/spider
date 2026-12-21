@@ -145,7 +145,7 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
                 if (sessionId) {
                   const child = process.env.PI_SUBAGENT_CHILD === "1";
                   db = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId, undefined, child ? "existing" : "write", ctx).db;
-                  if (!db.raw.memory) appendEvent(db, {
+                  if (!db.raw.memory && (!child || preparedForBackgroundWrites(projectOf(cwd, ctx)))) appendEvent(db, {
                     sessionId, ts: Date.now(), phase: "after", tool: "memory",
                     description: `memory injection failed: ${String((error as Error)?.message ?? error)}`,
                   });
@@ -183,6 +183,7 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
           const logFailure = (tool: string, error: unknown) => {
             if (!db) return;
             try {
+              if (!preparedForBackgroundWrites(resolveSessionRunProject(cwd, sessionId))) return;
               appendEvent(db, {
                 sessionId, ts: Date.now(), phase: "after", tool,
                 description: `${tool} failed: ${String((error as Error)?.message ?? error)}`,

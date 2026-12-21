@@ -165,6 +165,7 @@ export class Runner {
       publishLiveRunEvent(run.id, event);
       if (event.spiderDurablePersisted) return;
       if (event.type === "spider_usage") {
+        try { this.db.openForWrite?.(); } catch { return; }
         try { recordRunUsage(this.db, run.id, { provider: event.provider, model: event.model, usage: event.usage }, event.purpose, event.compactionCount, event.aggregate === true, event.priceAt); }
         catch (error) { warnUsage(this.db, run, error); }
       } else if (PERSISTED_EVENT_TYPES.includes(event.type)) {

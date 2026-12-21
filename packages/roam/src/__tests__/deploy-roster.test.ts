@@ -229,10 +229,11 @@ test("candidate inventory refuses three mismatches with only the final bounded P
   const error:unknown = await processEvidence.readRelevantProcesses(123,ports).catch(reason=>reason);
   expect(reads).toBe(6);
   expect(error).toBeInstanceOf(Error);
-  expect(error).toMatchObject({message:'process-table-changed',diagnostics:{
+  const diagnostics = {
     added:{count:10,sample:[{pid:2,kind:'broker'},...[60,61,62,63,64,65,66].map(pid=>({pid,kind:'pi'}))]},
     removed:{count:10,sample:[{pid:2,kind:'supervisor'},...[50,51,52,53,54,55,56].map(pid=>({pid,kind:'pi'}))]},
-  }});
+  };
+  expect(error).toMatchObject({message:'process-table-changed',diagnostics,cause:{message:JSON.stringify(diagnostics)}});
   expect(JSON.stringify(error)).not.toContain('--private');
 });
 
@@ -249,6 +250,18 @@ test("candidate retries share the first read's deadline and cannot return a late
   ports.now = ()=>reads >= 2 ? 2000 : 0;
   await expect(processEvidence.readRelevantProcesses(123,ports)).rejects.toThrow('process-table-changed');
   expect(reads).toBe(2);
+});
+
+test("a retry stops probing as soon as the shared budget runs out", async () => {
+  let reads = 0, probes = 0;
+  const ports = {
+    table:async()=>++reads === 1 ? '11 pi pi' : '12 pi pi',
+    uidOf:async()=>123,
+    async probe() { probes++; return {kind:'unknown' as const}; },
+    now:()=>probes >= 3 ? 2000 : 0,
+  };
+  await expect(processEvidence.readRelevantProcesses(123,ports)).rejects.toThrow('process-table-changed');
+  expect({reads,probes}).toEqual({reads:3,probes:3});
 });
 
 test("candidate inventory keeps failed probes unknown on a retry", async () => {

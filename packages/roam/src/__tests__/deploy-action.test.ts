@@ -15,6 +15,14 @@ import { expectedEffect,pinExpected } from "../fleet-evidence";
 import { foldReceipt,pinnedRequest } from "../fleet-step";
 
 vi.mock("../deploy-owner",()=>({deployEnv:()=>({LANG:"C"})}));
+test.runIf(process.platform==="darwin")("birth checks use the system ps regardless of PATH",async()=>{
+  const real=await vi.importActual<typeof import("@spider/herdr/jobs/handoff")>("@spider/herdr/jobs/handoff");
+  const saved=process.env.PATH;
+  try {
+    process.env.PATH="/nonexistent";
+    expect(real.processStartIdentity(process.pid)).toBeTruthy();
+  } finally { process.env.PATH=saved; }
+});
 vi.mock("@spider/herdr/jobs/handoff",()=>({processStartIdentity:()=>"fixture"}));
 vi.mock("@spider/herdr/sessions/id-lock",()=>({localBootId:async()=>"boot-1"}));
 const sha = (bytes:string|Buffer) => createHash("sha256").update(bytes).digest("hex");

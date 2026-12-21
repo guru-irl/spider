@@ -30,6 +30,18 @@ function leftover(path: string): void {
 }
 const noHolders = { holders: () => new Map<string, readonly number[]>() };
 
+it("refuses recovery in a replaceable sidecar directory",()=>{
+  const path=fixture(); leftover(path); chmodSync(dirname(path),0o775);
+  expect(planSettle([path],noHolders)).toMatchObject([{kind:"hold",reason:"owner"}]);
+});
+it("refuses output below a writable ancestor before reserving a file",()=>{
+  const path=fixture(),root=dirname(path),dir=join(root,"out"),input=join(dir,"paths.txt"),file=join(dir,"plan.json");
+  mkdirSync(dir,{mode:0o700}); writeFileSync(input,path+"\n",{mode:0o600}); leftover(path);
+  chmodSync(root,0o775);
+  expect(runSettleCli(["--paths-file",input,"--out",file],{out:()=>{},err:()=>{}},noHolders)).not.toBe(0);
+  expect(existsSync(file)).toBe(false);
+});
+
 it("loads the standalone source with native TypeScript stripping", () => {
   const url = pathToFileURL(join(process.cwd(), "packages/roam/src/store-settle.ts")).href;
   const output = execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", `const m = await import(${JSON.stringify(url)}); process.stdout.write(typeof m.runSettleCli);`], { encoding: "utf8" });

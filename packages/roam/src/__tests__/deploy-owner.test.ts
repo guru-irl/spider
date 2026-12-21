@@ -12,7 +12,7 @@ import net, { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { expect, test, vi } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { bindOwner, deployEnv, launchDeploy } from "../deploy-owner";
 import { actionId, deployPhases } from "../deploy-wire";
 
@@ -76,6 +76,11 @@ test("test manager overrides stay inside the isolated site", async ({ onTestFini
   const executable = Object.getOwnPropertyDescriptor(process,"execPath")!;
   onTestFinished(() => {Object.defineProperty(process,"execPath",executable);});
   try {
+    const bin=join(base,"node-bin");
+    await mkdir(bin); await chmod(bin,0o777);
+    await writeFile(join(bin,"node"),"fixture",{mode:0o700});
+    Object.defineProperty(process,"execPath",{...executable,value:join(bin,"node")});
+    expect(() => deployEnv(site)).toThrow("unsafe-deploy-environment");
     Object.defineProperty(process,"execPath",{...executable,value:"/unsafe:entry/node"});
     expect(() => deployEnv(site)).toThrow("unsafe-deploy-environment");
   } finally {Object.defineProperty(process,"execPath",executable);}
@@ -185,7 +190,7 @@ async function launchFixture(onTestFinished:(fn:() => void|Promise<void>) => voi
               const ready = afterAck; afterAck = undefined; ready?.(); await afterAckGate;
             }
             const live = child.exitCode === null && child.signalCode === null;
-            client.end(`${args[1]} = {\n state = ${live ? "running" : "exited"}\n${live ? ` pid = ${child.pid}\n` : ""}}\n`); return;
+            client.end(`${args[1]} = {\n state = ${live ? "running" : "not running"}\n${live ? ` pid = ${child.pid}\n` : ""}}\n`); return;
           }
           if (args[0] === "bootout" && (child.exitCode !== null || child.signalCode !== null)) {loaded = false; client.end(""); return;}
         }
@@ -405,6 +410,12 @@ test("a large approved cohort fits the active pointer", async ({onTestFinished})
   const bytes = await readFile(join(f.root,"roam","deploy","active.json"));
   expect(bytes.length).toBeGreaterThan(65536);
   expect(await launchDeploy(f.root,{resume:started.run})).toEqual(started);
+});
+
+test.each(["dist","dist/roam/cli.mjs"])("rejects writable operator input %s",async (item)=>{
+  const f=await launchFixture(onTestFinished);
+  await chmod(join(f.source,item),0o775);
+  await expect(launchDeploy(f.root,{release:f.release,approval:f.approval})).rejects.toThrow("operator-source-invalid");
 });
 
 test("operator dependencies cannot come from NODE_PATH", async ({onTestFinished}) => {

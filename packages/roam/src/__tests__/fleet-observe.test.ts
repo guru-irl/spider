@@ -80,6 +80,15 @@ describe("independent observation", () => {
     } };
     await expect(observeAction(target, action, 1, altered)).rejects.toThrow("evidence-conflict");
   });
+  it("counts the remote census age as well as transit time",async()=>{
+    const f=await fixture("verify"), requested=Date.now()-10000;
+    f.file(f.pin,canonicalJson({q:f.q,requested,nonce:f.nonce}));
+    f.record(f.encode({...f.facts,censusAgeMs:5000}));
+    const read=()=>managedReadback(f.root).read(target,f.action,1);
+    expect(JSON.parse((await read()).bytes.toString()).censusAt).toBe(requested-5000);
+    f.record(f.encode({...f.facts,censusAgeMs:115000}));
+    await expect(read()).rejects.toThrow("stale");
+  });
   it("rejects foreign timestamps and over-age census reports",async()=>{
     const f = await fixture("verify");
     for (const invalid of [{censusAt:Date.now()+1},{censusAgeMs:120001},{censusAgeMs:-1}]) {

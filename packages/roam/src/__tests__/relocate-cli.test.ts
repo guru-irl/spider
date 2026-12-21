@@ -52,6 +52,15 @@ function fixture(confirmation: string | null = null) {
   const io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text), confirmation: vi.fn(async (prompt: string) => { prompts.push(prompt); return confirmation; }) };
   return { out, err, prompts, services, io };
 }
+it("passes an uncataloged full session ID to the hub for native source verification", async () => {
+  const f = fixture(), fresh = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  expect(await runV0Control({ kind: "relocate", session: fresh, machine: "box-a.invalid" }, config, [], f.services, f.io)).toBe(0);
+  expect(f.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: fresh, destinationMachine: box });
+  const partial = fixture();
+  expect(await runV0Control({ kind: "relocate", session: "aaaaaaaa", machine: "box-a.invalid" }, config, [], partial.services, partial.io)).toBe(1);
+  expect(partial.services.relocate).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("tells an already-running first-home session to restart for remote intercom (json=%s)", async json => {
   const f = fixture();
   const result = await f.services.relocate({ sessionId: home.sessionId, destinationMachine: box });

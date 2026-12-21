@@ -226,7 +226,17 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
     },
     async intent(child,latch) {
       const id = key(child.parent,child.target), prior = selected.get(id);
-      if (prior) check(prior.verb===child.verb && prior.pin.ref.artifact.sha256===child.inputsSha256);
+      if (prior) {
+        check(prior.verb===child.verb && prior.pin.ref.artifact.sha256===child.inputsSha256);
+        // A retry reuses its reservation. A new sample consumes a new input
+        // event even if its authenticated document is byte-for-byte identical.
+        const state=await record.read();
+        const retry=state.planned.some(r=>r.parent===child.parent && r.target===child.target &&
+          r.step===child.step && r.verb===child.verb && r.sample===child.sample);
+        if (!retry && !record.pending(child.parent,child.target)) {
+          await record.append(state.revision,{kind:"inputs",parent:child.parent,verb:child.verb,pin:prior.pin});
+        }
+      }
       const grant = await record.intent(child,latch);
       selected.delete(id);
       if (grant.fresh) fresh.add(grant.action);

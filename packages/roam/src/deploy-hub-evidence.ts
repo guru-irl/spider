@@ -120,7 +120,7 @@ export function retainedEvidence(spec:MigrationSpec,hub:Site):{
       effectDigest({...stable,specSha256})===act.r.effectSha256);
     return {act,observation,facts:capture.facts};
   }
-  const verify:MigrationPorts['verify']=(saved,row,source,boundary)=>{
+  const verify:MigrationPorts['verify']=(saved,row,source,boundary,history)=>{
     try {
       check(same(saved,spec));
       const e=row.event;
@@ -130,7 +130,8 @@ export function retainedEvidence(spec:MigrationSpec,hub:Site):{
         case 'transfer':return read(e.pin).equals(read(e.source));
         case 'observation':read(e.source);read(e.pin);return true;
         case 'finish': {
-          if (!e.pin) return false;
+          if (!e.pin) return spec.retirement!==1 && spec.cut.mode==='apply' && !!source && 'intent' in source &&
+            source.intent.action===e.action && (source.intent.step==='convert' || source.intent.step==='ready');
           const bytes=read(e.pin);
           if (spec.cut.mode!=='apply') return true;
           check(source && 'intent' in source && source.intent.action===e.action);
@@ -196,7 +197,7 @@ export function retainedEvidence(spec:MigrationSpec,hub:Site):{
             q.inputsSha256===(source.inputsSha256??null) && q.step===e.step && q.session===e.session);
           const {act}=pair(q,observed.job);
           check(act.r.effectSha256===e.digest);
-          const replay=verifyReceipt({directory,spec,specSha256,targets:[{target:e.target,history:[source],next:'observe'}]},
+          const replay=verifyReceipt({directory,spec,specSha256,targets:[{target:e.target,history:history??[source],next:'observe'}]},
             {target:e.target,action:e.action,reference:`${e.target}.${e.action}.json`},observed,q.step==='pause'?expectedEffect(directory,q).jobs:undefined,row.at);
           return same(replay,e);
         }

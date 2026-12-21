@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { setGlobalDbPathForTests, openGlobal, openRepo, resolveProject } from '@spider/db-core';
+import { bindSession, setGlobalDbPathForTests, openDbAt, openGlobal, openRepo, resolveProject } from '@spider/db-core';
 import { stageWrite, getMemory, addMemory } from '@spider/memory';
 import { createMemoryReviewDbs, listMemoryReview, decideMemoryReview } from '../herdr/memory-review.js';
 
@@ -66,6 +66,57 @@ describe('memory review without pi', () => {
     expect(decideMemoryReview(dbs, 'approve', { scope: 'repo', repoKey: stray, uuid: 'x' })).toMatchObject({ ok: false, code: 'unknown-repo' });
     expect(listMemoryReview(dbs, [stray])).toMatchObject({ ok: true, items: [], unavailable: [stray] });
     expect(existsSync(join(stray, 'spider'))).toBe(false);
+  });
+  test('a missing registered repo store has no pending review and creates no stores', () => {
+    const project = resolveProject(join(scratch, 'alpha'), { mode: 'read-only' });
+    const result = decideMemoryReview(createMemoryReviewDbs(), 'approve', { scope: 'repo', repoKey, uuid: 'missing' });
+    expect(result).toMatchObject({ ok: false, code: 'not-pending' });
+    expect(existsSync(project.repoDbPath)).toBe(false);
+    expect(existsSync(project.dbPath)).toBe(false);
+  });
+  test('a registered repo can be reviewed without creating its missing project store', () => {
+    const project = resolveProject(join(scratch, 'alpha'), { mode: 'read-only' });
+    const uuid = stage('repo', 'Review the registered repository.');
+    expect(existsSync(project.dbPath)).toBe(false);
+    expect(decideMemoryReview(createMemoryReviewDbs(), 'approve', { scope: 'repo', repoKey, uuid })).toEqual({ ok: true, op: 'approve', uuid });
+    expect(status('repo', uuid)).toBe('active');
+    expect(existsSync(project.dbPath)).toBe(false);
+  });
+  test('a project binding makes an existing repo reviewable without registration or a project store', () => {
+    const project = resolveProject(join(scratch, 'alpha'), { mode: 'read-only' });
+    const uuid = stage('repo', 'Review the bound repository.');
+    const global = openGlobal();
+    global.prepare('DELETE FROM projects WHERE repo_key=?').run(repoKey);
+    bindSession(global, 'bound-session', project.worktreeRoot);
+    const dbs = createMemoryReviewDbs();
+    expect(listMemoryReview(dbs, [repoKey]).items.map(item => item.uuid)).toContain(uuid);
+    expect(decideMemoryReview(dbs, 'reject', { scope: 'repo', repoKey, uuid })).toEqual({ ok: true, op: 'reject', uuid });
+    expect(status('repo', uuid)).toBe('rejected');
+    expect(global.prepare('SELECT 1 FROM projects WHERE repo_key=?').get(repoKey)).toBeUndefined();
+    expect(existsSync(project.dbPath)).toBe(false);
+  });
+  test('an existing unbound repo is refused by name and remains read-only', () => {
+    const project = resolveProject(join(scratch, 'alpha'), { mode: 'read-only' });
+    const uuid = stage('repo', 'Keep the unbound repository staged.');
+    openGlobal().prepare('DELETE FROM projects WHERE repo_key=?').run(repoKey);
+    const result = decideMemoryReview(createMemoryReviewDbs(), 'approve', { scope: 'repo', repoKey, uuid });
+    expect(result).toMatchObject({ ok: false, code: 'memory-review-unbound-repo', message: expect.stringMatching(/bind|register/i) });
+    expect(status('repo', uuid)).toBe('staged');
+    expect(existsSync(project.dbPath)).toBe(false);
+  });
+  test('reviewing a shared repo does not create a missing worktree store', () => {
+    const first = join(scratch, 'alpha'), second = join(scratch, 'beta');
+    const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '--allow-empty', '--no-gpg-sign', '-qm', 'fixture'], { cwd: first, env });
+    execFileSync('git', ['worktree', 'add', '-qb', 'second', second], { cwd: first, env });
+    const a = resolveProject(first), b = resolveProject(second);
+    expect(b.repoKey).toBe(a.repoKey);
+    openDbAt(a.dbPath, 'worktree').close();
+    const uuid = stage('repo', 'Review the shared repository.');
+    expect([existsSync(a.dbPath), existsSync(b.dbPath)]).toEqual([true, false]);
+    expect(decideMemoryReview(createMemoryReviewDbs(), 'approve', { scope: 'repo', repoKey, uuid })).toEqual({ ok: true, op: 'approve', uuid });
+    expect(status('repo', uuid)).toBe('active');
+    expect([existsSync(a.dbPath), existsSync(b.dbPath)]).toEqual([true, false]);
   });
   test('a full memory store explains the fix instead of approving', () => {
     const big = stage('global', 'x'.repeat(4000));
